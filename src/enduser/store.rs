@@ -857,11 +857,29 @@ pub struct NewCode<'a> {
 fn mail_allowed(email: &str, kind: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM auth_private.codes \
-                      WHERE email = {email} AND {row} = {kind} AND created_at > now() - interval '60 seconds') \
+                      WHERE email = {email} AND {row} = {kind} AND created_at > now() - interval '60 seconds' \
+                        AND NOT {GENERATED}) \
          AND (SELECT count(*) FROM auth_private.codes \
-               WHERE email = {email} AND created_at > now() - interval '1 hour') < 5",
+               WHERE email = {email} AND created_at > now() - interval '1 hour' AND NOT {GENERATED}) < 5",
         row = mail_kind("purpose", "flow"),
     )
+}
+
+/// A code row of `generateLink` (its flow has `a`): nothing was mailed, so
+/// it counts in no mail limit.
+const GENERATED: &str = "(CASE WHEN flow LIKE 'gotrue|{%' THEN substr(flow, 8)::jsonb ? 'a' ELSE false END)";
+
+/// A code of `generateLink` ([`NewCode`] without `allow_new`): live at
+/// once, mailed to nobody, so no mail limit holds it back or counts it.
+pub async fn create_generated_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at) \
+         VALUES ($1, $2, $3, decode($4, 'hex'), decode($5, 'hex'), decode($6, 'hex'), $7, \
+                 now() + make_interval(mins => $8::int))",
+        params![c.id, c.email, c.purpose, c.code_hash, c.link_hash, c.browser_hash, c.flow, c.link_minutes],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// How long a typed code lives, whatever its link's lifetime (auth.md

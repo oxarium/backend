@@ -4,11 +4,11 @@
 //! importer use too (docs/auth-parity.md section 4).
 
 use argon2::password_hash::phc::PasswordHash;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde::Deserialize;
@@ -17,10 +17,13 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::signup::{Refused, refused_answer};
-use super::super::{Error, answer, answer_raw, body, sign_out_sql};
+use super::super::{Error, LinkFlow, answer, answer_raw, body, env_of, query, redirect_of, sign_out_sql};
 use super::{USER_BY_ID, admin_user_json, project_of};
-use crate::crypto::sha256;
+use crate::crypto::{random_array, sha256};
 use crate::db::pgwire::Statement;
+use crate::enduser::flow::{new_token, token_hash};
+use crate::enduser::mail::Purpose;
+use crate::enduser::signin::{CodeError, CodeRequest};
 use crate::enduser::store::{self, KeyAccount, NewAccount};
 use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
 use crate::enduser::web::{self, Ctx};
@@ -659,6 +662,340 @@ async fn delete(state: &AppState, ctx: &Ctx, id: &str, raw_body: &[u8]) -> Resul
     conn.run(&statements).await?;
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
     Ok(())
+}
+
+/// Invites a project may send in an hour (auth.md "Phase A admin calls
+/// (A5)", limits), besides the address's mail limits.
+const INVITES_PER_HOUR: u32 = 500;
+/// How long an invite's link lives: seven days.
+const INVITE_LINK_MINUTES: i32 = 7 * 24 * 60;
+/// Invites of this hour, per project (one entry per project, replaced when
+/// the hour changes).
+static INVITES: LazyLock<Mutex<HashMap<Uuid, (i64, u32)>>> = LazyLock::new(Mutex::default);
+
+fn invite_allowed(project: Uuid) -> bool {
+    let hour = OffsetDateTime::now_utc().unix_timestamp() / 3600;
+    let mut invites = INVITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let (at, sent) = invites.entry(project).or_insert((hour, 0));
+    if *at != hour {
+        (*at, *sent) = (hour, 0);
+    }
+    if *sent >= INVITES_PER_HOUR {
+        return false;
+    }
+    *sent += 1;
+    true
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct InviteBody {
+    email: Option<String>,
+    data: Option<Value>,
+}
+
+/// The account an invite finds for its address; confirmed also when it
+/// belongs to a person whose address is proven (an accepted invite joins).
+#[derive(Deserialize)]
+struct Invited {
+    id: Uuid,
+    confirmed: bool,
+}
+
+/// `POST /invite?redirect_to=` `{ email, data? }`: `inviteUserByEmail`.
+/// Makes an account without a password, or takes the one that is there and
+/// not confirmed (a confirmed one is `422 email_exists`), and mails it a
+/// sign-in link that lives seven days, without PKCE: another browser opens
+/// it. The mail is proof (rule 2): who accepts it signs in and joins. It
+/// starts no password of a sign-up that waits.
+pub(super) async fn invite_user(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    RawQuery(raw): RawQuery,
+    raw_body: Bytes,
+) -> Response {
+    match invite(&state, &ctx, raw.as_deref(), &raw_body).await {
+        Ok(user) => answer_raw(StatusCode::OK, user),
+        Err(refused) => refused_answer(refused),
+    }
+}
+
+async fn invite(
+    state: &AppState,
+    ctx: &Ctx,
+    raw: Option<&str>,
+    raw_body: &[u8],
+) -> Result<Box<serde_json::value::RawValue>, Refused> {
+    let project = project_of(ctx)?;
+    let b: InviteBody = body(raw_body)?;
+    let email = match b.email.as_deref().filter(|e| !e.is_empty()) {
+        None => return Err(bad("Missing email address").into()),
+        Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
+    };
+    let metadata = Value::Object(top_level(b.data.as_ref(), &[]).ok_or(bad("data must be an object"))?);
+    if !token::user_metadata_fits(&metadata) {
+        return Err(unprocessable("validation_failed", "data is larger than 16 KiB").into());
+    }
+    let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
+    let client = web::client_of(state, ctx, &api.project.project_ref).await?.ok_or_else(super::invalid_api_key)?;
+    // Checked before anything is made or sent.
+    let redirect = redirect_of(ctx, &client, query(raw).get("redirect_to").map(String::as_str))?;
+    if !invite_allowed(project) {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "invites");
+        return Err(Error::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "over_email_send_rate_limit",
+            "Email rate limit exceeded",
+        )
+        .into());
+    }
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let find = format!(
+        "SELECT jsonb_build_object('id', {ACCOUNT_ID}, \
+                                   'confirmed', c.email_confirmed_at IS NOT NULL \
+                                                OR (u.email = c.email AND u.email_verified)) \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND c.email = $2 AND {consented} AND c.deleted_at IS NULL",
+        consented = consented("c"),
+    );
+    let found: Option<Invited> = conn.query_opt(&find, params![project, email.as_str()]).await?;
+    let id = match found {
+        Some(found) if found.confirmed => return Err(email_exists().into()),
+        Some(found) => found.id,
+        None => {
+            let none = serde_json::json!({});
+            let account = NewAccount {
+                project,
+                email: Some(&email),
+                metadata: &metadata,
+                password_hash: None,
+                scopes: super::super::SCOPE,
+                preview: false,
+                outside: None,
+                key: Some(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None }),
+            };
+            store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or_else(email_exists)?.id
+        }
+    };
+    drop(conn);
+    let flow = LinkFlow {
+        c: client.id().to_owned(),
+        r: redirect,
+        e: env_of(ctx).as_str().to_owned(),
+        ch: None,
+        n: false,
+        p: None,
+        s: None,
+        t: None,
+        x: None,
+        a: false,
+    };
+    let request = CodeRequest {
+        code_id: Uuid::now_v7(),
+        email: &email,
+        purpose: Purpose::Invite,
+        flow: &flow.encode(),
+        browser_hash: &token_hash(&new_token()?),
+        allow_new: false,
+        link_minutes: INVITE_LINK_MINUTES,
+        project: Some(project),
+        lang: ctx.lang(None),
+        app: &client.branding.app_name,
+        link_path: "/auth/v1/verify",
+        note: None,
+    };
+    match signin::mail_code(state, ctx, &request).await {
+        Ok(store::CodeWritten::Limited) => {
+            return Err(Error::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "over_email_send_rate_limit",
+                "Email rate limit exceeded",
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(CodeError::Mail) => return Err(Error::unavailable().into()),
+        Err(CodeError::App(err)) => return Err(err.into()),
+    }
+    // Set by our invite only, again at each one; accepting it keeps it.
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let mark = format!(
+        "UPDATE auth.consents c SET invited_at = now(), updated_at = now() \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2"
+    );
+    let results =
+        conn.run(&[statement(&mark, params![project, id]), statement(&USER_BY_ID, params![project, id])]).await?;
+    let user =
+        results.last().map(rows::<Box<serde_json::value::RawValue>>).transpose()?.and_then(|r| r.into_iter().next());
+    crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
+    Ok(user.ok_or_else(Error::unavailable)?)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LinkBody {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    email: Option<String>,
+    password: Option<String>,
+    data: Option<Value>,
+    redirect_to: Option<String>,
+}
+
+/// `POST /admin/generate_link`: `generateLink`. Mails nothing: the key's
+/// holder gets the secrets and passes them on, so the link and the code
+/// are never proof (`LinkFlow::a`). Its code is a challenge of its own: it
+/// neither ends nor hides a mailed one, and counts in no mail limit.
+pub(super) async fn generate_link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
+    match generate(&state, &ctx, &raw_body).await {
+        Ok(answer_of) => answer(StatusCode::OK, &answer_of),
+        Err(refused) => refused_answer(refused),
+    }
+}
+
+async fn generate(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refused> {
+    let project = project_of(ctx)?;
+    let b: LinkBody = body(raw_body)?;
+    let kind = b.kind.as_deref().unwrap_or("");
+    // Link lifetimes: magiclink and recovery 1 h, signup 24 h, invite 7 days.
+    let minutes = match kind {
+        "magiclink" | "recovery" => 60,
+        "signup" => 24 * 60,
+        "invite" => INVITE_LINK_MINUTES,
+        "email_change_current" | "email_change_new" => {
+            return Err(unprocessable("validation_failed", "email_change links are not served yet").into());
+        }
+        _ => {
+            return Err(bad(
+                "type must be signup, invite, magiclink, recovery, email_change_current or email_change_new",
+            )
+            .into());
+        }
+    };
+    let email = match b.email.as_deref().filter(|e| !e.is_empty()) {
+        None => return Err(bad("Missing email address").into()),
+        Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
+    };
+    let metadata = Value::Object(top_level(b.data.as_ref(), &[]).ok_or(bad("data must be an object"))?);
+    if !token::user_metadata_fits(&metadata) {
+        return Err(unprocessable("validation_failed", "data is larger than 16 KiB").into());
+    }
+    let password = b.password.as_deref().filter(|p| !p.is_empty());
+    if kind == "signup" && password.is_none() {
+        return Err(bad("Password is required for signup links").into());
+    }
+    let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
+    let client = web::client_of(state, ctx, &api.project.project_ref).await?.ok_or_else(super::invalid_api_key)?;
+    let redirect = redirect_of(ctx, &client, b.redirect_to.as_deref())?;
+    let not_found = || Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found");
+
+    let find = format!(
+        "SELECT jsonb_build_object('id', {ACCOUNT_ID}, \
+                                   'confirmed', c.email_confirmed_at IS NOT NULL \
+                                                OR (u.email = c.email AND u.email_verified)) \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND c.email = $2 AND {consented} AND c.deleted_at IS NULL",
+        consented = consented("c"),
+    );
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let found: Option<Invited> = conn.query_opt(&find, params![project, email.as_str()]).await?;
+    let (existing, verification) = match (kind, found) {
+        ("signup" | "invite", Some(found)) if found.confirmed => return Err(email_exists().into()),
+        ("recovery", None) => return Err(not_found().into()),
+        ("magiclink", None) => (None, "signup"),
+        (_, found) => (found.map(|f| f.id), kind),
+    };
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            // A password is hashed with no connection held.
+            let hash = match password.filter(|_| kind == "signup") {
+                None => None,
+                Some(password) => {
+                    let min = usize::try_from(client.row.password_min_length).unwrap_or(signin::PASSWORD_MIN);
+                    let reasons = signin::weak_reasons(password, &email, min);
+                    if !reasons.is_empty() {
+                        return Err(Refused::Weak(reasons, min));
+                    }
+                    drop(conn);
+                    let hash = state.passwords.hash_behind(password.to_owned(), project).await?;
+                    conn = connect(state, ctx.tenant.workspace_id).await?;
+                    Some(hash)
+                }
+            };
+            let none = serde_json::json!({});
+            let account = NewAccount {
+                project,
+                email: Some(&email),
+                metadata: &metadata,
+                password_hash: hash.as_deref(),
+                scopes: super::super::SCOPE,
+                preview: false,
+                outside: None,
+                key: Some(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None }),
+            };
+            store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or_else(email_exists)?.id
+        }
+    };
+    let flow = LinkFlow {
+        c: client.id().to_owned(),
+        r: redirect.clone(),
+        e: env_of(ctx).as_str().to_owned(),
+        ch: None,
+        n: false,
+        p: ctx.preview(),
+        s: None,
+        t: (kind == "recovery").then(|| "recovery".to_owned()),
+        x: None,
+        a: true,
+    };
+    let code_id = Uuid::now_v7();
+    let code = signin::six_digits()?;
+    let secret = random_array::<32>()?;
+    let mut link_token = Vec::with_capacity(48);
+    link_token.extend_from_slice(code_id.as_bytes());
+    link_token.extend_from_slice(&secret);
+    let link_token = data_encoding::BASE64URL_NOPAD.encode(&link_token);
+    let hex = data_encoding::HEXLOWER;
+    let flow_text = flow.encode();
+    let new_code = store::NewCode {
+        id: code_id,
+        email: &email,
+        purpose: if kind == "recovery" { "password" } else { "signin" },
+        code_hash: &hex.encode(&ctx.macs.code_hash(code_id, &code)),
+        link_hash: &hex.encode(&sha256(&secret)),
+        browser_hash: &token_hash(&new_token()?),
+        flow: &flow_text,
+        allow_new: false,
+        link_minutes: minutes,
+        project: Some(project),
+    };
+    let invited = "UPDATE auth.consents c SET invited_at = now(), updated_at = now() \
+                    WHERE c.project_id = $1 AND coalesce(c.subject, c.user_id) = $2 AND $3::boolean";
+    store::create_generated_code(&mut conn, &new_code).await?;
+    let results = conn
+        .run(&[
+            statement(invited, params![project, id, kind == "invite"]),
+            statement(&USER_BY_ID, params![project, id]),
+        ])
+        .await?;
+    crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
+    let mut user =
+        results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next()).ok_or_else(not_found)?;
+    let prefix = ctx.api.as_ref().map_or("", |api| api.prefix.as_str());
+    let action_link = format!(
+        "{}{prefix}/auth/v1/verify?token={link_token}&type={verification}&redirect_to={}",
+        ctx.base(),
+        url::form_urlencoded::byte_serialize(redirect.as_bytes()).collect::<String>()
+    );
+    if let Some(map) = user.as_object_mut() {
+        map.insert("action_link".into(), Value::String(action_link));
+        map.insert("email_otp".into(), Value::String(code));
+        map.insert("hashed_token".into(), Value::String(link_token));
+        map.insert("verification_type".into(), Value::String(verification.to_owned()));
+        map.insert("redirect_to".into(), Value::String(redirect));
+    }
+    Ok(user)
 }
 
 #[cfg(test)]

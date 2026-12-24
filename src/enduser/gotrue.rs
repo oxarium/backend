@@ -829,6 +829,11 @@ struct LinkFlow {
     /// The address change's challenge this mail confirms.
     #[serde(default)]
     x: Option<Uuid>,
+    /// Made by `generateLink`: the key's holder has it, so it is never
+    /// proof. It signs in to the account of the address (`amr: admin_link`,
+    /// `confirmed_by: key`) and joins nobody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    a: bool,
 }
 
 impl LinkFlow {
@@ -852,7 +857,7 @@ impl LinkFlow {
         }
         match self.s {
             Some(_) => matches!(kind, "signup" | "email"),
-            None => matches!(kind, "email" | "magiclink" | "signup"),
+            None => matches!(kind, "email" | "magiclink" | "signup" | "invite"),
         }
     }
 
@@ -870,7 +875,13 @@ impl LinkFlow {
     }
 
     fn amr(&self) -> &'static str {
-        if self.recovery() { "recovery" } else { "otp" }
+        if self.a {
+            "admin_link"
+        } else if self.recovery() {
+            "recovery"
+        } else {
+            "otp"
+        }
     }
 
     fn encode(&self) -> String {
@@ -943,6 +954,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             s: None,
             t: None,
             x: None,
+            a: false,
         };
         let lang = ctx.lang(None);
         let request = CodeRequest {
@@ -1007,6 +1019,7 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
             s: None,
             t: Some("recovery".to_owned()),
             x: None,
+            a: false,
         };
         let request = CodeRequest {
             code_id: Uuid::now_v7(),
@@ -1062,12 +1075,15 @@ async fn attempt(conn: &mut Conn, id: Uuid) -> Result<Option<LiveCode>, Error> {
 /// purpose (`recovery` → `password`, else `signin`): a newer code of
 /// another project or purpose neither hides it nor takes its attempts. A
 /// typed code lives ten minutes, whatever its link's lifetime.
+/// `generated`: the codes of `generateLink` instead of the mailed ones: a
+/// generated code neither ends nor hides a mailed one; each kind has its
+/// own newest code and its own attempts.
 async fn attempt_typed(
     conn: &mut Conn,
     ctx: &Ctx,
     client: &Client,
-    email: &str,
-    kind: &str,
+    (email, kind): (&str, &str),
+    generated: bool,
 ) -> Result<Option<LiveCode>, Error> {
     // The code's own kind too (`t`), so that codes of one address for
     // different things neither hide one another nor use up each other's
@@ -1083,9 +1099,11 @@ async fn attempt_typed(
     let target = "SELECT id FROM auth_private.codes \
                    WHERE email = $1::text AND purpose = $2::text AND flow LIKE 'gotrue|%' \
                      AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb END) @> $3::jsonb \
+                     AND coalesce((CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ? 'a' END), false) \
+                         = $4::boolean \
                      AND consumed_at IS NULL AND expires_at > now() AND created_at > now() - interval '10 minutes' \
                    ORDER BY created_at DESC LIMIT 1";
-    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![email, purpose, place]).await?)
+    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![email, purpose, place, generated]).await?)
 }
 
 fn attempt_sql(target: &str) -> String {
@@ -1113,6 +1131,9 @@ async fn verified_user(
     let project = client.row.project_id;
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
+    }
+    if flow.a {
+        return admin_link_user(conn, project, &code.email).await;
     }
     if flow.email_change() {
         return changed_address(state, ctx, conn, (code, flow), client).await;
@@ -1149,6 +1170,41 @@ async fn verified_user(
         Some(_) => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
         None => Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "signup_disabled", "Signups not allowed")),
     }
+}
+
+/// A `generateLink` link or code: the account of the address in `project`,
+/// never its person, so it joins nobody; its address counts as confirmed by
+/// the project's key (`confirmed_by: key`, unless something stronger
+/// vouched for it already).
+async fn admin_link_user(conn: &mut Conn, project: Uuid, email: &str) -> Result<User, Error> {
+    #[derive(Deserialize)]
+    struct Found {
+        holder: Uuid,
+        acts: bool,
+    }
+    let sql = format!(
+        "WITH c AS (UPDATE auth.consents c \
+                       SET email_confirmed_at = coalesce(c.email_confirmed_at, now()), updated_at = now(), \
+                           confirmed_by = CASE WHEN c.confirmed_by IS NULL OR c.confirmed_by = 'outside' \
+                                               THEN 'key' ELSE c.confirmed_by END \
+                     WHERE c.project_id = $1 AND c.email = $2 AND {consented} AND c.deleted_at IS NULL \
+                    RETURNING c.*) \
+         SELECT jsonb_build_object('holder', c.user_id, 'acts', {act}) FROM c",
+        consented = crate::enduser::users::consented("c"),
+        act = crate::enduser::users::may_act(None),
+    );
+    let found: Found = conn.query_opt(&sql, params![project, email]).await?.ok_or(Error::otp_expired())?;
+    if !found.acts {
+        return Err(Error::banned());
+    }
+    Ok(User {
+        id: found.holder,
+        email: email.to_owned(),
+        email_verified: false,
+        name: None,
+        picture: None,
+        status: "active".to_owned(),
+    })
 }
 
 /// One half of `updateUser({ email })` confirmed (auth.md "`updateUser`"):
@@ -1227,7 +1283,8 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
     let result = async {
         let client = client(&state, &ctx).await?;
         let b: VerifyBody = body(&raw_body)?;
-        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "recovery" | "email_change")) {
+        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "invite" | "recovery" | "email_change"))
+        {
             return Err(Error::validation("Only email codes are supported"));
         }
         if let Some(token_hash) = b.token_hash.as_deref() {
@@ -1248,14 +1305,22 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         }
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         let kind = b.kind.as_deref().unwrap_or("");
-        let live = attempt_typed(&mut conn, &ctx, &client, &email, kind).await?.ok_or(Error::otp_expired())?;
-        let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
+        // The newest mailed code and the newest generated one are both
+        // tried, and a wrong code counts for both.
+        let mailed = attempt_typed(&mut conn, &ctx, &client, (&email, kind), false).await?;
+        let generated = attempt_typed(&mut conn, &ctx, &client, (&email, kind), true).await?;
+        let fits = |live: &LiveCode| {
+            let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
+            bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes()))
+        };
+        let live = match (mailed, generated) {
+            (Some(m), _) if fits(&m) => m,
+            (_, Some(g)) if fits(&g) => g,
+            _ => return Err(Error::otp_expired()),
+        };
         let flow =
             LinkFlow::decode(&live.flow).filter(|f| f.c == client.id() && f.here(&ctx)).ok_or(Error::otp_expired())?;
         if !flow.takes(b.kind.as_deref().unwrap_or("")) {
-            return Err(Error::otp_expired());
-        }
-        if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
@@ -1634,6 +1699,7 @@ mod tests {
             s: None,
             t: None,
             x: None,
+            a: false,
         };
         let stored = flow.encode();
         assert!(stored.starts_with(FLOW_PREFIX));

@@ -199,6 +199,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         s: challenge,
         t: None,
         x: None,
+        a: false,
     };
     let signup_mail = |challenge| mail(state, ctx, &client, &email, flow(Some(challenge)), Purpose::SignUp);
     if look.person && pkce.is_none() {
@@ -324,6 +325,7 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
                 s: None,
                 t: Some("email_change".to_owned()),
                 x: Some(half.id),
+                a: false,
             };
             mail(state, ctx, &client, &half.email, flow, Purpose::EmailChange).await?;
         }
@@ -348,6 +350,7 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
         s: challenge,
         t: None,
         x: None,
+        a: false,
     };
     mail(state, ctx, &client, &email, flow, purpose).await
 }

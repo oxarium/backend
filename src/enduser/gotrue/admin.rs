@@ -43,6 +43,8 @@ mod write;
 pub const ROUTES: &[(&str, &[Method])] = &[
     ("/auth/v1/admin/users", &[Method::GET, Method::POST]),
     ("/auth/v1/admin/users/{id}", &[Method::GET, Method::PUT, Method::DELETE]),
+    ("/auth/v1/invite", &[Method::POST]),
+    ("/auth/v1/admin/generate_link", &[Method::POST]),
     // The providers are the workspace's (docs/auth-parity.md section 5).
     ("/auth/v1/admin/custom-providers", &[Method::GET, Method::POST]),
     // Factors, passkeys, OAuth clients, SSO and the audit come later.
@@ -70,6 +72,8 @@ fn handlers(path: &str) -> MethodRouter<AppState> {
     match path {
         "/auth/v1/admin/users" => get(list_users).post(write::create_user),
         "/auth/v1/admin/users/{id}" => get(get_user_by_id).put(write::update_user).delete(write::delete_user),
+        "/auth/v1/invite" => axum::routing::post(write::invite_user),
+        "/auth/v1/admin/generate_link" => axum::routing::post(write::generate_link),
         "/auth/v1/admin/custom-providers" => any(|| async { not_admin().into_response() }),
         _ => any(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found").into_response() }),
     }

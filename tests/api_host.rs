@@ -3586,6 +3586,146 @@ async fn update_user_by_id_holds_no_connection_while_its_hash_waits() {
     site.stack.teardown().await;
 }
 
+/// A5 `inviteUserByEmail`: an account without a password, a mail whose link (another browser, no PKCE) signs in
+/// to it; a confirmed account is `email_exists`; a redirect that is not the project's sends nothing.
+#[tokio::test]
+async fn invite_mails_a_link_that_signs_in_to_the_account() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let auth = [("authorization", good.as_str())];
+    let invite = |path: &'static str, body: Value| {
+        let (host, site) = (host.clone(), &site);
+        async move { site.call(&host, Method::POST, path, &auth, Some(body)).await }
+    };
+    let r = invite("/auth/v1/invite?redirect_to=https%3A%2F%2Fevil.example%2F", json!({ "email": "iv@example.test" }))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.consents WHERE email = 'iv@example.test'").await, 0);
+
+    let r = invite("/auth/v1/invite", json!({ "email": "iv@example.test", "data": { "team": "red" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let id = r.body["id"].as_str().unwrap().to_owned();
+    assert!(r.body["invited_at"].is_string(), "{}", r.text);
+    assert_eq!(r.body["user_metadata"]["team"], "red");
+    // The link, opened in another browser without a verifier: the session in the fragment.
+    let (_, link) = site.mail("iv@example.test");
+    let url = url::Url::parse(&link).unwrap();
+    let page = site.call(&host, Method::GET, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    let token =
+        page.text.split("name=\"token\" value=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
+    let form = format!("csrf=&token={}", url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
+    let headers = [("content-type", "application/x-www-form-urlencoded"), ("sec-fetch-site", "same-origin")];
+    let r =
+        site.call_from("203.0.113.9:40000", &host, Method::POST, "/auth/v1/verify/link", &headers, Some(form)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let location = r.headers["location"].to_str().unwrap().to_owned();
+    let fragment = location.split_once('#').map(|(_, f)| f.to_owned()).unwrap_or_default();
+    let access = url::form_urlencoded::parse(fragment.as_bytes())
+        .find(|(k, _)| k == "access_token")
+        .map(|(_, v)| v.into_owned())
+        .expect("a session");
+    let me = site.get_user(&site.a, "", &access).await;
+    assert_eq!((me.status, me.body["id"].as_str()), (StatusCode::OK, Some(id.as_str())), "{}", me.text);
+    // Confirmed now: a second invite is refused.
+    let r = invite("/auth/v1/invite", json!({ "email": "iv@example.test" })).await;
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("email_exists")),
+        "{}",
+        r.text
+    );
+
+    // An account the key made without confirming it is taken, with its id.
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(json!({ "email": "jo@example.test" })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let jo = r.body["id"].clone();
+    let r = invite("/auth/v1/invite", json!({ "email": "jo@example.test" })).await;
+    assert_eq!((r.status, &r.body["id"]), (StatusCode::OK, &jo), "{}", r.text);
+    let r = invite("/auth/v1/invite", json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A5 `generateLink`: mails nothing; its code signs in to the account (amr `admin_link`), joins no person, and
+/// neither ends nor hides a code that was mailed; a wrong code counts for both.
+#[tokio::test]
+async fn generate_link_signs_in_without_proof_and_leaves_the_mailed_code() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let auth = [("authorization", good.as_str())];
+    let generate = |body: Value| site.call(&host, Method::POST, "/auth/v1/admin/generate_link", &auth, Some(body));
+
+    // Unknown address: recovery is 404, magiclink makes the account and says signup.
+    let r = generate(json!({ "type": "recovery", "email": "gl@example.test" })).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    let r = generate(json!({ "type": "magiclink", "email": "gl@example.test" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["verification_type"], "signup", "{}", r.text);
+    for field in ["action_link", "email_otp", "hashed_token", "redirect_to", "id"] {
+        assert!(r.body[field].is_string(), "{field}: {}", r.text);
+    }
+    let id = r.body["id"].as_str().unwrap().to_owned();
+    let mailed_to = |to: &str| site.stack.app.state.mailer.captured().iter().filter(|m| m.to == to).count();
+    assert_eq!(mailed_to("gl@example.test"), 0, "nothing is mailed");
+
+    // A mailed code, then a generated one: both stay live; a wrong code counts for both.
+    let apikey = [("apikey", site.a.as_str())];
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &apikey, Some(json!({ "email": "gl@example.test" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (mailed, _) = site.mail("gl@example.test");
+    let r = generate(json!({ "type": "magiclink", "email": "gl@example.test" })).await;
+    let generated = r.body["email_otp"].as_str().unwrap().to_owned();
+    let wrong = if mailed == "000000" || generated == "000000" { "111111" } else { "000000" };
+    let verify = |code: String| {
+        let body = json!({ "type": "email", "email": "gl@example.test", "token": code });
+        site.call(&host, Method::POST, "/auth/v1/verify", &apikey, Some(body))
+    };
+    assert_eq!(verify(wrong.to_owned()).await.status, StatusCode::FORBIDDEN);
+    let attempts = site
+        .stack
+        .scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'gl@example.test' AND attempts = 1")
+        .await;
+    // The newest mailed code and the newest generated one; the first generated code is older and not tried.
+    assert_eq!(attempts, 2, "a wrong code counts for the mailed and the generated one");
+    let r = verify(generated.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["id"].as_str(), Some(id.as_str()), "{}", r.text);
+    let amr = claims_of(r.body["access_token"].as_str().unwrap())["amr"].to_string();
+    assert!(amr.contains("admin_link"), "{amr}");
+    // The account is not joined to a person: its holder has no address.
+    let joined = site
+        .stack
+        .scalar(&format!(
+            "SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+              WHERE coalesce(c.subject, c.user_id) = '{id}' AND u.email IS NOT NULL"
+        ))
+        .await;
+    assert_eq!(joined, 0, "a generated link joins nobody");
+    // The mailed code still works.
+    let r = verify(mailed).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // signup needs a password; invite of a confirmed account is email_exists.
+    let r = generate(json!({ "type": "signup", "email": "gs@example.test" })).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r = generate(json!({ "type": "invite", "email": "gl@example.test" })).await;
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("email_exists")),
+        "{}",
+        r.text
+    );
+    let r = generate(json!({ "type": "invite", "email": "gi@example.test" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["invited_at"].is_string(), "{}", r.text);
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

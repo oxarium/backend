@@ -214,6 +214,7 @@ async fn request_change(
             s: None,
             t: Some("email_change".to_owned()),
             x: Some(id),
+            a: false,
         };
         let request = signin::CodeRequest {
             code_id: Uuid::now_v7(),
