@@ -7,6 +7,7 @@ pub mod bundle;
 pub mod epoch;
 pub mod format;
 pub mod key;
+pub mod open;
 pub mod recover;
 pub mod retention;
 pub mod run;

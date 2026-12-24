@@ -29,6 +29,7 @@ fn main() -> ExitCode {
         Some("cloud-switch") => cloud_switch(),
         Some("platform-backup") => platform_backup(),
         Some("recover") => recover(),
+        Some("platform-open") => platform_open(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -36,7 +37,7 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!(
                 "unknown command {other:?}; usage: oxarium-backend \
-                 [serve|healthcheck|join-token|cloud-switch|platform-backup|recover|version]"
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|version]"
             );
             ExitCode::from(2)
         }
@@ -202,6 +203,103 @@ fn recover() -> ExitCode {
             }
         }
     })
+}
+
+/// `oxarium-backend platform-open --key <file> (--file <object> | --download <file> [--at <RFC 3339>])
+/// [--extract <dir>]` (self-host.md "Getting a server back", step 1): reads a platform backup
+/// whole, every chunk checked, and prints its meta.json and entries as JSON; `--download` takes
+/// the newest object (at or before `--at`) from the bucket of `BACKUP_S3_*` first. With
+/// `--extract`, then a second read writes the entries into that new directory. Exit 0: whole and
+/// opened; 1: refused or unreadable (nothing extracted); 2: usage.
+fn platform_open() -> ExitCode {
+    use oxarium_backend::platform_backup::{open, run};
+    use time::format_description::well_known::Rfc3339;
+    const USAGE: &str = "usage: oxarium-backend platform-open --key <file> (--file <object> | --download <file> \
+                         [--at <RFC 3339>]) [--extract <dir>]";
+    let (mut key, mut file, mut download, mut at, mut extract) = (None, None, None, None, None);
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        let Some(value) = args.next() else { return usage(USAGE) };
+        match flag.as_str() {
+            "--key" => key = Some(std::path::PathBuf::from(value)),
+            "--file" => file = Some(std::path::PathBuf::from(value)),
+            "--download" => download = Some(std::path::PathBuf::from(value)),
+            "--extract" => extract = Some(std::path::PathBuf::from(value)),
+            "--at" => match time::OffsetDateTime::parse(&value, &Rfc3339) {
+                Ok(t) => at = Some(t),
+                Err(_) => return usage(USAGE),
+            },
+            _ => return usage(USAGE),
+        }
+    }
+    let Some(key) = key else { return usage(USAGE) };
+    if file.is_some() == download.is_some() || (at.is_some() && download.is_none()) {
+        return usage(USAGE);
+    }
+    let key = match run::read_key(&key) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("platform-open: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let (path, object) = match (file, download) {
+        (Some(file), _) => (file, None),
+        (None, Some(target)) => {
+            let mut errors = Vec::new();
+            let storage = oxarium_backend::config::backup_storage(&|name| std::env::var(name).ok(), &mut errors);
+            let Some(storage) = storage.filter(|_| errors.is_empty()) else {
+                eprintln!("platform-open: the bucket (BACKUP_S3_*): {}", errors.join("; "));
+                return ExitCode::from(2);
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("cannot start the async runtime: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let fetched = runtime.block_on(async {
+                let s3 = oxarium_backend::db::s3::S3Client::new(&storage, fleet::tls::provider())
+                    .map_err(|e| format!("bucket: {e}"))?;
+                let object = open::pick(&s3, at).await?;
+                open::fetch(&s3, &object, &target).await?;
+                Ok::<_, String>(object)
+            });
+            match fetched {
+                Ok(object) => (target, Some(object)),
+                Err(err) => {
+                    eprintln!("platform-open: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        (None, None) => return usage(USAGE),
+    };
+    let checked = match open::check(&path, &key, object.as_deref()) {
+        Ok(checked) => checked,
+        Err(err) => {
+            eprintln!("platform-open: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(dir) = &extract
+        && let Err(err) = open::extract(&path, &key, dir)
+    {
+        eprintln!("platform-open: {err}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "object": object,
+            "file": path.display().to_string(),
+            "meta": checked.meta,
+            "entries": checked.entries.iter().map(|(n, l)| serde_json::json!({ "name": n, "bytes": l })).collect::<Vec<_>>(),
+            "extracted": extract.map(|d| d.display().to_string()),
+        })
+    );
+    ExitCode::SUCCESS
 }
 
 fn usage(text: &str) -> ExitCode {

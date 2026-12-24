@@ -654,3 +654,82 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
         .unwrap();
     assert_eq!(events, 1);
 }
+
+#[tokio::test]
+async fn a_backup_is_read_whole_before_it_is_extracted_and_extracted_only_whole() {
+    use oxarium_backend::platform_backup::open;
+    let Some(pg_dump) = pg_dump() else { return };
+    let app = TestApp::spawn().await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let object = scratch.0.join("platform.oxp");
+    run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::File(object.clone())))
+        .await
+        .unwrap();
+
+    let checked = open::check(&object, &key, None).unwrap();
+    assert_eq!(checked.meta["release"], "0.1.0-test");
+    let names: Vec<&str> = checked.entries.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, [bundle::META, bundle::BACKEND_ENV, bundle::DB_DUMP]);
+    let dir = scratch.0.join("out");
+    open::extract(&object, &key, &dir).unwrap();
+    assert_eq!(std::fs::read(dir.join(bundle::BACKEND_ENV)).unwrap(), ENV_FILE);
+    assert!(std::fs::read(dir.join(bundle::DB_DUMP)).unwrap().starts_with(b"PGDMP"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(dir.join(bundle::DB_DUMP)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // One changed byte in the middle of the dump: refused by the check, and nothing extracted.
+    let mut bytes = std::fs::read(&object).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    let changed = scratch.0.join("changed.oxp");
+    std::fs::write(&changed, &bytes).unwrap();
+    assert!(open::check(&changed, &key, None).unwrap_err().contains("refused"));
+    let none = scratch.0.join("none");
+    assert!(open::extract(&changed, &key, &none).is_err());
+    assert!(!none.exists(), "a dump is there whole or not at all");
+    // Cut off at the end: the same.
+    let cut = scratch.0.join("cut.oxp");
+    std::fs::write(&cut, &std::fs::read(&object).unwrap()[..middle]).unwrap();
+    assert!(open::check(&cut, &key, None).is_err());
+    assert!(open::extract(&cut, &key, &none).is_err() && !none.exists());
+    let other = RecoveryKey::generate().unwrap();
+    assert!(open::check(&object, &other, None).unwrap_err().contains("another recovery key"));
+}
+
+#[tokio::test]
+async fn restore_takes_the_newest_backup_or_the_one_at_a_time_and_checks_its_name() {
+    use oxarium_backend::platform_backup::open;
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let mut written = Vec::new();
+    for _ in 0..2 {
+        let done = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap();
+        let Outcome::Written { object, .. } = done else { panic!("{done:?}") };
+        written.push(object);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    }
+    let client = oxarium_backend::db::s3::S3Client::new(
+        app.state.config.databases.backup.as_ref().unwrap(),
+        oxarium_backend::fleet::tls::provider(),
+    )
+    .unwrap();
+    assert_eq!(open::pick(&client, None).await.unwrap(), written[1]);
+    let first_time = retention::time_of(&written[0]).unwrap();
+    assert_eq!(open::pick(&client, Some(first_time)).await.unwrap(), written[0]);
+    assert!(open::pick(&client, Some(first_time - time::Duration::days(1))).await.is_err());
+
+    let target = scratch.0.join("fetched.oxp");
+    let len = open::fetch(&client, &written[0], &target).await.unwrap();
+    assert_eq!(len as usize, s3.bodies.lock().unwrap()[&written[0]].len());
+    assert!(open::check(&target, &key, Some(&written[0])).is_ok());
+    // An object under another time's name (moved by somebody who can write to the bucket).
+    assert!(open::check(&target, &key, Some(&written[1])).unwrap_err().contains("does not fit"));
+    assert!(open::fetch(&client, &written[0], &target).await.is_err(), "never over a file");
+}

@@ -356,23 +356,49 @@ impl S3Client {
         B: hyper::body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        let (status, headers, body) = exchange(self.connect(url).await?, request, None).await?;
+        Ok((status, headers, body.unwrap_or_default()))
+    }
+
+    /// A connection to `url`'s host, TLS for `https`.
+    async fn connect(&self, url: &url::Url) -> Result<Box<dyn Io>, S3Error> {
         // Another server: a background pass gives its turn back first (`turns.rs`).
         crate::turns::outside();
         let host = url.host_str().ok_or_else(|| err("endpoint without host"))?.to_owned();
         let port = url.port_or_known_default().ok_or_else(|| err("endpoint without port"))?;
         let tcp = TcpStream::connect((host.trim_start_matches('[').trim_end_matches(']'), port)).await.map_err(err)?;
         let _ = tcp.set_nodelay(true);
-        let response = if url.scheme() == "https" {
+        if url.scheme() == "https" {
             let name =
                 ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_owned()).map_err(err)?;
-            let tls = self.tls.connect(name, tcp).await.map_err(err)?;
-            exchange(tls, request).await?
+            Ok(Box::new(self.tls.connect(name, tcp).await.map_err(err)?))
         } else {
-            exchange(tcp, request).await?
-        };
-        Ok(response)
+            Ok(Box::new(tcp))
+        }
+    }
+
+    /// Writes the object at `key` into `file` as it arrives (never whole in memory); its length,
+    /// `None`: no such object. Nothing arriving for 60 s ends it.
+    pub async fn get_to_file(&self, key: &str, file: &mut tokio::fs::File) -> Result<Option<u64>, S3Error> {
+        let url = self.bucket.get_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
+        let request = Self::builder(hyper::Method::GET, &url)?.body(Full::new(Bytes::new())).map_err(err)?;
+        let (status, _, _) = exchange(self.connect(&url).await?, request, Some(file)).await?;
+        match status {
+            hyper::StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => {
+                use tokio::io::AsyncWriteExt;
+                file.flush().await.map_err(err)?;
+                let len = file.metadata().await.map_err(err)?.len();
+                Ok(Some(len))
+            }
+            s => Err(err(format_args!("get {key}: HTTP {s}"))),
+        }
     }
 }
+
+/// A connection to an S3 endpoint, plain or TLS.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 
 enum Payload {
     None,
@@ -437,7 +463,13 @@ impl hyper::body::Body for ChannelBody {
     }
 }
 
-async fn exchange<S, B>(io: S, request: hyper::Request<B>) -> Result<Answer, S3Error>
+/// Sends `request` and reads the answer: its body in memory (up to `BODY_MAX`), or, with `into`
+/// and a success, written to that file as it arrives (the body in the answer is then `None`).
+async fn exchange<S, B>(
+    io: S,
+    request: hyper::Request<B>,
+    into: Option<&mut tokio::fs::File>,
+) -> Result<(hyper::StatusCode, hyper::HeaderMap, Option<Bytes>), S3Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
@@ -452,8 +484,26 @@ where
         let response = sender.send_request(request).await.map_err(err)?;
         let status = response.status();
         let headers = response.headers().clone();
-        let body = Limited::new(response.into_body(), BODY_MAX).collect().await.map_err(err)?.to_bytes();
-        Ok((status, headers, body))
+        let Some(file) = into.filter(|_| status.is_success()) else {
+            let body = Limited::new(response.into_body(), BODY_MAX).collect().await.map_err(err)?.to_bytes();
+            return Ok((status, headers, Some(body)));
+        };
+        use tokio::io::AsyncWriteExt;
+        let mut body = response.into_body();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(60), body.frame())
+                .await
+                .map_err(|_| err("nothing arrived for 60 s"))?;
+            match frame {
+                None => break,
+                Some(frame) => {
+                    if let Ok(data) = frame.map_err(err)?.into_data() {
+                        file.write_all(&data).await.map_err(err)?;
+                    }
+                }
+            }
+        }
+        Ok((status, headers, None))
     }
     .await;
     driver.abort();
