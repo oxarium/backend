@@ -131,9 +131,20 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    /// Whether a row of `len` bytes is taken: there is room for it. (Several small ones are charged
-    /// together.) `here`: it was read already.
-    async fn takes(&mut self, len: usize, here: bool) -> bool {
+    /// Takes a row of `len` bytes if no charge is due for it: several small ones are charged together.
+    fn takes(&mut self, len: usize) -> bool {
+        let Some((_, left)) = &mut self.room else { return true };
+        let uncharged = self.uncharged + len + size_of::<Bytes>();
+        if self.dropped.is_some() || len > *left || uncharged >= PART {
+            return false;
+        }
+        *left -= len;
+        self.uncharged = uncharged;
+        true
+    }
+
+    /// Takes a row that [`Self::takes`] did not, if there is room for it. `here`: it was read already.
+    async fn charges(&mut self, len: usize, here: bool) -> bool {
         let Some((room, left)) = &mut self.room else { return true };
         if self.dropped.is_some() {
             self.past += len;
@@ -141,22 +152,15 @@ impl Rows<'_> {
         }
         let holds = self.uncharged + if here { len } else { 0 };
         self.uncharged += len + size_of::<Bytes>();
-        let why = match left.checked_sub(len) {
-            None => Dropped::TooLarge,
-            Some(rest) => {
-                *left = rest;
-                if self.uncharged < PART {
-                    return true;
-                }
-                match room.charge(self.uncharged, holds).await {
-                    Some(c) => {
-                        self.charge.merge(c);
-                        self.uncharged = 0;
-                        return true;
-                    }
-                    None => Dropped::NoRoom,
-                }
-            }
+        let why = if len > *left {
+            Dropped::TooLarge
+        } else if let Some(charge) = room.charge(self.uncharged, holds).await {
+            *left -= len;
+            self.charge.merge(charge);
+            self.uncharged = 0;
+            return true;
+        } else {
+            Dropped::NoRoom
         };
         self.dropped = Some(why);
         self.past = len;
@@ -216,16 +220,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         loop {
             if let Some(m) = wire::take(&mut self.rbuf)? {
                 return Ok(m);
-            }
-            self.fill().await?;
-        }
-    }
-
-    /// The tag of the next message and the length of its body, both still in front of the buffer.
-    async fn head(&mut self) -> Result<(u8, usize), ConnError> {
-        loop {
-            if let Some(head) = wire::head(&self.rbuf)? {
-                return Ok(head);
             }
             self.fill().await?;
         }
@@ -326,20 +320,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         };
         let mut rows = Rows { room: room.map(|r| (Patience::of(r), r.max)), ..Rows::default() };
         while !x.done() {
-            let (tag, len) = self.head().await?;
+            let Some((tag, len)) = wire::head(&self.rbuf)? else {
+                self.fill().await?;
+                continue;
+            };
+            // A small message is read where it stands in the buffer.
+            let small = len <= PART;
+            if small && self.rbuf.len() < wire::HEAD + len {
+                self.rbuf.reserve(wire::HEAD + len - self.rbuf.len());
+                self.fill().await?;
+                continue;
+            }
             let step = match tag {
-                _ if len <= PART => x.on(&self.recv().await?)?,
-                b'D' if x.answers() => {
-                    if rows.takes(len, false).await {
-                        let row = self.body(len).await?;
-                        rows.rows.push(row);
-                    } else if settings.read_only && rows.past > DROPPED_MAX {
-                        out.left = true;
-                        break;
-                    } else {
-                        self.pieces(len, |_| {}).await?;
-                    }
-                    Step::Nothing
+                b'D' if x.answers() => Step::Row,
+                _ if small => {
+                    let step = x.on(tag, &self.rbuf[wire::HEAD..wire::HEAD + len])?;
+                    self.rbuf.advance(wire::HEAD + len);
+                    step
                 }
                 b'E' => {
                     let mut fields = Fields::default();
@@ -348,18 +345,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 }
                 b'D' | b'N' | b'S' => {
                     self.pieces(len, |_| {}).await?;
-                    x.on(&Message { tag, body: Bytes::new() })?
+                    x.on(tag, &[])?
                 }
                 _ => return Err(WireError("a message larger than the limit").into()),
             };
             match step {
                 Step::Nothing => {}
-                Step::Row(body) => {
-                    if rows.takes(body.len(), true).await {
-                        rows.rows.push(if body.len() > SHARED { Bytes::copy_from_slice(&body) } else { body });
+                Step::Row => {
+                    if rows.takes(len) || rows.charges(len, small).await {
+                        let row = if len > SHARED {
+                            self.body(len).await?
+                        } else {
+                            self.rbuf.advance(wire::HEAD);
+                            self.rbuf.split_to(len).freeze()
+                        };
+                        rows.rows.push(row);
                     } else if settings.read_only && rows.past > DROPPED_MAX {
                         out.left = true;
                         break;
+                    } else {
+                        self.pieces(len, |_| {}).await?;
                     }
                 }
                 Step::Completed(tag) => out.tag = Some(tag),
