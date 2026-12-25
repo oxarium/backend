@@ -36,6 +36,7 @@ pub mod keys;
 pub mod limits;
 pub mod mail;
 pub mod member;
+pub mod moved;
 pub mod notices;
 pub mod pages;
 pub mod profile;

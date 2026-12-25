@@ -114,6 +114,13 @@ impl Macs {
         data_encoding::HEXLOWER.encode(&self.full_mac(b"kept_ban", &[&project, address.as_bytes()]))
     }
 
+    /// What a refresh token of another server is found by in `project` ([`super::moved`]), hex: a MAC of `known`, the
+    /// SHA-256 of a random one or the session that a signed one names. The first has 60 bits only, too few for a hash
+    /// that anybody can compute.
+    pub fn moved_token(&self, project: Uuid, known: &[u8]) -> String {
+        data_encoding::HEXLOWER.encode(&self.full_mac(b"moved_token", &[project.as_bytes(), known]))
+    }
+
     /// `payload.mac`, both base64url.
     fn seal(&self, purpose: &[u8], bound: &[u8], payload: &[u8]) -> String {
         let mut out = BASE64URL_NOPAD.encode(payload);

@@ -11,6 +11,8 @@
 #[path = "common/browser.rs"]
 mod browser;
 mod common;
+#[path = "common/moved.rs"]
+mod moved;
 #[path = "common/two_projects.rs"]
 mod two_projects;
 
@@ -21,7 +23,7 @@ use axum::body::Body;
 use browser::Browser;
 use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
-use oxarium_backend::crypto::Aad;
+use oxarium_backend::crypto::{Aad, sha256};
 use oxarium_backend::enduser::connect;
 use oxarium_backend::enduser::factors::Enrolment;
 use oxarium_backend::enduser::flow::{new_token, token_hash};
@@ -183,6 +185,38 @@ async fn sign_in_refresh_and_get_user_stay_within_their_round_trips() {
     assert_eq!(stack.scalar("SELECT count(*) FROM auth.consents").await, 1);
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.outbox WHERE type = 'user.created'").await, 1);
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.grants").await, 0, "no authorization code");
+    stack.teardown().await;
+}
+
+/// The first refresh of a session that came along from another server, with either kind of its tokens, costs what one
+/// of ours does.
+#[tokio::test]
+async fn a_session_that_came_along_opens_within_the_same_round_trips() {
+    let (stack, key, email) = site(&[]).await;
+    let state = stack.app.state.clone();
+    let project = "SELECT id FROM projects WHERE ref = $1";
+    let project: Uuid = sqlx::query_scalar(project).bind(&key).fetch_one(&stack.app.owner_db).await.unwrap();
+    let user = "SELECT id FROM auth.users WHERE email = $1";
+    let user: Uuid = sqlx::query_scalar(user).bind(&email).fetch_one(&mut stack.admin().await).await.unwrap();
+    stack.join(project, &[user]).await;
+    let (macs, signer) = (moved::macs(&stack).await, [7; 32]);
+    let openers = moved::openers(&stack, &macs, project);
+    let mut cost = [("random", NONE_YET), ("signed", NONE_YET)];
+    for n in 0..3 {
+        let (random, theirs) = (format!("abcdefgh234{n}"), Uuid::now_v7());
+        let kinds = [
+            (openers.random(&sha256(random.as_bytes()), None), random),
+            (openers.signed(theirs, &signer, 7).unwrap(), moved::signed(theirs, 7, &signer)),
+        ];
+        for ((_, cost), (opener, token)) in cost.iter_mut().zip(kinds) {
+            moved::session(&stack, project, &key, user, &opener, "NULL").await;
+            let before = state.wsdb.counts();
+            let (status, body) = refresh(&state, "203.0.113.7:40000", &key, &token).await;
+            *cost = fewest(*cost, before, state.wsdb.counts());
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+    assert_eq!(cost, [("random", (2, 1)), ("signed", (2, 1))], "first refresh (round trips, commits)");
     stack.teardown().await;
 }
 

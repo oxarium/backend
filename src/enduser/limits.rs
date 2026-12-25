@@ -73,8 +73,10 @@ pub struct Limits {
     /// `/authorize`, `/signin` page loads and form posts: 600 a minute per address.
     pub pages: Limiter<(Uuid, IpAddr)>,
     /// `/token` failures per address: 30 a minute, then `429` for a minute.
-    token_failures: Limiter<IpAddr>,
-    token_blocked: TtlCache<IpAddr, ()>,
+    token_failures: Failures,
+    /// Random refresh tokens of another server that open nothing (60 bits, [`super::moved`]): 5,000 in ten minutes per
+    /// address, then no other one is looked at for a minute. An app's server may send those of all its users.
+    moved_failures: Failures,
     /// Sign-ups per address: 100 an hour.
     pub signups: Limiter<IpAddr>,
     /// Anonymous sign-ins per address: 100 an hour.
@@ -95,6 +97,35 @@ pub struct Limits {
     trips: std::sync::Mutex<Trips>,
     /// Password checks in flight per (workspace, user key) on this replica.
     guesses: Arc<Mutex<HashMap<(Uuid, String), i64>>>,
+}
+
+/// The failures of each address: a number of them, then a minute in which it waits.
+struct Failures {
+    counted: Limiter<IpAddr>,
+    blocked: TtlCache<IpAddr, ()>,
+}
+
+impl Failures {
+    /// `most` at once, then one more every `period`.
+    fn new(most: u32, period: Duration) -> Self {
+        Self { counted: Limiter::new(most, period), blocked: TtlCache::new(Duration::from_secs(60), 100_000) }
+    }
+
+    fn blocked(&self, ip: IpAddr) -> bool {
+        self.blocked.get(&ip).is_some()
+    }
+
+    fn add(&self, ip: IpAddr) {
+        if self.counted.check(&ip).is_err() {
+            let epoch = self.blocked.epoch();
+            self.blocked.insert_if_epoch(epoch, ip, ());
+        }
+    }
+
+    fn prune(&self) {
+        self.counted.prune();
+        self.blocked.purge_expired();
+    }
 }
 
 /// A password check in flight ([`Limits::guess`]); it leaves when dropped,
@@ -166,8 +197,8 @@ impl Limits {
     pub fn new(rate: u32, mails_per_minute: u32, mails_per_day: u32) -> Self {
         Self {
             pages: Limiter::new(600, Duration::from_millis(100)),
-            token_failures: Limiter::new(30, Duration::from_secs(2)),
-            token_blocked: TtlCache::new(Duration::from_secs(60), 100_000),
+            token_failures: Failures::new(30, Duration::from_secs(2)),
+            moved_failures: Failures::new(5_000, Duration::from_millis(120)),
             signups: Limiter::new(100, Duration::from_secs(36)),
             anonymous: Limiter::new(100, Duration::from_secs(36)),
             workspace: per(rate, Duration::from_secs(1)),
@@ -252,15 +283,22 @@ impl Limits {
 
     /// Whether the address is cooling off after too many `/token` failures.
     pub fn token_blocked(&self, ip: IpAddr) -> bool {
-        self.token_blocked.get(&ip).is_some()
+        self.token_failures.blocked(ip)
     }
 
     /// Counts a `/token` failure of the address.
     pub fn token_failed(&self, ip: IpAddr) {
-        if self.token_failures.check(&ip).is_err() {
-            let epoch = self.token_blocked.epoch();
-            self.token_blocked.insert_if_epoch(epoch, ip, ());
-        }
+        self.token_failures.add(ip);
+    }
+
+    /// Whether the address waits after too many random tokens of another server that opened nothing.
+    pub fn moved_blocked(&self, ip: IpAddr) -> bool {
+        self.moved_failures.blocked(ip)
+    }
+
+    /// Counts a random refresh token of another server that opened nothing.
+    pub fn moved_failed(&self, ip: IpAddr) {
+        self.moved_failures.add(ip);
     }
 
     pub fn prune(&self) {
@@ -268,7 +306,7 @@ impl Limits {
         self.trips.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, (h, _)| *h == hour);
         self.pages.prune();
         self.token_failures.prune();
-        self.token_blocked.purge_expired();
+        self.moved_failures.prune();
         self.signups.prune();
         self.anonymous.prune();
         for limiter in [&self.workspace, &self.api_host, &self.mail_minute, &self.mail_day].into_iter().flatten() {
@@ -331,6 +369,19 @@ mod tests {
         assert!(!limits.token_blocked(ip));
         limits.token_failed(ip);
         assert!(limits.token_blocked(ip));
+    }
+
+    #[test]
+    fn tokens_of_another_server_have_a_number_of_their_own() {
+        let limits = Limits::default();
+        let ip: IpAddr = "192.0.2.7".parse().unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        let tried = (1..6_000).find(|_| {
+            limits.moved_failed(ip);
+            limits.moved_blocked(ip)
+        });
+        // One comes back every 120 ms while this runs.
+        assert!(tried.is_some_and(|n| (5_001..5_900).contains(&n)), "{tried:?}");
+        assert!(!limits.token_blocked(ip) && !limits.moved_blocked(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     }
 
     #[test]

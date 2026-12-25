@@ -1824,14 +1824,38 @@ pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, env: Option<&str>) 
 
 /// The query of [`lock_refresh`].
 static REFRESH_LOCK: LazyLock<String> = LazyLock::new(|| {
+    let presented = "t.token_hash = decode($1, 'hex') AND ($2::text IS NULL OR t.env = $2::text)";
+    locked_refresh(&Presented::select(), presented)
+});
+
+/// The query that locks the refresh token `t` with `condition`, its user and its session, and reads `columns`.
+fn locked_refresh(columns: &str, condition: &str) -> String {
     format!(
-        "SELECT {presented} FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
+        "SELECT {columns} FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id {account} \
-          WHERE t.token_hash = decode($1, 'hex') AND ($2::text IS NULL OR t.env = $2::text) \
-            FOR KEY SHARE OF u FOR NO KEY UPDATE OF s FOR UPDATE OF t",
-        presented = Presented::select(),
+          WHERE {condition} FOR KEY SHARE OF u FOR NO KEY UPDATE OF s FOR UPDATE OF t",
         account = account_of("t.project_id"),
     )
+}
+
+crate::columns! {
+    /// [`Presented`], of a token that another server gave out.
+    pub struct PresentedMoved() {
+        pub kept: Json<super::moved::Kept> = "t.moved",
+        pub presented: Presented = Presented::select(),
+    }
+}
+
+/// [`lock_refresh`] of the token of another server that `mac` finds ([`super::moved`]), or of the one after it.
+pub async fn lock_moved(conn: &mut Conn, mac: &str) -> DbResult<Option<PresentedMoved>> {
+    let lock = statement(&MOVED_LOCK, params![mac]);
+    first(conn.run(&[statement("BEGIN", Vec::new()), lock]).await?.pop())
+}
+
+/// The query of [`lock_moved`].
+static MOVED_LOCK: LazyLock<String> = LazyLock::new(|| {
+    let presented = "(t.token_hash = decode($1, 'hex') OR t.parent_hash = decode($1, 'hex')) AND t.moved IS NOT NULL";
+    locked_refresh(&PresentedMoved::select(), presented)
 });
 
 /// Ends the family `family` (SQL of its id) and returns its session.
@@ -1870,11 +1894,12 @@ pub async fn rotate(
     .map(|_| ())
 }
 
-/// A refreshed session slides its 30 days forward.
+/// A refreshed session slides its 30 days forward, but not past its own end.
 static SESSION_SLIDE: LazyLock<String> = LazyLock::new(|| {
     let days = super::flow::SSO_MAX_AGE / 86_400;
     format!(
-        "UPDATE auth_private.sessions SET last_seen_at = now(), expires_at = now() + interval '{days} days' \
+        "UPDATE auth_private.sessions \
+            SET last_seen_at = now(), expires_at = least(now() + interval '{days} days', not_after) \
           WHERE id = $1"
     )
 });

@@ -369,8 +369,9 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// metadata every account read asks `auth_0008`'s column; since the admin
 /// calls every way in asks `auth_0009`'s `deleted_at`; since rule 8 is
 /// enforced, a write waits for `auth_0010`'s writers; joining and leaving
-/// move the factors of `auth_0011`.
-pub const LATEST: &str = FACTORS;
+/// move the factors of `auth_0011`; a refresh token of another server is
+/// looked for in `auth_0012`'s columns.
+pub const LATEST: &str = MOVED;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -910,6 +911,26 @@ RESET ROLE;
 
 /// Name of [`FACTORS_SQL`].
 pub const FACTORS: &str = "auth_0011_factors";
+
+/// Sessions that came along from another server ([`super::moved`]), only
+/// additions. Such a session's first refresh token is that server's:
+/// `token_hash` is the MAC that finds it, `parent_hash` that of the one
+/// before it, and `moved` (null: a token of ours) keeps what else tells
+/// whether it is right.
+pub const MOVED_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth_private.refresh_tokens
+    ADD COLUMN IF NOT EXISTS parent_hash bytea,
+    ADD COLUMN IF NOT EXISTS moved       jsonb;
+CREATE INDEX IF NOT EXISTS refresh_tokens_parent_idx
+    ON auth_private.refresh_tokens (parent_hash) WHERE parent_hash IS NOT NULL;
+
+RESET ROLE;
+"#;
+
+/// Name of [`MOVED_SQL`].
+pub const MOVED: &str = "auth_0012_moved_sessions";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).

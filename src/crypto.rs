@@ -309,6 +309,12 @@ pub enum Aad<'a> {
         workspace_id: Uuid,
         factor_id: Uuid,
     },
+    /// The key with which another server signed the refresh tokens of a session that came along from there; kept with
+    /// the first of these tokens that is used here.
+    MovedSession {
+        workspace_id: Uuid,
+        token_id: Uuid,
+    },
     /// An import's Supabase connection (JSON), kept until the import ends.
     ImportSource {
         import_id: Uuid,
@@ -451,6 +457,12 @@ impl Aad<'_> {
                 out.extend_from_slice(workspace_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(factor_id.as_bytes());
+            }
+            Self::MovedSession { workspace_id, token_id } => {
+                out.extend_from_slice(b"moved-session/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(token_id.as_bytes());
             }
             Self::ImportSource { import_id } => {
                 out.extend_from_slice(b"import-source/v1/");

@@ -26,13 +26,15 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::crypto::{Aad, looks_like_secret_key, sha256};
+use crate::domain::EnvironmentKind;
 use crate::enduser::flow::{is_token, new_token};
 use crate::enduser::keys::{KeySet, claims_valid};
+use crate::enduser::moved::Theirs;
 use crate::enduser::profile::{Factor, Fields, Metadata, Method};
 use crate::enduser::runtime::NotBefore;
 use crate::enduser::store::{self, Granted, NewRefresh, Redeemed};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{browser_key, connect};
+use crate::enduser::{browser_key, connect, limit_tripped};
 use crate::error::AppError;
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
@@ -508,7 +510,8 @@ fn success(answer: Value) -> Response {
 /// `code_verifier` count as failures of the address ([`authenticate`],
 /// [`redeem`]); a refresh token that is unknown, expired, ended or reused
 /// does not: nobody guesses 256 bits, and an app's server sends the tokens
-/// of all its users from one address (auth.md "Limits").
+/// of all its users from one address (auth.md "Limits"). One of another
+/// server has fewer: these have a number of their own ([`theirs`]).
 pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let started = Instant::now();
     match token_inner(&state, &ctx, &body).await {
@@ -640,6 +643,22 @@ async fn issue(
     Ok(mint(&keys, ctx, granted, redeemed.nonce.as_deref(), refresh.as_deref())?)
 }
 
+/// A token that is not one of ours: the project's users brought it from
+/// the server where the app was before, to production.
+async fn theirs(state: &AppState, ctx: &Ctx, caller: &Caller, token: &str) -> Result<Theirs, OAuthError> {
+    if ctx.api_env() != Some(EnvironmentKind::Production) {
+        return Err(OAuthError::invalid_grant());
+    }
+    let (workspace, project) = (ctx.tenant.workspace_id, caller.client.row.project_id);
+    let theirs = Theirs::read(state, workspace, project, token).await?.ok_or_else(OAuthError::invalid_grant)?;
+    if theirs.may_be_guessed() && ctx.server_key.is_none() && state.enduser.limits.moved_blocked(ctx.ip) {
+        limit_tripped(state, workspace, "moved_tokens");
+        // No `429`: at that one supabase-js forgets the session.
+        return Err(OAuthError::unavailable());
+    }
+    Ok(theirs)
+}
+
 /// The refresh grant: the new tokens, and what they were made from. Two
 /// round trips and one commit (auth.md "Cost per operation"): the token is
 /// locked and read, then the rotation is written.
@@ -649,13 +668,18 @@ pub(crate) async fn refresh(
     caller: &Caller,
     token: &str,
 ) -> Result<(Value, Granted), OAuthError> {
-    if !is_token(token) {
-        return Err(OAuthError::invalid_grant());
-    }
+    let theirs = if is_token(token) { None } else { Some(theirs(state, ctx, caller, token).await?) };
     let keys = ctx.keys(state).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(presented) = store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env()).await? else {
+    let presented = match &theirs {
+        None => store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env()).await?,
+        Some(theirs) => theirs.lock(state, &mut conn).await?,
+    };
+    let Some(presented) = presented else {
         conn.rollback().await?;
+        if theirs.is_some_and(|theirs| theirs.may_be_guessed()) && ctx.server_key.is_none() {
+            state.enduser.limits.moved_failed(ctx.ip);
+        }
         return Err(OAuthError::invalid_grant());
     };
     let g = &presented.granted;

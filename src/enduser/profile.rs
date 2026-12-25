@@ -483,15 +483,15 @@ impl WayIn {
         methods
     }
 
-    /// The provider that opened the session, [`EMAIL`] for an address. None for a guest, and for an app's login that
-    /// was not kept: it is one of the account's own, most likely.
+    /// The provider that opened the session, [`EMAIL`] for an address. None for a guest, for a session that came along
+    /// from another server, and for an app's login that was not kept: it is one of the account's own, most likely.
     fn provider(&self) -> Option<&str> {
         let came_by = |way: &str| self.amr().any(|method| method == way);
         match self.methods.0.iter().find_map(|kept| kept.provider.as_deref()) {
             Some(provider) => Some(provider),
             // From before sessions kept it, when most were Google's.
             None if came_by("fed") => Some("google"),
-            None if came_by("oauth") || came_by("anonymous") => None,
+            None if ["oauth", "anonymous", "import"].into_iter().any(came_by) => None,
             None => Some(EMAIL),
         }
     }
@@ -703,6 +703,7 @@ mod tests {
         assert_eq!((&user["identities"], &user["user_metadata"]), (&json!([]), &json!({})));
         assert_eq!((&user["email"], &user["phone"], &user["is_anonymous"]), (&json!(""), &json!(""), &json!(true)));
         assert_eq!((&user["app_metadata"], way("anonymous", 5).provider()), (&json!({}), None));
+        assert_eq!(way("import", 5).provider(), None);
         assert!(user.get("email_confirmed_at").is_none() && user.get("confirmed_at").is_none(), "{user}");
     }
 
