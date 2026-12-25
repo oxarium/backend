@@ -7,7 +7,7 @@
 //! `Authorization`. A browser's call is refused before anything is read,
 //! and the routes send no CORS headers.
 //!
-//! The user is the one of `getUser` ([`store::gotrue_user_json`]): it tells
+//! The user is the one of `getUser` ([`crate::enduser::profile`]): it tells
 //! nothing of the account's person, who they are or that the workspace
 //! banned them (rule 6).
 
@@ -22,18 +22,20 @@ use axum::routing::{MethodRouter, any, get};
 use axum::{Extension, Router};
 use http::header::AUTHORIZATION;
 use http::{HeaderValue, Method, StatusCode};
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{BODY_MAX, Error};
 use crate::crypto::looks_like_secret_key;
+use crate::enduser::profile::{Profile, User};
 use crate::enduser::users::{ACCOUNT_ID, consented};
 use crate::enduser::web::{Ctx, pairs};
 use crate::enduser::{browser_key, connect, store, token};
 use crate::params;
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
-use crate::wsdb::statement;
+use crate::wsdb::{epoch, statement};
 
 pub mod audit;
 pub(crate) mod write;
@@ -177,12 +179,28 @@ const ADMIN_FIELDS: &str = "jsonb_strip_nulls(jsonb_build_object('banned_until',
                                                                'invited_at', c.invited_at, \
                                                                'deleted_at', c.deleted_at))";
 
-/// The user object of an admin answer: `getUser`'s with [`ADMIN_FIELDS`].
-fn admin_user_json() -> String {
-    format!("({} || {ADMIN_FIELDS})", store::gotrue_user_json("$1::uuid", "false"))
+crate::columns! {
+    /// The account `c` of `u` in the project `$1`, as the admin calls answer it.
+    pub(crate) struct Account() {
+        profile: Profile = Profile::select("$1::uuid", "false"),
+        banned_until: Option<OffsetDateTime> = epoch("c.banned_until"),
+        deleted_at: Option<OffsetDateTime> = epoch("c.deleted_at"),
+    }
 }
 
-/// [`admin_user_json`] of a `listUsers` page: `identities` is `null`, as
+impl Account {
+    /// `getUser`'s user, as no session sees it, with what only an admin reads: the project's ban (never the
+    /// person's), our last invite and a soft delete.
+    fn user(&self) -> User<'_> {
+        let mut user = self.profile.user(None);
+        user.invited_at = self.profile.invited_at;
+        user.banned_until = self.banned_until;
+        user.deleted_at = self.deleted_at;
+        user
+    }
+}
+
+/// [`Account::user`] of a `listUsers` page: `identities` is `null`, as
 /// GoTrue's.
 fn listed_user_json() -> String {
     format!("({} || {ADMIN_FIELDS})", store::gotrue_listed_user_json("$1::uuid", "false"))
@@ -190,9 +208,9 @@ fn listed_user_json() -> String {
 
 static USER_BY_ID: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {user} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
+        "SELECT {account} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {consented}",
-        user = admin_user_json(),
+        account = Account::select(),
         consented = consented("c"),
     )
 });
@@ -215,13 +233,13 @@ async fn get_user_by_id(
         let id = Uuid::try_parse(&id)
             .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let found: Option<Box<serde_json::value::RawValue>> = conn.query_opt(&USER_BY_ID, params![project, id]).await?;
+        let found: Option<Account> = conn.row(&USER_BY_ID, params![project, id]).await?;
         let found = found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))?;
         audit::read(&state, &key, 1);
         Ok::<_, Error>(found)
     };
     match result.await {
-        Ok(user) => super::answer_raw(StatusCode::OK, user),
+        Ok(account) => super::answer(StatusCode::OK, &account.user()),
         Err(err) => err.into_response(),
     }
 }

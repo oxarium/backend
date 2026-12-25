@@ -12,7 +12,10 @@
 //! - **Rows are JSON.** A query selects one `jsonb` column per row
 //!   (`to_jsonb(t)`, `jsonb_build_object(…)`) and [`Conn::query`] decodes it
 //!   with serde: timestamps are RFC 3339 whatever the session's `DateStyle`,
-//!   `bigint` stays exact, and no value is parsed by hand.
+//!   `bigint` stays exact, and no value is parsed by hand. The statements of
+//!   every sign-in, refresh and `getUser` ask for plain columns instead
+//!   ([`columns!`]): building the JSON of one user costs Postgres several
+//!   times what finding it does.
 //! - **Bounded connections.** At most `per_workspace` connections to one
 //!   Workspace DB and `total` overall; idle ones are reused, and closed
 //!   after [`IDLE_FOR`] by [`WsDb::prune`] or to make room for another
@@ -28,6 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::net::TcpStream;
@@ -511,6 +515,166 @@ pub fn affected(result: &StatementResult) -> u64 {
     result.command_tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
+/// A row of plain columns, read from the left in the order of the select list ([`columns!`]).
+pub struct Row {
+    columns: std::vec::IntoIter<Option<String>>,
+    read: usize,
+}
+
+impl Row {
+    fn new(columns: Vec<Option<String>>) -> Self {
+        Self { columns: columns.into_iter(), read: 0 }
+    }
+
+    pub fn get<T: FromRow>(&mut self) -> DbResult<T> {
+        T::from_row(self)
+    }
+
+    /// The whole row as one `T`: a column that nothing read is an error too.
+    fn all<T: FromRow>(mut self) -> DbResult<T> {
+        let value = self.get()?;
+        match self.columns.len() {
+            0 => Ok(value),
+            more => Err(DbError::Decode(format!("{more} columns too many"))),
+        }
+    }
+
+    fn column(&mut self) -> DbResult<Option<String>> {
+        self.read += 1;
+        self.columns.next().ok_or_else(|| DbError::Decode(format!("no column {}", self.read)))
+    }
+}
+
+/// What the next columns of a row hold: one of them ([`FromColumn`]), or one for each field ([`columns!`]).
+pub trait FromRow: Sized {
+    fn from_row(row: &mut Row) -> DbResult<Self>;
+}
+
+/// A value of one column, from its text; `None`: it is not one.
+pub trait FromColumn: Sized {
+    fn from_column(text: Option<String>) -> Option<Self>;
+}
+
+impl<T: FromColumn> FromRow for T {
+    fn from_row(row: &mut Row) -> DbResult<Self> {
+        let text = row.column()?;
+        T::from_column(text).ok_or_else(|| DbError::Decode(format!("column {}", row.read)))
+    }
+}
+
+impl<T: FromColumn> FromColumn for Option<T> {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        match text {
+            Some(text) => T::from_column(Some(text)).map(Some),
+            None => Some(None),
+        }
+    }
+}
+
+impl FromColumn for String {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        text
+    }
+}
+
+impl FromColumn for bool {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        match text?.as_str() {
+            "t" => Some(true),
+            "f" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+impl FromColumn for Uuid {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        Uuid::try_parse(&text?).ok()
+    }
+}
+
+impl FromColumn for f64 {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        text?.parse().ok()
+    }
+}
+
+impl FromColumn for Box<RawValue> {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        RawValue::from_string(text?).ok()
+    }
+}
+
+/// A `json` or `jsonb` column, decoded.
+pub struct Json<T>(pub T);
+
+impl<T: DeserializeOwned> FromColumn for Json<T> {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        serde_json::from_str(&text?).ok().map(Json)
+    }
+}
+
+/// The column for the time `sql` ([`OffsetDateTime`] reads it): its seconds since 1970, because the
+/// text of a `timestamptz` follows the session's `DateStyle` and `TimeZone`, which a workspace may set.
+pub fn epoch(sql: &str) -> String {
+    format!("extract(epoch FROM {sql})")
+}
+
+/// `infinity` (a ban without an end) as a time that every client can read: 9999-12-31T23:59:59Z.
+const NEVER_S: i64 = 253_402_300_799;
+
+impl FromColumn for OffsetDateTime {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        let text = text?;
+        if text == "Infinity" {
+            return OffsetDateTime::from_unix_timestamp(NEVER_S).ok();
+        }
+        let (sign, text) = text.strip_prefix('-').map_or((1, text.as_str()), |text| (-1, text));
+        let (seconds, fraction) = text.split_once('.').unwrap_or((text, "0"));
+        let digits =
+            |text: &str| if text.bytes().all(|b| b.is_ascii_digit()) { text.parse::<i64>().ok() } else { None };
+        let nanos = digits(fraction)? * 10_i64.pow(9_u32.checked_sub(u32::try_from(fraction.len()).ok()?)?);
+        let nanos = i128::from(digits(seconds)?) * 1_000_000_000 + i128::from(nanos);
+        OffsetDateTime::from_unix_timestamp_nanos(sign * nanos).ok()
+    }
+}
+
+/// The first row of a statement that answers columns, if it has one.
+pub fn first<T: FromRow>(result: Option<StatementResult>) -> DbResult<Option<T>> {
+    result.and_then(|result| result.rows.into_iter().next()).map(|columns| Row::new(columns).all()).transpose()
+}
+
+/// A struct read from the columns of a row. Each field stands beside the SQL it comes from, an
+/// expression or, for a struct of this kind, its `select(…)`; the select list and the reading are
+/// made from that one list, so that they cannot differ.
+#[macro_export]
+macro_rules! columns {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident($($arg:ident: $arg_type:ty),*) {
+            $($(#[$field_meta:meta])* $field_vis:vis $field:ident: $type:ty = $sql:expr,)*
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $($(#[$field_meta])* $field_vis $field: $type,)*
+        }
+
+        impl $name {
+            /// Its part of a select list.
+            $vis fn select($($arg: $arg_type),*) -> String {
+                [$(String::from($sql)),*].join(", ")
+            }
+        }
+
+        impl $crate::wsdb::FromRow for $name {
+            fn from_row(row: &mut $crate::wsdb::Row) -> $crate::wsdb::DbResult<Self> {
+                Ok(Self { $($field: row.get()?,)* })
+            }
+        }
+    };
+}
+
 impl Conn {
     /// The Workspace DB this connection belongs to.
     pub fn db_ref(&self) -> &str {
@@ -571,6 +735,11 @@ impl Conn {
 
     pub async fn query_one<T: DeserializeOwned>(&mut self, sql: &str, params: Vec<Option<String>>) -> DbResult<T> {
         self.query_opt(sql, params).await?.ok_or_else(|| DbError::Decode("no row".into()))
+    }
+
+    /// The first row of a query that answers columns ([`columns!`]).
+    pub async fn row<T: FromRow>(&mut self, sql: &str, params: Vec<Option<String>>) -> DbResult<Option<T>> {
+        first(Some(self.single(sql, params).await?))
     }
 
     pub async fn execute(&mut self, sql: &str, params: Vec<Option<String>>) -> DbResult<u64> {
@@ -663,5 +832,62 @@ mod tests {
         assert_eq!(decoded[0].at.unix_timestamp(), 1_797_122_400);
         assert_eq!(affected(&result), 3);
         assert!(rows::<Row>(&StatementResult { rows: vec![vec![None]], ..StatementResult::default() }).is_err());
+    }
+
+    crate::columns! {
+        struct Home(of: &str) {
+            city: Option<String> = format!("{of}.city"),
+            since: OffsetDateTime = epoch(&format!("{of}.since")),
+        }
+    }
+    crate::columns! {
+        struct Person() {
+            id: Uuid = "p.id",
+            there: bool = "p.there",
+            home: Home = Home::select("h"),
+            tags: Json<Vec<String>> = "p.tags",
+        }
+    }
+
+    #[test]
+    fn a_row_of_columns_is_read_in_the_order_it_was_asked_for() {
+        assert_eq!(Person::select(), "p.id, p.there, h.city, extract(epoch FROM h.since), p.tags");
+        let row = |columns: &[Option<&str>]| {
+            let rows = vec![columns.iter().map(|column| column.map(str::to_owned)).collect()];
+            first::<Person>(Some(StatementResult { rows, ..StatementResult::default() }))
+        };
+        let id = "0198c0de-0000-7000-8000-000000000001";
+        let whole = [Some(id), Some("t"), None, Some("1797122400.123456"), Some(r#"["a", "b"]"#)];
+        let person = row(&whole).unwrap_or_default().expect("a person");
+        assert_eq!((person.id.to_string().as_str(), person.there, person.home.city), (id, true, None));
+        assert_eq!(person.home.since.unix_timestamp_nanos(), 1_797_122_400_123_456_000);
+        assert_eq!(person.tags.0, ["a", "b"]);
+
+        assert!(first::<Person>(Some(StatementResult::default())).is_ok_and(|none| none.is_none()));
+        assert!(first::<Person>(None).is_ok_and(|none| none.is_none()));
+        for (at, wrong) in [(0, None), (0, Some("no id")), (1, Some("true")), (3, None), (4, Some("[1]"))] {
+            let mut columns = whole;
+            columns[at] = wrong;
+            assert!(row(&columns).is_err(), "column {at}: {wrong:?}");
+        }
+        assert!(row(&whole[..4]).is_err(), "a column is missing");
+        assert!(row(&[&whole[..], &[None]].concat()).is_err(), "a column too many");
+    }
+
+    #[test]
+    fn a_time_is_read_from_its_seconds() {
+        let read = |text: &str| OffsetDateTime::from_column(Some(text.to_owned()));
+        let nanos = |text: &str| read(text).map(OffsetDateTime::unix_timestamp_nanos);
+        assert_eq!(nanos("0"), Some(0));
+        assert_eq!(nanos("1797122400.000001"), Some(1_797_122_400_000_001_000));
+        assert_eq!(nanos("1797122400.5"), Some(1_797_122_400_500_000_000));
+        assert_eq!(nanos("-1.500000"), Some(-1_500_000_000));
+        let forever = read("Infinity").and_then(|at| at.format(&Rfc3339).ok());
+        assert_eq!(forever.as_deref(), Some("9999-12-31T23:59:59Z"));
+        for wrong in ["", "-Infinity", "NaN", "2026-12-25", "1.0000000001", "--1", "1.-5", "+1.+5", "99999999999999999"]
+        {
+            assert_eq!(nanos(wrong), None, "{wrong:?}");
+        }
+        assert!(OffsetDateTime::from_column(None).is_none());
     }
 }

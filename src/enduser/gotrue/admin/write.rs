@@ -18,12 +18,12 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::signup::{Refused, refused_answer};
-use super::super::{Error, LinkFlow, answer, answer_raw, body, env_of, project_sign_out_sql, query, redirect_of};
+use super::super::{Error, LinkFlow, answer, body, env_of, project_sign_out_sql, query, redirect_of};
 use super::AdminKey;
 use super::audit;
-use super::{USER_BY_ID, admin_user_json, project_of};
+use super::{Account, USER_BY_ID, project_of};
 use crate::crypto::{random_array, sha256};
-use crate::db::pgwire::Statement;
+use crate::db::pgwire::{Statement, StatementResult};
 use crate::enduser::ended::Ended;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
@@ -35,7 +35,7 @@ use crate::enduser::{connect, member, notices, signin, token};
 use crate::params;
 use crate::password;
 use crate::state::AppState;
-use crate::wsdb::{rows, statement};
+use crate::wsdb::{first, statement};
 
 /// `app_metadata` past this is refused (docs/auth-parity.md section 4).
 const APP_METADATA_MAX_BYTES: usize = 1024;
@@ -223,17 +223,12 @@ pub(super) async fn create_user(
     raw_body: Bytes,
 ) -> Response {
     match create(&state, &ctx, &key, &raw_body).await {
-        Ok(user) => answer_raw(StatusCode::OK, user),
+        Ok(account) => answer(StatusCode::OK, &account.user()),
         Err(refused) => refused_answer(refused),
     }
 }
 
-async fn create(
-    state: &AppState,
-    ctx: &Ctx,
-    key: &AdminKey,
-    raw_body: &[u8],
-) -> Result<Box<serde_json::value::RawValue>, Refused> {
+async fn create(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) -> Result<Account, Refused> {
     let project = project_of(ctx)?;
     let b: UserBody = body(raw_body)?;
     refused_fields(&b)?;
@@ -301,8 +296,7 @@ async fn create(
         return Err(if taken.email { email_exists() } else { unprocessable("validation_failed", "id is taken") }.into());
     };
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
-    let user: Option<Box<serde_json::value::RawValue>> = conn.query_opt(&USER_BY_ID, params![project, made.id]).await?;
-    Ok(user.ok_or_else(Error::unavailable)?)
+    Ok(conn.row(&USER_BY_ID, params![project, made.id]).await?.ok_or_else(Error::unavailable)?)
 }
 
 /// The codes and links of this project's API that wait for an address
@@ -396,18 +390,12 @@ pub(super) async fn update_user(
     raw_body: Bytes,
 ) -> Response {
     match update(&state, &ctx, &key, &id, &raw_body).await {
-        Ok(user) => answer_raw(StatusCode::OK, user),
+        Ok(account) => answer(StatusCode::OK, &account.user()),
         Err(refused) => refused_answer(refused),
     }
 }
 
-async fn update(
-    state: &AppState,
-    ctx: &Ctx,
-    key: &AdminKey,
-    id: &str,
-    raw_body: &[u8],
-) -> Result<Box<serde_json::value::RawValue>, Refused> {
+async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body: &[u8]) -> Result<Account, Refused> {
     let project = project_of(ctx)?;
     let id = Uuid::try_parse(id)
         .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
@@ -520,10 +508,10 @@ async fn update(
     let sign_out = project_sign_out_sql();
     let event = events_sql("user.updated", "c.project_id = $1 AND c.user_id = $2 AND c.updated_at = now()", false);
     let answer = format!(
-        "SELECT {user} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {no_session} \
-          WHERE c.project_id = $1 AND c.user_id = $2",
-        user = admin_user_json(),
-        no_session = super::NO_SESSION,
+        "SELECT {account} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND c.user_id = $2 AND {consented}",
+        account = Account::select(),
+        consented = consented("c"),
     );
     let nil = Uuid::nil();
     let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
@@ -532,7 +520,7 @@ async fn update(
     // account is read again and the writes go once more.
     let mut current = current;
     let mut again = true;
-    let (user, old, ended) = loop {
+    let (account, old, ended) = loop {
         // A new address: the account leaves its person first (rule 1), in
         // the transaction of the change: an error after it writes nothing,
         // and the account keeps its person.
@@ -578,7 +566,7 @@ async fn update(
         statements.push(statement(&event, params![project, holder]));
         statements.push(audit::event(project, holder, "auth.user_updated", &told));
         statements.push(statement(&answer, params![project, holder]));
-        let results = match conn.run(&statements).await {
+        let mut results = match conn.run(&statements).await {
             Ok(results) => results,
             Err(err) => {
                 if open {
@@ -590,16 +578,11 @@ async fn update(
                 return Err(err.into());
             }
         };
-        let user = results
-            .last()
-            .map(rows::<Box<serde_json::value::RawValue>>)
-            .transpose()?
-            .and_then(|r| r.into_iter().next());
-        if let Some(user) = user {
+        if let Some(account) = first(results.pop())? {
             if open {
                 conn.commit().await?;
             }
-            break (user, old, Ended::of(sign_out_at.and_then(|i| results.get(i)))?);
+            break (account, old, Ended::of(sign_out_at.and_then(|i| results.get(i)))?);
         }
         if open {
             conn.rollback().await?;
@@ -626,7 +609,7 @@ async fn update(
     } else if let Some(to) = old.filter(|_| hash.is_some()).filter(|to| first_today(to)) {
         notices::password_changed(state, &ctx.tenant, ctx.lang(None), to);
     }
-    Ok(user)
+    Ok(account)
 }
 
 #[derive(Deserialize, Default)]
@@ -803,7 +786,7 @@ pub(super) async fn invite_user(
     raw_body: Bytes,
 ) -> Response {
     match invite(&state, &ctx, &key, raw.as_deref(), &raw_body).await {
-        Ok(user) => answer_raw(StatusCode::OK, user),
+        Ok(account) => answer(StatusCode::OK, &account.user()),
         Err(refused) => refused_answer(refused),
     }
 }
@@ -814,7 +797,7 @@ async fn invite(
     key: &AdminKey,
     raw: Option<&str>,
     raw_body: &[u8],
-) -> Result<Box<serde_json::value::RawValue>, Refused> {
+) -> Result<Account, Refused> {
     let b: InviteBody = body(raw_body)?;
     let email = match b.email.as_deref().filter(|e| !e.is_empty()) {
         None => return Err(bad("Missing email address").into()),
@@ -833,7 +816,7 @@ async fn invite(
     let limited =
         || Error::new(StatusCode::TOO_MANY_REQUESTS, "over_email_send_rate_limit", "Email rate limit exceeded");
     match invite_account(state, ctx, Who::Key(&told), &invite, &USER_BY_ID).await {
-        Ok(invited) => Ok(invited.answer.ok_or_else(Error::unavailable)?),
+        Ok(invited) => Ok(first(invited.answer)?.ok_or_else(Error::unavailable)?),
         Err(InviteFailure::Confirmed) => Err(email_exists().into()),
         Err(InviteFailure::Limited) => Err(limited().into()),
         Err(InviteFailure::Mail) => Err(Error::unavailable().into()),
@@ -871,11 +854,11 @@ pub(crate) struct Invite<'a> {
 }
 
 /// What [`invite_account`] did: the account's id, whether it is new, and
-/// the answer the caller's SQL read of it.
+/// what the caller's SQL answered ([`first`] reads it).
 pub(crate) struct InvitedAccount {
     pub id: Uuid,
     pub new: bool,
-    pub answer: Option<Box<serde_json::value::RawValue>>,
+    pub answer: Option<StatementResult>,
 }
 
 /// Why [`invite_account`] did nothing.
@@ -1002,9 +985,7 @@ pub(crate) async fn invite_account(
         statements.push(audit::event_of_account(project, id, "auth.user_invited", told));
     }
     statements.push(statement(answer, params![project, id]));
-    let results = conn.run(&statements).await?;
-    let answer =
-        results.last().map(rows::<Box<serde_json::value::RawValue>>).transpose()?.and_then(|r| r.into_iter().next());
+    let answer = conn.run(&statements).await?.pop();
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
     Ok(InvitedAccount { id, new, answer })
 }
@@ -1215,7 +1196,7 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
                    WHERE c.project_id = $1 AND coalesce(c.subject, c.user_id) = $2 AND $4::boolean";
     let merge = kind == "signup" && existing.is_some() && metadata.as_object().is_some_and(|m| !m.is_empty());
     store::create_generated_code(&mut conn, &new_code).await?;
-    let results = conn
+    let mut results = conn
         .run(&[
             statement(invited, params![project, id, kind == "invite"]),
             statement(merged, params![project, id, metadata, merge]),
@@ -1224,8 +1205,8 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
         ])
         .await?;
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
-    let mut user =
-        results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next()).ok_or_else(not_found)?;
+    let account: Account = first(results.pop())?.ok_or_else(not_found)?;
+    let mut user = account.user().value()?;
     let prefix = ctx.api.as_ref().map_or("", |api| api.prefix.as_str());
     let action_link = format!(
         "{}{prefix}/auth/v1/verify?token={link_token}&type={verification}&redirect_to={}",

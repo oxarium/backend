@@ -23,6 +23,7 @@ use crate::service::projects::project_access;
 use crate::service::users::{ListQuery, open};
 use crate::state::AppState;
 use crate::validation::{Page, TimePageRequest, Validator};
+use crate::wsdb::{Json, first};
 
 const SEARCH_MAX: usize = 100;
 
@@ -163,10 +164,10 @@ pub async fn create(
             Err(InviteFailure::Mail) => return Err(AppError::overloaded()),
             Err(InviteFailure::App(err)) => return Err(err),
         };
-        let body = invited.answer.map(|a| a.get().to_owned()).ok_or_else(|| AppError::internal("no account"))?;
+        let Json(body) = first(invited.answer)?.ok_or_else(|| AppError::internal("no account"))?;
         audit(state, caller, &project, "auth.user_invited", invited.id, json!({ "fields": fields })).await;
         let status = if invited.new { http::StatusCode::CREATED } else { http::StatusCode::OK };
-        return Ok((status, serde_json::from_str(&body).map_err(AppError::internal)?));
+        return Ok((status, body));
     }
     let hash = match &password {
         None => None,

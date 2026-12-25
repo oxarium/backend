@@ -2850,8 +2850,7 @@ async fn a_named_statement_follows_a_migration() {
     .await
     .unwrap();
     let user = oxarium_backend::enduser::store::gotrue_user(&mut conn, sub, session, site.a_id, false).await;
-    let user: Value = serde_json::from_str(user.unwrap().unwrap().user.get()).unwrap();
-    assert_eq!(user["email"], json!(EMAIL));
+    assert_eq!(user.unwrap().unwrap().user().value().unwrap()["email"], json!(EMAIL));
     let rows = conn.run(std::slice::from_ref(&shape)).await.unwrap().remove(0).rows;
     assert_eq!(rows, vec![vec![Some("2".to_owned()), Some("3".to_owned())]], "the view's new shape");
     assert!(conn.statements().0 > parses, "the changed shape was parsed again");
