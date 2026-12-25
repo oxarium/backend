@@ -91,6 +91,7 @@ pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
         signups: if state.config.console.open_signups { "open" } else { "invite_only" },
         setup_required: !state.setup.is_done(),
         registry_host,
+        console_url: state.config.public_dashboard_url.clone(),
         features,
     })
 }
