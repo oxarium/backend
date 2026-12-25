@@ -656,12 +656,26 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     let ossp = entry(&db["extensions"], "name", "uuid-ossp");
     assert_eq!(ossp["status"], "not_allowed");
     assert_eq!(entry(&db["extensions"], "name", "plpgsql")["status"], "builtin");
+    // The project's Data API is off: the rules are listed and do not come, and the report begins with what that closes.
+    let rls = &db["rls"];
+    assert_eq!((&rls["carried"], &rls["exposed"]), (&json!(false), &json!(["public"])));
+    assert_eq!(rls["lost"], json!({ "tables": 1, "functions": 2, "server": 0 }), "{rls:#}");
+    let profiles = entry(&rls["closed"], "name", "profiles");
+    assert_eq!((&profiles["reason"], &profiles["authenticated"]), (&json!("api_off"), &json!(["select"])));
+    let functions: Vec<&Value> = rls["functions"].as_array().unwrap().iter().map(|f| &f["name"]).collect();
+    assert_eq!(functions, ["absolute", "note_count"], "{rls:#}");
+    let first = &report["verification"]["checks"][0];
+    assert_eq!((&first["name"], &first["status"]), (&json!("rls"), &json!("warning")));
+    let said = "1 table and 2 functions that visitors reached at the source are closed here. The project's Data API is off, \
+                so 1 policy and row level security did not come: switch it on, then import again";
+    assert_eq!(first["detail"], said);
     assert_eq!(db["rls"]["tables"], json!(["public.profiles"]));
     let policy = entry(&db["rls"]["policies"], "name", "own_profile");
     assert_eq!((policy["table"].as_str(), policy["command"].as_str()), (Some("profiles"), Some("SELECT")));
     assert_eq!(policy["roles"], json!(["authenticated"]));
     assert!(policy["using"].as_str().unwrap().contains("auth.uid()"), "{policy}");
-    assert_eq!(entry(&db["roles"], "source", "authenticated")["grants"], 1);
+    let role = entry(&db["roles"], "source", "authenticated");
+    assert_eq!((&role["grants"], &role["mapped_to"]), (&json!(1), &json!("app")));
     let skipped = db["skipped"].to_string();
     assert!(skipped.contains("profiles_id_fkey") && skipped.contains("auth"), "{skipped}");
     assert!(skipped.contains("language internal"), "{skipped}");
@@ -1722,6 +1736,139 @@ async fn a_cutover_that_is_given_up_leaves_no_account() {
     assert_eq!(w.import(id).await["state"], "canceled");
     assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (0, 0));
 
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+impl World {
+    /// The project's Data API as the console sets it, on servers whose agents know it.
+    async fn data_api(&self, schemas: &[&str]) {
+        let mut db = self.stack.app.owner_db.acquire().await.unwrap();
+        // The simulated agents report an older version each time.
+        let newer = "CREATE OR REPLACE FUNCTION public.newer_agents() RETURNS trigger LANGUAGE plpgsql \
+                         AS $$ BEGIN NEW.agent_version := '0.5.0-sim'; RETURN NEW; END $$; \
+                     CREATE OR REPLACE TRIGGER newer_agents BEFORE UPDATE ON nodes \
+                         FOR EACH ROW EXECUTE FUNCTION public.newer_agents(); \
+                     UPDATE nodes SET hostname = hostname";
+        sqlx::raw_sql(newer).execute(&mut *db).await.unwrap();
+        let row = oxarium_backend::repo::data_api::DataApiRow {
+            enabled: true,
+            enabled_at: Some(time::OffsetDateTime::now_utc()),
+            schemas: schemas.iter().map(|s| (*s).to_owned()).collect(),
+            ..oxarium_backend::repo::data_api::DataApiRow::defaults(self.project)
+        };
+        oxarium_backend::repo::data_api::put(&mut db, &row).await.unwrap();
+    }
+}
+
+/// What a project of Supabase has besides its tables: everything granted, a row in `profiles` for each new account, and
+/// a function that reads the accounts.
+const VISITORS_SQL: &str = r#"
+    GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+    GRANT ALL ON public.profiles, public.notes, public.profile_stats TO anon, authenticated, service_role;
+    ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own_notes ON public.notes TO authenticated USING (profile_id = auth.uid());
+    CREATE FUNCTION public.handle_new_user() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+        AS $$ BEGIN INSERT INTO public.profiles (id, name) VALUES (NEW.id, 'New'); RETURN NEW; END $$;
+    CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users
+        FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+    CREATE FUNCTION public.my_address() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = ''
+        AS $$ SELECT email FROM auth.users WHERE id = auth.uid() $$;
+    REVOKE EXECUTE ON FUNCTION public.my_address() FROM PUBLIC;
+"#;
+
+/// With the project's Data API on the rules for visitors come along. The cutover stands for the preview that somebody
+/// read: another Data API refuses it before a user is written, and one right too many ends the restore.
+#[tokio::test]
+async fn the_rules_for_visitors_come_along_as_the_preview_showed_them() {
+    let w = World::start().await;
+    w.data_api(&["public"]).await;
+    common::data_api::roles(&mut w.stack.admin().await).await;
+    let source = seed_source_with(VISITORS_SQL).await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let ask = json!({ "supabase": { "database_url": source.url }, "request_cutover": false });
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, ask).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "ready", "{imp:#}");
+    let db = &imp["report"]["database"];
+    let rls = &db["rls"];
+    assert_eq!(
+        (&rls["carried"], &rls["lost"]),
+        (&json!(true), &json!({ "tables": 1, "functions": 2, "server": 0 })),
+        "{rls:#}"
+    );
+    assert_eq!(entry(&rls["closed"], "name", "profile_stats")["reason"], "not_security_invoker");
+    assert_eq!(entry(&rls["functions"], "name", "absolute")["reason"], "not_restored");
+    let counts = json!({ "total": 2, "created": 2, "failed": 0, "not_needed": 0 });
+    assert_eq!(rls["policy_counts"], counts, "{rls:#}");
+    assert_eq!(entry(&db["roles"], "source", "anon")["mapped_to"], "anon");
+    assert_eq!(db["failed"], json!([]));
+    let first = &imp["report"]["verification"]["checks"][0];
+    let said = "1 table and 2 functions that visitors reached at the source are closed here; 2 of 2 policies";
+    assert_eq!((&first["name"], &first["detail"]), (&json!("rls"), &json!(said)));
+
+    // Another Data API than that of the preview: nobody can be asked, and whoever said yes did not say it to this.
+    let cutover = format!("/v1/imports/{id}/cutover");
+    w.data_api(&["public", "api"]).await;
+    app.post_empty(&cutover, owner).await.assert(StatusCode::CONFLICT, "data_api_changed");
+    w.data_api(&["public"]).await;
+    let approval = w.approve_cutover(id).await;
+    let detail = w.text(&format!("SELECT detail FROM approvals WHERE id = '{approval}'")).await.unwrap();
+    let said = "import 6 users, restore 2 tables (6 rows) into production (closed here, reached by visitors at the \
+                source: 1 table, 2 functions; 2 of 2 policies)";
+    assert!(detail.contains(said), "{detail}");
+    w.data_api(&["public", "api"]).await;
+    w.refused_cutover(id, "data_api_changed").await;
+    assert_eq!(w.ws_scalar(IMPORTED).await, 0, "nobody was written");
+    w.data_api(&["public"]).await;
+
+    // One right too many ends the restore.
+    w.converge().await;
+    let prod_ref = w.db_ref_of(w.prod).await.unwrap();
+    let role = pg_role(&prod_ref, "migration");
+    let too_many = format!("ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT EXECUTE ON FUNCTIONS TO anon");
+    w.in_database(&prod_ref, &too_many).await;
+    w.approve_cutover(id).await;
+    let imp = w.refused_cutover(id, "restore_failed").await;
+    assert!(imp["error"]["message"].as_str().unwrap().contains("anon may call public.my_address()"), "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!(cut["taken_back"], json!({ "accounts": 6, "still_here": 0 }), "{cut:#}");
+    assert_eq!((w.ws_scalar(IMPORTED).await, cut.get("users"), cut.get("database")), (0, None, None), "{cut:#}");
+    let tables = "SELECT count(*) FROM pg_class WHERE relname IN ('profiles', 'notes')";
+    assert_eq!(w.rows(&prod_ref, tables).await, 0);
+
+    // Somebody signs up at the source, and gets a row there. The next run brings both.
+    let new = Uuid::now_v7();
+    at_source(&source, &format!("INSERT INTO auth.users (id, email) VALUES ('{new}', 'new@example.com')")).await;
+    let taken_back = too_many.replace("GRANT", "REVOKE").replace("TO anon", "FROM anon");
+    w.in_database(&prod_ref, &taken_back).await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!((&cut["users"]["users"], &cut["database"]["rows"]), (&json!(7), &json!(7)), "{cut:#}");
+    assert_eq!(cut["database"]["lost"], json!({ "tables": 1, "functions": 2, "server": 0 }));
+    assert!(cut["database"].get("committing").is_none(), "{cut:#}");
+    assert_ne!(w.account(new).await, Value::Null);
+
+    // In production each sees what is theirs.
+    let mut prod = w.target(&prod_ref).await;
+    let [ada, ..] = source.users;
+    for (who, id, seen) in [("authenticated", ada, 1_i64), ("authenticated", new, 1), ("anon", ada, 0)] {
+        let mut tx = prod.begin().await.unwrap();
+        let sql = format!("SET LOCAL ROLE {who}; SET LOCAL \"request.jwt.claims\" = '{{\"sub\": \"{id}\"}}'");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut *tx).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM public.profiles").fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(rows, seen, "{who} {id}");
+        tx.rollback().await.unwrap();
+    }
+    prod.close().await.ok();
     drop_source(&source).await;
     w.cleanup().await;
 }
