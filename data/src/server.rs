@@ -757,7 +757,7 @@ impl<C: Connect> Service<C> {
             return Err(refused(e));
         }
         if let Some(shape) = shape {
-            return call_answer(method, shape, page, offset, media);
+            return call_answer(method, shape, page, offset, media, write);
         }
         if writes {
             // An upsert that merges and inserted nothing: 200.
@@ -1139,9 +1139,21 @@ fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>
     }
 }
 
-/// The answer of a call: nothing (`204`), the one value or row itself, or the rows.
-fn call_answer(method: &Method, shape: Shape, mut page: Page, offset: u64, media: Media) -> Result<Answer, Answer> {
-    let status = if shape == Shape::Void { StatusCode::NO_CONTENT } else { page.status(offset)? };
+/// The answer of a call: nothing (`204`), the one value or row itself, or the rows. `write`: it may have changed
+/// something, and an error would say that nothing has, so a page past the end is an empty one.
+fn call_answer(
+    method: &Method,
+    shape: Shape,
+    mut page: Page,
+    offset: u64,
+    media: Media,
+    write: bool,
+) -> Result<Answer, Answer> {
+    let status = match page.status(offset) {
+        _ if shape == Shape::Void => StatusCode::NO_CONTENT,
+        Err(_) if write => StatusCode::OK,
+        status => status?,
+    };
     let body = match shape {
         Shape::Void => {
             let mut answer = Response::new(Bytes::new().into());

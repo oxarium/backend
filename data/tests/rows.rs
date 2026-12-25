@@ -232,6 +232,8 @@ async fn a_counted_call_runs_its_function_once() {
         ("POST", "add?select=id&id=gt.9", "count=exact", r#"{"n":2}"#, 200, "0-0/1", json!([{"id":10}])),
         ("POST", "add", "count=exact", r#"{"n":0}"#, 200, "*/0", json!([])),
         ("POST", "add_one?select=id", "count=exact", "{}", 200, "0-0/1", json!({"id":11})),
+        // The rows are there: a page past them is empty, and no error.
+        ("POST", "add?offset=9", "count=exact", r#"{"n":2}"#, 200, "*/2", json!([])),
         ("GET", "of_team?n=7&select=id&limit=2", "count=exact", "", 206, "0-1/3", json!([{"id":1},{"id":2}])),
         ("GET", "of_team?n=7&select=id&offset=2", "count=exact", "", 206, "2-2/3", json!([{"id":3}])),
         ("GET", "of_team?n=7&select=id&limit=2", "", "", 200, "0-1/*", json!([{"id":1},{"id":2}])),
@@ -243,9 +245,12 @@ async fn a_counted_call_runs_its_function_once() {
         assert_eq!(head["content-range"].to_str().unwrap(), range, "{what}");
     }
     let counted = [("prefer", "count=exact")];
-    let (status, head, _) = ask(&service, "a", "GET", "/rest/v1/rpc/of_team?n=7&offset=9", &counted, "").await;
-    assert_eq!((status, head["content-range"].to_str().unwrap()), (416, "*/3"));
-    let added = "(5,2,) (6,2,) (7,2,) (8,2,) (9,2,) (10,2,) (11,2,) noted: 5";
+    // Nothing can have changed: by GET, or by POST a function that only reads.
+    for (method, path, body) in [("GET", "of_team?n=7&offset=9", ""), ("POST", "of_team?offset=9", r#"{"n":7}"#)] {
+        let (status, head, _) = ask(&service, "a", method, &format!("/rest/v1/rpc/{path}"), &counted, body).await;
+        assert_eq!((status, head["content-range"].to_str().unwrap()), (416, "*/3"), "{method} {path}");
+    }
+    let added = "(5,2,) (6,2,) (7,2,) (8,2,) (9,2,) (10,2,) (11,2,) (12,2,) (13,2,) noted: 6";
     assert_eq!(state(&mut admin, schema).await, format!("(1,7,a) (2,7,b) (3,7,c) (4,1,d) {added}"));
 }
 
