@@ -28,7 +28,7 @@ use crate::state::AppState;
 
 /// A rotated secret key stays valid this long.
 pub const SECRET_KEY_OVERLAP: Duration = Duration::hours(24);
-pub const DEFAULT_ACCENT: &str = "#4f46e5";
+pub const DEFAULT_ACCENT: &str = "#1f2328";
 const URI_MAX: usize = 500;
 const URIS_MAX: usize = 20;
 
