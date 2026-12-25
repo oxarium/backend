@@ -20,6 +20,7 @@ pub mod cache;
 pub mod catalog;
 pub mod conn;
 pub mod control;
+pub mod errors;
 pub mod jws;
 pub mod listener;
 pub mod parse;
