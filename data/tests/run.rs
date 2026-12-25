@@ -278,7 +278,7 @@ async fn nobody_chooses_what_the_next_caller_runs() {
     common::run_sql(&mut admin, &functions).await;
 
     // What such a text puts in the place of the settings, and of the statement that a person reads with.
-    let types = ["text"; 11].join(", ");
+    let types = ["text"; 10].join(", ");
     let ann = format!(
         "({types}) AS SELECT set_config('role', $1, true), set_config('request.jwt.claim.sub', 'ann', true), \
          set_config('search_path', $9, true)"
@@ -316,7 +316,7 @@ async fn nobody_chooses_what_the_next_caller_runs() {
         let queries = String::from_utf8(queries.unwrap().unwrap().unwrap().to_vec()).unwrap();
         assert!(queries.contains("LISTEN pgrst") && !queries.contains(&tag), "{names} in {queries}");
         // It is the name that such a text lacks.
-        let text = swap(&format!("{tag}s"), &ann);
+        let text = swap(&format!("{tag}w"), &ann);
         assert_eq!(ask(&pool, "anon", "", "SELECT as_visitor($1)", Some(&text)).await, "done");
         assert_ne!(ask(&pool, "authenticated", "bob", NOTES, None).await, BOB);
         tags.push(tag);

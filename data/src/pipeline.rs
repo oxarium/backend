@@ -23,16 +23,25 @@
 
 use crate::wire::{self, Out, ServerError, WireError, frontend};
 
-/// Every variable of a request, for this transaction only. A request that may write keeps what the database says
-/// (`default_transaction_read_only`, on while it has no room): Postgres refuses `off` after a transaction's first
-/// query, and functions that only read have to go on.
-pub const SETTINGS_SQL: &str = "SELECT set_config('role', $1, true), set_config('request.jwt.claims', $2, true), \
-     set_config('request.jwt.claim.sub', $3, true), set_config('request.method', $4, true), \
-     set_config('request.path', $5, true), set_config('request.headers', $6, true), \
-     set_config('request.cookies', $7, true), set_config('statement_timeout', $8, true), \
-     set_config('search_path', $9, true), set_config('work_mem', $10, true), \
-     set_config('transaction_read_only', CASE $11 WHEN 'on' THEN 'on' \
-         ELSE current_setting('transaction_read_only') END, true)";
+/// Every variable of a request, for this transaction only: `$also` goes to the end of the list.
+macro_rules! settings_sql {
+    ($also:literal) => {
+        concat!(
+            "SELECT set_config('role', $1, true), set_config('request.jwt.claims', $2, true), ",
+            "set_config('request.jwt.claim.sub', $3, true), set_config('request.method', $4, true), ",
+            "set_config('request.path', $5, true), set_config('request.headers', $6, true), ",
+            "set_config('request.cookies', $7, true), set_config('statement_timeout', $8, true), ",
+            "set_config('search_path', $9, true), set_config('work_mem', $10, true)",
+            $also
+        )
+    };
+}
+
+/// The settings statement of a request that may write, and of one that only reads. Whether the first may write is the
+/// database's to say (`default_transaction_read_only`, on while it has no room), so it sets no mode: Postgres refuses
+/// `off` after a transaction's first query, and functions that only read have to go on. A statement of its own costs
+/// less than an expression that chooses: Postgres prepares every call in it anew for each request.
+const SETTINGS: [&str; 2] = [settings_sql!(""), settings_sql!(", set_config('transaction_read_only', 'on', true)")];
 
 /// Segment B: what a request may have left in the session goes, as with `DISCARD ALL` (which cannot stand
 /// beside other statements and would take what is prepared): settings, held cursors, temporary tables and the
@@ -48,8 +57,8 @@ const CLEAR: [(&str, bool); 7] = [
     ("LISTEN pgrst", false),
 ];
 
-/// How many statements a connection prepares for itself: the settings and [`CLEAR`].
-const OWN: usize = 1 + CLEAR.len();
+/// How many statements a connection prepares for itself: [`SETTINGS`] and [`CLEAR`].
+const OWN: usize = SETTINGS.len() + CLEAR.len();
 
 const TEXT: u32 = 25;
 
@@ -57,8 +66,8 @@ const TEXT: u32 = 25;
 pub struct Own {
     /// What the names of all statements on this connection begin with.
     pub tag: String,
-    /// The settings statement's name.
-    settings: String,
+    /// The names of [`SETTINGS`].
+    settings: [String; 2],
     /// Segment B after a request that only reads, and after one that can write.
     clear: [Box<[u8]>; 2],
     /// It is prepared.
@@ -77,11 +86,14 @@ impl Own {
             frontend::sync(&mut out);
             Ok(out.pieces().flatten().copied().collect())
         };
-        Ok(Self { settings: format!("{tag}s"), clear: [clear(false)?, clear(true)?], tag, prepared: false })
+        let settings = [format!("{tag}w"), format!("{tag}r")];
+        Ok(Self { settings, clear: [clear(false)?, clear(true)?], tag, prepared: false })
     }
 
     fn prepare(&self, out: &mut Out<'_>) -> Result<(), WireError> {
-        frontend::parse(out, &self.settings, SETTINGS_SQL, &[TEXT; 11])?;
+        for (name, sql) in self.settings.iter().zip(SETTINGS) {
+            frontend::parse(out, name, sql, &[TEXT; 10])?;
+        }
         for (i, (sql, _)) in CLEAR.iter().enumerate() {
             frontend::parse(out, &clearing(&self.tag, i), sql, &[])?;
         }
@@ -89,7 +101,7 @@ impl Own {
     }
 }
 
-/// The name of a statement of [`CLEAR`]. (The settings' ends with another letter, a planned statement's with a
+/// The name of a statement of [`CLEAR`]. (Those of the settings end with other letters, a planned statement's with a
 /// number.)
 fn clearing(tag: &str, i: usize) -> String {
     format!("{tag}c{i}")
@@ -144,21 +156,9 @@ pub fn write<'p>(
     if !own.prepared {
         own.prepare(out)?;
     }
-    let read_only = if s.read_only { "on" } else { "off" };
-    let values: [&'p str; 11] = [
-        s.role,
-        s.claims,
-        s.sub,
-        s.method,
-        s.path,
-        s.headers,
-        s.cookies,
-        timeout,
-        s.search_path,
-        s.work_mem,
-        read_only,
-    ];
-    frontend::bind(out, &own.settings, values.iter().map(|v| Some(v.as_bytes())))?;
+    let values: [&'p str; 10] =
+        [s.role, s.claims, s.sub, s.method, s.path, s.headers, s.cookies, timeout, s.search_path, s.work_mem];
+    frontend::bind(out, &own.settings[usize::from(s.read_only)], values.iter().map(|v| Some(v.as_bytes())))?;
     frontend::execute(out);
     if let Some(old) = statement.close {
         frontend::close_statement(out, old)?;
@@ -452,6 +452,7 @@ mod tests {
         // The connection's own first; the statement that makes room is closed before the Parse.
         assert_eq!(tags, format!("{}BECPBES{}S", "P".repeat(OWN), "BE".repeat(7)));
         assert!(ran[0].starts_with("SELECT set_config('role', $1, true)"), "{}", ran[0]);
+        assert!(!ran[0].contains("transaction_read_only"), "whether it may write is the database's to say");
         let clear = [
             "RESET ALL",
             "CLOSE ALL",
@@ -465,10 +466,12 @@ mod tests {
         assert_eq!(ran[2..], clear);
         assert!(known.values().all(|sql| !sql.contains("BEGIN") && !sql.contains("COMMIT")));
 
-        // What is prepared is not parsed again, and a request that cannot write leaves less.
+        // What is prepared is not parsed again. A request that cannot write says so, and leaves less.
+        let written = ran[0].clone();
         let again = Statement { prepare: false, close: None, ..st };
         let (tags, ran) = sent(true, true, &again, &mut known);
         assert_eq!(tags, format!("BEBES{}S", "BE".repeat(5)));
+        assert_eq!(ran[0], format!("{written}, set_config('transaction_read_only', 'on', true)"));
         assert_eq!(ran[2..], [clear[0], clear[1], clear[4], clear[5], clear[6]]);
 
         // Nothing else would drop the unnamed statement.
