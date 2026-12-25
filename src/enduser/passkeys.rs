@@ -2,6 +2,8 @@
 //! of them. Whether an answer is right is [`webauthn`](super::webauthn)'s, which knows nothing of workspaces and
 //! projects.
 
+use std::sync::LazyLock;
+
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -13,7 +15,8 @@ use super::Tenant;
 use super::clients::Client;
 use super::factors::Passkey;
 use super::flow::{FLOW_TTL_S, Macs};
-use super::store::{USER_JSON, User};
+use super::store::{PERSON_STATUS, USER_JSON, User, user_json_in};
+use super::users::ACCOUNT_ID;
 use super::webauthn::{ALGORITHMS, Kept, Place, Refused, Shown};
 use crate::config::{Config, is_domain_name};
 use crate::crypto::random_array;
@@ -302,27 +305,70 @@ crate::columns! {
 }
 
 crate::columns! {
-    /// Somebody's passkey `f` for the pages, and who they are (`u`).
-    pub struct Held() {
-        pub passkey: Stored = Stored::select(),
-        pub user: Json<User> = USER_JSON,
+    /// Somebody's passkey `f`, and whose it is.
+    pub struct Held(user: &str, id: &str, unconfirmed: &str) {
+        passkey: Stored = Stored::select(),
+        pub user: Json<User> = user,
+        /// The person's, or their account's: what the passkey says as well.
+        id: Uuid = id,
+        /// Nobody has shown yet that the address is theirs.
+        pub unconfirmed: bool = unconfirmed,
     }
 }
 
-/// The person's passkey with this id at the pages of `site`.
-pub async fn of_person(conn: &mut Conn, site: &Site, credential_id: &[u8]) -> DbResult<Option<Held>> {
-    let sql = format!(
+/// The person whose passkey for the pages of the name `$2` has the id `$1`, in hex.
+static OF_A_PERSON: LazyLock<String> = LazyLock::new(|| {
+    format!(
         "SELECT {held} FROM auth_private.factors f JOIN auth.users u ON u.id = f.user_id \
-          WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND f.project_id IS NULL \
-            AND f.rp_id = $2 AND u.email IS NOT NULL",
-        held = Held::select()
-    );
-    conn.row(&sql, params![HEXLOWER.encode(credential_id), site.name]).await
+          WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND f.rp_id = $2 \
+            AND f.project_id IS NULL AND u.email IS NOT NULL",
+        held = Held::select(USER_JSON, "u.id", "NOT u.email_verified"),
+    )
+});
+
+/// The account of the project `$3` with such a passkey. Also one whose person has withdrawn their consent: they give
+/// it again as they sign in to the app.
+static OF_AN_ACCOUNT: LazyLock<String> = LazyLock::new(|| {
+    let unconfirmed = "c.email IS NOT NULL AND c.email_confirmed_at IS NULL";
+    format!(
+        "SELECT {held} FROM auth_private.factors f JOIN auth.users u ON u.id = f.user_id \
+           JOIN auth.consents c ON c.user_id = f.user_id AND c.project_id = f.project_id \
+          WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND f.rp_id = $2 \
+            AND f.project_id = $3::uuid AND c.deleted_at IS NULL AND {PERSON_STATUS} <> 'deleted'",
+        held = Held::select(&user_json_in("$3::uuid"), ACCOUNT_ID, unconfirmed),
+    )
+});
+
+/// Whose passkey has signed `shown`, which answers the question `asked` of `site`. `Err`: why it opens nothing. That is
+/// for the log; whoever sent it gets one answer for all of it.
+pub async fn proven(
+    conn: &mut Conn,
+    site: &Site,
+    asked: Uuid,
+    shown: &Shown,
+) -> DbResult<Result<(Used, Held), String>> {
+    let mut values = params![HEXLOWER.encode(&shown.credential_id), site.name];
+    let sql = match site.project {
+        Some(project) => {
+            values.extend(params![project]);
+            &OF_AN_ACCOUNT
+        }
+        None => &OF_A_PERSON,
+    };
+    let Some(held) = conn.row::<Held>(sql, values).await? else { return Ok(Err("nobody has it".to_owned())) };
+    if shown.handle != held.id.to_string().as_bytes() {
+        return Ok(Err("it is somebody else's than it says".to_owned()));
+    }
+    Ok(match held.passkey.proven(site, asked, shown) {
+        Ok(used) if site.place().verified && !used.verified => Err(Refused::Verification.to_string()),
+        Ok(used) => Ok((used, held)),
+        Err(why) => Err(why.to_string()),
+    })
 }
 
 impl Stored {
     /// It has signed `shown`, which answers the question `asked` of `site`.
-    pub fn proven(&self, site: &Site, asked: Uuid, shown: &Shown) -> Result<Used, Refused> {
+    fn proven(&self, site: &Site, asked: Uuid, shown: &Shown) -> Result<Used, Refused> {
         let public_key = HEXLOWER.decode(self.public_key.as_bytes()).map_err(|_| Refused::Key)?;
         let proof = shown.proven(&Kept {
             public_key: &public_key,

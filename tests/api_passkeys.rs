@@ -1,5 +1,6 @@
 //! Passkeys of a project's own accounts (auth.md "Phase B: passkeys"), with a device in software: which name they may
-//! be bound to, who gives them another one, and how an app adds them, lists them and takes them away.
+//! be bound to, who gives them another one, how an app adds them, lists them and takes them away, and who signs in
+//! with one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -12,9 +13,10 @@ mod devices;
 mod two_projects;
 
 use app::{NAME, OF_PR_7, PAGE, REDIRECTS, SHOP, Session, WAITING, WWW, id_of, refused};
-use common::authenticator::{Passkey, Says, VERIFIED, decode, encode};
+use common::authenticator::{BACKUP_ELIGIBLE, PRESENT, Passkey, Says, VERIFIED, decode, encode};
 use common::stack::{APPS_DOMAIN, api_host};
 use common::{Auth, Resp};
+use data_encoding::HEXLOWER;
 use devices::PAGES;
 use futures_util::future::join_all;
 use http::{Method, StatusCode};
@@ -29,6 +31,13 @@ use uuid::Uuid;
 /// The two halves of `registerPasskey`.
 const ASK: &str = "/passkeys/registration/options";
 const ADD: &str = "/passkeys/registration/verify";
+
+/// The two halves of `signInWithPasskey`.
+const ASK_ANYBODY: &str = "/passkeys/authentication/options";
+const SIGN_IN: &str = "/passkeys/authentication/verify";
+
+/// What the app hears of an answer that a page of another origin has asked for.
+const ORIGIN: &str = "Credential verification failed: the page that asked is on none of the hostnames that may";
 
 impl Site {
     async fn sql(&self, text: &str) {
@@ -64,18 +73,19 @@ impl Site {
     }
 
     /// A question as the server asks it, so many seconds ago: whether its answer adds a passkey of `project` that is
-    /// bound to `name`, and whom it is for.
+    /// bound to `name`, and which session it is for.
     async fn question(
         &self,
         (project, name): (Option<Uuid>, &str),
         purpose: Purpose,
-        whom: &str,
+        session: Option<&str>,
         seconds: i64,
     ) -> Value {
         let macs = Macs::new(runtime_key(&self.stack.app.state).await.unwrap(), self.stack.owner.workspace_id);
-        let whom = Uuid::parse_str(whom).unwrap();
+        let whom = session.map(|id| Uuid::parse_str(id).unwrap().into_bytes());
         let site = Bound { project, name: name.to_owned(), origins: Vec::new() };
-        let question = Question { site: &site, purpose, whom: whom.as_bytes() };
+        let whom = whom.as_ref().map_or(&[][..], |id| &id[..]);
+        let question = Question { site: &site, purpose, whom };
         let asked = question.ask(&macs, OffsetDateTime::now_utc() - Duration::seconds(seconds)).unwrap();
         json!({ "challenge_id": asked.id, "options": { "challenge": asked.text(), "rp": { "id": NAME },
                                                              "user": { "id": encode(b"whoever") } } })
@@ -86,6 +96,58 @@ impl Site {
         let passkeys = "SELECT count(*) FROM auth_private.factors WHERE kind = 'passkey'";
         let used = "SELECT count(*) FROM auth_private.challenges WHERE kind = 'webauthn'";
         (self.stack.scalar(passkeys).await, self.stack.scalar(used).await)
+    }
+
+    /// Sessions that there are.
+    async fn sessions(&self) -> i64 {
+        self.stack.scalar("SELECT count(*) FROM auth_private.sessions").await
+    }
+
+    /// A page of Shop's app, where nobody has signed in, calls its API.
+    async fn page(&self, path: &str, body: Option<Value>) -> Answer {
+        let (path, key) = (format!("/auth/v1{path}"), [("apikey", self.a.as_str())]);
+        self.call(&api_host(&self.a), Method::POST, &path, &key, body).await
+    }
+
+    /// What the app gets for the browser of somebody who signs in.
+    async fn asked(&self) -> Value {
+        let r = self.page(ASK_ANYBODY, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    }
+
+    /// Hands in what a device has signed for it.
+    async fn answer(&self, asked: &Value, signed: &Value) -> Answer {
+        self.page(SIGN_IN, Some(said(asked, signed))).await
+    }
+
+    /// Both.
+    async fn use_passkey(&self, device: &mut Passkey, says: &Says) -> Answer {
+        let asked = self.asked().await;
+        self.answer(&asked, &device.sign(&asked["options"], says)).await
+    }
+
+    /// The session that it opens.
+    async fn entered(&self, device: &mut Passkey, says: &Says) -> Session<'_> {
+        Session::of(self, "", &self.use_passkey(device, says).await)
+    }
+
+    /// Origins whose pages may not ask for the passkeys of Shop's accounts.
+    fn elsewhere(&self) -> Vec<String> {
+        let origins = [
+            "http://app.shop.test",
+            "https://app.shop.test:8443",
+            "https://app.shop.test.",
+            "https://shop.test",
+            "https://evil.shop.test",
+            "https://waiting.shop.test",
+            "https://old.shop.test",
+            "https://pr-7.shop.test",
+            PAGES,
+            "null",
+        ];
+        let api = format!("https://{}", api_host(&self.a));
+        origins.into_iter().map(str::to_owned).chain([api]).collect()
     }
 
     /// What the owners of accounts have heard of their passkeys by mail.
@@ -112,7 +174,7 @@ impl Session<'_> {
 
     /// Hands in what a device has said to it.
     async fn add(&self, asked: &Value, credential: &Value) -> Answer {
-        self.post(ADD, json!({ "challenge_id": asked["challenge_id"], "credential": credential })).await
+        self.post(ADD, said(asked, credential)).await
     }
 
     /// Both: a new device, and the passkey that the account has of it.
@@ -130,6 +192,23 @@ impl Session<'_> {
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         r.body.as_array().unwrap().clone()
     }
+}
+
+/// What a page sends back of what it was `asked`.
+fn said(asked: &Value, credential: &Value) -> Value {
+    json!({ "challenge_id": asked["challenge_id"], "credential": credential })
+}
+
+/// What an answer says of itself that does not fit, and what the app hears of it. It is for `other` than was asked.
+fn unfit(says: &Says, other: &str) -> [(Says, &'static str); 5] {
+    let client = |client: Value| says.clone().client(client);
+    [
+        (client(json!({ "crossOrigin": true })), "the page that asked stands in a frame of another origin"),
+        (client(json!({ "topOrigin": PAGE })), "the page that asked stands in a frame of another origin"),
+        (client(json!({ "type": other })), "the answer is for something else (adding a passkey, or signing in)"),
+        (says.clone().name(SHOP), "the passkey is bound to another name"),
+        (says.clone().flags(VERIFIED), "nobody was at the device"),
+    ]
 }
 
 fn keys(object: &Value) -> Vec<&str> {
@@ -384,7 +463,7 @@ async fn a_passkey_is_added_once_and_from_the_projects_own_pages() {
     let (asked, theirs) = (session.asked().await, other.asked().await);
     let (says, id) = (Says::at(PAGE), session.id());
     let shop = (Some(site.a_id), NAME);
-    let question = async |place, purpose, seconds| site.question(place, purpose, &id, seconds).await;
+    let question = async |place, purpose, seconds| site.question(place, purpose, Some(&id), seconds).await;
     let made = |asked: &Value, says: &Says| Passkey::create(&asked["options"], says).1;
     let mixed = json!({ "challenge_id": theirs["challenge_id"], "options": asked["options"] });
     let nobodys = Says { client: json!({ "challenge": encode(&[7; 40]) }), ..says.clone() };
@@ -403,36 +482,12 @@ async fn a_passkey_is_added_once_and_from_the_projects_own_pages() {
     }
     assert_eq!(refused(&session.add(&asked, &made(&asked, &nobodys)).await), unknown, "nobody asked");
 
-    let origins = "Credential verification failed: the page that asked is on none of the hostnames that may";
-    let api = format!("https://{}", api_host(&site.a));
-    for origin in [
-        "http://app.shop.test",
-        "https://app.shop.test:8443",
-        "https://app.shop.test.",
-        "https://shop.test",
-        "https://evil.shop.test",
-        "https://waiting.shop.test",
-        "https://old.shop.test",
-        "https://pr-7.shop.test",
-        api.as_str(),
-        PAGES,
-        "null",
-    ] {
-        let r = session.add(&asked, &made(&asked, &Says::at(origin))).await;
+    for origin in site.elsewhere() {
+        let r = session.add(&asked, &made(&asked, &Says::at(&origin))).await;
         assert_eq!(refused(&r), "400 webauthn_verification_failed", "{origin}");
-        assert_eq!(r.body["message"], origins, "{origin}");
+        assert_eq!(r.body["message"], ORIGIN, "{origin}");
     }
-    let client = |client: Value| says.clone().client(client);
-    for (says, why) in [
-        (client(json!({ "crossOrigin": true })), "the page that asked stands in a frame of another origin"),
-        (client(json!({ "topOrigin": PAGE })), "the page that asked stands in a frame of another origin"),
-        (
-            client(json!({ "type": "webauthn.get" })),
-            "the answer is for something else (adding a passkey, or signing in)",
-        ),
-        (says.clone().name(SHOP), "the passkey is bound to another name"),
-        (says.clone().flags(VERIFIED), "nobody was at the device"),
-    ] {
+    for (says, why) in unfit(&says, "webauthn.get") {
         let r = session.add(&asked, &made(&asked, &says)).await;
         assert_eq!(refused(&r), "400 webauthn_verification_failed", "{why}");
         assert_eq!(r.body["message"], format!("Credential verification failed: {why}"));
@@ -453,9 +508,11 @@ async fn a_passkey_is_added_once_and_from_the_projects_own_pages() {
             "Invalid credential response: ",
         ),
     ] {
-        let r = session.post(ADD, body).await;
-        assert_eq!(refused(&r), refusal, "{msg}");
-        assert!(r.body["message"].as_str().unwrap().starts_with(msg), "{msg}: {}", r.text);
+        for half in [ADD, SIGN_IN] {
+            let r = session.post(half, body.clone()).await;
+            assert_eq!(refused(&r), refusal, "{half}: {msg}");
+            assert!(r.body["message"].as_str().unwrap().starts_with(msg), "{half}: {msg}: {}", r.text);
+        }
     }
     assert_eq!(site.kept().await, (0, 0));
 
@@ -471,7 +528,7 @@ async fn a_passkey_is_added_once_and_from_the_projects_own_pages() {
 }
 
 /// A hostname that the project has given away, passkeys that somebody has switched off or bound to another name: no
-/// page adds a passkey from that moment on, whatever the runtime remembers.
+/// page adds a passkey or signs anybody in from that moment on, whatever the runtime remembers.
 #[tokio::test]
 async fn what_is_taken_away_counts_for_nothing_at_once() {
     let site = site().await;
@@ -513,14 +570,21 @@ async fn what_is_taken_away_counts_for_nothing_at_once() {
     ];
     for (n, (name, page, away, back, refusal)) in (0..).zip(taken) {
         site.set(owner, json!({ "enabled": true, "rp_id": name })).await.assert(StatusCode::OK, "");
+        let says = Says::at(page);
         let asked = session.asked().await;
-        let answer = Passkey::create(&asked["options"], &Says::at(page)).1;
+        let (mut device, made) = Passkey::create(&asked["options"], &says);
+        assert_eq!(session.add(&asked, &made).await.status, StatusCode::OK, "{name}");
+        let (adding, entering) = (session.asked().await, site.asked().await);
+        let made = Passkey::create(&adding["options"], &says).1;
+        let signed = device.sign(&entering["options"], &says);
         site.silently(&away).await;
-        assert_eq!(refused(&session.add(&asked, &answer).await), refusal, "{away}");
-        assert_eq!(site.kept().await, (n, n), "{away}");
+        assert_eq!(refused(&session.add(&adding, &made).await), refusal, "{away}");
+        assert_eq!(refused(&site.answer(&entering, &signed).await), refusal, "{away}");
+        assert_eq!(site.kept().await, (2 * n + 1, 3 * n + 1), "{away}");
         site.silently(&back).await;
         site.stack.app.state.enduser.forget_workspace(site.stack.owner.workspace_id);
-        assert_eq!(session.add(&asked, &answer).await.status, StatusCode::OK, "{back}");
+        assert_eq!(session.add(&adding, &made).await.status, StatusCode::OK, "{back}");
+        assert_eq!(site.answer(&entering, &signed).await.status, StatusCode::OK, "{back}");
     }
     site.stack.teardown().await;
 }
@@ -571,7 +635,7 @@ async fn passkeys_are_changed_by_whoever_may_change_the_ways_in() {
     let guest = site.call(&api_host(&site.a), Method::POST, "/auth/v1/signup", &key, signup).await;
     let guest = Session::of(&site, "", &guest);
     assert_eq!(refused(&guest.post(ASK, json!({})).await), "403 no_authorization");
-    let asked = site.question((Some(site.a_id), NAME), Purpose::Add, &guest.id(), 0).await;
+    let asked = site.question((Some(site.a_id), NAME), Purpose::Add, Some(&guest.id()), 0).await;
     let r = guest.add(&asked, &Passkey::create(&asked["options"], &says).1).await;
     assert_eq!(refused(&r), "403 no_authorization");
 
@@ -582,7 +646,7 @@ async fn passkeys_are_changed_by_whoever_may_change_the_ways_in() {
     }
     let named = format!("UPDATE auth_private.factors SET rp_id = '{NAME}'");
     site.sql(&named).await;
-    let asked = site.question((Some(site.a_id), NAME), Purpose::Add, &session.id(), 0).await;
+    let asked = site.question((Some(site.a_id), NAME), Purpose::Add, Some(&session.id()), 0).await;
     let answer = Passkey::create(&asked["options"], &says).1;
     for r in [session.post(ASK, json!({})).await, session.add(&asked, &answer).await] {
         assert_eq!(refused(&r), "422 too_many_passkeys");
@@ -662,6 +726,8 @@ async fn nobody_elses_passkey_is_there() {
         (Method::POST, ADD),
         (Method::PATCH, own.as_str()),
         (Method::DELETE, own.as_str()),
+        (Method::POST, ASK_ANYBODY),
+        (Method::POST, SIGN_IN),
     ] {
         let r = visitor.call(method.clone(), path, Some(json!({}))).await;
         assert_eq!(refused(&r), "404 passkey_disabled", "{method} {path}");
@@ -676,5 +742,299 @@ async fn nobody_elses_passkey_is_there() {
         let r = site.call(&api_host(project), Method::GET, "/auth/v1/passkeys", &key, None).await;
         assert_eq!(refused(&r), refusal);
     }
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ signing in
+
+/// `signInWithPasskey` as supabase-js makes it: the question names nobody, and the answer to it is a session like any
+/// other. Neither a closed project nor a consent that was withdrawn keeps the owner of an account out.
+#[tokio::test]
+async fn an_app_signs_in_with_a_passkey() {
+    let site = Site::with_passkeys().await;
+    let session = Session::new(&site).await;
+    let (mut phone, id) = session.new_passkey().await;
+    assert_eq!(session.listed().await[0].get("last_used_at"), None);
+    let written = async || (site.kept().await, site.sessions().await);
+    let before = written().await;
+
+    let captcha = json!({ "gotrue_meta_security": { "captcha_token": "none" } });
+    let r = site.page(ASK_ANYBODY, Some(captcha)).await;
+    assert_eq!((r.status, r.headers["cache-control"].to_str().unwrap()), (StatusCode::OK, "no-store"), "{}", r.text);
+    let asked = r.body;
+    assert_eq!(keys(&asked), ["challenge_id", "expires_at", "options"]);
+    let left = asked["expires_at"].as_i64().unwrap() - OffsetDateTime::now_utc().unix_timestamp();
+    assert!((290..=300).contains(&left), "{asked}");
+    let options = json!({
+        "challenge": asked["options"]["challenge"], "timeout": 300_000, "rpId": NAME, "allowCredentials": [],
+        "userVerification": "preferred",
+    });
+    assert_eq!(asked["options"], options);
+    for _ in 0..50 {
+        site.asked().await;
+    }
+    assert_eq!(written().await, before, "asking writes nothing");
+
+    let r = site.answer(&asked, &phone.sign(&asked["options"], &Says::at(PAGE))).await;
+    assert_eq!((r.status, r.headers["cache-control"].to_str().unwrap()), (StatusCode::OK, "no-store"), "{}", r.text);
+    let parts = ["access_token", "expires_at", "expires_in", "refresh_token", "token_type", "user"];
+    assert_eq!(keys(&r.body), parts);
+    let mut entered = Session::of(&site, "", &r);
+    let account = claims_of(&session.access)["sub"].clone();
+    assert_eq!((&claims_of(&entered.access)["sub"], &r.body["user"]["id"]), (&account, &account));
+    assert_ne!(entered.id(), session.id());
+    assert_eq!(entered.level(), "aal2 passkey");
+    assert_eq!((entered.refresh().await.status, entered.level().as_str()), (StatusCode::OK, "aal2 passkey"));
+    assert_eq!(entered.user().await["id"], account);
+    let listed = entered.listed().await;
+    assert_eq!((listed.len(), &listed[0]["id"]), (1, &json!(id)));
+    assert!(listed[0]["last_used_at"].is_string(), "{listed:?}");
+    assert_eq!(written().await, ((1, before.0.1 + 1), before.1 + 1));
+
+    let settings = format!("/v1/projects/{}/auth", site.a_id);
+    let closed = json!({ "api_auth": { "signup": "closed" } });
+    site.stack.app.patch(&settings, &site.stack.owner.auth, closed).await.assert(StatusCode::OK, "");
+    site.sql("UPDATE auth.consents SET withdrawn_at = now()").await;
+    let r = site.use_passkey(&mut phone, &Says::at("https://www.shop.test")).await;
+    assert_eq!((r.status, &r.body["user"]["id"]), (StatusCode::OK, &account), "{}", r.text);
+    let consents = "SELECT string_agg(DISTINCT project_id::text, ' ') FROM auth.consents WHERE withdrawn_at IS NULL";
+    assert_eq!(site.stack.text(consents.to_owned()).await, site.a_id.to_string(), "given again, and nowhere else");
+    site.stack.teardown().await;
+}
+
+/// What a passkey opens has passed the second step when the device has checked who holds it, now and when it was added.
+/// That holds as long as the passkey is there. Whoever takes it away goes on without the step, at once, and every other
+/// session that it opened is over.
+#[tokio::test]
+async fn a_passkey_is_the_second_step_as_long_as_it_is_there() {
+    let site = Site::with_passkeys().await;
+    let flags = |flags: u8| Says::at(PAGE).flags(flags);
+    let mut session = Session::new(&site).await;
+    let (mut phone, id) = session.new_passkey().await;
+    let asked = session.asked().await;
+    let (mut key, made) = Passkey::create(&asked["options"], &flags(PRESENT));
+    assert_eq!(session.add(&asked, &made).await.status, StatusCode::OK, "a key without a PIN");
+    site.authenticator_app(Some(site.a_id)).await;
+
+    let mut mine = site.entered(&mut phone, &Says::at(PAGE)).await;
+    let mut other = site.entered(&mut phone, &Says::at(PAGE)).await;
+    let mut unchecked = site.entered(&mut phone, &flags(PRESENT | BACKUP_ELIGIBLE)).await;
+    let mut by_key = site.entered(&mut key, &flags(PRESENT | VERIFIED)).await;
+    // What only the second step of an account that has one may do.
+    for (session, level, status) in [
+        (&mine, "aal2 passkey", StatusCode::OK),
+        (&other, "aal2 passkey", StatusCode::OK),
+        (&unchecked, "aal1 passkey", StatusCode::FORBIDDEN),
+        (&by_key, "aal1 passkey", StatusCode::FORBIDDEN),
+        (&session, "aal1 password", StatusCode::FORBIDDEN),
+    ] {
+        let r = session.post(ASK, json!({})).await;
+        assert_eq!((session.level().as_str(), r.status), (level, status), "{}", r.text);
+    }
+
+    let r = mine.call(Method::DELETE, &format!("/passkeys/{id}"), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    for gone in [&mut other, &mut unchecked] {
+        assert_eq!(refused(&site.get_user(&site.a, "", &gone.access).await), "403 session_not_found");
+        assert_eq!(refused(&gone.refresh().await), "400 refresh_token_not_found");
+    }
+    assert_eq!(mine.level(), "aal2 passkey", "its token says so still");
+    assert_eq!(refused(&mine.post(ASK, json!({})).await), "403 insufficient_aal", "and nobody believes it");
+    for (session, level) in
+        [(&mut mine, "aal1 passkey"), (&mut by_key, "aal1 passkey"), (&mut session, "aal1 password")]
+    {
+        assert_eq!(session.refresh().await.status, StatusCode::OK, "{level}");
+        assert_eq!(session.level(), level);
+    }
+    let r = site.use_passkey(&mut phone, &Says::at(PAGE)).await;
+    assert_eq!(refused(&r), "400 webauthn_verification_failed", "it was removed");
+    site.stack.teardown().await;
+}
+
+/// What a device has signed opens one session, however often it is sent, at the same moment too. A device that counts
+/// has to go on from where it was: so a copy of it shows.
+#[tokio::test]
+async fn an_answer_opens_one_session() {
+    let site = Site::with_passkeys().await;
+    let says = Says::at(PAGE);
+    let (mut phone, _) = Session::new(&site).await.new_passkey().await;
+    let before = site.sessions().await;
+    let used = "400 webauthn_challenge_not_found";
+    let asked = site.asked().await;
+    let signed = phone.sign(&asked["options"], &says);
+    let answers = join_all((0..6).map(|_| site.answer(&asked, &signed))).await;
+    let count = |said: &str| answers.iter().map(refused).filter(|answer| answer.starts_with(said)).count();
+    assert_eq!((count("200 "), count(used)), (1, 5));
+    assert_eq!(refused(&site.answer(&asked, &signed).await), used, "later");
+    let again = phone.sign(&asked["options"], &says);
+    assert_eq!(refused(&site.answer(&asked, &again).await), used, "signed once more");
+    assert_eq!((site.sessions().await - before, site.kept().await), (1, (1, 2)));
+
+    let counted = |count: u32| Says { count: Some(count), ..says.clone() };
+    let copied = "400 webauthn_verification_failed";
+    for (count, fits) in [(8, true), (8, false), (7, false), (0, false), (9, true)] {
+        let r = site.use_passkey(&mut phone, &counted(count)).await;
+        if fits {
+            assert_eq!(r.status, StatusCode::OK, "{count}: {}", r.text);
+        } else {
+            assert_eq!(refused(&r), copied, "{count}");
+        }
+    }
+    let (one, two) = (site.asked().await, site.asked().await);
+    let first = phone.sign(&one["options"], &counted(10));
+    let second = phone.sign(&two["options"], &counted(10));
+    let (first, second) = tokio::join!(site.answer(&one, &first), site.answer(&two, &second));
+    let mut statuses = [first.status.as_u16(), second.status.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 400], "{} {}", first.text, second.text);
+    assert_eq!(site.sessions().await - before, 4);
+    site.stack.teardown().await;
+}
+
+/// An answer counts where it was asked for: at this project, to sign in, for five minutes and from a page of its app.
+/// What it says of itself is said back to the app, for nobody has looked anything up.
+#[tokio::test]
+async fn an_answer_counts_only_where_it_was_asked_for() {
+    let site = Site::with_passkeys().await;
+    let says = Says::at(PAGE);
+    let session = Session::new(&site).await;
+    let (mut phone, _) = session.new_passkey().await;
+    let before = (site.kept().await, site.sessions().await);
+    let (shop, id) = ((Some(site.a_id), NAME), session.id());
+    let unknown = "400 webauthn_challenge_not_found";
+    let asked = site.asked().await;
+    let mixed = json!({ "challenge_id": site.asked().await["challenge_id"], "options": asked["options"] });
+    let sign_in = Purpose::SignIn;
+    for (what, asked, refusal) in [
+        ("two questions", mixed, unknown),
+        ("asked a session to add one", session.asked().await, unknown),
+        ("asked nobody to add one", site.question(shop, Purpose::Add, None, 0).await, unknown),
+        ("asked a session to sign in", site.question(shop, sign_in, Some(&id), 0).await, unknown),
+        ("another project's", site.question((Some(site.b_id), NAME), sign_in, None, 0).await, unknown),
+        ("the pages'", site.question((None, NAME), sign_in, None, 0).await, unknown),
+        ("of another name", site.question((Some(site.a_id), WWW), sign_in, None, 0).await, unknown),
+        ("five minutes later", site.question(shop, sign_in, None, 300).await, "400 webauthn_challenge_expired"),
+    ] {
+        let r = site.answer(&asked, &phone.sign(&asked["options"], &says)).await;
+        assert_eq!(refused(&r), refusal, "{what}: {}", r.text);
+    }
+    let nobodys = says.clone().client(json!({ "challenge": encode(&[7; 40]) }));
+    assert_eq!(refused(&site.answer(&asked, &phone.sign(&asked["options"], &nobodys)).await), unknown, "nobody asked");
+    for origin in site.elsewhere() {
+        let r = site.answer(&asked, &phone.sign(&asked["options"], &Says::at(&origin))).await;
+        assert_eq!(refused(&r), "400 webauthn_verification_failed", "{origin}");
+        assert_eq!(r.body["message"], ORIGIN, "{origin}");
+    }
+    for (says, why) in unfit(&says, "webauthn.create") {
+        let r = site.answer(&asked, &phone.sign(&asked["options"], &says)).await;
+        assert_eq!(refused(&r), "400 webauthn_verification_failed", "{why}");
+        assert_eq!(r.body["message"], format!("Credential verification failed: {why}"));
+    }
+    assert_eq!((site.kept().await, site.sessions().await), before);
+    let slow = site.question(shop, sign_in, None, 290).await;
+    let r = site.answer(&slow, &phone.sign(&slow["options"], &says)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// Whoever guesses learns nothing: all that comes of looking a passkey up gets one answer, and after thirty of them the
+/// address waits a minute. The app's own server does not, for it speaks for everybody.
+#[tokio::test]
+async fn whoever_guesses_learns_nothing_and_has_to_wait() {
+    let site = Site::with_passkeys().await;
+    let (says, bound) = (Says::at(PAGE), Says::at(PAGE).name(NAME));
+    let counted = |count: u32| Says { count: Some(count), ..bound.clone() };
+    let shop = Some(site.a_id);
+    let (ana, bo) = (site.person().await, site.stack.account(site.a_id, "bo@example.test").await);
+    let mut phone = site.passkey(ana, shop, &bound).await;
+    let mut key = site.passkey(ana, shop, &counted(7)).await;
+    let mut of_blog = site.passkey(ana, Some(site.b_id), &bound).await;
+    let mut of_the_pages = site.passkey(ana, None, &bound).await;
+    let mut from_before = site.passkey(ana, shop, &Says::at(PAGE).name("old.test")).await;
+    let mut of_bo = site.passkey(bo, shop, &bound).await;
+    of_bo.handle.clone_from(&phone.handle);
+    let mut gone = site.passkey(ana, shop, &bound).await;
+    let id = HEXLOWER.encode(&gone.id);
+    site.sql(&format!("DELETE FROM auth_private.factors WHERE credential_id = decode('{id}', 'hex')")).await;
+    let made = json!({
+        "challenge": encode(b"anything"), "rp": { "id": NAME }, "user": { "id": encode(&phone.handle) },
+    });
+    let mut unknown = Passkey::create(&made, &says).0;
+    let mut forged = Passkey::create(&made, &says).0;
+    forged.id.clone_from(&phone.id);
+    let before = (site.kept().await, site.sessions().await);
+    let (host, server) = (api_host(&site.a), [("apikey", site.a_secret.as_str())]);
+    let r = site.call(&host, Method::GET, "/auth/v1/settings", &server, None).await;
+    assert_eq!(r.status, StatusCode::OK, "its key is a known one from now on: {}", r.text);
+
+    let asked = site.asked().await;
+    let options = &asked["options"];
+    let answers = [
+        ("nobody has it", unknown.sign(options, &says)),
+        ("it was removed", gone.sign(options, &says)),
+        ("another project's", of_blog.sign(options, &says)),
+        ("the person's, for the sign-in pages", of_the_pages.sign(options, &says)),
+        ("of the name before", from_before.sign(options, &bound)),
+        ("signed with another key", forged.sign(options, &says)),
+        ("it says that it is somebody else's", of_bo.sign(options, &says)),
+        ("it could be copied before", phone.sign(options, &says.clone().flags(PRESENT | VERIFIED))),
+        ("its counter stands still", key.sign(options, &counted(7))),
+    ];
+    let refusal = json!({ "code": "webauthn_verification_failed", "message": "Credential verification failed" });
+    for (what, signed) in &answers {
+        let r = site.answer(&asked, signed).await;
+        assert_eq!((r.status, &r.body), (StatusCode::BAD_REQUEST, &refusal), "{what}");
+    }
+    assert_eq!((site.kept().await, site.sessions().await), before);
+    let used = "SELECT count(*) FROM auth_private.factors WHERE last_used_at IS NOT NULL OR sign_count NOT IN (0, 7)";
+    assert_eq!(site.stack.scalar(used).await, 0);
+
+    // What is refused before that is no guess: an app that is set up wrong locks nobody out.
+    for _ in 0..40 {
+        let r = site.answer(&asked, &phone.sign(options, &Says::at("https://evil.shop.test"))).await;
+        assert_eq!(refused(&r), "400 webauthn_verification_failed");
+    }
+    let r = site.answer(&asked, &phone.sign(options, &says)).await;
+    assert_eq!(r.status, StatusCode::OK, "the question was good all the time: {}", r.text);
+    for _ in answers.len()..40 {
+        site.answer(&asked, &unknown.sign(options, &says)).await;
+    }
+    let r = site.use_passkey(&mut phone, &says).await;
+    assert_eq!(refused(&r), "429 over_request_rate_limit");
+    assert_eq!(r.headers["retry-after"], "60");
+    let (path, here) = (format!("/auth/v1{SIGN_IN}"), "203.0.113.7:40000");
+    let (elsewhere, public) = ("198.51.100.61:40000", [("apikey", site.a.as_str())]);
+    for (what, peer, key) in [("another address", elsewhere, &public), ("the app's server", here, &server)] {
+        let asked = site.asked().await;
+        let body = said(&asked, &phone.sign(&asked["options"], &says)).to_string();
+        let r = site.call_from(peer, &host, Method::POST, &path, key, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+    }
+    site.stack.teardown().await;
+}
+
+/// Whoever may not come in does not with a passkey either: a ban, an address that nobody has shown to be theirs, and an
+/// account that the app has deleted.
+#[tokio::test]
+async fn a_passkey_does_not_get_past_what_holds_for_everybody() {
+    let site = Site::with_passkeys().await;
+    let says = Says::at(PAGE);
+    let (mut phone, _) = Session::new(&site).await.new_passkey().await;
+    let before = (site.kept().await, site.sessions().await);
+    let account = |change: &str| format!("UPDATE auth.consents SET {change} WHERE project_id = '{}'", site.a_id);
+    let person = |change: &str| format!("UPDATE auth.users SET {change} WHERE email = '{EMAIL}'");
+    let banned = "status = 'banned', banned_until = now() + interval '1 day'";
+    for (away, back, refusal) in [
+        (person(banned), person("status = 'active', banned_until = NULL"), "403 user_banned"),
+        (account("banned_until = 'infinity'"), account("banned_until = NULL"), "403 user_banned"),
+        (account("email_confirmed_at = NULL"), account("email_confirmed_at = now()"), "403 email_not_confirmed"),
+        (account("deleted_at = now()"), account("deleted_at = NULL"), "400 webauthn_verification_failed"),
+    ] {
+        site.sql(&away).await;
+        assert_eq!(refused(&site.use_passkey(&mut phone, &says).await), refusal, "{away}");
+        assert_eq!((site.kept().await, site.sessions().await), before, "{away}");
+        site.sql(&back).await;
+    }
+    assert_eq!(site.use_passkey(&mut phone, &says).await.status, StatusCode::OK);
     site.stack.teardown().await;
 }

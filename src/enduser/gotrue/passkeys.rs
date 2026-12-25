@@ -1,13 +1,13 @@
-//! `supabase.auth.registerPasskey` and `supabase.auth.passkey.*` (auth.md "Phase B: passkeys"): the passkeys of a
-//! project's own accounts, which the pages of its app ask for. A person's are for the sign-in pages, and no answer here
-//! tells that there are any (docs/auth-parity.md rule 6).
+//! `supabase.auth.signInWithPasskey`, `registerPasskey` and `passkey.*` (auth.md "Phase B: passkeys"): the passkeys of
+//! a project's own accounts, which the pages of its app ask for. A person's are for the sign-in pages, and no answer
+//! here tells that there are any (docs/auth-parity.md rule 6).
 
 use std::fmt::Display;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use http::StatusCode;
 use serde::Deserialize;
@@ -17,12 +17,16 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::factors::{Call, admitted, no_guests};
-use super::{Error, client, done, reply};
+use super::{Error, SCOPE, client, done, gotrue_session, reply};
+use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::factors::{self, Answers, Look, MAX_NAME, NewPasskey, Passkey, Unfit, Verdict};
 use crate::enduser::passkeys::{self, Challenge, Holder, Purpose, Question, Site, Still, Unasked};
+use crate::enduser::session::{self, ForApp, Proof, Refused as NoSession};
+use crate::enduser::store::Way;
 use crate::enduser::web::Ctx;
 use crate::enduser::webauthn::{Answer, Refused, first_name};
+use crate::enduser::{connect, limit_tripped, takes_new_accounts};
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::wsdb::{Json, first};
@@ -33,6 +37,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/auth/v1/passkeys/{id}", patch(rename).delete(remove))
         .route("/auth/v1/passkeys/registration/options", post(ask_new))
         .route("/auth/v1/passkeys/registration/verify", post(add))
+        .route("/auth/v1/passkeys/authentication/options", post(ask))
+        .route("/auth/v1/passkeys/authentication/verify", post(answer))
 }
 
 // ------------------------------------------------------------------ refusals, in GoTrue's words
@@ -130,6 +136,70 @@ async fn still(state: &AppState, project: Uuid, site: &Site, origin: &str) -> Re
         Still::Here => Ok(()),
         Still::Off => Err(off()),
         Still::Left => Err(refused(Refused::Origin)),
+    }
+}
+
+// ------------------------------------------------------------------ signing in
+
+/// Whoever signs in is nobody yet, so the question is for anybody.
+fn to_sign_in(site: &Site) -> Question<'_> {
+    Question { site, purpose: Purpose::SignIn, whom: &[] }
+}
+
+/// `POST /auth/v1/passkeys/authentication/options` (`signInWithPasskey`, first half). It writes nothing.
+async fn ask(State(state): State<AppState>, ctx: Ctx) -> Response {
+    let result = async {
+        let client = client(&state, &ctx).await?;
+        let site = site(&state, &ctx, &client)?;
+        let challenge = to_sign_in(&site).ask(&ctx.macs, OffsetDateTime::now_utc())?;
+        Ok(asks(&challenge, challenge.to_sign_in(&site)))
+    };
+    reply(result.await)
+}
+
+/// `POST /auth/v1/passkeys/authentication/verify` (`signInWithPasskey`, second half): a session, which has passed the
+/// second step when the device has checked who holds it.
+async fn answer(State(state): State<AppState>, ctx: Ctx, raw: Bytes) -> Response {
+    // The project's own secret key passes a blocked address (auth.md "Limits").
+    if ctx.server_key.is_none() && state.enduser.limits.token_blocked(ctx.ip) {
+        limit_tripped(&state, ctx.tenant.workspace_id, "token_failures");
+        return Error::rate_limited().into_response();
+    }
+    reply(sign_in(&state, &ctx, &raw).await)
+}
+
+async fn sign_in(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Value, Error> {
+    let client = client(state, ctx).await?;
+    let site = site(state, ctx, &client)?;
+    let (id, answer) = answered(raw)?;
+    let shown = site.place().shown(&answer).map_err(refused)?;
+    let asked = answers(&to_sign_in(&site), ctx, &shown.challenge, id)?;
+    still(state, client.row.project_id, &site, &shown.origin).await?;
+    // From here on something was looked up: whether anybody has the passkey is not said, and guesses are counted.
+    let failed = |why: &str, answer: Error| {
+        tracing::debug!(workspace = %ctx.tenant.workspace_id, why, "passkey refused");
+        state.enduser.limits.token_failed(ctx.ip);
+        answer
+    };
+    let nobodys = bad("webauthn_verification_failed", "Credential verification failed");
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let proven = passkeys::proven(&mut conn, &site, asked, &shown).await?;
+    let (used, held) = proven.map_err(|why| failed(&why, nobodys))?;
+    if held.unconfirmed {
+        return Err(Error::new(StatusCode::FORBIDDEN, "email_not_confirmed", "Email not confirmed"));
+    }
+    let Json(user) = &held.user;
+    if !user.active() {
+        return Err(Error::banned_bearer());
+    }
+    let proof = Proof::of(user, Way::passkey(&used));
+    let open = takes_new_accounts(&client);
+    let app = ForApp { client: &client, env: EnvironmentKind::Production, scope: SCOPE, open };
+    match session::complete(state, ctx, &mut conn, proof, app).await {
+        Ok(done) => Ok(gotrue_session(done.tokens, &done.granted.user())?),
+        Err(NoSession::Stale | NoSession::Closed) => Err(failed("it was used a moment ago, or is gone", unasked())),
+        Err(NoSession::Banned) => Err(Error::banned_bearer()),
+        Err(NoSession::Failed(err)) => Err(err.into()),
     }
 }
 

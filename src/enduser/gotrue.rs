@@ -602,7 +602,7 @@ async fn signed_in(
     let open = crate::enduser::takes_new_accounts(client);
     match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE, open }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, &done.granted.user())?),
-        Err(Refused::Password) => Err(Error::invalid_credentials()),
+        Err(Refused::Stale) => Err(Error::invalid_credentials()),
         // A closed project and a person without an account here: as an
         // unknown address.
         Err(Refused::Closed) if password => Err(Error::invalid_credentials()),

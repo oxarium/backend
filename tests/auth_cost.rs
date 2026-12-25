@@ -308,16 +308,18 @@ async fn a_second_step_stays_within_its_round_trips() {
 }
 
 /// What an app does with the passkeys of an account: to add or remove one the account is held and read, then one write.
-/// A new name is one statement, whose commit does not show here (`WITH … SELECT`).
+/// A new name is one statement, whose commit does not show here (`WITH … SELECT`). Whoever may sign in is asked without
+/// the database, and the answer costs what a password does.
 #[tokio::test]
 async fn passkeys_of_an_account_stay_within_their_round_trips() {
     let site = Site::with_passkeys().await;
     let session = Session::new(&site).await;
     let [mut asking, mut adding, mut listing, mut naming, mut removing] = [NONE_YET; 5];
+    let [mut inviting, mut entering] = [NONE_YET; 2];
     for _ in 0..3 {
         let ask = session.post("/passkeys/registration/options", json!({}));
         let asked = counted(&site, &mut asking, ask).await.body;
-        let made = Passkey::create(&asked["options"], &Says::at(PAGE)).1;
+        let (mut device, made) = Passkey::create(&asked["options"], &Says::at(PAGE));
         let made = json!({ "challenge_id": asked["challenge_id"], "credential": made });
         let add = session.post("/passkeys/registration/verify", made);
         let added = counted(&site, &mut adding, add).await;
@@ -328,11 +330,19 @@ async fn passkeys_of_an_account_stay_within_their_round_trips() {
         let name = session.call(Method::PATCH, &path, Some(json!({ "friendly_name": "phone" })));
         let named = counted(&site, &mut naming, name).await;
         assert_eq!(named.body["friendly_name"], "phone", "{}", named.text);
+        let ask = session.post("/passkeys/authentication/options", json!({}));
+        let asked = counted(&site, &mut inviting, ask).await.body;
+        let signed = device.sign(&asked["options"], &Says::at(PAGE));
+        let signed = json!({ "challenge_id": asked["challenge_id"], "credential": signed });
+        let enter = session.post("/passkeys/authentication/verify", signed);
+        let entered = counted(&site, &mut entering, enter).await;
+        assert_eq!(entered.status, StatusCode::OK, "{}", entered.text);
         let removed = counted(&site, &mut removing, session.call(Method::DELETE, &path, None)).await;
         assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text);
     }
     assert_eq!((asking, listing, naming), ((1, 0), (1, 0), (1, 0)), "(round trips, commits)");
     assert_eq!((adding, removing), ((2, 1), (2, 1)), "(round trips, commits)");
+    assert_eq!((inviting, entering), ((0, 0), (2, 1)), "(round trips, commits)");
     site.stack.teardown().await;
 }
 

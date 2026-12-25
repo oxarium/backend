@@ -15,14 +15,14 @@ use uuid::Uuid;
 use super::step::{self, Proven};
 use super::{Context, Post, View, ask_for_code, post, render_signin};
 use crate::enduser::pages::{Page, T};
-use crate::enduser::passkeys::{self, Purpose, Question, Site, Unasked, Used};
-use crate::enduser::store::{User, Way};
+use crate::enduser::passkeys::{self, Held, Purpose, Question, Site, Unasked, Used};
+use crate::enduser::store::Way;
 use crate::enduser::web::{Ctx, failure_page, message_page};
-use crate::enduser::webauthn::{Answer, Refused, Shown};
+use crate::enduser::webauthn::{Answer, Shown};
 use crate::enduser::{connect, limit_tripped, mail};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use crate::wsdb::Conn;
+use crate::wsdb::{Conn, Json};
 
 /// Nobody but the browser that got the page may answer.
 fn question<'a>(site: &'a Site, pre: &'a str) -> Question<'a> {
@@ -99,17 +99,18 @@ pub async fn answer(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
 }
 
 async fn sign_in(state: &AppState, ctx: &Ctx, c: &Context, pre: &str, credential: &str) -> Result<Response, No> {
-    let (used, user, conn) = proven(state, ctx, c, pre, credential).await?;
+    let (used, held, conn) = proven(state, ctx, c, pre, credential).await?;
+    let Json(user) = &held.user;
     if !user.active() {
         return Err(No::Inactive);
     }
     // As after a password: only a proven address gets a session here.
-    if !user.email_verified {
+    if held.unconfirmed {
         drop(conn);
         let page = (View::SignIn, user.email.as_str());
         return Ok(ask_for_code(state, ctx, (c, pre), page, &user.email, mail::Purpose::SignIn).await);
     }
-    let proven = Proven::of(&user, Way::passkey(&used));
+    let proven = Proven::of(user, Way::passkey(&used));
     let page = step::sign_in(state, ctx, conn, (c, pre), &proven).await?;
     page.ok_or_else(|| no("it was used a moment ago, or is gone"))
 }
@@ -121,7 +122,7 @@ async fn proven(
     c: &Context,
     pre: &str,
     credential: &str,
-) -> Result<(Used, User, Conn), No> {
+) -> Result<(Used, Held, Conn), No> {
     let site = Site::pages(&ctx.tenant.issuer).filter(|_| c.methods.passkey).ok_or(No::Off)?;
     if state.enduser.limits.token_blocked(ctx.ip) {
         return Err(No::Blocked);
@@ -131,17 +132,8 @@ async fn proven(
         return Err(No::Off);
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let held = passkeys::of_person(&mut conn, &site, &shown.credential_id).await?;
-    let held = held.ok_or_else(|| no("nobody has it"))?;
-    let user = held.user.0;
-    if shown.handle != user.id.to_string().as_bytes() {
-        return Err(no("it is somebody else's than it says"));
-    }
-    let used = held.passkey.proven(&site, asked, &shown).map_err(no)?;
-    if !used.verified {
-        return Err(no(Refused::Verification));
-    }
-    Ok((used, user, conn))
+    let (used, held) = passkeys::proven(&mut conn, &site, asked, &shown).await?.map_err(No::Refused)?;
+    Ok((used, held, conn))
 }
 
 /// What the device says, and the question that it answers. Nothing is looked up for it.

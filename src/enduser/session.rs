@@ -7,10 +7,12 @@
 //! directly; the hosted pages and the OIDC code flow move onto it as they
 //! are touched.
 
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
+use crate::enduser::factors::{Kind, Passed};
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::store::{self, Granted, NewRefresh, NewSession, Opening, User, Way};
 use crate::enduser::token;
@@ -58,9 +60,11 @@ pub struct Completed {
 
 /// Why no session was opened.
 pub enum Refused {
-    /// While a password sign-in hashed, the failure limits were reached or
-    /// somebody set a new password: it answers like a wrong one.
-    Password,
+    /// What proved it counts no longer. While a password sign-in hashed, the
+    /// failure limits were reached or somebody set a new password: it answers
+    /// like a wrong one. What a passkey has signed was used before, or the
+    /// passkey is gone.
+    Stale,
     /// The project bans the user: the session just opened is ended again.
     Banned,
     /// The project takes no new accounts and the user has none there:
@@ -91,8 +95,10 @@ pub async fn complete(
 ) -> Result<Completed, Refused> {
     let keys = ctx.keys(state).await?;
     let user = proof.user;
+    let passkey = proof.way.passkey;
     // A closed project takes no new account (one round trip more, only then).
-    if !app.open && !store::has_account(conn, user.id, app.client.row.project_id).await? {
+    // Whoever has a passkey for it has an account.
+    if !app.open && passkey.is_none() && !store::has_account(conn, user.id, app.client.row.project_id).await? {
         return Err(Refused::Closed);
     }
     // The session's own token is never handed out: no cookie on this path.
@@ -101,6 +107,13 @@ pub async fn complete(
     let session_id = Uuid::now_v7();
     let session_hash = token_hash(&session_token);
     let refresh_hash = ctx.bound_hash(&refresh_token);
+    // Whose device has checked who holds it has passed the second step with it.
+    let step = passkey.filter(|used| used.verified).map(|used| Passed {
+        factor: Some(used.passkey),
+        method: Some(Kind::Passkey.method().to_owned()),
+        at: Some(OffsetDateTime::now_utc()),
+        counts: true,
+    });
     let opening = Opening {
         session: NewSession {
             id: session_id,
@@ -125,7 +138,7 @@ pub async fn complete(
             scope: app.scope,
             env: app.env.as_str(),
             confidential: false,
-            step: None,
+            step: step.as_ref(),
         },
         step_of: proof.step_of,
         rehash: proof.rehash.as_ref(),
@@ -137,7 +150,7 @@ pub async fn complete(
         if let Some(attempt) = &proof.attempt {
             attempt.failed(conn).await?;
         }
-        return Err(Refused::Password);
+        return Err(Refused::Stale);
     };
     if granted.project_banned {
         // Found in the write's own answer; only a banned sign-in pays the
