@@ -21,7 +21,9 @@ use axum::body::Body;
 use browser::Browser;
 use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
+use oxarium_backend::crypto::Aad;
 use oxarium_backend::enduser::connect;
+use oxarium_backend::enduser::factors::Enrolment;
 use oxarium_backend::enduser::flow::{new_token, token_hash};
 use oxarium_backend::enduser::store::{NewGrant, create_grant};
 use oxarium_backend::http::extract::PeerAddr;
@@ -29,6 +31,7 @@ use oxarium_backend::state::AppState;
 use oxarium_backend::totp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use two_projects::{EMAIL, Site};
 use uuid::Uuid;
 
 const PASSWORD: &str = "a long and unusual pass";
@@ -275,7 +278,8 @@ async fn looks_at_factors(stack: &Stack) -> i64 {
 
 /// Who has no second step pays nothing for it: neither the sign-in with a password of the account's own nor a refresh
 /// nor `getUser` looks into the table of the factors. The password of the workspace's pages opens a project's API only
-/// as long as its person has no second step there, so that check looks once.
+/// as long as its person has no second step there: the check looks, and as the session opens the same statement looks
+/// again, for a step that came while the password was hashed.
 #[tokio::test]
 async fn without_a_second_step_nobody_looks_for_one() {
     const TIMES: i64 = 100;
@@ -316,28 +320,82 @@ async fn without_a_second_step_nobody_looks_for_one() {
         let (status, new) = sign_in(&state, peer, &key, &email, PASSWORD).await;
         assert_eq!(status, StatusCode::OK, "{new}");
     }
-    assert_eq!(looks_at_factors(&stack).await - before, TIMES, "the password of the workspace's pages");
+    assert_eq!(looks_at_factors(&stack).await - before, 2 * TIMES, "the password of the workspace's pages");
     stack.teardown().await;
 }
 
-/// The way over the workspace's pages from the password to the app's code: the check, the session with the code's
-/// project, the browser, the code. A second step adds the page that asks for it.
+/// Gives the person, or their account in `project`, an authenticator app: its secret.
+async fn device(site: &Site, project: Option<Uuid>) -> String {
+    let new = Enrolment::new().unwrap();
+    let secret = new.secret();
+    let aad = Aad::EndUserFactor { workspace_id: site.stack.owner.workspace_id, factor_id: new.id };
+    let sealed = site.stack.app.state.keyring.seal(&totp::decode_secret(&secret).unwrap(), aad).unwrap();
+    let add = "INSERT INTO auth_private.factors (id, user_id, project_id, kind, key_id, sealed, verified_at) \
+               SELECT $1, id, $2, 'totp', $3, $4, now() FROM auth.users WHERE email = $5";
+    let add = sqlx::query(add).bind(new.id).bind(project).bind(&sealed.key_id).bind(&sealed.blob).bind(EMAIL);
+    assert_eq!(add.execute(&mut site.stack.admin().await).await.unwrap().rows_affected(), 1);
+    secret
+}
+
+/// The ways over the workspace's pages to the app's code: with a password, with a mailed code, and of somebody who is
+/// signed in. A second step adds one request, with its code: the person's own as they sign in, which makes none of the
+/// ways dearer, and an account's each time before its app gets a code, which is refused first and so costs two more.
 #[tokio::test]
 async fn the_pages_sign_in_within_their_round_trips() {
     let site = two_projects::site().await;
     let state = site.stack.app.state.clone();
+    let mut admin = site.stack.admin().await;
     let mut browser = Browser::at(&site, &site.a).await;
     browser.password().await.onward().await.expect("the first sign-in");
 
-    let mut plain = NONE_YET;
-    for _ in 0..3 {
-        let mut browser = Browser::at(&site, &site.a).await;
-        let before = state.wsdb.counts();
-        browser.password().await;
-        plain = fewest(plain, before, state.wsdb.counts());
-        assert!(browser.code().is_some(), "{}", browser.page.text);
+    // Round trips and commits: a password, a mailed code, the code of the step, the app's next code.
+    let nobody = ("no second step", None, [(5, 3), (7, 6), NONE_YET, (2, 2)]);
+    let person = ("the person's", Some(None), [(4, 2), (6, 5), (5, 3), (2, 2)]);
+    let account = ("the account's", Some(Some(site.a_id)), [(7, 4), (9, 7), (3, 2), (4, 3)]);
+    for (whose, project, budget) in [nobody, person, account] {
+        let secret = match project {
+            Some(project) => Some(device(&site, project).await),
+            None => None,
+        };
+        let asked = |browser: &Browser<'_>, asked: bool| {
+            let page = &browser.page.text;
+            assert_eq!((browser.asks("/signin/step"), browser.code().is_some()), (asked, !asked), "{whose}: {page}");
+        };
+        let mut cost = [NONE_YET; 4];
+        for _ in 0..3 {
+            // Mails, codes and guesses are limited, and a code of the app passes once.
+            let fresh = "DELETE FROM auth_private.codes; DELETE FROM auth_private.attempts; \
+                         UPDATE auth_private.factors SET last_step = 0";
+            sqlx::raw_sql(fresh).execute(&mut admin).await.unwrap();
+
+            let mut browser = Browser::at(&site, &site.a).await;
+            browser.send("/signin/email", &[("email", EMAIL)]).await;
+            let code = site.mailed_code(EMAIL);
+            let before = state.wsdb.counts();
+            browser.send("/signin/code", &[("code", &code)]).await;
+            cost[1] = fewest(cost[1], before, state.wsdb.counts());
+            asked(&browser, secret.is_some());
+
+            let mut browser = Browser::at(&site, &site.a).await;
+            let before = state.wsdb.counts();
+            browser.password().await;
+            cost[0] = fewest(cost[0], before, state.wsdb.counts());
+            asked(&browser, secret.is_some());
+            if let Some(secret) = &secret {
+                let before = state.wsdb.counts();
+                browser.step(&shown(secret, 0)).await;
+                cost[2] = fewest(cost[2], before, state.wsdb.counts());
+                asked(&browser, false);
+            }
+
+            let before = state.wsdb.counts();
+            browser.enter(&site.a).await;
+            cost[3] = fewest(cost[3], before, state.wsdb.counts());
+            asked(&browser, project == Some(Some(site.a_id)));
+        }
+        assert_eq!(cost, budget, "{whose}");
+        sqlx::query("DELETE FROM auth_private.factors").execute(&mut admin).await.unwrap();
     }
-    println!("password on the pages, up to the app's code (round trips, commits): {plain:?}");
     site.stack.teardown().await;
 }
 
