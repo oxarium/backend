@@ -6,7 +6,8 @@
 //! extensions and are not restored, so `format_type`, `pg_get_expr` and the
 //! `pg_get_*def` functions qualify every user object and leave extension
 //! types and functions unqualified (they resolve in the target, where the
-//! agent installs the allowed extensions).
+//! agent installs the allowed extensions). Those of an extension in a schema
+//! that is restored come with that schema's name ([`super::names`]).
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -15,6 +16,7 @@ use tokio::sync::Notify;
 
 use super::JobError;
 use super::access::{Access, Questions};
+use super::names::Member;
 use super::source::{SILENCE_MAX, SourceConn, TABLE_MAX, query_error, snapshot};
 use crate::db::pgwire::Statement;
 
@@ -168,6 +170,8 @@ pub struct Function {
     /// `f`, `p`, `a` (aggregate) or `w` (window).
     pub kind: String,
     pub language: String,
+    /// The `search_path` that it sets for itself.
+    pub path: Option<String>,
     pub def: Option<String>,
 }
 
@@ -218,6 +222,7 @@ pub struct Unsupported {
 #[derive(Debug, Default)]
 pub struct Catalog {
     pub extensions: Vec<Extension>,
+    pub members: Vec<Member>,
     /// Schemas to restore, in name order.
     pub schemas: Vec<String>,
     /// Supabase-managed schemas present at the source.
@@ -416,6 +421,26 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
     let path: Vec<String> = path.iter().map(|s| ident(s)).collect();
     conn.simple(&format!("SET LOCAL search_path TO {}", path.join(", "))).await.map_err(|e| query_error(&e))?;
 
+    // The type of a table's rows has the table's name, and says nothing of the extension that the table is of.
+    c.members = rows_of(
+        &mut left,
+        conn,
+        &format!(
+            "SELECT jsonb_build_object('schema', n.nspname, 'name', x.name, 'extensions', jsonb_agg(DISTINCT e.extname)) \
+             FROM (SELECT 'pg_class'::regclass AS class, oid, relnamespace AS schema, relname AS name FROM pg_class \
+                    WHERE relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
+                   UNION ALL SELECT 'pg_proc'::regclass, oid, pronamespace, proname FROM pg_proc \
+                   UNION ALL SELECT 'pg_type'::regclass, t.oid, t.typnamespace, t.typname FROM pg_type t \
+                    WHERE NOT EXISTS (SELECT 1 FROM pg_class r WHERE r.oid = t.typrelid AND r.relkind <> 'c') \
+                   UNION ALL SELECT 'pg_operator'::regclass, oid, oprnamespace, oprname FROM pg_operator \
+                   UNION ALL SELECT 'pg_opclass'::regclass, oid, opcnamespace, opcname FROM pg_opclass) x \
+             JOIN pg_namespace n ON n.oid = x.schema \
+             LEFT JOIN pg_depend d ON d.classid = x.class AND d.objid = x.oid AND d.deptype = 'e' \
+             LEFT JOIN pg_extension e ON e.oid = d.refobjid \
+             WHERE {filter} GROUP BY n.nspname, x.name HAVING bool_and(e.oid IS NOT NULL) ORDER BY n.nspname, x.name"
+        ),
+    )
+    .await?;
     c.types = rows_of(
         &mut left,
         conn,
@@ -524,6 +549,7 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         &format!(
             "SELECT jsonb_build_object('oid', p.oid::bigint, 'schema', n.nspname, 'name', p.proname, \
                'args', pg_get_function_identity_arguments(p.oid), 'kind', p.prokind::text, 'language', l.lanname, \
+               'path', (SELECT substr(s, 13) FROM unnest(p.proconfig) s WHERE s LIKE 'search\\_path=%'), \
                'def', CASE WHEN p.prokind IN ('f', 'p') AND l.lanname IN ('sql', 'plpgsql') \
                            THEN pg_get_functiondef(p.oid) END) \
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang \

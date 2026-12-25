@@ -174,7 +174,7 @@ pub struct Routine {
     pub oid: u32,
     pub schema: String,
     pub name: String,
-    /// The types of its arguments.
+    /// The types of its arguments; one of an extension without its schema, which may be another one here.
     pub signature: String,
     /// As a statement names it.
     pub written: String,
@@ -326,8 +326,14 @@ impl Questions {
                 not_extension_member("pg_class", "c.oid")
             ),
             routines: format!(
-                "{WHO} SELECT jsonb_build_object('oid', p.oid::bigint, 'schema', n.nspname, 'name', p.proname, \
-                   'signature', coalesce((SELECT string_agg(format_type(t.type, NULL), ', ' ORDER BY t.i) \
+                "{WHO}, extended(oid, name) AS MATERIALIZED ( \
+                     SELECT x.oid, x.name FROM pg_type t \
+                       JOIN pg_depend d ON d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e' \
+                       CROSS JOIN LATERAL (VALUES (t.oid, quote_ident(t.typname)), \
+                                                  (t.typarray, quote_ident(t.typname) || '[]')) x(oid, name)) \
+                 SELECT jsonb_build_object('oid', p.oid::bigint, 'schema', n.nspname, 'name', p.proname, \
+                   'signature', coalesce((SELECT string_agg(coalesce((SELECT e.name FROM extended e WHERE e.oid = t.type), \
+                                                                     format_type(t.type, NULL)), ', ' ORDER BY t.i) \
                                           FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY t(type, i)), ''), \
                    'written', p.oid::regprocedure::text, \
                    'callable', p.prokind = 'f' AND p.prorettype <> 'trigger'::regtype \
