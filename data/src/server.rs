@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Patience, Payload, SMALL};
-use crate::cache::{self, Cache};
+use crate::cache::{self, Cache, LoadError};
 use crate::conn::Dropped;
 use crate::errors::{Told, told};
 use crate::parse::{Limits, parse_query};
@@ -109,15 +109,71 @@ struct Db<D: Dial> {
     size: usize,
     user: Arc<Pool<D>>,
     service: Arc<Pool<D>>,
-    cache: RwLock<Option<(Arc<Cache>, Vec<String>)>>,
-    loading: tokio::sync::Mutex<()>,
-    /// A new connection read another version, or `NOTIFY pgrst` came.
-    stale: AtomicBool,
+    cache: RwLock<Option<Loaded>>,
+    loading: Arc<tokio::sync::Mutex<()>>,
+    /// Goes up when a new connection reads another version and when `NOTIFY pgrst` comes: a schema cache that
+    /// was loaded before is an old one.
+    mark: AtomicU64,
     /// The database cannot be served (`LoadError::Setup`): when it was seen, and why. Requests answer
     /// `503` for a while ([`look_again`]), without a catalogue read each.
     unset: Mutex<Option<(Instant, &'static str)>>,
     /// When a load of the schema cache failed last, for a reason that may be gone the next time.
     failed: Mutex<Option<Instant>>,
+}
+
+/// A schema cache, the schemas it was loaded for, and [`Db::mark`] when its load began.
+struct Loaded {
+    cache: Arc<Cache>,
+    schemas: Vec<String>,
+    mark: u64,
+}
+
+impl<D: Dial> Db<D> {
+    /// The schema cache, unless it is an old one or of other schemas.
+    fn current(&self, schemas: &[String]) -> Option<Arc<Cache>> {
+        let mark = self.mark.load(Ordering::Acquire);
+        read(&self.cache).as_ref().filter(|l| l.mark == mark && l.schemas == schemas).map(|l| l.cache.clone())
+    }
+}
+
+/// Loads the schema cache of a project, and keeps it or what stands against it.
+async fn load<D: Dial, C: Cancel>(
+    db: Arc<Db<D>>,
+    db_ref: String,
+    schemas: Vec<String>,
+    cancel: Arc<C>,
+    budget: Arc<Budget>,
+    report: Arc<Report>,
+) -> Result<Arc<Cache>, LoadError> {
+    let mark = db.mark.load(Ordering::Acquire);
+    let room = budget::Room {
+        budget: &budget,
+        project: &db.bytes,
+        wait: QUEUE_WAIT,
+        by: Instant::now() + LOAD_WITHIN,
+        max: cache::ANSWER_MAX,
+    };
+    match cache::load(&db.user, &*cancel, &schemas, room).await {
+        Ok(loaded) => {
+            let loaded = Arc::new(loaded);
+            *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            report.cleared(&db_ref);
+            *db.cache.write().unwrap_or_else(PoisonError::into_inner) =
+                Some(Loaded { cache: loaded.clone(), schemas, mark });
+            Ok(loaded)
+        }
+        Err(LoadError::Setup(code)) => {
+            tracing::warn!(db = db_ref, error = code, "the database cannot be served by the Data API");
+            report.error(&db_ref, code);
+            *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
+            Err(LoadError::Setup(code))
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, "the schema cache could not be loaded");
+            *db.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            Err(e)
+        }
+    }
 }
 
 pub struct Service<C: Connect> {
@@ -128,7 +184,7 @@ pub struct Service<C: Connect> {
     parse_limits: Limits,
     /// Connections per database when the snapshot names none.
     pool_data: usize,
-    report: Report,
+    report: Arc<Report>,
     /// Bodies being read and answers not yet sent ([`crate::budget`]).
     budget: Arc<Budget>,
 }
@@ -217,7 +273,7 @@ impl<C: Connect> Service<C> {
             dbs: Mutex::new(HashMap::new()),
             parse_limits: Limits::default(),
             pool_data: POOL_DATA,
-            report: Report::new(),
+            report: Arc::new(Report::new()),
             budget: Arc::new(Budget::new(budget::BYTES)),
         }
     }
@@ -308,8 +364,8 @@ impl<C: Connect> Service<C> {
                     user,
                     service,
                     cache: RwLock::new(None),
-                    loading: tokio::sync::Mutex::new(()),
-                    stale: AtomicBool::new(false),
+                    loading: Arc::default(),
+                    mark: AtomicU64::new(0),
                     unset: Mutex::new(None),
                     failed: Mutex::new(None),
                 })
@@ -326,26 +382,22 @@ impl<C: Connect> Service<C> {
         })
     }
 
-    /// The schema cache, loaded when there is none or an old one. One request loads it and the others wait. What
-    /// that load finds out holds for all of them, also that it failed: none waits for longer than one load takes.
-    async fn cache(&self, db: &Db<C::D>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
+    /// The schema cache, loaded when there is none or an old one. One load runs at a time and the others wait. What
+    /// it finds out holds for all of them, also that it failed: none waits for longer than one load takes. The load
+    /// is a task of its own, so it ends though the client who asked first leaves.
+    async fn cache(&self, db: &Arc<Db<C::D>>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
         if let Some(answer) = self.unset(db, db_ref) {
             return Err(answer);
         }
-        let stale = db.stale.load(Ordering::Acquire) || db.user.take_stale() || db.service.take_stale();
-        if stale {
-            db.stale.store(true, Ordering::Release);
+        if db.user.take_stale() | db.service.take_stale() {
+            db.mark.fetch_add(1, Ordering::AcqRel);
         }
-        let current =
-            |db: &Db<C::D>| read(&db.cache).as_ref().filter(|(_, s)| s.as_slice() == schemas).map(|(c, _)| c.clone());
-        if !stale && let Some(c) = current(db) {
+        if let Some(c) = db.current(schemas) {
             return Ok(c);
         }
         let asked = Instant::now();
-        let _one = db.loading.lock().await;
-        if !db.stale.load(Ordering::Acquire)
-            && let Some(c) = current(db)
-        {
+        let one = db.loading.clone().lock_owned().await;
+        if let Some(c) = db.current(schemas) {
             return Ok(c);
         }
         if let Some(answer) = self.unset(db, db_ref) {
@@ -354,31 +406,18 @@ impl<C: Connect> Service<C> {
         if db.failed.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at >= asked) {
             return Err(unavailable(2));
         }
-        db.stale.store(false, Ordering::Release);
-        let room = budget::Room {
-            budget: &self.budget,
-            project: &db.bytes,
-            wait: QUEUE_WAIT,
-            by: Instant::now() + LOAD_WITHIN,
-            max: cache::ANSWER_MAX,
-        };
-        let loaded = cache::load(&db.user, &*self.connect.canceller(), schemas, room).await.map_err(|e| {
-            db.stale.store(true, Ordering::Release);
-            if let cache::LoadError::Setup(code) = e {
-                tracing::warn!(db = db_ref, error = code, "the database cannot be served by the Data API");
-                self.report.error(db_ref, code);
-                *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
-                return not_set_up(code);
-            }
-            tracing::warn!(error = ?e, "the schema cache could not be loaded");
-            *db.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-            if matches!(e, cache::LoadError::NoRoom) { busy() } else { unavailable(2) }
-        })?;
-        *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.report.cleared(db_ref);
-        let loaded = Arc::new(loaded);
-        *db.cache.write().unwrap_or_else(PoisonError::into_inner) = Some((loaded.clone(), schemas.to_vec()));
-        Ok(loaded)
+        let (cancel, budget, report) = (self.connect.canceller(), self.budget.clone(), self.report.clone());
+        let load = load(db.clone(), db_ref.to_owned(), schemas.to_vec(), cancel, budget, report);
+        let loaded = tokio::spawn(async move {
+            let _one = one;
+            load.await
+        });
+        match loaded.await {
+            Ok(Ok(c)) => Ok(c),
+            Ok(Err(LoadError::Setup(code))) => Err(not_set_up(code)),
+            Ok(Err(LoadError::NoRoom)) => Err(busy()),
+            Ok(Err(_)) | Err(_) => Err(unavailable(2)),
+        }
     }
 
     /// One request. Its body is read only once the request is known to be planned; the answer is
@@ -669,7 +708,7 @@ impl<C: Connect> Service<C> {
                 && (ran.version.as_ref().is_some_and(|v| cache_version.as_ref() != Some(v))
                     || ran.outcome.schema_changed)
             {
-                db_run.stale.store(true, Ordering::Release);
+                db_run.mark.fetch_add(1, Ordering::AcqRel);
             }
             (ran, place)
         });
@@ -1376,14 +1415,15 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{
-        Connect, Login, Media, Role, Service, apply_range, error_status, host_of, media, prefer, range_header,
+        Connect, Loaded, Login, Media, Role, Service, apply_range, error_status, host_of, media, prefer, range_header,
         relation_of, request_cookies, request_headers, rows_body, search_path,
     };
-    use crate::cache::SCHEMA_TOO_LARGE;
+    use crate::cache::{Cache, SCHEMA_TOO_LARGE, Timeouts};
     use crate::conn::{Conn, ConnError};
     use crate::pool::Dial;
     use crate::revocations::Revocations;
     use crate::run::Cancel;
+    use crate::schema::Schema;
 
     /// A database that cannot be reached, which takes a moment to find out; how often that was tried.
     #[derive(Clone, Default)]
@@ -1438,6 +1478,30 @@ mod tests {
         let (answer, ()) = tokio::join!(ask(), finds);
         assert_eq!(answer.headers()["retry-after"], "30");
         assert_eq!(gone.0.load(Ordering::Relaxed), 2, "nobody looks again so soon");
+    }
+
+    #[tokio::test]
+    async fn a_load_ends_though_the_client_who_asked_leaves() {
+        let gone = Gone::default();
+        let service = Service::new(gone.clone(), Arc::new(RwLock::new(Revocations::new())));
+        let (db, schemas) = (service.db("gone", None), ["public".to_owned()]);
+        let none = Arc::new(Schema::new());
+        let old = Arc::new(Cache {
+            version: None,
+            anon: none.clone(),
+            authenticated: none.clone(),
+            service_role: none,
+            timeouts: Timeouts::default(),
+        });
+        *db.cache.write().unwrap() = Some(Loaded { cache: old, schemas: schemas.to_vec(), mark: 0 });
+        assert!(service.cache(&db, "gone", &schemas).await.is_ok());
+
+        // The schema changes. The first who asks for the new one leaves.
+        db.mark.fetch_add(1, Ordering::AcqRel);
+        let left = tokio::time::timeout(Duration::from_millis(10), service.cache(&db, "gone", &schemas)).await;
+        assert!(left.is_err(), "it had to wait");
+        assert!(service.cache(&db, "gone", &schemas).await.is_err(), "the old cache is not served again");
+        assert_eq!(gone.0.load(Ordering::Relaxed), 1, "the load that was begun went on");
     }
 
     fn row(values: &[Option<&str>]) -> Bytes {
