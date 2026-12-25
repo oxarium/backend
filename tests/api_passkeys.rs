@@ -1136,8 +1136,8 @@ async fn whoever_guesses_learns_nothing_and_has_to_wait() {
     site.stack.teardown().await;
 }
 
-/// Whoever may not come in does not with a passkey either: a ban, an address that nobody has shown to be theirs, and an
-/// account that the app has deleted.
+/// Whoever may not come in does not with a passkey either: a ban, and an account that the app has deleted. An address
+/// that nobody has confirmed keeps nobody out who was in to add one: the password opens the account as well.
 #[tokio::test]
 async fn a_passkey_does_not_get_past_what_holds_for_everybody() {
     let site = Site::with_passkeys().await;
@@ -1150,7 +1150,6 @@ async fn a_passkey_does_not_get_past_what_holds_for_everybody() {
     for (away, back, refusal) in [
         (person(banned), person("status = 'active', banned_until = NULL"), "403 user_banned"),
         (account("banned_until = 'infinity'"), account("banned_until = NULL"), "403 user_banned"),
-        (account("email_confirmed_at = NULL"), account("email_confirmed_at = now()"), "403 email_not_confirmed"),
         (account("deleted_at = now()"), account("deleted_at = NULL"), "400 webauthn_verification_failed"),
     ] {
         site.sql(&away).await;
@@ -1158,6 +1157,7 @@ async fn a_passkey_does_not_get_past_what_holds_for_everybody() {
         assert_eq!((site.kept().await, site.sessions().await), before, "{away}");
         site.sql(&back).await;
     }
+    site.sql(&account("email_confirmed_at = NULL, confirmed_by = NULL")).await;
     assert_eq!(site.use_passkey(&mut phone, &says).await.status, StatusCode::OK);
     site.stack.teardown().await;
 }

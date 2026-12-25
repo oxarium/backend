@@ -110,7 +110,7 @@ async fn sign_in(state: &AppState, ctx: &Ctx, c: &Context, pre: &str, credential
         return Err(No::Inactive);
     }
     // As after a password: only a proven address gets a session here.
-    if held.unconfirmed {
+    if !user.email_verified {
         drop(conn);
         let page = (View::SignIn, user.email.as_str());
         return Ok(ask_for_code(state, ctx, (c, pre), page, &user.email, mail::Purpose::SignIn).await);

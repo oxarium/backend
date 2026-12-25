@@ -309,13 +309,11 @@ crate::columns! {
 
 crate::columns! {
     /// Somebody's passkey `f`, and whose it is.
-    pub struct Held(user: &str, id: &str, unconfirmed: &str) {
+    pub struct Held(user: &str, id: &str) {
         passkey: Stored = Stored::select(),
         pub user: Json<User> = user,
         /// The person's, or their account's: what the passkey says as well.
         id: Uuid = id,
-        /// Nobody has shown yet that the address is theirs.
-        pub unconfirmed: bool = unconfirmed,
     }
 }
 
@@ -325,21 +323,22 @@ static OF_A_PERSON: LazyLock<String> = LazyLock::new(|| {
         "SELECT {held} FROM auth_private.factors f JOIN auth.users u ON u.id = f.user_id \
           WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND f.rp_id = $2 \
             AND f.project_id IS NULL AND u.email IS NOT NULL",
-        held = Held::select(USER_JSON, "u.id", "NOT u.email_verified"),
+        held = Held::select(USER_JSON, "u.id"),
     )
 });
 
 /// The account of the project `$3` with such a passkey. Also one whose person has withdrawn their consent: they give
-/// it again as they sign in to the app. A passkey without a name came with an import: what its device has signed is
-/// for `$2`, so that is its name ([`store::enter`](super::store::enter) writes it down).
+/// it again as they sign in to the app. And one whose address nobody has confirmed, where the project asks for no
+/// confirmation: whoever added the passkey was in, and is with the password. A passkey without a name came with an
+/// import: what its device has signed is for `$2`, so that is its name ([`store::enter`](super::store::enter) writes
+/// it down).
 static OF_AN_ACCOUNT: LazyLock<String> = LazyLock::new(|| {
-    let unconfirmed = "c.email IS NOT NULL AND c.email_confirmed_at IS NULL";
     format!(
         "SELECT {held} FROM auth_private.factors f JOIN auth.users u ON u.id = f.user_id \
            JOIN auth.consents c ON c.user_id = f.user_id AND c.project_id = f.project_id \
           WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND (f.rp_id = $2 OR f.rp_id IS NULL) \
             AND f.project_id = $3::uuid AND c.deleted_at IS NULL AND {PERSON_STATUS} <> 'deleted'",
-        held = Held::select(&user_json_in("$3::uuid"), ACCOUNT_ID, unconfirmed),
+        held = Held::select(&user_json_in("$3::uuid"), ACCOUNT_ID),
     )
 });
 

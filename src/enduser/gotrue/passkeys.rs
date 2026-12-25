@@ -185,9 +185,6 @@ async fn sign_in(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Value, Error
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let proven = passkeys::proven(&mut conn, &site, asked, &shown).await?;
     let (used, held) = proven.map_err(|why| failed(&why, nobodys))?;
-    if held.unconfirmed {
-        return Err(Error::new(StatusCode::FORBIDDEN, "email_not_confirmed", "Email not confirmed"));
-    }
     let Json(user) = &held.user;
     if !user.active() {
         return Err(Error::banned_bearer());
