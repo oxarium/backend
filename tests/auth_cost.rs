@@ -11,6 +11,8 @@
 #[path = "common/browser.rs"]
 mod browser;
 mod common;
+#[path = "common/devices.rs"]
+mod devices;
 #[path = "common/moved.rs"]
 mod moved;
 #[path = "common/two_projects.rs"]
@@ -19,18 +21,18 @@ mod two_projects;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use authenticator::Says;
 use axum::body::Body;
 use browser::Browser;
 use common::stack::{HOST, Stack, api_host};
+use devices::{PAGES, shown};
 use http::{Method, Request, StatusCode};
-use oxarium_backend::crypto::{Aad, sha256};
+use oxarium_backend::crypto::sha256;
 use oxarium_backend::enduser::connect;
-use oxarium_backend::enduser::factors::Enrolment;
 use oxarium_backend::enduser::flow::{new_token, token_hash};
 use oxarium_backend::enduser::store::{NewGrant, create_grant};
 use oxarium_backend::http::extract::PeerAddr;
 use oxarium_backend::state::AppState;
-use oxarium_backend::totp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use two_projects::{EMAIL, Site};
@@ -249,12 +251,6 @@ async fn a_reset_of_the_second_step_stays_within_its_round_trips() {
     stack.teardown().await;
 }
 
-/// The code that the authenticator app with `secret` shows so many seconds from now.
-fn shown(secret: &str, seconds: i64) -> String {
-    let at = totp::now_unix().checked_add_signed(seconds).unwrap();
-    totp::generate(totp::decode_secret(secret).unwrap(), at).unwrap()
-}
-
 /// Asking for a second step and answering with a code, the first one of a device, a wrong one and a right one: the
 /// account is held and read, then one write.
 #[tokio::test]
@@ -358,44 +354,35 @@ async fn without_a_second_step_nobody_looks_for_one() {
     stack.teardown().await;
 }
 
-/// Gives the person, or their account in `project`, an authenticator app: its secret.
-async fn device(site: &Site, project: Option<Uuid>) -> String {
-    let new = Enrolment::new().unwrap();
-    let secret = new.secret();
-    let aad = Aad::EndUserFactor { workspace_id: site.stack.owner.workspace_id, factor_id: new.id };
-    let sealed = site.stack.app.state.keyring.seal(&totp::decode_secret(&secret).unwrap(), aad).unwrap();
-    let add = "INSERT INTO auth_private.factors (id, user_id, project_id, kind, key_id, sealed, verified_at) \
-               SELECT $1, id, $2, 'totp', $3, $4, now() FROM auth.users WHERE email = $5";
-    let add = sqlx::query(add).bind(new.id).bind(project).bind(&sealed.key_id).bind(&sealed.blob).bind(EMAIL);
-    assert_eq!(add.execute(&mut site.stack.admin().await).await.unwrap().rows_affected(), 1);
-    secret
-}
-
-/// The ways over the workspace's pages to the app's code: with a password, with a mailed code, and of somebody who is
-/// signed in. A second step adds one request, with its code: the person's own as they sign in, which makes none of the
-/// ways dearer, and an account's each time before its app gets a code, which is refused first and so costs two more.
+/// The ways over the workspace's pages to the app's code: with a password, with a mailed code, with a passkey, and of
+/// somebody who is signed in. A second step adds one request, with its code: the person's own as they sign in, which
+/// makes none of the ways dearer, and an account's each time before its app gets a code, which is refused first and so
+/// costs two more. A passkey is the person's own already, and costs what a password does.
 #[tokio::test]
 async fn the_pages_sign_in_within_their_round_trips() {
     let site = two_projects::site().await;
     let state = site.stack.app.state.clone();
     let mut admin = site.stack.admin().await;
+    site.allow_passkeys(true).await;
+    let (person, says) = (site.person().await, Says::at(PAGES));
     let mut browser = Browser::at(&site, &site.a).await;
     browser.password().await.onward().await.expect("the first sign-in");
 
-    // Round trips and commits: a password, a mailed code, the code of the step, the app's next code.
-    let nobody = ("no second step", None, [(5, 3), (7, 6), NONE_YET, (2, 2)]);
-    let person = ("the person's", Some(None), [(4, 2), (6, 5), (5, 3), (2, 2)]);
-    let account = ("the account's", Some(Some(site.a_id)), [(7, 4), (9, 7), (3, 2), (4, 3)]);
-    for (whose, project, budget) in [nobody, person, account] {
+    // Round trips and commits: a password, a mailed code, the code of the step, the app's next code, a passkey.
+    let nobody = ("no second step", None, [(5, 3), (7, 6), NONE_YET, (2, 2), (5, 3)]);
+    let persons = ("the person's", Some(None), [(4, 2), (6, 5), (5, 3), (2, 2), (5, 3)]);
+    let account = ("the account's", Some(Some(site.a_id)), [(7, 4), (9, 7), (3, 2), (4, 3), (7, 4)]);
+    for (whose, project, budget) in [nobody, persons, account] {
         let secret = match project {
-            Some(project) => Some(device(&site, project).await),
+            Some(project) => Some(site.authenticator_app(project).await),
             None => None,
         };
+        let mut phone = site.passkey(person, None, &says).await;
         let asked = |browser: &Browser<'_>, asked: bool| {
             let page = &browser.page.text;
             assert_eq!((browser.asks("/signin/step"), browser.code().is_some()), (asked, !asked), "{whose}: {page}");
         };
-        let mut cost = [NONE_YET; 4];
+        let mut cost = [NONE_YET; 5];
         for _ in 0..3 {
             // Mails, codes and guesses are limited, and a code of the app passes once.
             let fresh = "DELETE FROM auth_private.codes; DELETE FROM auth_private.attempts; \
@@ -425,7 +412,15 @@ async fn the_pages_sign_in_within_their_round_trips() {
             let before = state.wsdb.counts();
             browser.enter(&site.a).await;
             cost[3] = fewest(cost[3], before, state.wsdb.counts());
-            asked(&browser, project == Some(Some(site.a_id)));
+            let of_account = project == Some(Some(site.a_id));
+            asked(&browser, of_account);
+
+            let mut browser = Browser::at(&site, &site.a).await;
+            let said = phone.sign(&browser.options("/signin/passkey"), &says).to_string();
+            let before = state.wsdb.counts();
+            browser.send("/signin/passkey", &[("credential", &said)]).await;
+            cost[4] = fewest(cost[4], before, state.wsdb.counts());
+            asked(&browser, of_account);
         }
         assert_eq!(cost, budget, "{whose}");
         sqlx::query("DELETE FROM auth_private.factors").execute(&mut admin).await.unwrap();

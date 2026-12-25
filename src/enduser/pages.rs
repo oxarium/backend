@@ -1,16 +1,23 @@
 //! The hosted pages (auth.md "Pages", AU-01): plain HTML and one
-//! stylesheet, no script, English and Bahasa Indonesia by
-//! `Accept-Language` (`ui_locales` overrides). Every value that reaches the
-//! markup goes through [`esc`]. Every page carries the CSP of the contract
-//! and `frame-ancestors 'none'`; a page whose forms can end in a redirect
-//! to the app adds the origin of the flow's registered redirect URI to
-//! `form-action` (browsers apply it to the redirects after a form post).
+//! stylesheet, English and Bahasa Indonesia by `Accept-Language`
+//! (`ui_locales` overrides). None needs a script. One that offers a passkey
+//! has one ([`PASSKEY_SCRIPT`]), and no other page lets any run. Every
+//! value that reaches the markup goes through [`esc`]. Every page carries
+//! the CSP of the contract and `frame-ancestors 'none'`; a page whose forms
+//! can end in a redirect to the app adds the origin of the flow's
+//! registered redirect URI to `form-action` (browsers apply it to the
+//! redirects after a form post).
 
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use axum::response::{IntoResponse, Response};
+use data_encoding::HEXLOWER;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use serde_json::Value;
+
+use crate::crypto::sha256;
 
 /// auth.md "Pages". `form-action` gains the app's origin ([`csp_with`]),
 /// never a provider's: the start goes on with a refresh
@@ -148,6 +155,11 @@ pub enum T {
     StepWrong,
     StepWrongRecovery,
     StepLocked,
+    PasskeySignIn,
+    PasskeyRefused,
+    PasskeyLate,
+    /// The device or the person has said no: all that the browser tells.
+    PasskeyUnused,
 }
 
 pub fn t(lang: Lang, key: T) -> &'static str {
@@ -337,6 +349,16 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, StepLocked) => {
             "Terlalu banyak kode salah. Untuk sementara tidak ada kode yang diterima; coba lagi nanti."
         }
+        (Lang::En, PasskeySignIn) => "Sign in with a passkey",
+        (Lang::Id, PasskeySignIn) => "Masuk dengan passkey",
+        (Lang::En, PasskeyRefused) => "This passkey cannot sign you in here. Try another one, or sign in another way.",
+        (Lang::Id, PasskeyRefused) => {
+            "Passkey ini tidak dapat dipakai untuk masuk di sini. Coba passkey lain, atau masuk dengan cara lain."
+        }
+        (Lang::En, PasskeyLate) => "That took too long. Please try again.",
+        (Lang::Id, PasskeyLate) => "Waktunya sudah habis. Silakan coba lagi.",
+        (Lang::En, PasskeyUnused) => "No passkey was used. Try again, or sign in another way.",
+        (Lang::Id, PasskeyUnused) => "Tidak ada passkey yang dipakai. Coba lagi, atau masuk dengan cara lain.",
     }
 }
 
@@ -375,6 +397,8 @@ pub struct Page {
     referrer: &'static str,
     /// Where a `<meta http-equiv="refresh">` sends the browser on, if anywhere.
     refresh: Option<String>,
+    /// It has [`PASSKEY_SCRIPT`].
+    script: bool,
 }
 
 impl Page {
@@ -385,6 +409,7 @@ impl Page {
             assets: "/assets".to_owned(),
             referrer: "no-referrer",
             refresh: None,
+            script: false,
         }
     }
 
@@ -439,9 +464,36 @@ impl Page {
 
     /// `<form method=post action=…>` with the CSRF token and hidden fields.
     pub fn form(&mut self, action: &str, csrf: &str, hidden: &[(&str, &str)]) -> &mut Self {
+        self.form_with(action, "", csrf, hidden)
+    }
+
+    /// A form that [`PASSKEY_SCRIPT`] shows and sends, where the browser knows passkeys: its button makes the
+    /// browser's `call` for them (`get` or `create`) with `options`.
+    pub fn passkey_form(
+        &mut self,
+        action: &str,
+        csrf: &str,
+        hidden: &[(&str, &str)],
+        call: &str,
+        options: &Value,
+    ) -> &mut Self {
+        self.script = true;
+        let options = options.to_string();
+        let mut attributes = " hidden".to_owned();
+        for (name, value) in [("passkey", call), ("options", &options), ("unused", self.t(T::PasskeyUnused))] {
+            let _ = write!(attributes, " data-{name}=\"{}\"", esc(value));
+        }
+        self.form_with(action, &attributes, csrf, hidden);
+        self.body.push_str(
+            "<input type=\"hidden\" name=\"credential\" value=\"\"><p class=\"error\" role=\"alert\" hidden></p>",
+        );
+        self
+    }
+
+    fn form_with(&mut self, action: &str, attributes: &str, csrf: &str, hidden: &[(&str, &str)]) -> &mut Self {
         let _ = write!(
             self.body,
-            "<form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+            "<form method=\"post\" action=\"{}\"{attributes}><input type=\"hidden\" name=\"csrf\" value=\"{}\">",
             esc(action),
             esc(csrf)
         );
@@ -502,7 +554,7 @@ impl Page {
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
              <meta name=\"referrer\" content=\"{}\">{}<title>{}</title>\
              <link rel=\"stylesheet\" href=\"{}/signin.css\">\
-             <link rel=\"stylesheet\" href=\"{}/accent/{}.css\"></head><body><main>",
+             <link rel=\"stylesheet\" href=\"{}/accent/{}.css\">",
             self.lang.code(),
             self.referrer,
             self.refresh
@@ -513,6 +565,11 @@ impl Page {
             esc(&self.assets),
             esc(accent)
         );
+        if self.script {
+            let version = SCRIPT_VERSION.as_str();
+            let _ = write!(out, "<script src=\"{}/passkey.js?v={version}\" defer></script>", esc(&self.assets));
+        }
+        out.push_str("</head><body><main>");
         // A page that refreshes loads nothing that is not cached: a browser
         // starts the refresh only once the page has loaded, pictures too.
         if self.refresh.is_none()
@@ -549,6 +606,14 @@ impl Page {
         }
         out.push_str("</main></body></html>");
         out
+    }
+
+    /// The page as an answer, whose forms may end in a redirect to `form_targets`. Our own script may run there when
+    /// it has one.
+    pub fn answer(&self, status: StatusCode, title: &str, brand: &Brand<'_>, form_targets: &[String]) -> Response {
+        let scripts = if self.script { "default-src 'none'; script-src 'self';" } else { "default-src 'none';" };
+        let csp = csp_with(form_targets).replacen("default-src 'none';", scripts, 1);
+        sent(status, self.render(title, brand), &csp)
     }
 }
 
@@ -622,14 +687,23 @@ pub fn csp_with(form_targets: &[String]) -> String {
 
 /// [`html`] for a page whose forms may end in a redirect to `form_targets`.
 pub fn html_to(status: StatusCode, document: String, form_targets: &[String]) -> Response {
+    sent(status, document, &csp_with(form_targets))
+}
+
+fn sent(status: StatusCode, document: String, csp: &str) -> Response {
     let mut response = (status, document).into_response();
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    let csp = HeaderValue::from_str(&csp_with(form_targets)).unwrap_or(HeaderValue::from_static(CSP));
+    let csp = HeaderValue::from_str(csp).unwrap_or(HeaderValue::from_static(CSP));
     headers.insert(http::header::CONTENT_SECURITY_POLICY, csp);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
+
+/// `/assets/passkey.js`.
+pub const PASSKEY_SCRIPT: &str = include_str!("passkey.js");
+/// In its address, because browsers keep it for a day.
+static SCRIPT_VERSION: LazyLock<String> = LazyLock::new(|| HEXLOWER.encode(&sha256(PASSKEY_SCRIPT.as_bytes())[..8]));
 
 /// `/assets/signin.css`.
 pub const STYLESHEET: &str = "\
@@ -722,5 +796,31 @@ mod tests {
         assert!(html.contains("A&amp;B"));
         assert!(!html.contains("javascript:"), "only https logos");
         assert!(html.contains("b=&quot;2&quot;"));
+    }
+
+    #[test]
+    fn a_script_runs_only_where_a_passkey_is_offered() {
+        let brand =
+            Brand { workspace: "Kopi", app: None, accent: "", logo_url: None, terms_url: None, privacy_url: None };
+        let targets = ["http://app.example.test".to_owned()];
+        let policy = |page: &Page| {
+            let answer = page.answer(StatusCode::OK, "t", &brand, &targets);
+            answer.headers()[http::header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned()
+        };
+        let mut page = Page::new(Lang::En);
+        page.form("/signin/password", "c", &[]).end_form();
+        assert_eq!(policy(&page), csp_with(&targets));
+        assert!(!policy(&page).contains("script") && !page.render("t", &brand).contains("script"));
+
+        let options = serde_json::json!({ "challenge": "\"><script>" });
+        page.passkey_form("/signin/passkey", "c", &[("flow", "f")], "get", &options).end_form();
+        let (csp, html) = (policy(&page), page.render("t", &brand));
+        assert!(csp.starts_with("default-src 'none'; script-src 'self'; style-src 'self';"), "{csp}");
+        assert!(csp.contains("form-action 'self' http://app.example.test;"), "{csp}");
+        let script = format!("<script src=\"/assets/passkey.js?v={}\" defer></script></head>", *SCRIPT_VERSION);
+        assert!(html.contains(&script) && html.matches("<script").count() == 1, "{html}");
+        let form = "<form method=\"post\" action=\"/signin/passkey\" hidden data-passkey=\"get\" \
+                    data-options=\"{&quot;challenge&quot;:&quot;\\&quot;&gt;&lt;script&gt;&quot;}\" data-unused=\"";
+        assert!(html.contains(form), "{html}");
     }
 }

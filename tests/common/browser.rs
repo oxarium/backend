@@ -152,15 +152,24 @@ impl<'a> Browser<'a> {
 
     /// The page has a form for `path`.
     pub fn asks(&self, path: &str) -> bool {
-        self.page.text.contains(&format!("<form method=\"post\" action=\"{path}\">"))
+        self.form(path).is_some()
+    }
+
+    fn form(&self, path: &str) -> Option<&str> {
+        let html = &self.page.text;
+        let from = html.find(&format!("<form method=\"post\" action=\"{path}\""))?;
+        Some(&html[from..from + html[from..].find("</form>").unwrap()])
+    }
+
+    /// What the form for `path` asks a passkey for, as the browser's call takes it.
+    pub fn options(&self, path: &str) -> serde_json::Value {
+        let form = self.form(path).unwrap_or_else(|| panic!("no form for {path} at {}: {}", self.at, self.page.text));
+        serde_json::from_str(&attribute(form, "data-options").unwrap()).unwrap()
     }
 
     /// The hidden and prefilled fields of the form for `path`, and of a list what it stands at.
     pub fn fields(&self, path: &str) -> BTreeMap<String, String> {
-        let html = &self.page.text;
-        let from = html.find(&format!("<form method=\"post\" action=\"{path}\">"));
-        let from = from.unwrap_or_else(|| panic!("no form for {path} at {}: {html}", self.at));
-        let form = &html[from..from + html[from..].find("</form>").unwrap()];
+        let form = self.form(path).unwrap_or_else(|| panic!("no form for {path} at {}: {}", self.at, self.page.text));
         let tags = form.split("<input").skip(1).map(|rest| &rest[..rest.find('>').unwrap()]);
         let inputs =
             tags.filter_map(|tag| Some((attribute(tag, "name")?, attribute(tag, "value").unwrap_or_default())));
@@ -192,7 +201,11 @@ impl<'a> Browser<'a> {
 
     /// Signed in on the pages, as far as the browser knows.
     pub fn sso(&self) -> Option<&str> {
-        self.cookies.get("__Host-oxa_sso").map(String::as_str)
+        self.cookie("__Host-oxa_sso")
+    }
+
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.cookies.get(name).map(String::as_str)
     }
 
     async fn request(&self, method: Method, path: &str, form: Option<String>) -> Answer {

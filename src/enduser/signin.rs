@@ -35,6 +35,7 @@ use crate::mailer::Priority;
 use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
 
+pub mod passkey;
 pub mod provider;
 pub mod step;
 
@@ -289,6 +290,11 @@ fn render_signin(
                 page.button(&label, None, c.methods.password || c.methods.email_code);
                 page.end_form();
             }
+            if c.methods.passkey
+                && let Err(err) = passkey::button(&mut page, ctx, c, pre)
+            {
+                return failure_page(ctx, c.lang, err);
+            }
             if c.methods.password {
                 page.form("/signin/password", &csrf, &hidden);
                 page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");
@@ -327,8 +333,8 @@ fn render_signin(
             page.link(&c.href("signin"), page.t(T::SignIn));
         }
     }
-    let document = page.render(title, &ctx.brand(c.client.as_deref()));
-    web::with_cookies(html_to(status, document, &c.form_targets()), cookies)
+    let answer = page.answer(status, title, &ctx.brand(c.client.as_deref()), &c.form_targets());
+    web::with_cookies(answer, cookies)
 }
 
 /// `GET /signin?flow=…&view=signin|signup|forgot`.
@@ -565,15 +571,8 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     // import's `confirmed: false`) gets the code page first, as a code
     // sign-in does; the code marks the address and opens the session.
     if !user.email_verified {
-        let code_id = Uuid::now_v7();
-        return match send_code(&state, &ctx, &c, &pre, code_id, &email, Purpose::SignIn).await {
-            Ok(_) => render_code(&ctx, &c, &pre, code_id, None, StatusCode::OK),
-            Err(CodeError::Mail) => again(T::MailFailed, StatusCode::SERVICE_UNAVAILABLE),
-            Err(CodeError::App(err)) if err.code() == crate::error::ErrorCode::MailQuotaExceeded => {
-                again(T::MailQuota, StatusCode::TOO_MANY_REQUESTS)
-            }
-            Err(CodeError::App(err)) => failure_page(&ctx, c.lang, err),
-        };
+        let page = (View::SignIn, raw_email);
+        return ask_for_code(&state, &ctx, (&c, &pre), page, &email, Purpose::SignIn).await;
     }
     let conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
@@ -646,17 +645,28 @@ pub async fn email_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) ->
         crate::enduser::limit_tripped(&state, ctx.tenant.workspace_id, "signups");
         return render_signin(&ctx, &c, &pre, view, raw_email, Some((T::TooMany, StatusCode::TOO_MANY_REQUESTS)), &[]);
     }
+    ask_for_code(&state, &ctx, (&c, &pre), (view, raw_email), &email, purpose).await
+}
+
+/// Mails `email` a code and asks for it. When no mail can go out, `view` stands there again, with `typed` in it.
+async fn ask_for_code(
+    state: &AppState,
+    ctx: &Ctx,
+    (c, pre): (&Context, &str),
+    (view, typed): (View, &str),
+    email: &str,
+    purpose: Purpose,
+) -> Response {
     let code_id = Uuid::now_v7();
-    match send_code(&state, &ctx, &c, &pre, code_id, &email, purpose).await {
-        Ok(_) => render_code(&ctx, &c, &pre, code_id, None, StatusCode::OK),
-        Err(CodeError::Mail) => {
-            render_signin(&ctx, &c, &pre, view, raw_email, Some((T::MailFailed, StatusCode::SERVICE_UNAVAILABLE)), &[])
-        }
+    let error = match send_code(state, ctx, c, pre, code_id, email, purpose).await {
+        Ok(_) => return render_code(ctx, c, pre, code_id, None, StatusCode::OK),
+        Err(CodeError::Mail) => (T::MailFailed, StatusCode::SERVICE_UNAVAILABLE),
         Err(CodeError::App(err)) if err.code() == crate::error::ErrorCode::MailQuotaExceeded => {
-            render_signin(&ctx, &c, &pre, view, raw_email, Some((T::MailQuota, StatusCode::TOO_MANY_REQUESTS)), &[])
+            (T::MailQuota, StatusCode::TOO_MANY_REQUESTS)
         }
-        Err(CodeError::App(err)) => failure_page(&ctx, c.lang, err),
-    }
+        Err(CodeError::App(err)) => return failure_page(ctx, c.lang, err),
+    };
+    render_signin(ctx, c, pre, view, typed, Some(error), &[])
 }
 
 pub(crate) enum CodeError {

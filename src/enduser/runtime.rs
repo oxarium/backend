@@ -5,7 +5,7 @@
 //!
 //! - `<slug>.<AUTH_DOMAIN>`, a workspace's sign-in host: the hosted pages
 //!   ([`super::signin`], [`super::account`], [`super::authorize`]) and their
-//!   stylesheet, billing's pages; and until 0.1.0 what the next one has.
+//!   assets, billing's pages; and until 0.1.0 what the next one has.
 //! - `<label>.<APPS_DOMAIN>`, a project's API host: what is called and never
 //!   looked at. GoTrue's calls ([`super::gotrue`]), the hosted sign-in's
 //!   tokens and discovery ([`super::token`]), the server API of auth, billing
@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .route("/signin/link", get(signin::link_page).post(signin::link))
         .route("/signin/password/set", post(signin::set_password))
         .route("/signin/step", get(signin::step::page).post(signin::step::answer))
+        .route("/signin/passkey", post(signin::passkey::answer))
         // Every sign-in provider (auth.md "Sign-in providers"); the static
         // paths above and below win over `{key}`.
         .route("/signin/{key}", post(signin::provider::start))
@@ -93,6 +94,7 @@ pub fn router(state: AppState) -> Router {
         .route("/account/export", post(account::export))
         .route("/account/delete", post(account::delete))
         .route("/assets/signin.css", get(stylesheet))
+        .route("/assets/passkey.js", get(passkey_script))
         .route("/assets/accent/{file}", get(accent));
     let inner: Router = Router::new()
         .merge(api)
@@ -514,26 +516,32 @@ async fn open_cors(req: Request, next: Next) -> Response {
     response
 }
 
-/// Static for a day: the pages' stylesheet.
+/// Static for a day: the pages' stylesheets and script.
 const ASSET_CACHE: &str = "public, max-age=86400";
 
 pub(crate) async fn stylesheet() -> Response {
-    css(crate::enduser::pages::STYLESHEET.to_owned())
+    asset(CSS, crate::enduser::pages::STYLESHEET.to_owned())
 }
 
 /// `/assets/accent/<rrggbb>.css`: a project's accent colour.
 pub(crate) async fn accent(Path(file): Path<String>) -> Response {
     match file.strip_suffix(".css").and_then(crate::enduser::pages::accent_stylesheet) {
-        Some(body) => css(body),
+        Some(body) => asset(CSS, body),
         None => AppError::not_found().into_response(),
     }
 }
 
-fn css(body: String) -> Response {
+async fn passkey_script() -> Response {
+    asset("text/javascript; charset=utf-8", crate::enduser::pages::PASSKEY_SCRIPT.to_owned())
+}
+
+const CSS: &str = "text/css; charset=utf-8";
+
+fn asset(kind: &'static str, body: String) -> Response {
     (
         StatusCode::OK,
         [
-            (http::header::CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8")),
+            (http::header::CONTENT_TYPE, HeaderValue::from_static(kind)),
             (CACHE_CONTROL, HeaderValue::from_static(ASSET_CACHE)),
         ],
         body,

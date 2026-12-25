@@ -10,12 +10,14 @@ use url::Url;
 use uuid::Uuid;
 
 use super::flow::{FLOW_TTL_S, Macs};
+use super::store::{USER_JSON, User};
 use super::webauthn::{Kept, Place, Refused, Shown};
 use crate::config::{Config, is_domain_name};
 use crate::crypto::random_array;
 use crate::error::AppResult;
 use crate::names::below;
 use crate::params;
+use crate::wsdb::{Conn, DbResult, Json};
 
 /// How a session says that a passkey opened it (`amr`, GoTrue's word).
 pub const PASSKEY: &str = "passkey";
@@ -168,6 +170,25 @@ crate::columns! {
         backup_eligible: bool = "f.backup_eligible",
         holder_checked: bool = "f.holder_checked",
     }
+}
+
+crate::columns! {
+    /// Somebody's passkey `f` for the pages, and who they are (`u`).
+    pub struct Held() {
+        pub passkey: Stored = Stored::select(),
+        pub user: Json<User> = USER_JSON,
+    }
+}
+
+/// The person's passkey with this id at the pages of `site`.
+pub async fn of_person(conn: &mut Conn, site: &Site, credential_id: &[u8]) -> DbResult<Option<Held>> {
+    let sql = format!(
+        "SELECT {held} FROM auth_private.factors f JOIN auth.users u ON u.id = f.user_id \
+          WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND f.project_id IS NULL \
+            AND f.rp_id = $2 AND u.email IS NOT NULL",
+        held = Held::select()
+    );
+    conn.row(&sql, params![HEXLOWER.encode(credential_id), site.name]).await
 }
 
 impl Stored {
