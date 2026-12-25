@@ -2221,7 +2221,11 @@ mod tests {
     fn the_storage_on_the_server_gives_way_to_a_bucket() {
         const GATEWAY: &str = "http://10.96.0.1:3900";
         let with = |vars: &[(&str, &str)]| {
-            let mut all = vec![("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+            let mut all = vec![
+                ("DATABASE_URL", "postgres://u:p@localhost/db"),
+                ("ENCRYPTION_KEY", KEY),
+                ("PUBLIC_DASHBOARD_URL", "https://console.example.com"),
+            ];
             all.extend_from_slice(vars);
             config(&all).unwrap_or_else(|e| panic!("{e}"))
         };
