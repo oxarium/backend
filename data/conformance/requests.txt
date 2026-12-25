@@ -339,5 +339,15 @@ POST /rpc/add ## Prefer: count=exact ## body: {"a":1,"b":2}
 GET /rpc/of_team?n=7&select=id&order=id&limit=2 ## Prefer: count=exact
 GET /rpc/of_team?n=7&select=id&order=id&offset=9 ## Prefer: count=exact
 GET /tasks?order=id
+# --- A set of values
+GET /rpc/numbers?n=5
+GET /rpc/numbers?n=5&limit=2&offset=1
+GET /rpc/numbers?n=5&limit=2&offset=1 ## Prefer: count=exact
+GET /rpc/numbers?n=5 ## Range: 1-2
+GET /rpc/numbers?n=0 ## Prefer: count=exact
+GET /rpc/numbers?n=1500 ## Prefer: count=exact
+POST /rpc/numbers?limit=3 ## body: {"n":5}
+GET /rpc/numbers?n=1 ## Accept: application/vnd.pgrst.object+json
+GET /rpc/numbers?n=2 ## Accept: application/vnd.pgrst.object+json
 # Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
 DELETE /notes

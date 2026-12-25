@@ -8,8 +8,8 @@
 //!   so no type name and no byte of the request is written into the SQL; a null is `NULL`. A value of a
 //!   JSON body is passed on as it was written there ([`arg_text`]).
 //! - Rows (`SETOF` a table, `TABLE`, `OUT` arguments, a composite type) are read with the read
-//!   planner from the call, with `select`, filters, order and limit; a value or nothing is the
-//!   answer itself.
+//!   planner from the call, with `select`, filters, order and limit; a set of values has limit and
+//!   offset; a value or nothing is the answer itself.
 //! - A function that may write is called once, however its rows are counted.
 
 use bytes::Bytes;
@@ -142,13 +142,21 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
             format!("SELECT {one} AS total, COALESCE(pg_catalog.to_json({call_sql}), 'null'::pg_catalog.json) AS j"),
             Shape::One,
         ),
-        Returns::Scalar { .. } => (
-            format!(
-                "SELECT NULL::pg_catalog.int8 AS total, \
-                 COALESCE(pg_catalog.to_json(v), 'null'::pg_catalog.json) AS j FROM {call_sql} v"
-            ),
-            Shape::Many,
-        ),
+        Returns::Scalar { .. } => {
+            let top =
+                |list: &[crate::parse::Scoped<u64>]| list.iter().rev().find(|s| s.path.is_empty()).map(|s| s.value);
+            let cut = w.cut(top(&call.query.limit), top(&call.query.offset))?;
+            let values = "COALESCE(pg_catalog.to_json(s.v), 'null'::pg_catalog.json) AS j FROM";
+            let sql = match call.count {
+                Count::None => format!("SELECT NULL::pg_catalog.int8 AS total, {values} {call_sql} s(v){cut}"),
+                Count::Exact => format!(
+                    "WITH s AS MATERIALIZED (SELECT f.v FROM {call_sql} f(v)) \
+                     SELECT c.total, q.j FROM (SELECT pg_catalog.count(*) AS total FROM s) c \
+                     LEFT JOIN LATERAL (SELECT {values} s{cut}) q ON true"
+                ),
+            };
+            (sql, Shape::Many)
+        }
         Returns::Rows { relation } => {
             let mut counts = Counts { limits, values: 0, embeds: 0 };
             let mut node = build(schema, *relation, &call.query.select, &mut counts)?;

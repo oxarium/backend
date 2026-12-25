@@ -248,3 +248,28 @@ async fn a_counted_call_runs_its_function_once() {
     let added = "(5,2,) (6,2,) (7,2,) (8,2,) (9,2,) (10,2,) (11,2,) noted: 5";
     assert_eq!(state(&mut admin, schema).await, format!("(1,7,a) (2,7,b) (3,7,c) (4,1,d) {added}"));
 }
+
+#[tokio::test]
+async fn a_set_of_values_is_a_page_as_rows_are() {
+    let schema = "row_values";
+    let Some((_admin, service)) = project(schema, &tables(schema), 1).await else { return };
+    for (method, path, prefer, body, status, range, said) in [
+        ("GET", "numbers?n=3", "", "", 200, "0-2/*", json!([1, 2, 3])),
+        ("GET", "numbers?n=5&limit=2", "", "", 200, "0-1/*", json!([1, 2])),
+        ("GET", "numbers?n=5&limit=2&offset=1", "count=exact", "", 206, "1-2/5", json!([2, 3])),
+        ("POST", "numbers?offset=3", "", r#"{"n":5}"#, 200, "3-4/*", json!([4, 5])),
+        ("POST", "numbers", "count=exact", r#"{"n":2}"#, 200, "0-1/2", json!([1, 2])),
+        ("GET", "numbers?n=0", "count=exact", "", 200, "*/0", json!([])),
+        // No more than the project's `max_rows`.
+        ("GET", "numbers?n=1500", "count=exact", "", 206, "0-999/1500", json!((1..=1000).collect::<Vec<i32>>())),
+    ] {
+        let headers = [("prefer", prefer)];
+        let (code, head, answer) = ask(&service, "a", method, &format!("/rest/v1/rpc/{path}"), &headers, body).await;
+        let what = format!("{method} {path} {prefer}");
+        assert_eq!((code, value(&answer)), (status, said), "{what}");
+        assert_eq!(head["content-range"].to_str().unwrap(), range, "{what}");
+    }
+    let counted = [("prefer", "count=exact")];
+    let (status, _, _) = ask(&service, "a", "GET", "/rest/v1/rpc/numbers?n=5&offset=9", &counted, "").await;
+    assert_eq!(status, 416);
+}
