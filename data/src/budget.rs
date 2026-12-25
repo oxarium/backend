@@ -189,7 +189,7 @@ pub struct Room<'a> {
     pub max: usize,
 }
 
-/// One request's waits for room: as long as `wait` in all, not each time.
+/// One request's waits: as long as `wait` in all, not each time.
 pub struct Patience<'a> {
     budget: &'a Budget,
     project: &'a Arc<Semaphore>,
@@ -215,6 +215,19 @@ impl<'a> Patience<'a> {
         self.left = self.left.saturating_sub(started.elapsed());
         charge
     }
+
+    /// Waits for something else out of the same time; `None` when it did not come.
+    pub async fn wait<T>(&mut self, what: impl Future<Output = T>) -> Option<T> {
+        let started = Instant::now();
+        let came = tokio::time::timeout(self.left, what).await.ok();
+        self.left = self.left.saturating_sub(started.elapsed());
+        came
+    }
+
+    /// How long it may still wait.
+    pub fn left(&self) -> Duration {
+        self.left
+    }
 }
 
 /// Why a body was not read.
@@ -230,20 +243,16 @@ pub enum BodyError {
     Broken,
 }
 
-/// Reads a body of at most `max` bytes by `until`, charged for what it takes. It waits for room at
-/// most `wait` in all.
+/// Reads a body of at most `max` bytes by `until`, charged for what it takes.
 pub async fn read_body<B>(
-    budget: &Budget,
-    project: &Arc<Semaphore>,
+    room: &mut Patience<'_>,
     body: B,
     max: usize,
     until: Instant,
-    wait: Duration,
 ) -> Result<(Bytes, Charge), BodyError>
 where
     B: hyper::body::Body<Data = Bytes>,
 {
-    let mut room = Patience::new(budget, project, wait);
     // Before the first read, and until the last.
     let _reader = room.charge(READER, 0).await.ok_or(BodyError::NoRoom)?;
     let mut body = std::pin::pin!(body);
@@ -636,21 +645,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_waits_of_a_request_are_one() {
+        let budget = Budget::new(64 << 10);
+        let a = budget.project();
+        let _all = budget.charge(Some(&a), 32 << 10, 0, Instant::now()).await.unwrap();
+        let mut room = Patience::new(&budget, &a, Duration::from_millis(80));
+        let second = tokio::time::sleep(Duration::from_millis(30));
+        assert_eq!(room.wait(second).await, Some(()));
+        assert!(room.left() <= Duration::from_millis(50), "{:?}", room.left());
+        assert!(room.charge(1, 0).await.is_none());
+        assert_eq!(room.left(), Duration::ZERO);
+        assert!(room.wait(std::future::pending::<()>()).await.is_none(), "no time is left");
+        assert_eq!(room.wait(std::future::ready(7)).await, Some(7), "what is there needs none");
+    }
+
+    #[tokio::test]
     async fn a_body_is_charged_as_it_arrives_and_bounded() {
         let budget = Budget::new(1 << 20);
         let a = budget.project();
+        let mut room = Patience::new(&budget, &a, Duration::from_millis(50));
         let body = http_body_util::Full::new(Bytes::from(vec![7u8; 100 << 10]));
         let until = Instant::now() + Duration::from_secs(1);
-        let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
+        let (bytes, charge) = read_body(&mut room, body, 1 << 20, until).await.unwrap();
         assert_eq!(bytes.len(), 100 << 10);
         assert_eq!(charge.bytes(), 100 << 10, "one part: exactly its size");
         assert_eq!(budget.free(), (1 << 20) - charge.bytes());
         drop(charge);
         // Exactly `max` is taken, a byte more is not.
         let full = http_body_util::Full::new(Bytes::from(vec![7u8; 100 << 10]));
-        assert!(read_body(&budget, &a, full, 100 << 10, until, Duration::from_millis(50)).await.is_ok());
+        assert!(read_body(&mut room, full, 100 << 10, until).await.is_ok());
         let big = http_body_util::Full::new(Bytes::from(vec![7u8; 200 << 10]));
-        let err = read_body(&budget, &a, big, 100 << 10, until, Duration::from_millis(50)).await.err();
+        let err = read_body(&mut room, big, 100 << 10, until).await.err();
         assert_eq!(err, Some(BodyError::TooLarge));
         assert_eq!(budget.free(), 1 << 20, "nothing held after a refusal");
     }
@@ -731,7 +756,8 @@ mod tests {
         let parts = buffers.iter().map(|b| Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(b.slice(..10))));
         let body = Parts(parts.collect::<Vec<_>>().into_iter());
         let until = Instant::now() + Duration::from_secs(5);
-        let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
+        let mut room = Patience::new(&budget, &a, Duration::from_millis(50));
+        let (bytes, charge) = read_body(&mut room, body, 1 << 20, until).await.unwrap();
         assert_eq!(bytes.len(), 30_000);
         assert!((30_000..=30_000 + SEGMENT).contains(&charge.bytes()), "a segment more at most: {}", charge.bytes());
         assert!(buffers.iter().all(Bytes::is_unique), "nothing holds the buffers");
