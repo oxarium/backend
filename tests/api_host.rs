@@ -3302,6 +3302,70 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
+/// `listUsers` shows an account as `getUserById` does, only without its identities. A page that would be longer than
+/// 8 MiB is refused whole, and with fewer accounts on a page every one of them is seen once.
+#[tokio::test]
+async fn a_page_of_users_is_whole_or_refused() {
+    const PEOPLE: usize = 600;
+    let site = site().await;
+    let (host, good) = (api_host(&site.a), format!("Bearer {}", site.a_secret));
+    let get = async |path: String| {
+        site.call(&host, Method::GET, &format!("/auth/v1/admin/users{path}"), &[("authorization", &good)], None).await
+    };
+    let mut db = site.stack.admin().await;
+    sqlx::query(
+        "WITH people AS (INSERT INTO auth.users (id, email, email_verified) \
+                         SELECT gen_random_uuid(), 'p' || n || '@example.test', true FROM generate_series(1, $2) n \
+                         RETURNING id, email) \
+         INSERT INTO auth.consents (user_id, project_id, email, email_confirmed_at, user_metadata) \
+         SELECT id, $1, email, now(), jsonb_build_object('note', repeat('x', 15000), 'at', jsonb_build_array(1, email)) \
+           FROM people",
+    )
+    .bind(site.a_id)
+    .bind(PEOPLE as i32)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auth.identities (user_id, provider, subject, email, project_id) \
+         SELECT u.id, 'google', 'g-1', u.email, $1 FROM auth.users u WHERE u.email = 'p1@example.test'",
+    )
+    .bind(site.a_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.ok();
+
+    let r = get("?per_page=1000".to_owned()).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("validation_failed")), "{}", r.text);
+    assert!(r.text.contains("8 MiB"), "{}", r.text);
+
+    let mut seen = std::collections::HashSet::new();
+    for page in 1..=PEOPLE / 50 {
+        let r = get(format!("?per_page=50&page={page}")).await;
+        assert_eq!((r.status, r.headers["x-total-count"].to_str().unwrap()), (StatusCode::OK, "600"));
+        let users = r.body["users"].as_array().unwrap();
+        assert_eq!(users.len(), 50, "page {page}");
+        seen.extend(users.iter().map(|user| user["id"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(seen.len(), PEOPLE);
+    let r = get(format!("?per_page=50&page={}", PEOPLE / 50 + 1)).await;
+    assert_eq!(
+        (r.status, &r.body["users"], r.headers["x-total-count"].to_str().unwrap()),
+        (StatusCode::OK, &json!([]), "600")
+    );
+
+    let r = get("?filter=p1@example".to_owned()).await;
+    let listed = r.body["users"][0].clone();
+    assert_eq!((&listed["email"], &r.body["aud"]), (&json!("p1@example.test"), &json!("authenticated")));
+    assert_eq!(listed["app_metadata"]["providers"], json!(["google"]));
+    let mut alone = get(format!("/{}", listed["id"].as_str().unwrap())).await.body;
+    assert_eq!(alone["identities"].as_array().unwrap().len(), 2);
+    alone["identities"] = Value::Null;
+    assert_eq!(alone, listed);
+    site.stack.teardown().await;
+}
+
 /// A5 `createUser`: an account of this project only, the same whoever has the address elsewhere;
 /// what the key may give, and what it may not.
 #[tokio::test]

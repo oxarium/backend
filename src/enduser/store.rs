@@ -55,88 +55,6 @@ pub(crate) fn project_banned(project: &str) -> String {
     )
 }
 
-/// What the account `u` of project `project` (SQL of a uuid) shows to its
-/// app, the same in a token and in GoTrue's user object: its id (`sub`),
-/// address, `phone` (`""` when none), `is_anonymous`, `user_metadata`,
-/// `app_metadata`, and its own times: when it came to this project and
-/// last signed in here, never the person's, which would tell one project
-/// about another (docs/auth-parity.md rule 6). With a
-/// session `s` (null where there is none) it is that session's view. Where
-/// `preview` (SQL) holds, a preview's own `data` shows over the account's
-/// (`preview_user_metadata`, auth.md "At a preview's address").
-/// `user_metadata` starts with what GoTrue copies from the address's
-/// identity (`sub`, `email`, `email_verified`, `phone_verified`), under
-/// what the account stored: rendered here and never saved, so that
-/// `updateUser({ data })` does not keep them and they follow the address.
-/// While an address change waits: `new_email` and `email_change_sent_at`
-/// (apps show "waiting for …" from it), from its row of this project.
-/// An account a key made has not signed in while `last_seen_at` is still
-/// the time it was made: no `last_sign_in_at`, as GoTrue leaves it out, so
-/// apps can list who never came.
-const LAST_SIGN_IN: &str =
-    "CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at THEN NULL ELSE c.last_seen_at END";
-/// What GoTrue keeps in `user_metadata` of an account a key made: only
-/// `email_verified` (nothing for an invite not yet accepted), beside what
-/// the caller gave; people copy it into their own tables.
-const KEY_MADE_METADATA: &str = "CASE WHEN c.invited_at IS NOT NULL AND c.email_confirmed_at IS NULL THEN '{}'::jsonb \
-          ELSE jsonb_build_object('email_verified', c.email_confirmed_at IS NOT NULL) END";
-
-fn account_fields(project: &str, preview: &str) -> String {
-    format!(
-        "(SELECT (jsonb_build_object('id', coalesce(c.subject, u.id), \
-                   'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
-                   'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
-                   'created_at', c.granted_at, 'last_sign_in_at', {last_sign_in}, 'updated_at', c.updated_at, \
-                   'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
-                   'user_metadata', CASE WHEN c.made_by IN ('key', 'admin') THEN {key_made} \
-                                         WHEN c.email IS NOT NULL AND {open} \
-                                         THEN jsonb_build_object('sub', coalesce(c.subject, u.id)::text, \
-                                                  'email', c.email, \
-                                                  'email_verified', c.email_confirmed_at IS NOT NULL, \
-                                                  'phone_verified', false) \
-                                         ELSE '{{}}'::jsonb END \
-                                    || jsonb_strip_nulls(jsonb_build_object( \
-                                        'name', CASE WHEN {open} THEN u.name END, \
-                                        'picture', CASE WHEN {open} THEN u.picture_url END)) \
-                                    || coalesce(c.user_metadata, '{{}}'::jsonb) \
-                                    || CASE WHEN {preview} THEN coalesce(c.preview_user_metadata, '{{}}'::jsonb) \
-                                            ELSE '{{}}'::jsonb END, \
-                   'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
-                 || coalesce((SELECT jsonb_build_object('new_email', ch.email, 'email_change_sent_at', ch.created_at) \
-                                FROM auth_private.challenges ch \
-                               WHERE ch.user_id = c.user_id AND ch.project_id = {project} \
-                                 AND ch.kind = 'email_change_new' AND ch.consumed_at IS NULL AND ch.expires_at > now() \
-                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb)) \
-                 - CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at \
-                        THEN 'last_sign_in_at' ELSE '' END \
-            FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
-        providers = providers(project),
-        last_sign_in = LAST_SIGN_IN,
-        key_made = KEY_MADE_METADATA,
-        open = format_args!("(c.user_id IS NULL OR {})", super::users::consented("c")),
-    )
-}
-
-/// `provider` and `providers` of `app_metadata` (docs/auth-parity.md
-/// section 8, 2): the account's own identities in project `project` and
-/// the way in of session `s`, oldest first; never the person's other ways
-/// in, which tell about other projects.
-fn providers(project: &str) -> String {
-    format!(
-        "(SELECT jsonb_build_object('provider', coalesce(w.ways -> 0, '\"email\"'::jsonb), \
-                                    'providers', coalesce(w.ways, '[\"email\"]'::jsonb)) \
-            FROM (SELECT jsonb_agg(p ORDER BY o) AS ways \
-                    FROM (SELECT p, min(o) AS o \
-                            FROM (SELECT CASE WHEN i.provider = 'password' THEN 'email' ELSE i.provider END, \
-                                         i.created_at \
-                                    FROM auth.identities i WHERE i.user_id = u.id AND i.project_id = {project} \
-                                  UNION ALL \
-                                  SELECT CASE WHEN 'fed' = ANY(s.amr) THEN 'google' ELSE 'email' END, s.auth_time \
-                                   WHERE s.id IS NOT NULL) a(p, o) \
-                           GROUP BY p) b) w)"
-    )
-}
-
 /// [`USER_JSON`] whose status is also `banned` while `project` bans them.
 pub(crate) fn user_json_in(project: &str) -> String {
     // A holder has no address of its own: its account's in the project.
@@ -1780,15 +1698,6 @@ pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uui
     .await
 }
 
-/// GoTrue's user object ([`crate::enduser::profile`]) as `listUsers` gives it: `identities` is `null` there
-/// (GoTrue does not load them), which also spares a subquery per user of a page.
-pub fn gotrue_listed_user_json(project: &str, preview: &str) -> String {
-    format!(
-        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', NULL) || {account}",
-        account = account_fields(project, preview),
-    )
-}
-
 /// What `updateUser`, `reauthenticate` and `unlinkIdentity` need of the
 /// account `sub` of `project` while session `session` lasts, read once
 /// without a lock ([`password_change_look`]).
@@ -2347,7 +2256,7 @@ crate::columns! {
         /// A ban (the person's or the project's) keeps it out.
         pub banned: bool = format!("{PERSON_STATUS} = 'banned' OR NOT ({})", super::users::may_act(Some("$1"))),
         way: WayIn = WayIn::select(),
-        profile: Profile = Profile::select("$3::uuid", "$4::boolean"),
+        pub profile: Profile = Profile::select("$3::uuid", "$4::boolean"),
     }
 }
 

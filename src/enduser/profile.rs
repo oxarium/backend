@@ -201,7 +201,7 @@ pub struct User<'a> {
     last_sign_in_at: Option<OffsetDateTime>,
     app_metadata: Fields<'a>,
     user_metadata: Fields<'a>,
-    pub identities: Vec<UserIdentity<'a>>,
+    identities: Option<Vec<UserIdentity<'a>>>,
     #[serde(with = "rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "rfc3339")]
@@ -271,6 +271,11 @@ impl Profile {
 
     /// GoTrue's user object, as the session that `way` opened sees it.
     pub fn user<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
+        User { identities: Some(self.identities()), ..self.listed(way) }
+    }
+
+    /// The object in a list of users: `identities` is `null`, as GoTrue leaves them out there.
+    pub fn listed<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
         let (new_email, email_change_sent_at) =
             self.address_change.as_ref().map(|Json((email, at))| (email.as_str(), at.0)).unzip();
         // An account that a key made has not signed in while it was last seen when it was made: no
@@ -290,7 +295,7 @@ impl Profile {
             last_sign_in_at: came.then_some(self.last_seen_at),
             app_metadata: self.app_metadata(way),
             user_metadata: self.user_metadata(),
-            identities: self.identities(),
+            identities: None,
             created_at: self.created_at,
             updated_at: self.updated_at,
             banned_until: None,
@@ -357,7 +362,7 @@ impl Profile {
     }
 
     /// The ways in: the address first, then the account's own providers, oldest first.
-    fn identities(&self) -> Vec<UserIdentity<'_>> {
+    pub fn identities(&self) -> Vec<UserIdentity<'_>> {
         let address = self.email_identity.map(|identity_id| UserIdentity {
             identity_id,
             id: Field::Id(self.id),

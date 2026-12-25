@@ -40,7 +40,7 @@ use tokio_rustls::client::TlsStream;
 use uuid::Uuid;
 
 use crate::db::control;
-use crate::db::pgwire::{PgConn, PgError, ServerError, Statement, StatementResult, TxStatus};
+use crate::db::pgwire::{PgConn, PgError, ServerError, Statement, StatementResult, TakeRow, TxStatus};
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -599,6 +599,12 @@ impl FromColumn for f64 {
     }
 }
 
+impl FromColumn for u64 {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        text?.parse().ok()
+    }
+}
+
 impl FromColumn for Box<RawValue> {
     fn from_column(text: Option<String>) -> Option<Self> {
         RawValue::from_string(text?).ok()
@@ -683,6 +689,32 @@ impl Conn {
 
     /// Runs the statements in one round trip (see the module text).
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> DbResult<Vec<StatementResult>> {
+        self.run_into(statements, None).await
+    }
+
+    /// [`Conn::run`], with the rows of the last statement given to `each` one by one as they arrive:
+    /// they are never held together and are in no result. The first error of `each`, or of a row that
+    /// is no `T`, is the answer once the rest has been read.
+    pub async fn run_each<T: FromRow>(
+        &mut self,
+        statements: &[Statement<'_>],
+        mut each: impl FnMut(T) -> DbResult<()> + Send,
+    ) -> DbResult<Vec<StatementResult>> {
+        let mut read = Ok(());
+        let mut take = |columns| {
+            if read.is_ok() {
+                read = Row::new(columns).all().and_then(&mut each);
+            }
+        };
+        let results = self.run_into(statements, Some(&mut take)).await?;
+        read.map(|()| results)
+    }
+
+    async fn run_into(
+        &mut self,
+        statements: &[Statement<'_>],
+        last: Option<&mut TakeRow<'_>>,
+    ) -> DbResult<Vec<StatementResult>> {
         let wire = self.wire.as_mut().ok_or_else(|| DbError::Unavailable("connection closed".into()))?;
         self.pool.counts.pipelines.fetch_add(1, Ordering::Relaxed);
         // The view of a preview's key, local to this pipeline's transaction
@@ -698,7 +730,7 @@ impl Conn {
         } else {
             (statements, 0)
         };
-        match wire.pipeline(statements, MAX_ROWS).await {
+        match wire.pipeline_into(statements, MAX_ROWS, last).await {
             Ok(mut results) => {
                 results.drain(..skip.min(results.len()));
                 if wire.tx_status == TxStatus::Idle && results.iter().any(|r| writes(&r.command_tag)) {

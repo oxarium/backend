@@ -134,6 +134,9 @@ pub struct Statement<'a> {
     pub params: Vec<Option<String>>,
 }
 
+/// Takes the rows of a pipeline's last statement, each as it arrives ([`PgConn::pipeline_into`]).
+pub type TakeRow<'a> = dyn FnMut(Vec<Option<String>>) + Send + 'a;
+
 /// Transaction state the server reported with its last ReadyForQuery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxStatus {
@@ -764,14 +767,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         statements: &[Statement<'_>],
         max_rows: usize,
     ) -> Result<Vec<StatementResult>, PgError> {
+        self.pipeline_into(statements, max_rows, None).await
+    }
+
+    /// [`PgConn::pipeline`], with the rows of the last statement given to
+    /// `last` one by one instead of kept in its result, and not counted
+    /// against `max_rows`: for an answer too large to be held twice. What it
+    /// was given counts for nothing when this returns an error. A pipeline
+    /// that runs again has given it nothing before: a lost name is noticed
+    /// before the first row.
+    pub async fn pipeline_into(
+        &mut self,
+        statements: &[Statement<'_>],
+        max_rows: usize,
+        mut last: Option<&mut TakeRow<'_>>,
+    ) -> Result<Vec<StatementResult>, PgError> {
         let started = self.tx_status;
-        match self.pipeline_once(statements, max_rows).await {
+        match self.pipeline_once(statements, max_rows, last.as_deref_mut()).await {
             // The names were forgotten when the answer ended ([`PgConn::note`]).
             Err(PgError::Server(err)) if self.named.is_some() && names_in_doubt(&err) => {
                 let alone = started == TxStatus::Idle
                     && self.tx_status == TxStatus::Idle
                     && !statements.iter().any(|s| controls_transaction(s.sql));
-                if alone { self.pipeline_once(statements, max_rows).await } else { Err(PgError::Server(err)) }
+                if alone { self.pipeline_once(statements, max_rows, last).await } else { Err(PgError::Server(err)) }
             }
             other => other,
         }
@@ -781,6 +799,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         &mut self,
         statements: &[Statement<'_>],
         max_rows: usize,
+        mut last: Option<&mut TakeRow<'_>>,
     ) -> Result<Vec<StatementResult>, PgError> {
         self.begin_request(Vec::new(), Vec::new())?;
         let mut out = Vec::with_capacity(256);
@@ -833,13 +852,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             match msg.tag {
                 b'1' | b'3' | b'2' | b'n' => {}
                 b'T' => current.columns = parse_row_description(&msg.body)?,
-                b'D' => {
-                    if current.rows.len() >= max_rows {
-                        overflow = true;
-                        continue;
-                    }
-                    current.rows.push(parse_data_row(&msg.body)?.0);
-                }
+                b'D' => match last.as_deref_mut().filter(|_| results.len() + 1 == statements.len()) {
+                    Some(take) => take(parse_data_row(&msg.body)?.0),
+                    None if current.rows.len() >= max_rows => overflow = true,
+                    None => current.rows.push(parse_data_row(&msg.body)?.0),
+                },
                 b'C' | b'I' => {
                     if msg.tag == b'C' {
                         let (tag, _) = read_cstr(&msg.body, 0).unwrap_or((b"", 0));
@@ -1336,6 +1353,36 @@ mod tests {
             assert!(conn.pipeline(&ask(), 10).await.is_ok_and(|r| r[0].rows == [[Some("7".to_owned())]]));
             assert_eq!(conn.tx_status, TxStatus::Idle);
         }
+    }
+
+    #[tokio::test]
+    async fn the_last_statements_rows_are_given_away_as_they_arrive() {
+        let ask = || ["SELECT 1", "SELECT n FROM three"].map(|sql| Statement { sql, params: Vec::new() });
+        let mut answer = Vec::new();
+        for (rows, tag) in [(&b"7"[..], &b"SELECT 1\0"[..]), (&b"123"[..], &b"SELECT 3\0"[..])] {
+            put_message(&mut answer, b'1', &[]);
+            put_message(&mut answer, b'2', &[]);
+            for value in rows {
+                put_message(&mut answer, b'D', &[0, 1, 0, 0, 0, 1, *value]);
+            }
+            put_message(&mut answer, b'C', tag);
+        }
+        put_message(&mut answer, b'Z', b"I");
+        let (near, mut far) = tokio::io::duplex(4096);
+        let mut conn = PgConn::new(near);
+        assert!(far.write_all(&answer).await.is_ok());
+        // `max_rows` is what a result may hold: not what is given away.
+        let mut given = Vec::new();
+        let results = conn.pipeline_into(&ask(), 1, Some(&mut |row| given.extend(row))).await.unwrap_or_default();
+        assert_eq!(given, ["1", "2", "3"].map(|n| Some(n.to_owned())));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].rows, [[Some("7".to_owned())]]);
+        assert!(results[1].rows.is_empty());
+        assert_eq!(results[1].command_tag, "SELECT 3");
+        // Kept in the result, three are too many.
+        assert!(far.write_all(&answer).await.is_ok());
+        assert!(conn.pipeline(&ask(), 1).await.is_err());
+        assert_eq!(conn.tx_status, TxStatus::Idle, "read to its end all the same");
     }
 
     /// The answer of a pipeline that makes a name: `ok` says whether its Parse completed (else the

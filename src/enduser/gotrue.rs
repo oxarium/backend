@@ -294,7 +294,7 @@ fn shaped(response: Response, dated: bool) -> Response {
     Response::from_parts(parts, axum::body::Body::from(body.to_string()))
 }
 
-/// A JSON answer whose body is already written (by the database).
+/// A JSON answer whose body is already written.
 fn answer_body(status: StatusCode, body: axum::body::Body) -> Response {
     let mut response = Response::new(body);
     *response.status_mut() = status;

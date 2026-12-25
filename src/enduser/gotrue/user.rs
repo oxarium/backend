@@ -476,7 +476,7 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
     let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id, false)
         .await?
         .ok_or(Error::session_not_found())?;
-    let identities = found.user().identities;
+    let identities = found.profile.identities();
     let not_found = || -> Refused {
         Error::new(StatusCode::UNPROCESSABLE_ENTITY, "identity_not_found", "Identity doesn't exist").into()
     };
