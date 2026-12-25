@@ -729,7 +729,7 @@ async fn import_biome(state: &AppState, row: &ImportRow, lease: &Lease, report: 
     let prefix = sealed.biome_app.clone().ok_or_else(|| JobError::internal("Biome import without its app"))?;
     drop(sealed);
     let mut src = source::connect(state, &source).await?;
-    src.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    source::snapshot(&mut src)
         .await
         .map_err(|_| JobError::new("source_invalid", "The source refused a read-only snapshot."))?;
     if report.biome.is_none() {
@@ -774,7 +774,7 @@ async fn cutover_biome(
     let ledger = sealed.biome_ledger.clone().unwrap_or_else(|| "saldo".to_owned());
     drop(sealed);
     let mut src = source::connect(state, &source).await?;
-    src.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    source::snapshot(&mut src)
         .await
         .map_err(|_| JobError::new("source_invalid", "The source refused a read-only snapshot."))?;
     // A fresh read of the Aplikasi (its configuration may have changed).

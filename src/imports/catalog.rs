@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::JobError;
-use super::source::{SourceConn, query_error};
+use super::source::{SourceConn, query_error, snapshot};
 use crate::db::pgwire::Statement;
 
 /// Schemas Supabase manages; never restored, reported when present.
@@ -338,7 +338,7 @@ pub async fn optional<T: DeserializeOwned>(conn: &mut SourceConn, sql: &str) -> 
 
 /// Opens the snapshot and reads everything the restore needs.
 pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
-    conn.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.map_err(|e| query_error(&e))?;
+    snapshot(conn).await.map_err(|e| query_error(&e))?;
     let mut left = CATALOG_MAX;
     let mut c = Catalog {
         extensions: rows_of(

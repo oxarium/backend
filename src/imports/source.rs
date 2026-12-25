@@ -195,6 +195,13 @@ async fn open(state: &AppState, source: &Source) -> Result<SourceConn, JobError>
     Ok(conn)
 }
 
+/// Opens the one snapshot that is read, and nothing can be written in it. A row that a policy hides from the source's
+/// role is an error there, as for `pg_dump`: else a table would come with the rows that are left, and a user without
+/// the second step that nobody saw.
+pub async fn snapshot(conn: &mut SourceConn) -> Result<(), PgError> {
+    conn.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL row_security = off").await
+}
+
 fn startup_error(err: PgError) -> JobError {
     match err {
         PgError::Server(e) if e.code.starts_with("28") => {
