@@ -25,6 +25,7 @@ use uuid::Uuid;
 use crate::crypto::Aad;
 use crate::db::spec;
 use crate::domain::DatabaseTier;
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
 use crate::repo;
 use crate::state::AppState;
@@ -573,8 +574,9 @@ pub async fn snapshot(state: &AppState) -> AppResult<Arc<Snapshot>> {
 
 /// The snapshot for one router: without `roles.platform` when the shared one
 /// carries it and this router has not reported a version that understands
-/// it (it fetches routes before its first report), and without the Data
-/// API's roles and `pool.data` in the same way.
+/// it (it fetches routes before its first report, which bumps the
+/// generation: [`record_report`]), and without the Data API's roles and
+/// `pool.data` in the same way.
 async fn snapshot_for(state: &AppState, router: Uuid) -> AppResult<Arc<Snapshot>> {
     let shared = snapshot(state).await?;
     if !shared.platform && !shared.data {
@@ -712,9 +714,12 @@ pub async fn record_report(
         })
         .collect();
     let mut tx = state.db.begin().await?;
-    repo::databases::record_router_report(&mut tx, instance_id, node_id, &report.router_version, &stats).await?;
+    let new_version =
+        repo::databases::record_router_report(&mut tx, instance_id, node_id, &report.router_version, &stats).await?;
     repo::databases::record_router_metrics(&mut tx, &counts).await?;
-    tx.commit().await?;
+    // Until its version is known a router gets routes without the newer roles ([`snapshot_for`]). The
+    // gates below may be open already (a restored server brings them back so): then only this gives it the rest.
+    Effects { routes_changed: new_version, ..Effects::default() }.commit(state, tx).await?;
     refresh_platform_gate(state).await
 }
 

@@ -3620,6 +3620,47 @@ async fn a_restored_database_gets_the_system_migrations_its_backups_lack() {
     c.drop_test_databases().await;
 }
 
+/// A new router fetches its routes before its first report, so without the roles an older one would
+/// refuse. On a restored server the gate for these is open already (it is in the backup, the routers'
+/// reports are not), and the databases may all be running by then: the report itself has to give it
+/// the rest, or nobody signs in until something else changes the routes.
+#[tokio::test]
+async fn a_routers_first_report_gives_it_the_whole_routes() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let r = app.post_empty(&format!("/v1/workspaces/{}/database", c.owner.workspace_id), &c.owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&r.body, "/id");
+    let db_ref = r.body["ref"].as_str().unwrap().to_owned();
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let mut conn = app.db.acquire().await.unwrap();
+    assert!(oxarium_backend::service::databases::ensure_platform_credential(&mut conn, &app.state, id).await.unwrap());
+    drop(conn);
+    c.pass().await;
+    let report = json!({ "router_version": "0.5.0", "databases": [] });
+    let has_role = |routes: &Value| route(routes, &db_ref)["roles"].get("platform").is_some();
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    assert!(has_role(&c.sync_routes().await), "the gate is open");
+
+    sqlx::query("DELETE FROM router_reports").execute(&app.owner_db).await.unwrap();
+    let routes = c.sync_routes().await;
+    assert!(route(&routes, &db_ref)["roles"].get("app").is_some() && !has_role(&routes), "no report yet: {routes}");
+    let since = routes["generation"].as_i64().unwrap();
+    c.sim.routes(since, 0).await.assert(204, "");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    let r = c.sim.routes(since, 0).await;
+    r.assert(200, "");
+    assert!(has_role(&r.body), "{}", r.body);
+
+    // The next ones, with the same version, are no reason to fetch them again.
+    let since = r.body["generation"].as_i64().unwrap();
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    c.sim.routes(since, 0).await.assert(204, "");
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     let c = Cluster::start().await;

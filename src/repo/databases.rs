@@ -1347,26 +1347,29 @@ pub struct RouterStat<'a> {
     pub traffic: Option<Value>,
 }
 
+/// Returns whether this version is news of this instance: its first report, or another version.
 pub async fn record_router_report(
     conn: &mut PgConnection,
     instance_id: Uuid,
     node_id: Uuid,
     version: &str,
     stats: &[RouterStat<'_>],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO router_reports (instance_id, node_id, router_version, databases) VALUES ($1, $2, $3, $4) \
+) -> Result<bool, sqlx::Error> {
+    let new_version: bool = sqlx::query_scalar(
+        "WITH before AS (SELECT router_version FROM router_reports WHERE instance_id = $1) \
+         INSERT INTO router_reports (instance_id, node_id, router_version, databases) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (instance_id) DO UPDATE SET node_id = EXCLUDED.node_id, \
-           router_version = EXCLUDED.router_version, databases = EXCLUDED.databases, reported_at = now()",
+           router_version = EXCLUDED.router_version, databases = EXCLUDED.databases, reported_at = now() \
+         RETURNING router_version IS DISTINCT FROM (SELECT b.router_version FROM before b)",
     )
     .bind(instance_id)
     .bind(node_id)
     .bind(version)
     .bind(i32::try_from(stats.len()).unwrap_or(i32::MAX))
-    .execute(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
     if stats.is_empty() {
-        return Ok(());
+        return Ok(new_version);
     }
     let refs: Vec<&str> = stats.iter().map(|s| s.db_ref).collect();
     let col = |f: fn(&RouterStat<'_>) -> i32| stats.iter().map(f).collect::<Vec<i32>>();
@@ -1404,8 +1407,8 @@ pub async fn record_router_report(
     .bind(stats.iter().map(|s| s.bytes_to_client).collect::<Vec<i64>>())
     .bind(stats.iter().map(|s| s.traffic.clone()).collect::<Vec<Option<Value>>>())
     .execute(conn)
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(new_version)
 }
 
 // ------------------------------------------------------------------ instances and volumes
