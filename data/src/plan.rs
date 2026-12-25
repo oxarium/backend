@@ -175,6 +175,33 @@ GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated
 /// The arguments of one `json_build_object` (Postgres takes at most 100).
 const PAIRS_PER_OBJECT: usize = 50;
 
+/// From so many values on a statement is long ([`long`]).
+const LONG: usize = 500;
+
+/// Whether the statement of a request may be a long one, which takes milliseconds of the processor to write:
+/// by its query as it came, before anything is made of it. A `*` counts as the columns of the widest relation,
+/// an embed for the foreign keys that are looked through.
+pub fn long(query: &str, schema: &Schema) -> bool {
+    let (star, embed) = (schema.widest(), 1 + schema.foreign_keys().len() / 8);
+    let bytes = query.as_bytes();
+    let read = |i: usize| match bytes[i] {
+        b'%' => match bytes.get(i + 1..i + 3) {
+            Some(b"2A" | b"2a") => b'*',
+            Some(b"2C" | b"2c") => b',',
+            Some(b"28") => b'(',
+            _ => 0,
+        },
+        b => b,
+    };
+    let values = (0..bytes.len()).map(|i| match read(i) {
+        b'*' => star,
+        b',' => 1,
+        b'(' => embed,
+        _ => 0,
+    });
+    values.sum::<usize>() > LONG
+}
+
 pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Result<Plan, PlanError> {
     let Some(root) = schema.find(read.schema, read.relation) else {
         return Err(refuse(
@@ -190,7 +217,7 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
         schema,
         limits,
         role: read.role,
-        params: Vec::new(),
+        params: Vec::with_capacity(counts.values),
         aliases: 0,
         conditions: 0,
         placed: HashMap::new(),
@@ -302,7 +329,8 @@ fn build<'q>(
     counts: &mut Counts<'_>,
 ) -> Result<Node<'q>, PlanError> {
     let relation = schema.relation(rel);
-    let mut items = Vec::new();
+    let named = select.iter().map(|i| if matches!(i, SelectItem::Star) { relation.columns.len() } else { 1 });
+    let mut items = Vec::with_capacity(named.sum::<usize>().min(counts.limits.max_values - counts.values));
     for item in select {
         match item {
             SelectItem::Star => {
@@ -627,7 +655,27 @@ fn count_key(node: &Node<'_>) -> Option<String> {
 // SQL.
 
 pub(crate) fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    let mut out = String::with_capacity(name.len() + 2);
+    push_ident(&mut out, name);
+    out
+}
+
+fn push_ident(out: &mut String, name: &str) {
+    out.push('"');
+    for (i, part) in name.split('"').enumerate() {
+        out.push_str(if i > 0 { "\"\"" } else { "" });
+        out.push_str(part);
+    }
+    out.push('"');
+}
+
+/// `table."column"`.
+fn column_of(table: &str, name: &str) -> String {
+    let mut out = String::with_capacity(table.len() + name.len() + 3);
+    out.push_str(table);
+    out.push('.');
+    push_ident(&mut out, name);
+    out
 }
 
 /// `{"a","b\"c"}`: every element quoted, so Postgres reads none of them as NULL or as syntax.
@@ -767,12 +815,12 @@ impl Row {
                 self.known.insert(name.to_owned());
             }
         }
-        format!("{}.{}", self.alias, ident(name))
+        column_of(&self.alias, name)
     }
 
     /// The page's select list, on the table alias `t`.
     fn projection(&self, t: &str) -> String {
-        let columns: Vec<String> = self.columns.iter().map(|c| format!("{t}.{}", ident(c))).collect();
+        let columns: Vec<String> = self.columns.iter().map(|c| column_of(t, c)).collect();
         columns.join(", ")
     }
 }
@@ -787,7 +835,7 @@ impl Parent<'_> {
     fn col(&mut self, name: &str) -> String {
         match self {
             Self::Row(r) => r.col(name),
-            Self::Table(t) => format!("{t}.{}", ident(name)),
+            Self::Table(t) => column_of(t, name),
         }
     }
 }
@@ -931,7 +979,7 @@ impl<'q> Writer<'_, 'q> {
 
     /// The JSON of a node's items read from `row`; the lateral joins they need go to `joins`.
     fn row_object(&mut self, node: &Node<'q>, row: &mut Row, joins: &mut String) -> Result<Object, PlanError> {
-        let mut out = Object { pairs: Vec::new(), sizes: Vec::new() };
+        let mut out = Object { pairs: Vec::with_capacity(node.items.len()), sizes: Vec::new() };
         for item in &node.items {
             match item {
                 Item::Column { key, name, type_oid, json, cast, size } => {
