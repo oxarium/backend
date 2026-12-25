@@ -389,6 +389,11 @@ async fn a_connection_that_was_used_and_rests_is_replaced_once() {
         held.push(conn);
     }
     drop(held);
+    // Each comes back after a ping: a statement that does not wait for them finds none and opens a fourth.
+    while db.num_idle() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((db.num_idle(), db.opened()), (3, opened));
     // One goes on being used, the other two rest: only those are replaced, and there are never fewer than three.
     let (mut last, mut pause) = (Instant::now(), Duration::ZERO);
     let mut busy = 0;
