@@ -2105,7 +2105,8 @@ async fn every_way_in_on_the_pages_asks_for_the_persons_second_step() {
     passes(&site, &mut browser, &tablet, "password").await;
     assert_ne!(kept().await, before);
     let mut browser = Browser::at(&site, &site.a).await;
-    assert_eq!(browser.password().await.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+    browser.password().await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
 
     // Whatever comes between the two steps counts.
     let ban = "UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day'";
@@ -2297,7 +2298,8 @@ async fn codes_on_the_pages_are_counted_as_at_the_api() {
     site.sql("DELETE FROM auth_private.attempts").await;
     browser.enter(&site.a).await;
     let burst = async |code: &str, times: usize| {
-        let sent = (0..times).map(|_| browser.once("/signin/step", &[("code", code)]));
+        let form = [("code", code)];
+        let sent = (0..times).map(|_| browser.once("/signin/step", &form));
         let answers = join_all(sent).await.into_iter().map(|r| r.status.as_u16());
         let answers = sorted(answers);
         let mut counted: Vec<(u16, usize)> = Vec::new();
