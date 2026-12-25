@@ -40,6 +40,7 @@ pub mod logs;
 pub mod me;
 pub mod members;
 pub mod previews;
+pub mod project_passkeys;
 pub mod projects;
 pub mod registry;
 pub mod service_metrics;

@@ -101,16 +101,17 @@ pub struct NewApproval<'a> {
     pub compute: Option<ComputeTarget>,
     /// `billing.*` and `ledger.adjust` only.
     pub billing: Option<BillingTarget>,
-    /// `user.ban`, `user.unban` only.
+    /// `user.ban`, `user.unban` and `auth.passkeys` only.
     pub end_user: Option<EndUserTarget>,
 }
 
 /// What a `user.ban` or `user.unban` approval is about: an account of the
-/// project, by its id (never its address).
+/// project, by its id (never its address). `auth.passkeys`: another name
+/// for the project's passkeys.
 pub struct EndUserTarget {
     /// Shown to approvers (≤ 300 characters).
     pub detail: String,
-    /// The account and the ban to apply on approval.
+    /// The account and the ban, or the name, to apply on approval.
     pub params: Value,
 }
 

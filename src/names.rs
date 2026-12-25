@@ -236,8 +236,9 @@ async fn store(conn: &mut PgConnection, now: Option<&Names>, former: &[Former]) 
 }
 
 /// The addresses under the former names that people typed: a project's redirect addresses and
-/// links, webhook endpoints, the target of a redirecting domain. One that would grow too long
-/// stays: it leads here as long as the former names do. Returns how many changed.
+/// links, webhook endpoints, the target of a redirecting domain, the name of a project's
+/// passkeys. One that would grow too long stays: it leads here as long as the former names do.
+/// Returns how many changed.
 async fn readdress(conn: &mut PgConnection, was: &Names, now: &Names) -> AppResult<usize> {
     let moved = |typed: Vec<String>, to: &dyn Fn(&str) -> Option<String>| -> (Vec<String>, Vec<String>) {
         typed.into_iter().filter_map(|old| to(&old).filter(|new| *new != old).map(|new| (old, new))).unzip()
@@ -247,7 +248,9 @@ async fn readdress(conn: &mut PgConnection, was: &Names, now: &Names) -> AppResu
     repo::platform_names::replace_urls(&mut *conn, &urls.0, &urls.1).await?;
     let hosts = moved(repo::platform_names::redirect_targets(&mut *conn).await?, &|host| was.host_among(now, host));
     repo::platform_names::replace_redirect_targets(&mut *conn, &hosts.0, &hosts.1).await?;
-    Ok(urls.0.len() + hosts.0.len())
+    let passkeys = moved(repo::platform_names::passkey_names(&mut *conn).await?, &|name| was.host_among(now, name));
+    repo::platform_names::replace_passkey_names(&mut *conn, &passkeys.0, &passkeys.1).await?;
+    Ok(urls.0.len() + hosts.0.len() + passkeys.0.len())
 }
 
 /// `recover`'s step, inside its transaction. Nothing runs yet, so what the apps' releases took

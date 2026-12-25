@@ -41,6 +41,30 @@ pub fn bindable(name: &str) -> bool {
         && !OF_ADDRESSES.iter().any(|service| name == *service || below(name, service).is_some())
 }
 
+/// Whether a page on `host` may ask for passkeys that are bound to `name`: so browsers decide it.
+pub fn covers(name: &str, host: &str) -> bool {
+    host == name || below(host, name).is_some()
+}
+
+/// Why the passkeys of a project whose pages are on `hosts` cannot be bound to `name` (the code of the field).
+pub fn unbindable<'a>(config: &Config, mut hosts: impl Iterator<Item = &'a str>, name: &str) -> Option<&'static str> {
+    let console = Url::parse(&config.public_dashboard_url).ok();
+    let console = console.as_ref().and_then(Url::host_str);
+    let ours = [config.compute.apps_domain.as_deref(), config.auth.domain.as_deref(), console];
+    if !is_domain_name(name) {
+        Some("invalid_format")
+    } else if !bindable(name) {
+        Some("needs_domain")
+    } else if ours.into_iter().flatten().any(|ours| covers(name, ours)) {
+        // The app of every other project here could ask for them.
+        Some("reserved")
+    } else if !hosts.any(|host| covers(name, host)) {
+        Some("not_a_hostname")
+    } else {
+        None
+    }
+}
+
 /// Whether this server's sign-in pages, one host for each workspace, can have passkeys.
 pub fn on_pages(config: &Config) -> bool {
     config.auth.domain.as_deref().is_some_and(bindable)

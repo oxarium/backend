@@ -3,12 +3,14 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
 
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
 use crate::http::handlers::path_id;
 use crate::service::enduser_auth::{self as service, ProjectAuthUpdate, WorkspaceAuthUpdate};
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 
 pub async fn get_workspace(
@@ -49,8 +51,11 @@ pub async fn patch_project(
     Auth(caller): Auth,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<ProjectAuthUpdate>,
-) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::patch_project(&state, &caller, path_id(&project_id)?, req).await?))
+) -> AppResult<Response> {
+    Ok(match service::patch_project(&state, &caller, path_id(&project_id)?, req).await? {
+        Outcome::Applied(settings) => Json(settings).into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    })
 }
 
 pub async fn rotate_secret_key(

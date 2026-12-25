@@ -23,7 +23,9 @@ use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::enduser_providers::{self, ProviderUpdate};
 use crate::service::environments::environment_access;
+use crate::service::project_passkeys::{self, ProjectPasskeys, ProjectPasskeysUpdate, Renaming};
 use crate::service::projects::project_access;
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 
 /// A rotated secret key stays valid this long.
@@ -1014,10 +1016,11 @@ pub struct ProjectApiAuth {
     pub secure_password_change: bool,
     pub password_min_length: i32,
     pub email_link: Option<String>,
+    pub passkeys: ProjectPasskeys,
 }
 
 impl ProjectApiAuth {
-    fn of(row: &ProjectAuthRow) -> Self {
+    fn of(row: &ProjectAuthRow, rp_ids: Option<Vec<String>>, stopped: Option<i64>) -> Self {
         Self {
             signup: row.signup.clone(),
             confirm_email: row.confirm_email,
@@ -1026,11 +1029,12 @@ impl ProjectApiAuth {
             secure_password_change: row.secure_password_change,
             password_min_length: row.password_min_length,
             email_link: row.email_link.clone(),
+            passkeys: ProjectPasskeys { enabled: row.passkeys, rp_id: row.passkeys_rp_id.clone(), rp_ids, stopped },
         }
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct ProjectApiAuthUpdate {
     #[serde(default, deserialize_with = "double_option")]
     pub signup: Option<Option<String>>,
@@ -1041,9 +1045,10 @@ pub struct ProjectApiAuthUpdate {
     pub password_min_length: Option<i32>,
     #[serde(default, deserialize_with = "double_option")]
     pub email_link: Option<Option<String>>,
+    pub passkeys: Option<ProjectPasskeysUpdate>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct BrandingUpdate {
     pub app_name: Option<String>,
     pub accent: Option<String>,
@@ -1059,7 +1064,7 @@ fn double_option<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Optio
     Option::<String>::deserialize(de).map(Some)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct ProjectAuthUpdate {
     pub disabled_methods: Option<Vec<String>>,
     pub branding: Option<BrandingUpdate>,
@@ -1068,8 +1073,23 @@ pub struct ProjectAuthUpdate {
     pub api_auth: Option<ProjectApiAuthUpdate>,
 }
 
+impl ProjectAuthUpdate {
+    /// The name that it asks for the passkeys.
+    fn passkeys_name(&self) -> Option<&str> {
+        self.api_auth.as_ref()?.passkeys.as_ref()?.rp_id.as_deref()
+    }
+
+    /// It asks for nothing else.
+    fn only_passkeys_name(&self) -> bool {
+        let passkeys = ProjectPasskeysUpdate { enabled: None, rp_id: self.passkeys_name().map(str::to_owned) };
+        let api_auth = ProjectApiAuthUpdate { passkeys: Some(passkeys), ..Default::default() };
+        *self == Self { api_auth: Some(api_auth), ..Self::default() }
+    }
+}
+
 /// Applies `update` to `row`; `email_link` must be one of the redirect URIs
-/// as they are after this request.
+/// as they are after this request. The name of the passkeys is there already
+/// ([`Renaming`]).
 fn api_auth_update(row: &mut ProjectAuthRow, update: &ProjectApiAuthUpdate, errors: &mut Vec<FieldError>) {
     match update.signup.as_ref().map(Option::as_deref) {
         Some(Some(v @ ("open" | "closed"))) => row.signup = Some(v.to_owned()),
@@ -1100,9 +1120,27 @@ fn api_auth_update(row: &mut ProjectAuthRow, update: &ProjectApiAuthUpdate, erro
         Some(None) => row.email_link = None,
         None => {}
     }
+    if let Some(passkeys) = &update.passkeys {
+        row.passkeys = passkeys.enabled.unwrap_or(row.passkeys);
+        if row.passkeys && row.passkeys_rp_id.is_none() && passkeys.rp_id.is_none() {
+            errors.push(FieldError::new(project_passkeys::NAME, "required"));
+        }
+    }
 }
 
-async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<ProjectAuth> {
+/// What the audit log keeps of a change of a project's settings.
+pub(super) fn settings_told(row: &ProjectAuthRow, changed: &[&str], stopped: Option<i64>) -> Value {
+    json!({
+        "changed": changed,
+        "redirect_uris": row.redirect_uris,
+        "post_logout_redirect_uris": row.post_logout_redirect_uris,
+        "disabled_methods": row.disabled_methods,
+        "api_auth": ProjectApiAuth::of(row, None, stopped),
+    })
+}
+
+/// `stopped`: as many passkeys were bound to the name that they had before this request.
+async fn project_view(state: &AppState, row: &ProjectAuthRow, stopped: Option<i64>) -> AppResult<ProjectAuth> {
     let settings = repo::enduser::settings(&state.db, row.workspace_id)
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(row.workspace_id));
@@ -1111,6 +1149,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
     let automatic = enduser::clients::automatic_uris(state, row).await?;
     let (ready, reason) = readiness(state, row.workspace_id, settings.enabled).await?;
     let api_label = repo::data_api::api_label(&state.db, row.project_id).await?;
+    let rp_ids = automatic.production().filter(|host| passkeys::bindable(host)).map(str::to_owned).collect();
     Ok(ProjectAuth {
         project_id: row.project_id,
         enabled: settings.enabled,
@@ -1137,7 +1176,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
         },
         state: ready,
         state_reason: reason,
-        api_auth: ProjectApiAuth::of(row),
+        api_auth: ProjectApiAuth::of(row, Some(rp_ids), stopped),
     })
 }
 
@@ -1146,7 +1185,7 @@ pub async fn get_project(state: &AppState, caller: &Caller, project_id: Uuid) ->
     access.require_in_project(Action::ProjectAuthRead, project.id)?;
     ensure_ready(state)?;
     let row = repo::enduser::project_settings(&state.db, project.id).await?.ok_or_else(AppError::not_found)?;
-    project_view(state, &row).await
+    project_view(state, &row, None).await
 }
 
 /// An https URL shown on the sign-in pages (logo, terms, privacy).
@@ -1183,7 +1222,7 @@ pub async fn patch_project(
     caller: &Caller,
     project_id: Uuid,
     req: ProjectAuthUpdate,
-) -> AppResult<ProjectAuth> {
+) -> AppResult<Outcome<ProjectAuth>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     // Where production users are sent, and who may get in through the API,
     // are production settings (admin+).
@@ -1195,10 +1234,25 @@ pub async fn patch_project(
     access.require_in_project(action, project.id)?;
     ensure_ready(state)?;
     let audit = AuditCtx::from_caller(caller);
+    let mut errors = Vec::new();
+    // Another name stops the passkeys that there are.
+    let renaming = match req.passkeys_name() {
+        Some(name) => Renaming::of(state, &project, name, &mut errors).await?,
+        None => None,
+    };
+    if let Some(renaming) = renaming.as_ref().filter(|renaming| renaming.stopped > 0) {
+        if access.is_token() {
+            if !req.only_passkeys_name() {
+                return Err(AppError::field(project_passkeys::NAME, "not_alone"));
+            }
+            let approval = renaming.hold(state, caller, &project).await?;
+            return Ok(Outcome::HeldForApproval(Box::new(approval)));
+        }
+        caller.recent(state).await?;
+    }
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
     let mut row = repo::enduser::project_settings(&mut *tx, project.id).await?.ok_or_else(AppError::not_found)?;
-    let mut errors = Vec::new();
     let mut changed = Vec::new();
     if let Some(disabled) = &req.disabled_methods {
         // The methods, and any provider's key (auth.md "Sign-in providers": a project
@@ -1270,6 +1324,9 @@ pub async fn patch_project(
         changed.push("post_logout_redirect_uris");
     }
     if let Some(update) = &req.api_auth {
+        if let Some(renaming) = &renaming {
+            renaming.apply(&mut row)?;
+        }
         api_auth_update(&mut row, update, &mut errors);
         changed.push("api_auth");
     } else if row.email_link.as_ref().is_some_and(|link| !row.redirect_uris.contains(link)) {
@@ -1279,6 +1336,7 @@ pub async fn patch_project(
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
+    let stopped = renaming.and_then(|renaming| renaming.from.map(|_| renaming.stopped));
     repo::enduser::put_project_settings(&mut *tx, &row).await?;
     repo::audit::insert(
         &mut *tx,
@@ -1286,18 +1344,12 @@ pub async fn patch_project(
             .event(Some(project.workspace_id), "auth.settings_updated")
             .resource(Resource::new("project", project.id, &project.name))
             .project(project.id)
-            .meta(json!({
-                "changed": changed,
-                "redirect_uris": row.redirect_uris,
-                "post_logout_redirect_uris": row.post_logout_redirect_uris,
-                "disabled_methods": row.disabled_methods,
-                "api_auth": ProjectApiAuth::of(&row),
-            })),
+            .meta(settings_told(&row, &changed, stopped)),
     )
     .await?;
     tx.commit().await?;
     state.enduser.forget_workspace(project.workspace_id);
-    project_view(state, &row).await
+    project_view(state, &row, stopped).await.map(Outcome::Applied)
 }
 
 // ------------------------------------------------------------------ secret keys

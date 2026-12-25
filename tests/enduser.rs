@@ -812,7 +812,8 @@ async fn project_settings_and_secret_keys() {
     assert_eq!(
         r.body["api_auth"],
         json!({ "signup": null, "confirm_email": true, "anonymous": false, "manual_linking": false,
-                "secure_password_change": false, "password_min_length": 10, "email_link": null })
+                "secure_password_change": false, "password_min_length": 10, "email_link": null,
+                "passkeys": { "enabled": false, "rp_id": null, "rp_ids": [] } })
     );
     let link = "https://shop.example/auth/callback";
     let set =

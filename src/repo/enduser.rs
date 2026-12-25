@@ -388,6 +388,9 @@ pub struct ProjectAuthRow {
     pub secure_password_change: bool,
     pub password_min_length: i32,
     pub email_link: Option<String>,
+    /// Passkeys of its accounts, and the name that they are bound to (auth.md "Phase B: passkeys").
+    pub passkeys: bool,
+    pub passkeys_rp_id: Option<String>,
     pub users_total: i64,
     pub users_new_7d: i64,
     pub users_active_7d: i64,
@@ -403,6 +406,7 @@ const PROJECT_AUTH_SELECT: &str = "SELECT p.id AS project_id, p.workspace_id, p.
     COALESCE(a.manual_linking, false) AS manual_linking, \
     COALESCE(a.secure_password_change, false) AS secure_password_change, \
     COALESCE(a.password_min_length, 10) AS password_min_length, a.email_link, \
+    COALESCE(a.passkeys, false) AS passkeys, a.passkeys_rp_id, \
     COALESCE(a.users_total, 0) AS users_total, COALESCE(a.users_new_7d, 0) AS users_new_7d, \
     COALESCE(a.users_active_7d, 0) AS users_active_7d, COALESCE(a.users_banned, 0) AS users_banned \
     FROM projects p LEFT JOIN project_auth a ON a.project_id = p.id";
@@ -434,8 +438,8 @@ pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow)
     sqlx::query(
         "INSERT INTO project_auth (project_id, workspace_id, disabled_methods, app_name, accent, logo_url, \
                 terms_url, privacy_url, redirect_uris, post_logout_redirect_uris, signup, confirm_email, anonymous, \
-                manual_linking, secure_password_change, password_min_length, email_link) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
+                manual_linking, secure_password_change, password_min_length, email_link, passkeys, passkeys_rp_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) \
          ON CONFLICT (project_id) DO UPDATE SET \
            disabled_methods = EXCLUDED.disabled_methods, app_name = EXCLUDED.app_name, accent = EXCLUDED.accent, \
            logo_url = EXCLUDED.logo_url, terms_url = EXCLUDED.terms_url, privacy_url = EXCLUDED.privacy_url, \
@@ -443,7 +447,8 @@ pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow)
            post_logout_redirect_uris = EXCLUDED.post_logout_redirect_uris, signup = EXCLUDED.signup, \
            confirm_email = EXCLUDED.confirm_email, anonymous = EXCLUDED.anonymous, \
            manual_linking = EXCLUDED.manual_linking, secure_password_change = EXCLUDED.secure_password_change, \
-           password_min_length = EXCLUDED.password_min_length, email_link = EXCLUDED.email_link, updated_at = now()",
+           password_min_length = EXCLUDED.password_min_length, email_link = EXCLUDED.email_link, \
+           passkeys = EXCLUDED.passkeys, passkeys_rp_id = EXCLUDED.passkeys_rp_id, updated_at = now()",
     )
     .bind(row.project_id)
     .bind(row.workspace_id)
@@ -462,6 +467,8 @@ pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow)
     .bind(row.secure_password_change)
     .bind(row.password_min_length)
     .bind(&row.email_link)
+    .bind(row.passkeys)
+    .bind(&row.passkeys_rp_id)
     .execute(db)
     .await
     .map(|_| ())

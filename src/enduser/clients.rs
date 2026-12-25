@@ -46,6 +46,14 @@ pub struct Automatic {
     pub logout: Vec<AutoUri>,
 }
 
+impl Automatic {
+    /// The hostnames of production.
+    pub fn production(&self) -> impl Iterator<Item = &str> {
+        let production = |(_, place): &&(String, Place)| place.kind == EnvironmentKind::Production;
+        self.hosts.iter().filter(production).map(|(host, _)| host.as_str())
+    }
+}
+
 /// What a project may register by hand: `https` URLs, `http` on loopback
 /// (development), and private-use schemes of native apps (`com.example.app:/cb`,
 /// RFC 8252). No fragment, no credentials, no wildcard, no whitespace.

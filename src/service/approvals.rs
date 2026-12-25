@@ -170,6 +170,9 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
             ApprovalAction::UserBan | ApprovalAction::UserUnban => {
                 crate::service::accounts::apply_approved(&mut tx, state, &audit, &locked, &requester).await?
             }
+            ApprovalAction::AuthPasskeys => {
+                crate::service::project_passkeys::apply_approved(&mut tx, state, &audit, &locked, &requester).await?
+            }
             action if action.is_compute() => {
                 let (result, done) =
                     crate::service::compute::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
@@ -203,8 +206,10 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
     )
     .await?;
     effects.commit(state, tx).await?;
-    if locked.action == ApprovalAction::MigrationCutover {
-        state.imports.kick();
+    match locked.action {
+        ApprovalAction::MigrationCutover => state.imports.kick(),
+        ApprovalAction::AuthPasskeys => state.enduser.forget_workspace(locked.workspace_id),
+        _ => {}
     }
     repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
 }
