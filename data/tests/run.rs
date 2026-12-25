@@ -247,13 +247,18 @@ const PEOPLE: &str = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_
 const NOTES: &str = "SELECT current_user || ' reads ' || string_agg(body, ', ') FROM notes";
 const BOB: &str = "authenticated reads of bob";
 
-/// A request of `sub` under `role`; the first value of its answer.
+/// A request of `sub` under `role` that may write; the first value of its answer.
 async fn ask(pool: &Pool<Direct>, role: &str, sub: &str, sql: &str, param: Option<&str>) -> String {
+    ask_to(pool, true, role, sub, sql, param).await
+}
+
+/// The same of one that may write, or only reads.
+async fn ask_to(pool: &Pool<Direct>, write: bool, role: &str, sub: &str, sql: &str, param: Option<&str>) -> String {
     let params: Vec<Option<&[u8]>> = param.iter().map(|p| Some(p.as_bytes())).collect();
     let types: &[u32] = if param.is_some() { &[25] } else { &[] };
-    let settings = Settings { role, sub, ..settings(false) };
+    let settings = Settings { role, sub, ..settings(!write) };
     let deadline = Instant::now() + Duration::from_secs(5);
-    let request = Request { settings, sql, types, params: &params, write: true, queue: deadline, deadline, rows: None };
+    let request = Request { settings, sql, types, params: &params, write, queue: deadline, deadline, rows: None };
     let ran = run(pool, &TooLate, &request).await.unwrap();
     assert!(ran.outcome.answered.is_ok(), "{sql}: {:?}", ran.outcome.answered);
     first(&ran)
@@ -337,18 +342,24 @@ async fn a_connection_that_lost_a_statement_is_not_used_again() {
         BEGIN SELECT name INTO lost FROM pg_prepared_statements WHERE statement NOT LIKE '%lose(%' ORDER BY name OFFSET i; \
           IF lost IS NULL THEN RETURN 'none'; END IF; EXECUTE format('DEALLOCATE %I', lost); RETURN 'lost'; END$$";
     common::run_sql(&mut admin, lose).await;
-    let mut kept = 0;
-    loop {
-        let pool = Pool::new(Direct::new(&addr, "run_login"), 1);
-        assert_eq!(ask(&pool, "authenticated", "bob", NOTES, None).await, BOB);
-        if ask(&pool, "anon", "", &format!("SELECT lose({kept})"), None).await == "none" {
-            break;
+    // Requests that may write and those that only read have settings of their own: each kind loses it, and both come next.
+    for loser in [true, false] {
+        let mut kept = 0;
+        loop {
+            let pool = Pool::new(Direct::new(&addr, "run_login"), 1);
+            assert_eq!(ask(&pool, "authenticated", "bob", NOTES, None).await, BOB);
+            if ask_to(&pool, loser, "anon", "", &format!("SELECT lose({kept})"), None).await == "none" {
+                break;
+            }
+            for write in [true, false] {
+                let said = ask_to(&pool, write, "authenticated", "bob", NOTES, None).await;
+                assert_eq!(said, BOB, "after the loss of number {kept}: {loser}, then {write}");
+            }
+            assert_eq!(pool_dials(&pool), 2, "on another connection after the loss of number {kept}: {loser}");
+            kept += 1;
         }
-        assert_eq!(ask(&pool, "authenticated", "bob", NOTES, None).await, BOB, "after the loss of number {kept}");
-        assert_eq!(pool_dials(&pool), 2, "on another connection after the loss of number {kept}");
-        kept += 1;
+        assert_eq!(kept, 10, "two for the settings, seven that clear the session, and the planned one");
     }
-    assert_eq!(kept, 9, "the settings, seven that clear the session, and the planned one");
     common::run_sql(&mut admin, "DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await;
 }
 
