@@ -5,7 +5,8 @@
 //!
 //! Rules (fleet-protocol.md, "Scheduler"):
 //! - eligible nodes are `ready` + `healthy`, in the workload's pool; `system`
-//!   nodes accept every pool (preferred last);
+//!   nodes accept every pool (preferred last); a workload with `egress_to` needs
+//!   an agent that knows the field, and leaves a node whose agent went back;
 //! - fit: placed memory ≤ (capacity − reserve) × the node pool's overcommit
 //!   factor, CPU ≤ capacity × its CPU factor (retiring instances still count);
 //!   on a `system` node the built-in routers cost nothing: the reserve holds them;
@@ -149,6 +150,8 @@ pub struct SchedNode {
     pub health: NodeHealth,
     pub cpu_millis: i64,
     pub memory_bytes: i64,
+    /// Its agent knows `egress_to` ([`crate::fleet::EGRESS_TO_SINCE`]); an older one refuses the instance.
+    pub knows_egress_to: bool,
 }
 
 impl SchedNode {
@@ -183,6 +186,8 @@ pub struct SchedWorkload {
     pub unschedulable_reason: Option<String>,
     /// `network: host`: at most one replica per node (host ports).
     pub host_network: bool,
+    /// The spec has `egress_to`: only for a node whose agent knows it.
+    pub egress_to: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +258,8 @@ enum NoPlacement {
     NoNodesInPool,
     /// Nodes exist, but none is ready and healthy.
     NoReadyNodes,
+    /// Nodes are ready, but their agents do not know a field of the spec.
+    AgentTooOld,
     InsufficientMemory,
     InsufficientCpu,
 }
@@ -262,6 +269,7 @@ impl NoPlacement {
         match self {
             Self::NoNodesInPool => "no_nodes_in_pool",
             Self::NoReadyNodes => "no_ready_nodes",
+            Self::AgentTooOld => "agent_too_old",
             Self::InsufficientMemory => "insufficient_memory",
             Self::InsufficientCpu => "insufficient_cpu",
         }
@@ -315,7 +323,7 @@ impl<'a> Fleet<'a> {
     /// As [`Fleet::place`]; `placed` says what the instance is (`None`: a system workload, by
     /// [`Fleet::cost`]). By itself it has to fit with its whole memory on a `system` node.
     fn place_as(&self, w: &SchedWorkload, exclude: Option<Uuid>, placed: Option<Placed>) -> Result<Uuid, NoPlacement> {
-        let (mut in_pool, mut eligible) = (false, false);
+        let (mut in_pool, mut eligible, mut too_old) = (false, false, false);
         let (mut short_on_cpu_only, mut short_on_memory) = (false, false);
         let mut best: Option<((u8, u32, i64, Uuid), Uuid)> = None;
         for node in self.nodes.values() {
@@ -324,6 +332,10 @@ impl<'a> Fleet<'a> {
                 continue;
             }
             if w.host_network && self.count(w.id, node.id) > 0 {
+                continue;
+            }
+            if w.egress_to && !node.knows_egress_to {
+                too_old = true;
                 continue;
             }
             eligible = true;
@@ -353,6 +365,7 @@ impl<'a> Fleet<'a> {
             Some((_, node)) => Ok(node),
             None if eligible && short_on_cpu_only && !short_on_memory => Err(NoPlacement::InsufficientCpu),
             None if eligible => Err(NoPlacement::InsufficientMemory),
+            None if too_old => Err(NoPlacement::AgentTooOld),
             None if in_pool => Err(NoPlacement::NoReadyNodes),
             None => Err(NoPlacement::NoNodesInPool),
         }
@@ -397,6 +410,7 @@ pub fn place_as(
         memory_bytes,
         unschedulable_reason: None,
         host_network: false,
+        egress_to: false,
     };
     let mut excluded = fleet;
     for id in exclude {
@@ -459,13 +473,16 @@ pub fn plan(
     let mut out = Plan::default();
     let mut touched: BTreeSet<Uuid> = BTreeSet::new();
     let mut fleet = Fleet::new(nodes, HashMap::new(), workloads);
-    let known_workloads: HashSet<Uuid> = workloads.iter().map(|w| w.id).collect();
+    let needs_egress_to: HashMap<Uuid, bool> = workloads.iter().map(|w| (w.id, w.egress_to)).collect();
 
-    // Instances on down / removed nodes are gone: delete them (re-placed below).
+    // Instances on down / removed nodes are gone, and an agent that went back refuses what it does
+    // not know: delete them (re-placed below).
     let mut live: Vec<&SchedInstance> = Vec::new();
     for inst in instances {
-        let alive = fleet.nodes.get(&inst.node_id).is_some_and(|n| n.alive());
-        if alive && known_workloads.contains(&inst.workload_id) {
+        let stays = fleet.nodes.get(&inst.node_id).is_some_and(|n| {
+            n.alive() && needs_egress_to.get(&inst.workload_id).is_some_and(|needs| !needs || n.knows_egress_to)
+        });
+        if stays {
             live.push(inst);
         } else {
             out.deletes.push(inst.id);
@@ -867,6 +884,7 @@ mod tests {
             health: NodeHealth::Healthy,
             cpu_millis: cpu,
             memory_bytes: memory,
+            knows_egress_to: true,
         }
     }
 
@@ -881,6 +899,7 @@ mod tests {
             memory_bytes: memory,
             unschedulable_reason: None,
             host_network: false,
+            egress_to: false,
         }
     }
 
@@ -967,6 +986,63 @@ mod tests {
         assert_eq!(p.reasons, vec![(w[0].id, Some("no_ready_nodes".into()))]);
         let p = plan(&nodes[..2], &[workload(2, Pool::DbPaid, 1, GIB)], &[], &[], now(), &mut ids());
         assert_eq!(p.reasons[0].1.as_deref(), Some("no_nodes_in_pool"));
+    }
+
+    /// An agent that does not know `egress_to` gets no workload with it, however much room its
+    /// node has; every other workload goes there as before.
+    #[test]
+    fn egress_to_needs_an_agent_that_knows_it() {
+        let mut nodes = vec![node(1, Pool::Edge, 4000, 16 * GIB), node(2, Pool::Edge, 4000, 8 * GIB)];
+        nodes[0].knows_egress_to = false;
+        let mut w = vec![workload(1, Pool::Edge, 1, GIB), workload(2, Pool::Edge, 1, GIB)];
+        w[0].egress_to = true;
+        let p = plan(&nodes, &w, &[], &[], now(), &mut ids());
+        let placed = |w: &SchedWorkload| p.creates.iter().find(|c| c.workload_id == w.id).map(|c| c.node_id);
+        assert_eq!(placed(&w[0]), Some(nodes[1].id));
+        assert_eq!(placed(&w[1]), Some(nodes[0].id), "most free memory");
+        assert!(p.reasons.is_empty());
+
+        // Only the older one: not placed, and the reason names it. Two replicas share the newer one.
+        let p = plan(&nodes[..1], &w[..1], &[], &[], now(), &mut ids());
+        assert!(p.creates.is_empty());
+        assert_eq!(p.reasons, vec![(w[0].id, Some("agent_too_old".into()))]);
+        w[0].replicas = 2;
+        let p = plan(&nodes, &w[..1], &[], &[], now(), &mut ids());
+        assert_eq!(p.creates.iter().map(|c| c.node_id).collect::<Vec<_>>(), vec![nodes[1].id; 2]);
+
+        // Room is the reason once an agent knows it; no ready node at all stays that.
+        let small = vec![nodes[0].clone(), node(3, Pool::Edge, 4000, GIB / 2)];
+        assert_eq!(
+            plan(&small, &w[..1], &[], &[], now(), &mut ids()).reasons[0].1.as_deref(),
+            Some("insufficient_memory")
+        );
+        nodes[0].health = NodeHealth::Suspect;
+        assert_eq!(
+            plan(&nodes[..1], &w[..1], &[], &[], now(), &mut ids()).reasons[0].1.as_deref(),
+            Some("no_ready_nodes")
+        );
+    }
+
+    /// A node whose agent went back to one that does not know `egress_to` loses the instance to one
+    /// that does; its other instances stay.
+    #[test]
+    fn an_agent_that_went_back_loses_the_instance() {
+        let mut nodes = vec![node(1, Pool::Edge, 4000, 8 * GIB), node(2, Pool::Edge, 4000, 8 * GIB)];
+        let mut w = vec![workload(1, Pool::Edge, 1, GIB), workload(2, Pool::Edge, 1, GIB)];
+        w[0].egress_to = true;
+        let current = vec![
+            instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true),
+            instance(Uuid::from_u128(0xa2), &w[1], &nodes[0], true),
+        ];
+        assert!(plan(&nodes, &w, &current, &[], now(), &mut ids()).is_empty());
+        nodes[0].knows_egress_to = false;
+        let p = plan(&nodes, &w, &current, &[], now(), &mut ids());
+        assert_eq!(p.deletes, vec![current[0].id]);
+        assert_eq!(
+            p.creates.iter().map(|c| (c.workload_id, c.node_id)).collect::<Vec<_>>(),
+            vec![(w[0].id, nodes[1].id)]
+        );
+        assert_eq!(p.touched_nodes, vec![nodes[0].id, nodes[1].id]);
     }
 
     #[test]

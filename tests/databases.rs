@@ -5764,6 +5764,96 @@ fn spec_role<'a>(spec: &'a Value, name: &str) -> &'a Value {
     spec["roles"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {spec}"))
 }
 
+/// The Data API's service goes only to an agent that knows `egress_to` (0.5.0). With an older one
+/// the switch is kept, the console says what to do, and the service starts with a newer agent.
+#[tokio::test]
+async fn the_data_service_waits_for_an_agent_that_knows_it() {
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("OXARIUM_EDITION", "self_host"),
+            ("APPS_DOMAIN", "apps.example.test"),
+            ("DATA_IMAGE", "registry.example/oxa-data:0.1.0"),
+            ("DATA_ADDR", "10.90.0.1:8444"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    c.ready_db(auth, prod).await;
+    // The simulated agents report their own version with every report: set after each.
+    let version = |node: &SimAgent, version: &'static str| {
+        let id = node.node_id.unwrap();
+        async move {
+            sqlx::query("UPDATE nodes SET agent_version = $2 WHERE id = $1")
+                .bind(id)
+                .bind(version)
+                .execute(&app.owner_db)
+                .await
+                .unwrap();
+        }
+    };
+    version(&c.edge, "0.4.0").await;
+    version(&c.db_node, "0.4.0").await;
+
+    let path = format!("/v1/projects/{project}/data-api");
+    let r = app.patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": true })).await;
+    r.assert(StatusCode::OK, "");
+    c.pg_block.lock().unwrap()["data_api"] = json!({ "state": "on", "error": null });
+    c.converge(&c.db_node).await;
+    version(&c.db_node, "0.4.0").await;
+    schedule(app).await;
+    let state = || async {
+        let r = app.get(&path, auth).await;
+        assert_eq!(r.body["enabled"], true, "{}", r.text);
+        let env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+        env.map(|e| (e["state"].clone(), e["state_reason"].clone())).unwrap()
+    };
+    let workload = || async {
+        sqlx::query_as::<_, (Option<String>, Vec<Uuid>)>(
+            "SELECT w.unschedulable_reason, array(SELECT i.node_id FROM instances i WHERE i.workload_id = w.id) \
+               FROM system_workloads w WHERE w.name = 'data'",
+        )
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(workload().await, (Some("agent_too_old".to_owned()), Vec::new()));
+    let (now, reason) = state().await;
+    assert_eq!(now, "preparing", "the database is ready, its address is not");
+    assert!(reason.as_str().unwrap().contains("sudo sh install.sh upgrade"), "{reason}");
+
+    // A node with a newer agent beside the older one: there, and only there.
+    let newer = c.node("edge", "edge-2").await;
+    version(&newer, "0.5.0").await;
+    schedule(app).await;
+    let (reason, nodes) = workload().await;
+    assert_eq!(reason, None);
+    assert!(!nodes.is_empty() && nodes.iter().all(|n| Some(*n) == newer.node_id), "{nodes:?}");
+    assert_eq!(state().await, (json!("on"), Value::Null));
+    let data = |desired: &Value| -> Vec<Value> {
+        let all = desired["instances"].as_array().unwrap();
+        all.iter().filter(|i| i["spec"]["identity"] == "data").map(|i| i["spec"].clone()).collect()
+    };
+    assert!(data(&c.edge.desired(0, 0).await.body).is_empty());
+    let sent = data(&newer.desired(0, 0).await.body);
+    assert!(sent[0]["egress_to"].as_array().unwrap().contains(&json!({ "address": "10.90.0.1", "port": 8444 })));
+
+    // Its agent goes back to one that refuses the field: the instance leaves, the sentence is back.
+    version(&newer, "0.4.0").await;
+    schedule(app).await;
+    assert_eq!(workload().await, (Some("agent_too_old".to_owned()), Vec::new()));
+    assert_eq!(state().await.0, "preparing");
+    // The older one's update is enough too.
+    version(&c.edge, "0.5.0").await;
+    schedule(app).await;
+    assert_eq!(workload().await.1.first().copied(), c.edge.node_id);
+    assert_eq!(state().await.0, "on");
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn the_data_api_switch_reaches_the_spec() {
     let c = Cluster::start_with(|env| {

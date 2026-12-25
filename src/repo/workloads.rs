@@ -266,14 +266,15 @@ pub async fn expire_operations(conn: &mut PgConnection) -> Result<Vec<Uuid>, sql
 // ------------------------------------------------------------------ scheduler state
 
 pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>, sqlx::Error> {
-    let rows: Vec<(Uuid, String, String, String, i64, i64)> = sqlx::query_as(
-        "SELECT id, pool, status, health, cpu_millis, memory_bytes FROM nodes WHERE status <> 'removed' ORDER BY id",
+    let rows: Vec<(Uuid, String, String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, pool, status, health, cpu_millis, memory_bytes, agent_version FROM nodes \
+          WHERE status <> 'removed' ORDER BY id",
     )
     .fetch_all(conn)
     .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(id, pool, status, health, cpu_millis, memory_bytes)| {
+        .filter_map(|(id, pool, status, health, cpu_millis, memory_bytes, agent_version)| {
             Some(SchedNode {
                 id,
                 pool: Pool::parse(&pool)?,
@@ -281,6 +282,7 @@ pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>,
                 health: NodeHealth::parse(&health)?,
                 cpu_millis,
                 memory_bytes,
+                knows_egress_to: crate::fleet::agent_knows(agent_version.as_deref(), crate::fleet::EGRESS_TO_SINCE),
             })
         })
         .collect())
@@ -297,12 +299,14 @@ struct SchedWorkloadRow {
     memory_bytes: i64,
     unschedulable_reason: Option<String>,
     host_network: bool,
+    egress_to: bool,
 }
 
 pub async fn load_sched_workloads(conn: &mut PgConnection) -> Result<Vec<SchedWorkload>, sqlx::Error> {
     let rows: Vec<SchedWorkloadRow> = sqlx::query_as(
         "SELECT id, name, pool, replicas, generation, cpu_millis, memory_bytes, unschedulable_reason, \
-                COALESCE(spec->>'network' = 'host', false) AS host_network \
+                COALESCE(spec->>'network' = 'host', false) AS host_network, \
+                COALESCE(jsonb_typeof(spec->'egress_to') = 'array', false) AS egress_to \
          FROM system_workloads ORDER BY id",
     )
     .fetch_all(conn)
@@ -320,6 +324,7 @@ pub async fn load_sched_workloads(conn: &mut PgConnection) -> Result<Vec<SchedWo
                 memory_bytes: r.memory_bytes,
                 unschedulable_reason: r.unschedulable_reason,
                 host_network: r.host_network,
+                egress_to: r.egress_to,
             })
         })
         .collect())

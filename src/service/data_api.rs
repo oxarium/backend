@@ -88,12 +88,12 @@ pub fn exposable_schema(name: &str) -> bool {
 /// One environment's state and its sentence (openapi.yaml `DataApi.environments`):
 /// - `off` while the switch is off;
 /// - `preparing` until its database reports the roles, functions and triggers, with a word when it
-///   sleeps;
+///   sleeps, and while no server runs the service, with the reason;
 /// - `on`, with the agent's sentence when its last change is not applied yet (the API serves as
 ///   before);
 /// - `failed`, with the agent's sentence; also while `on` and oxa-data reports that it cannot serve
 ///   the database as it is set up.
-fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Option<String>) {
+fn environment_state(enabled: bool, cloud: bool, env: &EnvironmentState) -> (&'static str, Option<String>) {
     if env.database_id.is_none() {
         return ("no_database", None);
     }
@@ -102,14 +102,32 @@ fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Op
     }
     let error = env.error.as_deref().filter(|e| !e.is_empty()).map(|e| e.chars().take(ERROR_MAX_CHARS).collect());
     match env.state.as_deref() {
-        Some("on") if env.serve_error.is_some() => ("failed", Some(serve_error_sentence(env.serve_error.as_deref()))),
-        Some("on") => ("on", error),
         Some("failed") => {
             ("failed", error.or_else(|| Some("The Data API could not be set up in this database.".to_owned())))
         }
+        // The database may be ready: the address answers 503 all the same.
+        _ if env.unplaced.is_some() => ("preparing", env.unplaced.as_deref().map(|r| unplaced_sentence(r, cloud))),
+        Some("on") if env.serve_error.is_some() => ("failed", Some(serve_error_sentence(env.serve_error.as_deref()))),
+        Some("on") => ("on", error),
         _ if env.asleep => ("preparing", Some("The database sleeps; it is set up when it wakes.".to_owned())),
         _ => ("preparing", None),
     }
+}
+
+/// What an environment says while no server runs the Data API's service (`reason`: the scheduler's).
+/// In the cloud nobody who reads it can do anything about a server.
+fn unplaced_sentence(reason: &str, cloud: bool) -> String {
+    match reason {
+        _ if cloud => "The Data API's service has no server yet; it starts by itself.",
+        "agent_too_old" => {
+            "The server's agent is older than the Data API needs; on the server, run: sudo sh install.sh upgrade"
+        }
+        "insufficient_memory" | "insufficient_cpu" => {
+            "The server has no room for the Data API's service, which needs 64 MiB of memory; it starts when there is."
+        }
+        _ => "No server is ready to run the Data API's service; it starts when one is.",
+    }
+    .to_owned()
 }
 
 /// What an environment says while oxa-data cannot serve its database (`data_report::ERRORS`).
@@ -153,7 +171,7 @@ async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppRe
         environments: environments
             .iter()
             .map(|env| {
-                let (env_state, state_reason) = environment_state(row.enabled, env);
+                let (env_state, state_reason) = environment_state(row.enabled, state.config.cloud(), env);
                 DataApiEnvironment {
                     environment_id: env.environment_id,
                     name: env.name.clone(),
@@ -784,7 +802,9 @@ mod tests {
             error: None,
             asleep: false,
             serve_error: None,
+            unplaced: None,
         };
+        let environment_state = |enabled: bool, env: &EnvironmentState| super::environment_state(enabled, false, env);
         assert_eq!(environment_state(true, &env(false, None)).0, "no_database");
         assert_eq!(environment_state(false, &env(true, Some("on"))).0, "off");
         assert_eq!(environment_state(true, &env(true, None)).0, "preparing");
@@ -806,5 +826,21 @@ mod tests {
         assert_eq!(state, "failed");
         assert!(reason.unwrap().contains("is missing"));
         assert_eq!(environment_state(false, &unset), ("off", None));
+        // The database is ready and no server runs the service: not on, with what to do about it.
+        let unplaced = |reason: &str| EnvironmentState { unplaced: Some(reason.into()), ..env(true, Some("on")) };
+        let (state, reason) = environment_state(true, &unplaced("agent_too_old"));
+        assert_eq!(state, "preparing");
+        assert!(reason.unwrap().ends_with("run: sudo sh install.sh upgrade"));
+        let (state, reason) = environment_state(true, &unplaced("insufficient_memory"));
+        assert_eq!(state, "preparing");
+        assert!(reason.unwrap().contains("64 MiB"));
+        assert_eq!(environment_state(true, &unplaced("no_ready_nodes")).0, "preparing");
+        // A cloud customer has no server to update.
+        let (state, reason) = super::environment_state(true, true, &unplaced("agent_too_old"));
+        assert_eq!(state, "preparing");
+        assert!(!reason.unwrap().contains("sudo"));
+        assert_eq!(environment_state(false, &unplaced("agent_too_old")), ("off", None));
+        let failed = EnvironmentState { unplaced: Some("agent_too_old".into()), ..env(true, Some("failed")) };
+        assert_eq!(environment_state(true, &failed).0, "failed", "the database's own trouble comes first");
     }
 }
