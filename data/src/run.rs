@@ -6,9 +6,8 @@
 //! - **The connection broke after the request was sent:** a read is sent once more on another
 //!   connection; a write may have committed, so it is not ([`Failure::Lost`]), and the answer is a
 //!   `503` that says so and does not ask for the same again.
-//! - **A prepared statement went bad** (`0A000` after DDL, `26000` after a function ran `DEALLOCATE
-//!   ALL`): nothing committed. The connection's statements are dropped on both sides and the
-//!   request is sent once more on it.
+//! - **A prepared statement went bad** (`0A000` after DDL, `26000` when it is gone): nothing committed.
+//!   The connection's statements are dropped on both sides and the request is sent once more on it.
 //! - **The deadline:** the query is cancelled from outside (a function can raise its own
 //!   `statement_timeout`), and the connection is closed, never handed on after a cancel. What it
 //!   answers within [`CANCEL_GRACE`] counts: a commit that has begun is not cancelled. A write
@@ -132,12 +131,12 @@ pub async fn run_for<D: Dial, C: Cancel>(
     }
 }
 
-/// Drops every statement of the connection on both sides, the settings' one too (a `DEALLOCATE
-/// ALL` in a function took it); `false` if the connection cannot serve on.
+/// Drops every statement of the connection on both sides, its own too; `false` if the connection cannot
+/// serve on.
 async fn resync<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(lease: &mut Lease<S>) -> bool {
     match lease.pooled.conn.query_value("DEALLOCATE ALL").await {
         Ok(Ok(_)) => {
-            lease.pooled.conn.settings_prepared = false;
+            lease.pooled.conn.own.prepared = false;
             lease.pooled.prepared.forget();
             true
         }

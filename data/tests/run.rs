@@ -1,6 +1,6 @@
 //! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): a broken
-//! connection (a read once more, a write not), statements that went bad, the deadline's cancel, and the
-//! schema cache loaded through the pool.
+//! connection (a read once more, a write not), statements that went bad, the deadline's cancel, the
+//! schema cache loaded through the pool, and what is prepared on a connection.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -16,13 +16,16 @@ use oxa_data::cache::ANSWER_MAX;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::pipeline::Settings;
 use oxa_data::pool::{Dial, Pool};
-use oxa_data::run::{Cancel, Failure, Request, run};
+use oxa_data::run::{Cancel, Failure, Ran, Request, run};
 use oxa_data::wire::{data_row, frontend};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 const APP: &str = "oxa-run-test";
+
+/// One test at a time: they share the schemas `run_test` and `_platform`.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Direct {
     addr: String,
@@ -87,9 +90,16 @@ fn columns(ran: &oxa_data::run::Ran) -> usize {
     data_row(&ran.outcome.rows[0]).unwrap().len()
 }
 
+/// The first value of the first row, as text.
+fn first(ran: &Ran) -> String {
+    let value = data_row(&ran.outcome.rows[0]).unwrap().swap_remove(0).unwrap();
+    String::from_utf8(value.to_vec()).unwrap()
+}
+
 #[tokio::test]
 async fn a_request_is_tried_again_only_where_that_is_safe() {
     let Some(addr) = common::pg() else { return };
+    let _alone = ALONE.lock().await;
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
@@ -114,12 +124,14 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert_eq!(columns(&ran), 2);
     assert_eq!(dials(), 1, "the same connection");
 
-    // A function's DEALLOCATE ALL took the settings statement too: 26000, then once more.
+    // A function's DEALLOCATE ALL takes what clears the session too: it is answered, and the next request has
+    // another connection.
     let ran = run(&pool, &cancel, &request("SELECT dealloc()", false, second)).await.unwrap();
     assert!(ran.outcome.answered.is_ok(), "{:?}", ran.outcome.answered);
+    assert!(!ran.outcome.clean);
     let ran = run(&pool, &cancel, &request("SELECT * FROM t", false, second)).await.unwrap();
     assert!(ran.outcome.answered.is_ok(), "after DEALLOCATE ALL: {:?}", ran.outcome.answered);
-    assert_eq!(dials(), 1, "still the same connection");
+    assert_eq!(dials(), 2);
 
     // The connection breaks after the request was sent: a read goes once more, then gives up.
     let kill = "SELECT pg_terminate_backend(pg_backend_pid())";
@@ -203,6 +215,45 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     admin.simple("ALTER ROLE anon RESET statement_timeout").await.unwrap();
     admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
     admin.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_function_cannot_choose_what_the_next_caller_runs() {
+    let Some(addr) = common::pg() else { return };
+    let _alone = ALONE.lock().await;
+    let mut admin = common::admin(&addr).await;
+    // It puts another statement under every name that it can think of, and says how many there were.
+    let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
+        CREATE TABLE run_test.t (a int); INSERT INTO run_test.t VALUES (1); \
+        CREATE FUNCTION run_test.swap() RETURNS int LANGUAGE plpgsql AS $$DECLARE name text; n int := 0; BEGIN \
+          FOR name IN SELECT 'q' || i FROM generate_series(1, 9) i LOOP \
+            BEGIN EXECUTE format('DEALLOCATE %I', name); EXECUTE format('PREPARE %I AS SELECT 99', name); n := n + 1; \
+            EXCEPTION WHEN invalid_sql_statement_name THEN NULL; END; \
+          END LOOP; RETURN n; END$$";
+    common::run_sql(&mut admin, setup).await;
+    common::platform(&mut admin).await;
+    let pool = Pool::new(Direct { addr: addr.clone(), dials: AtomicUsize::new(0) }, 1);
+    let cancel = DirectCancel { addr, sent: AtomicUsize::new(0) };
+    let mut said = Vec::new();
+    for sql in ["SELECT * FROM t", "SELECT swap()", "SELECT * FROM t"] {
+        let ran = run(&pool, &cancel, &request(sql, false, Duration::from_secs(5))).await.unwrap();
+        assert!(ran.outcome.answered.is_ok() && ran.outcome.clean, "{sql}: {:?}", ran.outcome.answered);
+        said.push(first(&ran));
+    }
+    assert_eq!(said, ["1", "0", "1"], "the next caller has the row of the table");
+    assert_eq!(pool_dials(&pool), 1, "on the same connection");
+
+    // The names are long and random, and no other session finds them in what this one ran last.
+    let names = request("SELECT string_agg(name, ' ') FROM pg_prepared_statements", false, Duration::from_secs(5));
+    let names = first(&run(&pool, &cancel, &names).await.unwrap());
+    let last = format!("SELECT string_agg(query, ' ') FROM pg_stat_activity WHERE application_name = '{APP}'");
+    let last = admin.query_value(&last).await.unwrap().unwrap().unwrap();
+    let last = String::from_utf8(last.to_vec()).unwrap();
+    assert!(names.split(' ').count() > 8, "{names}");
+    for name in names.split(' ') {
+        assert!(name.len() > 22 && !last.contains(name), "{name} in {last}");
+    }
+    common::run_sql(&mut admin, "DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await;
 }
 
 fn pool_dials(pool: &Pool<Direct>) -> usize {
