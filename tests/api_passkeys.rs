@@ -1162,6 +1162,60 @@ async fn a_passkey_does_not_get_past_what_holds_for_everybody() {
     site.stack.teardown().await;
 }
 
+/// A stranger signed up with the address of somebody else, where a project confirms none, and added a passkey. Nobody
+/// vouched for that account, so nothing that the stranger has opens it once the owner of the address signs in with a
+/// mailed code. Where a mail, a provider, the project's key or an import did vouch, the passkey stays with the account.
+#[tokio::test]
+async fn a_passkey_left_by_a_stranger_opens_nothing_for_them() {
+    const LEE: &str = "lee@example.test";
+    let site = Site::with_passkeys().await;
+    let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let post = async |path: &str, body: Value| site.call(&host, Method::POST, path, &key, Some(body)).await;
+    let by_code = async |email: &str| {
+        let r = post("/auth/v1/otp", json!({ "email": email })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        post("/auth/v1/verify", json!({ "email": email, "token": site.mailed_code(email), "type": "email" })).await
+    };
+    let account = |session: &Session<'_>| claims_of(&session.access)["sub"].clone();
+    let path = format!("/v1/projects/{}/auth", site.a_id);
+    let unconfirmed = json!({ "api_auth": { "confirm_email": false } });
+    site.stack.app.patch(&path, &site.stack.owner.auth, unconfirmed).await.assert(StatusCode::OK, "");
+
+    let r = post("/auth/v1/signup", json!({ "email": LEE, "password": PASSWORD })).await;
+    let stranger = Session::of(&site, "", &r);
+    let (mut device, _) = stranger.new_passkey().await;
+    let beside = site.entered(&mut device, &Says::at(PAGE)).await;
+    let owner = Session::of(&site, "", &by_code(LEE).await);
+    assert_eq!(account(&owner), account(&stranger), "it is the owner's account now");
+    for session in [&stranger, &beside] {
+        assert_eq!(refused(&site.get_user(&site.a, "", &session.access).await), "403 session_not_found");
+    }
+    let r = site.use_passkey(&mut device, &Says::at(PAGE)).await;
+    assert_eq!(refused(&r), "400 webauthn_verification_failed");
+    assert!(owner.listed().await.is_empty());
+
+    let says = Says::at(PAGE).name(NAME);
+    for by in ["inside", "provider", "key", "source"] {
+        let (id, email) = (Uuid::now_v7(), format!("{by}@example.test"));
+        site.sql(&format!(
+            "INSERT INTO auth.users (id, email, email_verified) VALUES ('{id}', NULL, false); \
+             INSERT INTO auth.consents (user_id, project_id, email, confirmed_by, email_confirmed_at) \
+             VALUES ('{id}', '{}', '{email}', '{by}', now())",
+            site.a_id
+        ))
+        .await;
+        let mut device = site.passkey(id, Some(site.a_id), &says).await;
+        let before = site.entered(&mut device, &says).await;
+        let owner = Session::of(&site, "", &by_code(&email).await);
+        let after = site.entered(&mut device, &says).await;
+        for session in [&before, &owner, &after] {
+            assert_eq!(account(session), json!(id), "{by}");
+            assert_eq!(site.get_user(&site.a, "", &session.access).await.status, StatusCode::OK, "{by}");
+        }
+    }
+    site.stack.teardown().await;
+}
+
 /// Chrome with its own device in software runs the script of the sign-in pages, and supabase-js in a page of the app.
 /// The tests above write what a browser would send.
 #[tokio::test]
