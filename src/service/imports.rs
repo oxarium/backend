@@ -1114,23 +1114,37 @@ pub async fn cutover_failed(state: &AppState, row: &ImportRow, err: &JobError) -
     Ok(())
 }
 
+/// The connection to the source of an import that ends, sealed for the looks at it ([`crate::imports::follow`]).
+fn followed_source(state: &AppState, row: &ImportRow) -> AppResult<Option<crate::crypto::Sealed>> {
+    let (Some(key_id), Some(blob)) = (row.source_key_id.as_deref(), row.source_sealed.as_deref()) else {
+        return Ok(None);
+    };
+    let plain = state.keyring.open(key_id, blob, Aad::ImportSource { import_id: row.id })?;
+    let aad = Aad::FollowedSource { workspace_id: row.workspace_id, import_id: row.id };
+    state.keyring.seal(&plain, aad).map(Some)
+}
+
 pub async fn cutover_done(state: &AppState, row: &ImportRow, mut report: Report) -> AppResult<()> {
     let audit = AuditCtx::system();
-    let follow_after = report.cutover.as_mut().and_then(|cut| cut.follow_after.take());
-    let value = serde_json::to_value(&report).map_err(|_| AppError::internal("report"))?;
     let mut tx = state.db.begin().await?;
     let Some(locked) = repo::imports::lock(&mut tx, row.id).await? else { return Ok(()) };
     if locked.state != "cutting_over" || locked.attempts != row.attempts {
         return Ok(());
     }
+    if let Some(cut) = &mut report.cutover
+        && let Some(after) = cut.follow_after.take()
+        && let Some(sessions) = cut.sessions.as_mut().and_then(Value::as_object_mut)
+        && let Some(source) = followed_source(state, &locked)?
+    {
+        let brought = sessions.get("written").and_then(Value::as_i64).unwrap_or(0);
+        let follow = repo::imports::follow(&mut *tx, row.id, &source, after, brought).await?;
+        // Said from the beginning: a backup of this server holds the report and not the connection.
+        sessions.insert("newer_tokens".to_owned(), json!(NewerTokens::new(&follow, None)));
+    }
+    let value = serde_json::to_value(&report).map_err(|_| AppError::internal("report"))?;
     repo::imports::set_report(&mut *tx, row.id, &value).await?;
     repo::imports::set_error(&mut *tx, row.id, None).await?;
     let summary = serde_json::to_value(&report.cutover).unwrap_or(Value::Null);
-    // Before the import's own secrets are erased.
-    if let Some(after) = follow_after {
-        let brought = summary.pointer("/sessions/written").and_then(Value::as_i64).unwrap_or(0);
-        repo::imports::follow(&mut *tx, row.id, after, brought).await?;
-    }
     end(&mut tx, &audit, &locked, "completed", "migration.cutover_completed", json!({ "cutover": summary })).await?;
     if let Some(prod_id) = repo::imports::production_environment(&mut *tx, row.project_id).await? {
         event(&mut tx, &locked, prod_id, "migration.cutover_completed", "completed", json!({ "cutover": summary }))

@@ -23,8 +23,10 @@ use axum::{Json, Router};
 use common::router::{pg_database, pg_role};
 use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
+use oxarium_backend::crypto::Aad;
 use oxarium_backend::enduser::factors::{self, Ask, Check, Owner};
 use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::imports::report::{CutoverReport, Report};
 use oxarium_backend::imports::sessions::Limits;
 use oxarium_backend::password::PasswordService;
 use oxarium_backend::totp;
@@ -548,14 +550,14 @@ impl World {
         oxarium_backend::imports::follow::run_due(&self.stack.app.state).await
     }
 
-    /// Leaves the import `id` as a cutover does that is through: its source is looked at for tokens after `after`.
+    /// Ends the import `id` as a cutover does that is through: its source is looked at for tokens after `after`.
     async fn through(&self, id: Uuid, after: i64) {
-        oxarium_backend::repo::imports::follow(&self.stack.app.db, id, after, 0).await.unwrap();
-        self.exec(&format!(
-            "UPDATE imports SET state = 'completed', source_key_id = NULL, source_sealed = NULL, \
-                                report = '{{\"cutover\": {{\"sessions\": {{}}}}}}' WHERE id = '{id}'"
-        ))
-        .await;
+        let state = &self.stack.app.state;
+        self.exec(&format!("UPDATE imports SET state = 'cutting_over' WHERE id = '{id}'")).await;
+        let row = oxarium_backend::repo::imports::get(&state.db, id).await.unwrap().unwrap();
+        let cut = CutoverReport { sessions: Some(json!({})), follow_after: Some(after), ..Default::default() };
+        let report = Report { cutover: Some(cut), ..Default::default() };
+        oxarium_backend::service::imports::cutover_done(state, &row, report).await.unwrap();
     }
 
     /// What the import's report says of the looks.
@@ -2346,6 +2348,18 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     let kept = "SELECT count(*) FROM import_follows f JOIN imports i ON i.id = f.import_id \
                  WHERE i.source_sealed IS NULL AND f.until - now() BETWEEN interval '23 hours' AND interval '24 hours'";
     assert_eq!(w.i64(kept).await, 1);
+    // What is kept opens as this import's in this workspace only.
+    let (key_id, sealed): (String, Vec<u8>) =
+        sqlx::query_as("SELECT source_key_id, source_sealed FROM import_follows").fetch_one(&app.db).await.unwrap();
+    let (import_id, workspace_id) = (id, w.stack.owner.workspace_id);
+    for (aad, opens) in [
+        (Aad::FollowedSource { workspace_id, import_id }, true),
+        (Aad::FollowedSource { workspace_id: import_id, import_id }, false),
+        (Aad::FollowedSource { workspace_id, import_id: workspace_id }, false),
+        (Aad::ImportSource { import_id }, false),
+    ] {
+        assert_eq!(app.state.keyring.open(&key_id, &sealed, aad).is_ok(), opens);
+    }
 
     // Here: grace is banned, linus deleted, the nameless one comes and signs out, rosa comes.
     let r = app.post_empty(&format!("/v1/environments/{}/auth/secret-key/rotate", w.prod), owner).await;
@@ -2429,6 +2443,12 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     let logged: Vec<&&str> = secrets.iter().filter(|secret| log.contains(**secret)).collect();
     assert!(logged.is_empty(), "{logged:?}");
     assert_eq!(w.stack.tables_holding(&secrets).await, Vec::<String>::new());
+    let audited = w.text("SELECT string_agg(to_jsonb(a)::text, ' ') FROM audit_events a").await.unwrap();
+    let answer = app.get(&format!("/v1/imports/{id}"), owner).await.text;
+    for text in [audited, answer] {
+        assert!(text.contains("newer_tokens"));
+        assert!(!text.contains(SOURCE_PASSWORD) && !text.contains(&source.name), "{text}");
+    }
 
     drop_source(&source).await;
     w.cleanup().await;
@@ -2496,11 +2516,17 @@ async fn a_sign_out_at_the_source_counts_after_the_cutover_too() {
         assert_eq!(w.ws_scalar(here).await, left);
     }
 
+    // The connection does not outlive the project.
+    let r = app.delete_json(&format!("/v1/projects/{}", w.project), owner, json!({ "confirm_name": "shop" })).await;
+    r.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(w.i64("SELECT count(*) FROM import_follows").await, 0);
+
     drop_source(&source).await;
     w.cleanup().await;
 }
 
 /// The looks at a source end with their day, and when it has not answered for ten minutes. An answer begins these anew.
+/// A recovery of the server ends them too, and the report says so.
 #[tokio::test]
 async fn the_looks_at_a_source_end_by_themselves() {
     let w = World::start().await;
@@ -2511,14 +2537,17 @@ async fn the_looks_at_a_source_end_by_themselves() {
     let id = r.id_at("/id");
     // Once more after each end.
     w.through(id, 0).await;
-    sqlx::raw_sql("CREATE TABLE kept AS SELECT * FROM import_follows").execute(&app.owner_db).await.unwrap();
+    let keep = "CREATE TABLE kept AS SELECT * FROM import_follows; CREATE TABLE told AS SELECT id, report FROM imports";
+    sqlx::raw_sql(keep).execute(&app.owner_db).await.unwrap();
+    let anew = "INSERT INTO import_follows SELECT * FROM kept; \
+                UPDATE imports i SET report = t.report FROM told t WHERE t.id = i.id";
     let silent = |time: &str| format!("UPDATE import_follows SET silent_since = now() - interval '{time}'");
     let ends = async |by: &str| {
         assert_eq!(w.look().await, 1);
         let told = w.newer_tokens(id).await;
         assert!(told["ended_by"] == by && told["source_erased_at"].is_string(), "{told}");
         assert_eq!(w.look().await, 0);
-        sqlx::raw_sql("INSERT INTO import_follows SELECT * FROM kept").execute(&app.owner_db).await.unwrap();
+        sqlx::raw_sql(anew).execute(&app.owner_db).await.unwrap();
     };
 
     w.exec("UPDATE import_follows SET until = now()").await;
@@ -2540,6 +2569,15 @@ async fn the_looks_at_a_source_end_by_themselves() {
     assert!(told["silent_since"].is_string() && told["source_kept_until"].is_string(), "{told}");
     w.exec(&silent("10 minutes")).await;
     ends("source").await;
+
+    // A backup of the server holds the report and not the connection.
+    let now = time::OffsetDateTime::now_utc();
+    oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, now, None).await.unwrap();
+    let told = w.text("SELECT (report #> '{cutover,sessions,newer_tokens}')::text FROM imports").await.unwrap();
+    let told: Value = serde_json::from_str(&told).unwrap();
+    assert!(told["ended_by"] == "recovery" && told["source_erased_at"].is_string(), "{told}");
+    assert!(told["source_kept_until"].is_null(), "{told}");
+    assert_eq!(w.look().await, 0);
 
     w.cleanup().await;
 }

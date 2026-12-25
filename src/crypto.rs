@@ -319,6 +319,11 @@ pub enum Aad<'a> {
     ImportSource {
         import_id: Uuid,
     },
+    /// The same connection, kept for a day at most after the cutover for the looks at the source.
+    FollowedSource {
+        workspace_id: Uuid,
+        import_id: Uuid,
+    },
     /// A Vercel production value staged by an import for its cutover.
     ImportVariable {
         import_id: Uuid,
@@ -466,6 +471,12 @@ impl Aad<'_> {
             }
             Self::ImportSource { import_id } => {
                 out.extend_from_slice(b"import-source/v1/");
+                out.extend_from_slice(import_id.as_bytes());
+            }
+            Self::FollowedSource { workspace_id, import_id } => {
+                out.extend_from_slice(b"import-follow/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
                 out.extend_from_slice(import_id.as_bytes());
             }
             Self::ImportVariable { import_id, key } => {

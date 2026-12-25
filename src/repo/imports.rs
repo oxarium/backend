@@ -355,18 +355,26 @@ pub struct FollowState {
     pub ended: i64,
 }
 
-/// Keeps the sealed source of an import that ends for the looks at it, which begin after the token `after`. The cutover
-/// brought `brought` sessions.
-pub async fn follow(db: impl PgExecutor<'_>, id: Uuid, after: i64, brought: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(
+/// Keeps `source`, the connection of an import that ends, sealed for the looks at it. They begin after the token
+/// `after`. The cutover brought `brought` sessions.
+pub async fn follow(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    source: &Sealed,
+    after: i64,
+    brought: i64,
+) -> Result<FollowState, sqlx::Error> {
+    sqlx::query_as(
         "INSERT INTO import_follows (import_id, source_key_id, source_sealed, seen_id, after_id, round_after, brought) \
-         SELECT id, source_key_id, source_sealed, $2, $2, id, $3 FROM imports \
-          WHERE id = $1 AND source_sealed IS NOT NULL",
+         VALUES ($1, $2, $3, $4, $4, $1, $5) \
+         RETURNING import_id, until, silent_since, renewed, opened, ended",
     )
     .bind(id)
+    .bind(&source.key_id)
+    .bind(&source.blob)
     .bind(after)
     .bind(brought)
-    .execute(db)
+    .fetch_one(db)
     .await
     .map(|_| ())
 }
@@ -454,6 +462,21 @@ pub async fn end_follow(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Foll
     .bind(id)
     .fetch_optional(db)
     .await
+}
+
+/// After a recovery no look goes on: a platform backup holds no connection to a source. The reports say so.
+pub async fn follows_lost(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE imports SET updated_at = now(), \
+                report = jsonb_set(report, '{cutover,sessions,newer_tokens}', \
+                                   report #> '{cutover,sessions,newer_tokens}' || jsonb_build_object( \
+                                     'source_kept_until', NULL, 'source_erased_at', now(), 'ended_by', 'recovery')) \
+          WHERE report #> '{cutover,sessions,newer_tokens}' IS NOT NULL \
+            AND report #>> '{cutover,sessions,newer_tokens,ended_by}' IS NULL",
+    )
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Writes into the report of an import what its looks came to.

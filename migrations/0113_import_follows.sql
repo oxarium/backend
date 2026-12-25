@@ -1,7 +1,8 @@
--- What an import still needs of its source after the cutover (migration.md "Sessions"). The browsers go on
--- there until the app's address leads here, and get newer refresh tokens; the import looks for these once a
--- minute, for a day at most. The connection is sealed as in `imports` (AAD = import id), where it is erased
--- with the cutover. Deleting the row erases it here.
+-- What an import still needs of its source after the cutover (migration.md "After the cutover"). The browsers go
+-- on there until the app's address leads here, and get newer refresh tokens; the import looks for these once a
+-- minute, for a day at most. The connection is sealed for this row (AAD = workspace id + import id); in `imports`
+-- it is erased with the cutover. Whatever ends the looks deletes the row, and so does the end of the project or
+-- the workspace. No platform backup holds it.
 CREATE TABLE import_follows (
     import_id     uuid PRIMARY KEY REFERENCES imports (id) ON DELETE CASCADE,
     source_key_id text NOT NULL,
