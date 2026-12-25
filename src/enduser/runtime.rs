@@ -134,6 +134,7 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
         return match found {
             ApiLookup::Found(api) => api_host(*api, req, next).await,
+            ApiLookup::DataApiOff => data_api_off(&req),
             ApiLookup::Unknown => AppError::not_found().into_response(),
             ApiLookup::Failed(what) => AppError::internal(what).into_response(),
         };
@@ -172,11 +173,73 @@ fn is_gotrue(path: &str) -> bool {
     path == "/auth/v1" || path.starts_with("/auth/v1/")
 }
 
+/// The Data API's paths, production's and a preview's (docs/data-api.md): `oxa-data` serves them
+/// while a project has it on. The HTTP router sends one here only while it is off, or for an
+/// environment without a database (compute/routes.rs `data_api_paths`).
+fn is_data_api(path: &str) -> bool {
+    let rest = match path.strip_prefix("/preview/") {
+        Some(after) => after.find('/').map_or("", |slash| &after[slash..]),
+        None => path,
+    };
+    rest == "/rest/v1" || rest.starts_with("/rest/v1/")
+}
+
+/// The `404` of [`is_data_api`]'s paths: PostgREST's shape, and like every answer of the Data API a
+/// page of any origin may read it, so an app shows what is wrong and not a network error. It is the
+/// same for every project, preview and key, there or not: nothing is looked up. The headers are
+/// `oxa-data`'s (data/src/server.rs); a secret key never gets them (docs/data-api.md section 1).
+fn data_api_off(req: &Request) -> Response {
+    use http::header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION,
+    };
+    let preflight = req.method() == http::Method::OPTIONS && req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD);
+    let mut response = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        let body = serde_json::json!({
+            "code": "PGRST125",
+            "message": "There is no Data API at this address",
+            "details": "It is switched off for this project, or this environment has no database.",
+            "hint": "An admin of the workspace switches it on in the project's settings.",
+        });
+        let mut response = (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
+        response.extensions_mut().insert(crate::http::middleware::ProtocolError);
+        response
+    };
+    let secret = [req.headers().get("apikey"), req.headers().get(AUTHORIZATION)].into_iter().flatten().any(|value| {
+        value.to_str().is_ok_and(|v| v.split_whitespace().any(|w| w.starts_with(crate::crypto::SECRET_KEY_PREFIX)))
+    });
+    if secret {
+        return response;
+    }
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("content-range, content-profile, preference-applied, location, retry-after"),
+    );
+    if preflight {
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, HEAD, POST, PATCH, PUT, DELETE"));
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "authorization, apikey, content-type, prefer, range, range-unit, accept-profile, content-profile, \
+                 x-client-info, *",
+            ),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
+    }
+    response
+}
+
 /// What [`api_route`] found for a request to a project's API host; answered
 /// by [`resolve_tenant`], inside the access log and the problem documents.
 #[derive(Clone)]
 enum ApiLookup {
     Found(Box<ApiHost>),
+    /// A path of the Data API while nothing serves it: its own `404` ([`data_api_off`]).
+    DataApiOff,
     /// No such project, environment or path: `404`.
     Unknown,
     /// The lookup failed (logged).
@@ -187,8 +250,8 @@ enum ApiLookup {
 /// host") the label decides the project and `/preview/<name>` the
 /// environment; nothing else does, not `X-Forwarded-Host`, not the
 /// authority of an absolute URL in the request line. The router then sees
-/// the path below the preview's. Only GoTrue's calls are served (the server
-/// API and the Data API come later); everything else is `404`.
+/// the path below the preview's. Only GoTrue's calls are served; everything
+/// else is `404`, the Data API's paths with an answer of their own.
 async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if host.len() <= 255
@@ -198,15 +261,19 @@ async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) 
         // Owned: a request's body is not `Sync`, so no reference to it may
         // be held across the lookup.
         let (path, query) = (req.uri().path().to_owned(), req.uri().query().map(str::to_owned));
-        let found = match api_lookup(&state, &label, &path, query.as_deref()).await {
-            Ok(Some((api, uri))) => {
-                *req.uri_mut() = uri;
-                ApiLookup::Found(Box::new(api))
-            }
-            Ok(None) => ApiLookup::Unknown,
-            Err(err) => {
-                tracing::warn!(error = %err, "API host lookup failed");
-                ApiLookup::Failed("API host lookup failed")
+        let found = if is_data_api(&path) {
+            ApiLookup::DataApiOff
+        } else {
+            match api_lookup(&state, &label, &path, query.as_deref()).await {
+                Ok(Some((api, uri))) => {
+                    *req.uri_mut() = uri;
+                    ApiLookup::Found(Box::new(api))
+                }
+                Ok(None) => ApiLookup::Unknown,
+                Err(err) => {
+                    tracing::warn!(error = %err, "API host lookup failed");
+                    ApiLookup::Failed("API host lookup failed")
+                }
             }
         };
         req.extensions_mut().insert(found);

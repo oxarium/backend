@@ -360,6 +360,66 @@ async fn a_page_of_any_origin_may_make_every_call() {
     site.stack.teardown().await;
 }
 
+/// `/rest/v1` comes here while nothing serves it: the project's Data API is off. A page may read that
+/// answer as it may every other of the API (docs/data-api.md section 1), and it says nothing about
+/// the project: one that is not there gets the same. A secret key gets no answer a page can read.
+#[tokio::test]
+async fn a_page_can_read_that_the_data_api_is_off() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let names = |r: &Answer, header: &str| -> Vec<String> {
+        let list = r.headers.get(header).and_then(|v| v.to_str().ok()).unwrap_or("");
+        list.split(',').map(|name| name.trim().to_ascii_lowercase()).collect()
+    };
+    let page = ("origin", "https://shop.example");
+    let mut answers = std::collections::BTreeSet::new();
+    for (host, path) in [
+        (host.as_str(), "/rest/v1/todos?select=*"),
+        (host.as_str(), "/rest/v1"),
+        (host.as_str(), "/preview/pr-7/rest/v1/rpc/add"),
+        (host.as_str(), "/preview/nope/rest/v1/todos"),
+        ("zzzzzzzzzz.apps.example.test", "/rest/v1/todos"),
+    ] {
+        for method in [Method::GET, Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS] {
+            let headers = [page, ("apikey", site.a.as_str())];
+            let r = site.call(host, method.clone(), path, &headers, None).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} {host}{path}: {}", r.text);
+            assert_eq!(r.body["code"], "PGRST125", "{method} {host}{path}: {}", r.text);
+            assert_eq!(names(&r, "content-type"), ["application/json"], "{method} {host}{path}");
+            assert_eq!(names(&r, "access-control-allow-origin"), ["*"], "{method} {host}{path}");
+            assert!(names(&r, "access-control-expose-headers").iter().any(|h| h == "content-range"));
+            assert!(r.headers.get("access-control-allow-credentials").is_none(), "no cookies");
+            answers.insert(r.text);
+        }
+        let asked = [
+            page,
+            ("access-control-request-method", "PATCH"),
+            ("access-control-request-headers", "apikey,authorization,prefer,x-my-app"),
+        ];
+        let r = site.call(host, Method::OPTIONS, path, &asked, None).await;
+        assert_eq!((r.status, r.text.as_str()), (StatusCode::NO_CONTENT, ""), "{host}{path}");
+        assert_eq!(names(&r, "access-control-allow-origin"), ["*"], "{host}{path}");
+        assert!(names(&r, "access-control-allow-methods").iter().any(|m| m == "patch"), "{host}{path}");
+        for needed in ["authorization", "*"] {
+            assert!(names(&r, "access-control-allow-headers").iter().any(|h| h == needed), "{host}{path}: {needed}");
+        }
+    }
+    assert_eq!(answers.len(), 1, "the same everywhere: {answers:?}");
+
+    let bearer = format!("Bearer {}", site.a_secret);
+    for secret in [("apikey", site.a_secret.as_str()), ("authorization", bearer.as_str())] {
+        let r = site.call(&host, Method::GET, "/rest/v1/todos", &[page, secret], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}: {}", secret.0, r.text);
+        assert!(r.headers.get("access-control-allow-origin").is_none(), "{}", secret.0);
+    }
+    for path in ["/rest", "/rest/v10/todos", "/x/rest/v1/todos", "/preview/pr-7/x/rest/v1/todos"] {
+        let r = site.call(&host, Method::GET, path, &[page], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
+        assert!(r.headers.get("access-control-allow-origin").is_none(), "{path} is no path of the Data API");
+    }
+    site.stack.teardown().await;
+}
+
 /// Test 4: `X-Forwarded-Host` and an absolute URL in the request line do not change the project.
 #[tokio::test]
 async fn only_the_host_decides_the_project() {
