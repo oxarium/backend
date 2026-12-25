@@ -11,6 +11,7 @@
 //! are idempotent). After a cutover the worker looks at the source once a
 //! minute for newer tokens of its browsers ([`follow`]).
 
+pub mod access;
 pub mod accounts;
 pub mod biome;
 pub mod catalog;
