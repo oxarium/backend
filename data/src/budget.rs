@@ -6,22 +6,23 @@
 //! - What is charged is what has arrived or been built, never what a header announces.
 //! - A request that has no room yet reads nothing of its body (it stays in the socket). One that
 //!   reads is charged for its connection's buffers ([`READER`]) and for the buffer its body is in.
-//! - The rows of an answer are charged as they arrive from the database, and the answer built from
-//!   them goes on with that charge ([`Charged`]). It is one piece of memory, free only when its last
-//!   byte is written, so the charge goes back then and not before ([`Ledger`], [`Timed`]). An
+//! - The rows of an answer are charged as they arrive from the database. The answer is put together
+//!   from them part by part as the client takes it ([`Payload`], [`Charged`]), so a page is never
+//!   there twice, and a part's charge goes back when it is written ([`Ledger`], [`Timed`]). An
 //!   answer that nobody takes is ended by [`Timed`]: the connection closes, the charge goes back.
 //! - What a connection holds besides is bounded by [`Timed`]: hyper doubles its read buffer after
 //!   every read that fills it, up to the largest head, and a read of [`READ`] never does.
 //! - Small answers (under [`SMALL`]) are not charged: errors and single rows; the connection bound
 //!   caps them.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use http_body_util::BodyExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -136,6 +137,14 @@ impl Charge {
         join(&mut self.own, other.own);
     }
 
+    /// Takes `n` bytes of this charge out as a charge of its own (fewer if it holds fewer).
+    fn split(&mut self, n: usize) -> Charge {
+        let n = n.min(self.bytes());
+        let total = self.total.as_mut().and_then(|t| t.split(n));
+        let own = self.own.as_mut().and_then(|o| o.split(n.min(o.num_permits())));
+        Charge { total, own }
+    }
+
     /// Gives `n` bytes back now (fewer if it holds fewer).
     pub fn give_back(&mut self, n: usize) {
         let n = n.min(self.bytes());
@@ -151,7 +160,7 @@ impl Charge {
 
 /// Where the rows of an answer are charged as they arrive from the database.
 #[derive(Clone, Copy)]
-pub struct Rows<'a> {
+pub struct Room<'a> {
     pub budget: &'a Budget,
     pub project: &'a Arc<Semaphore>,
     /// How long it waits for room, in all, before the answer is given up (`503`).
@@ -173,7 +182,7 @@ impl<'a> Patience<'a> {
         Self { budget, project, left: wait, by: None }
     }
 
-    pub fn of(rows: Rows<'a>) -> Self {
+    pub fn of(rows: Room<'a>) -> Self {
         Self { budget: rows.budget, project: rows.project, left: rows.wait, by: Some(rows.by) }
     }
 
@@ -288,57 +297,125 @@ where
     let _ = tokio::time::timeout(within, rest).await;
 }
 
-/// The answers a connection has taken whole but not yet written to its socket: charged until
-/// [`Timed`] has written them. One per connection, shared by its stream and its requests.
+/// What a connection has taken of its answers and not yet written to its socket: charged until
+/// [`Timed`] has written it. One per connection, shared by its stream and its requests.
 #[derive(Default)]
 pub struct Ledger {
-    taken: Mutex<Taken>,
-}
-
-#[derive(Default)]
-struct Taken {
-    /// Bytes taken and not yet written.
-    unwritten: usize,
-    /// The charge of the answers whose last part was taken.
-    held: Charge,
+    /// Parts in the order they are written, with what each holds.
+    taken: Mutex<VecDeque<(usize, Charge)>>,
 }
 
 impl Ledger {
-    /// The connection took a part of an answer; with the last part goes the answer's charge.
-    fn take(&self, part: usize, last: Charge) {
-        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        taken.unwritten += part;
-        taken.held.merge(last);
+    fn take(&self, part: usize, charge: Charge) {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner).push_back((part, charge));
     }
 
     /// The socket took `n` bytes (heads too: they only bring the end a few hundred bytes nearer).
-    fn written(&self, n: usize) {
+    fn written(&self, mut n: usize) {
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        taken.unwritten = taken.unwritten.saturating_sub(n);
-        if taken.unwritten == 0 {
-            taken.held = Charge::default();
+        while let Some((left, _)) = taken.front_mut() {
+            if *left > n {
+                *left -= n;
+                return;
+            }
+            n -= *left;
+            taken.pop_front();
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.taken.lock().unwrap_or_else(PoisonError::into_inner).held.bytes()
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, c)| c.bytes()).sum()
     }
 }
 
-/// An answer's body, given to the connection part by part. It holds its charge until the last part
-/// is taken, then the connection's [`Ledger`] does until that is written.
+/// An answer's bytes: one piece, or rows still as the database sent them.
+#[derive(Debug)]
+pub enum Payload {
+    Whole(Bytes),
+    Rows(Box<Rows>),
+}
+
+/// Rows of JSON with commas between them, as an array or without its brackets.
+#[derive(Debug)]
+pub struct Rows {
+    rows: std::vec::IntoIter<Bytes>,
+    /// What is left of the row under way.
+    row: Bytes,
+    brackets: bool,
+    begun: bool,
+    /// Bytes left in all.
+    len: usize,
+}
+
+impl From<Bytes> for Payload {
+    fn from(b: Bytes) -> Self {
+        Self::Whole(b)
+    }
+}
+
+impl Payload {
+    pub fn rows(rows: Vec<Bytes>, brackets: bool) -> Self {
+        let commas = rows.len().saturating_sub(1);
+        let len = rows.iter().map(Bytes::len).sum::<usize>() + commas + if brackets { 2 } else { 0 };
+        Self::Rows(Box::new(Rows { rows: rows.into_iter(), row: Bytes::new(), brackets, begun: false, len }))
+    }
+
+    /// Bytes left.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Whole(b) => b.len(),
+            Self::Rows(r) => r.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The next `max` bytes, or what is left. Rows are let go as they are copied.
+    pub fn part(&mut self, max: usize) -> Bytes {
+        let size = self.len().min(max);
+        let r = match self {
+            Self::Whole(b) => return b.split_to(size),
+            Self::Rows(r) => r,
+        };
+        r.len -= size;
+        let mut out = BytesMut::with_capacity(size);
+        while out.len() < size {
+            if !r.row.is_empty() {
+                let n = r.row.len().min(size - out.len());
+                out.put(r.row.split_to(n));
+            } else if !r.begun {
+                r.begun = true;
+                if r.brackets {
+                    out.put_u8(b'[');
+                }
+                r.row = r.rows.next().unwrap_or_default();
+            } else if let Some(row) = r.rows.next() {
+                out.put_u8(b',');
+                r.row = row;
+            } else {
+                out.put_u8(b']');
+            }
+        }
+        out.freeze()
+    }
+}
+
+/// An answer's body, given to the connection part by part. It holds the charge of what is left;
+/// that of a part goes to the connection's [`Ledger`] until it is written.
 pub struct Charged {
-    rest: Bytes,
+    rest: Payload,
     charge: Charge,
     ledger: Option<Arc<Ledger>>,
 }
 
 impl Charged {
-    pub fn new(body: Bytes, charge: Charge, ledger: Option<Arc<Ledger>>) -> Self {
+    pub fn new(body: Payload, charge: Charge, ledger: Option<Arc<Ledger>>) -> Self {
         Self { rest: body, charge, ledger }
     }
 
-    pub fn plain(body: Bytes) -> Self {
+    pub fn plain(body: Payload) -> Self {
         Self { rest: body, charge: Charge::default(), ledger: None }
     }
 }
@@ -352,14 +429,20 @@ impl hyper::body::Body for Charged {
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
         if self.rest.is_empty() {
-            self.charge = Charge::default();
             return Poll::Ready(None);
         }
-        let n = self.rest.len().min(CHUNK);
-        let part = self.rest.split_to(n);
-        let last = if self.rest.is_empty() { std::mem::take(&mut self.charge) } else { Charge::default() };
+        let part = self.rest.part(CHUNK);
+        // One piece is free only when its last byte is written; rows go as they are copied.
+        let whole = matches!(self.rest, Payload::Whole(_));
+        let charge = if self.rest.is_empty() {
+            std::mem::take(&mut self.charge)
+        } else if whole {
+            Charge::default()
+        } else {
+            self.charge.split(part.len())
+        };
         if let Some(ledger) = &self.ledger {
-            ledger.take(n, last);
+            ledger.take(part.len(), charge);
         }
         Poll::Ready(Some(Ok(hyper::body::Frame::data(part))))
     }
@@ -508,6 +591,30 @@ mod tests {
         assert_eq!(budget.free(), 1 << 20, "nothing held after a refusal");
     }
 
+    #[test]
+    fn rows_are_the_same_in_any_parts() {
+        let rows = |n: usize| (0..n).map(|i| Bytes::from(format!(r#"{{"id":{i}}}"#))).collect::<Vec<_>>();
+        for (n, brackets, whole) in [
+            (0, true, "[]"),
+            (0, false, ""),
+            (1, true, r#"[{"id":0}]"#),
+            (1, false, r#"{"id":0}"#),
+            (3, true, r#"[{"id":0},{"id":1},{"id":2}]"#),
+        ] {
+            for max in 1..=whole.len() + 1 {
+                let mut page = Payload::rows(rows(n), brackets);
+                assert_eq!(page.len(), whole.len());
+                let mut out = Vec::new();
+                while !page.is_empty() {
+                    let part = page.part(max);
+                    assert!(!part.is_empty() && part.len() <= max);
+                    out.extend_from_slice(&part);
+                }
+                assert_eq!(String::from_utf8(out).unwrap(), whole, "{max} at a time");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn only_so_many_wait_for_room() {
         let budget = Arc::new(Budget::new(64 << 10));
@@ -563,7 +670,7 @@ mod tests {
         let budget = Budget::new(1 << 20);
         let charge = budget.charge(None, 200 << 10, Instant::now() + Duration::from_millis(50)).await.unwrap();
         let ledger = Arc::new(Ledger::default());
-        let mut body = Charged::new(Bytes::from(vec![1u8; 200 << 10]), charge, Some(ledger.clone()));
+        let mut body = Charged::new(Bytes::from(vec![1u8; 200 << 10]).into(), charge, Some(ledger.clone()));
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(first.len(), CHUNK);
         ledger.written(CHUNK);
@@ -574,6 +681,19 @@ mod tests {
         ledger.written(rest.len() - 1);
         assert_eq!(ledger.bytes(), 200 << 10);
         ledger.written(1);
+        assert_eq!(budget.free(), 1 << 20);
+
+        // Rows go part by part.
+        let rows = vec![Bytes::from(vec![b'1'; 1 << 10]); 200];
+        let page = Payload::rows(rows, true);
+        let len = page.len();
+        let charge = budget.charge(None, len, Instant::now()).await.unwrap();
+        let mut body = Charged::new(page, charge, Some(ledger.clone()));
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!((first.len(), ledger.bytes()), (CHUNK, CHUNK));
+        ledger.written(CHUNK);
+        assert_eq!(budget.free(), (1 << 20) - len + CHUNK, "written: given back");
+        drop(body);
         assert_eq!(budget.free(), 1 << 20);
     }
 }
