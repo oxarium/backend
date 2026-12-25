@@ -19,6 +19,9 @@
 //!   replaces one that reached its lifetime before it closes it, and nothing
 //!   is closed for being surplus: a request opens a connection only when all
 //!   are in use and the maximum is not reached;
+//! - one of those that did something and then nothing for [`Settings::idle`]
+//!   is replaced as well: its server process keeps what it learned of
+//!   statements and tables (2 to 5 MiB) for as long as it lives;
 //! - a fair semaphore of `max_connections` permits decides who works, so a
 //!   waiter hears of a connection that is ready on the stack, in the order it
 //!   came.
@@ -57,7 +60,7 @@ pub struct Settings {
     pub min_open: u32,
     /// A connection is replaced after this long (the replacement opens first).
     pub lifetime: Duration,
-    /// A connection beyond `min_open` that nothing used for this long goes.
+    /// A connection that nothing used for this long goes; one of `min_open` is replaced by a fresh one.
     pub idle: Duration,
     /// How long a caller waits for a connection before `PoolTimedOut`.
     pub acquire_timeout: Duration,
@@ -96,6 +99,7 @@ struct Inner {
     closed: AtomicBool,
     opened: AtomicU64,
     replaced: AtomicU64,
+    refreshed: AtomicU64,
     idle_closed: AtomicU64,
     /// When the keeper was last woken for an old connection, in ms since `started`.
     woken: AtomicU64,
@@ -133,11 +137,23 @@ struct Ready {
     conn: PoolConnection<Postgres>,
     born: Instant,
     since: Instant,
+    /// Somebody had it: its server process is no longer as small as a new one.
+    used: bool,
 }
 
 impl Stack {
     fn open(&self) -> u32 {
         self.in_use.saturating_add(u32::try_from(self.ready.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Which ready connection rests the longest, of those that `which` takes and nothing used for `idle`.
+    fn resting(&self, idle: Duration, which: impl Fn(&Ready) -> bool) -> Option<usize> {
+        self.ready
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.since.elapsed() >= idle && which(r))
+            .min_by_key(|(_, r)| r.since)
+            .map(|(i, _)| i)
     }
 }
 
@@ -170,12 +186,13 @@ impl Db {
             closed: AtomicBool::new(false),
             opened: AtomicU64::new(0),
             replaced: AtomicU64::new(0),
+            refreshed: AtomicU64::new(0),
             idle_closed: AtomicU64::new(0),
             woken: AtomicU64::new(0),
             started: Instant::now(),
         }));
         match db.open_one().await {
-            Ok((conn, born)) => db.stack().ready.push(Ready { conn, born, since: Instant::now() }),
+            Ok((conn, born)) => db.stack().ready.push(Ready { conn, born, since: Instant::now(), used: false }),
             Err(err) => {
                 db.0.pool.close().await;
                 return Err(err);
@@ -295,7 +312,7 @@ impl Db {
             drop(conn);
             return;
         }
-        stack.ready.push(Ready { conn, born, since: Instant::now() });
+        stack.ready.push(Ready { conn, born, since: Instant::now(), used: true });
         drop(stack);
         // After the push: the next waiter finds it on the stack.
         slot.release();
@@ -375,6 +392,11 @@ impl Db {
         self.0.replaced.load(Ordering::Relaxed)
     }
 
+    /// Connections replaced after a rest since the start (tests).
+    pub fn refreshed(&self) -> u64 {
+        self.0.refreshed.load(Ordering::Relaxed)
+    }
+
     /// Connections closed after `idle` unused (tests).
     pub fn idle_closed(&self) -> u64 {
         self.0.idle_closed.load(Ordering::Relaxed)
@@ -404,9 +426,9 @@ impl Db {
 }
 
 /// The keeper: opens up to `min_open`, replaces a connection that reached its
-/// lifetime (the new one first), and closes one beyond `min_open` that
-/// nothing used for `idle`. Holds the pool only while it works, so the pool
-/// goes when its last handle does; ends with it.
+/// lifetime (the new one first), closes one beyond `min_open` that nothing
+/// used for `idle`, and replaces one within it. Holds the pool only while it
+/// works, so the pool goes when its last handle does; ends with it.
 async fn keep(inner: Weak<Inner>, wake: Arc<Notify>) {
     loop {
         let every = {
@@ -419,6 +441,7 @@ async fn keep(inner: Weak<Inner>, wake: Arc<Notify>) {
             db.fill(&settings).await;
             db.replace_old(&settings).await;
             db.close_idle(&settings).await;
+            db.refresh_idle(&settings).await;
             settings.keeper_every
         };
         tokio::select! {
@@ -442,7 +465,7 @@ impl Db {
             let mut stack = self.stack();
             stack.opening = stack.opening.saturating_sub(1);
             match opened {
-                Ok((conn, born)) => stack.ready.insert(0, Ready { conn, born, since: Instant::now() }),
+                Ok((conn, born)) => stack.ready.insert(0, Ready { conn, born, since: Instant::now(), used: false }),
                 Err(err) => {
                     drop(stack);
                     tracing::warn!(error = %err, "cannot open a database connection; the keeper tries again");
@@ -494,12 +517,12 @@ impl Db {
                 match oldest {
                     Some(i) => {
                         let old = stack.ready.remove(i);
-                        stack.ready.insert(i, Ready { conn, born, since: old.since });
+                        stack.ready.insert(i, Ready { conn, born, since: old.since, used: false });
                         Some(old)
                     }
                     None => {
                         // Taken meanwhile: it closes when it comes back.
-                        stack.ready.push(Ready { conn, born, since: Instant::now() });
+                        stack.ready.push(Ready { conn, born, since: Instant::now(), used: false });
                         stack.owed += 1;
                         None
                     }
@@ -518,20 +541,47 @@ impl Db {
                 if stack.open() <= settings.min_open {
                     return;
                 }
-                let longest = stack
-                    .ready
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.since.elapsed() >= settings.idle)
-                    .min_by_key(|(_, r)| r.since)
-                    .map(|(i, _)| i);
-                match longest {
+                match stack.resting(settings.idle, |_| true) {
                     Some(i) => stack.ready.remove(i),
                     None => return,
                 }
             };
             self.0.idle_closed.fetch_add(1, Ordering::Relaxed);
             idle.conn.close().await.ok();
+        }
+    }
+
+    /// Replaces one of `min_open` that somebody had and that nothing has used for `idle`: what its server process
+    /// keeps goes only with the process. The fresh one opens first, and stays until somebody had it.
+    async fn refresh_idle(&self, settings: &Settings) {
+        loop {
+            {
+                let mut stack = self.stack();
+                let full = stack.open() > settings.max_connections;
+                let rests = stack.resting(settings.idle, |r| r.used).is_some();
+                if self.is_closed() || !rests || stack.opening > 0 || full {
+                    return;
+                }
+                stack.opening += 1;
+            }
+            let opened = self.open_one().await;
+            let left = {
+                let mut stack = self.stack();
+                stack.opening = stack.opening.saturating_sub(1);
+                // Without a fresh one the old one stays; the keeper tries again.
+                let Ok((conn, born)) = opened else { return };
+                match stack.resting(settings.idle, |r| r.used) {
+                    Some(i) => {
+                        let old = stack.ready.remove(i);
+                        stack.ready.insert(i, Ready { conn, born, since: old.since, used: false });
+                        self.0.refreshed.fetch_add(1, Ordering::Relaxed);
+                        old.conn
+                    }
+                    // Somebody has it again.
+                    None => conn,
+                }
+            };
+            left.close().await.ok();
         }
     }
 }
