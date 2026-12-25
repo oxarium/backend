@@ -109,6 +109,7 @@ impl Sides {
         restore::begin(&mut dst).await?;
         let mut restorer = Restorer::new(&mut src, &mut dst, restore::describe(&cat, &[], &api));
         restorer.run(&cat).await?;
+        restorer.unmet(&cat).await?;
         let began = Instant::now();
         restorer.rules(&cat, &api).await?;
         let took = began.elapsed();
