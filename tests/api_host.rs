@@ -4472,7 +4472,9 @@ async fn every_way_out_tells_the_data_api_what_ended() {
             }
         };
         assert!(r.status.is_success(), "{way:?}: {}", r.text);
-        let rows: Vec<(Uuid, Option<Vec<Uuid>>, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        // Project, sessions, account, and the kind of address whose tokens alone it refuses.
+        type Told = (Uuid, Option<Vec<Uuid>>, Option<Uuid>, Option<String>);
+        let rows: Vec<Told> = sqlx::query_as(
             "SELECT project_id, session_ids, sub, env FROM data_revocations WHERE seq > $1 ORDER BY seq",
         )
         .bind(since)
