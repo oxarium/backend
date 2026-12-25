@@ -261,12 +261,14 @@ pub struct Restorer<'a, S, T> {
     schemas: HashSet<String>,
     /// `schema.name` of the tables created.
     created: HashSet<(String, String)>,
+    /// The functions that came, by their oid at the source.
+    pub(super) functions: HashSet<u32>,
 }
 
 impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
     pub fn new(src: &'a mut PgConn<S>, dst: &'a mut PgConn<T>, report: DatabaseReport) -> Self {
         let schemas = report.schemas.iter().cloned().collect();
-        Self { src, dst, report, schemas, created: HashSet::new() }
+        Self { src, dst, report, schemas, created: HashSet::new(), functions: HashSet::new() }
     }
 
     /// One statement under a savepoint: `Ok(Ok(()))`, or the server's
@@ -519,7 +521,10 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
                 continue;
             }
             match self.exec(def).await? {
-                Ok(()) => self.report.count("functions"),
+                Ok(()) => {
+                    self.report.count("functions");
+                    self.functions.insert(f.oid);
+                }
                 Err(message) => {
                     messages.push(message);
                     still.push(f);
