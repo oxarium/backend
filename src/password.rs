@@ -150,6 +150,33 @@ pub fn is_bcrypt(hash: &str) -> bool {
         && bytes[7..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'/')
 }
 
+/// Argon2id of a hash that comes from elsewhere: the most memory (KiB), passes and lanes.
+const IMPORTED_M_MAX: u32 = 65_536;
+const IMPORTED_T_MAX: u32 = 10;
+const IMPORTED_P_MAX: u32 = 4;
+/// Its memory times passes (KiB): the work of one verification, at most that of m=64 MiB, t=4.
+const IMPORTED_MT_MAX: u32 = 262_144;
+
+/// Whether a hash that was made elsewhere may be stored: bcrypt of cost 4–14, or Argon2id within
+/// [`IMPORTED_M_MAX`], [`IMPORTED_T_MAX`], [`IMPORTED_P_MAX`] and [`IMPORTED_MT_MAX`]. Its cost is read
+/// here, before anything is hashed or stored: one that asks for 4 GiB would take the server down at that
+/// user's sign-in.
+pub fn is_importable(hash: &str) -> bool {
+    if is_bcrypt(hash) {
+        return true;
+    }
+    let Ok(parsed) = PasswordHash::new(hash) else { return false };
+    let get = |name: &str| parsed.params.get_decimal(name);
+    parsed.algorithm.as_str() == "argon2id"
+        && parsed.version == Some(19)
+        && parsed.salt.is_some()
+        && parsed.hash.as_ref().is_some_and(|h| (16..=64).contains(&h.len()))
+        && get("m").is_some_and(|m| (8..=IMPORTED_M_MAX).contains(&m))
+        && get("t").is_some_and(|t| (1..=IMPORTED_T_MAX).contains(&t))
+        && get("p").is_some_and(|p| (1..=IMPORTED_P_MAX).contains(&p))
+        && get("m").zip(get("t")).is_some_and(|(m, t)| m.saturating_mul(t) <= IMPORTED_MT_MAX)
+}
+
 fn verify_blocking(
     params: &Params,
     password: &[u8],

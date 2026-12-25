@@ -383,6 +383,14 @@ pub fn user_metadata_may_become(old: &Value, new: &Value) -> bool {
     user_metadata_fits(new) || new.to_string().len() <= old.to_string().len()
 }
 
+/// `app_metadata` past this is refused (docs/auth-parity.md section 4).
+const APP_METADATA_MAX_BYTES: usize = 1024;
+
+/// Whether `metadata` is short enough for an account's `app_metadata`, which every token carries whole.
+pub fn app_metadata_fits(metadata: &Value) -> bool {
+    metadata.to_string().len() <= APP_METADATA_MAX_BYTES
+}
+
 // ------------------------------------------------------------------ client authentication
 
 /// Who called: the client, and whether it proved itself with its secret key.

@@ -3,7 +3,6 @@
 //! changes is decided by the functions that the sign-up, the console and the
 //! importer use too (docs/auth-parity.md section 4).
 
-use argon2::password_hash::phc::PasswordHash;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -39,19 +38,8 @@ use crate::password;
 use crate::state::AppState;
 use crate::wsdb::{first, statement};
 
-/// `app_metadata` past this is refused (docs/auth-parity.md section 4).
-const APP_METADATA_MAX_BYTES: usize = 1024;
 /// The longest `ban_duration`: 100 years.
 const BAN_MAX: Duration = Duration::days(36_525);
-/// Argon2id of an imported `password_hash`: the most memory (KiB), passes
-/// and lanes. Checked before anything is hashed or stored: a hash that asks
-/// for 4 GiB would take the server down at that user's sign-in.
-const ARGON2_M_MAX: u32 = 65_536;
-const ARGON2_T_MAX: u32 = 10;
-const ARGON2_P_MAX: u32 = 4;
-/// Argon2id's memory times passes (KiB): the work of one verification,
-/// at most that of m=64 MiB, t=4.
-const ARGON2_MT_MAX: u32 = 262_144;
 
 /// The body of `createUser` and `updateUserById`, GoTrue's
 /// `AdminUserParams`. Unknown fields are ignored, as there.
@@ -128,7 +116,7 @@ fn metadata(b: &UserBody) -> Result<(Value, Value), Error> {
     if !token::user_metadata_fits(&user) {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB"));
     }
-    if app.to_string().len() > APP_METADATA_MAX_BYTES {
+    if !token::app_metadata_fits(&app) {
         return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB"));
     }
     Ok((user, app))
@@ -192,28 +180,15 @@ fn ban_of(b: &UserBody) -> Result<Option<Option<OffsetDateTime>>, Error> {
     Ok(Some((d > Duration::ZERO).then(|| OffsetDateTime::now_utc() + d)))
 }
 
-/// An imported `password_hash`: bcrypt of cost 4–14, or Argon2id within
-/// [`ARGON2_M_MAX`], [`ARGON2_T_MAX`], [`ARGON2_P_MAX`] and
-/// [`ARGON2_MT_MAX`]. Its cost is read here, before it is stored.
+/// An imported `password_hash` that may be stored ([`password::is_importable`]).
 fn imported_hash(hash: &str) -> Result<(), Error> {
-    if password::is_bcrypt(hash) {
+    if password::is_importable(hash) {
         return Ok(());
     }
-    let refused = || {
-        bad("password_hash must be bcrypt (cost 4 to 14) or Argon2id (m up to 65536, t up to 10, p up to 4, m*t up to \
-             262144)")
-    };
-    let parsed = PasswordHash::new(hash).map_err(|_| refused())?;
-    let get = |name: &str| parsed.params.get_decimal(name);
-    let fits = parsed.algorithm.as_str() == "argon2id"
-        && parsed.version == Some(19)
-        && parsed.salt.is_some()
-        && parsed.hash.as_ref().is_some_and(|h| (16..=64).contains(&h.len()))
-        && get("m").is_some_and(|m| (8..=ARGON2_M_MAX).contains(&m))
-        && get("t").is_some_and(|t| (1..=ARGON2_T_MAX).contains(&t))
-        && get("p").is_some_and(|p| (1..=ARGON2_P_MAX).contains(&p))
-        && get("m").zip(get("t")).is_some_and(|(m, t)| m.saturating_mul(t) <= ARGON2_MT_MAX);
-    if fits { Ok(()) } else { Err(refused()) }
+    Err(bad(
+        "password_hash must be bcrypt (cost 4 to 14) or Argon2id (m up to 65536, t up to 10, p up to 4, m*t up to \
+             262144)",
+    ))
 }
 
 /// `POST /admin/users`: `createUser`. One transaction, announced with
@@ -446,7 +421,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     if !token::user_metadata_may_become(&current.user_metadata, &user_metadata) {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
     }
-    if app_metadata.to_string().len() > APP_METADATA_MAX_BYTES {
+    if !token::app_metadata_fits(&app_metadata) {
         return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
     }
     let address = new_email.as_deref().or(current.email.as_deref()).unwrap_or("");
