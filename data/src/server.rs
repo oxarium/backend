@@ -20,7 +20,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Patience, Payload, SMALL};
+use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Patience, Payload, SMALL, Timed, UNREAD};
 use crate::cache::{self, Cache, LoadError};
 use crate::conn::Dropped;
 use crate::errors::{Told, told};
@@ -192,11 +192,13 @@ pub struct Service<C: Connect> {
 
 /// What an answer leaves behind for the one who sends it.
 #[derive(Default)]
-struct Kept {
-    /// What the request's head takes beside its connection's first buffer ([`budget::head`]), and the
+struct Kept<'a> {
+    /// What the request's head takes beside its connection's first buffer ([`Ledger::head`]), and the
     /// charge for it.
     head: usize,
     head_charge: Charge,
+    /// Its connection, when it came by one.
+    ledger: Option<&'a Arc<Ledger>>,
     /// The database it was for (counted in the report).
     db_ref: Option<String>,
     /// Its place among its project's requests, until the answer is taken.
@@ -318,6 +320,11 @@ impl<C: Connect> Service<C> {
         self.budget.free()
     }
 
+    /// A connection as the server reads and writes it: a client that does not take its answer loses it.
+    pub fn stream<S: tokio::io::AsyncRead>(&self, inner: S) -> Timed<S> {
+        Timed::new(inner, UNREAD, self.budget.heads())
+    }
+
     /// What was counted for the report.
     pub fn report(&self) -> &Report {
         &self.report
@@ -433,20 +440,23 @@ impl<C: Connect> Service<C> {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (parts, body) = req.into_parts();
-        let head = budget::head(&parts);
+        let ledger = parts.extensions.get::<Arc<Ledger>>();
+        let head = ledger.map_or(0, |l| l.head());
         let cors = below_rest(parts.uri.path());
         if cors && parts.method == Method::OPTIONS && parts.headers.contains_key("access-control-request-method") {
+            if let Some(ledger) = ledger {
+                ledger.answered();
+            }
             return Ok(last_of(head, preflight()));
         }
         let started = Instant::now();
-        let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
-        let mut kept = Kept { head, ..Kept::default() };
+        let mut kept = Kept { head, ledger, ..Kept::default() };
         // Only a write has a body; it is read once the request is known to be planned (`answer`).
         let mut body = std::pin::pin!(body);
         let written = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body.as_mut());
         let answer =
             self.answer(&parts.method, &parts.uri, &parts.headers, written, &mut kept).await.unwrap_or_else(|a| a);
-        let mut sent = last_of(head, self.charged(answer, kept.project.as_ref(), kept.held, ledger).await);
+        let mut sent = last_of(head, self.charged(answer, kept.project.as_ref(), kept.held, head, ledger).await);
         let uncharged = head - kept.head_charge.bytes().min(head);
         sent.body_mut().keep(kept.place, kept.head_charge);
         if cors && !kept.secret_from_browser {
@@ -459,31 +469,37 @@ impl<C: Connect> Service<C> {
         if !kept.body_done && !body.is_end_stream() {
             budget::drain(&self.budget, body, crate::plan::BODY_MAX, uncharged, DRAIN_WITHIN).await;
         }
+        if let Some(ledger) = ledger {
+            ledger.answered();
+        }
         Ok(sent)
     }
 
     /// The answer, charged to the budget (to its project's share) until it is taken. `held`: what its rows were
     /// charged as they came. What is no row is large only in an error; `503` when there is no room for that now.
+    /// A small answer goes past the `ledger`, unless its request's `head` is charged until the end of it.
     async fn charged(
         &self,
         answer: Answer,
         project: Option<&Arc<tokio::sync::Semaphore>>,
         mut held: Charge,
-        ledger: Option<Arc<Ledger>>,
+        head: usize,
+        ledger: Option<&Arc<Ledger>>,
     ) -> Sent {
-        let (head, body) = answer.into_parts();
+        let small = |body| Charged::new(body, Charge::default(), ledger.filter(|_| head > 0).cloned());
+        let (parts, body) = answer.into_parts();
         if body.len() < SMALL {
-            return Response::from_parts(head, Charged::plain(body));
+            return Response::from_parts(parts, small(body));
         }
         held.give_back(held.bytes().saturating_sub(body.len()));
         let more = body.len() - held.bytes();
         if more > 0 {
             match self.budget.charge(project, more, more, Instant::now()).await {
                 Some(rest) => held.merge(rest),
-                None => return busy().map(Charged::plain),
+                None => return busy().map(small),
             }
         }
-        Response::from_parts(head, Charged::new(body, held, ledger))
+        Response::from_parts(parts, Charged::new(body, held, ledger.cloned()))
     }
 
     async fn answer<B>(
@@ -492,7 +508,7 @@ impl<C: Connect> Service<C> {
         uri: &hyper::Uri,
         headers: &HeaderMap,
         body: Option<B>,
-        kept: &mut Kept,
+        kept: &mut Kept<'_>,
     ) -> Result<Answer, Answer>
     where
         B: hyper::body::Body<Data = Bytes>,
@@ -562,6 +578,10 @@ impl<C: Connect> Service<C> {
         kept.project = Some(db.bytes.clone());
         let mut room = Patience::new(&self.budget, &db.bytes, QUEUE_WAIT);
         if kept.head > 0 {
+            // It is the project's from here on, also while it waits for room.
+            if let Some(ledger) = kept.ledger {
+                ledger.leaves_the_heads();
+            }
             kept.head_charge = room.charge(kept.head, kept.head).await.ok_or_else(busy)?;
         }
         let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;

@@ -17,14 +17,18 @@
 //! - What waits for room is charged to nobody yet, so it is counted by what it holds ([`WAITING`]).
 //! - What a connection holds besides is bounded by [`Timed`]: hyper doubles its read buffer after
 //!   every read that fills it, up to the largest head, and a read of [`READ`] never does.
+//! - A head that is larger than a connection's first buffer counts while it is read: only [`HEADS`] of them
+//!   are at a time. It is no project's yet, so it is not in the budget, where heads without an end could take
+//!   the room of all projects. When its request is known the project pays for it.
 //! - Small answers (under [`SMALL`]) are not charged: errors and single rows; the connection bound
 //!   caps them.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -47,7 +51,7 @@ pub const READER: usize = 16 << 10;
 /// buffer that grows leaves holes of every size, and the allocator keeps them.)
 const SEGMENT: usize = 8 << 10;
 /// The most that one read takes from a connection: a byte less than hyper's first buffer.
-const READ: u64 = 8191;
+const READ: usize = 8191;
 /// The most that all who wait for room hold meanwhile, charged to nobody: past that a request is refused
 /// at once.
 const WAITING: usize = 1 << 20;
@@ -56,8 +60,12 @@ const WAITING: usize = 1 << 20;
 const WAITER: usize = 8 << 10;
 /// The most that the connections hold whose refused bodies are read to their end ([`drain`]).
 const DRAINS: usize = 1 << 20;
-/// A head up to this size fits the first buffer of its connection, which every connection has.
+/// What hyper has room for in its buffer before each read. A head that came with the first read fits the first
+/// buffer of its connection, which every connection has.
 const HEAD_FREE: usize = 8 << 10;
+/// Larger heads that are read at a time, of all connections: up to 64 KiB of buffer each. A router sends a head
+/// that it has whole, so one is read in microseconds.
+pub const HEADS: usize = 32;
 /// The part of an answer that the connection takes at a time.
 const CHUNK: usize = 64 << 10;
 /// An answer that the client does not take for this long ends its connection.
@@ -68,6 +76,7 @@ pub struct Budget {
     per_project: usize,
     waiting: Semaphore,
     drains: Semaphore,
+    heads: Arc<Semaphore>,
 }
 
 impl Budget {
@@ -78,7 +87,13 @@ impl Budget {
             per_project: bytes / 2,
             waiting: Semaphore::new(WAITING),
             drains: Semaphore::new(DRAINS),
+            heads: Arc::new(Semaphore::new(HEADS)),
         }
+    }
+
+    /// The places of the larger heads, for [`Timed`].
+    pub fn heads(&self) -> Arc<Semaphore> {
+        self.heads.clone()
     }
 
     /// A project's share: at most half of the budget.
@@ -304,16 +319,6 @@ fn joined(parts: Vec<Vec<u8>>, len: usize) -> Bytes {
     Bytes::from(all)
 }
 
-/// What a request's head takes: the read buffer of its connection, which stays as large for as long as the
-/// connection is open. It has room for [`HEAD_FREE`] more before each read, in whatever pieces the head
-/// came, and doubles for it. A head that fits the first buffer costs nothing.
-pub fn head(parts: &hyper::http::request::Parts) -> usize {
-    // What stands around the words of the first line, and around each header.
-    let line = parts.method.as_str().len() + parts.uri.path_and_query().map_or(0, |p| p.as_str().len()) + 14;
-    let size = parts.headers.iter().fold(line, |n, (name, value)| n + name.as_str().len() + value.len() + 4);
-    if size <= HEAD_FREE { 0 } else { (size + HEAD_FREE).next_power_of_two() }
-}
-
 /// Reads the rest of a body that is refused, at most `max` bytes and for at most `within`, and keeps
 /// nothing of it. A connection closed with unread bytes is reset, and the reset can overtake the
 /// answer: the client would see a broken connection in place of its `401`. Only while the connections it
@@ -338,23 +343,73 @@ where
     let _ = tokio::time::timeout(within, rest).await;
 }
 
-/// What a connection has taken of its answers and not yet written to its socket: charged until
-/// [`Timed`] has written it. One per connection, shared by its stream and its requests.
+/// Where a connection is ([`Ledger`]): it brought no request yet,
+const NEW: u8 = 0;
+/// one is under way, and what is read is its body,
+const UNDER_WAY: u8 = 1;
+/// its answer is there, so that the next read is of another head,
+const ANSWERED: u8 = 2;
+/// or such a head is read.
+const NEXT: u8 = 3;
+
+/// What a connection's stream and its requests know of each other: how much was read of a head, and what the
+/// connection has taken of its answers and not yet written to its socket, charged until [`Timed`] has written
+/// it. One per connection.
 #[derive(Default)]
 pub struct Ledger {
-    /// Parts in the order they are written, with what each holds.
-    taken: Mutex<VecDeque<(usize, Charge)>>,
+    /// Parts in the order they are written, with what each holds; the last one also has its request's place.
+    taken: Mutex<VecDeque<(usize, Charge, Option<OwnedSemaphorePermit>)>>,
+    /// [`NEW`] and the others. Only the connection's own task looks at this and at `read`.
+    at: AtomicU8,
+    /// What was read of a head that is larger than the first buffer; 0 of any other.
+    read: AtomicUsize,
+    /// The place of such a head ([`HEADS`]), until it is charged to its project or the connection ends.
+    place: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 impl Ledger {
-    fn take(&self, part: usize, charge: Charge) {
-        self.taken.lock().unwrap_or_else(PoisonError::into_inner).push_back((part, charge));
+    /// A request begins, and carries this ledger ([`Service::handle`] takes it from there): to be called in the
+    /// moment that its head is complete, for what is read from here on is its body.
+    ///
+    /// [`Service::handle`]: crate::server::Service::handle
+    pub fn begins<B>(self: &Arc<Self>, req: &mut hyper::Request<B>) {
+        self.at.store(UNDER_WAY, Ordering::Relaxed);
+        req.extensions_mut().insert(self.clone());
+    }
+
+    /// What the head of the request under way takes beside the first buffer: the connection's read buffer, which
+    /// stays as large for as long as the connection is open. It has room for [`HEAD_FREE`] more before each
+    /// read, in whatever pieces the head came, and doubles for it.
+    pub fn head(&self) -> usize {
+        match self.read.load(Ordering::Relaxed) {
+            0 => 0,
+            read => (read + HEAD_FREE).next_power_of_two(),
+        }
+    }
+
+    /// The request's answer is there.
+    pub fn answered(&self) {
+        self.at.store(ANSWERED, Ordering::Relaxed);
+    }
+
+    /// Whether the connection has brought a request.
+    pub fn asked(&self) -> bool {
+        self.at.load(Ordering::Relaxed) != NEW
+    }
+
+    /// Someone else counts the head from here on.
+    pub fn leaves_the_heads(&self) {
+        *self.place.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn take(&self, part: usize, charge: Charge, place: Option<OwnedSemaphorePermit>) {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner).push_back((part, charge, place));
     }
 
     /// The socket took `n` bytes (heads too: they only bring the end a few hundred bytes nearer).
     fn written(&self, mut n: usize) {
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some((left, _)) = taken.front_mut() {
+        while let Some((left, ..)) = taken.front_mut() {
             if *left > n {
                 *left -= n;
                 return;
@@ -365,7 +420,7 @@ impl Ledger {
     }
 
     pub fn bytes(&self) -> usize {
-        self.taken.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, c)| c.bytes()).sum()
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, c, _)| c.bytes()).sum()
     }
 }
 
@@ -483,7 +538,8 @@ pub struct Charged {
     rest: Payload,
     charge: Charge,
     ledger: Option<Arc<Ledger>>,
-    /// Its request's place and the charge of its head, let go with the last part.
+    /// Its request's place and the charge of its head. They go with the last part: the connection and its
+    /// buffer are the request's until that is written.
     request: (Option<OwnedSemaphorePermit>, Charge),
 }
 
@@ -513,9 +569,16 @@ impl hyper::body::Body for Charged {
             return Poll::Ready(None);
         }
         let (part, free) = self.rest.part(CHUNK);
-        let charge = if self.rest.is_empty() { std::mem::take(&mut self.charge) } else { self.charge.split(free) };
+        let (charge, place) = if self.rest.is_empty() {
+            let (place, head) = std::mem::take(&mut self.request);
+            let mut charge = std::mem::take(&mut self.charge);
+            charge.merge(head);
+            (charge, place)
+        } else {
+            (self.charge.split(free), None)
+        };
         if let Some(ledger) = &self.ledger {
-            ledger.take(part.len(), charge);
+            ledger.take(part.len(), charge, place);
         }
         Poll::Ready(Some(Ok(hyper::body::Frame::data(part))))
     }
@@ -529,27 +592,63 @@ impl hyper::body::Body for Charged {
     }
 }
 
+/// Waits for a place among the larger heads.
+type Waits = Pin<Box<dyn Future<Output = Option<OwnedSemaphorePermit>> + Send>>;
+
 /// A connection's stream that fails a write which could not go on for [`UNREAD`] (or the time
 /// given): a client that does not take its answer loses the connection, and the answer's charge
-/// goes back. One read takes at most [`READ`].
+/// goes back. One read takes at most [`READ`]. What a head has beyond that is read when there is a place for
+/// it ([`HEADS`]); until then it stays in the socket, and the server's time for a head goes on.
 pub struct Timed<S> {
     inner: Take<S>,
     after: Duration,
     stuck: Option<Pin<Box<tokio::time::Sleep>>>,
     ledger: Arc<Ledger>,
+    /// Bytes read since the last answer: until its request is under way, all of them are a head's.
+    read: usize,
+    heads: Arc<Semaphore>,
+    waits: Option<Waits>,
 }
 
 impl<S: AsyncRead> Timed<S> {
-    pub fn new(inner: S, after: Duration) -> Self {
-        Self { inner: inner.take(READ), after, stuck: None, ledger: Arc::new(Ledger::default()) }
+    /// `heads`: those of [`Budget::heads`].
+    pub fn new(inner: S, after: Duration, heads: Arc<Semaphore>) -> Self {
+        let ledger = Arc::new(Ledger::default());
+        Self { inner: inner.take(READ as u64), after, stuck: None, ledger, read: 0, heads, waits: None }
     }
 
-    /// The connection's ledger: put it in each request's extensions ([`Service::handle`] takes it
-    /// from there).
-    ///
-    /// [`Service::handle`]: crate::server::Service::handle
+    /// The connection's ledger: each of its requests begins there ([`Ledger::begins`]).
     pub fn ledger(&self) -> Arc<Ledger> {
         self.ledger.clone()
+    }
+
+    /// Whether the next read is of a head that is larger than the first buffer.
+    fn large_head(&mut self) -> bool {
+        match self.ledger.at.load(Ordering::Relaxed) {
+            UNDER_WAY => return false,
+            ANSWERED => {
+                self.ledger.at.store(NEXT, Ordering::Relaxed);
+                self.read = 0;
+            }
+            _ => {}
+        }
+        self.read >= READ
+    }
+
+    /// A place for such a head: from then on the ledger has it.
+    fn poll_place(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.ledger.read.load(Ordering::Relaxed) > 0 {
+            return Poll::Ready(());
+        }
+        let waits = self.waits.get_or_insert_with(|| {
+            let heads = self.heads.clone();
+            Box::pin(async move { heads.acquire_owned().await.ok() })
+        });
+        let place = ready!(waits.as_mut().poll(cx));
+        self.waits = None;
+        self.ledger.read.store(self.read, Ordering::Relaxed);
+        *self.ledger.place.lock().unwrap_or_else(PoisonError::into_inner) = place;
+        Poll::Ready(())
     }
 
     fn wrote(&mut self, r: &Poll<std::io::Result<usize>>) {
@@ -570,8 +669,18 @@ impl<S: AsyncRead> Timed<S> {
 
 impl<S: AsyncRead + Unpin> AsyncRead for Timed<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        self.inner.set_limit(READ);
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let large = self.large_head();
+        if large {
+            ready!(self.poll_place(cx));
+        }
+        self.inner.set_limit(READ as u64);
+        let before = buf.filled().len();
+        let done = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.read += buf.filled().len() - before;
+        if large {
+            self.ledger.read.store(self.read, Ordering::Relaxed);
+        }
+        done
     }
 }
 
@@ -739,12 +848,9 @@ mod tests {
 
     #[test]
     fn a_head_weighs_what_its_connection_keeps_for_it() {
-        let head = |fill: usize| {
-            let req = hyper::Request::get("/rest/v1/notes?select=id").header("x-fill", "f".repeat(fill));
-            super::head(&req.body(()).unwrap().into_parts().0)
-        };
-        assert_eq!((head(10), head(8000)), (0, 0), "every connection has a buffer of 8 KiB");
-        assert_eq!((head(8 << 10), head(15 << 10), head(32 << 10)), (32 << 10, 32 << 10, 64 << 10));
+        let head = |read: usize| Ledger { read: AtomicUsize::new(read), ..Ledger::default() }.head();
+        assert_eq!(head(0), 0, "every connection has a buffer of 8 KiB");
+        assert_eq!((head(9 << 10), head(24 << 10), head(25 << 10)), (32 << 10, 32 << 10, 64 << 10));
     }
 
     /// Bodies whose parts are a few bytes each, every one a piece of a large buffer.
@@ -807,6 +913,75 @@ mod tests {
         assert_eq!(budget.free(), (1 << 20) - len + (63 << 10), "written: given back");
         drop(body);
         assert_eq!(budget.free(), 1 << 20);
+    }
+
+    /// The connection and its buffer are the request's until its answer is written, not until it is taken.
+    #[tokio::test]
+    async fn a_requests_head_and_place_go_with_the_last_byte_of_its_answer() {
+        let budget = Budget::new(1 << 20);
+        let places = Arc::new(Semaphore::new(1));
+        let ledger = Arc::new(Ledger::default());
+        let mut body = Charged::new(Bytes::from(vec![1u8; 100]).into(), Charge::default(), Some(ledger.clone()));
+        let head = budget.charge(None, 64 << 10, 0, Instant::now()).await.unwrap();
+        body.keep(places.clone().try_acquire_owned().ok(), head);
+        let part = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        drop(body);
+        assert_eq!((budget.free(), places.available_permits()), ((1 << 20) - (64 << 10), 0), "taken, not written");
+        ledger.written(part.len());
+        assert_eq!((budget.free(), places.available_permits()), (1 << 20, 1));
+    }
+
+    /// The server's side of a connection with `sent` bytes on the way.
+    async fn connection(
+        heads: &Arc<Semaphore>,
+        sent: usize,
+    ) -> (tokio::io::DuplexStream, Timed<tokio::io::DuplexStream>) {
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        tokio::io::AsyncWriteExt::write_all(&mut client, &vec![b'x'; sent]).await.unwrap();
+        (client, Timed::new(server, UNREAD, heads.clone()))
+    }
+
+    /// Whether `n` bytes more are read, and nothing has to be waited for.
+    async fn reads(s: &mut Timed<tokio::io::DuplexStream>, n: usize) -> bool {
+        let mut buf = vec![0u8; n];
+        tokio::time::timeout(Duration::from_millis(50), s.read_exact(&mut buf)).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_head_larger_than_the_first_buffer_needs_a_place() {
+        let heads = Arc::new(Semaphore::new(1));
+        let (_one, mut one) = connection(&heads, 200 << 10).await;
+        let (_other, mut other) = connection(&heads, 200 << 10).await;
+        assert!(reads(&mut one, READ).await && reads(&mut other, READ).await);
+        assert_eq!(heads.available_permits(), 1, "the first buffer is every connection's");
+        assert!(reads(&mut one, 20_000).await);
+        assert_eq!(heads.available_permits(), 0);
+        assert!(!reads(&mut other, 1).await, "there is no other place");
+        let ledger = one.ledger();
+        ledger.begins(&mut hyper::Request::new(()));
+        assert_eq!(ledger.head(), 64 << 10, "28 KiB and room for 8 more");
+        ledger.leaves_the_heads();
+        assert!(reads(&mut other, 1).await, "the first one is its project's now");
+        assert!(reads(&mut one, 100_000).await, "a body needs none");
+        drop(other);
+        assert_eq!(heads.available_permits(), 1, "a connection that ends has none");
+    }
+
+    #[tokio::test]
+    async fn small_heads_and_bodies_need_no_place() {
+        let heads = Arc::new(Semaphore::new(0));
+        let (_client, mut stream) = connection(&heads, 200 << 10).await;
+        let ledger = stream.ledger();
+        assert!(!ledger.asked());
+        for _ in 0..3 {
+            assert!(reads(&mut stream, 5000).await);
+            ledger.begins(&mut hyper::Request::new(()));
+            assert_eq!((ledger.head(), ledger.asked()), (0, true));
+            assert!(reads(&mut stream, 30_000).await);
+            ledger.answered();
+        }
+        assert!(reads(&mut stream, READ).await, "what came before counts for no other head");
+        assert!(!reads(&mut stream, 1).await);
     }
 
     /// A row that is longer than a part is one buffer until its last byte is written, and never there twice.
