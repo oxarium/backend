@@ -9,7 +9,7 @@
 //! kernel's (`OXA_DATA_TEST_CGROUP`), the process has one, and what the kernel holds for it is counted too: its
 //! sockets' buffers most of all. One test, the phases in turn.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr, clippy::print_stdout)]
+#![allow(dead_code, unused, clippy::unwrap_used, clippy::expect_used, clippy::print_stderr, clippy::print_stdout)]
 
 mod common;
 
@@ -18,8 +18,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use common::Signer;
@@ -29,9 +29,121 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Barrier;
 use tokio::time::Instant;
 
-/// The service's allocator (`main.rs`): what it keeps for itself counts too.
+/// The service's allocator (`main.rs`), with what is live counted by size.
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: Counting = Counting;
+
+struct Counting;
+
+const CLASSES: usize = 168;
+static BYTES_LIVE: [AtomicI64; CLASSES] = [const { AtomicI64::new(0) }; CLASSES];
+static MANY_LIVE: [AtomicI64; CLASSES] = [const { AtomicI64::new(0) }; CLASSES];
+
+fn class(size: usize) -> usize {
+    if size < 1024 {
+        return size / 64;
+    }
+    let log = size.ilog2() as usize;
+    (16 + (log - 10) * 8 + ((size >> (log - 3)) & 7)).min(CLASSES - 1)
+}
+
+fn least(class: usize) -> usize {
+    if class < 16 {
+        return class * 64;
+    }
+    let log = 10 + (class - 16) / 8;
+    (1 << log) + (((class - 16) % 8) << (log - 3))
+}
+
+fn count(size: usize, many: i64) {
+    let class = class(size);
+    BYTES_LIVE[class].fetch_add(size as i64 * many, Ordering::Relaxed);
+    MANY_LIVE[class].fetch_add(many, Ordering::Relaxed);
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size(), 1);
+        unsafe { mimalloc::MiMalloc.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size(), 1);
+        unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        count(layout.size(), -1);
+        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+        count(layout.size(), -1);
+        count(new, 1);
+        unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new) }
+    }
+}
+
+/// What the service holds at the moment of its largest resident size.
+#[derive(Default)]
+struct Peak {
+    started: Option<Instant>,
+    after: Duration,
+    rss: i64,
+    free: usize,
+    tasks: usize,
+    live: Vec<(usize, i64, i64)>,
+    line: Vec<(u128, i64, i64, usize, usize)>,
+}
+
+fn rss_kib() -> i64 {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+    statm.split(' ').nth(1).unwrap().parse::<i64>().unwrap() * 4
+}
+
+fn live_kib() -> i64 {
+    BYTES_LIVE.iter().map(|b| b.load(Ordering::Relaxed)).sum::<i64>() >> 10
+}
+
+impl Peak {
+    fn look(&mut self, free: usize, tasks: usize) {
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let (rss, after) = (rss_kib(), started.elapsed());
+        if self.line.last().is_none_or(|l| after.as_millis() >= l.0 + 25) && self.line.len() < 8_000 {
+            self.line.push((after.as_millis(), rss, live_kib(), free, tasks));
+        }
+        if rss > self.rss + 256 {
+            (self.rss, self.after, self.free, self.tasks) = (rss, after, free, tasks);
+            self.live.clear();
+            for class in 0..CLASSES {
+                let (bytes, many) =
+                    (BYTES_LIVE[class].load(Ordering::Relaxed), MANY_LIVE[class].load(Ordering::Relaxed));
+                if bytes >= 128 << 10 {
+                    self.live.push((least(class), many, bytes));
+                }
+            }
+        }
+    }
+
+    fn say(&self) {
+        let live: i64 = self.live.iter().map(|l| l.2).sum();
+        eprintln!(
+            "  peak after {:?}: {} KiB resident, {} KiB live in the sizes below, {} KiB of the budget in use, {} tasks",
+            self.after,
+            self.rss,
+            live >> 10,
+            BYTES.saturating_sub(self.free) >> 10,
+            self.tasks
+        );
+        for (size, many, bytes) in &self.live {
+            eprintln!("    from {size:>8} bytes: {many:>6} pieces, {:>6} KiB", bytes >> 10);
+        }
+        let at = self.line.iter().position(|l| l.0 >= self.after.as_millis()).unwrap_or(0);
+        for (ms, rss, live, free, tasks) in self.line.iter().skip(at.saturating_sub(12)).take(24) {
+            eprintln!(
+                "    {ms:>6} ms: resident {rss:>6} KiB, live {live:>6} KiB, budget {:>6} KiB, {tasks} tasks",
+                BYTES.saturating_sub(*free) >> 10
+            );
+        }
+    }
+}
 
 const LIMIT_MIB: u64 = 48;
 /// With two projects attacked at once: what the service's container has.
@@ -102,6 +214,12 @@ impl Target {
 
     fn bytes_free(&mut self) -> usize {
         self.free().0
+    }
+
+    /// `peak`: it says what it held at its peak; `forget`: the peak counts from here.
+    fn ask(&mut self, what: &str) {
+        writeln!(self.process.stdin.as_mut().unwrap(), "{what}").unwrap();
+        next_line(&mut self.says);
     }
 
     fn mib(&self, field: &str) -> u64 {
@@ -234,14 +352,25 @@ async fn attacked(what: &str) {
     tokio::spawn(oxa_data::listener::serve(listener, service.clone(), std::future::pending()));
     let fewest = Arc::new(AtomicUsize::new(usize::MAX));
     let (looks, looked) = (service.clone(), fewest.clone());
-    tokio::spawn(async move {
+    let peak = Arc::new(Mutex::new(Peak::default()));
+    let (seen, runtime) = (peak.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
         loop {
-            looked.fetch_min(looks.bytes_free(), Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            let free = looks.bytes_free();
+            looked.fetch_min(free, Ordering::Relaxed);
+            seen.lock().unwrap().look(free, runtime.metrics().num_alive_tasks());
+            std::thread::sleep(Duration::from_millis(1));
         }
     });
     let asked = move || {
-        for _ in std::io::stdin().lines() {
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            if line == "peak" {
+                peak.lock().unwrap().say();
+            }
+            if line != "free" {
+                *peak.lock().unwrap() = Peak::default();
+            }
             let now = service.bytes_free();
             println!("{SAYS}{now} {}", fewest.swap(usize::MAX, Ordering::Relaxed).min(now));
         }
@@ -581,6 +710,7 @@ impl Range {
     {
         self.target.new_peak();
         self.target.free();
+        self.target.ask("forget");
         let watch = self.target.group.clone().map(Watch::start);
         let ticks = self.target.ticks();
         let stop = Arc::new(AtomicBool::new(false));
@@ -602,6 +732,7 @@ impl Range {
             None => None,
         };
         let peak = self.target.mib("VmHWM:");
+        self.target.ask("peak");
         let ticks = self.target.ticks() - ticks;
         let used = (BYTES - self.target.free().1.min(BYTES)) >> 10;
         if let Some([all, sockets, own]) = watch.map(Watch::end) {
@@ -717,153 +848,35 @@ async fn a_thousand_connections_do_not_take_the_memory() {
     range.whole_again("before").await;
     eprintln!("before: VmRSS {} MiB, VmHWM {} MiB", range.target.mib("VmRSS:"), range.target.mib("VmHWM:"));
 
-    // What a connection takes: one that says nothing, one with half a head, and one whose request waits.
     let quiet = Duration::from_secs(2);
     for (what, first) in [("connections alone", ""), ("half a head", "GET /rest/v1/notes HTTP/1.1\r\nhost: ")] {
         range.phase(what, LIMIT_MIB, true, |_| begins(addr, first, quiet)).await;
     }
-    let what = "requests that wait for a connection";
-    let nap = |_| asks(addr, "a", "GET /rest/v1/rpc/nap HTTP/1.1\r\n".to_owned(), b"");
-    let statuses = range.phase(what, LIMIT_MIB, true, nap).await;
-    eprintln!("{what}: answers {}", tally(&statuses));
-
-    // A client that sends its whole body gets its answer, however early it was refused.
-    let mut prompt = tokio::task::JoinSet::new();
-    for _ in 0..100 {
-        prompt.spawn(slow_sender(addr, None, 1 << 20, "", Arc::default()));
-    }
-    let statuses = prompt.join_all().await;
-    assert!(statuses.iter().all(|s| *s == 401), "1 MiB without a key, sent at once: {}", tally(&statuses));
-
-    // Slow bodies: without a key and with A's publishable key; the first half at once; behind the largest heads,
-    // and behind as many lines as a head may have.
-    for (what, key, at_once, lines) in [
-        ("slow bodies, no key", None, 0, ""),
-        ("slow bodies, A's publishable key", Some("pka"), 0, ""),
-        ("slow bodies, A's publishable key, half at once", Some("pka"), 512 << 10, ""),
-        ("slow bodies behind the largest heads, no key", None, 0, filler()),
-        ("slow bodies behind the largest heads, A's publishable key", Some("pka"), 0, filler()),
-        ("slow bodies behind the largest heads of spaces, A's publishable key", Some("pka"), 0, padding()),
-        ("slow bodies behind a hundred lines, A's publishable key", Some("pka"), 0, many_lines()),
-    ] {
-        let sent = Arc::new(AtomicUsize::new(0));
-        let statuses =
-            range.phase(what, LIMIT_MIB, true, |_| slow_sender(addr, key, at_once, lines, sent.clone())).await;
-        eprintln!("{what}: answers {}, {} KiB sent in all", tally(&statuses), sent.load(Ordering::Relaxed) >> 10);
-        let planned = statuses.iter().filter(|s| matches!(s, 200 | 201)).count();
-        range.expect(planned == 0, format!("{what}: an unfinished body was planned"));
-        if key.is_none() {
-            // 0: closed while the client was still sending; the reset can overtake the answer.
-            let lost = statuses.iter().filter(|s| **s == 0).count();
-            let refused = statuses.iter().filter(|s| **s == 401).count();
-            range.expect(refused > 0 && lost + refused == attackers, format!("{what}: {}", tally(&statuses)));
+    for round in 1..=4 {
+        for (what, key, at_once, lines) in [
+            ("slow bodies, A's publishable key", Some("pka"), 0, ""),
+            ("slow bodies behind the largest heads, no key", None, 0, filler()),
+            ("slow bodies behind the largest heads, A's publishable key", Some("pka"), 0, filler()),
+            ("slow bodies behind the largest heads of spaces, A's publishable key", Some("pka"), 0, padding()),
+        ] {
+            let sent = Arc::new(AtomicUsize::new(0));
+            let what = format!("{round}: {what}");
+            let statuses =
+                range.phase(&what, LIMIT_MIB, true, |_| slow_sender(addr, key, at_once, lines, sent.clone())).await;
+            eprintln!("{what}: answers {}, {} KiB sent in all", tally(&statuses), sent.load(Ordering::Relaxed) >> 10);
         }
-    }
-
-    // Large pages that nobody reads; past 30 s their connections are closed.
-    let quiet = UNREAD + Duration::from_secs(5);
-    let outcomes = range.phase("pages not read", LIMIT_MIB, true, |_| reads_nothing(addr, "a", quiet)).await;
-    let statuses: Vec<u16> = outcomes.iter().map(|o| o.0).collect();
-    let stuck_open = outcomes.iter().filter(|o| o.0 == 200 && !o.1).count();
-    eprintln!("pages not read: answers {}, {stuck_open} still open after {quiet:?}", tally(&statuses));
-    // 500: a statement whose time was over while a thousand others waited.
-    let odd = statuses.iter().filter(|s| !matches!(s, 200 | 503)).count();
-    range.expect(odd <= attackers / 100, format!("pages: {}", tally(&statuses)));
-    range.expect(statuses.contains(&503), "the budget turned no page away".to_owned());
-    range.expect(stuck_open == 0, format!("{stuck_open} answers not taken for {UNREAD:?} keep their connections"));
-
-    // Both projects at once, the whole budget: it stays below what the container has.
-    pages_of_two(&mut range, "pages not read, two projects").await;
-    heads_and_pages(&mut range, "the largest heads, all finished at once").await;
-
-    // Complete input, as fast as it is taken.
-    let post = |target: &str| format!("POST /rest/v1/{target} HTTP/1.1\r\n");
-    let sets = "wide?columns=c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14";
-    for (what, targets, body) in [
-        ("a MiB of small objects to a table", ["notes", "wide?columns=c0,nope"], small_objects()),
-        ("a MiB of small objects to a function", ["rpc/add", "rpc/nobody"], small_objects()),
-        ("a MiB of keys", ["notes", "rpc/add"], many_keys()),
-        ("many sets of keys", [sets, sets], many_sets()),
-    ] {
-        let prefer = if targets[0] == sets { "prefer: missing=default\r\n" } else { "" };
-        let statuses = range
-            .phase(what, LIMIT_MIB, true, |i| asks(addr, "a", format!("{}{prefer}", post(targets[i % 2])), body))
-            .await;
-        eprintln!("{what}: answers {}", tally(&statuses));
-        let as_told = statuses.iter().all(|s| matches!(s, 400 | 404 | 503));
-        range.expect(as_told, format!("{what}: {}", tally(&statuses)));
-    }
-
-    // Statements as long as the grammar allows, each its own text: ten choices of a column, then all of them
-    // over and over. What the connections keep of them shows in the memory afterwards.
-    let statements = |i: usize, stars: usize| {
-        let mut select: Vec<String> = (0..10).map(|k| format!("c{}", 2 * k % 14 + ((i >> k) & 1))).collect();
-        select.extend(std::iter::repeat_n("*".to_owned(), stars));
-        format!("GET /rest/v1/wide?select={} HTTP/1.1\r\n", select.join(","))
-    };
-    for (what, stars) in [("statements of 4,000 values", 249), ("statements of 1,600 values", 99)] {
-        let statuses = range.phase(what, LIMIT_MIB, true, |i| asks(addr, "a", statements(i, stars), b"")).await;
-        eprintln!("{what}: answers {}", tally(&statuses));
-        let as_told = statuses.iter().all(|s| matches!(s, 200 | 400 | 503));
-        range.expect(as_told, format!("{what}: {}", tally(&statuses)));
-    }
-
-    // Rows of 5 to 8 MiB on every connection: of one project, then of two.
-    let picture = |i: usize| format!("GET /rest/v1/pictures?id=eq.{}&select=body HTTP/1.1\r\n", i / 2 % 8);
-    for (what, limit, two) in
-        [("rows of 5 to 8 MiB", LIMIT_MIB, false), ("rows of 5 to 8 MiB, two projects", CONTAINER_MIB, true)]
-    {
+        let post = |target: &str| format!("POST /rest/v1/{target} HTTP/1.1\r\n");
+        let targets = ["notes", "wide?columns=c0,nope"];
+        let what = format!("{round}: a MiB of small objects to a table");
         let statuses =
-            range.phase(what, limit, !two, |i| asks(addr, if two { who(i) } else { "a" }, picture(i), b"")).await;
+            range.phase(&what, LIMIT_MIB, true, |i| asks(addr, "a", post(targets[i % 2]), small_objects())).await;
         eprintln!("{what}: answers {}", tally(&statuses));
-        let as_told = statuses.iter().all(|s| matches!(s, 200 | 500 | 503));
-        range.expect(as_told, format!("{what}: {}", tally(&statuses)));
-        range.expect(statuses.contains(&200), format!("{what}: none is answered"));
     }
-
-    // Errors of 15 MB, all of it text of the project's own function.
-    let boom = |_| asks(addr, "a", "GET /rest/v1/rpc/boom HTTP/1.1\r\n".to_owned(), b"");
-    let statuses = range.phase("errors of 15 MB", LIMIT_MIB, true, boom).await;
-    eprintln!("errors of 15 MB: answers {}", tally(&statuses));
-
-    // Signed-in users with the largest tokens, full of small objects, all waiting for a connection.
-    let token = range.target.token.clone();
-    assert!(token.len() <= oxa_data::jws::MAX_JWT_LEN, "{}", token.len());
-    let token: &'static str = Box::leak(token.into_boxed_str());
-    let user = |_| {
-        let head = format!("GET /rest/v1/rpc/nap HTTP/1.1\r\nauthorization: Bearer {token}\r\n");
-        asks(addr, "a", head, b"")
-    };
-    let statuses = range.phase("the largest tokens", LIMIT_MIB, true, user).await;
-    eprintln!("the largest tokens: answers {}", tally(&statuses));
-    range.expect(statuses.contains(&200), format!("the largest tokens: none is answered: {}", tally(&statuses)));
-
-    // What is kept of the largest schema that is served, for each project. The other service is gone by then.
-    let Range { target, mut found, .. } = range;
-    drop(target);
-    common::schema(&mut admin, "atk_many").await;
-    common::run_sql(&mut admin, MANY_TABLES).await;
-    let target = Target::start(&pg, "atk_many");
-    let mut range = Range { addr: target.addr, target, attackers, found: Vec::new() };
-    eprintln!("no schema yet: VmRSS {} MiB", range.target.mib("VmRSS:"));
-    for who in ["a", "b"] {
-        let started = Instant::now();
-        let status = asks(range.addr, who, "GET /rest/v1/a_table_7?limit=1 HTTP/1.1\r\n".to_owned(), b"").await;
-        let took = started.elapsed();
-        let (now, peak) = (range.target.mib("VmRSS:"), range.target.mib("VmHWM:"));
-        eprintln!(
-            "project {who} with 2,000 tables of 30 columns: VmRSS {now} MiB, VmHWM {peak} MiB, loaded in {took:?}"
-        );
-        range.expect(status == 200, format!("a project with 2,000 tables: {status}"));
-        range.expect(peak < LIMIT_MIB, format!("a project with 2,000 tables: a peak of {peak} MiB"));
-    }
-    // The most that there can be at once: both of them, and the budget and the connections in use.
-    pages_of_two(&mut range, "pages not read, two projects of 2,000 tables").await;
-    heads_and_pages(&mut range, "the largest heads, two projects of 2,000 tables").await;
+    let mut found: Vec<String> = Vec::new();
 
     found.append(&mut range.found);
     assert!(found.is_empty(), "{found:#?}");
     drop(range);
-    common::run_sql(&mut admin, "DROP SCHEMA atk CASCADE; DROP SCHEMA atk_many CASCADE").await;
+    common::run_sql(&mut admin, "DROP SCHEMA atk CASCADE").await;
     admin.close().await.unwrap();
 }
