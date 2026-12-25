@@ -147,6 +147,8 @@ async fn load<D: Dial, C: Cancel>(
     report: Arc<Report>,
 ) -> Result<Arc<Cache>, LoadError> {
     let mark = db.mark.load(Ordering::Acquire);
+    // An old one serves nobody any more: it is not kept beside the new one.
+    *db.cache.write().unwrap_or_else(PoisonError::into_inner) = None;
     let room = budget::Room {
         budget: &budget,
         project: &db.bytes,
@@ -817,7 +819,7 @@ impl<C: Connect> Service<C> {
         let query_text = match function {
             Some(name) if !writes => {
                 let names: Vec<&str> =
-                    schema_cache.functions(schema, name).flat_map(|f| f.args.iter().map(|a| a.name.as_str())).collect();
+                    schema_cache.functions(schema, name).flat_map(|f| f.args.iter().map(|a| a.name)).collect();
                 let mut rest = Vec::new();
                 for pair in uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
                     let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1522,6 +1524,7 @@ mod tests {
             service_role: none,
             timeouts: Timeouts::default(),
         });
+        let kept = Arc::downgrade(&old);
         *db.cache.write().unwrap() = Some(Loaded { cache: old, schemas: schemas.to_vec(), mark: 0 });
         assert!(service.cache(&db, "gone", &schemas).await.is_ok());
 
@@ -1529,6 +1532,7 @@ mod tests {
         db.mark.fetch_add(1, Ordering::AcqRel);
         let left = tokio::time::timeout(Duration::from_millis(10), service.cache(&db, "gone", &schemas)).await;
         assert!(left.is_err(), "it had to wait");
+        assert!(kept.upgrade().is_none(), "the old cache does not stay beside the new one");
         assert!(service.cache(&db, "gone", &schemas).await.is_err(), "the old cache is not served again");
         assert_eq!(gone.0.load(Ordering::Relaxed), 1, "the load that was begun went on");
     }
