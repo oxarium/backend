@@ -1,4 +1,4 @@
-use sqlx::{FromRow, PgExecutor};
+use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -101,6 +101,29 @@ pub async fn rename(
     .bind(slug)
     .fetch_optional(db)
     .await
+}
+
+/// The project whose API host has the name `label` of its own.
+pub async fn with_api_label(db: impl PgExecutor<'_>, label: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM projects WHERE api_label = $1").bind(label).fetch_optional(db).await
+}
+
+/// Names the project's API host `label`, unless another project has that name; whether it did.
+pub async fn take_api_label(conn: &mut PgConnection, id: Uuid, label: &str) -> Result<bool, sqlx::Error> {
+    // Whoever asks for the same name at the same time waits here, and then finds it taken.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('api_label:' || $1, 0))")
+        .bind(label)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE projects SET api_label = $2, updated_at = now() \
+          WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM projects o WHERE o.api_label = $2 AND o.id <> $1)",
+    )
+    .bind(id)
+    .bind(label)
+    .execute(conn)
+    .await
+    .map(|done| done.rows_affected() == 1)
 }
 
 pub async fn delete(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {

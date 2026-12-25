@@ -505,6 +505,11 @@ impl World {
 
     /// A sign-in at the project's API with a mailed code: the user.
     async fn api_code(&self, email: &str) -> Value {
+        self.api_session(email).await["user"].clone()
+    }
+
+    /// The whole answer of [`Self::api_code`].
+    async fn api_session(&self, email: &str) -> Value {
         let (status, body) = self.api(Method::POST, "/auth/v1/otp", &self.client_id, json!({ "email": email })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let mails = self.stack.app.state.mailer.captured();
@@ -514,7 +519,7 @@ impl World {
         let verify = json!({ "email": email, "token": code, "type": "email" });
         let (status, body) = self.api(Method::POST, "/auth/v1/verify", &self.client_id, verify).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        body["user"].clone()
+        body
     }
 
     /// The users' step of a cutover alone, as the job of the import `id` runs it.
@@ -1067,6 +1072,44 @@ async fn an_import_that_waits_keeps_no_other_workspace_waiting() {
     app.post_empty(&format!("/v1/imports/{waits}/cancel"), owner).await.assert(StatusCode::OK, "");
     assert_eq!(w.run().await, 1);
     assert_eq!(state(behind).await, "failed");
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// Browsers look for their session under the first part of the API host's name: a project takes the one that the app's
+/// users know from the source, unless another project has it or an account's tokens name the present one.
+#[tokio::test]
+async fn a_project_takes_the_name_of_its_source_before_it_has_an_account() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (app, owner, ws) = (&w.stack.app, &w.stack.owner.auth, w.stack.owner.workspace_id);
+    let (bakery, _) = app.create_project(owner, ws, "bakery").await;
+    let start = async |project: Uuid| {
+        let body = json!({ "supabase": { "database_url": source.url } });
+        let r = app.post(&format!("/v1/projects/{project}/imports"), owner, body).await;
+        r.assert(StatusCode::CREATED, "");
+        r.id_at("/id")
+    };
+    let (shop, bakery) = (start(w.project).await, start(bakery).await);
+    let take = async |import: Uuid, url: &str| {
+        let row = oxarium_backend::repo::imports::get(&app.db, import).await.unwrap().unwrap();
+        let from = oxarium_backend::imports::source::Source::parse(url, None).unwrap();
+        oxarium_backend::imports::accounts::take_api_host(&app.state, &row, &from).await.unwrap()
+    };
+    let of = |name: &str| format!("postgresql://postgres.{name}:p@aws-0-eu-central-1.pooler.supabase.com/postgres");
+    let name = "abcdefghijklmnopqrst";
+    let host = take(shop, &of(name)).await.unwrap();
+    let address = format!("https://{}", api_host(name));
+    assert_eq!((host.state.as_str(), &host.url), ("set", &address));
+    assert_eq!(take(bakery, &of(name)).await.unwrap().state, "taken");
+    // The host that it had answers too, with tokens that name the new one.
+    let session = w.api_session("new@example.com").await;
+    assert_eq!(claims(&session)["iss"], format!("{address}/auth/v1"));
+    // A cutover that runs again finds its own name, and from the first account on the project keeps it.
+    assert_eq!(take(shop, &of(name)).await.unwrap().state, "set");
+    assert_eq!(take(shop, &of("bbbbbbbbbbbbbbbbbbbb")).await.unwrap().state, "in_use");
+    assert_eq!(take(shop, &source.url).await, None, "a source of nobody's name");
 
     drop_source(&source).await;
     w.cleanup().await;
@@ -1657,6 +1700,9 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
     }
     let set_up: Vec<&Value> = auth["providers_to_set_up"].as_array().unwrap().iter().map(|p| &p["provider"]).collect();
     assert_eq!(set_up, ["github", "google"]);
+    let sessions = entry(&verification["checks"], "name", "sessions");
+    assert_eq!(sessions["status"], "warning", "the source has no name of Supabase's");
+    assert!(sessions["detail"].as_str().unwrap().contains("storageKey: 'sb-<first part"), "{sessions}");
     let told = entry(&verification["checks"], "name", "users")["detail"].as_str().unwrap();
     for text in ["3 do not come", "Taken already: taken@example.com.", "custom:acme 1", "2 have a confirmed address"] {
         assert!(told.contains(text), "{text}: {told}");

@@ -627,7 +627,7 @@ pub async fn rename_issuers(
     running: Running,
 ) -> AppResult<usize> {
     let mut renamed = 0;
-    for env in repo::enduser::addressed_with(&mut *conn, VAR_ISSUER).await? {
+    for env in repo::enduser::addressed_with(&mut *conn, VAR_ISSUER, None).await? {
         let environment_id = env.environment_id;
         let written = put_addresses(&mut *conn, config, keyring, &env).await?;
         if written.is_empty() {
@@ -657,6 +657,22 @@ pub async fn rename_issuers(
         repo::compute::variables_followed(&mut *conn, environment_id, written.len()).await?;
     }
     Ok(renamed)
+}
+
+/// Names the API host of a project that moved here `label`, as it was at the source (auth.md "The label of a project
+/// moved from Supabase"); `false`: another project has that name. Its issuer changes with it, so only before it has an
+/// account. Its environments' variables say the new address; the host that it had answers too.
+pub async fn take_api_label(state: &AppState, project_id: Uuid, label: &str) -> AppResult<bool> {
+    let mut tx = state.db.begin().await?;
+    if !repo::projects::take_api_label(&mut tx, project_id, label).await? {
+        return Ok(false);
+    }
+    for env in repo::enduser::addressed_with(&mut *tx, VAR_ISSUER, Some(project_id)).await? {
+        put_addresses(&mut tx, &state.config, &state.keyring, &env).await?;
+    }
+    repo::compute::bump_http_routes(&mut tx).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Environments that [`add_new_addresses`] takes in one transaction, and its pause after one.

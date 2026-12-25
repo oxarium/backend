@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::JobError;
-use super::report::{AuthReport, ProviderToSetUp};
-use super::source::SourceConn;
+use super::report::{ApiHost, AuthReport, ProviderToSetUp};
+use super::source::{Source, SourceConn};
 use super::users::{NewUser, Reader};
 use crate::db::pgwire::{Statement, StatementResult};
 use crate::enduser::flow::{self, Macs};
@@ -26,6 +26,7 @@ use crate::enduser::{self, gotrue, providers, schema};
 use crate::params;
 use crate::repo;
 use crate::repo::imports::ImportRow;
+use crate::service::enduser_auth;
 use crate::state::AppState;
 use crate::wsdb::{DbError, affected, rows, statement};
 
@@ -330,9 +331,45 @@ async fn to_set_up(
         .collect())
 }
 
+/// What the project's API host is named after the cutover, where the source has a name to keep. `used`: the project has
+/// accounts.
+async fn api_host(target: &Target<'_>, source: &Source, used: bool) -> Result<Option<ApiHost>, JobError> {
+    let state = target.state;
+    let Some(label) = source.project_ref() else { return Ok(None) };
+    let Some(url) = enduser::api_url(&state.config, &label) else { return Ok(None) };
+    let has = match repo::projects::with_api_label(&state.db, &label).await? {
+        Some(owner) if owner == target.row.project_id => "set",
+        Some(_) => "taken",
+        None if used => "in_use",
+        None => "free",
+    };
+    Ok(Some(ApiHost { label, url, state: has.to_owned() }))
+}
+
+/// Gives the project's API host the name that the app's users know from the source: the cutover's first step, before
+/// there is an account whose tokens name another. The source has let us in.
+pub async fn take_api_host(state: &AppState, row: &ImportRow, source: &Source) -> Result<Option<ApiHost>, JobError> {
+    let target = Target { state, row };
+    if target.database().await?.is_none() {
+        return Ok(None);
+    }
+    let used = target.has_accounts().await?;
+    let mut host = api_host(&target, source, used).await?;
+    if let Some(free) = host.as_mut().filter(|host| host.state == "free") {
+        let taken = enduser_auth::take_api_label(state, row.project_id, &free.label).await?;
+        free.state = if taken { "set" } else { "taken" }.to_owned();
+    }
+    Ok(host)
+}
+
 /// Reads the source's users once, for the report before the cutover, and looks what the project has of them. Nothing is
 /// written, and no hash or secret is kept.
-pub async fn survey(state: &AppState, row: &ImportRow, src: &mut SourceConn) -> Result<AuthReport, JobError> {
+pub async fn survey(
+    state: &AppState,
+    row: &ImportRow,
+    source: &Source,
+    src: &mut SourceConn,
+) -> Result<AuthReport, JobError> {
     let target = Target { state, row };
     let mut reader = Reader::new(src).await?;
     let database = target.database().await?;
@@ -345,6 +382,7 @@ pub async fn survey(state: &AppState, row: &ImportRow, src: &mut SourceConn) -> 
     let mut report = reader.report;
     report.not_compared = database == Some(false);
     report.providers_to_set_up = to_set_up(state, row.workspace_id, &report.logins).await?;
+    report.api_host = api_host(&target, source, look).await?;
     Ok(report)
 }
 

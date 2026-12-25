@@ -750,13 +750,19 @@ pub async fn addressed(
         .await
 }
 
-/// Every environment that has the managed variable `key`.
-pub async fn addressed_with(db: impl PgExecutor<'_>, key: &str) -> Result<Vec<Addressed>, sqlx::Error> {
+/// Every environment that has the managed variable `key`, or those of `project`.
+pub async fn addressed_with(
+    db: impl PgExecutor<'_>,
+    key: &str,
+    project: Option<Uuid>,
+) -> Result<Vec<Addressed>, sqlx::Error> {
     sqlx::query_as(addressed!(
-        "WHERE EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
+        "WHERE ($2::uuid IS NULL OR p.id = $2) \
+           AND EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
          ORDER BY e.id"
     ))
     .bind(key)
+    .bind(project)
     .fetch_all(db)
     .await
 }

@@ -207,6 +207,20 @@ pub struct AuthReport {
     pub closed_users: Vec<Uuid>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub providers_to_set_up: Vec<ProviderToSetUp>,
+    /// The API host that the project gets, where the source has a name to keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_host: Option<ApiHost>,
+}
+
+/// The name of a project's API host from the source on (auth.md "The label of a project moved from Supabase"):
+/// supabase-js keeps a session in the browser under the first label of the address that the app calls.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiHost {
+    pub label: String,
+    pub url: String,
+    /// `free` (comes with the cutover), `set` (the project has it), `taken` (another project of this server has it) or
+    /// `in_use` (the project has accounts, whose tokens name the host that it has).
+    pub state: String,
 }
 
 /// A provider of the source's users that the workspace has not switched on.
@@ -304,6 +318,37 @@ impl AuthReport {
         told
     }
 
+    /// Whether browsers find the sessions that they have, and what the app has to do for it: the check `sessions`.
+    pub fn found_again(&self) -> (&'static str, String) {
+        let key = |label: &str| format!("auth: {{ storageKey: 'sb-{label}-auth-token' }}");
+        match &self.api_host {
+            Some(ApiHost { url, state, .. }) if matches!(state.as_str(), "free" | "set") => (
+                "passed",
+                format!(
+                    "the project's API host becomes {url}, so browsers look for their session under the same name as \
+                     before. An app that called the source under a domain of its own creates its client with {}",
+                    key("<first part of that domain>")
+                ),
+            ),
+            Some(ApiHost { label, state, .. }) => {
+                let why = if state == "taken" {
+                    "another project of this server has the source's name"
+                } else {
+                    "the project has accounts already, so its API host keeps its name"
+                };
+                ("warning", format!("{why}: browsers find their session only when the app has {}", key(label)))
+            }
+            None => (
+                "warning",
+                format!(
+                    "the source does not say under which address the app called it: browsers find their session only \
+                     when the app has {}",
+                    key("<first part of that address's host>")
+                ),
+            ),
+        }
+    }
+
     /// What it means that accounts come without their `app_metadata`, and the ways out.
     pub fn closed(&self) -> Option<String> {
         if self.app_metadata_left == 0 {
@@ -364,6 +409,8 @@ pub struct Check {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CutoverReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_host: Option<ApiHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub users: Option<Value>,
@@ -408,6 +455,30 @@ mod tests {
         assert!(deleted.told().is_empty(), "who was deleted there is missed by nobody");
         assert_eq!(AuthReport { not_compared: true, ..clean.clone() }.told().len(), 1);
         assert_eq!(AuthReport { passkeys_unread: true, ..clean }.told().len(), 1);
+    }
+
+    #[test]
+    fn an_app_is_told_how_browsers_find_their_session() {
+        let label = "abcdefghijklmnopqrst";
+        let said = |state: Option<&str>| {
+            let host = |state: &str| ApiHost {
+                label: label.to_owned(),
+                url: format!("https://{label}.apps.example.com"),
+                state: state.to_owned(),
+            };
+            AuthReport { api_host: state.map(host), ..AuthReport::default() }.found_again()
+        };
+        for comes in ["free", "set"] {
+            let (status, text) = said(Some(comes));
+            assert!(status == "passed" && text.contains("https://abcdefghijklmnopqrst.apps.example.com"), "{text}");
+        }
+        for stays in ["taken", "in_use"] {
+            let (status, text) = said(Some(stays));
+            assert!(status == "warning" && text.contains("storageKey: 'sb-abcdefghijklmnopqrst-auth-token'"), "{text}");
+        }
+        assert_ne!(said(Some("taken")).1, said(Some("in_use")).1);
+        let (status, text) = said(None);
+        assert!(status == "warning" && text.contains("storageKey: 'sb-<first part"), "{text}");
     }
 
     #[test]

@@ -170,6 +170,21 @@ impl Source {
         };
         Ok(Self { host, port, user, password, database, plain, ca })
     }
+
+    /// The ref of the Supabase project that answers here: it stands in the direct host `db.<ref>.supabase.co`, and at
+    /// their pooler in the user `<role>.<ref>`. These hosts are Supabase's own, so whoever is let in there has the
+    /// project's password. Without TLS a host is nobody's.
+    pub fn project_ref(&self) -> Option<String> {
+        let host = self.host.to_ascii_lowercase();
+        let host = host.strip_suffix('.').unwrap_or(&host);
+        let found = if host.ends_with(".pooler.supabase.com") {
+            self.user.rsplit_once('.')?.1
+        } else {
+            host.strip_prefix("db.")?.strip_suffix(".supabase.co")?
+        };
+        let whole = found.len() == 20 && found.bytes().all(|b| b.is_ascii_lowercase());
+        (whole && !self.plain).then(|| found.to_owned())
+    }
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -330,6 +345,29 @@ mod tests {
         assert_eq!(Source::parse(&long, None).err(), Some(("supabase.database_url", "too_long")));
         let bad_ca = Source::parse("postgres://u:p@h/db", Some("not pem")).err();
         assert_eq!(bad_ca, Some(("supabase.ca_certificate", "invalid_format")));
+    }
+
+    #[test]
+    fn the_ref_of_a_project_comes_from_the_host_that_let_us_in() {
+        let found = |url: &str| Source::parse(url, None).ok().and_then(|source| source.project_ref());
+        let is = Some("abcdefghijklmnopqrst".to_owned());
+        assert_eq!(found("postgresql://postgres:p@db.abcdefghijklmnopqrst.supabase.co:5432/postgres"), is);
+        assert_eq!(found("postgresql://postgres:p@DB.ABCDEFGHIJKLMNOPQRST.Supabase.co./postgres"), is);
+        let pooler = "aws-0-eu-central-1.pooler.supabase.com:6543/postgres";
+        assert_eq!(found(&format!("postgresql://postgres.abcdefghijklmnopqrst:p@{pooler}")), is);
+        assert_eq!(found(&format!("postgresql://import.er.abcdefghijklmnopqrst:p@{pooler}")), is);
+        for none in [
+            "postgresql://postgres:p@db.abcdefghijklmnopqrst.supabase.co/postgres?sslmode=disable",
+            "postgresql://postgres.abcdefghijklmnopqrst:p@db.example.com/postgres",
+            "postgresql://postgres:p@db.abcdefghijklmnopqrst.supabase.co.example.com/postgres",
+            "postgresql://postgres:p@abcdefghijklmnopqrst.supabase.co/postgres",
+            "postgresql://postgres:p@db.x.abcdefghijklmnopqrst.supabase.co/postgres",
+            "postgresql://postgres:p@db.abcdefghijklmnopqrs1.supabase.co/postgres",
+            "postgresql://postgres:p@aws-0-eu-central-1.pooler.supabase.com/postgres",
+            "postgresql://postgres.abcdefghijklmnopqrst:p@pooler.supabase.com.example.com/postgres",
+        ] {
+            assert_eq!(found(none), None, "{none}");
+        }
     }
 
     #[tokio::test]

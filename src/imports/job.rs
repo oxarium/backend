@@ -192,7 +192,7 @@ async fn import(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), 
                 save(state, row, lease, &report).await?;
             }
             if report.auth.is_none() {
-                report.auth = Some(accounts::survey(state, row, &mut src).await?);
+                report.auth = Some(accounts::survey(state, row, &source, &mut src).await?);
                 save(state, row, lease, &report).await?;
             }
             catalog::finish(&mut src).await;
@@ -408,6 +408,10 @@ pub fn verify(report: &Report) -> Verification {
         if let Some(closed) = auth.closed() {
             checks.push(check("app_metadata", "failed", closed));
         }
+        if auth.importable > 0 {
+            let (status, detail) = auth.found_again();
+            checks.push(check("sessions", status, detail));
+        }
     }
     if let Some(b) = &report.biome {
         let skipped: u64 = b.users.skipped.values().sum();
@@ -474,6 +478,9 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
     if row.has("supabase") && (cut.database.is_none() || committing(&cut.database) || cut.users.is_none()) {
         let source = open_source(state, row)?;
         let mut src = source::connect(state, &source).await?;
+        if cut.users.is_none() {
+            cut.api_host = accounts::take_api_host(state, row, &source).await?;
+        }
         let cat = catalog::read(&mut src).await?;
         if cut.database.is_none() || committing(&cut.database) {
             let database_id = ensure_database(state, row, &prod).await?;

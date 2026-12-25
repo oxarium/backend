@@ -445,16 +445,32 @@ async fn an_environment_is_told_its_addresses() {
     assert_eq!(without_the_key(production).await, (addresses(project_ref, "", "kopi-two"), at_first + 2));
     assert_eq!(without_the_key(preview).await.0, addresses(project_ref, "/preview/pr-7", "kopi-two"));
 
-    // A project that kept the API host's name it had elsewhere.
+    // A project that keeps the API host's name it had elsewhere: one variable changes in each environment, the
+    // routers hear of the host, and nobody else gets that name.
+    let take = async |project: Uuid, label: &str| {
+        oxarium_backend::service::enduser_auth::take_api_label(&app.state, project, label).await.unwrap()
+    };
+    let routes = async || -> i64 {
+        let sql = "SELECT http_routes_generation FROM fleet_state";
+        sqlx::query_scalar(sql).fetch_one(&app.owner_db).await.unwrap()
+    };
     let label = "abcdefghijklmnopqrst";
-    sqlx::query("UPDATE projects SET api_label = $2 WHERE id = $1")
-        .bind(project)
-        .bind(label)
-        .execute(&app.owner_db)
-        .await
-        .unwrap();
+    let before = routes().await;
+    assert!(take(project, label).await && routes().await > before);
+    assert_eq!(without_the_key(production).await, (addresses(label, "", "kopi-two"), at_first + 3));
+    assert_eq!(without_the_key(preview).await.0, addresses(label, "/preview/pr-7", "kopi-two"));
     let another = app.create_environment(&owner.auth, project, "pr-8").await;
     assert_eq!(without_the_key(another).await.0, addresses(label, "/preview/pr-8", "kopi-two"));
+    let (second, other) = app.create_project(&owner.auth, owner.workspace_id, "Bakery").await;
+    let vars = without_the_key(other).await;
+    assert!(!take(second, label).await);
+    assert_eq!(without_the_key(other).await, vars);
+    // Taken again it changes nothing, and two who ask at once get one name between them.
+    assert!(take(project, label).await);
+    assert_eq!(without_the_key(production).await.1, at_first + 3);
+    let wanted = "bbbbbbbbbbbbbbbbbbbb";
+    let (one, two) = tokio::join!(take(project, wanted), take(second, wanted));
+    assert!(one != two, "{one} {two}");
 }
 
 /// auth.md "Sign-in providers", "Settings": `providers` is a list the PUT replaces; Google's entry is the old
