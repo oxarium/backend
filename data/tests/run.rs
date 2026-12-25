@@ -111,7 +111,9 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
         CREATE TABLE run_test.t (a int); INSERT INTO run_test.t VALUES (1); \
-        CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$";
+        CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$; \
+        CREATE SEQUENCE run_test.runs; CREATE FUNCTION run_test.gone() RETURNS int LANGUAGE plpgsql \
+          AS $$BEGIN PERFORM nextval('run_test.runs'); RAISE invalid_sql_statement_name; END$$";
     assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
     common::platform(&mut admin).await;
     let pool = Pool::new(Direct::new(&addr, "postgres"), 2);
@@ -131,12 +133,19 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert_eq!(columns(&ran), 2);
     assert_eq!(dials(), 1, "the same connection");
 
-    // A function's DEALLOCATE ALL took the settings statement too: 26000, then once more.
+    // A function's DEALLOCATE ALL takes the settings statement too: it is answered, and the next request has
+    // another connection.
     let ran = run(&pool, &cancel, &request("SELECT dealloc()", false, second)).await.unwrap();
     assert!(ran.outcome.answered.is_ok(), "{:?}", ran.outcome.answered);
     let ran = run(&pool, &cancel, &request("SELECT * FROM t", false, second)).await.unwrap();
     assert!(ran.outcome.answered.is_ok(), "after DEALLOCATE ALL: {:?}", ran.outcome.answered);
-    assert_eq!(dials(), 1, "still the same connection");
+    assert_eq!(dials(), 2);
+
+    // The same code out of a function is that function's error: it ran once, and the connection stays.
+    let ran = run(&pool, &cancel, &request("SELECT gone()", true, second)).await.unwrap();
+    assert_eq!(ran.outcome.answered.unwrap_err().code, "26000");
+    let runs = admin.query_value("SELECT last_value FROM run_test.runs").await.unwrap().unwrap().unwrap();
+    assert_eq!((&runs[..], dials()), (&b"1"[..], 2));
 
     // The connection breaks after the request was sent: a read goes once more, then gives up.
     let kill = "SELECT pg_terminate_backend(pg_backend_pid())";
@@ -312,6 +321,33 @@ async fn nobody_chooses_what_the_next_caller_runs() {
         tags.push(tag);
     }
     assert_ne!(tags[0], tags[1]);
+    common::run_sql(&mut admin, "DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await;
+}
+
+#[tokio::test]
+async fn a_connection_that_lost_a_statement_is_not_used_again() {
+    let Some(addr) = common::pg() else { return };
+    let _alone = ALONE.lock().await;
+    let mut admin = common::admin(&addr).await;
+    common::platform(&mut admin).await;
+    common::run_sql(&mut admin, PEOPLE).await;
+    // Drops the statement with this number of those that were prepared before it, if there are so many.
+    let lose = "CREATE FUNCTION run_test.lose(i int) RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$DECLARE lost text; \
+        BEGIN SELECT name INTO lost FROM pg_prepared_statements WHERE statement NOT LIKE '%lose(%' ORDER BY name OFFSET i; \
+          IF lost IS NULL THEN RETURN 'none'; END IF; EXECUTE format('DEALLOCATE %I', lost); RETURN 'lost'; END$$";
+    common::run_sql(&mut admin, lose).await;
+    let mut kept = 0;
+    loop {
+        let pool = Pool::new(Direct::new(&addr, "run_login"), 1);
+        assert_eq!(ask(&pool, "authenticated", "bob", NOTES, None).await, BOB);
+        if ask(&pool, "anon", "", &format!("SELECT lose({kept})"), None).await == "none" {
+            break;
+        }
+        assert_eq!(ask(&pool, "authenticated", "bob", NOTES, None).await, BOB, "after the loss of number {kept}");
+        assert_eq!(pool_dials(&pool), 2, "on another connection after the loss of number {kept}");
+        kept += 1;
+    }
+    assert_eq!(kept, 2, "the settings and the planned one");
     common::run_sql(&mut admin, "DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await;
 }
 

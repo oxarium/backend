@@ -185,7 +185,7 @@ pub struct Exchange<'a> {
     parses: u8,
     types: &'a [u32],
     /// The planned statement's `Bind` completed.
-    bound: bool,
+    pub bound: bool,
     /// `ParseComplete` messages seen in A: the statements that are now prepared.
     pub parsed: u8,
     /// `CloseComplete` seen in A: the statement that made room is gone. After an error the server
