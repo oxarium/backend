@@ -1749,6 +1749,38 @@ async fn a_cutover_waits_for_the_route_of_its_new_database() {
     w.cleanup().await;
 }
 
+/// What a policy hides from the source's role does not get lost without a word: its table fails by name, and where
+/// nobody can tell who has a second step, no user comes.
+#[tokio::test]
+async fn rows_that_the_source_hides_are_an_error() {
+    let w = World::start().await;
+    let source = seed_source_with(
+        "CREATE TABLE public.orders (id int PRIMARY KEY, shown boolean NOT NULL); \
+         INSERT INTO public.orders VALUES (1, true), (2, false); \
+         ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY shown ON public.orders USING (shown); GRANT SELECT ON public.orders TO {owner}; \
+         ALTER TABLE auth.mfa_factors ENABLE ROW LEVEL SECURITY;",
+    )
+    .await;
+    let path = format!("/v1/projects/{}/imports", w.project);
+    let r = w.stack.app.post(&path, &w.stack.owner.auth, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    let tables = &imp["report"]["database"]["tables"];
+    let orders = entry(tables, "name", "orders");
+    assert_eq!((&orders["status"], &orders["rows_written"]), (&json!("failed"), &json!(0)), "{orders}");
+    assert!(orders["error"].as_str().unwrap().contains("row-level security policy"), "{orders}");
+    assert_eq!(entry(tables, "name", "profiles")["status"], "imported", "its owner sees every row");
+    assert_eq!((&imp["state"], &imp["error"]["code"]), (&json!("failed"), &json!("source_invalid")), "{imp:#}");
+    assert!(imp["error"]["message"].as_str().unwrap().contains("mfa_factors"), "{}", imp["error"]);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
 /// The approvals table allows every action of the contract (openapi
 /// `Approval.action`, 0056) and every action the code knows.
 #[tokio::test]
