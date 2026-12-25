@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
-use crate::enduser::factors::{Passed, Proof, Writes, pages_gate, project_gate};
+use crate::enduser::factors::{Passed, Proof, Writes, Written, pages_gate, project_gate};
 use crate::enduser::passkeys::{PASSKEY, Used, answered_sql};
 use crate::enduser::profile::{self, Metadata, Method, Profile, WayIn, account_of};
 use crate::enduser::token::{AAL1, AAL2};
@@ -466,22 +466,27 @@ const PASSWORD_IS_SET: &str = "EXISTS (SELECT 1 FROM auth_private.passwords WHER
 
 /// [`new_password`] for somebody who is signed in and, when they have a second
 /// step, passed it lately (`/account`): so it sets their wrong codes back
-/// ([`super::factors::forgive`]). `None` when `session` has ended meanwhile.
+/// ([`super::factors::forgive`]). Counts their passkeys for the pages of the name `passkeys`. `None` when `session` has
+/// ended meanwhile.
 pub async fn set_password(
     conn: &mut Conn,
     user: Uuid,
     hash: &str,
     email: &str,
     session: Uuid,
-) -> DbResult<Option<super::ended::Ended>> {
+    passkeys: Option<&str>,
+) -> DbResult<Option<Written>> {
     let mut writes = Writes::default();
     writes.add(USER_HELD, params![user]);
     new_password(&mut writes, user, hash, email, session);
     writes.add(super::factors::forgive_person_sql("$1", PASSWORD_IS_SET), params![user, hash]);
     let answer = writes.add(format!("SELECT to_jsonb({PASSWORD_IS_SET})"), params![user, hash]);
+    if let Some(name) = passkeys {
+        writes.count_passkeys(user, name);
+    }
     let written = writes.run(conn).await?;
     let is_set = written.results.get(answer).map(rows::<bool>).transpose()?.is_some_and(|is_set| is_set == [true]);
-    Ok(is_set.then_some(written.ended))
+    Ok(is_set.then_some(written))
 }
 
 // ------------------------------------------------------------------ sessions

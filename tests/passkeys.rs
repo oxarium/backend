@@ -617,3 +617,46 @@ async fn passkeys_beside_an_authenticator_app() {
     assert_eq!(site.stack.scalar(steps).await, 2, "both have passed a step that is there");
     site.stack.teardown().await;
 }
+
+/// A new password signs everybody else out and ends no passkey: the mail about it says how many open the account still.
+#[tokio::test]
+async fn the_mail_about_a_new_password_counts_the_passkeys() {
+    const NEW: &str = "violet lantern orbit";
+    let site = site().await;
+    site.allow_passkeys(true).await;
+    let (person, says) = (site.person().await, Says::at(PAGES));
+    let changed = || {
+        let mails = site.stack.app.state.mailer.captured().into_iter();
+        let texts = mails.filter(|mail| mail.subject == "Your password for Acme was changed").map(|mail| mail.text);
+        texts.collect::<Vec<_>>()
+    };
+    let mut browser = Browser::home(&site).await;
+    browser.send("/account/password", &[("password", &format!("{NEW} one"))]).await;
+    assert!(changed().len() == 1 && !changed()[0].contains("passkey"), "{:?}", changed());
+
+    let mut phone = site.passkey(person, None, &says).await;
+    browser.open("/account").await.send("/account/password", &[("password", &format!("{NEW} two"))]).await;
+    assert!(changed().len() == 2 && changed()[1].contains("A passkey still signs in to your account."));
+    // One of a project opens that alone, one of a name from before nothing.
+    site.passkey(person, Some(site.a_id), &says).await;
+    site.passkey(person, None, &says).await;
+    site.sql(
+        "UPDATE auth_private.factors SET rp_id = 'old.example.test' WHERE id = (SELECT max(id::text)::uuid \
+              FROM auth_private.factors)",
+    )
+    .await;
+    site.passkey(person, None, &says).await;
+    let mut lost = Browser::at(&site, &site.a).await;
+    lost.follow("view=forgot").await.send("/signin/email", &[("email", EMAIL)]).await.type_code("/signin/code").await;
+    lost.send("/signin/password/set", &[("password", &format!("{NEW} three"))]).await;
+    assert!(changed().len() == 3 && changed()[2].contains("2 passkeys still sign in to your account."));
+    assert_eq!((lost.stays().await, browser.stays().await), (true, false));
+    let mut opened = Browser::waiting(&site).await;
+    assert!(opened.use_passkey(&mut phone, &says).await.sso().is_some(), "{}", opened.page.text);
+
+    // Switched off they open nothing.
+    site.allow_passkeys(false).await;
+    lost.open("/account").await.send("/account/password", &[("password", &format!("{NEW} four"))]).await;
+    assert!(changed().len() == 4 && !changed()[3].contains("passkey"), "{:?}", changed());
+    site.stack.teardown().await;
+}

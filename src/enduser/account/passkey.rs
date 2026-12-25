@@ -21,7 +21,6 @@ use crate::enduser::web::Ctx;
 use crate::enduser::webauthn::{Added, Answer, first_name};
 use crate::error::AppResult;
 use crate::params;
-use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
 
 /// The section's own texts.
@@ -90,8 +89,7 @@ pub(super) fn section(
     csrf: &str,
     overview: &Overview,
 ) -> AppResult<()> {
-    let on = Methods::of(&state.config, &ctx.tenant.settings).passkey;
-    let site = Site::pages(&ctx.tenant.issuer).filter(|_| on);
+    let site = passkeys::pages_of(state, &ctx.tenant);
     let (lang, own) = (me.lang, &overview.passkeys);
     if site.is_none() && own.is_empty() {
         return Ok(());

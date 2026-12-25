@@ -4800,8 +4800,9 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
                 }
                 "the pages" => {
                     let mut conn = connect(state, site.stack.owner.workspace_id).await.unwrap();
-                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, session).await;
-                    assert!(set.unwrap().is_some_and(|ended| !ended.is_empty()));
+                    let person = person.parse().unwrap();
+                    let set = store::set_password(&mut conn, person, &hash, EMAIL, session, None).await;
+                    assert!(set.unwrap().is_some_and(|written| !written.ended.is_empty()));
                     return;
                 }
                 _ => {

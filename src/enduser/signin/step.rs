@@ -27,7 +27,7 @@ use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::Person;
 use crate::enduser::store::{self, Attempt, NewSession, Rehash, Session, User, Way};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
-use crate::enduser::{connect, limit_tripped, notices};
+use crate::enduser::{connect, limit_tripped, notices, passkeys};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::wsdb::Conn;
@@ -67,7 +67,7 @@ impl<'a> Proven<'a> {
 
     /// Adds what signs them in with the cookie `token`, after `step` when they have a second one. Returns the place of
     /// the session in the results: without it nothing else is written.
-    fn enter(&self, ctx: &Ctx, writes: &mut Writes, token: &str, step: Option<&Proof>) -> usize {
+    fn enter(&self, state: &AppState, ctx: &Ctx, writes: &mut Writes, token: &str, step: Option<&Proof>) -> usize {
         let id = Uuid::now_v7();
         let replaced = ctx.sso_token().map(|token| token_hash(&token));
         let session = NewSession {
@@ -85,7 +85,12 @@ impl<'a> Proven<'a> {
         let opened = store::enter(writes, &session);
         match self.then {
             Then::Nothing => {}
-            Then::Password { hash, .. } => store::new_password(writes, self.user, hash, self.email, id),
+            Then::Password { hash, reset } => {
+                store::new_password(writes, self.user, hash, self.email, id);
+                if let Some(site) = passkeys::pages_of(state, &ctx.tenant).filter(|_| reset) {
+                    writes.count_passkeys(self.user, &site.name);
+                }
+            }
             Then::Login(person) => connect_login(writes, person, Some(id)),
         }
         if let Some((sql, params)) = self.rehash.map(|rehash| rehash.statement(self.user, Some(id))) {
@@ -105,7 +110,7 @@ impl<'a> Proven<'a> {
         written: Written,
     ) -> Response {
         if let Then::Password { reset: true, .. } = self.then {
-            notices::password_changed(state, &ctx.tenant, c.lang, self.email);
+            notices::password_changed(state, &ctx.tenant, c.lang, self.email, written.passkeys);
         }
         let device = notices::device_seen(state, ctx, &mut conn, self.user, self.email, c.lang).await;
         let cookies = [flow::sso_cookie(token), device];
@@ -162,7 +167,7 @@ pub(super) async fn sign_in(
     for _ in 0..2 {
         let token = flow::new_token()?;
         let mut writes = Writes::default();
-        let opened = proven.enter(ctx, &mut writes, &token, None);
+        let opened = proven.enter(state, ctx, &mut writes, &token, None);
         let written = writes.run(&mut conn).await?;
         if written.wrote(opened) {
             return Ok(Some(proven.entered(state, ctx, conn, c, &token, written).await));
@@ -609,7 +614,7 @@ impl<'a> Step<'a> {
                     let email = look.email.clone().unwrap_or_default();
                     let attempt = waiting.attempt();
                     let proven = waiting.proven(look.user, &email, attempt.as_ref());
-                    let opened = proven.enter(ctx, writes, &token, Some(proof));
+                    let opened = proven.enter(state, ctx, writes, &token, Some(proof));
                     if let Then::Password { .. } = proven.then {
                         let (sql, params) = factors::forgive(self.ask.owner);
                         writes.add(sql, params);

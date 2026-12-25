@@ -40,7 +40,7 @@ use crate::enduser::ended::{self, Ended};
 use crate::enduser::factors::{Passkey, listed_sql, passkeys_sql};
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::pages::{Lang, Page, T, esc, html};
-use crate::enduser::passkeys::PASSKEY;
+use crate::enduser::passkeys::{self, PASSKEY};
 use crate::enduser::signin::{PasswordOutcome, Recheck, check_password};
 use crate::enduser::store::{self, Attempt, Session, USER_HELD};
 use crate::enduser::users;
@@ -1021,12 +1021,14 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, lang, err),
     };
-    let result = store::set_password(&mut conn, session.user.id, &hash, &email, session.id).await;
+    let pages = passkeys::pages_of(&state, &ctx.tenant);
+    let name = pages.as_ref().map(|site| site.name.as_str());
+    let result = store::set_password(&mut conn, session.user.id, &hash, &email, session.id, name).await;
     drop(conn);
     match result {
-        Ok(Some(ended)) => {
-            ended.tell(&state, ctx.tenant.workspace_id).await;
-            crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email);
+        Ok(Some(written)) => {
+            written.ended.tell(&state, ctx.tenant.workspace_id).await;
+            crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email, written.passkeys);
             back("password")
         }
         Ok(None) => see_other("/signin", &[flow::clear_sso_cookie()]),

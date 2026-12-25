@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
 
+use super::Tenant;
 use super::factors::Passkey;
 use super::flow::{FLOW_TTL_S, Macs};
 use super::store::{USER_JSON, User};
@@ -43,6 +44,13 @@ pub fn bindable(name: &str) -> bool {
 /// Whether this server's sign-in pages, one host for each workspace, can have passkeys.
 pub fn on_pages(config: &Config) -> bool {
     config.auth.domain.as_deref().is_some_and(bindable)
+}
+
+/// The sign-in pages, when the workspace has passkeys on there. As this process remembers it: good for what somebody is
+/// shown or told, and nothing opens by it ([`on_now`]).
+pub fn pages_of(state: &AppState, tenant: &Tenant) -> Option<Site> {
+    let on = Methods::of(&state.config, &tenant.settings).passkey;
+    Site::pages(&tenant.issuer).filter(|_| on)
 }
 
 /// Whether the workspace has passkeys on its pages now. This process remembers the settings for a while, and passkeys

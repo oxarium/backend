@@ -34,8 +34,8 @@ fn queue(state: &AppState, tenant: &Tenant, to: &str, subject: String, paragraph
 }
 
 /// "Your password was changed", after a reset or a change on the account
-/// page.
-pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str) {
+/// page. So many `passkeys` open the account all the same.
+pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, passkeys: i64) {
     let url = account_url(tenant);
     let (subject, body, help) = match lang {
         Lang::En => (
@@ -49,7 +49,20 @@ pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str)
             format!("Jika bukan Anda, atur ulang kata sandi sekarang dan periksa akun Anda: {url}"),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "password_changed");
+    let still = match (lang, passkeys) {
+        (_, ..=0) => None,
+        (Lang::En, 1) => {
+            Some("A passkey still signs in to your account. If it is not yours, remove it there.".to_owned())
+        }
+        (Lang::En, n) => {
+            Some(format!("{n} passkeys still sign in to your account. If one of them is not yours, remove it there."))
+        }
+        (Lang::Id, n) => Some(format!(
+            "{n} passkey masih bisa dipakai untuk masuk ke akun Anda. Jika ada yang bukan milik Anda, hapus di sana."
+        )),
+    };
+    let paragraphs: Vec<&str> = [Some(body.as_str()), Some(&help), still.as_deref()].into_iter().flatten().collect();
+    queue(state, tenant, to, subject, &paragraphs, "password_changed");
 }
 
 /// After an address change (auth.md "`updateUser`"), to the address the

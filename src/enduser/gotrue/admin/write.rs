@@ -591,7 +591,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     if let Some(old) = old.filter(|_| new_email.is_some()).filter(|old| first_today(old)) {
         notices::address_changed(state, &ctx.tenant, ctx.lang(None), old, app);
     } else if let Some(to) = old.filter(|_| hash.is_some()).filter(|to| first_today(to)) {
-        notices::password_changed(state, &ctx.tenant, ctx.lang(None), to);
+        notices::password_changed(state, &ctx.tenant, ctx.lang(None), to, 0);
     }
     Ok(account)
 }

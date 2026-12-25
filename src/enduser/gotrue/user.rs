@@ -163,7 +163,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
                 if hash.is_some()
                     && let Some(email) = &look.email
                 {
-                    crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), email);
+                    crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), email, 0);
                 }
                 let mut user = found.user();
                 if let Some(new) = &asked_change {

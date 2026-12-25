@@ -1007,6 +1007,8 @@ pub struct Writes {
     ended: Vec<usize>,
     /// What the owner hears of, at which address, and which of them takes one of the day's mails for it.
     notice: Option<(usize, String, Change)>,
+    /// Which of them counts passkeys.
+    passkeys: Option<usize>,
 }
 
 /// What they did.
@@ -1016,6 +1018,8 @@ pub struct Written {
     pub ended: Ended,
     /// What the owner hears of now, and at which address: nothing, or not once more today.
     pub notice: Option<(String, Change)>,
+    /// Passkeys with which the person signs in still, where that was asked ([`Writes::count_passkeys`]).
+    pub passkeys: i64,
 }
 
 impl Written {
@@ -1047,7 +1051,17 @@ impl Writes {
         }
         let claimed = |at: usize| results.get(at).is_some_and(|claim| affected(claim) == 1);
         let notice = self.notice.filter(|(at, ..)| claimed(*at)).map(|(_, to, change)| (to, change));
-        Ok(Written { results, ended, notice })
+        let counted = self.passkeys.and_then(|at| results.get(at)).map(rows::<i64>).transpose()?;
+        let passkeys = counted.and_then(|count| count.first().copied()).unwrap_or_default();
+        Ok(Written { results, ended, notice, passkeys })
+    }
+
+    /// Counts the passkeys with which the person `user` signs in to the pages of that `name`: a new password ends none
+    /// of them.
+    pub fn count_passkeys(&mut self, user: Uuid, name: &str) {
+        let count = "SELECT to_jsonb(count(*)) FROM auth_private.factors \
+                      WHERE user_id = $1 AND project_id IS NULL AND kind = 'passkey' AND rp_id = $2";
+        self.passkeys = Some(self.add(count, params![user, name]));
     }
 
     /// The owner, whose [`look`] this is, hears of what they changed themselves, and the events of an account tell of a
