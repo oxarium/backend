@@ -212,6 +212,10 @@ impl FakeRouter {
                 .await
                 .unwrap();
         }
+        if let Some(schemas) = spec["data_api"]["schemas"].as_array() {
+            let schemas: Vec<&str> = schemas.iter().map(|s| s.as_str().unwrap()).collect();
+            super::data_api::switch_on(&mut db, &pg_role(db_ref, "migration"), &schemas).await;
+        }
         db.close().await.ok();
     }
 
