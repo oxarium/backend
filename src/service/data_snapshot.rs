@@ -143,6 +143,9 @@ struct DatabaseRow {
     schemas: Vec<String>,
     max_rows: i32,
     anon_exact_count: bool,
+    anon_timeout_ms: i32,
+    user_timeout_ms: i32,
+    server_timeout_ms: i32,
     memory_bytes: i64,
     /// What the DB routers' `pool.data` follows (`crate::db::routes`).
     tier: String,
@@ -166,7 +169,8 @@ async fn build(state: &AppState, generation: i64) -> AppResult<(Vec<u8>, Vec<Uui
     let rows: Vec<DatabaseRow> = sqlx::query_as(
         "SELECT d.id, d.ref AS db_ref, d.project_id, d.environment_id, \
                 CASE WHEN e.kind = 'preview' THEN e.name END AS preview, p.ref AS project_ref, p.api_label, \
-                s.schemas, s.max_rows, s.anon_exact_count, d.memory_bytes, \
+                s.schemas, s.max_rows, s.anon_exact_count, s.anon_timeout_ms, s.user_timeout_ms, \
+                s.server_timeout_ms, d.memory_bytes, \
                 d.tier, n.cpu_millis AS node_cpu_millis, \
                 (i.postgres->>'max_connections')::bigint AS running_max_connections \
            FROM databases d \
@@ -247,6 +251,11 @@ async fn build(state: &AppState, generation: i64) -> AppResult<(Vec<u8>, Vec<Uui
                     "schemas": row.schemas,
                     "max_rows": row.max_rows,
                     "anon_exact_count": row.anon_exact_count,
+                    "timeouts_ms": {
+                        "anon": row.anon_timeout_ms,
+                        "authenticated": row.user_timeout_ms,
+                        "service_role": row.server_timeout_ms,
+                    },
                 },
                 "memory_bytes": row.memory_bytes,
                 "pool_data": pool_data,

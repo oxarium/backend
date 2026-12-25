@@ -6406,6 +6406,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(r.body["schemas"], json!(["public"]));
     assert_eq!(r.body["server_bypasses_rls"], Value::Null);
     assert_eq!(r.body["max_rows"], 1000);
+    let limits = |v: &Value| ["anon_timeout_ms", "user_timeout_ms", "server_timeout_ms"].map(|f| v[f].as_i64());
+    assert_eq!(limits(&r.body), [Some(3000), Some(8000), Some(8000)]);
     let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
     assert_eq!(prod_env.unwrap()["state"], "off", "{}", r.text);
 
@@ -6423,6 +6425,8 @@ async fn the_data_api_switch_reaches_the_spec() {
         (json!({ "schemas": ["pg_catalog"] }), "schemas[0]"),
         (json!({ "schemas": ["auth"] }), "schemas[0]"),
         (json!({ "max_rows": 10001 }), "max_rows"),
+        (json!({ "anon_timeout_ms": 60_001 }), "anon_timeout_ms"),
+        (json!({ "user_timeout_ms": 0 }), "user_timeout_ms"),
     ] {
         let r = app.patch(&path, auth, body.clone()).await;
         r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
@@ -6612,6 +6616,16 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert!(entry["jwks"][0]["kid"].is_string() && entry["jwks"][0].get("d").is_none(), "{entry}");
     assert_eq!(entry["settings"]["schemas"], json!(["public", "api"]));
     assert!(entry["memory_bytes"].as_i64().unwrap() > 0);
+    // The project's time limits: a change is a new snapshot, and no recent sign-in or agent is asked for it.
+    let r = app.patch(&path, auth, json!({ "anon_timeout_ms": 1000, "server_timeout_ms": 60_000 })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(limits(&r.body), [Some(1000), Some(8000), Some(60_000)]);
+    let changed = snapshot().await;
+    assert!(changed["generation"].as_i64() > served["generation"].as_i64(), "{changed}");
+    assert_eq!(
+        changed["databases"][0]["settings"]["timeouts_ms"],
+        json!({ "anon": 1000, "authenticated": 8000, "service_role": 60_000 })
+    );
 
     // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
     // project's key tells its admins once.
@@ -6730,7 +6744,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     .fetch_all(&app.owner_db)
     .await
     .unwrap();
-    assert_eq!(actions, ["data_api.enabled", "data_api.updated", "data_api.disabled", "data_api.enabled"]);
+    let updated = "data_api.updated";
+    assert_eq!(actions, ["data_api.enabled", updated, updated, "data_api.disabled", "data_api.enabled"]);
     c.drop_test_databases().await;
 }
 

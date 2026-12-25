@@ -224,9 +224,10 @@ fn platform_service(
 
 /// The id of the Data API's platform service (`oxa-data`).
 pub const DATA_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_6461_7461_0001);
-/// fleet-protocol.md "Data API service": 1 MiB, and 30 s because the database may have to wake.
+/// fleet-protocol.md "Data API service": 1 MiB, and 90 s from the end of the request: 60 s for the longest
+/// statement, the rest for the queue, the schema cache and a database that has to wake.
 const DATA_MAX_BODY_BYTES: u64 = 1024 * 1024;
-const DATA_RESPONSE_HEAD_TIMEOUT_S: u32 = 30;
+const DATA_RESPONSE_HEAD_TIMEOUT_S: u32 = 90;
 
 fn data_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
     platform_service(DATA_SERVICE_ID, "data", upstreams, DATA_MAX_BODY_BYTES, DATA_RESPONSE_HEAD_TIMEOUT_S)

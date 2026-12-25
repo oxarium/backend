@@ -23,6 +23,9 @@ const NEVER_EXPOSED: &[&str] =
     &["auth", "auth_private", "billing", "ledger", "extensions", "information_schema", "_platform"];
 const SCHEMAS_MAX: usize = 8;
 const ERROR_MAX_CHARS: usize = 300;
+/// How long a statement may run, in milliseconds (docs/data-api.md section 4). The HTTP router waits
+/// longer for an answer than the longest (`compute::routes`).
+const TIMEOUT_MS: std::ops::RangeInclusive<i32> = 1000..=60_000;
 
 #[derive(Debug, Serialize)]
 pub struct DataApi {
@@ -37,6 +40,9 @@ pub struct DataApi {
     pub server_bypasses_rls: Option<bool>,
     pub max_rows: i32,
     pub anon_exact_count: bool,
+    pub anon_timeout_ms: i32,
+    pub user_timeout_ms: i32,
+    pub server_timeout_ms: i32,
     pub environments: Vec<DataApiEnvironment>,
 }
 
@@ -61,6 +67,9 @@ pub struct DataApiUpdate {
     pub server_bypasses_rls: Option<bool>,
     pub max_rows: Option<i64>,
     pub anon_exact_count: Option<bool>,
+    pub anon_timeout_ms: Option<i64>,
+    pub user_timeout_ms: Option<i64>,
+    pub server_timeout_ms: Option<i64>,
 }
 
 impl DataApiUpdate {
@@ -71,6 +80,9 @@ impl DataApiUpdate {
             && self.server_bypasses_rls.is_none()
             && self.max_rows.is_none()
             && self.anon_exact_count.is_none()
+            && self.anon_timeout_ms.is_none()
+            && self.user_timeout_ms.is_none()
+            && self.server_timeout_ms.is_none()
     }
 }
 
@@ -185,6 +197,9 @@ async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppRe
         server_bypasses_rls: row.server_bypasses_rls,
         max_rows: row.max_rows,
         anon_exact_count: row.anon_exact_count,
+        anon_timeout_ms: row.anon_timeout_ms,
+        user_timeout_ms: row.user_timeout_ms,
+        server_timeout_ms: row.server_timeout_ms,
         environments: environments
             .iter()
             .map(|env| {
@@ -470,6 +485,17 @@ fn apply(before: &DataApiRow, req: &DataApiUpdate) -> Result<DataApiRow, Vec<Fie
     if let Some(count) = req.anon_exact_count {
         after.anon_exact_count = count;
     }
+    for (field, asked, limit) in [
+        ("anon_timeout_ms", req.anon_timeout_ms, &mut after.anon_timeout_ms),
+        ("user_timeout_ms", req.user_timeout_ms, &mut after.user_timeout_ms),
+        ("server_timeout_ms", req.server_timeout_ms, &mut after.server_timeout_ms),
+    ] {
+        match asked.map(i32::try_from) {
+            None => {}
+            Some(Ok(ms)) if TIMEOUT_MS.contains(&ms) => *limit = ms,
+            Some(_) => errors.push(FieldError::new(field, "out_of_range")),
+        }
+    }
     if errors.is_empty() { Ok(after) } else { Err(errors) }
 }
 
@@ -627,6 +653,9 @@ pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: Dat
         ("server_bypasses_rls", after.server_bypasses_rls != before.server_bypasses_rls),
         ("max_rows", after.max_rows != before.max_rows),
         ("anon_exact_count", after.anon_exact_count != before.anon_exact_count),
+        ("anon_timeout_ms", after.anon_timeout_ms != before.anon_timeout_ms),
+        ("user_timeout_ms", after.user_timeout_ms != before.user_timeout_ms),
+        ("server_timeout_ms", after.server_timeout_ms != before.server_timeout_ms),
     ] {
         if differs {
             changed.push(name);
@@ -646,6 +675,9 @@ pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: Dat
                 "server_bypasses_rls": after.server_bypasses_rls,
                 "max_rows": after.max_rows,
                 "anon_exact_count": after.anon_exact_count,
+                "anon_timeout_ms": after.anon_timeout_ms,
+                "user_timeout_ms": after.user_timeout_ms,
+                "server_timeout_ms": after.server_timeout_ms,
             })),
     )
     .await?;
@@ -708,6 +740,17 @@ mod tests {
         assert!(first_switch_on(&base, &good));
         let decided = DataApiUpdate { server_bypasses_rls: Some(false), ..good };
         assert!(!first_switch_on(&base, &decided));
+        let limits = |anon, user, server| DataApiUpdate {
+            anon_timeout_ms: Some(anon),
+            user_timeout_ms: Some(user),
+            server_timeout_ms: Some(server),
+            ..DataApiUpdate::default()
+        };
+        let after = apply(&base, &limits(1000, 20_000, 60_000)).unwrap();
+        assert_eq!((after.anon_timeout_ms, after.user_timeout_ms, after.server_timeout_ms), (1000, 20_000, 60_000));
+        let errors = apply(&base, &limits(999, 60_001, i64::MAX)).unwrap_err();
+        let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
+        assert_eq!(fields, ["anon_timeout_ms", "user_timeout_ms", "server_timeout_ms"]);
     }
 
     #[test]
