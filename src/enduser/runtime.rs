@@ -54,8 +54,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/v1/.well-known/openid-configuration", get(token::discovery))
         .route("/auth/v1/oauth/token", post(token::token))
         .route("/auth/v1/oauth/userinfo", get(token::userinfo).post(token::userinfo))
-        .route("/auth/v1/oauth/revoke", post(token::revoke))
-        .layer(axum::middleware::from_fn(crate::enduser::gotrue::cors));
+        .route("/auth/v1/oauth/revoke", post(token::revoke));
     let pages = Router::new()
         .route("/authorize", get(authorize::authorize))
         .route("/oauth/authorize", get(authorize::project_authorize))
@@ -146,6 +145,7 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
         return match found {
             ApiLookup::Found(api) => on_api_host(&state, *api, req, next).await,
+            ApiLookup::Preflight => StatusCode::NO_CONTENT.into_response(),
             ApiLookup::Unknown => AppError::not_found().into_response(),
             ApiLookup::Failed(what) => AppError::internal(what).into_response(),
         };
@@ -194,11 +194,32 @@ fn below_server_api(path: &str) -> bool {
     path.starts_with("/v1/")
 }
 
+/// Whether a path is one of GoTrue's admin calls
+/// ([`crate::enduser::gotrue::admin`]). They are for an app's server: a page
+/// is told nothing of them.
+fn for_servers_only(path: &str) -> bool {
+    path == "/auth/v1/invite" || path == "/auth/v1/admin" || path.starts_with("/auth/v1/admin/")
+}
+
+/// An API host's path in two: the preview it names, and the path at that
+/// preview, or at production.
+fn split_preview(path: &str) -> (Option<&str>, &str) {
+    match path.strip_prefix("/preview/") {
+        Some(after) => {
+            let (name, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
+            (Some(name), rest)
+        }
+        None => (None, path),
+    }
+}
+
 /// What [`api_route`] found for a request to a project's API host; answered
 /// by [`resolve_tenant`], inside the access log and the problem documents.
 #[derive(Clone)]
 enum ApiLookup {
     Found(Box<ApiHost>),
+    /// A page asks whether it may call: always, so nothing is looked up.
+    Preflight,
     /// No such project, environment or path: `404`.
     Unknown,
     /// The lookup failed (logged).
@@ -210,16 +231,25 @@ enum ApiLookup {
 /// environment; nothing else does, not `X-Forwarded-Host`, not the
 /// authority of an absolute URL in the request line. The router then sees
 /// the path below the preview's.
+///
+/// Any page may call an API host. That is said here, around everything that
+/// answers, so that a page can read a refusal and a failure too, whichever
+/// layer they come from.
 async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    if host.len() <= 255
-        && state.config.auth_enabled()
-        && let Some(label) = api_label_of_host(&state.config, host)
-    {
-        // Owned: a request's body is not `Sync`, so no reference to it may
-        // be held across the lookup.
-        let (path, query) = (req.uri().path().to_owned(), req.uri().query().map(str::to_owned));
-        let found = match api_lookup(&state, &label, &path, query.as_deref()).await {
+    if host.len() > 255 || !state.config.auth_enabled() {
+        return next.run(req).await;
+    }
+    let Some(label) = api_label_of_host(&state.config, host) else { return next.run(req).await };
+    // Owned: a request's body is not `Sync`, so no reference to it may be
+    // held across the lookup.
+    let (path, query) = (req.uri().path().to_owned(), req.uri().query().map(str::to_owned));
+    let open = !for_servers_only(split_preview(&path).1);
+    let preflight = open && req.method() == http::Method::OPTIONS;
+    let found = if preflight {
+        ApiLookup::Preflight
+    } else {
+        match api_lookup(&state, &label, &path, query.as_deref()).await {
             Ok(Some((api, uri))) => {
                 *req.uri_mut() = uri;
                 ApiLookup::Found(Box::new(api))
@@ -229,10 +259,40 @@ async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) 
                 tracing::warn!(error = %err, "API host lookup failed");
                 ApiLookup::Failed("API host lookup failed")
             }
-        };
-        req.extensions_mut().insert(found);
+        }
+    };
+    req.extensions_mut().insert(found);
+    let mut response = next.run(req).await;
+    if open {
+        open_to_pages(response.headers_mut(), preflight);
     }
-    next.run(req).await
+    response
+}
+
+/// Any origin may call (no cookie is read or set on the API host), with
+/// every method a route here has and any header: what supabase-js sends
+/// today is named for browsers that do not know `*`, and `*` covers an
+/// app's own (`global.headers`) and the next version's. supabase-js reads
+/// the version header of errors. A preflight is good for two hours, so a
+/// page pays for one and not for one per call.
+fn open_to_pages(headers: &mut http::HeaderMap, preflight: bool) {
+    use http::header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    };
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-supabase-api-version"));
+    if preflight {
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE"));
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-retry-count, \
+                 traceparent, tracestate, baggage, *",
+            ),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
+    }
 }
 
 /// The project and environment of an API host request, and its URI below
@@ -243,22 +303,22 @@ pub(crate) async fn api_lookup(
     path: &str,
     query: Option<&str>,
 ) -> AppResult<Option<(ApiHost, http::Uri)>> {
-    let Some(project) = api_project(state, label).await? else { return Ok(None) };
-    let (preview, rest) = match path.strip_prefix("/preview/") {
-        Some(after) => {
-            let (name, rest) = after.split_once('/').unwrap_or((after, ""));
-            let Some(environment_id) = api_preview(state, project.project_id, name).await? else { return Ok(None) };
-            (Some((environment_id, name.to_owned())), format!("/{rest}"))
-        }
-        None => (None, path.to_owned()),
-    };
+    let (preview, rest) = split_preview(path);
     // No page is served here: they are the sign-in host's.
-    if !below_auth(&rest) && !below_server_api(&rest) && rest != WEBHOOK_KEYS {
+    if !below_auth(rest) && !below_server_api(rest) && rest != WEBHOOK_KEYS {
         return Ok(None);
     }
+    let Some(project) = api_project(state, label).await? else { return Ok(None) };
+    let preview = match preview {
+        Some(name) => match api_preview(state, project.project_id, name).await? {
+            Some(environment_id) => Some((environment_id, name.to_owned())),
+            None => return Ok(None),
+        },
+        None => None,
+    };
     let uri = match query {
         Some(query) => format!("{rest}?{query}"),
-        None => rest,
+        None => rest.to_owned(),
     };
     let Ok(uri) = uri.parse::<http::Uri>() else { return Ok(None) };
     Ok(ApiHost::new(&state.config, project, preview).map(|api| (api, uri)))

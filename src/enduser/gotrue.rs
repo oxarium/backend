@@ -94,7 +94,6 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/assets/accent/{file}", get(crate::enduser::runtime::accent))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
         .layer(from_fn(error_shape))
-        .layer(from_fn(cors))
 }
 
 // ------------------------------------------------------------------ answers
@@ -314,36 +313,6 @@ fn reply(result: Result<Value, Error>) -> Response {
         Ok(body) => answer(StatusCode::OK, &body),
         Err(err) => err.into_response(),
     }
-}
-
-/// Any origin may call (no cookie is read or set on the API host), with
-/// every method a route here has and any header: what supabase-js sends
-/// today is named for browsers that do not know `*`, and `*` covers an
-/// app's own (`global.headers`) and the next version's. supabase-js reads
-/// the version header of errors. A preflight is good for two hours, so a
-/// page pays for one and not for one per call.
-pub(crate) async fn cors(req: Request, next: Next) -> Response {
-    use http::header::{
-        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-        ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
-    };
-    let preflight = req.method() == http::Method::OPTIONS;
-    let mut response = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
-    let headers = response.headers_mut();
-    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-supabase-api-version"));
-    if preflight {
-        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE"));
-        headers.insert(
-            ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static(
-                "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-retry-count, \
-                 traceparent, tracestate, baggage, *",
-            ),
-        );
-        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
-    }
-    response
 }
 
 // ------------------------------------------------------------------ requests

@@ -17,6 +17,7 @@ use common::stack::{HOST, api_host};
 use data_encoding::BASE64URL_NOPAD;
 use http::{HeaderMap, Method, Request, StatusCode};
 use oxarium_backend::enduser::keys::{KeyKind, Signer};
+use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -184,6 +185,77 @@ async fn a_page_of_any_origin_may_make_every_call() {
     let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "data": {} }))).await;
     assert!(r.status.is_client_error(), "nobody is signed in: {} {}", r.status, r.text);
     assert_eq!(names(&r, "access-control-allow-origin"), ["*"]);
+    site.stack.teardown().await;
+}
+
+/// A page can read whatever its project's address answers, a refusal or a failure of any layer too, also of the server
+/// API: without the header its browser hands over nothing. GoTrue's admin calls are for an app's server; a page is told
+/// nothing of them, whatever they answer.
+#[tokio::test]
+async fn a_page_can_read_every_answer_but_those_of_admin_calls() {
+    let site = site_with(|vars| {
+        vars.insert("AUTH_REQUESTS_PER_SECOND".into(), "200".into());
+    })
+    .await;
+    let (state, host) = (&site.stack.app.state, api_host(&site.a));
+    let signed = site.sign_in(&site.a, "").await;
+    let user = format!("Bearer {}", signed.body["access_token"].as_str().unwrap());
+    let secret = format!("Bearer {}", site.a_secret);
+    let ask = async |host: &str, method: Method, path: &str, authorization: &str, body: Option<Value>| {
+        let page = [("origin", "https://shop.example"), ("apikey", site.a.as_str()), ("authorization", authorization)];
+        let r = site.call(host, method, path, &page, body).await;
+        let open = r.headers.get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_owned());
+        (r.status.as_u16(), open)
+    };
+    let everybody = || Some("*".to_owned());
+    let nobodys = api_host("zzzzzzzzzz");
+    let too_long = json!({ "email": "a".repeat(200_000) });
+    for (what, host, method, path, authorization, body, status) in [
+        ("the server API", &host, Method::GET, "/v1/me", &user, None, 200),
+        ("a secret key at the server API", &host, Method::GET, "/v1/me", &secret, None, 401),
+        ("a secret key at the sign-in", &host, Method::GET, "/auth/v1/user", &secret, None, 401),
+        ("no such project", &nobodys, Method::GET, "/auth/v1/settings", &user, None, 404),
+        ("no such preview", &host, Method::GET, "/preview/nope/auth/v1/settings", &user, None, 404),
+        ("no such call", &host, Method::GET, "/auth/v1/nothing", &user, None, 404),
+        ("no such call of the server API", &host, Method::GET, "/v1/nothing", &user, None, 404),
+        ("a page of the sign-in host", &host, Method::GET, "/signin", &user, None, 404),
+        ("no such method", &host, Method::DELETE, "/auth/v1/token", &user, None, 405),
+        ("too long a body", &host, Method::POST, "/auth/v1/token?grant_type=password", &user, Some(too_long), 413),
+        ("may it call the server API", &host, Method::OPTIONS, "/v1/me/attributes", &user, None, 204),
+        ("may it call nobody", &nobodys, Method::OPTIONS, "/auth/v1/user", &user, None, 204),
+    ] {
+        assert_eq!(ask(host, method, path, authorization, body).await, (status, everybody()), "{what}");
+    }
+    let r = site.call(&host, Method::OPTIONS, "/v1/me/attributes", &[("origin", "https://shop.example")], None).await;
+    assert!(r.headers["access-control-allow-methods"].to_str().unwrap().contains("PATCH"), "{:?}", r.headers);
+
+    let admin = ["/auth/v1/admin/users", "/auth/v1/invite", "/auth/v1/admin", "/preview/pr-7/auth/v1/admin/users"];
+    for path in admin {
+        for method in [Method::OPTIONS, Method::GET, Method::POST] {
+            let (status, open) = ask(&host, method.clone(), path, &secret, None).await;
+            assert!((400..500).contains(&status) && open.is_none(), "{method} {path}: {status} {open:?}");
+        }
+    }
+    let r = site.call(&host, Method::GET, admin[0], &[("authorization", &secret)], None).await;
+    assert_eq!((r.status, r.headers.get("access-control-allow-origin")), (StatusCode::OK, None), "{}", r.text);
+    assert_eq!(ask(HOST, Method::GET, "/auth/v1/settings", &user, None).await, (404, None), "the sign-in host");
+
+    // Every place in flight is taken.
+    let held = (0..IN_FLIGHT_OWNER).map(|_| state.enduser.limits.fly(site.a_id).unwrap()).collect::<Vec<_>>();
+    assert_eq!(ask(&host, Method::GET, "/auth/v1/settings", &user, None).await, (503, everybody()));
+    assert_eq!(ask(&host, Method::GET, admin[0], "", None).await, (503, None));
+    drop(held);
+    // The project's calls of this second are spent. A new one comes every 10 ms.
+    let limiter = state.enduser.limits.api_host.as_ref().unwrap();
+    let mut answers = Vec::new();
+    while !answers.iter().any(|(status, _)| *status == 429) && answers.len() < 50 {
+        while limiter.check(&site.a_id).is_ok() {}
+        answers.push(ask(&host, Method::GET, "/auth/v1/settings", &user, None).await);
+    }
+    assert_eq!(answers.last(), Some(&(429, everybody())));
+    // The platform's database is away: nobody knows whose address it is.
+    state.db.close().await;
+    assert_eq!(ask(&api_host("yyyyyyyyyy"), Method::GET, "/auth/v1/user", &user, None).await, (500, everybody()));
     site.stack.teardown().await;
 }
 
