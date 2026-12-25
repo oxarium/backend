@@ -199,7 +199,9 @@ fn one_row() -> String {
 fn one_scan() -> String {
     let p = "$3::uuid";
     let user = user_of(&identities("i.own"), &account(p, "$4::boolean", WAYS_OF_ARRAYS));
-    get_user(&user, true).replace("          WHERE s.id = $2", &format!("{} WHERE s.id = $2", lateral(p)))
+    let sql = get_user(&user, true);
+    assert_eq!(sql.matches(" WHERE s.id = $2").count(), 1);
+    sql.replace(" WHERE s.id = $2", &format!("{} WHERE s.id = $2", lateral(p)))
 }
 
 /// Columns, no object: the least a statement can do that brings everything.
