@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 75
     env:
       BEFORE: ${{ inputs.before }}
+      # As the control plane starts the service (src/service/data_workload.rs).
+      MIMALLOC_PURGE_DELAY: "0"
       ROUNDS: ${{ inputs.rounds || '3' }}
     services:
       postgres:

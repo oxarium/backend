@@ -46,6 +46,8 @@ pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr]) -> Contain
         ("OXARIUM_DATA_CONTROL_PLANE".to_owned(), control.to_string()),
         ("OXARIUM_DATA_LISTEN".to_owned(), format!("0.0.0.0:{PORT}")),
         ("OXARIUM_DATA_MEMORY_BYTES".to_owned(), MEMORY_BYTES.to_string()),
+        // Its allocator gives memory back at once: after a flood it has room for the next one.
+        ("MIMALLOC_PURGE_DELAY".to_owned(), "0".to_owned()),
     ]);
     ContainerSpec {
         image: image.to_owned(),

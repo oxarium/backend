@@ -28,8 +28,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-/// The process's budget by default.
-pub const BYTES: usize = 24 << 20;
+/// The process's budget by default. The process has 64 MiB; a thousand connections with a request
+/// each take about 25 beside this (tests/attack.rs), and half of it holds the largest answer (8).
+pub const BYTES: usize = 18 << 20;
 /// Answers under this are not charged.
 pub const SMALL: usize = 16 << 10;
 /// Rows are charged each time this much of them has arrived.
