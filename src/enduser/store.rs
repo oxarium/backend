@@ -1530,10 +1530,8 @@ pub async fn redeem_grant(
     if let Some(redeemed) = conn.row(&REDEEM_GRANT, params![code_hash, client, env]).await? {
         return Ok(Ok(Box::new(redeemed)));
     }
-    let revoke =
-        super::ended::family_sql(&format!("(SELECT g.family_id FROM auth_private.grants g WHERE {KNOWN_GRANT})"));
-    let results = conn.run(&[statement(&revoke, params![code_hash, client, env])]).await?;
-    Ok(Err(super::ended::Ended::of(results.first())?))
+    let family = format!("(SELECT g.family_id FROM auth_private.grants g WHERE {KNOWN_GRANT})");
+    Ok(Err(end_family(conn, &family, params![code_hash, client, env]).await?))
 }
 
 // ------------------------------------------------------------------ refresh tokens
@@ -1585,9 +1583,15 @@ static REFRESH_INSERT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-pub async fn create_refresh(conn: &mut Conn, r: &NewRefresh<'_>) -> DbResult<()> {
+/// Stores the first refresh token of a code; `false` when its session has
+/// ended meanwhile.
+pub async fn create_refresh(conn: &mut Conn, r: &NewRefresh<'_>) -> DbResult<bool> {
     let (sql, params) = insert_refresh(r);
-    conn.execute(sql, params).await.map(|_| ())
+    match conn.execute(sql, params).await {
+        // It ended while this statement ran.
+        Err(err) if err.sqlstate() == Some("23503") => Ok(false),
+        stored => Ok(stored? == 1),
+    }
 }
 
 crate::columns! {
@@ -1607,7 +1611,9 @@ crate::columns! {
 /// Opens a transaction and locks the refresh token of `token_hash`, in one
 /// round trip. The caller ends the transaction ([`rotate`], [`revoke_family`]
 /// or [`Conn::commit`]). With `env`, a token of another environment is not
-/// found.
+/// found. Its user and its session come first: the next token needs them
+/// anyway, and whoever ends the session ([`super::ended`]) or moves the
+/// account to another user takes them in this order too.
 pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, env: Option<&str>) -> DbResult<Option<Presented>> {
     let lock = statement(&REFRESH_LOCK, params![token_hash, env]);
     first(conn.run(&[statement("BEGIN", Vec::new()), lock]).await?.pop())
@@ -1618,11 +1624,19 @@ static REFRESH_LOCK: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {presented} FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id {account} \
-          WHERE t.token_hash = decode($1, 'hex') AND ($2::text IS NULL OR t.env = $2::text) FOR UPDATE OF t",
+          WHERE t.token_hash = decode($1, 'hex') AND ($2::text IS NULL OR t.env = $2::text) \
+            FOR KEY SHARE OF u FOR NO KEY UPDATE OF s FOR UPDATE OF t",
         presented = Presented::select(),
         account = account_of("t.project_id"),
     )
 });
+
+/// Ends the family `family` (SQL of its id) and returns its session.
+async fn end_family(conn: &mut Conn, family: &str, params: Vec<Option<String>>) -> DbResult<super::ended::Ended> {
+    let (held, end) = (super::ended::held_sql(&format!("family_id = {family}")), super::ended::family_sql(family));
+    let results = conn.run(&[statement(&held, params.clone()), statement(&end, params)]).await?;
+    super::ended::Ended::of(results.last())
+}
 
 /// Rotates the locked token: the new one is stored, the old one remembers
 /// the sealed answer for the grace period, the session slides, and older
@@ -1703,12 +1717,9 @@ pub async fn revoke(
     client_id: &str,
     env: Option<&str>,
 ) -> DbResult<super::ended::Ended> {
-    let sql = super::ended::family_sql(
-        "(SELECT family_id FROM auth_private.refresh_tokens \
-           WHERE token_hash = decode($1, 'hex') AND client_id = $2 AND ($3::text IS NULL OR env = $3::text))",
-    );
-    let results = conn.run(&[statement(&sql, params![token_hash, client_id, env])]).await?;
-    super::ended::Ended::of(results.first())
+    let family = "(SELECT family_id FROM auth_private.refresh_tokens \
+                    WHERE token_hash = decode($1, 'hex') AND client_id = $2 AND ($3::text IS NULL OR env = $3::text))";
+    end_family(conn, family, params![token_hash, client_id, env]).await
 }
 
 /// The account of an access token (`sub`, session) as `userinfo` shows it,
@@ -1853,7 +1864,7 @@ pub enum Updated {
 pub async fn update_account(
     conn: &mut Conn,
     u: &AccountUpdate<'_>,
-    sign_out: Option<crate::db::pgwire::Statement<'_>>,
+    sign_out: Option<[crate::db::pgwire::Statement<'_>; 2]>,
 ) -> DbResult<Updated> {
     let read = u.read.map(Value::to_string);
     let column = metadata_column(u.preview);
@@ -1884,11 +1895,12 @@ pub async fn update_account(
     );
     let answer = gotrue_user_sql();
     let mut statements = vec![statement(&lock, params![u.project, u.sub, u.session, read])];
-    // The sign-out's place in the run, after the lock and the password.
-    let sign_out_at = (u.hash.is_some() && sign_out.is_some()).then_some(2);
+    // The sign-out's place in the run, after the lock, the password and
+    // its own lock.
+    let sign_out_at = (u.hash.is_some() && sign_out.is_some()).then_some(3);
     if let Some(hash) = u.hash {
         statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
-        statements.extend(sign_out);
+        statements.extend(sign_out.into_iter().flatten());
         let keep = format!("{{{}}}", u.keep.iter().map(Uuid::to_string).collect::<Vec<_>>().join(","));
         statements.push(statement(&waiting, params![u.project, u.sub, u.session, read, keep]));
         statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));

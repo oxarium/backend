@@ -586,7 +586,7 @@ async fn issue(
     let granted = &redeemed.granted;
     let refresh = if has(&granted.scope, "offline_access") {
         let token = new_token()?;
-        store::create_refresh(
+        let stored = store::create_refresh(
             conn,
             &NewRefresh {
                 id: Uuid::now_v7(),
@@ -602,6 +602,9 @@ async fn issue(
             },
         )
         .await?;
+        if !stored {
+            return Err(OAuthError::invalid_grant());
+        }
         Some(token)
     } else {
         None

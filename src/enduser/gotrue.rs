@@ -1651,6 +1651,16 @@ fn sign_out_sql() -> String {
     sign_out_sql_if("true")
 }
 
+/// What stands before any of these sign-outs in its run
+/// ([`crate::enduser::ended::held_sql`]): `$1` the account's id, `$2` the
+/// project, `$3` = `preview` for previews' tokens only.
+pub(crate) fn sign_out_held_sql() -> String {
+    let person = crate::enduser::users::person_of("$2::uuid", "$1::uuid");
+    crate::enduser::ended::held_sql(&format!(
+        "user_id = {person} AND project_id = $2::uuid AND ($3::text IS NULL OR env = $3::text)"
+    ))
+}
+
 /// [`sign_out_sql`] that ends nothing unless `guard` (SQL) holds.
 fn sign_out_sql_if(guard: &str) -> String {
     sign_out_sql_of(guard, "true")
@@ -1706,9 +1716,14 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
             None => (sign_out_sql(), None),
         };
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let results = conn.run(&[statement(&sql, params![user, project, sid, scope, env])]).await?;
+        let results = conn
+            .run(&[
+                statement(&sign_out_held_sql(), params![user, project, env]),
+                statement(&sql, params![user, project, sid, scope, env]),
+            ])
+            .await?;
         drop(conn);
-        Ended::of(results.first())?.tell(&state, ctx.tenant.workspace_id).await;
+        Ended::of(results.last())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())
     };
     match result.await {

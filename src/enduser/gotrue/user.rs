@@ -113,7 +113,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     }
     let column = store::metadata_column(preview);
     let guard = store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", "$6::jsonb", column);
-    let sign_out = super::sign_out_sql_if(&guard);
+    let (held, sign_out) = (super::sign_out_held_sql(), super::sign_out_sql_if(&guard));
     // Another call may change the metadata between the read and the write:
     // then it is read and merged once more.
     for _ in 0..2 {
@@ -124,10 +124,11 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         }
         let read_text = read.as_ref().map(Value::to_string);
         let others = hash.as_ref().map(|_| {
-            statement(
-                &sign_out,
-                crate::params![token.user_id, project, token.session_id, "others", None::<String>, read_text.clone()],
-            )
+            let (sub, session) = (token.user_id, token.session_id);
+            [
+                statement(&held, crate::params![sub, project, None::<&str>]),
+                statement(&sign_out, crate::params![sub, project, session, "others", None::<&str>, read_text.clone()]),
+            ]
         });
         let update = store::AccountUpdate {
             project,
