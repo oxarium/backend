@@ -19,6 +19,7 @@ use axum::body::{Body, Bytes};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use http::HeaderValue;
+use http_body_util::{BodyExt, Limited};
 
 use crate::error::AppError;
 
@@ -62,6 +63,24 @@ pub const UNCOUNTED_MAX: usize = 16 * 1024;
 /// Bodies of routes that allow more than this (proofs, notifications) take
 /// at most half of [`BYTES_MAX`]: they cannot stop everybody else's.
 pub const SMALL_MAX: usize = 64 * 1024;
+
+/// Reads a body whole into one buffer, `max` bytes at most. Never `collect()` for this: hyper hands a body over in the
+/// pieces it arrives in, and each of them keeps the whole buffer it was read into (8 KiB at least), so that a body in
+/// small pieces would hold many times its size until it is whole.
+pub async fn whole<B>(body: B, max: usize) -> Result<Bytes, Box<dyn std::error::Error + Send + Sync>>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut body = Limited::new(body, max);
+    let mut whole = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(piece) = frame?.into_data() {
+            whole.extend_from_slice(&piece);
+        }
+    }
+    Ok(Bytes::from(whole))
+}
 
 /// Whether one address that holds `mine` of a cap may take `cost` more while
 /// `used` of it is in use: up to a quarter of the cap while less than half
@@ -186,6 +205,19 @@ impl Bodies {
         ip: IpAddr,
         deadline: Duration,
     ) -> Result<(Bytes, Option<Held>), Refused> {
+        self.read_beside(0, body, limit, ip, deadline).await
+    }
+
+    /// The same where the request's head is kept until its answer: its `head`
+    /// bytes count as the body's do.
+    pub async fn read_beside(
+        &self,
+        head: usize,
+        body: Body,
+        limit: usize,
+        ip: IpAddr,
+        deadline: Duration,
+    ) -> Result<(Bytes, Option<Held>), Refused> {
         let large = limit > SMALL_MAX;
         let mut stream = body.into_data_stream();
         // What came with the head: a small whole body ends here, uncounted.
@@ -215,11 +247,11 @@ impl Bodies {
                             1 => ready.pop().unwrap_or_default(),
                             _ => Bytes::from(ready.concat()),
                         };
-                        if whole.len() <= UNCOUNTED_MAX {
+                        if head + whole.len() <= UNCOUNTED_MAX {
                             return Ok((whole, None));
                         }
                         let mut held = self.hold(ip, large, false)?;
-                        held.add(whole.len())?;
+                        held.add(head + whole.len())?;
                         return Ok((whole, Some(held)));
                     }
                     Poll::Ready(Some(Err(_))) => return Err(Refused::Broken),
@@ -228,7 +260,7 @@ impl Bodies {
             }
         }
         let mut held = self.hold(ip, large, true)?;
-        held.add(ready.iter().map(Bytes::len).sum())?;
+        held.add(head + ready.iter().map(Bytes::len).sum::<usize>())?;
         let rest = async {
             let mut whole = ready.concat();
             while let Some(chunk) = stream.next().await {
@@ -248,8 +280,61 @@ impl Bodies {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// Pieces of a body: how many of them are held now, and the most there were at once.
+    #[derive(Clone, Default)]
+    pub(crate) struct Pieces {
+        held: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+    }
+
+    struct Piece(Pieces);
+
+    impl AsRef<[u8]> for Piece {
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    impl Drop for Piece {
+        fn drop(&mut self) {
+            self.0.held.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Pieces {
+        /// A body of `count` pieces with one byte each, as a slow sender's arrive: one, then nothing for a moment.
+        pub(crate) fn body(&self, count: usize) -> Body {
+            let pieces = self.clone();
+            Body::from_stream(futures_util::stream::iter(0..count).then(move |_| {
+                let pieces = pieces.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    let now = pieces.held.fetch_add(1, Ordering::Relaxed) + 1;
+                    pieces.most.fetch_max(now, Ordering::Relaxed);
+                    Ok::<_, std::convert::Infallible>(Bytes::from_owner(Piece(pieces)))
+                }
+            }))
+        }
+
+        pub(crate) fn most(&self) -> usize {
+            self.most.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn no_piece_of_a_body_is_kept() {
+        let pieces = Pieces::default();
+        let read = whole(pieces.body(3_000), 3_000).await;
+        assert_eq!((read.ok().map(|bytes| bytes.len()), pieces.most()), (Some(3_000), 1));
+        assert!(whole(pieces.body(3_001), 3_000).await.is_err(), "one byte more than allowed");
+        let read = Bodies::default().read(pieces.body(3_000), 3_000, ip(90), DEADLINE).await;
+        assert_eq!((read.ok().map(|(bytes, _)| bytes.len()), pieces.most()), (Some(3_000), 1));
+    }
 
     fn ip(last: u8) -> IpAddr {
         IpAddr::from([198, 51, 100, last])
@@ -333,6 +418,26 @@ mod tests {
         assert!(large.len() * 3 * 1024 * 1024 <= BYTES_MAX / 2, "large bodies take at most half");
         let mut small = bodies.hold(ip(70), false, true).ok();
         assert_eq!(small.as_mut().map(|p| p.add(SMALL_MAX)), Some(Ok(())), "and leave the rest to the others");
+    }
+
+    #[tokio::test]
+    async fn a_large_head_counts_with_its_body() {
+        let bodies = Bodies::default();
+        let head = 30 * 1024;
+        let whole = bodies.read_beside(head, Body::from("whole"), 64, ip(50), DEADLINE).await;
+        assert_eq!((whole.is_ok(), bodies.arriving()), (true, (0, head + 5)));
+        drop(whole);
+        let slow = Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let reading = {
+            let bodies = bodies.clone();
+            tokio::spawn(async move { bodies.read_beside(head, slow, 64, ip(50), Duration::from_millis(200)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bodies.arriving(), (1, head));
+        assert!(matches!(reading.await, Ok(Err(Refused::Timeout))));
+        let small = bodies.read_beside(1_024, Body::from("whole"), 64, ip(50), DEADLINE).await;
+        assert!(matches!(small, Ok((_, None))));
+        assert_eq!(bodies.arriving(), (0, 0));
     }
 
     #[tokio::test]
