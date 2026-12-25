@@ -249,6 +249,24 @@ impl Site {
         b
     }
 
+    /// Confirms on the account page with a code mailed to the person's own address.
+    async fn confirmed_by_mail(&self, b: &mut Browser, csrf: &str, email: &str) {
+        let r = self.post_form(Some(b), "/account/reauth/code", &[("csrf", csrf)], None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let code = self.code_to(email).expect("a code to the current address");
+        let form = [("csrf", csrf), ("code_id", &r.field("code_id")), ("code", &code)];
+        let r = self.post_form(Some(b), "/account/reauth/verify", &form, None).await;
+        assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, "/account".to_owned()), "{}", r.text);
+    }
+
+    /// Lets the minute between two mails to one address pass.
+    async fn a_minute_later(&self) {
+        sqlx::query("UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'")
+            .execute(&mut self.stack.admin().await)
+            .await
+            .unwrap();
+    }
+
     fn mails(&self) -> usize {
         self.stack.app.state.mailer.captured().len()
     }
@@ -1497,6 +1515,81 @@ async fn admins_list_ban_revoke_export_and_erase_users() {
     site.stack.teardown().await;
 }
 
+/// A password does not move the person to another address: the form wants a code mailed to the current one as the
+/// session's newest confirmation, and a sign-in with such a code is one.
+#[tokio::test]
+async fn the_address_changes_only_after_a_code_to_the_current_one() {
+    let site = Site::open().await;
+    site.signed_up("198.51.100.70:5000", "mira@example.test").await;
+    let mut b = site.password_session("198.51.100.71:5000", "mira@example.test", PASSWORD).await;
+    let page = site.get(&mut b, "/account").await;
+    let csrf = page.field("csrf");
+    let refused = async |b: &mut Browser| {
+        let mails = site.mails();
+        let form = [("csrf", csrf.as_str()), ("email", "other@example.test")];
+        let r = site.post_form(Some(b), "/account/email", &form, None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+        assert_eq!(site.mails(), mails, "no code to the new address");
+        let page = site.get(b, "/account").await;
+        assert!(!page.text.contains("action=\"/account/email\""), "{}", page.text);
+        assert!(page.text.contains("action=\"/account/reauth/code\""), "the way to it: {}", page.text);
+        assert!(page.text.contains("action=\"/account/password\""), "the rest is open: {}", page.text);
+    };
+    refused(&mut b).await;
+    let password = async |b: &mut Browser| {
+        let r = site.post_form(Some(b), "/account/reauth", &[("csrf", &csrf), ("password", PASSWORD)], None).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    };
+    password(&mut b).await;
+    refused(&mut b).await;
+
+    // A second code within the minute is not mailed, and the page says so.
+    site.a_minute_later().await;
+    let r = site.post_form(Some(&mut b), "/account/reauth/code", &[("csrf", &csrf)], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("mira@example.test"), "where the code went: {}", r.text);
+    let mails = site.mails();
+    let r = site.post_form(Some(&mut b), "/account/reauth/code", &[("csrf", &csrf)], None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    assert_eq!(site.mails(), mails);
+    refused(&mut b).await;
+
+    // Confirmed by mail the form is there, until the password confirms anew.
+    site.a_minute_later().await;
+    site.confirmed_by_mail(&mut b, &csrf, "mira@example.test").await;
+    assert!(site.get(&mut b, "/account").await.text.contains("action=\"/account/email\""));
+    password(&mut b).await;
+    refused(&mut b).await;
+    site.a_minute_later().await;
+    site.confirmed_by_mail(&mut b, &csrf, "mira@example.test").await;
+    let form = [("csrf", csrf.as_str()), ("email", "mira.new@example.test")];
+    let r = site.post_form(Some(&mut b), "/account/email", &form, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let code = site.code_to("mira.new@example.test").expect("a code to the new address");
+    let form = [("csrf", csrf.as_str()), ("code_id", &r.field("code_id")), ("code", &code)];
+    let r = site.post_form(Some(&mut b), "/account/email/verify", &form, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+
+    // Signed in with a mailed code: nothing to confirm again, for ten minutes.
+    site.a_minute_later().await;
+    let mut c = Browser::new("198.51.100.72:5000");
+    let page = site.start(&mut c).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    let form = [("csrf", csrf.as_str()), ("flow", &flow), ("intent", "signin"), ("email", "mira.new@example.test")];
+    let sent = site.post_form(Some(&mut c), "/signin/email", &form, None).await;
+    let code = site.code_to("mira.new@example.test").expect("a sign-in code");
+    let form = [("csrf", csrf.as_str()), ("flow", &flow), ("code_id", &sent.field("code_id")), ("code", &code)];
+    let r = site.post_form(Some(&mut c), "/signin/code", &form, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(site.get(&mut c, "/account").await.text.contains("action=\"/account/email\""));
+    sqlx::query("UPDATE auth_private.sessions SET auth_time = now() - interval '11 minutes'")
+        .execute(&mut site.stack.admin().await)
+        .await
+        .unwrap();
+    assert!(!site.get(&mut c, "/account").await.text.contains("action=\"/account/email\""));
+    site.stack.teardown().await;
+}
+
 #[tokio::test]
 async fn the_account_page_changes_email_password_sessions_and_deletes() {
     let site = Site::open().await;
@@ -1523,8 +1616,10 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
-    // Email change: a code to the new address; a taken address looks the
-    // same and gets nothing.
+    // Email change: a code to the current address, then one to the new; a
+    // taken address looks the same and gets nothing.
+    site.a_minute_later().await;
+    site.confirmed_by_mail(&mut b, &csrf, "lia@example.test").await;
     let mails = site.mails();
     let r =
         site.post_form(Some(&mut b), "/account/email", &[("csrf", &csrf), ("email", "made@example.test")], None).await;
