@@ -1636,7 +1636,7 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
     assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, "/signin".to_owned()));
     let page = site.get(&mut b, "/account").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text);
-    assert!(page.text.contains("lia@example.test") && page.text.contains("this browser"), "{}", page.text);
+    assert!(page.text.contains("lia@example.test") && page.text.contains("This browser"), "{}", page.text);
     assert!(page.text.contains("ReIntrview"), "the connected project");
     let csrf = page.field("csrf");
 

@@ -2679,7 +2679,7 @@ async fn a_person_manages_their_own_second_step() {
     assert_eq!(mail.subject, "An authenticator app was added to your Acme account");
     assert!(mail.text.contains(&format!("https://{HOST}/account")), "{}", mail.text);
     browser.follow("/account").await;
-    for shown in ["phone, added", "Recovery codes left: 10"] {
+    for shown in ["<strong>phone</strong><span>added ", "Recovery codes left: 10"] {
         assert!(browser.page.text.contains(shown), "{shown}: {}", browser.page.text);
     }
 
