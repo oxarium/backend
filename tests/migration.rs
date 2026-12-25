@@ -2166,8 +2166,8 @@ async fn whoever_is_signed_in_at_the_source_stays_signed_in() {
 }
 
 /// The source goes on between two runs of the last step, and the second one brings what its browsers have then. Whoever
-/// changed something here in between gets nothing that was open before. An account that is used here stays as it is,
-/// and whoever signed out here stays signed out.
+/// changed something here in between gets nothing that was open before. A session that is used here stays as it is, its
+/// user's others are brought up to date, and whoever signed out here stays signed out.
 #[tokio::test]
 async fn a_second_run_brings_the_sessions_as_they_are_now() {
     let w = World::start().await;
@@ -2210,7 +2210,8 @@ async fn a_second_run_brings_the_sessions_as_they_are_now() {
     let first = w.stack.meanwhile(&password, w.import_sessions(id, &source, Limits::default())).await;
     assert_eq!((&first["users"], &first["written"]), (&json!(3), &json!(7)), "{first}");
 
-    // There: one browser gets a new token, another signs out. Here: old comes, and the nameless one signs out.
+    // There: two browsers get a new token, one signs out, and two are new. Here: old comes with one of theirs, and the
+    // nameless one signs out.
     let here = w.api_refresh("eeeeeeee2222").await.unwrap();
     let leaves = w.api_refresh("ffffffff2222").await.unwrap();
     let access = leaves["access_token"].as_str().unwrap();
@@ -2220,16 +2221,26 @@ async fn a_second_run_brings_the_sessions_as_they_are_now() {
         "UPDATE auth.refresh_tokens SET revoked = true WHERE token = 'aaaaaaaa2222'; \
          INSERT INTO auth.refresh_tokens (token, user_id, session_id, revoked, parent) \
          VALUES ('aaaaaaaa3333', '{ada}', '{phone}', false, 'aaaaaaaa2222'); \
-         DELETE FROM auth.sessions WHERE id = '{laptop}'"
+         DELETE FROM auth.sessions WHERE id = '{laptop}'; \
+         INSERT INTO auth.refresh_tokens (token, user_id, session_id, revoked, parent) \
+         SELECT 'eeeeeeee5555', user_id, session_id, false, token \
+           FROM auth.refresh_tokens WHERE token = 'eeeeeeee3333'; \
+         UPDATE auth.refresh_tokens SET revoked = true WHERE token = 'eeeeeeee3333';"
     );
-    at_source(&source, &goes_on).await;
+    let new = [
+        session_there(Uuid::now_v7(), old, &used(0), &["gggggggg2222"]),
+        session_there(Uuid::now_v7(), nameless, &used(0), &["ffffffff4444"]),
+    ];
+    at_source(&source, &(goes_on + &new.concat())).await;
     let second = w.import_sessions(id, &source, Limits::default()).await;
-    assert_eq!((&second["users"], &second["written"]), (&json!(1), &json!(1)), "{second}");
-    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.sessions").await, 4);
-    for token in ["aaaaaaaa3333", "eeeeeeee3333", "eeeeeeee4444", here["refresh_token"].as_str().unwrap()] {
+    assert_eq!((&second["users"], &second["written"]), (&json!(2), &json!(5)), "{second}");
+    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.sessions").await, 5);
+    let ours = here["refresh_token"].as_str().unwrap();
+    for token in ["aaaaaaaa3333", "eeeeeeee5555", "eeeeeeee4444", "gggggggg2222", ours] {
         assert!(w.api_refresh(token).await.is_ok(), "{token}");
     }
-    for token in ["bbbbbbbb2222", "cccccccc2222", "dddddddd2222", "ffffffff2222", "ffffffff3333"] {
+    let refused = ["bbbbbbbb2222", "cccccccc2222", "dddddddd2222", "ffffffff2222", "ffffffff3333", "ffffffff4444"];
+    for token in refused {
         assert_eq!(w.api_refresh(token).await.unwrap_err(), "refresh_token_not_found", "{token}");
     }
 
@@ -2237,7 +2248,7 @@ async fn a_second_run_brings_the_sessions_as_they_are_now() {
     let (blog, _) = app.create_project(owner, ws, "blog").await;
     let id = begin(blog).await;
     let few = w.import_sessions(id, &source, Limits { each: 2, all: 3 }).await;
-    assert_eq!(few, json!({ "wanted": true, "users": 2, "written": 3, "left": { "too_many": 5 } }));
+    assert_eq!(few, json!({ "wanted": true, "users": 3, "written": 3, "left": { "too_many": 7 } }));
     let newest = format!(
         "SELECT count(*) FROM auth_private.sessions \
           WHERE project_id = '{blog}' AND last_seen_at > now() - interval '4 days' AND id <> '{phone}'"
@@ -2247,7 +2258,7 @@ async fn a_second_run_brings_the_sessions_as_they_are_now() {
     at_source(&source, &many_there(30, 201)).await;
     w.import_users(id, &source).await;
     let all = w.import_sessions(id, &source, Limits::default()).await;
-    assert_eq!(all, json!({ "wanted": true, "users": 35, "written": 6008, "left": { "too_many": 30 } }));
+    assert_eq!(all, json!({ "wanted": true, "users": 35, "written": 6010, "left": { "too_many": 30 } }));
 
     // One that is asked to leave them behind ends what the others brought, but for the session that somebody uses.
     let used = format!(
@@ -2262,7 +2273,7 @@ async fn a_second_run_brings_the_sessions_as_they_are_now() {
     assert_eq!(none, json!({ "wanted": false, "users": 0, "written": 0, "left": {} }));
     let of_blog = format!("SELECT count(*) FROM auth_private.sessions WHERE project_id = '{blog}'");
     assert_eq!(w.ws_scalar(&of_blog).await, 1);
-    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.sessions").await, 5);
+    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.sessions").await, 6);
 
     drop_source(&source).await;
     w.cleanup().await;

@@ -347,7 +347,8 @@ fn array(ids: impl Iterator<Item = Uuid>) -> String {
 struct NewSession {
     holder: Uuid,
     id: Uuid,
-    /// Its id where another project of the workspace has the source's: a source may be imported into two.
+    /// Its id where another project of the workspace has the source's: a source may be imported into two. The same one
+    /// each time.
     other_id: Uuid,
     started: Option<String>,
     seen: Option<String>,
@@ -368,7 +369,7 @@ impl NewSession {
         Ok(Self {
             holder,
             id: session.id,
-            other_id: Uuid::now_v7(),
+            other_id: openers.macs.moved_session(openers.project, session.id),
             started: session.started,
             seen: session.seen,
             not_after: session.not_after,
@@ -379,129 +380,220 @@ impl NewSession {
     }
 }
 
-/// The next accounts ([`Owner`]) after the holder `$2` that this import wrote in the project `$1` and that nobody
-/// changed here since, but for banned ones.
+/// The next accounts ([`Owner`]) after the holder `$2` that the import wrote in the project `$1`, but for banned ones.
 fn owners_sql() -> String {
+    let who = format!(
+        "c.made_by = '{BY}' AND c.user_id > $2::uuid AND coalesce(c.banned_until <= now(), true) \
+         ORDER BY c.user_id LIMIT {BATCH}"
+    );
+    owners(&who)
+}
+
+/// SQL: the accounts of the project `$1` that `who` says.
+fn owners(who: &str) -> String {
     format!(
         "SELECT jsonb_build_object('id', coalesce(c.subject, c.user_id), 'holder', c.user_id, \
                                    'step', EXISTS (SELECT 1 FROM auth_private.factors f \
                                                     WHERE f.user_id = c.user_id AND f.project_id = c.project_id \
                                                       AND f.verified_at IS NOT NULL)) \
-           FROM auth.consents c JOIN auth.users h ON h.id = c.user_id \
-          WHERE {UNCHANGED} AND coalesce(c.banned_until <= now(), true) ORDER BY c.user_id LIMIT {BATCH}"
+           FROM auth.consents c WHERE c.project_id = $1::uuid AND {who}"
     )
 }
 
-/// Holds the accounts `$2` of the project `$1` until the transaction ends. The statements after it see who changed one
+/// Holds the accounts `$2` of the project `$1` until the transaction ends. The statement after it sees who changed one
 /// before: that ended its sessions, also those that are not here yet.
 const HOLD: &str = "SELECT 1 FROM auth.consents c JOIN auth.users h ON h.id = c.user_id \
      WHERE c.project_id = $1::uuid AND c.user_id = ANY ($2::uuid[]) ORDER BY h.id FOR NO KEY UPDATE OF h, c";
 
-/// Takes back what an earlier run of this step wrote for the accounts `$2` of the project `$1`: a session may have
-/// ended at the source since, and most have another token there by now. An account keeps what it has when somebody used
-/// one of its sessions here, or ended one, or is about to; with `all` it keeps only the used ones.
-fn take_back_sql(all: bool) -> String {
-    let whole = "AND m.sessions = (SELECT count(*) FROM unused u WHERE u.user_id = m.user_id)";
-    let whole = if all { "" } else { whole };
-    format!(
-        "WITH unused AS MATERIALIZED ( \
-           SELECT s.id, s.user_id \
-             FROM auth_private.sessions s JOIN auth_private.refresh_tokens t ON t.session_id = s.id \
-            WHERE s.project_id = $1::uuid AND s.user_id = ANY ($2::uuid[]) \
-              AND t.moved IS NOT NULL AND t.rotated_at IS NULL \
-              FOR UPDATE OF s, t SKIP LOCKED), \
-         noted AS (DELETE FROM auth_private.moved_accounts m \
-                    WHERE m.project_id = $1::uuid AND m.user_id = ANY ($2::uuid[]) {whole} RETURNING m.user_id) \
-         DELETE FROM auth_private.sessions s USING unused u, noted n WHERE s.id = u.id AND u.user_id = n.user_id"
-    )
-}
-
-/// Writes the sessions `$3` ([`NewSession`]) of accounts ([`HOLD`]) that the import `$2` wrote in the project `$1`,
-/// whose client is `$4`, with the scopes `$5`. An account that has sessions of an earlier run ([`take_back_sql`]) gets
-/// no other, and neither does one whose password the project's key has set.
+/// Makes the sessions that came along for the accounts `$6` ([`HOLD`]) of the project `$1` what the source says of them
+/// now, `$3` ([`NewSession`]): one that nobody has used here gets the token that its browser has by now, or ends if it
+/// ended there, and at most `$7` new ones are opened, for the client `$4` with the scopes `$5`. One that somebody has
+/// used here is this project's own and stays as it is.
+///
+/// No session is opened for whoever was signed out here since. `moved_accounts` has how many came along for an account:
+/// where one is missing among those that are here, somebody ended it, or is about to use it. Nor for an account that
+/// changed here ([`UNCHANGED`], `$2` is the import), is banned, or got a password from the project's key.
 fn write_sql() -> String {
     let days = SSO_MAX_AGE / 86_400;
     let date = |sql: &str| format!("least(greatest({sql}, 'epoch'::timestamptz), now())");
     format!(
-        "WITH new AS MATERIALIZED ( \
-           SELECT n.*, CASE WHEN x.id IS NULL THEN n.id ELSE n.other_id END AS session_id, \
+        "WITH told AS MATERIALIZED ( \
+           SELECT n.*, {began} AS began, {used} AS used, \
                   least(now() + interval '{days} days', n.not_after) AS expires_at \
              FROM jsonb_to_recordset($3::jsonb) AS n( \
                     holder uuid, id uuid, other_id uuid, started timestamptz, seen timestamptz, not_after timestamptz, \
-                    ip text, user_agent text, token_id uuid, mac text, parent text, kept jsonb) \
-             JOIN auth.users h ON h.id = n.holder JOIN auth.consents c ON c.user_id = h.id \
-             LEFT JOIN auth_private.sessions x ON x.id = n.id \
-            WHERE {UNCHANGED} AND coalesce(c.banned_until <= now(), true) \
+                    ip text, user_agent text, token_id uuid, mac text, parent text, kept jsonb)), \
+         here AS MATERIALIZED ( \
+           SELECT s.id, s.user_id, t.id AS token_id, t.token_hash, t.rotated_at IS NULL AS unused \
+             FROM auth_private.sessions s JOIN auth_private.refresh_tokens t ON t.session_id = s.id \
+            WHERE s.project_id = $1::uuid AND s.user_id = ANY ($6::uuid[]) AND t.moved IS NOT NULL \
+              FOR UPDATE OF s, t SKIP LOCKED), \
+         known AS MATERIALIZED ( \
+           SELECT h.*, n.token_id AS told FROM here h \
+             JOIN told n ON n.holder = h.user_id AND h.id IN (n.id, n.other_id)), \
+         renewed AS ( \
+           UPDATE auth_private.refresh_tokens t \
+              SET id = n.token_id, family_id = n.token_id, token_hash = decode(n.mac, 'hex'), \
+                  parent_hash = decode(n.parent, 'hex'), moved = n.kept, expires_at = n.expires_at \
+             FROM known k JOIN told n ON n.token_id = k.told \
+            WHERE t.id = k.token_id AND k.unused AND k.token_hash <> decode(n.mac, 'hex') \
+           RETURNING t.session_id, n.used, n.not_after, n.expires_at, n.ip, n.user_agent), \
+         slid AS ( \
+           UPDATE auth_private.sessions s \
+              SET last_seen_at = r.used, not_after = r.not_after, expires_at = r.expires_at, \
+                  ip = left(r.ip, 45), user_agent = left(r.user_agent, 300) \
+             FROM renewed r WHERE s.id = r.session_id), \
+         gone AS ( \
+           DELETE FROM auth_private.sessions s USING here h \
+            WHERE s.id = h.id AND h.unused AND NOT EXISTS (SELECT 1 FROM known k WHERE k.id = h.id) \
+           RETURNING s.user_id), \
+         may AS MATERIALIZED ( \
+           SELECT h.id FROM auth.users h JOIN auth.consents c ON c.user_id = h.id \
+            WHERE h.id = ANY ($6::uuid[]) AND {UNCHANGED} AND coalesce(c.banned_until <= now(), true) \
               AND NOT EXISTS (SELECT 1 FROM auth_private.project_passwords p \
                                WHERE p.project_id = c.project_id AND p.user_id = c.user_id \
                                  AND p.set_by IS DISTINCT FROM '{BY}') \
-              AND NOT EXISTS (SELECT 1 FROM auth_private.moved_accounts m \
-                               WHERE m.user_id = c.user_id AND m.project_id = c.project_id) \
-              AND x.project_id IS DISTINCT FROM $1::uuid \
-              AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t WHERE t.token_hash = decode(n.mac, 'hex'))), \
+              AND (SELECT count(*) FROM here l WHERE l.user_id = c.user_id) = coalesce( \
+                    (SELECT m.sessions FROM auth_private.moved_accounts m \
+                      WHERE m.user_id = c.user_id AND m.project_id = c.project_id), 0)), \
+         new AS MATERIALIZED ( \
+           SELECT n.*, CASE WHEN x.id IS NULL THEN n.id ELSE n.other_id END AS session_id \
+             FROM told n JOIN may ON may.id = n.holder LEFT JOIN auth_private.sessions x ON x.id = n.id \
+            WHERE x.project_id IS DISTINCT FROM $1::uuid \
+              AND NOT EXISTS (SELECT 1 FROM auth_private.sessions y WHERE y.id = n.other_id) \
+              AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t WHERE t.token_hash = decode(n.mac, 'hex')) \
+            LIMIT $7::bigint), \
          opened AS ( \
            INSERT INTO auth_private.sessions (id, user_id, project_id, token_hash, amr, auth_time, created_at, \
                                               last_seen_at, not_after, expires_at, ip, user_agent) \
            SELECT n.session_id, n.holder, $1::uuid, \
                   sha256(uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid())), '{{{BY}}}', \
-                  {started}, {started}, {seen}, n.not_after, n.expires_at, left(n.ip, 45), left(n.user_agent, 300) \
+                  n.began, n.began, n.used, n.not_after, n.expires_at, left(n.ip, 45), left(n.user_agent, 300) \
              FROM new n), \
          tokens AS ( \
            INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, parent_hash, moved, user_id, \
                                                     session_id, client_id, project_id, scope, env, expires_at) \
            SELECT n.token_id, n.token_id, decode(n.mac, 'hex'), decode(n.parent, 'hex'), n.kept, n.holder, \
                   n.session_id, $4, $1::uuid, $5, 'production', n.expires_at FROM new n), \
-         noted AS (INSERT INTO auth_private.moved_accounts (user_id, project_id, sessions) \
-                   SELECT n.holder, $1::uuid, count(*) FROM new n GROUP BY n.holder) \
-         SELECT jsonb_build_object('users', count(DISTINCT n.holder), 'written', count(*)) FROM new n",
-        started = date("n.started"),
-        seen = date("greatest(n.seen, n.started)"),
+         noted AS ( \
+           INSERT INTO auth_private.moved_accounts AS m (user_id, project_id, sessions) \
+           SELECT x.user_id, $1::uuid, sum(x.n) \
+             FROM (SELECT holder AS user_id, 1 AS n FROM new UNION ALL SELECT user_id, -1 FROM gone) x \
+            GROUP BY x.user_id \
+           ON CONFLICT (user_id, project_id) DO UPDATE SET sessions = m.sessions + excluded.sessions) \
+         SELECT jsonb_build_object( \
+                  'users', count(DISTINCT x.user_id), 'sessions', count(*), 'opened', count(*) FILTER (WHERE x.new), \
+                  'renewed', (SELECT count(*) FROM renewed)) \
+           FROM (SELECT user_id, false AS new FROM known UNION ALL SELECT holder, true FROM new) x",
+        began = date("n.started"),
+        used = date("greatest(n.seen, n.started)"),
     )
 }
 
-/// What [`write_sql`] wrote.
-#[derive(Default, Deserialize)]
-struct Written {
-    users: u64,
-    written: u64,
+/// What [`write_sql`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Written {
+    /// Whose sessions are here of those that the source told, and how many.
+    pub users: u64,
+    pub sessions: u64,
+    /// Of these the new ones, and those that got another token.
+    pub opened: u64,
+    pub renewed: u64,
 }
+
+/// Writes the sessions of one import.
+struct Writer<'a> {
+    target: Target<'a>,
+    macs: Macs,
+    /// The project's client, for which they are.
+    client: String,
+    sql: String,
+    /// How many may still be opened.
+    room: u64,
+    done: Written,
+}
+
+impl<'a> Writer<'a> {
+    async fn new(state: &'a AppState, row: &'a ImportRow, room: u64) -> Result<Self, JobError> {
+        let project = repo::projects::get(&state.db, row.project_id)
+            .await?
+            .ok_or_else(|| JobError::internal("the import's project vanished"))?;
+        let macs = Macs::new(flow::runtime_key(state).await?, row.workspace_id);
+        let target = Target { state, row };
+        Ok(Self { target, macs, client: project.project_ref, sql: write_sql(), room, done: Written::default() })
+    }
+
+    /// The accounts of the project that `sql` finds by `find`.
+    async fn owners(&self, sql: &str, find: String) -> Result<Vec<Owner>, JobError> {
+        decoded(&self.target.run(&[statement(sql, params![self.target.row.project_id, find])]).await?)
+    }
+
+    /// Whether an import noted sessions that came along ([`forget`]).
+    async fn noted(&self) -> Result<bool, JobError> {
+        let sql = "SELECT to_jsonb(EXISTS (SELECT 1 FROM auth_private.moved_accounts WHERE project_id = $1::uuid))";
+        let noted: Vec<bool> =
+            decoded(&self.target.run(&[statement(sql, params![self.target.row.project_id])]).await?)?;
+        Ok(noted.contains(&true))
+    }
+
+    /// Writes what the source says of the accounts `holders`: they have the sessions `coming` there, and no others.
+    async fn write(&mut self, holders: Vec<Uuid>, coming: Vec<Coming>) -> Result<(), JobError> {
+        let began = Instant::now();
+        let row = self.target.row;
+        let openers = Openers {
+            keyring: &self.target.state.keyring,
+            macs: &self.macs,
+            workspace_id: row.workspace_id,
+            project: row.project_id,
+        };
+        let told: Result<Vec<_>, _> = coming.into_iter().map(|coming| NewSession::new(&openers, coming)).collect();
+        let told = serde_json::to_string(&told?).map_err(JobError::internal)?;
+        let holders = array(holders.into_iter());
+        let room = self.room.to_string();
+        let batch = [
+            statement(LOCK, params![row.project_id]),
+            statement(HOLD, params![row.project_id, holders]),
+            statement(&self.sql, params![row.project_id, row.id, told, self.client, gotrue::SCOPE, holders, room]),
+        ];
+        for written in decoded::<Written>(&self.target.run(&batch).await?)? {
+            self.room = self.room.saturating_sub(written.opened);
+            self.done.users += written.users;
+            self.done.sessions += written.sessions;
+            self.done.opened += written.opened;
+            self.done.renewed += written.renewed;
+        }
+        rest(began).await;
+        Ok(())
+    }
+}
+
+/// Whether the job that brings or ends sessions may go on.
+type Alive<'a> = &'a (dyn Fn() -> Result<(), JobError> + Sync);
 
 /// Leaves the sessions behind, as the cutover was asked to. Those that an earlier run of it brought end, but for the
 /// ones that somebody uses.
-pub async fn leave(
-    state: &AppState,
-    row: &ImportRow,
-    alive: &(dyn Fn() -> Result<(), JobError> + Sync),
-) -> Result<Value, JobError> {
-    let target = Target { state, row };
-    if target.database().await?.is_some() {
+pub async fn leave(state: &AppState, row: &ImportRow, alive: Alive<'_>) -> Result<Value, JobError> {
+    let mut writer = Writer::new(state, row, 0).await?;
+    if writer.target.database().await?.is_some() {
         let next = format!(
-            "SELECT to_jsonb(user_id) FROM auth_private.moved_accounts WHERE project_id = $1::uuid \
-              ORDER BY user_id LIMIT {BATCH}"
+            "SELECT to_jsonb(user_id) FROM auth_private.moved_accounts \
+              WHERE project_id = $1::uuid AND user_id > $2::uuid ORDER BY user_id LIMIT {BATCH}"
         );
-        let take_back = take_back_sql(true);
+        let mut after = Uuid::nil();
         loop {
             alive()?;
-            let noted: Vec<Uuid> = decoded(&target.run(&[statement(&next, params![row.project_id])]).await?)?;
-            if noted.is_empty() {
-                break;
-            }
-            let began = Instant::now();
-            let accounts = params![row.project_id, array(noted.into_iter())];
-            let batch = [
-                statement(LOCK, params![row.project_id]),
-                statement(HOLD, accounts.clone()),
-                statement(&take_back, accounts),
-            ];
-            target.run(&batch).await?;
-            rest(began).await;
+            let page = writer.target.run(&[statement(&next, params![row.project_id, after])]).await?;
+            let noted: Vec<Uuid> = decoded(&page)?;
+            let Some(last) = noted.last() else { break };
+            after = *last;
+            writer.write(noted, Vec::new()).await?;
         }
     }
     Ok(json!({ "wanted": false, "users": 0, "written": 0, "left": {} }))
 }
 
-/// Forgets which accounts got sessions: the step is through, and nothing repeats it. Without a Workspace DB that
-/// answers, `store::purge_expired` does it.
+/// Forgets which accounts got sessions: nothing brings another one after this. Without a Workspace DB that answers,
+/// `store::purge_expired` does it.
 pub async fn forget(state: &AppState, row: &ImportRow) {
     let sql = "DELETE FROM auth_private.moved_accounts WHERE project_id = $1::uuid";
     let target = Target { state, row };
@@ -516,29 +608,19 @@ pub async fn forget(state: &AppState, row: &ImportRow) {
     }
 }
 
-/// Brings the sessions of the accounts that this import wrote: the cutover's last step. `alive`: the job's lease still
-/// is.
+/// Brings the sessions of the accounts that this import wrote: the cutover's last step.
 pub async fn import(
     state: &AppState,
     row: &ImportRow,
     source: &Source,
     limits: Limits,
-    alive: &(dyn Fn() -> Result<(), JobError> + Sync),
+    alive: Alive<'_>,
 ) -> Result<Value, JobError> {
-    let target = Target { state, row };
-    let project = repo::projects::get(&state.db, row.project_id)
-        .await?
-        .ok_or_else(|| JobError::internal("the import's project vanished"))?;
-    let macs = Macs::new(flow::runtime_key(state).await?, row.workspace_id);
-    let openers =
-        Openers { keyring: &state.keyring, macs: &macs, workspace_id: row.workspace_id, project: row.project_id };
-    let mut done = Written::default();
+    let mut writer = Writer::new(state, row, limits.all as u64).await?;
     let mut left = Value::Object(serde_json::Map::new());
     // Without a Workspace DB there is no account either.
-    if target.database().await?.is_some() {
-        let (take_back, write, next) = (take_back_sql(false), write_sql(), owners_sql());
-        let sql = "SELECT to_jsonb(EXISTS (SELECT 1 FROM auth_private.moved_accounts WHERE project_id = $1::uuid))";
-        let again: Vec<bool> = decoded(&target.run(&[statement(sql, params![row.project_id])]).await?)?;
+    if writer.target.database().await?.is_some() {
+        let (next, again) = (owners_sql(), writer.noted().await?);
         let mut src = source::connect(state, source).await?;
         source::newest(&mut src).await.map_err(|e| source::query_error(&e))?;
         let columns = Columns::read(&mut src).await?;
@@ -546,38 +628,22 @@ pub async fn import(
         // Every id that this import made is later than its own.
         let mut after = row.id;
         loop {
-            let page = target.run(&[statement(&next, params![row.project_id, after])]).await?;
-            let mut owners: Vec<Owner> = decoded(&page)?;
+            let mut owners = writer.owners(&next, after.to_string()).await?;
             let Some(last) = owners.last() else { break };
             after = last.holder;
             while !owners.is_empty() {
                 alive()?;
                 let Answer { holders, coming } = reader.next(&mut src, &mut owners).await?;
-                if coming.is_empty() && again == [false] {
-                    continue;
+                if again || !coming.is_empty() {
+                    writer.write(holders, coming).await?;
                 }
-                let began = Instant::now();
-                let new: Result<Vec<_>, _> = coming.into_iter().map(|c| NewSession::new(&openers, c)).collect();
-                let new = serde_json::to_string(&new?).map_err(JobError::internal)?;
-                let accounts = params![row.project_id, array(holders.into_iter())];
-                let batch = [
-                    statement(LOCK, params![row.project_id]),
-                    statement(HOLD, accounts.clone()),
-                    statement(&take_back, accounts),
-                    statement(&write, params![row.project_id, row.id, new, project.project_ref, gotrue::SCOPE]),
-                ];
-                for written in decoded::<Written>(&target.run(&batch).await?)? {
-                    done.users += written.users;
-                    done.written += written.written;
-                }
-                rest(began).await;
             }
         }
         catalog::finish(&mut src).await;
         src.close().await;
         left = json!(reader.report.left);
     }
-    Ok(json!({ "wanted": true, "users": done.users, "written": done.written, "left": left }))
+    Ok(json!({ "wanted": true, "users": writer.done.users, "written": writer.done.sessions, "left": left }))
 }
 
 #[cfg(test)]

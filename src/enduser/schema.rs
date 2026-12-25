@@ -918,10 +918,10 @@ pub const FACTORS: &str = "auth_0011_factors";
 /// before it, and `moved` (null: a token of ours) keeps what else tells
 /// whether it is right.
 ///
-/// `moved_accounts` has how many sessions a cutover wrote for an account,
-/// until it is through. One that runs again takes them back and writes what
-/// the source has then, but only where all of them are here and unused:
-/// else somebody was here since, and may have signed out.
+/// `moved_accounts` has how many sessions came along for an account, as long
+/// as others may follow: a cutover that runs again brings what the source
+/// has then. Where one is missing somebody was signed out here, and no
+/// session of the source is opened for them any more.
 pub const MOVED_SQL: &str = r#"
 SET LOCAL ROLE oxarium_system;
 

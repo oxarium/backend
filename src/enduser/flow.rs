@@ -121,6 +121,15 @@ impl Macs {
         data_encoding::HEXLOWER.encode(&self.full_mac(b"moved_token", &[project.as_bytes(), known]))
     }
 
+    /// The id that a session of another server gets in `project` where another project of the workspace has its own: a
+    /// source may be imported into two.
+    pub fn moved_session(&self, project: Uuid, session: Uuid) -> Uuid {
+        let mac = self.full_mac(b"moved_session", &[project.as_bytes(), session.as_bytes()]);
+        let mut id = [0; 16];
+        id.copy_from_slice(&mac[..16]);
+        uuid::Builder::from_random_bytes(id).into_uuid()
+    }
+
     /// `payload.mac`, both base64url.
     fn seal(&self, purpose: &[u8], bound: &[u8], payload: &[u8]) -> String {
         let mut out = BASE64URL_NOPAD.encode(payload);
