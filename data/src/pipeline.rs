@@ -115,7 +115,7 @@ pub fn write<'p>(
     frontend::bind(out, statement.name, params)?;
     frontend::execute(out);
     frontend::sync(out);
-    frontend::query(out, CLEAR_SQL)
+    frontend::query(out, if s.read_only { CLEAR_SQL } else { CLEAR_WRITTEN_SQL })
 }
 
 /// What a message of the exchange means to the caller.
@@ -292,13 +292,13 @@ mod tests {
 
     #[test]
     fn the_exchange_is_two_segments_without_begin_or_commit() {
-        let sent = |settings_prepared, st: &Statement<'static>| {
-            let mut out = Out::default();
-            write(&mut out, settings_prepared, &settings(), "3000ms", st, [Some(&b"7"[..])].into_iter()).unwrap();
+        let sent = |settings_prepared, read_only, st: &Statement<'static>| {
+            let (mut out, s) = (Out::default(), Settings { read_only, ..settings() });
+            write(&mut out, settings_prepared, &s, "3000ms", st, [Some(&b"7"[..])].into_iter()).unwrap();
             out.pieces().flatten().copied().collect::<BytesMut>()
         };
         let st = Statement { name: "q1", sql: "SELECT $1::int8", types: &[20], prepare: true, close: Some("q0") };
-        let mut buf = sent(false, &st);
+        let mut buf = sent(false, false, &st);
         let mut tags = Vec::new();
         while let Some(m) = take(&mut buf).unwrap() {
             tags.push(m.tag);
@@ -311,7 +311,7 @@ mod tests {
             assert!(!text.contains("BEGIN") && !text.contains("COMMIT"));
         }
         assert_eq!(tags, b"PBECPBESQ", "the statement that makes room is closed before the Parse");
-        let mut again = sent(true, &Statement { prepare: false, close: None, ..st });
+        let mut again = sent(true, true, &Statement { prepare: false, close: None, ..st });
         let mut tags = Vec::new();
         while let Some(m) = take(&mut again).unwrap() {
             tags.push(m.tag);
