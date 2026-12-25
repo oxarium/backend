@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -59,8 +59,7 @@ struct DirectCancel {
 
 impl Cancel for DirectCancel {
     async fn cancel(&self, key: Bytes, _origin: Option<SocketAddr>) {
-        let mut buf = BytesMut::new();
-        frontend::cancel_request(&mut buf, &key).unwrap();
+        let buf = frontend::cancel_request(&key).unwrap();
         if let Ok(mut s) = TcpStream::connect(&self.addr).await {
             let _ = s.write_all(&buf).await;
         }
