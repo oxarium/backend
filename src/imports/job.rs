@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::biome;
 use super::catalog::{self, Catalog};
-use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, Verification};
+use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, TakenBack, Verification};
 use super::restore::{self, Restorer};
 use super::source::{self, Sealed, Source, SourceConn};
 use super::{JobError, MAX_ATTEMPTS, accounts, sessions};
@@ -104,6 +104,12 @@ pub async fn run(state: &AppState, row: ImportRow) {
     let Err(err) = result else { return };
     tracing::info!(import = %row.id, code = err.code, "import job failed");
     let recorded = if row.state == "cutting_over" {
+        if let Err(cause) = take_accounts_back(state, &row, &lease).await {
+            // Its lease lapses, and a worker tries again. Until then the import stays as it is: a `ready` one could be
+            // canceled, and its accounts would stay.
+            tracing::warn!(import = %row.id, code = cause.code, "the accounts of a failed cutover are still there");
+            return;
+        }
         crate::service::imports::cutover_failed(state, &row, &err).await
     } else {
         crate::service::imports::job_failed(state, &row, &err).await
@@ -614,6 +620,30 @@ async fn cutover_supabase(
     Ok(())
 }
 
+/// A cutover that ends without its database leaves no account behind, whatever ended it: nobody has one here without their
+/// rows, and the next cutover begins from nothing. What somebody used here meanwhile stays.
+async fn take_accounts_back(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), JobError> {
+    // As the job stored it last.
+    let Some(last) = repo::imports::get(&state.db, row.id).await? else { return Ok(()) };
+    let mut report = parse_report(&last);
+    let Some(mut cut) = report.cutover.take().filter(CutoverReport::accounts_alone) else { return Ok(()) };
+    let went_through = match &cut.database {
+        Some(step) => committed(state, lease, step).await?,
+        None => false,
+    };
+    if went_through {
+        if let Some(done) = cut.database.as_mut().and_then(Value::as_object_mut) {
+            done.remove("committing");
+        }
+    } else {
+        let accounts = accounts::take_back(state, row).await?;
+        cut.taken_back = Some(TakenBack { accounts, still_here: accounts::still_here(state, row).await? });
+        (cut.database, cut.users, cut.writing_users) = (None, None, false);
+    }
+    report.cutover = Some(cut);
+    save(state, row, lease, &report).await
+}
+
 /// Writes the users of the source as this run reads them. Before the first of them the project's API host takes the name
 /// that it had at the source: their tokens name it.
 async fn write_users(
@@ -625,10 +655,15 @@ async fn write_users(
     report: &mut Report,
     cut: &mut CutoverReport,
 ) -> Result<(), JobError> {
-    if cut.users.is_none() {
+    if cut.users.is_none() && !cut.writing_users {
         cut.api_host = accounts::take_api_host(state, row, source).await?;
     }
+    // Before the first of them is there: whatever ends this run, [`take_accounts_back`] knows of them.
+    (cut.writing_users, cut.taken_back) = (true, None);
+    report.cutover = Some(cut.clone());
+    save(state, row, lease, report).await?;
     cut.users = Some(accounts::import(state, row, src, &|| lease.check()).await?);
+    cut.writing_users = false;
     report.cutover = Some(cut.clone());
     save(state, row, lease, report).await
 }
