@@ -6330,6 +6330,14 @@ async fn the_data_api_is_on_once_its_service_has_the_database() {
     let has = follows(first["generation"].as_i64().unwrap()).await;
     let env = production().await;
     assert_eq!((&env["state"], &env["state_reason"]), (&json!("on"), &Value::Null), "{env}");
+    // It asks after the same one about once a minute: that leaves the row as it is, without a lock.
+    let row = || async {
+        let row = sqlx::query_scalar::<_, String>("SELECT concat(xmin, ' ', xmax) FROM data_api_holders");
+        row.fetch_one(&app.owner_db).await.unwrap()
+    };
+    let before = row().await;
+    assert_eq!(follows(has).await, has);
+    assert_eq!(row().await, before);
 
     // Something else changes: the instance is a snapshot behind and serves this database all the same.
     let (other, _) = app.create_project(auth, workspace, "other").await;

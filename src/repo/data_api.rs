@@ -202,12 +202,13 @@ pub async fn note_served(db: impl PgExecutor<'_>, databases: &[Uuid], generation
     .map(|_| ())
 }
 
-/// Notes the generation of the snapshot that a `data` instance serves with (0: none yet).
+/// Notes the generation of the snapshot that a `data` instance serves with (0: none yet). Nothing
+/// is written while that stays the same, not even a lock: each asks about once a minute.
 pub async fn note_holder(db: impl PgExecutor<'_>, instance_id: Uuid, generation: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO data_api_holders (instance_id, generation) VALUES ($1, $2) \
-         ON CONFLICT (instance_id) DO UPDATE SET generation = EXCLUDED.generation \
-          WHERE data_api_holders.generation <> EXCLUDED.generation",
+        "INSERT INTO data_api_holders (instance_id, generation) SELECT $1, $2 \
+          WHERE NOT EXISTS (SELECT 1 FROM data_api_holders WHERE instance_id = $1 AND generation = $2) \
+         ON CONFLICT (instance_id) DO UPDATE SET generation = EXCLUDED.generation",
     )
     .bind(instance_id)
     .bind(generation)
