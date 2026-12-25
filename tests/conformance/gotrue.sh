@@ -1,8 +1,8 @@
 #!/bin/sh
 # Records the GoTrue side of the conformance suite: a throwaway GoTrue
 # v2.200.0 (default configuration, but a magic-link mail that carries the code
-# too, and recovery codes on; mail to a sink) with its own Postgres on a private Docker network, published on 127.0.0.1
-# only. Runs run.mjs against
+# too, and recovery codes on; mail to a sink) with its own Postgres on a
+# private Docker network, published on 127.0.0.1 only. Runs run.mjs against
 # it and writes the recording to $OUT (default: gotrue-v2.200.0.json beside
 # this script). Removes every container and the network it made, also on
 # failure. Needs docker, node and `npm ci --ignore-scripts` in this folder.
