@@ -727,7 +727,10 @@ mod tests {
     fn the_second_step_is_what_is_verified() {
         let [phone, tablet] = [Uuid::from_u128(1), Uuid::from_u128(2)];
         let of = |stored: String| Profile { factors: Some(stored_as(&stored)), ..ana() };
-        let factor = |id: Uuid, kind: &str, status: &str| json!({ "id": id, "factor_type": kind, "status": status, "friendly_name": "a \"name\"", "phone": null });
+        let factor = |id: Uuid, kind: &str, status: &str| {
+            let name = "a \"name\"";
+            json!({ "id": id, "factor_type": kind, "status": status, "friendly_name": name, "phone": null })
+        };
         let both = of(json!([factor(phone, "totp", "verified"), factor(tablet, "totp", "unverified")]).to_string());
         let named = serde_json::to_value(both.second_step().unwrap()).unwrap();
         assert_eq!(named, json!([{ "id": phone, "factor_type": "totp" }]));
