@@ -457,7 +457,7 @@ impl<C: Connect> Service<C> {
         let mut body = std::pin::pin!(body);
         let written = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body.as_mut());
         let answer =
-            self.answer(&parts.method, &parts.uri, &parts.headers, written, &mut kept).await.unwrap_or_else(|a| a);
+            self.answer(&parts.method, (parts.uri, parts.headers), written, &mut kept).await.unwrap_or_else(|a| a);
         let mut sent = last_of(head, self.charged(answer, kept.project.as_ref(), kept.held, head, ledger).await);
         let uncharged = head - kept.head_charge.bytes().min(head);
         sent.body_mut().keep(kept.place, kept.head_charge);
@@ -507,14 +507,14 @@ impl<C: Connect> Service<C> {
     async fn answer<B>(
         &self,
         method: &Method,
-        uri: &hyper::Uri,
-        headers: &HeaderMap,
+        said: (hyper::Uri, HeaderMap),
         body: Option<B>,
         kept: &mut Kept<'_>,
     ) -> Result<Answer, Answer>
     where
         B: hyper::body::Body<Data = Bytes>,
     {
+        let (uri, headers) = (&said.0, &said.1);
         let path = uri.path();
         if path == "/healthz" {
             let routes = self.routes();
@@ -680,8 +680,10 @@ impl<C: Connect> Service<C> {
             cookies: request_cookies(headers),
             search_path: search_path(&schema),
         };
-        // From here on the request is its statement, parameters and settings. They are charged when they are more
-        // than an ordinary one's; the body is let go when no parameter is a piece of it.
+        // From here on the request is its statement, parameters and settings. What its client said is let go, and the
+        // buffer of its connection that it was read into. They are charged when they are more than an ordinary one's;
+        // the body is let go when no parameter is a piece of it.
+        drop(said);
         let body_held = if plan.holds_body() { body_charge.bytes() } else { 0 };
         drop(body);
         let weight = plan.weight() + texts.weight();

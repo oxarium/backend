@@ -5,8 +5,14 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::Empty;
+use hyper::Request;
+use hyper::header::HeaderValue;
 use oxa_data::budget::{BYTES, HEADS, READER};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -102,4 +108,44 @@ async fn larger_heads_take_turns() {
     assert_eq!(status(&mut next, moment).await, None);
     drop(open.pop());
     assert_eq!(status(&mut next, soon).await, Some(200));
+}
+
+/// Its statement is written, and it waits for a connection: nothing of its head is kept, nor the buffer it came in.
+#[tokio::test]
+async fn a_request_that_waits_has_let_go_of_its_head() {
+    let sql = format!(
+        "{NOTES}; CREATE FUNCTION nap() RETURNS int LANGUAGE sql STABLE AS $$SELECT 1 FROM pg_sleep(1)$$; \
+         GRANT EXECUTE ON FUNCTION nap() TO anon"
+    );
+    let Some((_admin, service)) = common::project("heads_waiting", &sql, 1).await else { return };
+    struct Kept(Arc<AtomicBool>);
+    impl AsRef<[u8]> for Kept {
+        fn as_ref(&self) -> &[u8] {
+            b"a value"
+        }
+    }
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let asks = |path: &str, value: Bytes| {
+        let request = Request::get(path).header("host", "a.apps.test").header("apikey", "pka");
+        let request = request.header("x-kept", HeaderValue::from_maybe_shared(value).unwrap());
+        let (service, request) = (service.clone(), request.body(Empty::<Bytes>::new()).unwrap());
+        tokio::spawn(async move { service.handle(request).await.unwrap().status().as_u16() })
+    };
+    // The only connection is busy for a second.
+    let nap = asks("/rest/v1/rpc/nap", Bytes::from_static(b"nothing"));
+    sleep(Duration::from_millis(300)).await;
+    assert!(!nap.is_finished());
+    let gone = Arc::new(AtomicBool::new(false));
+    let waits = asks("/rest/v1/notes?select=id", Bytes::from_owner(Kept(gone.clone())));
+    let until = Instant::now() + Duration::from_millis(400);
+    while !gone.load(Ordering::SeqCst) && Instant::now() < until {
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!nap.is_finished() && !waits.is_finished(), "it waits");
+    assert!(gone.load(Ordering::SeqCst), "and has its head no more");
+    assert_eq!((nap.await.unwrap(), waits.await.unwrap()), (200, 200));
 }
