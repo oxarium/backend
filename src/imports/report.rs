@@ -479,6 +479,15 @@ pub struct Check {
     pub detail: String,
 }
 
+/// The accounts of a cutover that ended without its database.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct TakenBack {
+    /// How many are gone again.
+    pub accounts: u64,
+    /// Those that an import wrote and the project still has: somebody used or changed them here.
+    pub still_here: u64,
+}
+
 /// Steps of a cutover already done (a retried job skips them).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CutoverReport {
@@ -488,6 +497,11 @@ pub struct CutoverReport {
     pub database: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub users: Option<Value>,
+    /// Accounts may be there that `users` does not count yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writing_users: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_back: Option<TakenBack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variables: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,6 +524,11 @@ impl CutoverReport {
     /// The database is restored and committed. Without `committing` next to its counts, that is: with it nobody knows yet.
     pub fn database_done(&self) -> bool {
         self.database.as_ref().is_some_and(|done| done.get("committing").is_none())
+    }
+
+    /// Accounts are there, or some may be, and nothing says that their rows are.
+    pub fn accounts_alone(&self) -> bool {
+        !self.database_done() && (self.writing_users || self.users.is_some())
     }
 }
 
