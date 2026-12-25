@@ -200,6 +200,7 @@ const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended('import_users:
 ///   changed here ([`take_back_sql`]).
 /// - An account that comes without its `app_metadata` is closed, and so is one with a ban that the project kept for the
 ///   address.
+/// - A code that an authenticator showed before now passes no more: it may have been used at the source.
 fn write_sql() -> String {
     let date = |sql: &str| {
         format!(
@@ -209,6 +210,7 @@ fn write_sql() -> String {
     };
     let made = format!("coalesce({}, uuid_extract_timestamp(n.holder) - interval '1 second')", date("n.created_at"));
     let seen = date("n.last_sign_in_at");
+    let factor_made = format!("coalesce({}, {made})", date("f.created_at"));
     format!(
         "WITH looked AS MATERIALIZED ( \
            SELECT n.*, {looked} \
@@ -217,7 +219,7 @@ fn write_sql() -> String {
                     phone_confirmed_at timestamptz, anonymous boolean, invited_at timestamptz, \
                     created_at timestamptz, updated_at timestamptz, last_sign_in_at timestamptz, \
                     banned_until timestamptz, closed boolean, user_metadata jsonb, app_metadata jsonb, hash text, \
-                    logins jsonb, kept text)), \
+                    logins jsonb, factors jsonb, kept text)), \
          new AS MATERIALIZED (SELECT * FROM looked WHERE NOT there AND NOT taken), \
          holders AS (INSERT INTO auth.users (id, email, email_verified, created_at, last_seen_at) \
                      SELECT n.holder, NULL, false, {made}, {seen} FROM new n), \
@@ -247,7 +249,26 @@ fn write_sql() -> String {
                       FROM new n CROSS JOIN LATERAL jsonb_to_recordset(n.logins) \
                            AS l(provider text, subject text, email text, created_at timestamptz, \
                                 last_sign_in_at timestamptz) \
-                    ON CONFLICT DO NOTHING) \
+                    ON CONFLICT DO NOTHING), \
+         steps AS MATERIALIZED ( \
+           SELECT n.holder, f.kind, f.name, f.key_id, f.codes, {factor_made} AS made, \
+                  greatest({factor_made}, {factor_changed}) AS changed, {challenged} AS challenged, \
+                  CASE WHEN o.there THEN f.other_id ELSE f.id END AS id, \
+                  CASE WHEN o.there THEN f.other_sealed ELSE f.sealed END AS sealed \
+             FROM new n CROSS JOIN LATERAL jsonb_to_recordset(n.factors) \
+                  AS f(id uuid, other_id uuid, kind text, name text, created_at timestamptz, updated_at timestamptz, \
+                       challenged_at timestamptz, key_id text, sealed text, other_sealed text, codes jsonb) \
+            CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM auth_private.factors x WHERE x.id = f.id) AS there) o), \
+         factors AS (INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, set_by, created_at, \
+                                                       updated_at, verified_at, last_challenged_at, key_id, sealed, \
+                                                       last_step) \
+                     SELECT s.id, s.holder, $1::uuid, s.kind, s.name, '{BY}', s.made, s.changed, s.changed, \
+                            s.challenged, s.key_id, decode(s.sealed, 'hex'), \
+                            floor(extract(epoch FROM now()) / 30)::bigint \
+                       FROM steps s), \
+         codes AS (INSERT INTO auth_private.recovery_codes (factor_id, hash) \
+                   SELECT s.id, c.hash FROM steps s CROSS JOIN LATERAL jsonb_array_elements_text(s.codes) c(hash) \
+                   ON CONFLICT DO NOTHING) \
          SELECT {FOUND} FROM looked n",
         looked = there_and_taken(),
         confirmed_at = date("n.email_confirmed_at"),
@@ -256,6 +277,8 @@ fn write_sql() -> String {
         updated_at = date("n.updated_at"),
         login_made = date("l.created_at"),
         login_used = date("l.last_sign_in_at"),
+        factor_changed = date("f.updated_at"),
+        challenged = date("f.challenged_at"),
     )
 }
 
@@ -264,7 +287,7 @@ fn write_sql() -> String {
 fn take_back_sql() -> String {
     let mut untouched = String::new();
     for table in [PROJECT_TABLES, PERSON_TABLES, OTHER_TABLES, LEDGER_TABLES].concat() {
-        let by_import = matches!(table, "auth.identities" | "auth_private.project_passwords");
+        let by_import = matches!(table, "auth.identities" | "auth_private.project_passwords" | "auth_private.factors");
         let written = if by_import { format!(" AND x.set_by IS DISTINCT FROM '{BY}'") } else { String::new() };
         if table != "auth.consents" {
             let _ = write!(untouched, " AND NOT EXISTS (SELECT 1 FROM {table} x WHERE x.user_id = h.id{written})");
@@ -308,7 +331,7 @@ async fn to_set_up(
 }
 
 /// Reads the source's users once, for the report before the cutover, and looks what the project has of them. Nothing is
-/// written, and no hash is kept.
+/// written, and no hash or secret is kept.
 pub async fn survey(state: &AppState, row: &ImportRow, src: &mut SourceConn) -> Result<AuthReport, JobError> {
     let target = Target { state, row };
     let mut reader = Reader::new(src).await?;
@@ -353,6 +376,7 @@ pub async fn import(
         let began = Instant::now();
         for user in &mut users {
             user.kept = user.email.as_deref().map(|address| macs.kept_ban(Some(row.project_id), address));
+            user.seal(&state.keyring, row.workspace_id)?;
         }
         let found = target.write(&users).await?;
         reader.report.count(&users, &found);

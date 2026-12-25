@@ -1,10 +1,11 @@
-//! The users of a Supabase source (migration.md "Auth users"): read from its `auth.users` and `auth.identities` in
-//! batches, checked one by one and counted for the report. [`super::accounts`] writes what comes. A batch is at most
-//! [`BATCH`] users and [`BATCH_BYTES`], and nothing holds more than one. The source is a server that the caller names:
-//! whatever grows with what it sends is bounded.
+//! The users of a Supabase source (migration.md "Auth users"): read from its `auth.users`, `auth.identities` and the
+//! tables of second steps in batches, checked one by one and counted for the report. [`super::accounts`] writes what
+//! comes. A batch is at most [`BATCH`] users and [`BATCH_BYTES`], and nothing holds more than one. The source is a
+//! server that the caller names: whatever grows with what it sends is bounded.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -15,45 +16,72 @@ use super::accounts::Found;
 use super::catalog;
 use super::report::AuthReport;
 use super::source::SourceConn;
+use crate::crypto::{Aad, Keyring};
+use crate::enduser::factors::{MAX_FACTORS, MAX_NAME};
 use crate::enduser::{providers, token, web};
-use crate::password::is_importable;
+use crate::error::AppResult;
+use crate::password::{is_importable, is_importable_code};
+use crate::totp;
 
 /// Users of a batch, and its bytes: as the source sends them and as they are written.
 const BATCH: usize = 500;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
-/// What a user gets before they are written (a holder, the key of a kept ban), at most.
+/// What a user gets before they are written (a holder, the key of a kept ban), at most, and what each of their second
+/// steps does (another id, the sealed secret).
 const ADDED_BYTES: usize = 256;
+const ADDED_TO_FACTOR: usize = 512;
 /// `user_metadata` comes whole up to this many bytes of text. That is more than a user may write here
 /// ([`token::USER_METADATA_MAX_BYTES`]): in some projects pictures stand in it.
 const USER_METADATA_MAX: usize = 256 * 1024;
 /// `app_metadata` is read up to this many bytes of text. One that an account may have is shorter: the spaces in the
 /// source's text make it at most half as long again.
 const APP_METADATA_READ: usize = 2 * 1024;
-/// Logins read of one user: far more than anybody has.
-const LOGINS_MAX: usize = 100;
+/// Logins read of one user, and second steps: far more than anybody has.
+const EACH_MAX: usize = 100;
+/// Recovery codes of one user, as many as the source makes at most.
+const CODES_MAX: usize = 16;
 /// Names of providers that the report counts apart; further ones count as `other`.
 const NAMES_MAX: usize = 50;
 /// Users that the report names of one kind.
 const NAMED_MAX: usize = 20;
 
 /// The columns that the source has of the tables read here. Older sources lack some.
-struct Columns(HashSet<(String, String)>);
+#[derive(Default)]
+struct Columns {
+    found: HashSet<(String, String)>,
+    /// Tables of newer sources that the import's role may not read, or not every row of. Without one of
+    /// [`Self::NEEDED`] the import ends: who has a second step would come as if they had none.
+    unread: HashSet<String>,
+}
 
 impl Columns {
+    const NEEDED: [&str; 3] = ["users", "identities", "mfa_factors"];
+
     async fn read(conn: &mut SourceConn) -> Result<Self, JobError> {
-        let found: Vec<(String, String)> = catalog::rows(
+        let found: Vec<(String, String, bool)> = catalog::rows(
             conn,
-            "SELECT jsonb_build_array(c.relname, a.attname) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+            "SELECT jsonb_build_array(c.relname, a.attname, \
+                                      has_table_privilege(c.oid, 'SELECT') AND NOT row_security_active(c.oid)) \
+               FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
               WHERE a.attrelid IN (to_regclass('auth.users'), to_regclass('auth.identities'), \
-                                   to_regclass('auth.mfa_factors'), to_regclass('auth.webauthn_credentials')) \
+                                   to_regclass('auth.mfa_factors'), to_regclass('auth.mfa_recovery_code_sets'), \
+                                   to_regclass('auth.mfa_recovery_codes'), to_regclass('auth.webauthn_credentials')) \
                 AND a.attnum > 0 AND NOT a.attisdropped",
         )
         .await?;
-        Ok(Self(found.into_iter().collect()))
+        let mut columns = Self::default();
+        for (table, column, readable) in found {
+            if readable || Self::NEEDED.contains(&table.as_str()) {
+                columns.found.insert((table, column));
+            } else {
+                columns.unread.insert(table);
+            }
+        }
+        Ok(columns)
     }
 
     fn has(&self, table: &str, column: &str) -> bool {
-        self.0.contains(&(table.to_owned(), column.to_owned()))
+        self.found.contains(&(table.to_owned(), column.to_owned()))
     }
 
     /// SQL of a column of `auth.users u`, or a null of its type.
@@ -66,9 +94,51 @@ impl Columns {
         if self.has("identities", column) { format!("i.{column}") } else { format!("NULL::{kind}") }
     }
 
+    /// SQL of a column of `auth.mfa_factors f`, or a null of its type.
+    fn factor(&self, column: &str, kind: &str) -> String {
+        if self.has("mfa_factors", column) { format!("f.{column}") } else { format!("NULL::{kind}") }
+    }
+
     /// SQL: the user came from a SAML provider of the source.
     fn sso(&self) -> String {
         format!("coalesce({}, false)", self.user("is_sso_user", "boolean"))
+    }
+
+    /// SQL: the verified second steps of the user `u`, the oldest first ([`SourceFactor`]). One that was only begun
+    /// (`unverified`) guards nothing. A source from before second steps has no table of them.
+    fn factors(&self) -> String {
+        if !self.has("mfa_factors", "user_id") {
+            return "'[]'::jsonb".to_owned();
+        }
+        let codes =
+            if self.has("mfa_recovery_code_sets", "mfa_factor_id") && self.has("mfa_recovery_codes", "code_hash") {
+                format!(
+                    "(SELECT coalesce(jsonb_agg(left(c.code_hash, 300)), '[]'::jsonb) \
+                    FROM (SELECT rc.code_hash FROM auth.mfa_recovery_code_sets s \
+                            JOIN auth.mfa_recovery_codes rc ON rc.mfa_recovery_code_set_id = s.id \
+                           WHERE s.mfa_factor_id = f.id AND rc.consumed_at IS NULL LIMIT {}) c)",
+                    CODES_MAX + 1
+                )
+            } else {
+                "NULL::jsonb".to_owned()
+            };
+        format!(
+            "(SELECT coalesce(jsonb_agg(jsonb_build_object( \
+                         'id', f.id, 'kind', left(f.kind, 20), 'name', left(f.name, 200), \
+                         'secret', left(f.secret, 64), 'created_at', f.created_at, 'updated_at', f.updated_at, \
+                         'challenged_at', f.challenged_at, \
+                         'codes', CASE WHEN f.kind = 'recovery_code' THEN {codes} END) \
+                       ORDER BY f.created_at, f.id), '[]'::jsonb) \
+                FROM (SELECT f.id, f.factor_type::text AS kind, {name} AS name, {secret} AS secret, \
+                             {created_at} AS created_at, {updated_at} AS updated_at, {challenged_at} AS challenged_at \
+                        FROM auth.mfa_factors f WHERE f.user_id = u.id AND f.status::text = 'verified' \
+                       ORDER BY created_at, f.id LIMIT {EACH_MAX}) f)",
+            name = self.factor("friendly_name", "text"),
+            secret = self.factor("secret", "text"),
+            created_at = self.factor("created_at", "timestamptz"),
+            updated_at = self.factor("updated_at", "timestamptz"),
+            challenged_at = self.factor("last_challenged_at", "timestamptz"),
+        )
     }
 }
 
@@ -121,13 +191,6 @@ fn users_sql(columns: &Columns) -> String {
     let date = |column: &str| columns.user(column, "timestamptz");
     let known: Vec<String> = providers::gotrue_presets().map(catalog::literal).collect();
     let (own, app) = (u("raw_user_meta_data", "jsonb"), u("raw_app_meta_data", "jsonb"));
-    // A factor that was only begun (`unverified`) guards nothing. A source from before second steps, or from before
-    // passkeys, has no table of them.
-    let second_step = if columns.has("mfa_factors", "user_id") {
-        "EXISTS (SELECT 1 FROM auth.mfa_factors f WHERE f.user_id = u.id AND f.status::text = 'verified')"
-    } else {
-        "false"
-    };
     let passkey = if columns.has("webauthn_credentials", "user_id") {
         "EXISTS (SELECT 1 FROM auth.webauthn_credentials w WHERE w.user_id = u.id)"
     } else {
@@ -148,7 +211,7 @@ fn users_sql(columns: &Columns) -> String {
                     'last_sign_in_at', {last_sign_in_at}, \
                     'banned_until', CASE WHEN {banned_until} > now() THEN {banned_until} END, \
                     'deleted', {deleted_at} IS NOT NULL, 'anonymous', coalesce({anonymous}, false), 'sso', {sso}, \
-                    'second_step', {second_step}, 'passkey', {passkey}, {user_metadata}, {app_metadata}, \
+                    'factors', {factors}, 'passkey', {passkey}, {user_metadata}, {app_metadata}, \
                     'logins', (SELECT coalesce(jsonb_agg(jsonb_build_object( \
                                    'provider', left(l.provider, 60), 'subject', left(l.subject, 256), \
                                    'email', left(l.email, 255), 'created_at', l.created_at, \
@@ -157,14 +220,14 @@ fn users_sql(columns: &Columns) -> String {
                                               coalesce(nullif({provider_id}, ''), i.identity_data->>'sub') AS subject, \
                                               {login_created_at} AS created_at, {login_used_at} AS last_sign_in_at \
                                          FROM auth.identities i WHERE i.user_id = u.id \
-                                        ORDER BY created_at, provider LIMIT {LOGINS_MAX}) l)) AS j \
+                                        ORDER BY created_at, provider LIMIT {EACH_MAX}) l)) AS j \
              FROM auth.users u \
              CROSS JOIN LATERAL (SELECT {own_object} AS own, \
                                         {app_object} - '{{provider,providers}}'::text[] AS app OFFSET 0) m \
             WHERE u.id > $1::uuid ORDER BY u.id LIMIT $2::bigint), \
-         lines AS (SELECT id, j::text AS line FROM page) \
-         SELECT line FROM (SELECT id, line, sum(octet_length(line) + {ADDED_BYTES}) OVER (ORDER BY id) AS bytes \
-                             FROM lines) x \
+         lines AS (SELECT id, j::text AS line, jsonb_array_length(j->'factors') AS factors FROM page) \
+         SELECT line FROM (SELECT id, line, sum(octet_length(line) + {ADDED_BYTES} + {ADDED_TO_FACTOR} * factors) \
+                                              OVER (ORDER BY id) AS bytes FROM lines) x \
           WHERE bytes <= {BATCH_BYTES} ORDER BY id",
         email = u("email", "text"),
         phone = u("phone", "text"),
@@ -180,6 +243,7 @@ fn users_sql(columns: &Columns) -> String {
         deleted_at = date("deleted_at"),
         anonymous = u("is_anonymous", "boolean"),
         sso = columns.sso(),
+        factors = columns.factors(),
         known = known.join(", "),
         user_metadata = bounded("user_metadata", "m.own", &own, USER_METADATA_MAX),
         app_metadata = bounded("app_metadata", "m.app", &app, APP_METADATA_READ),
@@ -201,7 +265,21 @@ struct SourceLogin {
     last_sign_in_at: Option<String>,
 }
 
-/// A user as the source has them. No `Debug`, here and in [`NewUser`]: a hash may stand in no log.
+/// A verified second step as the source has it. No `Debug` here and below: a secret or a hash may stand in no log.
+#[derive(Deserialize)]
+struct SourceFactor {
+    id: Uuid,
+    kind: String,
+    name: Option<String>,
+    secret: Option<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    challenged_at: Option<String>,
+    /// The hashes of the recovery codes that nobody has used, where they can be read.
+    codes: Option<Vec<String>>,
+}
+
+/// A user as the source has them.
 #[derive(Deserialize)]
 struct SourceUser {
     id: Uuid,
@@ -219,8 +297,8 @@ struct SourceUser {
     deleted: bool,
     anonymous: bool,
     sso: bool,
-    /// A verified factor guards the account at the source.
-    second_step: bool,
+    /// They guard the account at the source.
+    factors: Vec<SourceFactor>,
     passkey: bool,
     user_metadata: Option<Box<RawValue>>,
     /// It is longer than [`USER_METADATA_MAX`].
@@ -242,12 +320,100 @@ pub struct NewLogin {
     last_sign_in_at: Option<String>,
 }
 
+/// A second step that comes along.
+#[derive(Serialize)]
+struct NewFactor {
+    id: Uuid,
+    /// Its id where the workspace has one with the source's already: a source may be imported into two projects.
+    other_id: Uuid,
+    kind: &'static str,
+    name: String,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    challenged_at: Option<String>,
+    /// Of an authenticator, until it is [`Self::seal`]ed.
+    #[serde(skip)]
+    secret: Option<[u8; totp::SECRET_LEN]>,
+    key_id: Option<String>,
+    /// The secret as it is kept under `id`, and as under `other_id`: it opens only as that factor's.
+    sealed: Option<String>,
+    other_sealed: Option<String>,
+    /// The hashes of recovery codes.
+    codes: Vec<String>,
+}
+
+impl NewFactor {
+    /// `factor` with what of it comes along: a secret, or codes. `names`: those of the user's other factors.
+    fn new(factor: SourceFactor, secret: Option<[u8; totp::SECRET_LEN]>, names: &mut HashSet<String>) -> Self {
+        let name: String = factor.name.unwrap_or_default().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+        Self {
+            id: factor.id,
+            other_id: Uuid::now_v7(),
+            kind: if secret.is_some() { "totp" } else { "recovery_code" },
+            name: if names.insert(name.clone()) { name } else { String::new() },
+            created_at: factor.created_at,
+            updated_at: factor.updated_at,
+            challenged_at: factor.challenged_at,
+            secret,
+            key_id: None,
+            sealed: None,
+            other_sealed: None,
+            // Of an authenticator nobody has looked at any.
+            codes: factor.codes.filter(|_| secret.is_none()).unwrap_or_default(),
+        }
+    }
+
+    fn seal(&mut self, keyring: &Keyring, workspace_id: Uuid) -> AppResult<()> {
+        let Some(secret) = self.secret.take() else { return Ok(()) };
+        let seal = |factor_id| keyring.seal(&secret, Aad::EndUserFactor { workspace_id, factor_id });
+        let (sealed, other) = (seal(self.id)?, seal(self.other_id)?);
+        self.sealed = Some(HEXLOWER.encode(&sealed.blob));
+        self.other_sealed = Some(HEXLOWER.encode(&other.blob));
+        self.key_id = Some(sealed.key_id);
+        Ok(())
+    }
+}
+
+/// What comes along of a user's second steps, and how many stay behind. An authenticator comes when its secret can be
+/// read: one that the source encrypted is bound to its key. Recovery codes come beside one, and a set without one that
+/// is left is no loss. A security key is bound to the source's domain, and nothing here sends a code to a phone.
+fn second_steps(factors: Vec<SourceFactor>) -> (Vec<NewFactor>, u64) {
+    let (mut new, mut left, mut names) = (Vec::new(), 0, HashSet::new());
+    let (sets, others): (Vec<_>, Vec<_>) = factors.into_iter().partition(|factor| factor.kind == "recovery_code");
+    for factor in others {
+        let secret = factor.secret.as_deref().filter(|_| factor.kind == "totp").and_then(totp::decode_secret);
+        if secret.is_some() && new.len() < MAX_FACTORS {
+            new.push(NewFactor::new(factor, secret, &mut names));
+        } else {
+            left += 1;
+        }
+    }
+    let mut beside_one = !new.is_empty();
+    for set in sets {
+        let codes = set.codes.as_deref();
+        if codes.is_some_and(<[String]>::is_empty) {
+            continue;
+        }
+        let whole = codes.is_some_and(|codes| codes.len() <= CODES_MAX && codes.iter().all(|c| is_importable_code(c)));
+        if whole && beside_one {
+            new.push(NewFactor::new(set, None, &mut names));
+            beside_one = false;
+        } else {
+            left += 1;
+        }
+    }
+    (new, left)
+}
+
 /// What of a user stays behind, or what else is told of them before the cutover.
 #[derive(Default)]
 struct Less {
     unconfirmed: bool,
     no_proof: bool,
     second_step: bool,
+    /// None of their second steps comes along, or so many beside one that does.
+    second_step_left: bool,
+    factors_left: u64,
     passkey: bool,
     sso: bool,
     invited: bool,
@@ -284,6 +450,7 @@ pub struct NewUser {
     app_metadata: Option<Value>,
     hash: Option<String>,
     pub logins: Vec<NewLogin>,
+    factors: Vec<NewFactor>,
     /// The key of a ban that the project may have kept for the address, in hex.
     pub kept: Option<String>,
     #[serde(skip)]
@@ -291,6 +458,12 @@ pub struct NewUser {
 }
 
 impl NewUser {
+    /// Seals the secrets of their authenticators for the workspace, as they are written. Before that they are in no
+    /// output of this.
+    pub fn seal(&mut self, keyring: &Keyring, workspace_id: Uuid) -> AppResult<()> {
+        self.factors.iter_mut().try_for_each(|factor| factor.seal(keyring, workspace_id))
+    }
+
     /// What tells whether the project has something of them already ([`Found`]).
     pub fn asked(&self) -> Value {
         let logins: Vec<Value> =
@@ -323,6 +496,7 @@ impl Reader {
             ask: BATCH,
             done: true,
         };
+        reader.report.passkeys_unread = columns.unread.contains("webauthn_credentials");
         if columns.has("users", "id") && columns.has("identities", "user_id") {
             let lists: Vec<Vec<Uuid>> = catalog::rows(conn, &shared_sql(&columns)).await?;
             reader.shared = lists.into_iter().flatten().collect();
@@ -406,13 +580,16 @@ fn check(user: SourceUser, shared: bool, seen: &mut HashSet<String>, report: &mu
         return None;
     }
     // Who never confirmed anything there got in with nothing there. What a second step guarded would open the account
-    // here on its own. And a SAML provider is the source's, not ours. These come bare: a mailed code opens them.
+    // here on its own, unless one comes along. And a SAML provider is the source's, not ours. These come bare: a mailed
+    // code opens them, with the second step that they have here.
+    let guarded = !user.factors.is_empty();
+    let (factors, factors_left) = second_steps(user.factors);
     let confirmed = match (&address, &number) {
         (Some(_), _) => user.confirmed_at.is_some(),
         (None, Some(_)) => user.phone_confirmed_at.is_some(),
         (None, None) => true,
     };
-    let whole = confirmed && !user.second_step && !user.sso;
+    let whole = confirmed && !user.sso && (!guarded || !factors.is_empty());
     let long = |metadata: &RawValue| {
         metadata.get().len() > token::USER_METADATA_MAX_BYTES
             && !serde_json::from_str::<Value>(metadata.get()).is_ok_and(|value| token::user_metadata_fits(&value))
@@ -420,7 +597,9 @@ fn check(user: SourceUser, shared: bool, seen: &mut HashSet<String>, report: &mu
     let mut less = Less {
         unconfirmed: !confirmed,
         no_proof: whole && address.is_some() && !user.proven,
-        second_step: user.second_step,
+        second_step: guarded,
+        second_step_left: guarded && factors.is_empty(),
+        factors_left: if factors.is_empty() { 0 } else { factors_left },
         passkey: user.passkey,
         sso: user.sso,
         invited: !confirmed && user.invited_at.is_some(),
@@ -473,6 +652,7 @@ fn check(user: SourceUser, shared: bool, seen: &mut HashSet<String>, report: &mu
         app_metadata: user.app_metadata.filter(|metadata| !closed && metadata.is_object()),
         hash: hash.filter(|_| !less.hash),
         logins,
+        factors,
         kept: None,
         less,
     })
@@ -511,6 +691,7 @@ impl AuthReport {
             (&mut self.unconfirmed, less.unconfirmed),
             (&mut self.confirmed_without_proof, less.no_proof),
             (&mut self.with_second_step, less.second_step),
+            (&mut self.second_step_left, less.second_step_left),
             (&mut self.with_passkey, less.passkey),
             (&mut self.sso, less.sso),
             (&mut self.anonymous, user.anonymous),
@@ -524,6 +705,7 @@ impl AuthReport {
         ] {
             *counter += u64::from(counts);
         }
+        self.factors_left += less.factors_left;
         for name in &less.logins {
             bump(&mut self.unsupported_providers, name);
         }
@@ -542,6 +724,7 @@ mod tests {
     use super::*;
 
     const BCRYPT: &str = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+    const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
     /// Ann, who confirmed her address by a mail, has a password and signs in with GitHub too; and what `differs`.
     fn ann(differs: Value) -> SourceUser {
@@ -549,8 +732,8 @@ mod tests {
             "id": Uuid::now_v7(), "email": "Ann@Example.com", "phone": null, "hash": BCRYPT,
             "confirmed_at": "2025-01-02T03:04:05+00:00", "phone_confirmed_at": null, "proven": true, "invited_at": null,
             "created_at": "2025-01-01T00:00:00+00:00", "updated_at": null, "last_sign_in_at": null,
-            "banned_until": null, "deleted": false, "anonymous": false, "sso": false, "second_step": false,
-            "passkey": false, "user_metadata": { "full_name": "Ann" }, "user_metadata_left": false,
+            "banned_until": null, "deleted": false, "anonymous": false, "sso": false, "factors": [], "passkey": false,
+            "user_metadata": { "full_name": "Ann" }, "user_metadata_left": false,
             "app_metadata": { "role": "admin" }, "app_metadata_left": false,
             "logins": [login("email", "1"), login("github", "77")],
         });
@@ -563,6 +746,18 @@ mod tests {
     fn login(provider: &str, subject: &str) -> Value {
         json!({ "provider": provider, "subject": subject, "email": "ann@example.com", "created_at": null,
                 "last_sign_in_at": null })
+    }
+
+    /// A second step named after its kind, with a secret or with codes.
+    fn factor(kind: &str, secret: Option<&str>, codes: Option<&[String]>) -> Value {
+        json!({ "id": Uuid::now_v7(), "kind": kind, "name": kind, "secret": secret, "created_at": null,
+                "updated_at": null, "challenged_at": null, "codes": codes })
+    }
+
+    /// So many hashes of recovery codes, as the source makes them.
+    fn codes(number: usize) -> Vec<String> {
+        let hash = "RdescudvJCsgt3ub+b+dWRWJTmaaJObG9XS9wMjOF1Q";
+        (0..number).map(|n| format!("$argon2id$v=19$m=19456,t=2,p=1${n:02}9tZXNhbHRzb21lc2FsdA${hash}")).collect()
     }
 
     /// What becomes of her, and the report of her alone.
@@ -611,8 +806,8 @@ mod tests {
         let counts =
             (report.unconfirmed, report.confirmed_without_proof, report.open_invitations, report.with_password);
         assert_eq!(counts, (1, 0, 1, 0));
-        let (user, report) = checked(json!({ "second_step": true }));
-        assert!(bare(user) && report.with_second_step == 1 && report.unsupported_hash == 0);
+        let (user, report) = checked(json!({ "factors": [factor("phone", None, None)] }));
+        assert!(bare(user) && report.second_step_left == 1 && report.unsupported_hash == 0);
         let (user, report) = checked(json!({ "sso": true, "proven": false }));
         assert!(bare(user) && report.sso == 1);
         // Somebody with a number only has confirmed it or not.
@@ -626,6 +821,98 @@ mod tests {
         assert!(user.is_some_and(|u| u.anonymous && u.email.is_none()) && report.anonymous == 1);
         let (user, _) = checked(json!({ "email": null, "confirmed_at": null, "logins": [login("x", "9")] }));
         assert!(user.is_some_and(|u| ways(&u).1 == ["x"]));
+    }
+
+    /// Whoever has a second step comes with one or with nothing to pass before it.
+    #[test]
+    fn an_authenticator_comes_along_or_its_user_comes_bare() {
+        let totp = || factor("totp", Some(SECRET), None);
+        let come = |user: &NewUser| user.factors.iter().map(|f| (f.kind, f.name.clone())).collect::<Vec<_>>();
+        let counts = |r: &AuthReport| (r.with_second_step, r.second_step_left, r.factors_left, r.with_password);
+        let (user, report) = checked(json!({ "factors": [totp()] }));
+        let user = user.unwrap();
+        assert_eq!((come(&user), ways(&user)), (vec![("totp", "totp".to_owned())], (true, vec!["github"])));
+        assert_eq!(counts(&report), (1, 0, 0, 1));
+        let (user, _) = checked(json!({ "factors": [factor("totp", Some(SECRET), Some(&codes(1)))] }));
+        assert!(user.is_some_and(|u| u.factors[0].codes.is_empty()), "no set of codes");
+        // With the codes that are left, and without what only the source can ask for.
+        let set = |codes: &[String]| factor("recovery_code", None, Some(codes));
+        let all = json!([factor("phone", None, None), set(&codes(16)), totp(), factor("webauthn", None, None)]);
+        let (user, report) = checked(json!({ "factors": all }));
+        let user = user.unwrap();
+        assert_eq!(
+            user.factors.iter().map(|f| (f.kind, f.codes.len())).collect::<Vec<_>>(),
+            [("totp", 0), ("recovery_code", 16)]
+        );
+        assert_eq!(counts(&report), (1, 0, 2, 1));
+        // Not these codes: more than the source makes, another hash, a second set, a table that cannot be read. A set
+        // that is used up is no loss.
+        let bcrypt = [BCRYPT.to_owned()];
+        for (sets, comes, left) in [
+            (vec![set(&codes(17))], 1, 1),
+            (vec![set(&bcrypt)], 1, 1),
+            (vec![set(&codes(2)), set(&codes(3))], 2, 1),
+            (vec![factor("recovery_code", None, None)], 1, 1),
+            (vec![set(&[])], 1, 0),
+        ] {
+            let factors = [vec![totp()], sets].concat();
+            let (user, report) = checked(json!({ "factors": factors }));
+            assert_eq!((user.unwrap().factors.len(), counts(&report)), (comes, (1, 0, left, 1)));
+        }
+        // None of these can come: codes alone never stand for a second step here either.
+        let encrypted = r#"{"key_id":"1","alg":"aes-gcm-hkdf","data":"AAAA","nonce":"AAAA"}"#;
+        for alone in [
+            factor("totp", Some(encrypted), None),
+            factor("totp", Some("JBSWY3DPEHPK3PXP"), None),
+            factor("totp", None, None),
+            factor("webauthn", Some(SECRET), None),
+            set(&codes(3)),
+        ] {
+            let (user, report) = checked(json!({ "factors": [alone] }));
+            let user = user.unwrap();
+            assert_eq!((ways(&user), user.factors.len(), counts(&report)), ((false, vec![]), 0, (1, 1, 0, 0)));
+        }
+        // An account that comes bare anyway is not opened without it either.
+        let (user, report) = checked(json!({ "factors": [totp()], "confirmed_at": null, "proven": false }));
+        let user = user.unwrap();
+        assert_eq!((ways(&user), user.factors.len(), counts(&report)), ((false, vec![]), 1, (1, 0, 0, 0)));
+        // Names are as ours: without control characters, of 120 at most, and each once.
+        let named = |name: &str| {
+            let mut factor = totp();
+            factor["name"] = json!(name);
+            factor
+        };
+        let long = "n".repeat(130);
+        let names = [named("one\u{7}"), named("one"), named(""), named(""), named(&long)];
+        let (user, _) = checked(json!({ "factors": names }));
+        let names: Vec<String> = user.unwrap().factors.into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["one", "", "", "", &long[..120]]);
+        let (user, report) = checked(json!({ "factors": vec![totp(); 12] }));
+        assert_eq!((user.unwrap().factors.len(), report.factors_left), (MAX_FACTORS, 2));
+    }
+
+    #[test]
+    fn a_secret_is_sealed_before_it_is_written_and_opens_as_one_factor() {
+        let keyring = Keyring::new(&crate::config::KeyMaterial { id: "k1".into(), key: [7; 32] }, &[]);
+        let workspace_id = Uuid::from_u128(9);
+        let (user, _) = checked(json!({ "factors": [factor("totp", Some(SECRET), None)] }));
+        let mut user = user.unwrap();
+        assert!(!serde_json::to_string(&user).unwrap().contains(SECRET));
+        user.seal(&keyring, workspace_id).unwrap();
+        let written = serde_json::to_string(&user).unwrap();
+        let secret = totp::decode_secret(SECRET).unwrap();
+        assert!(!written.contains(SECRET) && !written.contains(&HEXLOWER.encode(&secret)));
+        let written: Value = serde_json::from_str(&written).unwrap();
+        let factor = &written["factors"][0];
+        assert_eq!(factor.get("secret"), None);
+        let open = |sealed: &str, id: &str| {
+            let blob = HEXLOWER.decode(factor[sealed].as_str().unwrap().as_bytes()).unwrap();
+            let factor_id = factor[id].as_str().unwrap().parse().unwrap();
+            keyring.open(factor["key_id"].as_str().unwrap(), &blob, Aad::EndUserFactor { workspace_id, factor_id }).ok()
+        };
+        assert_eq!(open("sealed", "id").as_deref(), Some(&secret[..]));
+        assert_eq!(open("other_sealed", "other_id").as_deref(), Some(&secret[..]));
+        assert_eq!((open("sealed", "other_id"), open("other_sealed", "id")), (None, None));
     }
 
     #[test]

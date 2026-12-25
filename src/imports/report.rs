@@ -177,14 +177,20 @@ pub struct AuthReport {
     /// The Workspace DB did not answer: what the project has already is not in this report.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub not_compared: bool,
-    /// Come without password and login: who confirmed nothing at the source, whose second step stays behind, and who
-    /// signed in there with a SAML provider.
+    /// Come without password and login: who confirmed nothing at the source, who signed in there with a SAML provider,
+    /// and of whose second steps none can come along.
     pub unconfirmed: u64,
-    pub with_second_step: u64,
     pub sso: u64,
+    pub second_step_left: u64,
+    /// Who had a second step, and how many of these stay behind beside one that comes.
+    pub with_second_step: u64,
+    pub factors_left: u64,
     /// The source dates their address without a proof: password and login come, and end when somebody proves it here.
     pub confirmed_without_proof: u64,
     pub with_passkey: u64,
+    /// The import's role may not read who has a passkey.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub passkeys_unread: bool,
     pub anonymous: u64,
     pub open_invitations: u64,
     /// Who comes with a phone number, who has nothing but that, and whose number is not one.
@@ -244,9 +250,15 @@ impl AuthReport {
         say(self.login_taken, "logins belong to another account of the project and stay there");
         say(self.unsupported_hash, "come without their password: its hash is not bcrypt or Argon2id of a usual cost");
         say(
-            self.with_second_step,
-            "have a second step, which does not come along: they come without password and login, and sign in with a \
-             mailed code or set a password by mail",
+            self.second_step_left,
+            "have a second step that cannot come along (a phone number, a security key, or a secret that the source \
+             encrypted): they come without password and login, and sign in with a mailed code or set a password by \
+             mail",
+        );
+        say(
+            self.factors_left,
+            "second steps stay behind, of users whose authenticator comes along (phone numbers, security keys, \
+             recovery codes)",
         );
         say(self.with_passkey, "have passkeys, which are bound to the source's domain and do not come along");
         say(
@@ -278,6 +290,13 @@ impl AuthReport {
                 "to switch on before the cutover, with the client id that the source has: {}",
                 names.join(", ")
             ));
+        }
+        if self.passkeys_unread {
+            told.push(
+                "how many have passkeys is not known, because the source's role may not read them: they do not come \
+                 along"
+                    .to_owned(),
+            );
         }
         if self.not_compared {
             told.push("the project's own users could not be looked at: import again when sign-in is ready".to_owned());
@@ -375,7 +394,7 @@ mod tests {
     fn whatever_comes_with_less_is_told() {
         let clean = AuthReport::default();
         assert!(clean.told().is_empty() && clean.closed().is_none());
-        let whole = ["users", "importable", "with_password", "providers", "logins", "phones"];
+        let whole = ["users", "importable", "with_password", "with_second_step", "providers", "logins", "phones"];
         let fields = serde_json::to_value(&clean).unwrap();
         let mut told = 0;
         for (name, value) in fields.as_object().unwrap().iter().filter(|(name, _)| !whole.contains(&name.as_str())) {
@@ -387,7 +406,8 @@ mod tests {
         assert!(told >= 19, "{told}");
         let deleted: AuthReport = serde_json::from_value(json!({ "skipped": { "deleted": 3 } })).unwrap();
         assert!(deleted.told().is_empty(), "who was deleted there is missed by nobody");
-        assert_eq!(AuthReport { not_compared: true, ..clean }.told().len(), 1);
+        assert_eq!(AuthReport { not_compared: true, ..clean.clone() }.told().len(), 1);
+        assert_eq!(AuthReport { passkeys_unread: true, ..clean }.told().len(), 1);
     }
 
     #[test]

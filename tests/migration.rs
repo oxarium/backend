@@ -21,7 +21,10 @@ use axum::{Json, Router};
 use common::router::{pg_database, pg_role};
 use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
+use oxarium_backend::enduser::factors::{self, Ask, Check, Owner};
 use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::password::PasswordService;
+use oxarium_backend::totp;
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection, PgConnection};
@@ -469,12 +472,17 @@ impl World {
 
     /// One request to the project's API with `key`, as an app sends it.
     async fn api(&self, method: Method, path: &str, key: &str, body: Value) -> (StatusCode, Value) {
+        self.api_as(key, method, path, key, body).await
+    }
+
+    /// [`Self::api`] of whom the token `bearer` stands for.
+    async fn api_as(&self, bearer: &str, method: Method, path: &str, key: &str, body: Value) -> (StatusCode, Value) {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
             .header("host", api_host(&self.client_id))
             .header("apikey", key)
-            .header("authorization", format!("Bearer {key}"))
+            .header("authorization", format!("Bearer {bearer}"))
             .header("content-type", "application/json")
             .header("x-supabase-api-version", "2024-01-01")
             .body(Body::from(body.to_string()))
@@ -639,7 +647,7 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert_eq!(auth["users"], 6, "{auth:#}");
     assert_eq!(auth["importable"], 6, "also who has no address");
     assert_eq!(auth["with_password"], 2, "ada's and old's; rosa's stays behind with her second step: {auth:#}");
-    assert_eq!(auth["with_second_step"], 1, "{auth:#}");
+    assert_eq!((&auth["with_second_step"], &auth["second_step_left"]), (&json!(1), &json!(1)), "{auth:#}");
     assert_eq!(auth["unsupported_hash"], 0);
     assert_eq!(auth["unconfirmed"], 1, "linus: {auth:#}");
     assert_eq!(auth["confirmed_without_proof"], 1, "old, with a date and no mail: {auth:#}");
@@ -1597,8 +1605,9 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
         "address_taken": 1, "taken_addresses": ["taken@example.com"], "login_taken": 1,
         "logins": { "github": 1, "google": 2 },
         "unsupported_providers": { "custom:acme": 1, "keycloak": 1, "slack": 1 },
-        "unconfirmed": 2, "open_invitations": 1, "confirmed_without_proof": 2, "with_second_step": 1, "with_passkey": 1,
-        "sso": 1, "anonymous": 1, "phones": 1, "only_phone": 1, "phone_left": 0,
+        "unconfirmed": 2, "open_invitations": 1, "confirmed_without_proof": 2, "with_second_step": 1,
+        "second_step_left": 1, "factors_left": 0, "with_passkey": 1, "sso": 1, "anonymous": 1, "phones": 1,
+        "only_phone": 1, "phone_left": 0,
         "user_metadata_long": 1, "user_metadata_left": 1,
         "app_metadata_left": 2, "closed_users": [kind("big"), kind("huge")],
     });
@@ -1703,6 +1712,164 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
 
     drop_source(&source).await;
     w.cleanup().await;
+}
+
+/// The second steps of [`seed_source`]'s users, in the tables of a source of today. Of ada an authenticator, a set of
+/// recovery codes and a phone; of linus, who never confirmed his address, an authenticator; of old one whose secret is
+/// encrypted; of grace a phone. The import's role may not read who has a passkey.
+const STEPS_SQL: &str = r#"
+    CREATE TYPE auth.factor_type AS ENUM ('totp', 'webauthn', 'phone', 'recovery_code');
+    ALTER TABLE auth.mfa_factors ALTER COLUMN factor_type TYPE auth.factor_type USING factor_type::auth.factor_type,
+        ADD COLUMN friendly_name text, ADD COLUMN created_at timestamptz NOT NULL DEFAULT '2025-03-01 00:00+00',
+        ADD COLUMN updated_at timestamptz NOT NULL DEFAULT '2025-03-02 00:00+00', ADD COLUMN phone text,
+        ADD COLUMN last_challenged_at timestamptz;
+    CREATE TABLE auth.mfa_recovery_code_sets (id uuid PRIMARY KEY, user_id uuid NOT NULL UNIQUE REFERENCES auth.users,
+        mfa_factor_id uuid NOT NULL UNIQUE REFERENCES auth.mfa_factors);
+    CREATE TABLE auth.mfa_recovery_codes (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code_hash text NOT NULL,
+        mfa_recovery_code_set_id uuid NOT NULL REFERENCES auth.mfa_recovery_code_sets, consumed_at timestamptz);
+    GRANT SELECT ON ALL TABLES IN SCHEMA auth TO {owner};
+    CREATE TABLE auth.webauthn_credentials (user_id uuid REFERENCES auth.users);
+    INSERT INTO auth.mfa_factors (id, user_id, factor_type, friendly_name, status, secret, phone)
+        SELECT f.id::uuid, u.id, f.kind::auth.factor_type, f.name, 'verified', f.secret, f.phone
+          FROM (VALUES
+            ('00000000-0000-4000-8000-0000000000a1', 'Ada@Example.com', 'totp', 'phone', '{secret}', NULL),
+            ('00000000-0000-4000-8000-0000000000a2', 'Ada@Example.com', 'recovery_code', 'Recovery codes', NULL, NULL),
+            ('00000000-0000-4000-8000-0000000000a3', 'Ada@Example.com', 'phone', NULL, NULL, '4915112345678'),
+            ('00000000-0000-4000-8000-0000000000b1', 'linus@example.com', 'totp', NULL, '{secret}', NULL),
+            ('00000000-0000-4000-8000-0000000000c1', 'old@example.com', 'totp', NULL, '{"key_id":"1"}', NULL),
+            ('00000000-0000-4000-8000-0000000000d1', 'grace@example.com', 'phone', NULL, NULL, '4915112345679')
+          ) f(id, email, kind, name, secret, phone) JOIN auth.users u USING (email);
+    INSERT INTO auth.mfa_recovery_code_sets SELECT gen_random_uuid(), user_id, id FROM auth.mfa_factors
+      WHERE factor_type = 'recovery_code';
+    INSERT INTO auth.mfa_recovery_codes (code_hash, mfa_recovery_code_set_id, consumed_at)
+        SELECT c.hash, s.id, c.used::timestamptz
+          FROM auth.mfa_recovery_code_sets s CROSS JOIN (VALUES {codes}) c(hash, used);
+"#;
+
+/// An authenticator comes along with the password that it guarded and the recovery codes that are left, also when a run
+/// comes twice and when the source is imported into a second project. Who has none that can come is bare.
+#[tokio::test]
+async fn second_steps_come_along_or_their_users_come_bare() {
+    let w = World::start().await;
+    let (app, owner, ws) = (&w.stack.app, &w.stack.owner.auth, w.stack.owner.workspace_id);
+    let secret = [9_u8; totp::SECRET_LEN];
+    // The next one, which counts already: none from before the import does.
+    let shown = || totp::generate(secret, totp::now_unix() + 30).unwrap();
+    let passwords = PasswordService::with_params(1, 64, 1, 1).await.unwrap();
+    let mut codes = Vec::new();
+    for (code, used) in
+        [("abcdefghijklmnop", "NULL"), ("bcdefghijklmnopq", "'2025-04-01'"), ("cdefghijklmnopqr", "NULL")]
+    {
+        codes.push(format!("('{}', {used})", passwords.hash(code.to_owned()).await.unwrap()));
+    }
+    let steps = STEPS_SQL.replace("{secret}", &totp::encode_secret(&secret)).replace("{codes}", &codes.join(", "));
+    let source = seed_source_with(&steps).await;
+    let [ada, grace, linus, _, old, rosa] = source.users;
+
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    let auth = &imp["report"]["auth"];
+    for (name, count) in [("with_second_step", 5), ("second_step_left", 3), ("factors_left", 1), ("with_password", 1)] {
+        assert_eq!(auth[name], count, "{name}: {auth:#}");
+    }
+    let told = entry(&imp["report"]["verification"]["checks"], "name", "users")["detail"].as_str().unwrap();
+    for text in ["3 have a second step that cannot come", "1 second steps stay behind", "how many have passkeys"] {
+        assert!(told.contains(text), "{text}: {told}");
+    }
+    let stored = w.text(&format!("SELECT row_to_json(i)::text FROM imports i WHERE id = '{id}'")).await.unwrap();
+    assert!(!stored.contains(&totp::encode_secret(&secret)) && !stored.contains("argon2id"));
+
+    // What nobody used is taken back with its second steps, and written anew.
+    let rows = "SELECT (SELECT count(*) FROM auth_private.factors) * 100 \
+                       + (SELECT count(*) FROM auth_private.recovery_codes)";
+    for _ in 0..2 {
+        let done = w.import_users(id, &source).await;
+        assert_eq!((&done["inserted"], &done["existing"]), (&json!(6), &json!(0)), "{done}");
+        assert_eq!(w.ws_scalar(rows).await, 302, "ada's two and linus's, and two codes");
+    }
+    let spent = "SELECT count(*) FROM auth_private.factors \
+                  WHERE kind = 'totp' AND last_step BETWEEN extract(epoch FROM now()) / 30 - 4 AND \
+                                                            extract(epoch FROM now()) / 30";
+    assert_eq!(w.ws_scalar(spent).await, 2, "no code from before now passes");
+    for id in [grace, old, rosa] {
+        let bare = w.account(id).await;
+        assert_eq!((&bare["password"], &bare["logins"]), (&Value::Null, &json!([])), "{bare:#}");
+        assert_eq!(bare["factors"], Value::Null, "{bare:#}");
+    }
+    let guarded = w.account(linus).await;
+    assert_eq!((&guarded["password"], &guarded["factors"][0]["factor_type"]), (&Value::Null, &json!("totp")));
+
+    // Her password opens a session as at the source: the app asks for the second step.
+    let sign_in = async || {
+        let password = json!({ "email": "ada@example.com", "password": OLD_PASSWORD });
+        let (status, body) = w.api(Method::POST, "/auth/v1/token?grant_type=password", &w.client_id, password).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(claims(&body)["aal"], "aal1");
+        body
+    };
+    let call = async |session: &Value, method: Method, path: &str, body: Value| {
+        let (token, path) = (session["access_token"].as_str().unwrap(), format!("/auth/v1/factors/{path}"));
+        w.api_as(token, method, &path, &w.client_id, body).await
+    };
+    let session = sign_in().await;
+    let factors = session["user"]["factors"].as_array().unwrap();
+    let shows = |f: &Value| [&f["id"], &f["factor_type"], &f["friendly_name"], &f["status"]].map(Value::clone);
+    assert_eq!(
+        factors.iter().map(shows).collect::<Vec<_>>(),
+        [
+            ["00000000-0000-4000-8000-0000000000a1", "totp", "phone", "verified"].map(Value::from),
+            ["00000000-0000-4000-8000-0000000000a2", "recovery_code", "Recovery codes", "verified"].map(Value::from),
+        ]
+    );
+    let phone = factors[0]["id"].as_str().unwrap();
+    let (status, challenge) = call(&session, Method::POST, &format!("{phone}/challenge"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{challenge}");
+    let answer = json!({ "challenge_id": challenge["id"], "code": shown() });
+    let (status, body) = call(&session, Method::POST, &format!("{phone}/verify"), answer).await;
+    assert_eq!((status, &claims(&body)["aal"]), (StatusCode::OK, &json!("aal2")), "{body}");
+    // Without the authenticator a recovery code passes, once, and none that was used at the source.
+    let mut session = sign_in().await;
+    for (code, passes) in [("bcdefghijklmnopq", false), ("ABCD-EFGH-IJKL-MNOP", true)] {
+        let (status, body) = call(&session, Method::POST, "recovery-codes/verify", json!({ "code": code })).await;
+        assert_eq!(status == StatusCode::OK, passes, "{code}: {body}");
+        if passes {
+            session = body;
+        }
+    }
+    let (_, left) = call(&session, Method::GET, "recovery-codes", Value::Null).await;
+    assert_eq!(left["remaining"], 1, "{left}");
+    // Who never confirmed the address opens the account with a mailed code, and has the second step still.
+    let user = w.api_code("linus@example.com").await;
+    assert_eq!((&user["id"], &user["factors"][0]["status"]), (&json!(linus), &json!("verified")), "{user:#}");
+
+    // Into another project: the ids are in use, and each secret opens as its own factor.
+    let (blog, _) = app.create_project(owner, ws, "blog").await;
+    let r = app.post(&format!("/v1/projects/{blog}/imports"), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(w.import_users(r.id_at("/id"), &source).await["inserted"], 6);
+    let mut conn = oxarium_backend::enduser::connect(&app.state, ws).await.unwrap();
+    let owner = Owner::Account { project: blog, id: ada };
+    let ask = Ask { owner, session: None, preview: None, address: "192.0.2.1".parse().unwrap(), answers: None };
+    let look = factors::look(&mut conn, &ask).await.unwrap().unwrap();
+    let device = look.devices().next().unwrap();
+    assert_ne!(device.id.to_string(), phone);
+    let checked = look.check(&app.state.keyring, ws, device, &shown()).unwrap();
+    assert!(matches!(checked, Check::Right(_)), "{checked:?}");
+    conn.rollback().await.unwrap();
+    drop(conn);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// The claims of a sign-in's access token.
+fn claims(session: &Value) -> Value {
+    let payload = session["access_token"].as_str().unwrap().split('.').nth(1).unwrap();
+    serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes()).unwrap()).unwrap()
 }
 
 /// A new production database is `ready` before the routers know its route, and the job tries to
