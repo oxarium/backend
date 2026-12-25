@@ -512,6 +512,28 @@ pub(crate) fn counted(result: Option<&StatementResult>) -> DbResult<i64> {
     Ok(count.and_then(|count| count.first().copied()).unwrap_or_default())
 }
 
+/// SQL: a query for the passkeys `f` that are `own` (SQL of a boolean), each as the console shows it among the ways in
+/// (openapi `EndUserWayIn`).
+pub(crate) fn passkey_ways_sql(own: &str) -> String {
+    format!(
+        "SELECT jsonb_build_object('id', f.id, 'kind', f.kind, 'detail', nullif(f.name, ''), 'set_by', f.set_by, \
+                                   'created_at', f.created_at, 'last_used_at', f.last_used_at) \
+           FROM auth_private.factors f WHERE {own} AND f.kind = 'passkey'"
+    )
+}
+
+/// SQL: the passkeys `f` that are `own` (SQL of a boolean) in an export, the oldest first, each with the fields `more`
+/// too. Never a key.
+pub(crate) fn passkeys_export_sql(own: &str, more: &str) -> String {
+    format!(
+        "coalesce((SELECT jsonb_agg(jsonb_build_object( \
+                                      'id', f.id, 'name', nullif(f.name, ''), 'rp_id', f.rp_id, 'set_by', f.set_by, \
+                                      'created_at', f.created_at, 'last_used_at', f.last_used_at{more}) \
+                                    ORDER BY f.created_at, f.id) \
+                     FROM auth_private.factors f WHERE {own} AND f.kind = 'passkey'), '[]'::jsonb)"
+    )
+}
+
 /// SQL: the passkeys `f` that are `own` (SQL of a boolean), the oldest first.
 pub(crate) fn passkeys_sql(own: &str) -> String {
     format!(
@@ -1398,8 +1420,9 @@ pub fn take_away(writes: &mut Writes, owner: Owner, look: &Look, gone: &[Uuid], 
 /// `keep_password` with their password, which they set again by mail: whoever knows it and talks the support into this
 /// is not in with it alone. That holds for the password of the workspace's pages as well, and for the sessions there:
 /// with either somebody enters this project. A second step that the person set there guards both, and then they stay
-/// ([`Look::pages_password`]).
-pub fn reset(owner: Owner, look: &Look, keep_password: bool) -> Writes {
+/// ([`Look::pages_password`]). Returns the writes with the place among their results that says, as a boolean, whether
+/// something is left to come in with.
+pub fn reset(owner: Owner, look: &Look, keep_password: bool) -> (Writes, usize) {
     let mut writes = Writes::default();
     take_away(&mut writes, owner, look, &look.all(), "admin");
     let password = !keep_password;
@@ -1416,8 +1439,16 @@ pub fn reset(owner: Owner, look: &Look, keep_password: bool) -> Writes {
         writes.add(ACCOUNT_PASSWORD_ENDS.as_str(), params![look.user, project]);
     }
     writes.mail(owner, look, Change::Reset { password, pages });
-    writes
+    let left = match project {
+        Some(project) => writes.add(ACCOUNT_OPENS.as_str(), params![project, look.user]),
+        None => writes.add(PERSON_OPENS.as_str(), params![look.user]),
+    };
+    (writes, left)
 }
+
+/// Whether a password or whatever needs none opens an account, and the sign-in pages to a person.
+static ACCOUNT_OPENS: LazyLock<String> = LazyLock::new(super::accounts::opens_sql);
+static PERSON_OPENS: LazyLock<String> = LazyLock::new(super::users::opens_sql);
 
 /// The own password of the account of user `$1` in project `$2`.
 static ACCOUNT_PASSWORD_ENDS: LazyLock<String> = LazyLock::new(|| {

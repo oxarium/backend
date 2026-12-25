@@ -48,6 +48,12 @@ impl Device {
     }
 }
 
+/// A reset in the console was made, and something is left to come in with, or nothing.
+#[track_caller]
+fn was_reset(r: &common::Resp, way_left: bool) {
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({ "way_left": way_left })), "{}", r.text);
+}
+
 fn ask(owner: Owner, session: Option<Uuid>) -> Ask {
     Ask { owner, session, preview: None, address: "192.0.2.1".parse().unwrap(), answers: None }
 }
@@ -1683,7 +1689,7 @@ async fn the_console_resets_the_second_step_of_an_account() {
     for _ in 0..5 {
         assert_eq!(refused(&lee.answer(&phone, &phone.no_code()).await), "422 mfa_verification_failed");
     }
-    app.post(&reset, &admin.auth, json!({ "keep_password": true })).await.assert(StatusCode::NO_CONTENT, "");
+    was_reset(&app.post(&reset, &admin.auth, json!({ "keep_password": true })).await, true);
     for session in [&mut lee, &mut lost] {
         assert_eq!(refused(&site.get_user(&site.a, "", &session.access).await), "403 session_not_found");
         assert_eq!(refused(&session.refresh().await), "400 refresh_token_not_found");
@@ -1698,8 +1704,9 @@ async fn the_console_resets_the_second_step_of_an_account() {
     let phone = lee.enroll("phone").await;
     lee.pass(&phone).await;
 
-    // By default it goes too, and with it whoever knows it.
-    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    // By default it goes too, and with it whoever knows it. Nobody has proved the address, so nobody may be left who
+    // can come in.
+    was_reset(&app.post(&reset, &admin.auth, json!({})).await, false);
     assert_eq!(refused(&site.get_user(&site.a, "", &lee.access).await), "403 session_not_found");
     assert_eq!(refused(&sign_in(NEW_PASSWORD).await), "400 invalid_credentials");
     let r = app.get(&page, &admin.auth).await;
@@ -1710,7 +1717,8 @@ async fn the_console_resets_the_second_step_of_an_account() {
     assert_eq!(site.events("way_removed").await, gone);
     assert_eq!(site.events("password_ended").await, "password_ended admin", "only when it went");
     let audit = site.audit("user.second_step_reset").await;
-    let of = |kinds: Value, keep: bool| (id.clone(), json!({ "kinds": kinds, "keep_password": keep }));
+    let of =
+        |kinds: Value, keep: bool| (id.clone(), json!({ "kinds": kinds, "keep_password": keep, "way_left": keep }));
     assert_eq!(audit, [of(json!(["recovery_code", "totp"]), true), of(json!(["totp"]), false)]);
 
     site.sql(
@@ -1770,14 +1778,14 @@ async fn a_reset_closes_the_way_through_the_pages_too() {
     let r = app.get(&page, &admin.auth).await;
     assert_eq!(r.body["person"], json!({ "id": person, "accounts": 2, "second_step": false }), "{}", r.text);
     assert!(ways(&r).contains(&json!("person_password")), "{}", r.text);
-    app.post(&reset, &admin.auth, json!({ "keep_password": true })).await.assert(StatusCode::NO_CONTENT, "");
+    was_reset(&app.post(&reset, &admin.auth, json!({ "keep_password": true })).await, true);
     assert!(thief.enter(&site.a).await.onward().await.is_some(), "the admin kept it: {}", thief.page.text);
     let mut ana = Session::new(&site).await;
     assert!(site.audit("user.password_ended").await.is_empty());
 
     let phone = ana.enroll("phone").await;
     ana.pass(&phone).await;
-    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    was_reset(&app.post(&reset, &admin.auth, json!({})).await, true);
     assert_eq!(refused(&site.sign_in(&site.a, "").await), "400 invalid_credentials");
     let mut again = Browser::at(&site, &site.a).await;
     again.password().await;
@@ -1828,7 +1836,7 @@ async fn a_reset_closes_the_way_through_the_pages_too() {
     let before = on_the_pages().await;
     let r = app.get(&page, &admin.auth).await;
     assert_eq!(r.body["person"], json!({ "id": person, "accounts": 2, "second_step": true }), "{}", r.text);
-    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    was_reset(&app.post(&reset, &admin.auth, json!({})).await, true);
     assert_eq!(on_the_pages().await, before);
     assert_eq!(site.audit("user.password_ended").await, gone);
     assert!(!last().contains(pages), "{}", last());
@@ -1882,7 +1890,7 @@ async fn the_console_resets_the_second_step_of_a_person() {
     let unknown = format!("/v1/workspaces/{}/users/{}/second-step/reset", admin.workspace_id, Uuid::now_v7());
     app.post(&unknown, &admin.auth, json!({})).await.assert(StatusCode::NOT_FOUND, "not_found");
 
-    app.post(&reset, &admin.auth, json!({ "keep_password": true })).await.assert(StatusCode::NO_CONTENT, "");
+    was_reset(&app.post(&reset, &admin.auth, json!({ "keep_password": true })).await, true);
     assert_eq!(refused(&site.get_user(&site.a, "", &ana.access).await), "403 session_not_found");
     let r = site.refresh(&site.b, "", elsewhere.body["refresh_token"].as_str().unwrap()).await;
     assert_eq!(refused(&r), "400 refresh_token_not_found");
@@ -1892,7 +1900,7 @@ async fn the_console_resets_the_second_step_of_a_person() {
     assert_eq!(ana.user().await["factors"][0]["id"], json!(phone.id), "the project's own stays");
 
     theirs().await;
-    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    was_reset(&app.post(&reset, &admin.auth, json!({})).await, true);
     for key in [&site.a, &site.b] {
         assert_eq!(refused(&site.sign_in(key, "").await), "400 invalid_credentials");
     }
@@ -1902,7 +1910,7 @@ async fn the_console_resets_the_second_step_of_a_person() {
     let mails = site.stack.app.state.mailer.captured();
     let told = mails.iter().filter(|mail| mail.subject == "The second step of your Acme account was reset");
     assert_eq!(told.map(|mail| mail.to.as_str()).collect::<Vec<_>>(), [EMAIL, EMAIL]);
-    let of = |keep: bool| (person.to_string(), json!({ "kinds": ["totp"], "keep_password": keep }));
+    let of = |keep: bool| (person.to_string(), json!({ "kinds": ["totp"], "keep_password": keep, "way_left": true }));
     assert_eq!(site.audit("user.second_step_reset").await, [of(true), of(false)]);
     site.stack.teardown().await;
 }
@@ -2085,7 +2093,7 @@ async fn a_second_step_left_by_a_stranger_opens_nothing_for_them() {
     let factors = r.body["factors"].as_array().unwrap();
     assert_eq!(factors.len(), 2, "{}", r.text);
     assert!(factors.iter().all(|factor| factor["before_proof"] == true), "{}", r.text);
-    app.post(&format!("{page}/second-step/reset"), &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    was_reset(&app.post(&format!("{page}/second-step/reset"), &admin.auth, json!({})).await, true);
     let owner = Session::of(&site, "", &by_code("/auth/v1/recover", "recovery").await);
     let r = owner.call(Method::PUT, "/user", Some(json!({ "password": "copper meadow drum nine" }))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);

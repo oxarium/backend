@@ -254,7 +254,7 @@ async fn a_reset_of_the_second_step_stays_within_its_round_trips() {
         let account = claims_of(first["access_token"].as_str().unwrap())["sub"].as_str().unwrap().to_owned();
         let path = format!("/v1/projects/{project}/users/{account}/second-step/reset");
         let before = state.wsdb.counts();
-        stack.app.post(&path, &stack.owner.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+        stack.app.post(&path, &stack.owner.auth, json!({})).await.assert(StatusCode::OK, "");
         reset = fewest(reset, before, state.wsdb.counts());
         let again = "INSERT INTO auth_private.passwords SELECT * FROM kept; DROP TABLE kept";
         sqlx::raw_sql(again).execute(&mut admin).await.unwrap();

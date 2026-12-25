@@ -60,8 +60,7 @@ pub async fn reset_account_second_step(
     ApiJson(req): ApiJson<ResetRequest>,
 ) -> AppResult<impl IntoResponse> {
     caller.recent(&state).await?;
-    accounts::reset_second_step(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, req).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(accounts::reset_second_step(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, req).await?))
 }
 
 pub async fn account(
@@ -99,8 +98,7 @@ pub async fn reset_second_step(
     ApiJson(req): ApiJson<ResetRequest>,
 ) -> AppResult<impl IntoResponse> {
     caller.recent(&state).await?;
-    service::reset_second_step(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, req).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(service::reset_second_step(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, req).await?))
 }
 
 pub async fn ban(

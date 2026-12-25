@@ -23,6 +23,7 @@ use oxarium_backend::enduser::flow::{Macs, PRE_COOKIE, runtime_key};
 use oxarium_backend::enduser::pages::{CSP, PASSKEY_SCRIPT};
 use oxarium_backend::enduser::passkeys::{Challenge, Purpose, Question, Site as Bound};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use time::{Duration, OffsetDateTime};
 use two_projects::{EMAIL, Site, claims_of, site, site_with};
 use uuid::Uuid;
@@ -404,7 +405,7 @@ async fn beside_a_passkey_the_password_is_enough() {
         r.assert(StatusCode::OK, "");
         assert_eq!(r.body["factors"], json!([]), "{place}: {}", r.text);
         let reset = format!("{place}/second-step/reset");
-        app.post(&reset, &owner.auth, json!({ "keep_password": true })).await.assert(StatusCode::NO_CONTENT, "");
+        app.post(&reset, &owner.auth, json!({ "keep_password": true })).await.assert(StatusCode::OK, "");
         assert_eq!(site.stack.scalar(left).await, left_after, "{place}");
         app.post(&reset, &owner.auth, json!({})).await.assert(StatusCode::CONFLICT, "conflict");
     }
@@ -412,6 +413,106 @@ async fn beside_a_passkey_the_password_is_enough() {
                   WHERE action = 'user.second_step_reset' AND metadata -> 'kinds' = '[\"passkey\"]'";
     let audited: i64 = sqlx::query_scalar(kinds).fetch_one(&app.state.db).await.unwrap();
     assert_eq!(audited, 2);
+    site.stack.teardown().await;
+}
+
+/// Nobody is locked out unseen: before a reset the page says whether somebody comes back without a password, with an
+/// address that was proved or a provider, and after it the answer and the audit log whether anything is left.
+#[tokio::test]
+async fn a_reset_says_whether_somebody_can_still_come_in() {
+    let site = site().await;
+    let (app, owner, says) = (&site.stack.app, &site.stack.owner, Says::at(PAGES));
+    let (shop, workspace) = (site.a_id, owner.workspace_id);
+    let own = "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ('{shop}', '{id}', 'x');";
+    let theirs = "INSERT INTO auth_private.passwords (user_id, hash) VALUES ('{id}', 'x');";
+    let mut expected = BTreeMap::new();
+    // An account that has what opens it for itself, one that has it from its person, and that person.
+    for (whose, project, set) in [("own", Some(shop), own), ("inherited", Some(shop), theirs), ("person", None, theirs)]
+    {
+        for n in 0..16 {
+            let [proved, provider, password, keep] = [1, 2, 4, 8].map(|bit| n & bit != 0);
+            let id = site.stack.account(shop, &format!("{whose}{n}@example.test")).await;
+            site.passkey(id, project, &says).await;
+            let place = if whose == "own" { "'{shop}'" } else { "NULL" };
+            let provides = "INSERT INTO auth.identities (user_id, provider, subject, project_id) \
+                            VALUES ('{id}', 'google', '{id}', {place});";
+            let unproved = "UPDATE auth.users SET email_verified = false WHERE id = '{id}'; \
+                            UPDATE auth.consents SET email_confirmed_at = NULL, confirmed_by = NULL \
+                             WHERE user_id = '{id}';";
+            let sql = [(!proved, unproved), (provider, provides), (password, set)];
+            let sql: String = sql.into_iter().filter(|(on, _)| *on).map(|(_, sql)| sql).collect();
+            let sql = sql.replace("{place}", place).replace("{shop}", &shop.to_string());
+            if !sql.is_empty() {
+                site.sql(&sql.replace("{id}", &id.to_string())).await;
+            }
+
+            let page = match project {
+                Some(project) => format!("/v1/projects/{project}/users/{id}"),
+                None => format!("/v1/workspaces/{workspace}/users/{id}"),
+            };
+            let what = format!("{whose}: proved {proved}, provider {provider}, password {password}, kept {keep}");
+            let r = app.get(&page, &owner.auth).await;
+            assert_eq!(r.body["recoverable"], json!(proved || provider), "{what}: {}", r.text);
+            let r = app.post(&format!("{page}/second-step/reset"), &owner.auth, json!({ "keep_password": keep })).await;
+            let way_left = json!(proved || provider || (password && keep));
+            assert_eq!((r.status, &r.body["way_left"]), (StatusCode::OK, &way_left), "{what}: {}", r.text);
+            expected.insert(id.to_string(), way_left);
+        }
+    }
+    assert_eq!(site.kept().await.0, 0);
+    let audited = "SELECT resource_id, metadata -> 'way_left' FROM audit_events \
+                    WHERE action = 'user.second_step_reset'";
+    let audited: Vec<(String, Value)> = sqlx::query_as(audited).fetch_all(&app.state.db).await.unwrap();
+    assert_eq!(audited.into_iter().collect::<BTreeMap<_, _>>(), expected);
+    site.stack.teardown().await;
+}
+
+/// The console shows passkeys among the ways in: an account's own and the person's, which open it over the sign-in
+/// pages. An export names them as well, each where it belongs. Neither says what the device gave us.
+#[tokio::test]
+async fn the_console_and_exports_name_the_passkeys() {
+    let site = site().await;
+    let (app, owner, says) = (&site.stack.app, &site.stack.owner, Says::at(PAGES));
+    let (person, shop, blog) = (site.person().await, site.a_id, site.b_id);
+    let mut devices = Vec::new();
+    for project in [None, Some(shop), Some(blog)] {
+        devices.push(site.passkey(person, project, &says).await);
+    }
+    let ids = site.ids().await;
+    let account = format!("/v1/projects/{shop}/users/{person}");
+    let theirs = format!("/v1/workspaces/{}/users/{person}", owner.workspace_id);
+    let mut told = Vec::new();
+    for (page, expected) in [(&account, &ids[..2]), (&theirs, &ids[..1])] {
+        let r = app.get(page, &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        assert!(r.body["methods"].as_array().unwrap().contains(&json!("passkey")), "{}", r.text);
+        let mut ways = r.body["ways_in"].as_array().unwrap().clone();
+        ways.retain(|way| way["kind"] == "passkey");
+        for (way, id) in ways.iter().zip(expected) {
+            let created = &way["created_at"];
+            let shown = json!({ "id": id, "kind": "passkey", "detail": "Phone", "set_by": "user",
+                                "created_at": created, "last_used_at": null });
+            assert!(*way == shown && created.is_string(), "{way}");
+        }
+        assert_eq!((ways.len(), &r.body["factors"]), (expected.len(), &json!([])), "{}", r.text);
+        told.push(r.text);
+    }
+    let all = [json!([ids[0], null]), json!([ids[1], shop]), json!([ids[2], blog])];
+    for (page, expected) in [(&account, &[json!([ids[1], null])][..]), (&theirs, &all[..])] {
+        let r = app.get(&format!("{page}/export"), &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        let passkeys = r.body["passkeys"].as_array().unwrap();
+        let places: Vec<_> = passkeys.iter().map(|one| json!([one["id"], one["project_id"]])).collect();
+        assert_eq!(places, expected, "{}", r.text);
+        let named = |one: &Value| one["name"] == "Phone" && one["rp_id"] == HOST && one["last_used_at"].is_null();
+        assert!(passkeys.iter().all(named), "{}", r.text);
+        told.push(r.text);
+    }
+    for part in devices.iter().flat_map(|device| [device.id.clone(), device.public_key()]) {
+        for written in [encode(&part), HEXLOWER.encode(&part)] {
+            assert!(told.iter().all(|text| !text.contains(&written)), "{written}");
+        }
+    }
     site.stack.teardown().await;
 }
 

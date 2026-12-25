@@ -23,7 +23,7 @@ use crate::repo::projects::ProjectRow;
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::projects::project_access;
-use crate::service::users::{ListQuery, Reset, ResetRequest, end_second_step, open};
+use crate::service::users::{ListQuery, Reset, ResetDone, ResetRequest, end_second_step, open};
 use crate::state::AppState;
 use crate::validation::{Page, TimePageRequest, Validator};
 use crate::wsdb::{Json, first};
@@ -549,13 +549,13 @@ pub async fn reset_second_step(
     project_id: Uuid,
     id: Uuid,
     req: ResetRequest,
-) -> AppResult<()> {
+) -> AppResult<ResetDone> {
     let (project, access) = project_access(state, caller, project_id).await?;
     admin_only(&access)?;
     let ctx = console_ctx(state, caller, &project).await?;
     let client = web::client_of(state, &ctx, &project.project_ref).await?.ok_or_else(AppError::auth_disabled)?;
     let owner = Owner::Account { project: project.id, id };
-    let Reset { meta, notice, person } = end_second_step(state, project.workspace_id, owner, &req).await?;
+    let Reset { meta, notice, person, done } = end_second_step(state, project.workspace_id, owner, &req).await?;
     if let Some((to, change)) = notice {
         let app = Some(client.branding.app_name.as_str());
         notices::second_step(state, &ctx.tenant, ctx.lang(None), &to, app, change);
@@ -565,7 +565,7 @@ pub async fn reset_second_step(
         let meta = json!({ "project_id": project.id, "account_id": id });
         audit_in(state, caller, project.workspace_id, None, "user.password_ended", person, meta).await;
     }
-    Ok(())
+    Ok(done)
 }
 
 /// `PATCH /v1/projects/{id}/users/{user_id}/attributes` `{ name: value |

@@ -7,7 +7,7 @@
 //! The audit log keeps only user ids, never emails: it is append-only, and
 //! an erased user must leave nothing personal behind.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -23,7 +23,7 @@ use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest, Validator};
-use crate::wsdb::Conn;
+use crate::wsdb::{Conn, first};
 
 const REASON_MAX: usize = 200;
 const SEARCH_MAX: usize = 100;
@@ -246,6 +246,14 @@ pub async fn revoke_sessions(state: &AppState, caller: &Caller, workspace_id: Uu
     audit(state, caller, workspace_id, "user.sessions_revoked", user_id, json!({})).await
 }
 
+/// The answer to a reset.
+#[derive(Debug, Serialize)]
+pub struct ResetDone {
+    /// Something is left to come in with: an address that was proved, a
+    /// provider or a password.
+    pub way_left: bool,
+}
+
 /// What a reset did ([`end_second_step`]).
 pub(crate) struct Reset {
     /// Of the audit event.
@@ -254,6 +262,7 @@ pub(crate) struct Reset {
     pub notice: Option<(String, Change)>,
     /// The person whose password of the workspace's pages went with their account's second step.
     pub person: Option<Uuid>,
+    pub done: ResetDone,
 }
 
 /// Takes the second step of `owner` away ([`factors::reset`]): `404` without such an owner, `409` when they have none.
@@ -268,18 +277,20 @@ pub(crate) async fn end_second_step(
     let mut conn = open(state, workspace_id).await?;
     let outcome = factors::settle(state, workspace_id, &mut conn, &Ask::of_an_admin(owner), |look| {
         if !look.guarded() && look.passkeys.is_empty() {
-            return Err(AppError::conflict(ErrorCode::Conflict, "There is no second step to reset."));
+            return Err(AppError::conflict(ErrorCode::Conflict, "There is no second step and no passkey to reset."));
         }
-        let meta = json!({ "kinds": look.kinds(&look.all()), "keep_password": keep_password });
         let person = (look.pages_password && !keep_password).then_some(look.user);
-        Ok(Verdict::Write((meta, person), factors::reset(owner, look, keep_password)))
+        let (writes, left) = factors::reset(owner, look, keep_password);
+        Ok(Verdict::Write((look.kinds(&look.all()), person, left), writes))
     })
     .await?;
     drop(conn);
     match outcome {
-        Outcome::Written((meta, person), written) => {
+        Outcome::Written((kinds, person, left), written) => {
             written.ended.tell(state, workspace_id).await;
-            Ok(Reset { meta, notice: written.notice, person })
+            let way_left = first(written.results.into_iter().nth(left))?.unwrap_or(false);
+            let meta = json!({ "kinds": kinds, "keep_password": keep_password, "way_left": way_left });
+            Ok(Reset { meta, notice: written.notice, person, done: ResetDone { way_left } })
         }
         Outcome::Refused(refused) => Err(refused),
         Outcome::Wrong(..) | Outcome::Gone | Outcome::Taken => Err(AppError::not_found()),
@@ -295,17 +306,18 @@ pub async fn reset_second_step(
     workspace_id: Uuid,
     user_id: Uuid,
     req: ResetRequest,
-) -> AppResult<()> {
+) -> AppResult<ResetDone> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::EndUserErase)?;
     let workspace = repo::workspaces::get(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
-    let Reset { meta, notice, .. } = end_second_step(state, workspace_id, Owner::Person(user_id), &req).await?;
+    let Reset { meta, notice, done, .. } = end_second_step(state, workspace_id, Owner::Person(user_id), &req).await?;
     let tenant = tenant(state, &workspace.slug).await?;
     if let (Some(tenant), Some((to, change))) = (tenant, notice) {
         // Nobody knows the person's language here: English, as for every mail that the console causes.
         notices::second_step(state, &tenant, Lang::En, &to, None, change);
     }
-    audit(state, caller, workspace_id, "user.second_step_reset", user_id, meta).await
+    audit(state, caller, workspace_id, "user.second_step_reset", user_id, meta).await?;
+    Ok(done)
 }
 
 /// `DELETE /v1/workspaces/{id}/users/{user_id}` `{ confirm_email }`: erases
