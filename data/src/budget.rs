@@ -6,6 +6,9 @@
 //! - What is charged is what has arrived or been built, never what a request's header announces.
 //! - A request that has no room yet reads nothing of its body (it stays in the socket). One that
 //!   reads is charged for its connection's buffers ([`READER`]) and for the buffer its body is in.
+//! - What a request turns into is charged like what it brings: its head when that is large ([`head`]),
+//!   and its statement with the parameters and settings while it waits and runs. The task that runs it
+//!   holds these charges, so they last as long as it does, also when its client has gone.
 //! - The rows of an answer are charged as they arrive from the database, a large one before it is
 //!   read. The answer is put together from them part by part as the client takes it ([`Payload`],
 //!   [`Charged`]), so a page is never there twice, and a row's charge goes back when what holds it is
@@ -51,8 +54,10 @@ const WAITING: usize = 1 << 20;
 /// What a request that waits counts for at least: what its connection has read already (hyper reads one
 /// part ahead).
 const WAITER: usize = 8 << 10;
-/// How many refused bodies are read to their end at a time ([`drain`]).
-const DRAINS: usize = 128;
+/// The most that the connections hold whose refused bodies are read to their end ([`drain`]).
+const DRAINS: usize = 1 << 20;
+/// A head up to this size fits the first buffer of its connection, which every connection has.
+const HEAD_FREE: usize = 8 << 10;
 /// The part of an answer that the connection takes at a time.
 const CHUNK: usize = 64 << 10;
 /// An answer that the client does not take for this long ends its connection.
@@ -290,15 +295,26 @@ fn joined(parts: Vec<Vec<u8>>, len: usize) -> Bytes {
     Bytes::from(all)
 }
 
+/// What a request's head takes: the read buffer of its connection, which stays as large for as long as the
+/// connection is open. It has room for [`HEAD_FREE`] more before each read, in whatever pieces the head
+/// came, and doubles for it. A head that fits the first buffer costs nothing.
+pub fn head(parts: &hyper::http::request::Parts) -> usize {
+    // What stands around the words of the first line, and around each header.
+    let line = parts.method.as_str().len() + parts.uri.path_and_query().map_or(0, |p| p.as_str().len()) + 14;
+    let size = parts.headers.iter().fold(line, |n, (name, value)| n + name.as_str().len() + value.len() + 4);
+    if size <= HEAD_FREE { 0 } else { (size + HEAD_FREE).next_power_of_two() }
+}
+
 /// Reads the rest of a body that is refused, at most `max` bytes and for at most `within`, and keeps
 /// nothing of it. A connection closed with unread bytes is reset, and the reset can overtake the
-/// answer: the client would see a broken connection in place of its `401`. Only [`DRAINS`] at a time;
-/// past that the connection is closed as it is.
-pub async fn drain<B>(budget: &Budget, body: B, max: usize, within: Duration)
+/// answer: the client would see a broken connection in place of its `401`. Only while the connections it
+/// does this for hold less than [`DRAINS`] in all, this one `holds`; past that it is closed as it is.
+pub async fn drain<B>(budget: &Budget, body: B, max: usize, holds: usize, within: Duration)
 where
     B: hyper::body::Body<Data = Bytes>,
 {
-    let Ok(_place) = budget.drains.try_acquire() else { return };
+    let Ok(holds) = u32::try_from(holds.max(WAITER)) else { return };
+    let Ok(_place) = budget.drains.try_acquire_many(holds) else { return };
     let mut body = std::pin::pin!(body);
     let mut left = max;
     let rest = async {
@@ -458,21 +474,21 @@ pub struct Charged {
     rest: Payload,
     charge: Charge,
     ledger: Option<Arc<Ledger>>,
-    /// Its request's place, let go with the last part.
-    place: Option<OwnedSemaphorePermit>,
+    /// Its request's place and the charge of its head, let go with the last part.
+    request: (Option<OwnedSemaphorePermit>, Charge),
 }
 
 impl Charged {
     pub fn new(body: Payload, charge: Charge, ledger: Option<Arc<Ledger>>) -> Self {
-        Self { rest: body, charge, ledger, place: None }
+        Self { rest: body, charge, ledger, request: Default::default() }
     }
 
     pub fn plain(body: Payload) -> Self {
-        Self { rest: body, charge: Charge::default(), ledger: None, place: None }
+        Self::new(body, Charge::default(), None)
     }
 
-    pub fn keep(&mut self, place: Option<OwnedSemaphorePermit>) {
-        self.place = place;
+    pub fn keep(&mut self, place: Option<OwnedSemaphorePermit>, head: Charge) {
+        self.request = (place, head);
     }
 }
 
@@ -694,6 +710,16 @@ mod tests {
         drop(all);
         assert!(waiters.join_all().await.into_iter().all(|got| got), "the others get theirs");
         assert_eq!(budget.waiting.available_permits(), WAITING);
+    }
+
+    #[test]
+    fn a_head_weighs_what_its_connection_keeps_for_it() {
+        let head = |fill: usize| {
+            let req = hyper::Request::get("/rest/v1/notes?select=id").header("x-fill", "f".repeat(fill));
+            super::head(&req.body(()).unwrap().into_parts().0)
+        };
+        assert_eq!((head(10), head(8000)), (0, 0), "every connection has a buffer of 8 KiB");
+        assert_eq!((head(8 << 10), head(15 << 10), head(32 << 10)), (32 << 10, 32 << 10, 64 << 10));
     }
 
     /// Bodies whose parts are a few bytes each, every one a piece of a large buffer.

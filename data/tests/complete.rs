@@ -1,5 +1,5 @@
 //! Complete input against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): values reach it as they were
-//! written, and what is answered is bounded.
+//! written, what is answered is bounded, and what a request holds is charged for as long as it is held.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -292,6 +292,54 @@ async fn a_read_far_past_the_limit_is_left() {
     })
     .await
     .expect("nothing of it runs any more");
+}
+
+/// Waits until less than `BYTES - n` is free, or for a second; what is free then.
+async fn free_below(service: &Service<Straight>, n: usize) -> usize {
+    for _ in 0..100 {
+        if service.bytes_free() <= BYTES - n {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    service.bytes_free()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_request_holds_is_charged_until_it_is_let_go() {
+    let sql = "CREATE TABLE notes (id int8 PRIMARY KEY, body text); ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
+        CREATE POLICY everyone ON notes USING (true); GRANT SELECT ON notes TO anon; \
+        CREATE FUNCTION nap(v text) RETURNS int LANGUAGE sql AS $$SELECT length(v) FROM pg_sleep(1.5)$$; \
+        GRANT EXECUTE ON FUNCTION nap(text) TO anon";
+    let Some((_admin, service)) = project("cpl_held", sql, 1).await else { return };
+    let half = 512 << 10;
+    let body = format!(r#"{{"v":"{}"}}"#, "x".repeat(half));
+    let client = tokio::spawn({
+        let service = service.clone();
+        async move { ask(&service, "a", "POST", "/rest/v1/rpc/nap", &[], body).await.0 }
+    });
+    assert!(free_below(&service, half).await <= BYTES - half, "the body is charged while the statement runs");
+    // The one connection is taken: this request waits, with a statement of 1,000 values.
+    let waits = tokio::spawn({
+        let service = service.clone();
+        let uri = format!("/rest/v1/notes?select={}", vec!["body"; 1000].join(","));
+        async move { ask(&service, "a", "GET", &uri, &[], "").await.0 }
+    });
+    let free = free_below(&service, half + (64 << 10)).await;
+    assert!(free <= BYTES - half - (64 << 10), "a statement that waits is charged: {} KiB free", free >> 10);
+    // The client goes away; the statement runs on, and what it was made of is still there.
+    client.abort();
+    sleep(Duration::from_millis(100)).await;
+    let free = service.bytes_free();
+    assert!(free <= BYTES - half, "held by nobody's request, still charged: {} KiB free", free >> 10);
+    assert_eq!(waits.await.unwrap(), 200);
+    for _ in 0..100 {
+        if service.bytes_free() == BYTES {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(service.bytes_free(), BYTES, "all of it is given back");
 }
 
 #[tokio::test]
