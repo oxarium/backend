@@ -760,17 +760,26 @@ fn signature_ok(secret: &str, body: &[u8], header: Option<&str>) -> bool {
     mac.verify_slice(&given).is_ok()
 }
 
+/// The secret GitHub signs its deliveries with. `401` for one that is not
+/// signed and while no app is registered: nothing of it has to be read then.
+pub async fn webhook_secret(state: &AppState, signature: Option<&str>) -> AppResult<String> {
+    if !signature.is_some_and(|given| given.starts_with("sha256=")) {
+        return Err(AppError::unauthenticated());
+    }
+    app_record(state).await?.map(|app| app.webhook_secret).ok_or_else(AppError::unauthenticated)
+}
+
 /// `POST /webhooks/github`. `Ok(())` is `204`: for every verified
 /// delivery, also ones that are ignored or were seen before.
 pub async fn webhook(
     state: &AppState,
+    secret: &str,
     event: Option<&str>,
     delivery: Option<&str>,
     signature: Option<&str>,
     body: &[u8],
 ) -> AppResult<()> {
-    let app = app_record(state).await?.ok_or_else(AppError::unauthenticated)?;
-    if !signature_ok(&app.webhook_secret, body, signature) {
+    if !signature_ok(secret, body, signature) {
         return Err(AppError::unauthenticated());
     }
     let delivery = delivery

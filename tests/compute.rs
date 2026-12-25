@@ -4834,6 +4834,17 @@ async fn github_delivery(app: &TestApp, event: &str, delivery: &str, signature: 
     app.send(req.body(axum::body::Body::from(body.to_vec())).unwrap()).await
 }
 
+/// The answer to a delivery whose body never comes.
+async fn github_refuses_before_the_body(app: &TestApp, signature: Option<&str>) {
+    let mut req = http::Request::builder().method(http::Method::POST).uri("/webhooks/github");
+    if let Some(signature) = signature {
+        req = req.header("x-hub-signature-256", signature);
+    }
+    let answer = app.send(req.body(common::never_comes()).unwrap());
+    let answer = tokio::time::timeout(Duration::from_secs(10), answer).await.expect("an answer without the body");
+    answer.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+}
+
 /// The value of `state=` in a URL or page.
 fn state_in(text: &str) -> String {
     let rest = text.split("state=").nth(1).expect("a state");
@@ -4917,6 +4928,7 @@ async fn github_app_installations_links_and_webhooks() {
     github_delivery(app, "push", "d-0", Some("sha256=00"), b"{}")
         .await
         .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    github_refuses_before_the_body(app, Some("sha256=00")).await;
 
     // The hand-off page: operators only, a form post from the dashboard.
     let form = |auth: &Auth, origin: Option<&str>| {
@@ -5105,6 +5117,7 @@ async fn github_app_installations_links_and_webhooks() {
     github_delivery(app, "push", "d-1", None, push.as_bytes())
         .await
         .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    github_refuses_before_the_body(app, None).await;
     let wrong = github_signature("another-secret", push.as_bytes());
     github_delivery(app, "push", "d-1", Some(&wrong), push.as_bytes()).await.assert(StatusCode::UNAUTHORIZED, "");
     let tampered = push.replace("main", "evil");

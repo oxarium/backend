@@ -227,9 +227,9 @@ async fn the_schema_cache_holds_open_objects_only(addr: &str) {
     };
     assert_eq!(names(&anon), ["child", "inv", "open_t"], "RLS tables and invoker views only");
     let open = anon.relation(anon.find("cache", "open_t").unwrap());
-    let cols: Vec<&str> = open.columns.iter().map(|c| c.name.as_str()).collect();
+    let cols: Vec<&str> = open.columns.iter().map(|c| c.name).collect();
     assert_eq!(cols, ["id", "name"], "the column anon may not read is not in it");
-    assert!(open.is_unique(&["id".to_owned()]));
+    assert!(open.is_unique(oxa_data::schema::Names::of("id")));
     assert_eq!(anon.foreign_keys().len(), 1);
     let service = load(&mut c, "service_role", "load_service").await;
     assert_eq!(names(&service), ["child", "definer", "inv", "norls", "open_t"], "never a materialized view");
