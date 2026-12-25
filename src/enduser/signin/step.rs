@@ -529,12 +529,12 @@ impl<'a> Step<'a> {
             let (text, more) = if recovery { (T::StepUseDevice, "") } else { (T::StepUseRecovery, "&recovery=1") };
             page.link(&format!("{here}{more}"), page.t(text));
         }
-        page.p(page.t(T::StepLost));
+        page.small(page.t(T::StepLost));
         match &self.whose {
             Whose::Person(_) => page.link(&c.href("signin"), page.t(T::StartOver)),
             Whose::Again(_) => page.link("/account", page.t(T::StepBack)),
             Whose::Account { flow, .. } => {
-                page.p(page.t(T::StepForeign));
+                page.small(page.t(T::StepForeign));
                 let fresh = Flow { fresh: true, ..Flow::clone(flow) };
                 page.link(&format!("/signin?flow={}", ctx.macs.flow(&fresh)), page.t(T::UseAnotherAccount))
             }

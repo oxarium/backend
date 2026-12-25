@@ -7,10 +7,12 @@
 //! `form-action` (browsers apply it to the redirects after a form post).
 
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use axum::response::{IntoResponse, Response};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use sha2::{Digest, Sha256};
 
 /// auth.md "Pages". `form-action` gains the app's origin ([`csp_with`]),
 /// never a provider's: the start goes on with a refresh
@@ -57,14 +59,18 @@ impl Lang {
 /// Every text of the pages.
 #[derive(Clone, Copy, Debug)]
 pub enum T {
+    /// `{name}`: the app's, or the workspace's.
     SignInTo,
+    /// `{name}`: the workspace's.
     WithAccount,
     Email,
     Password,
     NewPassword,
     SignIn,
     SendCode,
-    OrCode,
+    /// Between the providers and the form.
+    Or,
+    NoAccount,
     CreateAccount,
     Forgot,
     SignUpTitle,
@@ -153,10 +159,10 @@ pub enum T {
 pub fn t(lang: Lang, key: T) -> &'static str {
     use T::*;
     match (lang, key) {
-        (Lang::En, SignInTo) => "Sign in to",
-        (Lang::Id, SignInTo) => "Masuk ke",
-        (Lang::En, WithAccount) => "with your account of",
-        (Lang::Id, WithAccount) => "dengan akun",
+        (Lang::En, SignInTo) => "Sign in to {name}",
+        (Lang::Id, SignInTo) => "Masuk ke {name}",
+        (Lang::En, WithAccount) => "With your {name} account",
+        (Lang::Id, WithAccount) => "Dengan akun {name} Anda",
         (Lang::En, Email) => "Email",
         (Lang::Id, Email) => "Email",
         (Lang::En, Password) => "Password",
@@ -167,8 +173,10 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, SignIn) => "Masuk",
         (Lang::En, SendCode) => "Email me a code",
         (Lang::Id, SendCode) => "Kirim kode ke email saya",
-        (Lang::En, OrCode) => "Or sign in with a code sent to your email",
-        (Lang::Id, OrCode) => "Atau masuk dengan kode yang dikirim ke email Anda",
+        (Lang::En, Or) => "or",
+        (Lang::Id, Or) => "atau",
+        (Lang::En, NoAccount) => "New here?",
+        (Lang::Id, NoAccount) => "Belum punya akun?",
         (Lang::En, CreateAccount) => "Create an account",
         (Lang::Id, CreateAccount) => "Buat akun",
         (Lang::En, Forgot) => "Forgot your password?",
@@ -381,6 +389,10 @@ pub struct Page {
     referrer: &'static str,
     /// Where a `<meta http-equiv="refresh">` sends the browser on, if anywhere.
     refresh: Option<String>,
+    /// The title says whose page it is, so nothing above it does.
+    named: bool,
+    /// Sections below each other in place of one card.
+    wide: bool,
 }
 
 impl Page {
@@ -391,7 +403,21 @@ impl Page {
             assets: "/assets".to_owned(),
             referrer: "no-referrer",
             refresh: None,
+            named: false,
+            wide: false,
         }
+    }
+
+    /// The title has the app's name in it: the line above it, which says whose page this is, is left out.
+    pub fn named(&mut self) -> &mut Self {
+        self.named = true;
+        self
+    }
+
+    /// A page of sections ([`Self::section`]).
+    pub fn wide(&mut self) -> &mut Self {
+        self.wide = true;
+        self
     }
 
     /// The stylesheets below another path (a project's API host serves them
@@ -432,15 +458,90 @@ impl Page {
     }
 
     pub fn p(&mut self, text: &str) -> &mut Self {
-        let _ = write!(self.body, "<p>{}</p>", esc(text));
+        self.paragraph("", text)
+    }
+
+    fn paragraph(&mut self, attributes: &str, text: &str) -> &mut Self {
+        let _ = write!(self.body, "<p{attributes}>{}</p>", esc(text));
         self
+    }
+
+    /// What belongs to the title, right below it.
+    pub fn under(&mut self, text: &str) -> &mut Self {
+        self.paragraph(" class=\"under\"", text)
+    }
+
+    /// A remark beside the matter.
+    pub fn small(&mut self, text: &str) -> &mut Self {
+        self.paragraph(" class=\"small\"", text)
+    }
+
+    /// The line between two ways to go on.
+    pub fn or(&mut self) -> &mut Self {
+        self.paragraph(" class=\"or\"", self.t(T::Or))
     }
 
     pub fn error(&mut self, text: Option<&str>) -> &mut Self {
         if let Some(text) = text {
-            let _ = write!(self.body, "<p class=\"error\" role=\"alert\">{}</p>", esc(text));
+            self.paragraph(" class=\"error\" role=\"alert\"", text);
         }
         self
+    }
+
+    /// What was done.
+    pub fn notice(&mut self, text: Option<&str>) -> &mut Self {
+        if let Some(text) = text {
+            self.paragraph(" class=\"notice\" role=\"status\"", text);
+        }
+        self
+    }
+
+    /// The title of a [`Self::wide`] page and whose it is, with the way out beside them.
+    pub fn top(&mut self, title: &str, whose: &str, (href, leave): (&str, &str)) -> &mut Self {
+        self.raw("<div class=\"top\"><div>").h1(title).under(whose).raw("</div>");
+        self.link_button(href, leave, true).raw("</div>")
+    }
+
+    /// A part of a [`Self::wide`] page: its title and what it is for, beside what follows.
+    pub fn section(&mut self, title: &str, help: Option<&str>) -> &mut Self {
+        let _ = write!(self.body, "<section><header><h2>{}</h2>", esc(title));
+        if let Some(help) = help {
+            self.p(help);
+        }
+        self.raw("</header><div>")
+    }
+
+    pub fn end_section(&mut self) -> &mut Self {
+        self.raw("</div></section>")
+    }
+
+    /// A list of things that the person has, each a [`Self::row`].
+    pub fn rows(&mut self) -> &mut Self {
+        self.raw("<ul class=\"rows\">")
+    }
+
+    /// The name of one of them and what is known of it. A form of its own or a [`Self::tag`] may follow, then
+    /// [`Self::end_row`].
+    pub fn row(&mut self, name: &str, known: &[String]) -> &mut Self {
+        let _ = write!(self.body, "<li><div><strong>{}</strong>", esc(name));
+        for fact in known {
+            let _ = write!(self.body, "<span>{}</span>", esc(fact));
+        }
+        self.raw("</div>")
+    }
+
+    /// What sets this [`Self::row`] apart.
+    pub fn tag(&mut self, text: &str) -> &mut Self {
+        let _ = write!(self.body, "<span class=\"tag\">{}</span>", esc(text));
+        self
+    }
+
+    pub fn end_row(&mut self) -> &mut Self {
+        self.raw("</li>")
+    }
+
+    pub fn end_rows(&mut self) -> &mut Self {
+        self.raw("</ul>")
     }
 
     /// `<form method=post action=…>` with the CSRF token and hidden fields.
@@ -470,6 +571,29 @@ impl Page {
         self
     }
 
+    /// [`Self::input`] with a link beside its label. The link comes after the field for the keyboard too.
+    pub fn input_beside(
+        &mut self,
+        label: &str,
+        name: &str,
+        kind: &str,
+        extra: &str,
+        (href, text): (&str, &str),
+    ) -> &mut Self {
+        let _ = write!(
+            self.body,
+            "<div class=\"field\"><label for=\"{name}\">{}</label>\
+             <input id=\"{name}\" name=\"{name}\" type=\"{}\" value=\"\" required {extra}>\
+             <a href=\"{}\">{}</a></div>",
+            esc(label),
+            esc(kind),
+            esc(href),
+            esc(text),
+            name = esc(name),
+        );
+        self
+    }
+
     /// One of `options`, each its value and its text; `chosen` is the value of the one that it begins with.
     pub fn select(&mut self, label: &str, name: &str, options: &[(String, String)], chosen: &str) -> &mut Self {
         let _ = write!(self.body, "<label>{}<select name=\"{}\">", esc(label), esc(name));
@@ -484,7 +608,27 @@ impl Page {
     pub fn button(&mut self, text: &str, name: Option<(&str, &str)>, secondary: bool) -> &mut Self {
         let class = if secondary { " class=\"secondary\"" } else { "" };
         let named = name.map(|(n, v)| format!(" name=\"{}\" value=\"{}\"", esc(n), esc(v))).unwrap_or_default();
-        let _ = write!(self.body, "<button type=\"submit\"{class}{named}>{}</button>", esc(text));
+        self.submit(&format!("{class}{named}"), text)
+    }
+
+    /// Another button of the form, which sends it to `path` whether or not its fields are filled in.
+    pub fn button_to(&mut self, path: &str, text: &str, (name, value): (&str, &str)) -> &mut Self {
+        let to = format!(
+            " class=\"secondary\" formaction=\"{}\" formnovalidate name=\"{}\" value=\"{}\"",
+            esc(path),
+            esc(name),
+            esc(value)
+        );
+        self.submit(&to, text)
+    }
+
+    /// The button for what cannot be undone.
+    pub fn danger(&mut self, text: &str) -> &mut Self {
+        self.submit(" class=\"danger\"", text)
+    }
+
+    fn submit(&mut self, attributes: &str, text: &str) -> &mut Self {
+        let _ = write!(self.body, "<button type=\"submit\"{attributes}>{}</button>", esc(text));
         self
     }
 
@@ -494,7 +638,21 @@ impl Page {
     }
 
     pub fn link(&mut self, href: &str, text: &str) -> &mut Self {
-        let _ = write!(self.body, "<p class=\"link\"><a href=\"{}\">{}</a></p>", esc(href), esc(text));
+        self.link_after("", href, text)
+    }
+
+    /// A link that is the way on from here, so it looks like a button.
+    pub fn link_button(&mut self, href: &str, text: &str, secondary: bool) -> &mut Self {
+        let class = if secondary { "button secondary" } else { "button" };
+        let _ = write!(self.body, "<a href=\"{}\" class=\"{class}\">{}</a>", esc(href), esc(text));
+        self
+    }
+
+    /// [`Self::link`] behind a word on whom it is for.
+    pub fn link_after(&mut self, ask: &str, href: &str, text: &str) -> &mut Self {
+        let gap = if ask.is_empty() { "" } else { " " };
+        let ask = esc(ask);
+        let _ = write!(self.body, "<p class=\"link\">{ask}{gap}<a href=\"{}\">{}</a></p>", esc(href), esc(text));
         self
     }
 
@@ -506,18 +664,20 @@ impl Page {
             out,
             "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+             <meta name=\"color-scheme\" content=\"light dark\">\
              <meta name=\"referrer\" content=\"{}\">{}<title>{}</title>\
-             <link rel=\"stylesheet\" href=\"{}/signin.css\">\
-             <link rel=\"stylesheet\" href=\"{}/accent/{}.css\"></head><body><main>",
+             <link rel=\"stylesheet\" href=\"{assets}/signin.css?{look}\">\
+             <link rel=\"stylesheet\" href=\"{assets}/accent/{}.css?{look}\"></head><body{}><main>",
             self.lang.code(),
             self.referrer,
             self.refresh
                 .as_deref()
                 .map_or(String::new(), |url| format!("<meta http-equiv=\"refresh\" content=\"0;url={}\">", esc(url))),
             esc(title),
-            esc(&self.assets),
-            esc(&self.assets),
-            esc(accent)
+            esc(accent),
+            if self.wide { " class=\"wide\"" } else { "" },
+            assets = esc(&self.assets),
+            look = *LOOK,
         );
         // A page that refreshes loads nothing that is not cached: a browser
         // starts the refresh only once the page has loaded, pictures too.
@@ -526,23 +686,11 @@ impl Page {
         {
             let _ = write!(out, "<img class=\"logo\" src=\"{}\" alt=\"\">", esc(logo));
         }
-        let _ = write!(out, "<p class=\"brand\">{} ", esc(self.t(T::SignInTo)));
-        match brand.app {
-            Some(app) => {
-                let _ = write!(
-                    out,
-                    "<strong>{}</strong> {} <strong>{}</strong>",
-                    esc(app),
-                    esc(self.t(T::WithAccount)),
-                    esc(brand.workspace)
-                );
-            }
-            None => {
-                let _ = write!(out, "<strong>{}</strong>", esc(brand.workspace));
-            }
+        if !self.named {
+            let _ = write!(out, "<p class=\"brand\">{}</p>", esc(brand.app.unwrap_or(brand.workspace)));
         }
-        out.push_str("</p>");
         out.push_str(&self.body);
+        out.push_str("</main>");
         let links: Vec<String> = [(brand.terms_url, T::Terms), (brand.privacy_url, T::Privacy)]
             .into_iter()
             .filter_map(|(url, key)| {
@@ -551,9 +699,9 @@ impl Page {
             })
             .collect();
         if !links.is_empty() {
-            let _ = write!(out, "<footer>{}</footer>", links.join(" · "));
+            let _ = write!(out, "<footer>{}</footer>", links.concat());
         }
-        out.push_str("</main></body></html>");
+        out.push_str("</body></html>");
         out
     }
 }
@@ -638,48 +786,73 @@ pub fn html_to(status: StatusCode, document: String, form_targets: &[String]) ->
 }
 
 /// `/assets/signin.css`.
-pub const STYLESHEET: &str = "\
-*{box-sizing:border-box}\
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
-font:16px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:#f4f5f7;color:#16181d}\
-main{width:100%;max-width:400px;margin:24px;padding:32px;background:#fff;border-radius:12px;\
-box-shadow:0 1px 3px rgba(0,0,0,.08),0 8px 24px rgba(0,0,0,.06)}\
-h1{font-size:22px;margin:0 0 16px}\
-.brand{color:#555;margin:0 0 20px;font-size:14px}\
-.logo{display:block;max-height:48px;max-width:160px;margin:0 0 16px}\
-label{display:block;margin:0 0 14px;font-size:14px;font-weight:600}\
-input,select{display:block;width:100%;margin-top:6px;padding:10px 12px;font:inherit;border:1px solid #c9ccd3;\
-border-radius:8px}\
-select{background:#fff;color:inherit}\
-input:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px}\
-button{width:100%;padding:11px;font:inherit;font-weight:600;border:0;border-radius:8px;\
-background:var(--accent);color:var(--on-accent);cursor:pointer;margin:4px 0 8px}\
-button.secondary{background:#e9eaee;color:#16181d}\
-form{margin:0 0 16px}\
-.error{color:#a3111a;background:#fdecee;padding:10px 12px;border-radius:8px;font-size:14px}\
-.link{margin:8px 0;font-size:14px}\
-a{color:inherit}\
-ul{padding-left:20px}\
-.key{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}\
-footer{margin-top:24px;font-size:13px;color:#666}\
-@media (prefers-color-scheme:dark){body{background:#111317;color:#e8e9ec}main{background:#1b1e24}\
-.brand,footer{color:#a4a8b1}input,select{background:#111317;color:inherit;border-color:#3a3f49}\
-button.secondary{background:#2a2e36;color:#e8e9ec}.error{background:#3a1418;color:#ffb3b9}}";
+pub const STYLESHEET: &str = include_str!("signin.css");
+
+/// What ends the addresses of the stylesheets: a browser keeps them for a day, so others need another address.
+static LOOK: LazyLock<String> = LazyLock::new(|| {
+    // How an accent is served shows on one that dark mode keeps and one that it changes.
+    let accents = ["ffe600", "1d4ed8"].into_iter().filter_map(accent_stylesheet);
+    let all = accents.fold(Sha256::new_with_prefix(STYLESHEET), |all, accent| all.chain_update(accent));
+    data_encoding::HEXLOWER.encode(&all.finalize()[..4])
+});
+
+type Rgb = [u8; 3];
+
+/// The card of dark mode, `--card` in the stylesheet.
+const DARK_CARD: Rgb = [0x1b, 0x1e, 0x24];
 
 /// `/assets/accent/<rrggbb>.css`: the project's colour and the text colour
-/// with the better contrast on it (WCAG relative luminance).
+/// with the better contrast on it. Dark mode has a colour of its own where
+/// this one hardly stands out from its card.
 pub fn accent_stylesheet(hex: &str) -> Option<String> {
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let channel = |i: usize| {
-        let v = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0)) / 255.0;
-        if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    let luminance = 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    let mut css = format!(":root{{{}}}", accent_colours([r, g, b]));
+    if let Some(lighter) = on_dark([r, g, b]) {
+        let _ = write!(css, "@media (prefers-color-scheme:dark){{:root{{{}}}}}", accent_colours(lighter));
+    }
+    Some(css)
+}
+
+fn accent_colours(accent: Rgb) -> String {
+    let [r, g, b] = accent;
+    let luminance = luminance(accent);
     // Contrast with white is 1.05 / (L + 0.05), with near-black (L + 0.05) / 0.06.
     let on = if 1.05 / (luminance + 0.05) >= (luminance + 0.05) / 0.06 { "#ffffff" } else { "#111111" };
-    Some(format!(":root{{--accent:#{};--on-accent:{on}}}", hex.to_ascii_lowercase()))
+    format!("--accent:#{r:02x}{g:02x}{b:02x};--on-accent:{on}")
+}
+
+/// In place of an accent with a contrast below 3:1 on the dark card (WCAG's least for a control): near-white for one
+/// that is hardly a colour, else the same hue brighter, and from the brightest on towards white, as far as it needs.
+fn on_dark(accent: Rgb) -> Option<Rgb> {
+    let stands_out = |colour: &Rgb| (luminance(*colour) + 0.05) / (luminance(DARK_CARD) + 0.05) >= 3.0;
+    if stands_out(&accent) {
+        return None;
+    }
+    let [r, g, b] = accent;
+    let most = r.max(g).max(b);
+    if most - r.min(g).min(b) < 24 {
+        return Some([0xf1, 0xf2, 0xf4]);
+    }
+    let brightest = accent.map(|channel| (f64::from(channel) * 255.0 / f64::from(most)).round() as u8);
+    let steps = |from: Rgb, to: Rgb| (1..=20).map(move |step| between(from, to, f64::from(step) / 20.0));
+    steps(accent, brightest).chain(steps(brightest, [255; 3])).find(stands_out)
+}
+
+/// The colour that is `part` of the way from `a` to `b`.
+fn between(a: Rgb, b: Rgb, part: f64) -> Rgb {
+    std::array::from_fn(|i| (f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * part).round() as u8)
+}
+
+/// WCAG relative luminance.
+fn luminance(colour: Rgb) -> f64 {
+    let [r, g, b] = colour.map(|channel| {
+        let v = f64::from(channel) / 255.0;
+        if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 #[cfg(test)]
@@ -706,26 +879,66 @@ mod tests {
     #[test]
     fn accent_contrast() {
         assert_eq!(accent_stylesheet("FFE600").as_deref(), Some(":root{--accent:#ffe600;--on-accent:#111111}"));
-        assert_eq!(accent_stylesheet("1d4ed8").as_deref(), Some(":root{--accent:#1d4ed8;--on-accent:#ffffff}"));
+        assert_eq!(accent_stylesheet("c65129").as_deref(), Some(":root{--accent:#c65129;--on-accent:#ffffff}"));
         assert_eq!(accent_stylesheet("1d4ed"), None);
         assert_eq!(accent_stylesheet("zzzzzz"), None);
+    }
+
+    /// An accent that would hardly be seen on the dark card has another colour there, with a text that can be read.
+    #[test]
+    fn accent_on_dark() {
+        assert!(STYLESHEET.contains("--card:#1b1e24"), "the card that the accents are measured against");
+        let dark =
+            |hex| accent_stylesheet(hex).unwrap().split_once("(prefers-color-scheme:dark)").unwrap().1.to_owned();
+        assert_eq!(dark("1f2328"), "{:root{--accent:#f1f2f4;--on-accent:#111111}}", "hardly a colour: near-white");
+        assert_eq!(dark("000000"), "{:root{--accent:#f1f2f4;--on-accent:#111111}}");
+        assert_eq!(dark("1d4ed8"), "{:root{--accent:#2159f5;--on-accent:#ffffff}}", "blue stays blue");
+        for hex in ["000080", "0000ff", "400000", "003300", "1a0033", "7f1d1d", "14532d"] {
+            let accent = dark(hex);
+            let [_, r, g, b] = u32::from_str_radix(&accent[17..23], 16).unwrap().to_be_bytes();
+            let contrast = (luminance([r, g, b]) + 0.05) / (luminance(DARK_CARD) + 0.05);
+            assert!((3.0..4.5).contains(&contrast), "{hex}: {accent}: {contrast}");
+        }
+    }
+
+    /// A stylesheet that changed has an address of its own: browsers keep the one before it for a day.
+    #[test]
+    fn stylesheets_have_the_address_of_their_content() {
+        let html = Page::new(Lang::En).render("t", &brand("Kedai", None));
+        let look = html.split_once("/assets/signin.css?").unwrap().1.split('"').next().unwrap();
+        assert!(look.len() == 8 && look.bytes().all(|b| b.is_ascii_hexdigit()), "{look}");
+        assert!(html.contains(&format!("/assets/accent/1d4ed8.css?{look}\"")), "{html}");
+    }
+
+    /// Whose page it is stands above the title, unless the title says it.
+    #[test]
+    fn one_name_on_a_page() {
+        let mut page = Page::new(Lang::En);
+        page.h1("Check your email");
+        let of_an_app = page.render("t", &brand("Kedai", Some("Kopi Kita")));
+        assert!(of_an_app.contains("<p class=\"brand\">Kopi Kita</p><h1>Check your email</h1>"), "{of_an_app}");
+        assert!(!of_an_app.contains("Kedai"), "{of_an_app}");
+        assert!(page.render("t", &brand("Kedai", None)).contains("<p class=\"brand\">Kedai</p>"));
+        assert!(!page.named().render("t", &brand("Kedai", Some("Kopi Kita"))).contains("class=\"brand\""));
+    }
+
+    fn brand<'a>(workspace: &'a str, app: Option<&'a str>) -> Brand<'a> {
+        Brand { workspace, app, accent: "#1d4ed8", logo_url: None, terms_url: None, privacy_url: None }
     }
 
     #[test]
     fn pages_escape_brand_values() {
         let brand = Brand {
-            workspace: "<script>",
-            app: Some("A&B"),
-            accent: "#1d4ed8",
             logo_url: Some("javascript:alert(1)"),
             terms_url: Some("https://example.test/terms?a=1&b=\"2\""),
-            privacy_url: None,
+            ..brand("<script>", Some("A&B"))
         };
         let mut page = Page::new(Lang::En);
         page.h1("x");
         let html = page.render("t", &brand);
-        assert!(html.contains("&lt;script&gt;") && !html.contains("<script>"));
         assert!(html.contains("A&amp;B"));
+        let workspace = page.render("t", &Brand { app: None, ..brand });
+        assert!(workspace.contains("&lt;script&gt;") && !workspace.contains("<script>"));
         assert!(!html.contains("javascript:"), "only https logos");
         assert!(html.contains("b=&quot;2&quot;"));
     }

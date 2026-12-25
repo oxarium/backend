@@ -480,7 +480,7 @@ async fn discovery_lists_what_the_runtime_serves() {
     let csp = page.headers["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("frame-ancestors 'none'") && csp.contains("style-src 'self'"), "{csp}");
     assert_eq!(page.headers["x-frame-options"], "DENY");
-    assert!(page.text.contains("ReIntrview"), "branded for the project");
+    assert!(page.text.contains("<h1>Sign in to ReIntrview</h1>"), "branded for the project: {}", page.text);
     let css = site.get(&mut b, "/assets/signin.css").await;
     assert_eq!(css.status, StatusCode::OK);
     assert!(css.headers["content-type"].to_str().unwrap().starts_with("text/css"));

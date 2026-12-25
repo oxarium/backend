@@ -274,60 +274,64 @@ fn render_signin(
     let mut page = Page::new(c.lang);
     let csrf = ctx.macs.csrf(pre);
     let hidden = [("flow", c.sealed.as_str())];
+    let (app, workspace) = (c.app_name(ctx), ctx.tenant.workspace_name.as_str());
     let title = match view {
-        View::SignIn => page.t(T::SignIn),
-        View::SignUp => page.t(T::SignUpTitle),
-        View::Forgot => page.t(T::ResetTitle),
+        View::SignIn => page.t(T::SignInTo).replace("{name}", app),
+        View::SignUp => page.t(T::SignUpTitle).to_owned(),
+        View::Forgot => page.t(T::ResetTitle).to_owned(),
     };
-    page.h1(title);
+    page.h1(&title);
+    if view == View::SignIn {
+        page.named();
+        if app != workspace {
+            page.under(&page.t(T::WithAccount).replace("{name}", workspace));
+        }
+    }
     page.error(error.map(|e| page.t(e)));
+    let email_field = "autocomplete=\"username\" maxlength=\"254\"";
     match view {
         View::SignIn => {
+            let (password, code) = (c.methods.password, c.methods.email_code);
             for provider in &c.providers {
                 page.form(&format!("/signin/{}", provider.record.key), &csrf, &hidden);
                 let label = page.t(T::ContinueWith).replace("{name}", &provider.record.name);
-                page.button(&label, None, c.methods.password || c.methods.email_code);
+                page.button(&label, None, password || code);
                 page.end_form();
             }
-            if c.methods.password {
+            if !c.providers.is_empty() && (password || code) {
+                page.or();
+            }
+            if password {
                 page.form("/signin/password", &csrf, &hidden);
-                page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");
-                page.input(
-                    page.t(T::Password),
-                    "password",
-                    "password",
-                    "",
-                    "autocomplete=\"current-password\" maxlength=\"128\"",
-                );
+                page.input(page.t(T::Email), "email", "email", email, email_field);
+                let field = "autocomplete=\"current-password\" maxlength=\"128\"";
+                let forgot = (c.href("forgot"), page.t(T::Forgot));
+                page.input_beside(page.t(T::Password), "password", "password", field, (&forgot.0, forgot.1));
                 page.button(page.t(T::SignIn), None, false);
-                page.end_form();
-            }
-            if c.methods.email_code {
-                if c.methods.password {
-                    page.p(page.t(T::OrCode));
+                if code {
+                    page.button_to("/signin/email", page.t(T::SendCode), ("intent", "signin"));
                 }
-                page.form("/signin/email", &csrf, &[("flow", c.sealed.as_str()), ("intent", "signin")]);
-                page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");
-                page.button(page.t(T::SendCode), None, c.methods.password);
                 page.end_form();
-            }
-            if c.methods.password {
-                page.link(&c.href("forgot"), page.t(T::Forgot));
                 if c.signup_open(ctx) {
-                    page.link(&c.href("signup"), page.t(T::CreateAccount));
+                    page.link_after(page.t(T::NoAccount), &c.href("signup"), page.t(T::CreateAccount));
                 }
+            } else if code {
+                page.form("/signin/email", &csrf, &[("flow", c.sealed.as_str()), ("intent", "signin")]);
+                page.input(page.t(T::Email), "email", "email", email, email_field);
+                page.button(page.t(T::SendCode), None, false);
+                page.end_form();
             }
         }
         View::SignUp | View::Forgot => {
             let intent = if view == View::SignUp { "signup" } else { "reset" };
             page.form("/signin/email", &csrf, &[("flow", c.sealed.as_str()), ("intent", intent)]);
-            page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");
+            page.input(page.t(T::Email), "email", "email", email, email_field);
             page.button(page.t(T::Continue), None, false);
             page.end_form();
             page.link(&c.href("signin"), page.t(T::SignIn));
         }
     }
-    let document = page.render(title, &ctx.brand(c.client.as_deref()));
+    let document = page.render(&title, &ctx.brand(c.client.as_deref()));
     web::with_cookies(html_to(status, document, &c.form_targets()), cookies)
 }
 
