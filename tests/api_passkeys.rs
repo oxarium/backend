@@ -239,7 +239,10 @@ async fn the_name_is_of_the_projects_production() {
     assert_eq!(site.settings().await, json!({ "enabled": false, "rp_id": null, "rp_ids": hosts }));
 
     unbound(&site.set(owner, json!({ "enabled": true })).await, "required", "on without a name");
-    let elsewhere = format!("web-pr-7-{}.{APPS_DOMAIN}", site.a);
+    let of_preview = "SELECT r.label FROM service_runtimes r JOIN environments e ON e.id = r.environment_id \
+                       WHERE r.project_id = $1 AND e.kind = 'preview'";
+    let of_preview = sqlx::query_scalar::<_, String>(of_preview).bind(site.a_id).fetch_one(&site.stack.app.owner_db);
+    let elsewhere = format!("{}.{APPS_DOMAIN}", of_preview.await.unwrap());
     for (name, code) in [
         ("", "invalid_format"),
         ("test", "invalid_format"),
