@@ -41,7 +41,8 @@ use uuid::Uuid;
 
 use crate::db::control;
 use crate::db::pgwire::{PgConn, PgError, ServerError, Statement, StatementResult, TakeRow, TxStatus};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
+use crate::reach::{self, Noted, Reason};
 use crate::state::AppState;
 
 tokio::task_local! {
@@ -236,6 +237,8 @@ struct Pool {
     idle: Mutex<Vec<Idle>>,
     permits: Arc<Semaphore>,
     counts: Arc<Counts>,
+    /// Whether it answers, as this replica wrote it down.
+    noted: Arc<Noted>,
 }
 
 impl Pool {
@@ -306,6 +309,7 @@ impl WsDb {
             idle: Mutex::new(Vec::new()),
             permits: Arc::new(Semaphore::new(self.per_workspace)),
             counts: self.counts.clone(),
+            noted: Arc::default(),
         });
         pools.insert(db_ref.to_owned(), pool.clone());
         pool
@@ -415,6 +419,7 @@ impl WsDb {
             .map_err(|_| DbError::Unavailable("pool closed".into()))?;
         if let Some(idle) = pool.reuse() {
             let Idle { wire, via, slot, .. } = idle;
+            reach::answers(state, db_ref, &pool.noted, false);
             return Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) });
         }
         let slot = match self.total.clone().try_acquire_owned() {
@@ -428,23 +433,47 @@ impl WsDb {
                     .map_err(|_| DbError::Unavailable("pool closed".into()))?
             }
         };
-        let (wire, via) = tokio::time::timeout(ACQUIRE_TIMEOUT, self.open(state, db_ref))
-            .await
-            .map_err(|_| waited("answer from the database router"))??;
-        Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) })
+        match self.open(state, db_ref).await {
+            Ok((wire, via)) => {
+                reach::answers(state, db_ref, &pool.noted, false);
+                Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) })
+            }
+            Err((err, reason)) => {
+                if let Some(reason) = reason {
+                    reach::silent(state, db_ref, &pool.noted, reason);
+                }
+                Err(err)
+            }
+        }
     }
 
-    async fn open(&self, state: &AppState, db_ref: &str) -> DbResult<(Wire, Arc<Via>)> {
+    /// A new connection, or why the Workspace DB is out of reach. No reason: the error is not
+    /// about it (the platform's own database did not say where the routers are).
+    async fn open(&self, state: &AppState, db_ref: &str) -> Result<(Wire, Arc<Via>), (DbError, Option<Reason>)> {
+        let until = tokio::time::Instant::now() + ACQUIRE_TIMEOUT;
+        let late = |reason| {
+            (
+                DbError::Unavailable(format!("no answer from the database router within {ACQUIRE_TIMEOUT:?}")),
+                Some(reason),
+            )
+        };
         let role = crate::db::spec::PLATFORM_ROLE;
-        let routed = control::connect_any(state, &control::trusted_preamble(db_ref, role))
+        let preamble = control::trusted_preamble(db_ref, role);
+        let routed = tokio::time::timeout_at(until, control::connect_any(state, &preamble))
             .await
-            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+            .map_err(|_| late(Reason::Router))?
+            .map_err(|e| {
+                let reason = (e.code() == ErrorCode::DatabaseNotReady).then_some(Reason::Router);
+                (DbError::Unavailable(e.to_string()), reason)
+            })?;
         let via = self.via(routed.router, routed.generation);
         let mut wire = PgConn::new(routed.stream);
         let user = format!("{role}.{db_ref}");
-        wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
+        let params = [("user", user.as_str()), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")];
+        tokio::time::timeout_at(until, wire.startup(&params, None))
             .await
-            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+            .map_err(|_| late(Reason::Database))?
+            .map_err(|e| (DbError::Unavailable(e.to_string()), Some(Reason::of(&e))))?;
         // The DB router gives a platform session a server connection of its own for as long as it lives, so a
         // statement named on it stays there: each is parsed and planned once, not at every call.
         wire.name_statements();
@@ -694,6 +723,12 @@ impl Conn {
         &self.pool.db_ref
     }
 
+    /// Notes once that this database answers ([`crate::reach`]). A background pass does, so that a
+    /// request pays nothing for it.
+    pub fn answers(&self, state: &AppState) {
+        reach::answers(state, &self.pool.db_ref, &self.pool.noted, true);
+    }
+
     /// Runs the statements in one round trip (see the module text).
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> DbResult<Vec<StatementResult>> {
         self.run_into(statements, None).await
@@ -810,7 +845,6 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorCode;
 
     #[test]
     fn parameters_are_text_and_null() {

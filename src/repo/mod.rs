@@ -66,6 +66,7 @@ pub mod platform_names;
 pub mod prefetch;
 pub mod previews;
 pub mod projects;
+pub mod reach;
 pub mod registry;
 pub mod service_metrics;
 pub mod sessions;

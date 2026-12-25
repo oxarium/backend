@@ -27,6 +27,7 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("data_api_errors", "what the Data API reported in the last minute: fills up again"),
     ("instance_mail_hours", "mail sent per hour: fills up again"),
     ("autoscale_pools", "since when a pool signals: fills up again"),
+    ("database_reach", "whether each Workspace DB answers: the new server finds out itself"),
     ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),
 ];
 
