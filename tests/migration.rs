@@ -2447,9 +2447,13 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     // Whoever may ask for a cutover may end it, and the connection is gone with that. A look that has begun by then
     // changes nothing any more.
     w.exec("UPDATE import_follows SET due_at = now()").await;
-    let begun = follow::due(&app.state).await.unwrap();
-    let (_, reader) = app.create_token(owner, w.stack.owner.workspace_id, &["projects:read"], None).await;
+    assert!(follow::due(&app.state, &[workspace_id]).await.is_none(), "one at a time of each workspace");
+    let begun = follow::due(&app.state, &[]).await.unwrap();
+    let (_, reader) = app.create_token(owner, workspace_id, &["projects:read"], None).await;
     app.delete(&erase, &reader).await.assert(StatusCode::FORBIDDEN, "");
+    let beta = app.post("/v1/workspaces", owner, json!({ "name": "Beta" })).await;
+    let stranger = app.add_member(owner, beta.id_at("/id"), "stranger@example.com", "owner").await.auth;
+    app.delete(&erase, &stranger).await.assert(StatusCode::NOT_FOUND, "not_found");
     for _ in 0..2 {
         app.delete(&erase, owner).await.assert(StatusCode::NO_CONTENT, "");
     }
@@ -2522,6 +2526,15 @@ async fn a_sign_out_at_the_source_counts_after_the_cutover_too() {
     let here = "SELECT count(*) FROM auth_private.sessions WHERE amr = '{import}'";
     assert_eq!(w.ws_scalar(here).await, 1006);
 
+    // Where all is as the source says, a look locks and writes no row.
+    let mark = w.ws_scalar("SELECT pg_current_xact_id()::text::bigint").await;
+    assert_eq!(w.look().await, 1);
+    for table in ["auth.users", "auth.consents", "auth_private.sessions", "auth_private.refresh_tokens"] {
+        let since =
+            format!("SELECT count(*) FROM {table} WHERE greatest(xmin::text::bigint, xmax::text::bigint) >= {mark}");
+        assert_eq!(w.ws_scalar(&since).await, 0, "{table}");
+    }
+
     for table in ["sessions", "refresh_tokens", "users", "mfa_factors"] {
         let role = &source.name;
         for (breaks, repairs) in [
@@ -2581,11 +2594,73 @@ async fn a_sign_out_at_the_source_counts_after_the_cutover_too() {
         assert_eq!(w.ws_scalar(here).await, left);
     }
 
-    // The connection does not outlive the project.
-    assert_eq!(w.i64("SELECT count(*) FROM import_follows").await, 1);
-    let r = app.delete_json(&format!("/v1/projects/{}", w.project), owner, json!({ "confirm_name": "shop" })).await;
-    r.assert(StatusCode::NO_CONTENT, "");
-    assert_eq!(w.i64("SELECT count(*) FROM import_follows").await, 0);
+    // The connection does not outlive the project: whatever deletes that takes its imports and their looks along.
+    let goes_along = "SELECT count(*) FROM pg_constraint \
+                       WHERE contype = 'f' AND confdeltype = 'c' \
+                         AND (conrelid, confrelid) IN (('import_follows'::regclass, 'imports'::regclass), \
+                                                       ('imports'::regclass, 'projects'::regclass))";
+    assert_eq!(w.i64(goes_along).await, 2);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// A look touches the sessions that wait for their browser, each for the account that it came to, and nothing else of
+/// the project. One whose browser comes in the same moment is left to it.
+#[tokio::test]
+async fn a_look_touches_no_session_but_those_that_wait() {
+    let w = World::start().await;
+    let (app, owner) = (&w.stack.app, &w.stack.owner.auth);
+    let source = seed_source_with(SESSIONS_SQL).await;
+    let [ada, grace, _, _, old, _] = source.users;
+    let [phone, laptop, work] = [(); 3].map(|()| Uuid::now_v7());
+    let there = [
+        session_there(phone, ada, "aal = 'aal1'", &["aaaaaaaa2222"]),
+        session_there(laptop, ada, "aal = 'aal1'", &["bbbbbbbb2222"]),
+        session_there(work, grace, "aal = 'aal1'", &["cccccccc2222"]),
+    ];
+    at_source(&source, &there.concat()).await;
+    let begin = async || {
+        let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+        r.assert(StatusCode::CREATED, "");
+        r.id_at("/id")
+    };
+    let first = begin().await;
+    assert_eq!(w.import_users(first, &source).await["inserted"], 6);
+    assert_eq!(w.import_sessions(first, &source, Limits::default()).await["written"], 3);
+    w.through(first, 0).await;
+    w.api_code("new@example.com").await;
+    let here = "SELECT count(*) FROM auth_private.sessions";
+    assert_eq!(w.ws_scalar(here).await, 4);
+
+    // Another import of the same users: their accounts are the first one's, and so are the sessions.
+    at_source(&source, &session_there(Uuid::now_v7(), old, "aal = 'aal1'", &["ffffffff2222"])).await;
+    let second = begin().await;
+    assert_eq!(w.import_users(second, &source).await["existing"], 6);
+    let none = json!({ "wanted": true, "users": 0, "written": 0, "left": {} });
+    assert_eq!(w.import_sessions(second, &source, Limits::default()).await, none);
+    assert_eq!(w.ws_scalar(here).await, 4);
+
+    // Ada signs out there on the phone while somebody comes here with that session. The next look sees that it did not
+    // open.
+    at_source(&source, &format!("DELETE FROM auth.sessions WHERE id = '{phone}'")).await;
+    let mut comes = w.stack.admin().await;
+    sqlx::raw_sql("BEGIN; SELECT 1 FROM auth_private.sessions FOR NO KEY UPDATE").execute(&mut comes).await.unwrap();
+    assert_eq!(w.look().await, 1);
+    assert_eq!(w.ws_scalar(here).await, 4);
+    sqlx::raw_sql("ROLLBACK").execute(&mut comes).await.unwrap();
+    comes.close().await.ok();
+    assert_eq!(w.look().await, 1);
+    assert_eq!(w.ws_scalar(here).await, 3);
+
+    // A source that says that grace's session is ada's: it ends here, and ada gets none.
+    at_source(&source, &format!("UPDATE auth.sessions SET user_id = '{ada}' WHERE id = '{work}'")).await;
+    assert_eq!(w.look().await, 1);
+    assert_eq!(w.ws_scalar(here).await, 2);
+    for token in ["aaaaaaaa2222", "cccccccc2222", "ffffffff2222"] {
+        assert_eq!(w.api_refresh(token).await.unwrap_err(), "refresh_token_not_found", "{token}");
+    }
+    assert!(w.api_refresh("bbbbbbbb2222").await.is_ok());
 
     drop_source(&source).await;
     w.cleanup().await;

@@ -23,21 +23,23 @@ use crate::repo::imports::{Follow, Saw};
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
-/// Looks that a replica takes at a time: a source that is slow to answer keeps no other one waiting.
+/// Looks that a replica takes at a time, one of each workspace: nobody's slow sources keep the others waiting.
 pub const AT_A_TIME: usize = 4;
 /// A look is over before the next one of its import may begin, which is a minute after it began.
 const LOOK_MAX: Duration = Duration::from_secs(50);
 /// Before that it begins nothing more: the next one goes on where it stopped. The newer tokens may take half of it.
 const ENOUGH: Duration = Duration::from_secs(40);
+/// How long the source may take to go on with an answer. Else it does not answer.
+const SILENCE: Duration = Duration::from_secs(20);
 /// Tokens of one answer of the source.
 const PAGE: usize = 1_000;
 /// Batches of accounts with which a look goes on with its round of all that wait: 5,000 accounts a minute.
 const ROUND: usize = 20;
 
-/// The look that has been due for the longest time.
-pub async fn due(state: &AppState) -> Option<Follow> {
+/// The look that has been due for the longest time, but for those of the workspaces `busy`.
+pub async fn due(state: &AppState, busy: &[Uuid]) -> Option<Follow> {
     let _turn = state.turns.take("import look").await;
-    repo::imports::due_follow(&state.db).await.unwrap_or_else(|err| {
+    repo::imports::due_follow(&state.db, busy).await.unwrap_or_else(|err| {
         tracing::warn!(error = %err, "import: no look at a source could begin");
         None
     })
@@ -46,7 +48,7 @@ pub async fn due(state: &AppState) -> Option<Follow> {
 /// Takes the looks that are due, one after the other; returns how many.
 pub async fn run_due(state: &AppState) -> usize {
     let mut taken = 0;
-    while let Some(follow) = due(state).await {
+    while let Some(follow) = due(state, &[]).await {
         look(state, &follow).await;
         taken += 1;
     }
@@ -61,19 +63,19 @@ pub async fn look(state: &AppState, follow: &Follow) {
     } else {
         match tokio::time::timeout(LOOK_MAX, catch_up(state, follow)).await {
             Ok(Ok(waits)) => (!waits).then_some("done"),
-            // Not the source's fault: the next look tries again.
-            Ok(Err(err)) if !err.code.starts_with("source_") => {
-                tracing::warn!(code = err.code, import = %id, "import: a look at the source failed");
-                None
-            }
-            silent => {
-                let code = silent.map_or("timeout", |looked| looked.map_or_else(|err| err.code, |_| "none"));
-                tracing::info!(code, import = %id, "import: the source did not say what became of its sessions");
+            Ok(Err(err)) if err.code.starts_with("source_") => {
+                tracing::info!(code = err.code, import = %id, "import: the source says nothing of its sessions");
                 let given_up = repo::imports::follow_silent(&state.db, id).await.unwrap_or_else(|err| {
                     tracing::warn!(error = %err, import = %id, "import: a silent source could not be noted");
                     false
                 });
                 given_up.then_some("source")
+            }
+            // Not the source's fault: the next look goes on.
+            failed => {
+                let code = failed.map_or("timeout", |looked| looked.map_or_else(|err| err.code, |_| "none"));
+                tracing::warn!(code, import = %id, "import: a look at the source was not finished");
+                None
             }
         }
     };
@@ -123,6 +125,7 @@ async fn catch_up(state: &AppState, follow: &Follow) -> Result<bool, JobError> {
         return Ok(true);
     }
     let mut src = source::connect(state, &source).await?;
+    src.stream_mut().wait_for(SILENCE);
     source::newest(&mut src).await.map_err(|e| source::query_error(&e))?;
     let mut reader = Reader::new(&Columns::read(&mut src).await?, Limits::LOOK);
     if reader.report.unread {
@@ -137,7 +140,7 @@ async fn catch_up(state: &AppState, follow: &Follow) -> Result<bool, JobError> {
         let Some(upto) = newer.upto.filter(|_| wanted) else { break };
         for users in newer.users.chunks(BATCH) {
             let owners = writer.waiting_of(users).await?;
-            writer.bring(&mut src, &mut reader, owners, true, &|| Ok(())).await?;
+            writer.renew(&mut src, &mut reader, owners).await?;
         }
         wanted = note(state, follow, &mut writer, Saw::Tokens(upto)).await?;
         after = upto;
@@ -158,7 +161,7 @@ async fn catch_up(state: &AppState, follow: &Follow) -> Result<bool, JobError> {
             break;
         };
         round_after = last;
-        writer.bring(&mut src, &mut reader, owners, true, &|| Ok(())).await?;
+        writer.renew(&mut src, &mut reader, owners).await?;
         wanted = note(state, follow, &mut writer, Saw::Accounts(last)).await?;
     }
     catalog::finish(&mut src).await;

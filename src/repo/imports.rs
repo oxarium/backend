@@ -333,6 +333,7 @@ pub async fn release_undecided(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Err
 #[derive(FromRow)]
 pub struct Follow {
     pub import_id: Uuid,
+    pub workspace_id: Uuid,
     pub source_key_id: String,
     pub source_sealed: Vec<u8>,
     pub seen_id: i64,
@@ -372,14 +373,20 @@ pub async fn follow(
     .await
 }
 
-/// Takes the look that has been due for the longest time; the next one of its import is due in a minute.
-pub async fn due_follow(db: impl PgExecutor<'_>) -> Result<Option<Follow>, sqlx::Error> {
+/// Takes the look that has been due for the longest time, but for those of the workspaces `busy`; the next one of its
+/// import is due in a minute.
+pub async fn due_follow(db: impl PgExecutor<'_>, busy: &[Uuid]) -> Result<Option<Follow>, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE import_follows SET due_at = now() + interval '1 minute' \
-          WHERE import_id = (SELECT import_id FROM import_follows WHERE due_at <= now() \
-                              ORDER BY due_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
-         RETURNING import_id, source_key_id, source_sealed, seen_id, after_id, round_after, until <= now() AS over",
+        "UPDATE import_follows f SET due_at = now() + interval '1 minute' \
+           FROM imports i \
+          WHERE i.id = f.import_id \
+            AND f.import_id = (SELECT d.import_id FROM import_follows d JOIN imports o ON o.id = d.import_id \
+                                WHERE d.due_at <= now() AND o.workspace_id <> ALL ($1) \
+                                ORDER BY d.due_at LIMIT 1 FOR UPDATE OF d SKIP LOCKED) \
+         RETURNING f.import_id, i.workspace_id, f.source_key_id, f.source_sealed, f.seen_id, f.after_id, \
+                   f.round_after, f.until <= now() AS over",
     )
+    .bind(busy)
     .fetch_optional(db)
     .await
 }

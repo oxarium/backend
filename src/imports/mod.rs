@@ -113,6 +113,8 @@ pub async fn run_pending(state: &AppState) -> usize {
 pub async fn run(state: AppState) {
     let imports: Arc<Imports> = state.imports.clone();
     let (mut jobs, mut looks) = (JoinSet::new(), JoinSet::new());
+    // Whose sources are looked at.
+    let mut busy = Vec::new();
     loop {
         while jobs.len() < AT_A_TIME
             && let Some(row) = claim(&state).await
@@ -121,10 +123,14 @@ pub async fn run(state: AppState) {
             jobs.spawn(async move { job::run(&state, row).await });
         }
         while looks.len() < follow::AT_A_TIME
-            && let Some(due) = follow::due(&state).await
+            && let Some(due) = follow::due(&state, &busy).await
         {
+            busy.push(due.workspace_id);
             let state = state.clone();
-            looks.spawn(async move { follow::look(&state, &due).await });
+            looks.spawn(async move {
+                follow::look(&state, &due).await;
+                due.workspace_id
+            });
         }
         tokio::select! {
             () = imports.kick.notified() => {}
@@ -134,11 +140,14 @@ pub async fn run(state: AppState) {
                     tracing::error!(error = %err, "an import job stopped");
                 }
             }
-            Some(ended) = looks.join_next() => {
-                if let Err(err) = ended {
+            Some(ended) = looks.join_next() => match ended {
+                Ok(workspace) => busy.retain(|other| *other != workspace),
+                Err(err) => {
+                    // It does not say whose it was.
+                    busy.clear();
                     tracing::error!(error = %err, "a look at an import's source stopped");
                 }
-            }
+            },
             () = tokio::time::sleep(POLL) => {}
         }
     }

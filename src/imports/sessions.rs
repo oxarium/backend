@@ -4,7 +4,7 @@
 //! there after the cutover [`super::follow`] brings. Nothing that is kept of a token opens anything by itself
 //! ([`crate::enduser::moved`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -454,6 +454,21 @@ fn owners(who: &str) -> String {
 const HOLD: &str = "SELECT 1 FROM auth.consents c JOIN auth.users h ON h.id = c.user_id \
      WHERE c.project_id = $1::uuid AND c.user_id = ANY ($2::uuid[]) ORDER BY h.id FOR NO KEY UPDATE OF h, c";
 
+/// Whose sessions ([`WAITS`]) are not as the source says, `$4` ([`NewSession`]), among the accounts `$2`: one has ended
+/// there, or its browser has another token by now.
+fn apart_sql() -> String {
+    format!(
+        "SELECT to_jsonb(t.user_id) FROM auth_private.refresh_tokens t \
+          WHERE {WAITS} AND t.user_id = ANY ($2::uuid[]) \
+            AND NOT EXISTS ( \
+              SELECT 1 FROM jsonb_to_recordset($4::jsonb) AS n( \
+                       holder uuid, id uuid, other_id uuid, mac text, kept jsonb) \
+               WHERE n.holder = t.user_id AND decode(n.mac, 'hex') = t.token_hash \
+                 AND t.session_id IN (n.id, n.other_id) \
+                 AND n.kept->'key'->>'counter' IS NOT DISTINCT FROM t.moved->'key'->>'counter')"
+    )
+}
+
 /// Makes the sessions that the import `$2` brought for the accounts `$6` ([`HOLD`]) of the project `$1` what the source
 /// says of them now, `$3` ([`NewSession`]): one that nobody has used here gets the token that its browser has by now,
 /// or ends if it ended there, and at most `$7` new ones are opened, for the client `$4` with the scopes `$5`. One that
@@ -605,15 +620,38 @@ impl<'a> Writer<'a> {
             alive()?;
             let Answer { holders, coming } = reader.next(src, &mut owners).await?;
             if all || !coming.is_empty() {
-                self.write(holders, coming).await?;
+                self.write(holders, &self.told(coming)?).await?;
             }
         }
         Ok(())
     }
 
-    /// Writes what the source says of the accounts `holders`: they have the sessions `coming` there, and no others.
-    async fn write(&mut self, holders: Vec<Uuid>, coming: Vec<Coming>) -> Result<(), JobError> {
-        let began = Instant::now();
+    /// Brings the sessions up to date that wait for `owners`. Nearly all of them are as `reader` finds them at the
+    /// source, and for these nothing is locked or written.
+    pub(super) async fn renew(
+        &mut self,
+        src: &mut SourceConn,
+        reader: &mut Reader,
+        mut owners: Vec<Owner>,
+    ) -> Result<(), JobError> {
+        let row = self.target.row;
+        while !owners.is_empty() {
+            let Answer { holders, coming } = reader.next(src, &mut owners).await?;
+            let mut told = self.told(coming)?;
+            let all = serde_json::to_string(&told).map_err(JobError::internal)?;
+            let find = params![row.project_id, array(holders.into_iter()), row.id, all];
+            let apart = self.target.run(&[statement(&apart_sql(), find)]).await?;
+            let apart: HashSet<Uuid> = decoded(&apart)?.into_iter().collect();
+            if !apart.is_empty() {
+                told.retain(|session| apart.contains(&session.holder));
+                self.write(apart.into_iter().collect(), &told).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The sessions `coming` as they are written.
+    fn told(&self, coming: Vec<Coming>) -> Result<Vec<NewSession>, JobError> {
         let row = self.target.row;
         let openers = Openers {
             keyring: &self.target.state.keyring,
@@ -621,8 +659,14 @@ impl<'a> Writer<'a> {
             workspace_id: row.workspace_id,
             project: row.project_id,
         };
-        let told: Result<Vec<_>, _> = coming.into_iter().map(|coming| NewSession::new(&openers, coming)).collect();
-        let told = serde_json::to_string(&told?).map_err(JobError::internal)?;
+        coming.into_iter().map(|coming| NewSession::new(&openers, coming)).collect()
+    }
+
+    /// Writes what the source says of the accounts `holders`: they have the sessions `told` there, and no others.
+    async fn write(&mut self, holders: Vec<Uuid>, told: &[NewSession]) -> Result<(), JobError> {
+        let began = Instant::now();
+        let row = self.target.row;
+        let told = serde_json::to_string(told).map_err(JobError::internal)?;
         let holders = array(holders.into_iter());
         let room = self.room.to_string();
         let batch = [
@@ -664,7 +708,7 @@ pub async fn leave(state: &AppState, row: &ImportRow, alive: Alive<'_>) -> Resul
             let holders: Vec<Uuid> = writer.waiting(after).await?.iter().map(|owner| owner.holder).collect();
             let Some(last) = holders.last() else { break };
             after = *last;
-            writer.write(holders, Vec::new()).await?;
+            writer.write(holders, &[]).await?;
         }
     }
     Ok(json!({ "wanted": false, "users": 0, "written": 0, "left": {} }))
