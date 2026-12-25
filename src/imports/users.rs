@@ -80,20 +80,22 @@ macro_rules! confirmed {
 const SECOND_STEP: &str =
     "EXISTS (SELECT 1 FROM auth.mfa_factors f WHERE f.user_id = u.id AND f.status::text = 'verified')";
 
-/// `{second_step}` is [`SECOND_STEP`], or `false` without that table.
+/// `{second_step}` is [`SECOND_STEP`], or `false` without that table. A value comes no longer than [`check`] needs to
+/// see that it is too long: metadata holds whole pictures in some projects.
 const QUERY: &str = concat!(
     "SELECT jsonb_build_object('id', u.id, 'email', u.email, 'hash', u.encrypted_password, \
        'confirmed', ",
     confirmed!(),
     ", 'created_at', u.created_at, \
-       'name', coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name'), \
-       'avatar', u.raw_user_meta_data->>'avatar_url', \
+       'name', left(btrim(coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name')), 200), \
+       'avatar', left(u.raw_user_meta_data->>'avatar_url', 2001), \
        'banned', coalesce((to_jsonb(u)->>'banned_until')::timestamptz > now(), false), \
        'deleted', to_jsonb(u)->>'deleted_at' IS NOT NULL, \
        'anonymous', coalesce((to_jsonb(u)->>'is_anonymous')::boolean, false), \
        'second_step', {second_step}, \
        'identities', (SELECT coalesce(jsonb_agg(jsonb_build_object('provider', i.provider, \
-                                                                   'sub', i.identity_data->>'sub')), '[]'::jsonb) \
+                                                                   'sub', left(i.identity_data->>'sub', 256))), \
+                                       '[]'::jsonb) \
                       FROM auth.identities i WHERE i.user_id = u.id)) \
      FROM auth.users u WHERE u.id > $1::uuid ORDER BY u.id LIMIT 500"
 );
