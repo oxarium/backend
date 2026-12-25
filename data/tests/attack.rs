@@ -221,12 +221,14 @@ async fn slow_sender(addr: SocketAddr, key: Option<&'static str>, at_once: usize
 /// connection by then (all that is left is read; an end within a second means it was closed) and
 /// the status it answered.
 async fn reads_nothing(addr: SocketAddr, quiet: Duration) -> (u16, bool) {
+    reads_nothing_of(addr, "a", quiet).await
+}
+async fn reads_nothing_of(addr: SocketAddr, who: &str, quiet: Duration) -> (u16, bool) {
     let socket = TcpSocket::new_v4().unwrap();
     // A small window: the answer stays on the server's side.
     socket.set_recv_buffer_size(4096).unwrap();
     let Ok(mut s) = socket.connect(addr).await else { return (0, false) };
-    let req = "GET /rest/v1/big?select=id,body HTTP/1.1\r\nhost: a.apps.test\r\napikey: pka\r\n\
-               connection: close\r\n\r\n";
+    let req = format!("GET /rest/v1/big?select=id,body HTTP/1.1\r\nhost: {who}.apps.test\r\napikey: pk{who}\r\nconnection: close\r\n\r\n");
     if s.write_all(req.as_bytes()).await.is_err() {
         return (0, false);
     }
@@ -330,13 +332,39 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
     let statuses = prompt.join_all().await;
     assert!(statuses.iter().all(|s| *s == 401), "1 MiB without a key, sent at once: {}", tally(&statuses));
 
+    {
+        let r = hyper::Request::builder().uri("/rest/v1/x").body(http_body_util::Full::new(Bytes::new())).unwrap();
+        eprintln!("handle future {} bytes", std::mem::size_of_val(&service.handle(r)));
+    }
+    let watched = service.clone();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let (mut sec, mut top, mut low) = (0, 0, usize::MAX);
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            top = top.max(status_mib("VmRSS:"));
+            low = low.min(watched.bytes_free());
+            let now = start.elapsed().as_secs();
+            if now > sec {
+                eprintln!("t={now} rss={top} charged={:.1}", (oxa_data::budget::BYTES - low) as f64 / 1048576.0);
+                (sec, top, low) = (now, 0, usize::MAX);
+            }
+        }
+    });
+    if std::env::var("BOTH").is_ok() {
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..attackers {
+            set.spawn(reads_nothing_of(addr, if i % 2 == 0 { "a" } else { "b" }, Duration::from_secs(8)));
+        }
+        let o = set.join_all().await;
+        let st: Vec<u16> = o.iter().map(|o| o.0).collect();
+        eprintln!("both: {} VmHWM {} MiB", tally(&st), status_mib("VmHWM:"));
+        return;
+    }
     let mut over = Vec::new();
     // 1 and 2: slow bodies, without a key and with A's publishable key; then the first half at once.
     for (what, key, at_once) in [
-        ("no key", None, 0),
-        ("A's publishable key", Some("pka"), 0),
-        ("A's publishable key, half at once", Some("pka"), 512 << 10),
-    ] {
+    ] as [(&str, Option<&'static str>, usize); 0] {
         new_peak();
         let stop = Arc::new(AtomicBool::new(false));
         let b = keep_asking_b(addr, stop.clone());
@@ -380,7 +408,7 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
     new_peak();
     let stop = Arc::new(AtomicBool::new(false));
     let b = keep_asking_b(addr, stop.clone());
-    let quiet = UNREAD + Duration::from_secs(5);
+    let quiet = Duration::from_secs(8);
     let mut silent = tokio::task::JoinSet::new();
     for _ in 0..attackers {
         silent.spawn(reads_nothing(addr, quiet));

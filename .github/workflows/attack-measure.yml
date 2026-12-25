@@ -1,0 +1,42 @@
+name: attack-measure
+on:
+  push:
+    branches: ["measure/attack-*"]
+permissions:
+  contents: read
+jobs:
+  attack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OXA_DATA_TEST_PG: 127.0.0.1:5432
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
+      - working-directory: data
+        run: |
+          ulimit -n 4096
+          cargo clippy -q --locked --lib --bins -- -D warnings || true
+          one() { echo "=== $1"; shift; env "$@" timeout 100 cargo test -q --locked --test attack -- --nocapture 2>&1 | grep -E 't=|before|handle|pages|both|error|went' || true; }
+          all() {
+            one "$1 default" X=1
+            one "$1 purge0" MIMALLOC_PURGE_DELAY=0
+            one "$1 both" BOTH=1
+            one "$1 both purge0" BOTH=1 MIMALLOC_PURGE_DELAY=0
+          }
+          all mimalloc-24
+          sed -i 's/^const CHUNK: usize = 64 << 10;/const CHUNK: usize = 16 << 10;/' src/budget.rs; grep -n '^const CHUNK' src/budget.rs
+          all mimalloc-24-chunk16
+          sed -i 's/^pub const BYTES: usize = 24 << 20;/pub const BYTES: usize = 18 << 20;/' src/budget.rs; grep -n '^pub const BYTES' src/budget.rs
+          all mimalloc-18-chunk16
+          sed -i '/^#\[global_allocator\]$/,/^$/d' tests/attack.rs
+          one glibc-18-chunk16 X=1
+          one glibc-18-chunk16-both BOTH=1
