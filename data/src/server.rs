@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Payload, SMALL};
 use crate::cache::{self, Cache};
 use crate::conn::Dropped;
+use crate::errors::{Told, told};
 use crate::parse::{Limits, parse_query};
 use crate::plan::{
     ArgValue, Call, Conflict, Count, Plan, PlanError, PlanLimits, Read, Role, Shape, Write, WriteKind, plan_call,
@@ -1316,22 +1317,36 @@ fn unavailable(retry_after: u32) -> Answer {
     a
 }
 
-/// A database error as PostgREST answers it.
+/// The status of a database error: PostgREST's, but for a program limit.
+fn error_status(code: &str, role: Role) -> StatusCode {
+    match (code, code.get(..2).unwrap_or_default()) {
+        ("42501", _) if role == Role::Anon => StatusCode::UNAUTHORIZED,
+        ("42501", _) | (_, "0L" | "0P" | "28") => StatusCode::FORBIDDEN,
+        ("23503" | "23505", _) => StatusCode::CONFLICT,
+        ("25006", _) => StatusCode::METHOD_NOT_ALLOWED,
+        ("42P01" | "42883", _) => StatusCode::NOT_FOUND,
+        ("P0001", _) => StatusCode::BAD_REQUEST,
+        ("42P17" | "53400", _) => StatusCode::INTERNAL_SERVER_ERROR,
+        ("57P01", _) | (_, "08" | "53") => StatusCode::SERVICE_UNAVAILABLE,
+        // An embed past its cap, for one: a smaller request is answered.
+        (_, "54") => StatusCode::PAYLOAD_TOO_LARGE,
+        // `RAISE SQLSTATE 'PT402'`: the status that the project's code asks for, if it is an error's.
+        (_, "PT") => {
+            let asked = code[2..].parse().ok().filter(|s| (400..600).contains(s));
+            asked.and_then(|s| StatusCode::from_u16(s).ok()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        (_, "09" | "21" | "25" | "2D" | "38" | "39" | "3B" | "40" | "55" | "57" | "58" | "F0" | "HV" | "P0" | "XX") => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+/// A database error, as far as the caller may know it ([`crate::errors`]).
 fn server_error(e: &ServerError, role: Role) -> Answer {
-    let status = match e.code.as_str() {
-        "42501" if role == Role::Anon => StatusCode::UNAUTHORIZED,
-        "42501" => StatusCode::FORBIDDEN,
-        "23503" | "23505" => StatusCode::CONFLICT,
-        "25006" => StatusCode::METHOD_NOT_ALLOWED,
-        "42P01" | "42883" => StatusCode::NOT_FOUND,
-        "53300" | "53400" | "57P01" | "57P02" | "57P03" => StatusCode::SERVICE_UNAVAILABLE,
-        // A program limit: an embed past its cap, for one.
-        c if c.starts_with("54") => StatusCode::PAYLOAD_TOO_LARGE,
-        c if c.starts_with("22") || c.starts_with("23") => StatusCode::BAD_REQUEST,
-        c if c.starts_with("P0") => StatusCode::BAD_REQUEST,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    json_answer(status, &json!({ "code": e.code, "message": e.message, "details": e.detail, "hint": e.hint }))
+    let Told { message, details, hint } = told(e, role);
+    let body = json!({ "code": e.code, "message": message, "details": details, "hint": hint });
+    json_answer(error_status(&e.code, role), &body)
 }
 
 #[cfg(test)]
@@ -1375,6 +1390,49 @@ mod tests {
         let page = rows_body(Vec::new(), 3).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/*", 0, None));
         assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's two columns");
+    }
+
+    #[test]
+    fn an_error_has_postgrests_status() {
+        for (code, status) in [
+            ("08006", 503),
+            ("0LP01", 403),
+            ("21000", 500),
+            ("22P02", 400),
+            ("23502", 400),
+            ("23503", 409),
+            ("23505", 409),
+            ("25006", 405),
+            ("25P02", 500),
+            ("28000", 403),
+            ("40001", 500),
+            ("42601", 400),
+            ("42703", 400),
+            ("42883", 404),
+            ("42P01", 404),
+            ("42P17", 500),
+            ("44000", 400),
+            ("53300", 503),
+            ("53400", 500),
+            ("54000", 413),
+            ("57014", 500),
+            ("57P01", 503),
+            ("P0001", 400),
+            ("P0002", 500),
+            ("XX000", 500),
+            ("OX001", 400),
+            ("PT402", 402),
+            ("PT599", 599),
+            ("PT200", 500),
+            ("PT600", 500),
+            ("PTabc", 500),
+            ("PT", 500),
+            ("", 400),
+        ] {
+            assert_eq!(error_status(code, Role::Authenticated).as_u16(), status, "{code}");
+        }
+        assert_eq!(error_status("42501", Role::Anon), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_status("42501", Role::Authenticated), StatusCode::FORBIDDEN);
     }
 
     #[test]

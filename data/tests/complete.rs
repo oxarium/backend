@@ -13,35 +13,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{Signer, Straight, ask, value};
+use common::{Straight, ask, project, value};
 use http_body_util::BodyExt;
 use hyper::Request;
 use oxa_data::budget::BYTES;
-use oxa_data::conn::Conn;
 use oxa_data::server::Service;
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
-
-static PLATFORM: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-/// A schema of its own for each test, and a service that exposes it as project `a`.
-async fn project(schema: &str, sql: &str, pool: usize) -> Option<(Conn<TcpStream>, Arc<Service<Straight>>)> {
-    let addr = common::pg()?;
-    let mut admin = common::admin(&addr).await;
-    PLATFORM
-        .get_or_init(|| async {
-            common::platform(&mut common::admin(&addr).await).await;
-        })
-        .await;
-    common::schema(&mut admin, schema).await;
-    common::run_sql(&mut admin, &format!("SET search_path = {schema}; {sql}; RESET search_path")).await;
-    let service = common::service(&addr, schema, &["a"], pool, &Signer::new());
-    // Loaded before anything is measured or timed.
-    let (status, _, _) = ask(&service, "a", "GET", "/rest/v1/nothing", &[], "").await;
-    assert!(matches!(status, 404 | 503), "{status}");
-    Some((admin, service))
-}
 
 const PATIENT: Duration = Duration::from_secs(5);
 
