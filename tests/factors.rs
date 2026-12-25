@@ -850,6 +850,8 @@ async fn an_app_adds_passes_and_removes_a_second_step() {
     let mut session = Session::new(&site).await;
     assert_eq!(session.level(), "aal1 password");
     assert_eq!(session.user().await.get("factors"), None, "without any the key is missing");
+    let claim = |session: &Session<'_>| claims_of(&session.access).get("factors").cloned();
+    assert_eq!(claim(&session), None);
 
     let r = session.post("/factors", json!({ "factor_type": "totp", "friendly_name": "phone" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -887,11 +889,14 @@ async fn an_app_adds_passes_and_removes_a_second_step() {
     // A token that was used a moment ago, the one after it, and the access token of before.
     let used = session.refresh.clone();
     assert_eq!(session.refresh().await.status, StatusCode::OK);
-    assert_eq!(session.level(), "aal1 password");
+    assert_eq!((session.level(), claim(&session)), ("aal1 password".to_owned(), None), "it guards nothing yet");
     let (latest, access) = (session.refresh.clone(), session.access.clone());
     let r = session.answer(&phone, &phone.code(0)).await;
     assert_eq!(keys(&r.body), ["access_token", "expires_at", "expires_in", "refresh_token", "token_type", "user"]);
     assert_eq!(session.level(), "aal2 totp password");
+    // For policies that ask for `aal2` only from those who have a second step: also a session that did not pass it.
+    let named = Some(json!([{ "id": phone.id, "factor_type": "totp" }]));
+    assert_eq!((claim(&session), claim(&Session::new(&site).await)), (named.clone(), named));
     let factors = r.body["user"]["factors"].as_array().unwrap();
     assert_eq!(factors.len(), 1, "one that is not verified goes: {factors:?}");
     assert_eq!((&factors[0]["id"], &factors[0]["status"]), (&json!(phone.id), &json!("verified")));
@@ -925,7 +930,7 @@ async fn an_app_adds_passes_and_removes_a_second_step() {
     assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({ "id": phone.id })), "{}", r.text);
     assert_eq!(session.user().await.get("factors"), None);
     assert_eq!(session.refresh().await.status, StatusCode::OK);
-    assert_eq!(session.level(), "aal1 password");
+    assert_eq!((session.level(), claim(&session)), ("aal1 password".to_owned(), None));
     site.stack.teardown().await;
 }
 

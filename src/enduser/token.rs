@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::crypto::{Aad, looks_like_secret_key, sha256};
 use crate::enduser::flow::{is_token, new_token};
 use crate::enduser::keys::{KeySet, claims_valid};
-use crate::enduser::profile::{Fields, Metadata, Method};
+use crate::enduser::profile::{Factor, Fields, Metadata, Method};
 use crate::enduser::runtime::NotBefore;
 use crate::enduser::store::{self, Granted, NewRefresh, Redeemed};
 use crate::enduser::web::{self, Ctx};
@@ -201,7 +201,8 @@ fn has(scope: &str, one: &str) -> bool {
 
 /// The claims of an access token. Policies and backends written for GoTrue
 /// read those from `role` on: the level, the methods with their times, the
-/// address and number, and both metadata objects of the account.
+/// second step, the address and number, and both metadata objects of the
+/// account.
 #[derive(Serialize)]
 struct AccessClaims<'a> {
     iss: &'a str,
@@ -219,6 +220,9 @@ struct AccessClaims<'a> {
     role: &'static str,
     aal: &'a str,
     amr: Vec<Method<'a>>,
+    /// The account's second step, for policies that ask for `aal2` only from those who have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    factors: Option<Vec<Factor<'a>>>,
     session_id: Uuid,
     email: &'a str,
     phone: &'a str,
@@ -308,6 +312,7 @@ pub(crate) fn mint(
         role: "authenticated",
         aal: g.aal(),
         amr: g.methods(),
+        factors: account.second_step()?,
         session_id: g.session_id,
         // The address and number only with the `email` scope (an OIDC client
         // may not have asked for it; a GoTrue client always has it).
