@@ -182,6 +182,8 @@ SELECT e.workspace_id, w.id::text AS key, 'webhook' AS target_type, w.id::text A
 /// one for paid databases and for every database of a one-server install,
 /// whose `system` node nobody else watches. Without backup storage there is no
 /// backup to miss, and a storage that came later has 26 hours for its first one.
+/// Backups on the server itself: at once when the disk has no room for the next one, also with
+/// fewer kept (the agent has tried both), until one succeeds, asleep or not.
 const DATABASE_FAILED: &str = "\
 SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text AS target_id,
        d.ref AS target_name, d.project_id, d.environment_id,
@@ -189,10 +191,14 @@ SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text 
                  THEN format('Database %s failed (%s)', d.ref, coalesce(d.status_message, 'unknown'))
             WHEN a.failing
                  THEN format('Database %s cannot write its changes to the backup storage', d.ref)
+            WHEN a.no_room
+                 THEN format('The server''s disk has no room for a backup of database %s; %s', d.ref,
+                             coalesce(to_char(b.last AT TIME ZONE 'UTC', '\"the last good one is from\" YYYY-MM-DD HH24:MI \"UTC\"'),
+                                      'it has none yet'))
             ELSE format('Database %s has no backup newer than 26 hours', d.ref)
        END AS summary,
        jsonb_build_object('status', d.status::text, 'reason', d.status_message, 'last_backup_at', b.last,
-                          'last_archived_wal_at', a.last) AS details
+                          'last_archived_wal_at', a.last, 'backup_no_room', a.no_room) AS details
   FROM databases d
   LEFT JOIN environments e ON e.id = d.environment_id
   LEFT JOIN instances i ON i.id = d.instance_id
@@ -200,7 +206,8 @@ SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text 
   LEFT JOIN LATERAL (SELECT max(finished_at) AS last FROM database_backups WHERE database_id = d.id) b ON true
   CROSS JOIN LATERAL (
        SELECT w.last, i.postgres->>'archive_failing' = 'true' AND (d.tier::text = 'paid' OR n.pool::text = 'system')
-                      AND coalesce(w.last, d.backup_since, d.created_at) < now() - interval '15 minutes' AS failing
+                      AND coalesce(w.last, d.backup_since, d.created_at) < now() - interval '15 minutes' AS failing,
+              coalesce(i.postgres->>'backup_no_room' = 'true' AND jsonb_typeof(i.spec->'backup') = 'object', false) AS no_room
          FROM (SELECT (i.postgres->>'last_archived_wal_at')::timestamptz AS last) w) a
  WHERE d.deleted_at IS NULL AND d.status::text NOT IN ('archived', 'deleting')
    AND (e.id IS NULL OR e.kind = 'production')
@@ -208,7 +215,8 @@ SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text 
         OR (d.status::text = 'ready' AND i.state = 'running' AND jsonb_typeof(i.spec->'backup') = 'object'
             AND d.created_at < now() - interval '26 hours'
             AND coalesce(b.last, d.backup_since, d.created_at) < now() - interval '26 hours')
-        OR (d.status::text = 'ready' AND i.state = 'running' AND a.failing))";
+        OR (d.status::text = 'ready' AND i.state = 'running' AND a.failing)
+        OR (d.status::text = 'ready' AND a.no_room))";
 
 const PAYMENT_CONNECTION_ERROR: &str = "\
 SELECT c.workspace_id, c.id::text AS key, 'payment_connection' AS target_type, c.id::text AS target_id,

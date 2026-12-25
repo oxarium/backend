@@ -1790,6 +1790,19 @@ async fn a_backup_storage_that_takes_nothing_alerts_on_a_one_server_install() {
     assert_eq!(firing().await, [format!("Database {db_ref} cannot write its changes to the backup storage")]);
     archived(0, false);
     assert!(firing().await.is_empty(), "resolved with the next upload");
+
+    // The server's own storage has no room for the next base backup: said at once, with the last good one.
+    let base = json!({ "name": "base_A", "started_at": "2026-12-24T03:05:00Z", "finished_at": "2026-12-24T03:10:42Z", "size_bytes": 1000 });
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(true);
+    let no_room = format!("The server's disk has no room for a backup of database {db_ref}; ");
+    assert_eq!(firing().await, [format!("{no_room}it has none yet")]);
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], false);
+    archived(0, false);
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(false);
+    assert!(firing().await.is_empty(), "resolved with the next backup");
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(true);
+    c.pg_block.lock().unwrap()["backups"] = json!([base]);
+    assert_eq!(firing().await, [format!("{no_room}the last good one is from 2026-12-24 03:10 UTC")]);
     c.drop_test_databases().await;
 }
 
