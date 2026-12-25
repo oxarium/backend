@@ -1,6 +1,6 @@
 //! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): a broken
-//! connection (a read once more, a write not), statements that went bad, the deadline's cancel, and the
-//! schema cache loaded through the pool.
+//! connection (a read once more, a write not), statements that went bad, the deadline's cancel, the
+//! schema cache loaded through the pool, and what is prepared on a connection.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -16,7 +16,7 @@ use oxa_data::cache::ANSWER_MAX;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::pipeline::Settings;
 use oxa_data::pool::{Dial, Pool};
-use oxa_data::run::{Cancel, Failure, Request, run};
+use oxa_data::run::{Cancel, Failure, Ran, Request, run};
 use oxa_data::wire::{data_row, frontend};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -24,9 +24,19 @@ use tokio::time::Instant;
 
 const APP: &str = "oxa-run-test";
 
+/// One test at a time: they share the schemas `run_test` and `_platform`.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Direct {
     addr: String,
+    user: &'static str,
     dials: AtomicUsize,
+}
+
+impl Direct {
+    fn new(addr: &str, user: &'static str) -> Self {
+        Self { addr: addr.to_owned(), user, dials: AtomicUsize::new(0) }
+    }
 }
 
 impl Dial for Direct {
@@ -35,7 +45,7 @@ impl Dial for Direct {
     async fn dial(&self) -> Result<Conn<TcpStream>, ConnError> {
         self.dials.fetch_add(1, Ordering::Relaxed);
         let stream = TcpStream::connect(&self.addr).await?;
-        Conn::start(stream, &[("user", "postgres"), ("database", "postgres"), ("application_name", APP)]).await
+        Conn::start(stream, &[("user", self.user), ("database", "postgres"), ("application_name", APP)]).await
     }
 }
 
@@ -87,9 +97,16 @@ fn columns(ran: &oxa_data::run::Ran) -> usize {
     data_row(&ran.outcome.rows[0]).unwrap().len()
 }
 
+/// The first value of the first row, as text.
+fn first(ran: &Ran) -> String {
+    let value = data_row(&ran.outcome.rows[0]).unwrap().swap_remove(0).unwrap();
+    String::from_utf8(value.to_vec()).unwrap()
+}
+
 #[tokio::test]
 async fn a_request_is_tried_again_only_where_that_is_safe() {
     let Some(addr) = common::pg() else { return };
+    let _alone = ALONE.lock().await;
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
@@ -97,7 +114,7 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
         CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$";
     assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
     common::platform(&mut admin).await;
-    let pool = Pool::new(Direct { addr: addr.clone(), dials: AtomicUsize::new(0) }, 2);
+    let pool = Pool::new(Direct::new(&addr, "postgres"), 2);
     let cancel = DirectCancel { addr: addr.clone(), sent: AtomicUsize::new(0) };
     let dials = || pool_dials(&pool);
     let second = Duration::from_secs(5);
@@ -203,6 +220,99 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     admin.simple("ALTER ROLE anon RESET statement_timeout").await.unwrap();
     admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
     admin.close().await.unwrap();
+}
+
+/// Two people with a note each, for a login that may become the API's roles and no more, as on a server.
+const PEOPLE: &str = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
+    DO $$BEGIN CREATE ROLE run_login LOGIN NOINHERIT; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+    DO $$BEGIN CREATE ROLE run_app NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+    GRANT anon, authenticated TO run_login; GRANT USAGE ON SCHEMA _platform TO run_login; \
+    CREATE TABLE run_test.notes (owner text, body text); \
+    INSERT INTO run_test.notes VALUES ('ann', 'of ann'), ('bob', 'of bob'); \
+    ALTER TABLE run_test.notes ENABLE ROW LEVEL SECURITY; \
+    CREATE POLICY own ON run_test.notes USING (owner = current_setting('request.jwt.claim.sub', true)); \
+    GRANT USAGE ON SCHEMA run_test TO anon, authenticated; GRANT SELECT ON run_test.notes TO anon, authenticated";
+
+/// What a person reads: who they are, and their notes.
+const NOTES: &str = "SELECT current_user || ' reads ' || string_agg(body, ', ') FROM notes";
+const BOB: &str = "authenticated reads of bob";
+
+/// A request of `sub` under `role`; the first value of its answer.
+async fn ask(pool: &Pool<Direct>, role: &str, sub: &str, sql: &str, param: Option<&str>) -> String {
+    let params: Vec<Option<&[u8]>> = param.iter().map(|p| Some(p.as_bytes())).collect();
+    let types: &[u32] = if param.is_some() { &[25] } else { &[] };
+    let settings = Settings { role, sub, ..settings(false) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let request = Request { settings, sql, types, params: &params, write: true, queue: deadline, deadline, rows: None };
+    let ran = run(pool, &TooLate, &request).await.unwrap();
+    assert!(ran.outcome.answered.is_ok(), "{sql}: {:?}", ran.outcome.answered);
+    first(&ran)
+}
+
+#[tokio::test]
+async fn nobody_chooses_what_the_next_caller_runs() {
+    let Some(addr) = common::pg() else { return };
+    let _alone = ALONE.lock().await;
+    let mut admin = common::admin(&addr).await;
+    common::platform(&mut admin).await;
+    common::run_sql(&mut admin, PEOPLE).await;
+    // Functions that run a text of the visitor's, as the visitor and as a role of the project's own.
+    let body = "(sql text) RETURNS text LANGUAGE plpgsql AS $$BEGIN EXECUTE sql; RETURN 'done'; \
+        EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE; END$$";
+    let functions = format!(
+        "CREATE FUNCTION run_test.as_visitor{body}; CREATE FUNCTION run_test.as_app{body}; \
+         ALTER FUNCTION run_test.as_app(text) SECURITY DEFINER; ALTER FUNCTION run_test.as_app(text) OWNER TO run_app; \
+         CREATE FUNCTION run_test.names() RETURNS text LANGUAGE sql SECURITY DEFINER AS \
+           $$SELECT string_agg(name, ' ' ORDER BY name) FROM pg_prepared_statements$$"
+    );
+    common::run_sql(&mut admin, &functions).await;
+
+    // What such a text puts in the place of the settings, and of the statement that a person reads with.
+    let types = ["text"; 11].join(", ");
+    let ann = format!(
+        "({types}) AS SELECT set_config('role', $1, true), set_config('request.jwt.claim.sub', 'ann', true), \
+         set_config('search_path', $9, true)"
+    );
+    let swap = |name: &str, other: &str| format!(r#"DEALLOCATE "{name}"; PREPARE "{name}" {other}"#);
+    let texts = [swap("oxa_settings", &ann), swap("q1", "AS SELECT 'another answer'")];
+    let lists = ["SELECT 1 FROM pg_prepared_statements", "SELECT 1 FROM pg_prepared_statement()"];
+    let mut wrong = Vec::new();
+    for (role, sub) in [("anon", ""), ("authenticated", "ann")] {
+        for function in ["SELECT as_visitor($1)", "SELECT as_app($1)"] {
+            for text in &texts {
+                let pool = Pool::new(Direct::new(&addr, "run_login"), 1);
+                let mut said = vec![ask(&pool, "authenticated", "bob", NOTES, None).await];
+                for sql in lists.into_iter().chain([text.as_str()]) {
+                    said.push(ask(&pool, role, sub, function, Some(sql)).await);
+                }
+                said.push(ask(&pool, "authenticated", "bob", NOTES, None).await);
+                if said != [BOB, "42501", "42501", "26000", BOB] || pool_dials(&pool) != 1 {
+                    wrong.push(format!("{role}, {function}, {text}: {said:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // The names are random, others on each connection, and in no text that another session reads.
+    let mut tags = Vec::new();
+    for _ in 0..2 {
+        let pool = Pool::new(Direct::new(&addr, "run_login"), 1);
+        ask(&pool, "authenticated", "bob", NOTES, None).await;
+        let names = ask(&pool, "anon", "", "SELECT names()", None).await;
+        let tag = names[..22].to_owned();
+        assert!(names.split(' ').all(|name| name.len() > 22 && name.starts_with(&tag)), "{names}");
+        let queries = admin.query_value("SELECT string_agg(query, ' ') FROM pg_stat_activity").await;
+        let queries = String::from_utf8(queries.unwrap().unwrap().unwrap().to_vec()).unwrap();
+        assert!(queries.contains("LISTEN pgrst") && !queries.contains(&tag), "{names} in {queries}");
+        // It is the name that such a text lacks.
+        let text = swap(&format!("{tag}s"), &ann);
+        assert_eq!(ask(&pool, "anon", "", "SELECT as_visitor($1)", Some(&text)).await, "done");
+        assert_ne!(ask(&pool, "authenticated", "bob", NOTES, None).await, BOB);
+        tags.push(tag);
+    }
+    assert_ne!(tags[0], tags[1]);
+    common::run_sql(&mut admin, "DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await;
 }
 
 fn pool_dials(pool: &Pool<Direct>) -> usize {

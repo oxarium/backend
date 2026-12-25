@@ -91,11 +91,23 @@ impl<'a> Out<'a> {
 pub mod frontend {
     use super::{BufMut, BytesMut, Out, WireError};
 
+    const NUL: WireError = WireError("a NUL byte in a name or statement");
+
     fn cstr<'a>(buf: &mut Out<'a>, s: &'a str) -> Result<(), WireError> {
         if s.as_bytes().contains(&0) {
-            return Err(WireError("a NUL byte in a name or statement"));
+            return Err(NUL);
         }
         buf.text(s.as_bytes());
+        buf.near.put_u8(0);
+        Ok(())
+    }
+
+    /// A statement's name: short, so it is always copied.
+    fn name(buf: &mut Out<'_>, s: &str) -> Result<(), WireError> {
+        if s.as_bytes().contains(&0) {
+            return Err(NUL);
+        }
+        buf.near.put_slice(s.as_bytes());
         buf.near.put_u8(0);
         Ok(())
     }
@@ -142,10 +154,10 @@ pub mod frontend {
     }
 
     /// `Parse` of a named statement with its parameters' types.
-    pub fn parse<'a>(buf: &mut Out<'a>, name: &'a str, sql: &'a str, types: &[u32]) -> Result<(), WireError> {
+    pub fn parse<'a>(buf: &mut Out<'a>, statement: &str, sql: &'a str, types: &[u32]) -> Result<(), WireError> {
         let n = i16::try_from(types.len()).map_err(|_| WireError("too many parameters"))?;
         message(buf, Some(b'P'), |b| {
-            cstr(b, name)?;
+            name(b, statement)?;
             cstr(b, sql)?;
             b.near.put_i16(n);
             for t in types {
@@ -159,13 +171,13 @@ pub mod frontend {
     /// `None` is SQL null.
     pub fn bind<'a>(
         buf: &mut Out<'a>,
-        statement: &'a str,
+        statement: &str,
         params: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
     ) -> Result<(), WireError> {
         let n = i16::try_from(params.len()).map_err(|_| WireError("too many parameters"))?;
         message(buf, Some(b'B'), |b| {
             b.near.put_u8(0);
-            cstr(b, statement)?;
+            name(b, statement)?;
             b.near.put_i16(0);
             b.near.put_i16(n);
             for p in params {
@@ -197,11 +209,11 @@ pub mod frontend {
         message(buf, Some(b'Q'), |b| cstr(b, sql))
     }
 
-    /// `Close` of a named statement.
-    pub fn close_statement<'a>(buf: &mut Out<'a>, name: &'a str) -> Result<(), WireError> {
+    /// `Close` of a statement; the unnamed one has an empty name.
+    pub fn close_statement(buf: &mut Out<'_>, statement: &str) -> Result<(), WireError> {
         message(buf, Some(b'C'), |b| {
             b.near.put_u8(b'S');
-            cstr(b, name)
+            name(b, statement)
         })
     }
 
@@ -457,7 +469,7 @@ mod tests {
         let long = "x".repeat(RECORD + 1);
         assert!(frontend::query(&mut out, "SELECT 1\0; DROP TABLE t").is_err());
         assert!(frontend::parse(&mut out, "a\0b", "SELECT 1", &[]).is_err());
-        assert!(frontend::parse(&mut out, &long, "SELECT\0 1", &[]).is_err());
+        assert!(frontend::startup(&mut out, &[(&long, "a\0b")]).is_err());
         assert_eq!(out.len(), before, "nothing of a refused message stays");
         frontend::sync(&mut out);
         frontend::execute(&mut out);
