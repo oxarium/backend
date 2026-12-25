@@ -463,8 +463,9 @@ pub(crate) fn new_password(writes: &mut Writes, user: Uuid, hash: &str, email: &
 /// `$2` is the hash of the person `$1`'s password.
 const PASSWORD_IS_SET: &str = "EXISTS (SELECT 1 FROM auth_private.passwords WHERE user_id = $1 AND hash = $2)";
 
-/// [`new_password`] for somebody who is signed in; `None` when `session` has
-/// ended meanwhile.
+/// [`new_password`] for somebody who is signed in and, when they have a second
+/// step, passed it lately (`/account`): so it sets their wrong codes back
+/// ([`super::factors::forgive`]). `None` when `session` has ended meanwhile.
 pub async fn set_password(
     conn: &mut Conn,
     user: Uuid,
@@ -475,6 +476,7 @@ pub async fn set_password(
     let mut writes = Writes::default();
     writes.add(USER_HELD, params![user]);
     new_password(&mut writes, user, hash, email, session);
+    writes.add(super::factors::forgive_person_sql("$1", PASSWORD_IS_SET), params![user, hash]);
     let answer = writes.add(format!("SELECT to_jsonb({PASSWORD_IS_SET})"), params![user, hash]);
     let written = writes.run(conn).await?;
     let is_set = written.results.get(answer).map(rows::<bool>).transpose()?.is_some_and(|is_set| is_set == [true]);

@@ -317,7 +317,7 @@ struct Step<'a> {
 }
 
 /// Why a code opens nothing.
-enum Refusal {
+pub(crate) enum Refusal {
     /// None was typed, or for no device of theirs.
     Nothing,
     Wrong(Kind),
@@ -336,12 +336,12 @@ impl From<AppError> for Refusal {
     }
 }
 
-/// What the form brings, or the address of the page.
-struct Typed {
-    code: String,
-    recovery: bool,
+/// What a form brings, or the address of the page.
+pub(crate) struct Typed {
+    pub code: String,
+    pub recovery: bool,
     /// The device that shows the code.
-    factor: Option<Uuid>,
+    pub factor: Option<Uuid>,
 }
 
 impl Typed {
@@ -353,7 +353,7 @@ impl Typed {
         }
     }
 
-    fn check(&self, state: &AppState, workspace: Uuid, look: &Look) -> Result<Proof, Refusal> {
+    pub fn check(&self, state: &AppState, workspace: Uuid, look: &Look) -> Result<Proof, Refusal> {
         if self.code.is_empty() {
             return Err(Refusal::Nothing);
         }
@@ -363,14 +363,19 @@ impl Typed {
             let device = look.devices().find(|device| Some(device.id) == self.factor).ok_or(Refusal::Nothing)?;
             (device.kind, look.check(&state.keyring, workspace, device, &self.code)?)
         };
-        match checked {
-            Check::Right(proof) => Ok(proof),
-            Check::Wrong => Err(Refusal::Wrong(kind)),
-            Check::Used => Err(Refusal::Used(kind)),
-            Check::Locked { limit, wait } => {
-                limit_tripped(state, workspace, limit);
-                Err(Refusal::Locked(wait))
-            }
+        proof_of(state, workspace, kind, checked)
+    }
+}
+
+/// What a code that was looked at proves, or why it does not.
+pub(crate) fn proof_of(state: &AppState, workspace: Uuid, kind: Kind, checked: Check) -> Result<Proof, Refusal> {
+    match checked {
+        Check::Right(proof) => Ok(proof),
+        Check::Wrong => Err(Refusal::Wrong(kind)),
+        Check::Used => Err(Refusal::Used(kind)),
+        Check::Locked { limit, wait } => {
+            limit_tripped(state, workspace, limit);
+            Err(Refusal::Locked(wait))
         }
     }
 }

@@ -276,16 +276,15 @@ fn room_for(look: &Look, name: &str) -> Result<(), Error> {
         let msg = "Anonymous user not allowed to perform these actions";
         return Err(Error::new(StatusCode::FORBIDDEN, "no_authorization", msg));
     }
-    look.room_for(name).map_err(|full| match full {
-        NoRoom::Name => {
-            let msg = format!("A factor with the friendly name {name:?} for this user already exists");
-            Error { msg: msg.into(), ..unprocessable("mfa_factor_name_conflict", "") }
-        }
-        NoRoom::Number => {
-            let msg = "Maximum number of verified factors reached, unenroll to continue";
-            unprocessable("too_many_enrolled_mfa_factors", msg)
-        }
-    })
+    if look.named(name) {
+        let msg = format!("A factor with the friendly name {name:?} for this user already exists");
+        return Err(Error { msg: msg.into(), ..unprocessable("mfa_factor_name_conflict", "") });
+    }
+    if look.full() {
+        let msg = "Maximum number of verified factors reached, unenroll to continue";
+        return Err(unprocessable("too_many_enrolled_mfa_factors", msg));
+    }
+    Ok(())
 }
 
 /// `POST /auth/v1/factors/{id}/challenge` (`mfa.challenge`).

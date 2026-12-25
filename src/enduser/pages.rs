@@ -654,6 +654,7 @@ form{margin:0 0 16px}\
 .link{margin:8px 0;font-size:14px}\
 a{color:inherit}\
 ul{padding-left:20px}\
+.key{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}\
 footer{margin-top:24px;font-size:13px;color:#666}\
 @media (prefers-color-scheme:dark){body{background:#111317;color:#e8e9ec}main{background:#1b1e24}\
 .brand,footer{color:#a4a8b1}input,select{background:#111317;color:inherit;border-color:#3a3f49}\

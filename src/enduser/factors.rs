@@ -28,7 +28,7 @@ use crate::domain::EnvironmentKind;
 use crate::error::{AppError, AppResult};
 use crate::params;
 use crate::totp::{self, SECRET_LEN};
-use crate::wsdb::{Conn, DbResult, affected, epoch, rows, statement};
+use crate::wsdb::{Conn, DbError, DbResult, affected, epoch, rows, statement};
 
 /// Factors that one account or person may have, verified or not.
 pub const MAX_FACTORS: usize = 10;
@@ -381,13 +381,19 @@ impl Look {
         self.owner_wait.max(self.address_wait)
     }
 
-    /// Whether they may have one more, of this `name`. Those that nobody verified in time go as it comes.
-    pub fn room_for(&self, name: &str) -> Result<(), NoRoom> {
-        let others = || self.factors.iter().filter(|factor| !factor.stale);
-        if others().any(|factor| factor.name == name) {
-            return Err(NoRoom::Name);
-        }
-        if others().count() >= MAX_FACTORS { Err(NoRoom::Number) } else { Ok(()) }
+    /// The factors that stay when a new one comes.
+    fn staying(&self) -> impl Iterator<Item = &Factor> {
+        self.factors.iter().filter(|factor| !factor.stale)
+    }
+
+    /// One of them has this name.
+    pub fn named(&self, name: &str) -> bool {
+        self.staying().any(|factor| factor.name == name)
+    }
+
+    /// They are as many as somebody may have.
+    pub fn full(&self) -> bool {
+        self.staying().count() >= MAX_FACTORS
     }
 
     /// The kinds of `factors`, each once: what the audit log says of them.
@@ -404,15 +410,6 @@ impl Look {
         let codes = self.recovery().filter(|codes| last && codes.id != factor);
         std::iter::once(factor).chain(codes.map(|codes| codes.id)).collect()
     }
-}
-
-/// Why somebody cannot have one more factor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoRoom {
-    /// They have one of that name.
-    Name,
-    /// They have [`MAX_FACTORS`].
-    Number,
 }
 
 /// SQL: the factors `f` that are verified and `own` (SQL of a boolean), the oldest first, as the console shows them
@@ -521,10 +518,12 @@ fn owner_wait_sql(key: &str) -> String {
 /// one without the person's consent counts too.
 fn look_sql(person: bool) -> String {
     let minutes = format!("{FAILURE_WINDOW_MIN} minutes");
-    let (from, own, banned, shown, step, answers) = if person {
+    let (from, own, late, banned, shown, step, answers) = if person {
         (
             format!("auth.users u WHERE $1::uuid IS NULL AND u.id = $2 AND {PERSON_STATUS} <> 'deleted'"),
             "f.user_id = u.id AND f.project_id IS NULL",
+            // Its secret was on one page, which nobody finds again: whoever adds another one begins anew.
+            "true".to_owned(),
             format!("{PERSON_STATUS} = 'banned'"),
             "'email', u.email, 'anonymous', false",
             // Only production's pages open single sign-ons.
@@ -541,6 +540,7 @@ fn look_sql(person: bool) -> String {
                 consented("c")
             ),
             "f.user_id = u.id AND f.project_id = $1",
+            format!("f.created_at < now() - interval '{ENROLMENT_MIN} minutes'"),
             format!("{PERSON_STATUS} = 'banned' OR NOT ({})", may_act(Some("$2"))),
             "'email', coalesce(c.email, u.email), 'anonymous', c.is_anonymous, \
              'pages_password', $3::uuid IS NULL \
@@ -568,8 +568,7 @@ fn look_sql(person: bool) -> String {
            'factors', coalesce((SELECT jsonb_agg(jsonb_build_object( \
                                          'id', f.id, 'kind', f.kind, 'name', f.name, \
                                          'verified', f.verified_at IS NOT NULL, \
-                                         'stale', f.verified_at IS NULL \
-                                                  AND f.created_at < now() - interval '{ENROLMENT_MIN} minutes', \
+                                         'stale', f.verified_at IS NULL AND {late}, \
                                          'key_id', f.key_id, 'sealed', encode(f.sealed, 'hex'), \
                                          'last_step', f.last_step) ORDER BY f.created_at, f.id) \
                                   FROM auth_private.factors f WHERE {own}), '[]'), \
@@ -716,8 +715,9 @@ pub async fn look_at_accounts(
         return Ok(Vec::new());
     }
     let looks = run(conn, asks.iter().map(read_part).collect()).await?;
-    let looks = looks.iter().map(|look| Ok(rows::<Look>(look)?.pop())).collect::<DbResult<Vec<_>>>()?;
-    Ok(asks.into_iter().zip(looks).filter_map(|(ask, look)| Some((ask, look?))).collect())
+    let look = |look| rows::<Look>(look)?.pop().ok_or_else(|| DbError::Decode("a held account has no look".into()));
+    let looks = looks.iter().map(look).collect::<DbResult<Vec<_>>>()?;
+    Ok(asks.into_iter().zip(looks).collect())
 }
 
 // ------------------------------------------------------------------ codes
@@ -1140,13 +1140,14 @@ pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
             writes.end(&STEPLESS_ENDS, look.user, project, ask.session);
         }
         None if look.guarded() => {
-            // The one that asks goes on with another of theirs, or without a step as everybody then does.
+            // The one that asks goes on with another device of theirs, or without a step as everybody then does.
+            let next = look.devices().map(|device| device.id).find(|id| left.contains(id));
             writes.add(
                 "UPDATE auth_private.sessions \
                     SET step_factor = $2::uuid, step_method = CASE WHEN $2::uuid IS NOT NULL THEN step_method END, \
                         step_at = CASE WHEN $2::uuid IS NOT NULL THEN step_at END \
                   WHERE id = $1 AND NOT coalesce(step_factor = ANY($3::uuid[]), false)",
-                params![ask.session, left.first().copied(), array(&left)],
+                params![ask.session, next, array(&left)],
             );
             writes.ends(
                 sessions_sql(
@@ -1254,8 +1255,13 @@ pub fn forgive(owner: Owner) -> Part {
         Owner::Account { project, id } => {
             part(forgive_account_sql("$1::uuid", "$2::uuid", "true"), params![project, id])
         }
-        Owner::Person(id) => part(forgive_sql("uuid_send($1::uuid)", "true"), params![id]),
+        Owner::Person(id) => part(forgive_person_sql("$1::uuid", "true"), params![id]),
     }
+}
+
+/// [`forgive`] of a person, `id` as SQL, while `guard` holds.
+pub(crate) fn forgive_person_sql(id: &str, guard: &str) -> String {
+    forgive_sql(&format!("uuid_send({id})"), guard)
 }
 
 /// [`forgive`] of an account, `project` and `id` as SQL, while `guard` holds.
