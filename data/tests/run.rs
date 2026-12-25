@@ -6,10 +6,13 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use oxa_data::budget::{BYTES, Budget, Room};
+use oxa_data::cache::ANSWER_MAX;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::pipeline::Settings;
 use oxa_data::pool::{Dial, Pool};
@@ -151,7 +154,11 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
         ALTER ROLE anon SET statement_timeout = '5s'";
     assert!(admin.simple(roles).await.unwrap().is_none(), "roles");
     let schemas = ["run_test".to_owned(), "auth".to_owned()];
-    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, Instant::now() + second).await.unwrap();
+    let budget = Budget::new(BYTES);
+    let project = budget.project();
+    let room = Room { budget: &budget, project: &project, wait: second, by: Instant::now() + second, max: ANSWER_MAX };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
+    assert_eq!(budget.free(), BYTES, "what the catalogue answered is let go");
     assert_eq!(cache.version.as_deref(), Some(&b"e:1"[..]));
     assert!(cache.anon.find("run_test", "open_t").is_some());
     assert!(cache.anon.find("run_test", "t").is_none(), "no RLS: closed to anon");
@@ -159,6 +166,15 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert!(cache.authenticated.find("run_test", "open_t").is_none(), "no grant, no USAGE");
     assert_eq!(cache.timeouts.anon, Some(5000));
     assert_eq!(cache.timeouts.authenticated, None);
+
+    // Roles that may reach the same share one schema.
+    let alike = "GRANT USAGE ON SCHEMA run_test TO authenticated; REVOKE SELECT ON run_test.t FROM anon, service_role; \
+        GRANT SELECT ON run_test.open_t TO authenticated, service_role";
+    assert!(admin.simple(alike).await.unwrap().is_none(), "grants");
+    let room = Room { by: Instant::now() + second, ..room };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
+    assert!(cache.service_role.find("run_test", "open_t").is_some());
+    assert!(Arc::ptr_eq(&cache.anon, &cache.authenticated) && Arc::ptr_eq(&cache.anon, &cache.service_role));
 
     admin.simple("ALTER ROLE anon RESET statement_timeout").await.unwrap();
     admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();

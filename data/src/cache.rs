@@ -6,14 +6,22 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::time::Instant;
+use ring::digest::{Digest, SHA256, digest};
 
+use crate::budget::{Charge, Room};
 use crate::catalog;
+use crate::conn::Dropped;
 use crate::pipeline::Settings;
 use crate::pool::{Dial, Pool};
 use crate::run::{Cancel, Failure, Request, run};
 use crate::schema::Schema;
 use crate::wire::{ServerError, data_row};
+
+/// The largest catalogue answer for one role: that of 2,000 tables of 30 columns. What is built of it stays while
+/// the project is served, and takes two to three times as much.
+pub const ANSWER_MAX: usize = 5 << 19;
+/// The code of a project whose exposed schemas have more than that.
+pub const SCHEMA_TOO_LARGE: &str = "schema_too_large";
 
 /// What the version statement reads (only the two logins may call it).
 pub const VERSION_SQL: &str = "SELECT _platform.data_api_version()";
@@ -56,9 +64,11 @@ pub enum LoadError {
     Answered(Box<ServerError>),
     /// What it answered could not be read.
     Bad(&'static str),
-    /// The database lacks what the platform sets up with the API (a code for the project's state:
-    /// `embed_function_missing`, `embed_function_denied`).
+    /// The database cannot be served, with a code for the project's state: it lacks what the platform sets
+    /// up with the API (`embed_function_missing`, `embed_function_denied`), or [`SCHEMA_TOO_LARGE`].
     Setup(&'static str),
+    /// No room in the budget of bytes for what the catalogue answers.
+    NoRoom,
 }
 
 /// A Postgres text array of `items`, every element quoted.
@@ -98,54 +108,67 @@ fn loader_settings() -> Settings<'static> {
     }
 }
 
-/// The first value of the one row a statement answers.
+/// The first value of the one row a statement answers, and what it holds in the budget.
 async fn value<D: Dial, C: Cancel>(
     pool: &Pool<D>,
     cancel: &C,
     sql: &str,
     types: &[u32],
     params: &[Option<&[u8]>],
-    deadline: Instant,
-) -> Result<Bytes, LoadError> {
+    room: Room<'_>,
+) -> Result<(Bytes, Charge), LoadError> {
     let req = Request {
         settings: loader_settings(),
         sql,
         types,
         params,
         write: false,
-        queue: deadline,
-        deadline,
-        rows: None,
+        queue: room.by,
+        deadline: room.by,
+        rows: Some(room),
     };
     let ran = run(pool, cancel, &req).await.map_err(LoadError::Run)?;
     ran.outcome.answered.map_err(LoadError::Answered)?;
+    match ran.outcome.dropped {
+        Some(Dropped::TooLarge) => return Err(LoadError::Setup(SCHEMA_TOO_LARGE)),
+        Some(Dropped::NoRoom) => return Err(LoadError::NoRoom),
+        None => {}
+    }
     let row = ran.outcome.rows.first().ok_or(LoadError::Bad("no row"))?;
-    data_row(row).map_err(|_| LoadError::Bad("a bad row"))?.into_iter().next().flatten().ok_or(LoadError::Bad("null"))
+    let values = data_row(row).map_err(|_| LoadError::Bad("a bad row"))?;
+    let value = values.into_iter().next().flatten().ok_or(LoadError::Bad("null"))?;
+    Ok((value, ran.outcome.charge))
 }
 
 /// Reads the cache of the pool's database for the exposed `schemas` (a system schema in the list
-/// is left out).
+/// is left out), until `room.by`.
 pub async fn load<D: Dial, C: Cancel>(
     pool: &Pool<D>,
     cancel: &C,
     schemas: &[String],
-    deadline: Instant,
+    room: Room<'_>,
 ) -> Result<Cache, LoadError> {
-    let version = Some(value(pool, cancel, VERSION_SQL, &[], &[], deadline).await?);
-    match &value(pool, cancel, EMBED_CHECK_SQL, &[], &[], deadline).await?[..] {
+    let version = Some(value(pool, cancel, VERSION_SQL, &[], &[], room).await?.0);
+    match &value(pool, cancel, EMBED_CHECK_SQL, &[], &[], room).await?.0[..] {
         b"ok" => {}
         b"embed_function_missing" => return Err(LoadError::Setup("embed_function_missing")),
         b"embed_function_denied" => return Err(LoadError::Setup("embed_function_denied")),
         _ => return Err(LoadError::Bad("the embed check")),
     }
     let exposed = text_array(&catalog::exposed(schemas));
-    let mut roles = Vec::with_capacity(3);
+    let mut roles: Vec<(Digest, Arc<Schema>)> = Vec::with_capacity(3);
     for role in ["anon", "authenticated", "service_role"] {
         let params = [Some(role.as_bytes()), Some(exposed.as_bytes())];
-        let json = value(pool, cancel, catalog::LOAD_SQL, &[25, 1009], &params, deadline).await?;
-        roles.push(Arc::new(catalog::build(&json).map_err(|_| LoadError::Bad("the catalogue answer"))?));
+        let (json, _charge) = value(pool, cancel, catalog::LOAD_SQL, &[25, 1009], &params, room).await?;
+        // Roles that may reach the same share one schema: most projects grant all three alike.
+        let answer = digest(&SHA256, &json);
+        let schema = match roles.iter().find(|(of, _)| of.as_ref() == answer.as_ref()) {
+            Some((_, schema)) => schema.clone(),
+            None => Arc::new(catalog::build(&json).map_err(|_| LoadError::Bad("the catalogue answer"))?),
+        };
+        roles.push((answer, schema));
     }
-    let json = value(pool, cancel, catalog::ROLE_TIMEOUTS_SQL, &[], &[], deadline).await?;
+    let (json, _) = value(pool, cancel, catalog::ROLE_TIMEOUTS_SQL, &[], &[], room).await?;
     let own: std::collections::HashMap<String, String> =
         serde_json::from_slice(&json).map_err(|_| LoadError::Bad("the role timeouts"))?;
     let timeout = |role: &str| own.get(role).and_then(|v| catalog::timeout_ms(v));
@@ -154,7 +177,7 @@ pub async fn load<D: Dial, C: Cancel>(
         authenticated: timeout("authenticated"),
         service_role: timeout("service_role"),
     };
-    let mut roles = roles.into_iter();
+    let mut roles = roles.into_iter().map(|(_, schema)| schema);
     let (Some(anon), Some(authenticated), Some(service_role)) = (roles.next(), roles.next(), roles.next()) else {
         return Err(LoadError::Bad("three roles"));
     };
