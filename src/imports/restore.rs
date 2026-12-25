@@ -601,6 +601,31 @@ pub async fn commit<T: Stream>(dst: &mut PgConn<T>) -> Result<(), JobError> {
     })
 }
 
+/// The id of the restore's transaction: after a commit whose answer did not come it tells what became of it
+/// ([`was_committed`]).
+pub async fn transaction<T: Stream>(dst: &mut PgConn<T>) -> Result<String, JobError> {
+    let found = dst.run(&["SELECT pg_catalog.pg_current_xact_id()::text"], 0, 1, 1024).await.map_err(lost)?;
+    let id = found.rows.into_iter().next().and_then(|row| row.into_iter().next().flatten());
+    id.ok_or_else(|| JobError::internal("a transaction without an id"))
+}
+
+/// Whether the server committed that transaction. `None`: it still runs there.
+pub async fn was_committed<T: Stream>(dst: &mut PgConn<T>, id: &str) -> Result<Option<bool>, JobError> {
+    let sql = format!("SELECT pg_catalog.pg_xact_status({}::pg_catalog.xid8)", literal(id));
+    match dst.run(&[&sql], 0, 1, 1024).await {
+        Ok(found) => {
+            let status = found.rows.into_iter().next().and_then(|row| row.into_iter().next().flatten());
+            Ok(match status.as_deref() {
+                Some("in progress") => None,
+                ended => Some(ended == Some("committed")),
+            })
+        }
+        // It has not come that far: the server was set back to a time before the restore.
+        Err(PgError::Server(e)) if e.code == "22023" => Ok(Some(false)),
+        Err(other) => Err(lost(other)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
