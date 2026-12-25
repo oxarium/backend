@@ -199,6 +199,26 @@ pub async fn ask(
 }
 
 /// The answer's body as JSON, or its text where it is none.
+static PLATFORM: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+/// A schema of its own for a test, and a service that exposes it as project `a`.
+pub async fn project(schema: &str, sql: &str, pool: usize) -> Option<(Conn<TcpStream>, Arc<Service<Straight>>)> {
+    let addr = pg()?;
+    let mut admin = self::admin(&addr).await;
+    PLATFORM
+        .get_or_init(|| async {
+            platform(&mut self::admin(&addr).await).await;
+        })
+        .await;
+    self::schema(&mut admin, schema).await;
+    run_sql(&mut admin, &format!("SET search_path = {schema}; {sql}; RESET search_path")).await;
+    let service = service(&addr, schema, &["a"], pool, &Signer::new());
+    // Loaded before anything is measured or timed.
+    let (status, _, _) = ask(&service, "a", "GET", "/rest/v1/nothing", &[], "").await;
+    assert!(matches!(status, 404 | 503), "{status}");
+    Some((admin, service))
+}
+
 pub fn value(body: &Bytes) -> Value {
     serde_json::from_slice(body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()))
 }

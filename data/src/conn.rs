@@ -304,7 +304,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let params = params.iter().copied();
         crate::pipeline::write(&mut messages, self.settings_prepared, settings, &timeout, statement, params)?;
         self.send(messages).await?;
-        let mut x = Exchange::new();
+        let mut x = Exchange::of(self.settings_prepared, statement);
         let mut out = Outcome {
             rows: Vec::new(),
             tag: None,
