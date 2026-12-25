@@ -4705,6 +4705,107 @@ async fn a_refresh_that_has_begun_ends_with_the_sign_out() {
     site.stack.teardown().await;
 }
 
+/// A new password and a sign-in hold the person's row, one after the other. So the new one ends the sign-ins that had
+/// begun, wherever it is set, and the first proof of an address does too.
+#[tokio::test]
+async fn a_new_password_ends_the_sign_ins_that_have_begun() {
+    let site = site().await;
+    let (host, secret) = (api_host(&site.a), format!("Bearer {}", site.a_secret));
+    let apikey = ("apikey", site.a.as_str());
+    let mut admin = site.stack.admin().await;
+    let state = &site.stack.app.state;
+    let hash = state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
+    let new = json!({ "password": "copper meadow drum nine" });
+    let begun = "WITH s AS (INSERT INTO auth_private.sessions (id, user_id, project_id, token_hash, amr, expires_at) \
+                            SELECT uuidv7(), user_id, project_id, sha256(token_hash), '{begun}', expires_at \
+                              FROM auth_private.sessions RETURNING id) \
+                 INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
+                                                          project_id, scope, env, confidential, expires_at) \
+                 SELECT uuidv7(), uuidv7(), sha256(t.token_hash), t.user_id, s.id, t.client_id, t.project_id, t.scope, \
+                        t.env, t.confidential, t.expires_at FROM auth_private.refresh_tokens t, s";
+    for way in ["updateUser", "the key", "the pages", "the first proof"] {
+        let signed = site.sign_in(&site.a, "").await;
+        let access = signed.body["access_token"].as_str().unwrap();
+        let person = claims_of(access)["sub"].as_str().unwrap().to_owned();
+        let mut code = String::new();
+        if way == "the first proof" {
+            sqlx::raw_sql("UPDATE auth.users SET email_verified = false").execute(&mut admin).await.unwrap();
+            let r = site.call(&host, Method::POST, "/auth/v1/otp", &[apikey], Some(json!({ "email": EMAIL }))).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            code = site.mail(EMAIL).0;
+        }
+        let set = async {
+            let r = match way {
+                "updateUser" => {
+                    let bearer = format!("Bearer {access}");
+                    let headers = [apikey, ("authorization", bearer.as_str())];
+                    site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(new.clone())).await
+                }
+                "the key" => {
+                    let path = format!("/auth/v1/admin/users/{person}");
+                    let headers = [("authorization", secret.as_str())];
+                    site.call(&host, Method::PUT, &path, &headers, Some(new.clone())).await
+                }
+                "the pages" => {
+                    let mut conn = connect(state, site.stack.owner.workspace_id).await.unwrap();
+                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, None).await;
+                    assert!(set.unwrap().is_some_and(|ended| !ended.is_empty()));
+                    return;
+                }
+                _ => {
+                    let body = json!({ "type": "email", "email": EMAIL, "token": code });
+                    site.call(&host, Method::POST, "/auth/v1/verify", &[apikey], Some(body)).await
+                }
+            };
+            assert_eq!(r.status, StatusCode::OK, "{way}: {}", r.text);
+        };
+        site.stack.meanwhile(begun, set).await;
+        let left = "SELECT count(*) FROM auth_private.sessions WHERE amr = '{begun}'";
+        assert_eq!(site.stack.scalar(left).await, 0, "{way}");
+        let over = "DELETE FROM auth_private.sessions; DELETE FROM auth_private.project_passwords";
+        sqlx::raw_sql(over).execute(&mut admin).await.unwrap();
+    }
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// The other way around: a password that is no longer the one that counts opens nothing, also when somebody replaces it
+/// while a sign-in hashes. A new hash of the same password is no new one.
+#[tokio::test]
+async fn a_password_that_is_replaced_during_a_sign_in_opens_nothing() {
+    let site = site().await;
+    let mut admin = site.stack.admin().await;
+    let own = format!(
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+         SELECT '{}', user_id, hash FROM auth_private.passwords",
+        site.a_id
+    );
+    for (meanwhile, opens) in [
+        ("UPDATE auth_private.passwords SET hash = hash", true),
+        ("UPDATE auth_private.passwords SET updated_at = now()", false),
+        // The account gets one of its own, and from here on that one counts.
+        (own.as_str(), false),
+        ("UPDATE auth_private.project_passwords SET hash = hash", true),
+        ("UPDATE auth_private.project_passwords SET updated_at = now()", false),
+        ("DELETE FROM auth_private.project_passwords", false),
+        ("DELETE FROM auth_private.passwords", false),
+    ] {
+        let r = site.stack.meanwhile(meanwhile, site.sign_in(&site.a, "")).await;
+        let sessions = site.stack.scalar("SELECT count(*) FROM auth_private.sessions").await;
+        let failed = "SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'";
+        let failed = site.stack.scalar(failed).await;
+        let expected = if opens { (StatusCode::OK, 1, 0) } else { (StatusCode::BAD_REQUEST, 0, 1) };
+        assert_eq!((r.status, sessions, failed), expected, "{meanwhile}: {}", r.text);
+        if !opens {
+            assert_eq!(r.body["code"], "invalid_credentials", "{meanwhile}: {}", r.text);
+        }
+        let over = "DELETE FROM auth_private.sessions; DELETE FROM auth_private.attempts";
+        sqlx::raw_sql(over).execute(&mut admin).await.unwrap();
+    }
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
 /// An account that joins its person locks the user, the sessions and the tokens, and so does a refresh: the second of
 /// the two waits, and Postgres need not end one of them.
 #[tokio::test]

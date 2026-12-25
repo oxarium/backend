@@ -202,7 +202,7 @@ struct Owed {
 /// Names a connection keeps at most: the least recently used one is closed
 /// when another is made. A name's plans take about 170 KB in the server
 /// process (400 KB for a 6 KB statement), so 20 stay under 4 MiB per
-/// connection; getUser, refresh and a password sign-in need 17.
+/// connection; getUser, refresh and a password sign-in need 18.
 pub const NAMED_MAX: usize = 20;
 /// Texts seen once that are remembered, by a hash, to be named at their
 /// second use.

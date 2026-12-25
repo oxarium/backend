@@ -2125,6 +2125,31 @@ async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(S
     assert_eq!(state.passwords.hashes() - hashed, 5, "{path}: only the five wrong guesses were hashed");
 }
 
+/// Somebody replaces the password while the form is checked: it answers like a wrong one, and nothing is written. A new
+/// hash of the same password is no new one.
+async fn replaced_during_the_check(site: &Site, b: &Browser, path: &str, base: &[(String, String)]) {
+    let stack = &site.stack;
+    let written = "SELECT concat((SELECT string_agg(id::text || auth_time, ' ' ORDER BY id) \
+                                    FROM auth_private.sessions), ' ', (SELECT count(*) FROM auth.identities))";
+    let mut admin = stack.admin().await;
+    for (meanwhile, expected) in [
+        ("UPDATE auth_private.passwords SET updated_at = now()", StatusCode::UNAUTHORIZED),
+        ("UPDATE auth_private.passwords SET hash = hash", StatusCode::SEE_OTHER),
+    ] {
+        sqlx::query("DELETE FROM auth_private.attempts").execute(&mut admin).await.unwrap();
+        let before = stack.text(written.to_owned()).await;
+        let mut form: Vec<(&str, &str)> = base.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        form.push(("password", PASSWORD));
+        let mut b = b.clone();
+        let r = stack.meanwhile(meanwhile, site.post_form(Some(&mut b), path, &form, None)).await;
+        assert_eq!(r.status, expected, "{path}, {meanwhile}: {}", r.text);
+        let same = stack.text(written.to_owned()).await == before;
+        let failed = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await;
+        assert_eq!((same, failed == 1), (expected != StatusCode::SEE_OTHER, same), "{path}, {meanwhile}");
+    }
+}
+
+/// Every form of the pages that takes a password.
 #[tokio::test]
 async fn every_password_check_counts_the_guesses_in_flight() {
     let google = google_stub::Google::start("cid.apps.googleusercontent.com", "google-secret-value").await;
@@ -2150,12 +2175,22 @@ async fn every_password_check_counts_the_guesses_in_flight() {
     let page = site.start(&mut b).await;
     let base = [field(&page, "csrf"), field(&page, "flow"), ("email".to_owned(), "rani@example.test".to_owned())];
     guess_beyond_the_limit(&site, &b, "/signin/password", &base).await;
+    replaced_during_the_check(&site, &b, "/signin/password", &base).await;
 
     // Re-authentication on the account page (a stolen SSO cookie).
     let (mut b, _) = site.signed_up("198.51.100.92:5000", "sari@example.test").await;
     let page = site.get(&mut b, "/account").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text);
     guess_beyond_the_limit(&site, &b, "/account/reauth", &[field(&page, "csrf")]).await;
+    let base = [field(&page, "csrf")];
+    replaced_during_the_check(&site, &b, "/account/reauth", &base).await;
+    // A session that ends while its own new password is hashed does not set it.
+    let hashes = || site.stack.text("SELECT string_agg(hash, ' ' ORDER BY hash) FROM auth_private.passwords".into());
+    let (before, form) = (hashes().await, [("csrf", base[0].1.as_str()), ("password", "copper meadow drum nine")]);
+    let post = site.post_form(Some(&mut b), "/account/password", &form, None);
+    let r = site.stack.meanwhile("DELETE FROM auth_private.sessions", post).await;
+    assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, "/signin"), "{}", r.text);
+    assert!(b.sso().is_none() && hashes().await == before);
 
     // Linking Google to an account with its password.
     let (_, _) = site.signed_up("198.51.100.93:5000", "tari@example.test").await;
@@ -2170,6 +2205,7 @@ async fn every_password_check_counts_the_guesses_in_flight() {
     let base = [field(&page, "csrf"), field(&page, "flow"), field(&page, "link")];
     guess_beyond_the_limit(&site, &l, "/signin/provider/link", &base).await;
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE subject = 'g-300'").await, 0);
+    replaced_during_the_check(&site, &l, "/signin/provider/link", &base).await;
     site.stack.teardown().await;
 }
 
