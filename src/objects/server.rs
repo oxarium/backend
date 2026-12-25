@@ -5,8 +5,12 @@
 //! connections. A thread does a piece of work, at most [`PIECE`] bytes of a transfer: a client that
 //! is slow, or stops, holds a connection and two pieces, and no thread. At most [`CONNECTIONS`]
 //! connections; a body that stops coming, or an answer nobody takes, for [`STALLED`] ends its
-//! connection. Started by its socket (systemd), it exits after [`IDLE_EXIT`] without a connection
-//! and the socket starts it again.
+//! connection.
+//!
+//! Started by its socket (systemd), it exits after [`IDLE_EXIT`] without a connection, and the
+//! socket starts it again. A connection is accepted only to be served: one that comes as the
+//! process exits, or while all places are taken, waits in the socket. SIGTERM ends the requests in
+//! flight first ([`STOP_WITHIN`]).
 //!
 //! Room: everything but WAL segments is refused with `507` when it would leave the file system
 //! less than twice the agent's reserve, or when the storage would hold more than [`CAP_PERCENT`]
@@ -19,10 +23,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, HeaderName, HeaderValue, LAST_MODIFIED};
@@ -33,11 +36,11 @@ use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::{JoinHandle, spawn_blocking};
-use tokio::time::Sleep;
+use tokio::sync::{Notify, watch};
+use tokio::task::{JoinHandle, JoinSet, spawn_blocking};
+use tokio::time::{Instant, Sleep};
 
 use super::answer;
 use super::checksum::{Expected, Hasher, Wanted};
@@ -57,6 +60,10 @@ pub const CONNECTIONS: usize = 64;
 /// How long a client may leave its body, or our answer, standing.
 pub const STALLED: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
+/// How long the requests in flight may take to end after SIGTERM (less than `TimeoutStopSec=`).
+pub const STOP_WITHIN: Duration = Duration::from_secs(20);
+/// How long a connection just accepted may take to ask, after SIGTERM.
+const FIRST_REQUEST: Duration = Duration::from_secs(1);
 pub const CAP_PERCENT: u64 = 30;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 64;
@@ -198,34 +205,68 @@ struct Shared {
     root: Root,
     clock_skew: i64,
     stalled: Duration,
-    connections: AtomicUsize,
-    last_seen: std::sync::Mutex<Instant>,
 }
 
-/// Serves `listeners` until idle (when `idle_exit` is set) or a signal.
+impl Shared {
+    fn open(settings: Settings) -> Result<Self, String> {
+        let store = Store::open(&settings.data, &[settings.bucket.as_str()])
+            .map_err(|e| format!("cannot open {}: {e}", settings.data.display()))?;
+        Ok(Self {
+            store,
+            room: Room { data: settings.data, limits: settings.tuning.limits, on_its_way: Mutex::default() },
+            bucket: settings.bucket,
+            root: settings.root,
+            clock_skew: settings.tuning.clock_skew,
+            stalled: settings.tuning.stalled,
+        })
+    }
+}
+
+/// Serves `listeners` until idle (when `idle_exit` is set) or a SIGTERM.
 pub fn run(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Result<(), String> {
+    run_until(settings, listeners, async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no handler for SIGTERM: it ends requests in flight");
+                std::future::pending().await
+            }
+        }
+    })
+}
+
+fn run_until(
+    settings: Settings,
+    listeners: Vec<std::net::TcpListener>,
+    stop: impl Future<Output = ()>,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(FILE_THREADS)
         .thread_name("oxarium-storage-file")
         .build()
         .map_err(|e| format!("no runtime: {e}"))?;
-    runtime.block_on(serve(settings, listeners))
+    let idle_exit = settings.idle_exit;
+    let shared = Arc::new(Shared::open(settings)?);
+    runtime.block_on(serve(&shared, listeners, idle_exit, stop))
 }
 
-async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Result<(), String> {
-    let store = Store::open(&settings.data, &[settings.bucket.as_str()])
-        .map_err(|e| format!("cannot open {}: {e}", settings.data.display()))?;
-    let shared = Arc::new(Shared {
-        store,
-        room: Room { data: settings.data, limits: settings.tuning.limits, on_its_way: Mutex::default() },
-        bucket: settings.bucket,
-        root: settings.root,
-        clock_skew: settings.tuning.clock_skew,
-        stalled: settings.tuning.stalled,
-        connections: AtomicUsize::new(0),
-        last_seen: std::sync::Mutex::new(Instant::now()),
-    });
+async fn serve(
+    shared: &Arc<Shared>,
+    listeners: Vec<std::net::TcpListener>,
+    idle_exit: Option<Duration>,
+    stop: impl Future<Output = ()>,
+) -> Result<(), String> {
+    let listeners = listeners
+        .into_iter()
+        .map(|listener| {
+            listener.set_nonblocking(true)?;
+            TcpListener::from_std(listener)
+        })
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|e| format!("socket: {e}"))?;
     // What a crash left, and the room, before the first request is answered.
     let at_start = shared.clone();
     spawn_blocking(move || {
@@ -250,75 +291,111 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
         }
     });
 
-    let limit = Arc::new(Semaphore::new(CONNECTIONS));
-    let (accepted_tx, mut accepted) = mpsc::channel::<(TcpStream, SocketAddr)>(CONNECTIONS);
-    for listener in listeners {
-        listener.set_nonblocking(true).map_err(|e| format!("socket: {e}"))?;
-        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| format!("socket: {e}"))?;
-        let tx = accepted_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok(conn) => {
-                        if tx.send(conn).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "accept failed");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-        });
-    }
-    drop(accepted_tx);
-
-    let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
-        .max_headers(MAX_HEADERS)
-        .max_buf_size(MAX_HEAD.max(8192))
-        .keep_alive(true);
-    let mut idle_check = tokio::time::interval(Duration::from_secs(5));
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| format!("no signal handler: {e}"))?;
+    let (stopping, _) = watch::channel(());
+    let mut open: JoinSet<()> = JoinSet::new();
+    let mut last_seen = Instant::now();
+    let mut stop = std::pin::pin!(stop);
     loop {
-        tokio::select! {
-            conn = accepted.recv() => {
-                let Some((stream, _peer)) = conn else { return Ok(()) };
-                let Ok(permit) = limit.clone().acquire_owned().await else { return Ok(()) };
-                let _ = stream.set_nodelay(true);
-                let shared = shared.clone();
-                shared.connections.fetch_add(1, Ordering::Relaxed);
-                let service = hyper::service::service_fn({
-                    let shared = shared.clone();
-                    move |req| {
-                        let shared = shared.clone();
-                        async move { Ok::<_, Infallible>(handle(shared, req).await) }
-                    }
-                });
-                let conn = builder.serve_connection(TokioIo::new(Taken::new(stream, shared.stalled)), service);
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                    shared.connections.fetch_sub(1, Ordering::Relaxed);
-                    *shared.last_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
-                    drop(permit);
-                });
+        let idle_until = idle_exit.filter(|_| open.is_empty()).map(|idle| last_seen + idle);
+        let accepted = tokio::select! {
+            biased;
+            () = &mut stop => break,
+            Some(_) = open.join_next() => {
+                last_seen = Instant::now();
+                continue;
             }
-            _ = idle_check.tick() => {
-                let Some(idle) = settings.idle_exit else { continue };
-                let quiet = shared.connections.load(Ordering::Relaxed) == 0
-                    && shared.last_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).elapsed() >= idle;
-                if quiet {
-                    tracing::info!("no connection for a while: exiting, the socket stays");
-                    return Ok(());
-                }
+            accepted = accept(&listeners), if open.len() < CONNECTIONS => accepted,
+            () = until(idle_until) => {
+                // One that came at this very moment is served; one that comes later stays in the
+                // socket, and the next process takes it.
+                let Some(accepted) = accept_now(&listeners).await else {
+                    tracing::debug!("no connection for a while: exiting, the socket stays");
+                    break;
+                };
+                accepted
             }
-            _ = terminate.recv() => return Ok(()),
+        };
+        match accepted {
+            Ok((stream, _peer)) => {
+                open.spawn(connection(shared.clone(), stream, stopping.subscribe()));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
+    drop(listeners);
+    let _ = stopping.send(());
+    let rest = async { while open.join_next().await.is_some() {} };
+    if tokio::time::timeout(STOP_WITHIN, rest).await.is_err() {
+        tracing::warn!("requests in flight took too long to end: cut");
+    }
+    Ok(())
+}
+
+async fn until(when: Option<Instant>) {
+    match when {
+        Some(when) => tokio::time::sleep_until(when).await,
+        None => std::future::pending().await,
+    }
+}
+
+type Accepted = io::Result<(TcpStream, SocketAddr)>;
+
+fn poll_accept(listeners: &[TcpListener], cx: &mut Context<'_>) -> Poll<Accepted> {
+    listeners.iter().map(|listener| listener.poll_accept(cx)).find(Poll::is_ready).unwrap_or(Poll::Pending)
+}
+
+/// The next connection. None is taken from a socket but the one given back, dropped or not.
+async fn accept(listeners: &[TcpListener]) -> Accepted {
+    std::future::poll_fn(|cx| poll_accept(listeners, cx)).await
+}
+
+/// A connection that is there already.
+async fn accept_now(listeners: &[TcpListener]) -> Option<Accepted> {
+    // Lets the runtime ask the kernel what is ready.
+    tokio::task::yield_now().await;
+    std::future::poll_fn(|cx| match poll_accept(listeners, cx) {
+        Poll::Ready(accepted) => Poll::Ready(Some(accepted)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
+/// Serves one connection, until its client ends it or, when stopping, its request is answered.
+async fn connection(shared: Arc<Shared>, stream: TcpStream, mut stopping: watch::Receiver<()>) {
+    let _ = stream.set_nodelay(true);
+    let io = TokioIo::new(Taken::new(stream, shared.stalled));
+    let asked = Arc::new(Notify::new());
+    let service = hyper::service::service_fn({
+        let asked = asked.clone();
+        move |req| {
+            asked.notify_one();
+            let shared = shared.clone();
+            async move { Ok::<_, Infallible>(handle(shared, req).await) }
+        }
+    });
+    let mut conn = std::pin::pin!(
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .max_headers(MAX_HEADERS)
+            .max_buf_size(MAX_HEAD)
+            .serve_connection(io, service)
+    );
+    tokio::select! {
+        _ = conn.as_mut() => return,
+        _ = stopping.changed() => {}
+    }
+    // hyper closes a connection that has not asked yet: its request may be on the way.
+    tokio::select! {
+        _ = conn.as_mut() => return,
+        () = asked.notified() => {}
+        () = tokio::time::sleep(FIRST_REQUEST) => {}
+    }
+    conn.as_mut().graceful_shutdown();
+    let _ = conn.await;
 }
 
 /// A connection whose answers must be taken: a write that waits longer than `limit` for the client
@@ -918,9 +995,21 @@ mod tests {
     use super::super::keys::CONTROL_ID;
     use super::*;
 
-    /// A server on a loopback port with a data root of its own (left in the temporary folder).
-    fn start(clock_skew: i64) -> SocketAddr {
-        start_with(Tuning { clock_skew, ..tuning() })
+    /// A data root of its own, removed after the test.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("oxarium-storage-{}", request_id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// The test machine's disk may be small: the lines are tested on their own.
@@ -928,20 +1017,60 @@ mod tests {
         Tuning { limits: Some(Limits { reserve: 0, cap: u64::MAX }), ..Tuning::default() }
     }
 
-    fn start_with(tuning: Tuning) -> SocketAddr {
-        let data = std::env::temp_dir().join(format!("oxarium-storage-{}", request_id()));
-        std::fs::create_dir(&data).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let settings = Settings {
-            data,
-            bucket: "oxarium-backups".to_owned(),
-            root: Root::new(*golden::ROOT),
-            idle_exit: None,
-            tuning,
-        };
-        std::thread::spawn(move || run(settings, vec![listener]).unwrap());
-        addr
+    fn settings(data: &Scratch, idle_exit: Option<Duration>, tuning: Tuning) -> Settings {
+        let (data, bucket) = (data.0.clone(), "oxarium-backups".to_owned());
+        Settings { data, bucket, root: Root::new(*golden::ROOT), idle_exit, tuning }
+    }
+
+    /// A server on a loopback port, stopped as by a SIGTERM when it goes.
+    struct Server {
+        addr: SocketAddr,
+        data: Arc<Scratch>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    }
+
+    impl Server {
+        fn on(data: Arc<Scratch>, tuning: Tuning) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let settings = settings(&data, None, tuning);
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let thread = std::thread::spawn(move || {
+                run_until(settings, vec![listener], async move {
+                    let _ = stopped.await;
+                })
+            });
+            Self { addr, data, stop: Some(stop), thread: Some(thread) }
+        }
+
+        fn stop(&mut self) {
+            self.stop = None;
+        }
+
+        /// Stops it and waits for its end.
+        fn end(&mut self) {
+            self.stop();
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.end();
+            }
+        }
+    }
+
+    fn start(clock_skew: i64) -> Server {
+        start_with(Tuning { clock_skew, ..tuning() })
+    }
+
+    fn start_with(tuning: Tuning) -> Server {
+        Server::on(Arc::new(Scratch::new()), tuning)
     }
 
     struct Answer {
@@ -1021,7 +1150,8 @@ mod tests {
     fn walg_against_the_server() {
         for text in [include_str!("golden/walg-http.jsonl"), include_str!("golden/walg-https.jsonl")] {
             let all = golden::recorded(text);
-            let addr = start(golden::time_of(&all[0].headers) - store::now());
+            let server = start(golden::time_of(&all[0].headers) - store::now());
+            let addr = server.addr;
             let mut statuses = Vec::new();
             let mut pushed = 0;
             for r in &all {
@@ -1134,8 +1264,8 @@ mod tests {
     // threads, and others are served at once. After a while they are cut off.
     #[test]
     fn readers_that_stop_hold_nobody_up() {
-        let addr = start_with(Tuning { stalled: Duration::from_secs(3), ..tuning() });
-        let control = As::new(addr, CONTROL_ID);
+        let server = start_with(Tuning { stalled: Duration::from_secs(3), ..tuning() });
+        let control = As::new(server.addr, CONTROL_ID);
         let big = vec![7u8; 16 << 20];
         assert_eq!(control.ask("PUT", "platform/big", &big).status, 200);
         let mut readers: Vec<TcpStream> =
@@ -1158,8 +1288,8 @@ mod tests {
     // The other way: a body that stops coming ends its request, and leaves nothing.
     #[test]
     fn a_body_that_stops_ends_its_request() {
-        let addr = start_with(Tuning { stalled: Duration::from_secs(1), ..tuning() });
-        let control = As::new(addr, CONTROL_ID);
+        let server = start_with(Tuning { stalled: Duration::from_secs(1), ..tuning() });
+        let control = As::new(server.addr, CONTROL_ID);
         let mut writer = control.begin("PUT", "platform/half", 100);
         writer.write_all(&[1; 50]).unwrap();
         let answer = answer(&mut writer, "PUT");
@@ -1217,7 +1347,8 @@ mod tests {
     // What stops a write is what the client hears, not that its body was not read to the end.
     #[test]
     fn a_bad_chunk_is_the_answer() {
-        let addr = start(0);
+        let server = start(0);
+        let addr = server.addr;
         let control = As::new(addr, CONTROL_ID);
         let data: Vec<u8> = (0..3 << 20).map(|i| (i % 253) as u8).collect();
         let right = put_in_signed_chunks(addr, "platform/chunks", &data, None);
@@ -1237,7 +1368,8 @@ mod tests {
     #[test]
     fn the_backends_urls_against_the_server() {
         use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
-        let addr = start(0);
+        let server = start(0);
+        let addr = server.addr;
         let root = Root::new(*golden::ROOT);
         let endpoint: url::Url = format!("http://{addr}").parse().unwrap();
         let bucket = Bucket::new(endpoint, UrlStyle::Path, "oxarium-backups", "garage").unwrap();
@@ -1317,6 +1449,58 @@ mod tests {
         assert_eq!(presigned_send(addr, &get, "GET", &[], &[]).status, 404);
     }
 
+    // systemd holds the socket: a connection that one process does not take waits for the next.
+    // Each process here ends the moment it has no connection, and a client asks all the while.
+    #[test]
+    fn an_idle_exit_loses_no_request() {
+        const TIMES: usize = 50;
+        let data = Scratch::new();
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = As::new(socket.local_addr().unwrap(), CONTROL_ID);
+        let exits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = exits.clone();
+        let client = std::thread::spawn(move || {
+            let mut asked = 0;
+            while asked < TIMES || seen.load(std::sync::atomic::Ordering::Relaxed) < TIMES {
+                let key = format!("platform/{asked}");
+                assert_eq!(control.ask("PUT", &key, key.as_bytes()).status, 200, "PUT {asked}");
+                assert_eq!(control.ask("GET", &key, &[]).body, key.as_bytes(), "GET {asked}");
+                asked += 1;
+            }
+        });
+        while !client.is_finished() {
+            let settings = settings(&data, Some(Duration::ZERO), tuning());
+            run_until(settings, vec![socket.try_clone().unwrap()], std::future::pending()).unwrap();
+            exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        client.join().unwrap();
+    }
+
+    // A SIGTERM: the write in flight ends with its answer and is there afterwards; a connection
+    // accepted a moment before is still answered.
+    #[test]
+    fn stopping_ends_what_has_begun() {
+        let mut server = start(0);
+        let control = As::new(server.addr, CONTROL_ID);
+        let body = vec![5u8; 3 * PIECE];
+        let mut slow = control.begin_put("platform/slow", body.len());
+        slow.write_all(&body[..PIECE]).unwrap();
+        let mut early = TcpStream::connect(server.addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        server.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        let url = control.url("HEAD", "platform/never");
+        let target = &url[url::Position::BeforePath..];
+        early.write_all(format!("HEAD {target} HTTP/1.1\r\nHost: {}\r\n\r\n", server.addr).as_bytes()).unwrap();
+        assert_eq!(answer(&mut early, "HEAD").status, 404);
+        assert!(server.thread.as_ref().is_some_and(|t| !t.is_finished()), "it waits for the write");
+        slow.write_all(&body[PIECE..]).unwrap();
+        assert_eq!(answer(&mut slow, "PUT").status, 200);
+        server.end();
+        let next = Server::on(server.data.clone(), tuning());
+        assert_eq!(As::new(next.addr, CONTROL_ID).ask("GET", "platform/slow", &[]).body, body);
+    }
+
     #[test]
     fn room_lines() {
         const GIB: u64 = 1 << 30;
@@ -1351,8 +1535,8 @@ mod tests {
     fn room_is_counted_as_it_changes() {
         const MIB: usize = 1 << 20;
         let limits = Limits { reserve: 0, cap: 5 << 20 };
-        let addr = start_with(Tuning { limits: Some(limits), ..tuning() });
-        let database = As::new(addr, &format!("db-{}", golden::DB));
+        let server = start_with(Tuning { limits: Some(limits), ..tuning() });
+        let database = As::new(server.addr, &format!("db-{}", golden::DB));
         let key = |n: u8| format!("databases/{}/basebackups_005/base_{n}/part_1.tar.lz4", golden::DB);
         let full = vec![1u8; 2 * MIB];
         let refused = |answer: Answer| {
