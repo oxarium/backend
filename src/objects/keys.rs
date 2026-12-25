@@ -24,6 +24,9 @@ pub const SEGMENT_MAX: usize = 254;
 pub const CONTROL_ID: &str = "oxarium-control";
 /// The one bucket of a server's own storage.
 pub const BUCKET: &str = "oxarium-backups";
+/// Where the builds put their results, and how large one may be (compressed).
+pub const ARTIFACTS: &str = "artifacts/";
+pub const ARTIFACTS_MAX: u64 = 2 << 20;
 const DATABASE_PREFIX: &str = "db-";
 const SOURCE_MARK: &str = ".from-";
 

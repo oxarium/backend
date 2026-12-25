@@ -5,8 +5,9 @@
 //! connections. A thread does a piece of work, at most [`PIECE`] bytes of a transfer: a client that
 //! is slow, or stops, holds a connection and two pieces, and no thread. At most [`CONNECTIONS`]
 //! connections, [`PEER_CONNECTIONS`] of them from one address, and [`KEY_REQUESTS`] requests of one
-//! key id at a time: a database that was taken over does not stop the others' archiving. A body
-//! that stops coming, or an answer nobody takes, for [`STALLED`] ends its connection.
+//! key id from one address at a time: a database that was taken over does not stop the others'
+//! archiving, nor a build, with its two URLs, what the control plane does under the same key id. A
+//! body that stops coming, or an answer nobody takes, for [`STALLED`] ends its connection.
 //!
 //! Started by its socket (systemd), it exits after [`IDLE_EXIT`] without a connection, and the
 //! socket starts it again. A connection is accepted only to be served: one that comes as the
@@ -54,7 +55,7 @@ use super::answer;
 use super::checksum::{Expected, Hasher, Wanted};
 use super::chunked::{Decoder, Mode};
 use super::error::{Code, S3Error};
-use super::keys::{Principal, Root, check_key};
+use super::keys::{ARTIFACTS, ARTIFACTS_MAX, Principal, Root, check_key};
 use super::request::{self, Body, OBJECT_MAX, Operation, XML_MAX};
 use super::sigv4::{self, Payload, Verified};
 use super::store::{self, Reader, Store, Writer};
@@ -67,7 +68,8 @@ pub const PIECE: usize = 256 * 1024;
 pub const CONNECTIONS: usize = 64;
 /// One more from the same address is closed.
 pub const PEER_CONNECTIONS: usize = 24;
-/// One more of the same key id is answered `503 SlowDown`, which the AWS SDKs wait on and repeat.
+/// One more of the same key id and address is answered `503 SlowDown`, which the AWS SDKs wait on
+/// and repeat.
 /// WAL-G has at most 12 (4 parts of a backup, 4 of a segment, 4 reads).
 pub const KEY_REQUESTS: usize = 16;
 /// How long a client may leave its body, or our answer, standing.
@@ -153,6 +155,12 @@ impl Limits {
 /// Whether a key is a WAL segment (WAL-G's `wal_005/`), taken down to the reserve.
 fn is_wal(key: &str) -> bool {
     key.split('/').any(|part| part == "wal_005")
+}
+
+/// The longest object a PUT may bring to `key`. A build puts its result with a presigned URL, which
+/// cannot say how long that will be, and what runs there is anybody's code.
+fn object_max(key: Option<&str>) -> u64 {
+    if key.is_some_and(|key| key.starts_with(ARTIFACTS)) { ARTIFACTS_MAX } else { OBJECT_MAX }
 }
 
 /// What the running writes said they bring, and how much of it is in their files (and so no
@@ -260,9 +268,13 @@ impl<K: Copy + Eq + Hash> Drop for Place<K> {
     }
 }
 
+/// Whose requests are counted together: a presigned URL carries the control plane's key id to
+/// wherever it is used.
+type Asking = (Principal, IpAddr);
+
 struct Shared {
-    /// Requests in flight, by key id.
-    requests: Arc<Places<Principal>>,
+    /// Requests in flight.
+    requests: Arc<Places<Asking>>,
     /// Connections, by address.
     peers: Arc<Places<IpAddr>>,
     store: Store,
@@ -473,7 +485,8 @@ async fn accept_now(listeners: &[TcpListener]) -> Option<Accepted> {
 }
 
 /// Serves one connection, until its client ends it or, when stopping, its request is answered.
-async fn connection(shared: Arc<Shared>, stream: TcpStream, _place: Place<IpAddr>, mut stopping: watch::Receiver<()>) {
+async fn connection(shared: Arc<Shared>, stream: TcpStream, place: Place<IpAddr>, mut stopping: watch::Receiver<()>) {
+    let peer = place.key;
     let _ = stream.set_nodelay(true);
     let io = TokioIo::new(Taken::new(stream, shared.stalled));
     let asked = Arc::new(Notify::new());
@@ -482,7 +495,7 @@ async fn connection(shared: Arc<Shared>, stream: TcpStream, _place: Place<IpAddr
         move |req| {
             asked.notify_one();
             let shared = shared.clone();
-            async move { Ok::<_, Infallible>(handle(shared, req).await) }
+            async move { Ok::<_, Infallible>(handle(shared, peer, req).await) }
         }
     });
     let mut conn = std::pin::pin!(
@@ -579,7 +592,7 @@ pub enum Out {
 /// An object on its way out: the next piece is read while the one before is sent.
 pub struct Reading {
     /// The request is in flight until its answer is out.
-    _place: Place<Principal>,
+    _place: Place<Asking>,
     /// For the log, when a read stops.
     key: String,
     here: Option<Bytes>,
@@ -590,7 +603,7 @@ pub struct Reading {
 
 impl Reading {
     /// The object `reader` reads, whose first piece was read already.
-    fn new(place: Place<Principal>, key: String, reader: Reader, first: Bytes) -> Self {
+    fn new(place: Place<Asking>, key: String, reader: Reader, first: Bytes) -> Self {
         let left = reader.meta().len;
         let coming = read_on(reader, left - first.len() as u64);
         Self { _place: place, key, here: Some(first), coming, left }
@@ -703,11 +716,11 @@ fn error_answer(e: &S3Error, resource: &str, id: &str, head: bool) -> Response<O
     respond(status, headers, Out::Full(Some(Bytes::from(e.to_xml(resource, id)))), id)
 }
 
-async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Out> {
+async fn handle(shared: Arc<Shared>, peer: IpAddr, req: Request<Incoming>) -> Response<Out> {
     let id = request_id();
     let (parts, incoming) = req.into_parts();
     let mut upload = Upload { incoming, begun: false, stalled: shared.stalled };
-    match answer_request(&shared, &parts, &mut upload, &id).await {
+    match answer_request(&shared, peer, &parts, &mut upload, &id).await {
         Ok(response) => response,
         Err(e) => {
             let resource = parts.uri.path();
@@ -736,6 +749,7 @@ async fn on_file_thread<T: Send + 'static>(
 
 async fn answer_request(
     shared: &Arc<Shared>,
+    peer: IpAddr,
     parts: &Parts,
     upload: &mut Upload,
     id: &str,
@@ -744,14 +758,14 @@ async fn answer_request(
         sigv4::verify(&shared.root, &parts.method, &parts.uri, &parts.headers, store::now() + shared.clock_skew)?;
     let place = shared
         .requests
-        .take(principal)
+        .take((principal, peer))
         .ok_or_else(|| S3Error::new(Code::SlowDown, "too many requests of this key id at once"))?;
     let parsed = request::parse(&parts.method, &parts.uri, &parts.headers)?;
     if parsed.bucket != shared.bucket {
         return Err(S3Error::new(Code::NoSuchBucket, "there is no such bucket"));
     }
     request::authorize(&principal, &parsed.operation)?;
-    let body = request::body(&parsed.operation, &parts.headers, payload, OBJECT_MAX)?;
+    let body = request::body(&parsed.operation, &parts.headers, payload, object_max(parsed.operation.key()))?;
     let bucket = parsed.bucket;
     let s = shared.clone();
     match parsed.operation {
@@ -867,7 +881,7 @@ fn object_headers(meta: &store::Meta) -> Vec<(HeaderName, HeaderValue)> {
 
 async fn get(
     s: Arc<Shared>,
-    place: Place<Principal>,
+    place: Place<Asking>,
     bucket: String,
     key: String,
     id: &str,
@@ -1221,7 +1235,10 @@ mod tests {
 
     /// A connection with a request's head sent on it.
     fn begin(addr: SocketAddr, method: &str, target: &str, headers: &[(String, String)]) -> TcpStream {
-        let mut stream = TcpStream::connect(addr).unwrap();
+        begin_on(TcpStream::connect(addr).unwrap(), method, target, headers)
+    }
+
+    fn begin_on(mut stream: TcpStream, method: &str, target: &str, headers: &[(String, String)]) -> TcpStream {
         stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let mut head = format!("{method} {target} HTTP/1.1\r\n");
         for (name, value) in headers {
@@ -1320,6 +1337,8 @@ mod tests {
     /// Presigned requests of one key id.
     struct As {
         addr: SocketAddr,
+        /// From another address of this machine than the usual one.
+        from: Option<&'static str>,
         bucket: rusty_s3::Bucket,
         credentials: rusty_s3::Credentials,
     }
@@ -1329,7 +1348,14 @@ mod tests {
             let endpoint = format!("http://{addr}").parse().unwrap();
             let bucket = rusty_s3::Bucket::new(endpoint, rusty_s3::UrlStyle::Path, "oxarium-backups", "local").unwrap();
             let secret = Root::new(*golden::ROOT).secret_for(id);
-            Self { addr, bucket, credentials: rusty_s3::Credentials::new(id, secret) }
+            Self { addr, from: None, bucket, credentials: rusty_s3::Credentials::new(id, secret) }
+        }
+
+        fn connect(&self) -> TcpStream {
+            match self.from {
+                Some(ip) => connect_from(ip, self.addr),
+                None => TcpStream::connect(self.addr).unwrap(),
+            }
         }
 
         fn url(&self, method: &str, key: &str) -> url::Url {
@@ -1356,7 +1382,7 @@ mod tests {
             let headers = [("Host", self.addr.to_string()), ("Content-Length", len.to_string())];
             let mut headers: Vec<_> = headers.into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
             headers.push(("Expect".to_owned(), "100-continue".to_owned()));
-            let mut stream = begin(self.addr, "PUT", &url[url::Position::BeforePath..], &headers);
+            let mut stream = begin_on(self.connect(), "PUT", &url[url::Position::BeforePath..], &headers);
             let mut line = [0u8; 25];
             stream.read_exact(&mut line).unwrap();
             assert_eq!(&line, b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -1370,7 +1396,7 @@ mod tests {
             if method == "PUT" {
                 headers.push(("Content-Length".to_owned(), len.to_string()));
             }
-            begin(self.addr, method, &url[url::Position::BeforePath..], &headers)
+            begin_on(self.connect(), method, &url[url::Position::BeforePath..], &headers)
         }
     }
 
@@ -1859,6 +1885,71 @@ mod tests {
         let head = format!("HEAD {} HTTP/1.1\r\nHost: {}\r\n\r\n", &url[url::Position::BeforePath..], server.addr);
         held[0].write_all(head.as_bytes()).unwrap();
         assert_eq!(answer(&mut held[0], "HEAD").status, 200, "those it holds are served");
+        // The control plane's key id at another address (a build and its URLs) has places of its own.
+        let control = As::new(server.addr, CONTROL_ID);
+        let build = As { from: Some("127.0.0.3"), ..As::new(server.addr, CONTROL_ID) };
+        let _writes: Vec<TcpStream> =
+            (0..KEY_REQUESTS).map(|n| build.begin_put(&format!("artifacts/{n}"), 10)).collect();
+        assert_eq!(build.ask("PUT", "artifacts/more", b"more").status, 503);
+        assert_eq!(control.ask("PUT", "platform/backup", b"backup").status, 200);
+    }
+
+    // What a build holds: a URL to get its source and one to put its result, signed with the
+    // control plane's key id. It runs anybody's code, so neither may reach further than it says, and
+    // without one nothing is open.
+    #[test]
+    fn a_builds_urls_reach_no_further() {
+        let server = start(0);
+        let control = As::new(server.addr, CONTROL_ID);
+        let (source, result) = ("sources/a.tar.zst", "artifacts/a.tar.zst");
+        for key in [source, "sources/b.tar.zst", "artifacts/b.tar.zst", "platform/backup.oxp"] {
+            assert_eq!(control.ask("PUT", key, b"as it was").status, 200);
+        }
+        let ask = |method: &str, target: &str, body: &[u8]| {
+            let length = ("Content-Length".to_owned(), body.len().to_string());
+            send(server.addr, method, target, &[("Host".to_owned(), server.addr.to_string()), length], body)
+        };
+        let target = |method: &str, key: &str| control.url(method, key)[url::Position::BeforePath..].to_owned();
+        let (get, put) = (target("GET", source), target("PUT", result));
+        let most = vec![1u8; usize::try_from(ARTIFACTS_MAX).unwrap()];
+        assert_eq!(ask("GET", &get, &[]).body, b"as it was");
+        assert_eq!(ask("PUT", &put, &most).status, 200);
+
+        for (url, own) in [(&get, "GET"), (&put, "PUT")] {
+            for method in ["GET", "HEAD", "PUT", "POST", "DELETE"].into_iter().filter(|method| *method != own) {
+                assert_eq!(ask(method, url, &[]).status, 403, "{method} with the URL of a {own}");
+            }
+            let (path, query) = url.split_once('?').unwrap();
+            for other in [
+                url.replace("/a.tar.zst", "/b.tar.zst"),
+                format!("/oxarium-backups/platform/backup.oxp?{query}"),
+                format!("/oxarium-backups/?list-type=2&{query}"),
+                format!("{url}&uploads"),
+                format!("{url}&x-id=GetObject"),
+                path.to_owned(),
+            ] {
+                assert_eq!(ask(own, &other, &[]).status, 403, "{own} {other}");
+            }
+        }
+        // Longer than a result may be: refused, and what was there stays.
+        let refused = ask("PUT", &put, &vec![2u8; most.len() + 1]);
+        assert_eq!(refused.status, 400);
+        assert!(String::from_utf8_lossy(&refused.body).contains("<Code>EntityTooLarge</Code>"));
+        assert!(control.ask("GET", result, &[]).body == most);
+
+        for (method, target) in [
+            ("GET", "/"),
+            ("GET", "/oxarium-backups"),
+            ("GET", "/oxarium-backups/?list-type=2"),
+            ("POST", "/oxarium-backups/?delete"),
+            ("GET", "/oxarium-backups/sources/a.tar.zst"),
+            ("HEAD", "/oxarium-backups/platform/backup.oxp"),
+            ("PUT", "/oxarium-backups/artifacts/a.tar.zst"),
+            ("DELETE", "/oxarium-backups/platform/backup.oxp"),
+            ("POST", "/oxarium-backups/platform/new?uploads"),
+        ] {
+            assert_eq!(ask(method, target, &[]).status, 403, "{method} {target} without a URL");
+        }
     }
 
     #[test]
