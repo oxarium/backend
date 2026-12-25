@@ -72,14 +72,31 @@ where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let declared = declared(&body, max);
     let mut body = Limited::new(body, max);
     let mut whole = Vec::new();
     while let Some(frame) = body.frame().await {
         if let Ok(piece) = frame?.into_data() {
-            whole.extend_from_slice(&piece);
+            append(&mut whole, &piece, declared);
         }
     }
     Ok(Bytes::from(whole))
+}
+
+/// The length a body says it has, `max` at most (0: it does not say).
+fn declared<B: hyper::body::Body>(body: &B, max: usize) -> usize {
+    body.size_hint().upper().and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= max).unwrap_or(0)
+}
+
+/// Adds a piece to a body. The buffer doubles as it fills, but not beyond the length that the body declares: at the
+/// end it is as long as the body, not up to twice as long.
+fn append(whole: &mut Vec<u8>, piece: &[u8], declared: usize) {
+    let needed = whole.len() + piece.len();
+    if needed > whole.capacity() {
+        let room = if needed <= declared { (2 * needed).min(declared) } else { 2 * needed };
+        whole.reserve_exact(room - whole.len());
+    }
+    whole.extend_from_slice(piece);
 }
 
 /// Whether one address that holds `mine` of a cap may take `cost` more while
@@ -206,6 +223,7 @@ impl Bodies {
         deadline: Duration,
     ) -> Result<(Bytes, Option<Held>), Refused> {
         let large = limit > SMALL_MAX;
+        let declared = declared(&body, limit);
         let mut stream = body.into_data_stream();
         // What came with the head: a small whole body ends here, uncounted.
         // The context is not `Send`: it ends before the first await.
@@ -256,7 +274,7 @@ impl Bodies {
                     return Err(Refused::TooLarge);
                 }
                 held.add(chunk.len())?;
-                whole.extend_from_slice(&chunk);
+                append(&mut whole, &chunk, declared);
             }
             Ok(Bytes::from(whole))
         };
@@ -321,6 +339,18 @@ pub(crate) mod tests {
         assert!(whole(pieces.body(3_001), 3_000).await.is_err(), "one byte more than allowed");
         let read = Bodies::default().read(pieces.body(3_000), 3_000, ip(90), DEADLINE).await;
         assert_eq!((read.ok().map(|(bytes, _)| bytes.len()), pieces.most()), (Some(3_000), 1));
+    }
+
+    #[test]
+    fn a_body_takes_its_own_length() {
+        let mut whole = Vec::new();
+        for piece in [1, 1, 62, 8_192, 16_384, 32_768, 8_127] {
+            append(&mut whole, &vec![b'x'; piece], 65_536);
+        }
+        assert_eq!((whole.len(), whole.capacity()), (65_535, 65_536));
+        // One that does not say how long it is.
+        append(&mut whole, b"xx", 0);
+        assert_eq!((whole.len(), whole.capacity()), (65_537, 131_074));
     }
 
     fn ip(last: u8) -> IpAddr {

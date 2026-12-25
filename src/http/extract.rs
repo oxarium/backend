@@ -5,7 +5,6 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Request};
-use bytes::BytesMut;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use http::request::Parts;
 use http::{HeaderMap, StatusCode};
@@ -199,8 +198,10 @@ pub fn is_json_content_type(headers: &HeaderMap) -> bool {
 /// A body whole and in one buffer, within the route's limit. `Bytes` as an extractor would keep the pieces it arrives
 /// in ([`crate::http::bodies::whole`]).
 pub async fn read_body(req: Request) -> AppResult<Bytes> {
-    BytesMut::from_request(req, &()).await.map(BytesMut::freeze).map_err(|rejection| {
-        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    let body = axum::RequestExt::into_limited_body(req);
+    crate::http::bodies::whole(body, usize::MAX).await.map_err(|err| {
+        let mut causes = std::iter::successors(Some(&*err as &(dyn std::error::Error + 'static)), |e| e.source());
+        if causes.any(|e| e.is::<http_body_util::LengthLimitError>()) {
             AppError::payload_too_large()
         } else {
             AppError::bad_request("The request body could not be read.")
