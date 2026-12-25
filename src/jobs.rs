@@ -43,21 +43,26 @@ pub async fn run_within(state: &AppState, within: Duration) {
 
 /// What a background step does at one workspace. `None`: its database gave no answer in time. The
 /// work ended there and a line in the log says so, now or earlier in this pass.
-pub async fn at_workspace<F: std::future::Future>(
+pub fn at_workspace<F: std::future::Future>(
     step: &'static str,
     workspace_id: Uuid,
     work: F,
-) -> Option<F::Output> {
-    if PASS.try_with(|pass| pass.silent.borrow().contains(&workspace_id)).unwrap_or(false) {
-        return None;
+) -> impl std::future::Future<Output = Option<F::Output>> {
+    // On the heap: by value, each call around the work holds it once or twice more, all of them on the
+    // one stack of the pass. A stack that is too small ends the whole process.
+    let work = Box::pin(work);
+    async move {
+        if PASS.try_with(|pass| pass.silent.borrow().contains(&workspace_id)).unwrap_or(false) {
+            return None;
+        }
+        let within = PASS.try_with(|pass| pass.within).unwrap_or(wsdb::ANSWER_WITHIN);
+        let done = wsdb::answered_within(within, work).await;
+        if done.is_none() {
+            let _ = PASS.try_with(|pass| pass.silent.borrow_mut().insert(workspace_id));
+            tracing::warn!(workspace = %workspace_id, step, ?within, "step cut short: the workspace's database gave no answer");
+        }
+        done
     }
-    let within = PASS.try_with(|pass| pass.within).unwrap_or(wsdb::ANSWER_WITHIN);
-    let done = wsdb::answered_within(within, work).await;
-    if done.is_none() {
-        let _ = PASS.try_with(|pass| pass.silent.borrow_mut().insert(workspace_id));
-        tracing::warn!(workspace = %workspace_id, step, ?within, "step cut short: the workspace's database gave no answer");
-    }
-    done
 }
 
 async fn steps(state: &AppState) {
@@ -133,9 +138,17 @@ async fn steps(state: &AppState) {
 }
 
 /// Runs `work` in a background turn of its own.
-async fn step(state: &AppState, name: &'static str, work: impl std::future::Future<Output = ()>) {
-    let _turn = state.turns.take(name).await;
-    work.await;
+fn step(
+    state: &AppState,
+    name: &'static str,
+    work: impl std::future::Future<Output = ()>,
+) -> impl std::future::Future<Output = ()> {
+    // On the heap, as in [`at_workspace`]: the pass has all its steps on one stack.
+    let work = Box::pin(work);
+    async move {
+        let _turn = state.turns.take(name).await;
+        work.await;
+    }
 }
 
 /// Runs maintenance forever; the caller aborts the task on shutdown.
