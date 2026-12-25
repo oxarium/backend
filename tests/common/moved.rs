@@ -50,7 +50,7 @@ pub async fn session(stack: &Stack, project: Uuid, key: &str, user: Uuid, opener
                                               expires_at) \
            SELECT $1, $2, $3, sha256(uuid_send($1)), '{{import}}', '2025-03-01T00:00:00Z', x.ends, \
                   least(now() + interval '30 days', x.ends) \
-             FROM (SELECT {not_after}::timestamptz AS ends) x RETURNING id) \
+             FROM (SELECT ({not_after})::timestamptz AS ends) x RETURNING id) \
          INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, parent_hash, moved, user_id, session_id, \
                                                   client_id, project_id, scope, env, expires_at) \
          SELECT $4, $4, decode($5, 'hex'), decode($6, 'hex'), $7::jsonb, $2, id, $8, $3, 'openid email profile', \
