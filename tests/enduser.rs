@@ -677,10 +677,10 @@ async fn project_settings_and_secret_keys() {
 
     enable(&app, &owner).await;
     let r = app.get(&path, &owner.auth).await;
-    let issuer = format!("https://kopi.{AUTH_DOMAIN}");
     assert_eq!(r.body["enabled"], true);
-    assert_eq!(r.body["oidc"]["issuer"], issuer.as_str());
-    assert_eq!(r.body["login_url"], format!("{issuer}/signin?client_id={project_ref}").as_str());
+    // Production's issuer, below its API host; the pages stay at the sign-in host.
+    assert_eq!(r.body["oidc"]["issuer"], format!("https://{project_ref}.apps.example.test/auth/v1"));
+    assert_eq!(r.body["login_url"], format!("https://kopi.{AUTH_DOMAIN}/signin?client_id={project_ref}"));
     assert_eq!(r.body["methods"], json!({ "google": false, "email_code": true, "password": false }));
 
     for (body, field) in [

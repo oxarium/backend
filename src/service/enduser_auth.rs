@@ -1072,23 +1072,23 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(row.workspace_id));
     let workspace = repo::workspaces::get(&state.db, row.workspace_id).await?.ok_or_else(AppError::not_found)?;
-    let issuer = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
+    let sign_in = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
     let automatic = enduser::clients::automatic_uris(state, row).await?;
     let (ready, reason) = readiness(state, row.workspace_id, settings.enabled).await?;
     let api_label = repo::data_api::api_label(&state.db, row.project_id).await?;
     Ok(ProjectAuth {
         project_id: row.project_id,
         enabled: settings.enabled,
-        login_url: issuer.as_deref().map(|issuer| enduser::project_login_url(issuer, &row.project_ref)),
+        login_url: sign_in.as_deref().map(|sign_in| enduser::project_login_url(sign_in, &row.project_ref)),
         api: ProjectApi {
-            url: api_label.and_then(|label| enduser::api_url(&state.config, &label)),
+            url: api_label.as_deref().and_then(|label| enduser::api_url(&state.config, label)),
             publishable_key: row.project_ref.clone(),
         },
         methods: Methods::of(&settings).without(&row.disabled_methods),
         disabled_methods: row.disabled_methods.clone(),
         branding: Branding::of(row),
         oidc: OidcView {
-            issuer,
+            issuer: api_label.as_deref().and_then(|label| enduser::environment_issuer(&state.config, label, None)),
             client_id: row.project_ref.clone(),
             redirect_uris: row.redirect_uris.clone(),
             automatic_redirect_uris: automatic.redirect.into_iter().map(|u| u.uri).collect(),
