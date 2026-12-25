@@ -1,7 +1,8 @@
 #!/bin/sh
 # Records the GoTrue side of the conformance suite: a throwaway GoTrue
 # v2.200.0 (default configuration, but a magic-link mail that carries the code
-# too; mail to a sink) with its own Postgres on a private Docker network, published on 127.0.0.1 only. Runs run.mjs against
+# too, and recovery codes on; mail to a sink) with its own Postgres on a private Docker network, published on 127.0.0.1
+# only. Runs run.mjs against
 # it and writes the recording to $OUT (default: gotrue-v2.200.0.json beside
 # this script). Removes every container and the network it made, also on
 # failure. Needs docker, node and `npm ci --ignore-scripts` in this folder.
@@ -66,6 +67,7 @@ docker run -d --name "$name-auth" --network "$name" --memory 256m --read-only \
 	-e GOTRUE_SITE_URL=https://app.example.test \
 	-e GOTRUE_URI_ALLOW_LIST="$callback" \
 	-e GOTRUE_JWT_SECRET="$jwt_secret" \
+	-e GOTRUE_MFA_RECOVERY_CODES_ENROLL_ENABLED=true -e GOTRUE_MFA_RECOVERY_CODES_VERIFY_ENABLED=true \
 	-e GOTRUE_SMTP_HOST="$name-mail" -e GOTRUE_SMTP_PORT=2525 \
 	-e GOTRUE_SMTP_ADMIN_EMAIL=noreply@example.test \
 	-e GOTRUE_MAILER_TEMPLATES_MAGIC_LINK="http://$name-mail:8025/template" \

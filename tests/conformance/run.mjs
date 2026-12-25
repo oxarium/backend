@@ -22,6 +22,7 @@
 //
 // No secret, token or address is written to the recording: only shapes.
 import { createClient } from '@supabase/supabase-js';
+import { createHmac } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
@@ -61,6 +62,17 @@ export function normalize(method, url) {
 		.map((k) => (KEPT_QUERY.has(k) ? `${k}=${u.searchParams.get(k)}` : k))
 		.join('&');
 	return `${method} ${path}${query ? '?' + query : ''}`;
+}
+
+/** What an authenticator app shows for a secret, `steps` half minutes from now (RFC 6238). */
+export function totp(secret, steps = 0) {
+	const letters = [...(secret ?? '')].map((c) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c));
+	const bits = letters.map((n) => n.toString(2).padStart(5, '0')).join('');
+	const key = Buffer.from((bits.match(/.{8}/g) ?? []).map((byte) => parseInt(byte, 2)));
+	const counter = Buffer.alloc(8);
+	counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000) + steps));
+	const mac = createHmac('sha1', key).update(counter).digest();
+	return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1000000).padStart(6, '0');
 }
 
 function errorCode(body) {
@@ -117,8 +129,26 @@ async function record() {
 	const client = (key, flowType = 'implicit') =>
 		createClient(env.SB_URL, key, {
 			global: { fetch: recording },
-			auth: { flowType, storage: memory(), autoRefreshToken: false, detectSessionInUrl: false, persistSession: true }
+			auth: {
+				flowType,
+				storage: memory(),
+				autoRefreshToken: false,
+				detectSessionInUrl: false,
+				persistSession: true,
+				experimental: { recoveryCodes: true }
+			}
 		});
+
+	/** What a step needs and another one compares: not recorded. */
+	async function quietly(fn) {
+		const step = current;
+		current = null;
+		try {
+			return await fn();
+		} finally {
+			current = step;
+		}
+	}
 
 	/** The newest mail to an address (not recorded). */
 	async function mail(to) {
@@ -175,6 +205,33 @@ async function record() {
 	const ctx = {};
 	const anon = () => client(env.SB_KEY);
 	const admin = client(env.SERVICE_KEY);
+	const NIL = '00000000-0000-0000-0000-000000000000';
+
+	/** A session of the account with a second step, that has its password only. */
+	async function withPassword() {
+		const s = anon();
+		await quietly(() => s.auth.signInWithPassword({ email: addr('mfa'), password: env.PASSWORD }));
+		return s;
+	}
+
+	/** One code for a challenge of its own. Each is of a later step than the one before: ours take a code once. */
+	async function answer(s, factor, code) {
+		const c = await quietly(() => s.auth.mfa.challenge({ factorId: factor?.id ?? NIL }));
+		return s.auth.mfa.verify({ factorId: factor?.id ?? NIL, challengeId: c.data?.id ?? NIL, code });
+	}
+
+	/** The levels and methods in the name of a key: they are compared, not only their types. */
+	async function level(s) {
+		const { data, error } = await s.auth.mfa.getAuthenticatorAssuranceLevel();
+		const methods = (data?.currentAuthenticationMethods ?? []).map((m) => m.method).join(' ');
+		return { note: { [`${data?.currentLevel} of ${data?.nextLevel}: ${methods}`]: true }, error };
+	}
+
+	/** Six digits that are not the code of any step near now. */
+	function noCode(secret) {
+		const near = [-2, -1, 0, 1, 2].map((steps) => totp(secret, steps));
+		return ['000000', '111111', '222222', '333333', '444444', '555555'].find((code) => !near.includes(code));
+	}
 
 	// Each step returns what supabase-js returned ({ data, error }) or a
 	// value of its own; `note` is a client-side value compared by shape.
@@ -321,12 +378,77 @@ async function record() {
 
 		// ---- phase B
 		['mfa.enroll totp', 'B', async () => {
-			const s = anon();
-			await s.auth.signInWithPassword({ email: env.EMAIL_PW, password: env.PASSWORD });
-			return s.auth.mfa.enroll({ factorType: 'totp' });
+			const made = { email: addr('mfa'), password: env.PASSWORD, email_confirm: true };
+			await quietly(() => admin.auth.admin.createUser(made));
+			ctx.mfa = await withPassword();
+			const r = await ctx.mfa.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'phone' });
+			ctx.phone = r.data;
+			return r;
 		}],
-		['admin.mfa.listFactors', 'B', () =>
-			admin.auth.admin.mfa.listFactors({ userId: ctx.first?.user?.id ?? '00000000-0000-0000-0000-000000000000' })],
+		['mfa.enroll: a name it has', 'B', () => ctx.mfa.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'phone' })],
+		['mfa.enroll phone', 'B', () => ctx.mfa.auth.mfa.enroll({ factorType: 'phone', phone: '+15555550100' })],
+		['mfa.challenge', 'B', () => ctx.mfa.auth.mfa.challenge({ factorId: ctx.phone?.id ?? NIL })],
+		['mfa.challenge: unknown factor', 'B', () => ctx.mfa.auth.mfa.challenge({ factorId: NIL })],
+		['mfa.verify: wrong code', 'B', () => answer(ctx.mfa, ctx.phone, noCode(ctx.phone?.totp?.secret))],
+		['mfa.verify: unknown challenge', 'B', () =>
+			ctx.mfa.auth.mfa.verify({ factorId: ctx.phone?.id ?? NIL, challengeId: NIL, code: '000000' })],
+		['mfa.unenroll: unknown factor', 'B', () => ctx.mfa.auth.mfa.unenroll({ factorId: NIL })],
+		['mfa.verify', 'B', async () => {
+			const r = await answer(ctx.mfa, ctx.phone, totp(ctx.phone?.totp?.secret, -1));
+			ctx.passed = r.data;
+			return r;
+		}],
+		['token claims: second step', 'B', async () => ({ note: claimsOf(ctx.passed?.access_token) })],
+		['mfa level: passed', 'B', () => level(ctx.mfa)],
+		['mfa.listFactors', 'B', () => ctx.mfa.auth.mfa.listFactors()],
+		['refreshSession: second step', 'B', () => ctx.mfa.auth.refreshSession()],
+		['mfa level: refreshed', 'B', () => level(ctx.mfa)],
+		// Somebody who has the password only.
+		['mfa level: password only', 'B', async () => {
+			ctx.half = await withPassword();
+			return level(ctx.half);
+		}],
+		['updateUser password: password only', 'B', () => ctx.half.auth.updateUser({ password: `${env.PASSWORD} two` })],
+		['updateUser email: password only', 'B', () => ctx.half.auth.updateUser({ email: addr('elsewhere') })],
+		['updateUser data: password only', 'B', () => ctx.half.auth.updateUser({ data: { theme: 'dark' } })],
+		['mfa.enroll: password only', 'B', () => ctx.half.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'other' })],
+		['mfa.unenroll: password only', 'B', () => ctx.half.auth.mfa.unenroll({ factorId: ctx.phone?.id ?? NIL })],
+		['mfa.recoveryCodes.generate: password only', 'B', () => ctx.half.auth.mfa.recoveryCodes.generate()],
+		['mfa.verify: another session', 'B', () => answer(ctx.half, ctx.phone, totp(ctx.phone?.totp?.secret, 0))],
+		['mfa.recoveryCodes.getStatus: none', 'B', () => ctx.mfa.auth.mfa.recoveryCodes.getStatus()],
+		['mfa.recoveryCodes.generate', 'B', async () => {
+			const r = await ctx.mfa.auth.mfa.recoveryCodes.generate();
+			ctx.codes = r.data?.codes;
+			return r;
+		}],
+		['mfa.recoveryCodes.generate: there are some', 'B', () => ctx.mfa.auth.mfa.recoveryCodes.generate()],
+		['mfa.recoveryCodes.getStatus', 'B', () => ctx.mfa.auth.mfa.recoveryCodes.getStatus()],
+		['mfa.recoveryCodes.verify: wrong code', 'B', async () => {
+			ctx.lost = await withPassword();
+			return ctx.lost.auth.mfa.recoveryCodes.verify({ code: 'aaaa-bbbb-cccc-dddd' });
+		}],
+		['mfa.recoveryCodes.verify', 'B', () => ctx.lost.auth.mfa.recoveryCodes.verify({ code: ctx.codes?.[0] ?? '' })],
+		['mfa level: recovery code', 'B', () => level(ctx.lost)],
+		['mfa.recoveryCodes.verify: used code', 'B', async () =>
+			(await withPassword()).auth.mfa.recoveryCodes.verify({ code: ctx.codes?.[0] ?? '' })],
+		['mfa.recoveryCodes.unenroll: in use', 'B', () => ctx.lost.auth.mfa.recoveryCodes.unenroll()],
+		['mfa.recoveryCodes.regenerate', 'B', () => ctx.mfa.auth.mfa.recoveryCodes.regenerate()],
+		['mfa.recoveryCodes.unenroll', 'B', () => ctx.mfa.auth.mfa.recoveryCodes.unenroll()],
+		['mfa.unenroll', 'B', async () => {
+			const tablet = await quietly(() => ctx.mfa.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'tablet' }));
+			await quietly(() => answer(ctx.mfa, tablet.data, totp(tablet.data?.totp?.secret)));
+			return ctx.mfa.auth.mfa.unenroll({ factorId: tablet.data?.id ?? NIL });
+		}],
+		['mfa level: its factor removed', 'B', async () => {
+			await quietly(() => ctx.mfa.auth.refreshSession());
+			return level(ctx.mfa);
+		}],
+		['admin.mfa.listFactors', 'B', () => admin.auth.admin.mfa.listFactors({ userId: ctx.passed?.user?.id ?? NIL })],
+		['admin.mfa.deleteFactor: unknown factor', 'B', () =>
+			admin.auth.admin.mfa.deleteFactor({ userId: ctx.passed?.user?.id ?? NIL, id: NIL })],
+		['admin.mfa.deleteFactor', 'B', () =>
+			admin.auth.admin.mfa.deleteFactor({ userId: ctx.passed?.user?.id ?? NIL, id: ctx.phone?.id ?? NIL })],
+		['getUser: an admin took the factor', 'B', () => ctx.half.auth.getUser()],
 
 		// ---- phases C and D
 		['otp: phone', 'C', () => anon().auth.signInWithOtp({ phone: '+15555550100' })],
