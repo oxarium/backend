@@ -1258,7 +1258,7 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]), "{cut:#}");
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.notes").await, 3);
-    assert_eq!(w.ws_scalar(users).await, 4);
+    assert_eq!(w.ws_scalar(users).await, 5);
     let domains = format!("SELECT count(*) FROM domains WHERE environment_id = '{}'", w.prod);
     assert_eq!(w.i64(&domains).await, 2);
     let vars = app.get(&format!("/v1/environments/{}/variables", w.prod), owner).await;
