@@ -54,6 +54,12 @@ CREATE FUNCTION bench.items_between(lo int8, hi int8) RETURNS SETOF bench.items 
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA bench FROM PUBLIC;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA bench TO anon, authenticated, service_role;
 
+-- Where a project's extensions are, with two that bring operators of their own.
+CREATE SCHEMA extensions;
+GRANT USAGE ON SCHEMA extensions TO PUBLIC;
+CREATE EXTENSION citext WITH SCHEMA extensions;
+CREATE EXTENSION pg_trgm WITH SCHEMA extensions;
+
 -- What the platform gives every database with the API on (plan::EMBED_TOO_LARGE_SQL).
 CREATE SCHEMA auth;
 GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
