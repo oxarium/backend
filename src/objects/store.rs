@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -328,6 +328,14 @@ fn ensure_dir(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Errno> {
 
 fn dir_name(segment: &str) -> String {
     format!("{segment}{DIR_MARK}")
+}
+
+/// `file` at the first byte of its content: after the header for an object's file as it lies in a
+/// data root, at 0 for any other. (The bytes of an object of parts are not in its file.)
+pub fn at_content(mut file: File) -> std::io::Result<File> {
+    let object = read_header(&mut file).is_some_and(|meta| meta.parts == 0);
+    file.seek(SeekFrom::Start(if object { HEADER as u64 } else { 0 }))?;
+    Ok(file)
 }
 
 /// Reads and checks a header at the start of `file`.

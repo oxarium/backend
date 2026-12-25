@@ -15,6 +15,7 @@ use time::OffsetDateTime;
 
 use super::{Reader, RecoveryKey, bundle, retention};
 use crate::db::s3::S3Client;
+use crate::objects::store::at_content;
 
 /// The object to restore: the newest, or the newest at or before `at`.
 pub async fn pick(s3: &S3Client, at: Option<OffsetDateTime>) -> Result<String, String> {
@@ -51,6 +52,12 @@ pub async fn fetch(s3: &S3Client, object: &str, target: &Path) -> Result<u64, St
     }
 }
 
+/// The backup at `path`: a file of its own, or an object as it lies on the disk of a server that
+/// keeps its backups itself.
+fn opened(path: &Path) -> io::Result<io::BufReader<std::fs::File>> {
+    Ok(io::BufReader::with_capacity(128 << 10, at_content(std::fs::File::open(path)?)?))
+}
+
 /// What [`check`] found.
 #[derive(Debug)]
 pub struct Checked {
@@ -62,9 +69,8 @@ pub struct Checked {
 /// Reads the whole object at `path` with `key`, every chunk checked; `name` is its object name
 /// when it came from the bucket (it has to fit `created_at`, to the second).
 pub fn check(path: &Path, key: &RecoveryKey, name: Option<&str>) -> Result<Checked, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut entries =
-        bundle::BundleReader::new(Reader::new(io::BufReader::with_capacity(128 << 10, file), key).map_err(refused)?);
+    let file = opened(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut entries = bundle::BundleReader::new(Reader::new(file, key).map_err(refused)?);
     let mut meta = None;
     let mut found = Vec::new();
     while let Some((entry, len)) = entries.next_entry().map_err(refused)? {
@@ -122,8 +128,7 @@ pub fn extract(path: &Path, key: &RecoveryKey, dir: &Path) -> Result<Vec<PathBuf
 
 fn write_entries(path: &Path, key: &RecoveryKey, dir: &Path) -> io::Result<Vec<PathBuf>> {
     use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::File::open(path)?;
-    let mut entries = bundle::BundleReader::new(Reader::new(io::BufReader::with_capacity(128 << 10, file), key)?);
+    let mut entries = bundle::BundleReader::new(Reader::new(opened(path)?, key)?);
     let mut written = Vec::new();
     while let Some((entry, _)) = entries.next_entry()? {
         let target = dir.join(entry);
