@@ -4,15 +4,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/two_projects.rs"]
+mod two_projects;
 
-use common::stack::Stack;
+use common::stack::{Stack, api_host};
 use futures_util::future::join_all;
+use http::{Method, StatusCode};
 use oxarium_backend::enduser::factors::{self, Ask, Check, Enrolment, Kind, Look, Owner, RecoveryCodes};
 use oxarium_backend::enduser::{connect, store};
 use oxarium_backend::totp;
 use oxarium_backend::wsdb::{Conn, rows};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
+use two_projects::{Answer, EMAIL, Site, claims_of, site};
 use uuid::Uuid;
 
 /// An authenticator in somebody's hand.
@@ -60,7 +64,7 @@ async fn typed(stack: &Stack, conn: &mut Conn, ask: &Ask, device: &Device, code:
     let mut ended = Vec::new();
     match &check {
         Check::Right(proof) => {
-            let (results, _) = factors::passed(ask, &look, proof).commit(conn).await.unwrap();
+            let results = factors::passed(ask, &look, proof).commit(conn).await.unwrap().results;
             if ask.preview.is_none() && matches!(ask.owner, Owner::Account { .. }) {
                 ended = rows(&results[results.len() - 2]).unwrap();
             }
@@ -68,7 +72,7 @@ async fn typed(stack: &Stack, conn: &mut Conn, ask: &Ask, device: &Device, code:
         Check::Wrong => {
             factors::wrong(conn, ask, Kind::Totp).await.unwrap();
         }
-        Check::Used | Check::Locked(_) => conn.rollback().await.unwrap(),
+        Check::Used | Check::Locked { .. } => conn.rollback().await.unwrap(),
     }
     (check, ended)
 }
@@ -78,7 +82,7 @@ async fn sql(admin: &mut PgConnection, sql: &str) -> u64 {
 }
 
 /// Codes pass once, over all sessions; wrong ones are counted for the account over all its factors, and apart for
-/// previews, addresses and other accounts. Only time and a new password set them back.
+/// previews, addresses and other accounts. Only time and its own new password set them back.
 #[tokio::test]
 async fn a_code_passes_once_and_wrong_ones_count_for_the_account() {
     let stack = Stack::start().await;
@@ -119,7 +123,7 @@ async fn a_code_passes_once_and_wrong_ones_count_for_the_account() {
     sql(&mut admin, fresh).await;
     for device in [&phone, &tablet] {
         let (check, _) = typed(&stack, &mut conn, &anas, device, &device.code(0)).await;
-        assert!(matches!(check, Check::Locked(wait) if (880..=900).contains(&wait)), "{check:?}");
+        assert!(matches!(check, Check::Locked { limit: "mfa_user", wait: 880..=900 }), "{check:?}");
     }
     // Neither another account nor a preview is touched by it, nor the other way around.
     assert!(matches!(typed(&stack, &mut conn, &budis, &budis_phone, &budis_phone.code(0)).await.0, Check::Right(_)));
@@ -128,7 +132,7 @@ async fn a_code_passes_once_and_wrong_ones_count_for_the_account() {
         assert_eq!(typed(&stack, &mut conn, &preview, &phone, &phone.no_code()).await.0, Check::Wrong);
     }
     let locked = typed(&stack, &mut conn, &preview, &phone, &phone.code(0)).await.0;
-    assert!(matches!(locked, Check::Locked(_)), "previews have one count: {locked:?}");
+    assert!(matches!(locked, Check::Locked { .. }), "previews have one count: {locked:?}");
     sql(&mut admin, "UPDATE auth_private.attempts SET at = at - interval '16 minutes'").await;
     assert!(matches!(typed(&stack, &mut conn, &anas, &phone, &phone.code(0)).await.0, Check::Right(_)), "over");
 
@@ -143,9 +147,10 @@ async fn a_code_passes_once_and_wrong_ones_count_for_the_account() {
     sql(&mut admin, fresh).await;
     let (check, _) = typed(&stack, &mut conn, &anas, &phone, &phone.code(0)).await;
     let four_hours = 4 * 3600;
-    assert!(matches!(check, Check::Locked(wait) if (four_hours - 60..=four_hours).contains(&wait)), "{check:?}");
+    let Check::Locked { wait, .. } = check else { panic!("{check:?}") };
+    assert!((four_hours - 60..=four_hours).contains(&wait), "{wait}");
 
-    // A new password sets them back: the account's own, or the person's where the account has none of its own.
+    // The account's new password sets them back. The person's does not: with the mailbox alone somebody sets that one.
     let count = format!(
         "SELECT count(*) FROM auth_private.attempts WHERE kind = 'mfa_user' AND key IN ({key}, {key} || '\\x01'::bytea)"
     );
@@ -153,16 +158,17 @@ async fn a_code_passes_once_and_wrong_ones_count_for_the_account() {
         let (sql, params) = factors::forgive(owner);
         conn.execute(&sql, params).await.unwrap()
     };
-    assert!(stack.scalar(&count).await > 20, "production's and the previews'");
-    assert_eq!(forgive(&mut conn, Owner::Person(budi)).await, 0, "somebody else's");
-    let own = "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ($1, $2, 'hash')";
-    sqlx::query(own).bind(p).bind(ana).execute(&mut admin).await.unwrap();
-    assert_eq!(forgive(&mut conn, Owner::Person(ana)).await, 0, "the account has a password of its own");
-    sql(&mut admin, "DELETE FROM auth_private.project_passwords").await;
-    let rows = stack.scalar(&count).await as u64;
-    assert_eq!(forgive(&mut conn, Owner::Person(ana)).await, rows);
+    let there = u64::try_from(stack.scalar(&count).await).unwrap();
+    assert!(there > 20, "production's and the previews'");
+    assert_eq!(forgive(&mut conn, Owner::Person(ana)).await, 0, "the person's own step has no wrong codes");
+    assert_eq!(forgive(&mut conn, budis.owner).await, 0, "somebody else's");
+    assert_eq!(forgive(&mut conn, anas.owner).await, there);
     assert!(matches!(typed(&stack, &mut conn, &anas, &phone, &phone.code(0)).await.0, Check::Right(_)));
+    let person = ask(Owner::Person(ana), None);
+    let persons = enrol(&stack, &mut conn, &person, "phone").await;
+    typed(&stack, &mut conn, &person, &persons, &persons.no_code()).await;
     typed(&stack, &mut conn, &anas, &phone, &phone.no_code()).await;
+    assert_eq!(forgive(&mut conn, person.owner).await, 1, "each has its own");
     assert_eq!(forgive(&mut conn, anas.owner).await, 1);
 
     // An address has twenty, whoever it tries.
@@ -176,7 +182,7 @@ async fn a_code_passes_once_and_wrong_ones_count_for_the_account() {
     }
     sql(&mut admin, fresh).await;
     let (check, _) = typed(&stack, &mut conn, &far, &tablet, &tablet.code(0)).await;
-    assert!(matches!(check, Check::Locked(_)), "{check:?}");
+    assert!(matches!(check, Check::Locked { limit: "mfa_address", .. }), "{check:?}");
     assert!(matches!(typed(&stack, &mut conn, &anas, &tablet, &tablet.code(0)).await.0, Check::Right(_)));
 
     // Whoever is gone has no second step, and no transaction stays open.
@@ -215,7 +221,7 @@ async fn at_the_same_moment_one_passes_and_five_are_looked_at() {
         assert_eq!(checks.iter().filter(|c| **c == Check::Used).count(), 11, "{whose:?}: {checks:?}");
         let checks = burst(&wrong, 40).await;
         assert_eq!(checks.iter().filter(|c| **c == Check::Wrong).count(), 5, "{whose:?}: {checks:?}");
-        assert_eq!(checks.iter().filter(|c| matches!(c, Check::Locked(_))).count(), 35, "{whose:?}: {checks:?}");
+        assert_eq!(checks.iter().filter(|c| matches!(c, Check::Locked { .. })).count(), 35, "{whose:?}: {checks:?}");
         // The address has its own count; the next owner starts anew.
         let mut admin = stack.admin().await;
         sql(&mut admin, "DELETE FROM auth_private.attempts").await;
@@ -450,9 +456,9 @@ async fn a_right_code_ends_what_got_in_without_one() {
     let still_waiting = session(&mut admin, ana, Some(p), &chain).await;
     let look = factors::look(&mut conn, &production).await.unwrap().unwrap();
     assert_eq!(look.go_with(own.id), [own.id, codes.factor]);
-    let (results, ended) = factors::remove(&production, &look, own.id).commit(&mut conn).await.unwrap();
-    assert!(!ended.is_empty());
-    assert_eq!(rows::<Value>(&results[results.len() - 2]).unwrap(), [gone(still_waiting, None)]);
+    let removed = factors::remove(&production, &look, own.id).commit(&mut conn).await.unwrap();
+    assert!(!removed.ended.is_empty());
+    assert_eq!(rows::<Value>(&removed.results[removed.results.len() - 2]).unwrap(), [gone(still_waiting, None)]);
     let (sessions, chains, _) = left(&mut admin).await;
     assert_eq!(sessions, sorted([asking, passed, single, both, elsewhere, budis]));
     assert_eq!(chains.len(), 5, "whoever had passed goes on, without the level: {chains:?}");
@@ -569,7 +575,7 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
             Check::Wrong => {
                 assert!(!factors::wrong(conn, ask, Kind::RecoveryCode).await.unwrap(), "that is no password known");
             }
-            Check::Used | Check::Locked(_) => conn.rollback().await.unwrap(),
+            Check::Used | Check::Locked { .. } => conn.rollback().await.unwrap(),
         }
         (check, look.codes_left())
     };
@@ -584,7 +590,7 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
                 SELECT 'mfa_user', uuid_send(project_id) || uuid_send(user_id) \
                   FROM auth.consents, generate_series(1, 5)";
     sql(&mut admin, lock).await;
-    assert!(matches!(typed(&stack, &mut conn, &first, &phone, &phone.code(1)).await.0, Check::Locked(_)));
+    assert!(matches!(typed(&stack, &mut conn, &first, &phone, &phone.code(1)).await.0, Check::Locked { .. }));
     let (check, _) = recover(&mut conn, &first, &set.codes[1]).await;
     assert!(matches!(check, Check::Right(_)), "{check:?}");
     // Five wrong ones in a session lock them there, and only there.
@@ -592,7 +598,7 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
         assert_eq!(recover(&mut conn, &first, "aaaa-aaaa-aaaa-aaaa").await.0, Check::Wrong);
     }
     let locked = recover(&mut conn, &first, &set.codes[2]).await.0;
-    assert!(matches!(locked, Check::Locked(_)), "{locked:?}");
+    assert!(matches!(locked, Check::Locked { .. }), "{locked:?}");
     let two = session(&mut admin, ana, Some(p), &[]).await;
     let (check, _) = recover(&mut conn, &ask(account, Some(two)), &set.codes[2]).await;
     assert!(matches!(check, Check::Right(_)), "{check:?}");
@@ -628,4 +634,962 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
     drop(conn);
     admin.close().await.ok();
     stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ the calls of an app
+
+/// The factors' calls for recovery codes.
+const CODES: &str = "/factors/recovery-codes";
+const PREVIEW: &str = "/preview/pr-7";
+const NEW_PASSWORD: &str = "violet lantern orbit seven";
+
+impl Site {
+    async fn sql(&self, text: &str) -> u64 {
+        let mut admin = self.stack.admin().await;
+        let rows = sql(&mut admin, text).await;
+        admin.close().await.ok();
+        rows
+    }
+
+    /// Every authenticator may pass once more with the code that it shows.
+    async fn forget_steps(&self) {
+        self.sql("UPDATE auth_private.factors SET last_step = 0").await;
+    }
+
+    /// Settings of A's calls.
+    async fn set(&self, api_auth: Value) {
+        let (app, owner) = (&self.stack.app, &self.stack.owner);
+        let path = format!("/v1/projects/{}/auth", self.a_id);
+        app.patch(&path, &owner.auth, json!({ "api_auth": api_auth })).await.assert(StatusCode::OK, "");
+    }
+
+    /// The mails about the second step that the person got: their subjects, the newest last.
+    fn told(&self) -> Vec<String> {
+        let ours = ["authenticator app", "ecovery code", "Wrong codes"];
+        let mails = self.stack.app.state.mailer.captured().into_iter();
+        mails.filter(|m| m.to == EMAIL && ours.iter().any(|o| m.subject.contains(o))).map(|m| m.subject).collect()
+    }
+}
+
+/// A session at the API of A, with the tokens that whoever opened it holds.
+struct Session<'a> {
+    site: &'a Site,
+    /// `/preview/<name>` of a preview, empty for production.
+    prefix: &'a str,
+    access: String,
+    refresh: String,
+}
+
+impl<'a> Session<'a> {
+    fn of(site: &'a Site, prefix: &'a str, answer: &Answer) -> Self {
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+        let token = |name: &str| answer.body[name].as_str().unwrap().to_owned();
+        Self { site, prefix, access: token("access_token"), refresh: token("refresh_token") }
+    }
+
+    /// A sign-in with the password.
+    async fn at(site: &'a Site, prefix: &'a str) -> Self {
+        Self::of(site, prefix, &site.sign_in(&site.a, prefix).await)
+    }
+
+    async fn new(site: &'a Site) -> Self {
+        Self::at(site, "").await
+    }
+
+    /// A sign-in with a password that was set since.
+    async fn with(site: &'a Site, password: &str) -> Self {
+        let (path, key) = ("/auth/v1/token?grant_type=password", [("apikey", site.a.as_str())]);
+        let body = json!({ "email": EMAIL, "password": password });
+        Self::of(site, "", &site.call(&api_host(&site.a), Method::POST, path, &key, Some(body)).await)
+    }
+
+    /// A sign-in with a mailed code.
+    async fn by_mail(site: &'a Site) -> Self {
+        let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+        let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": EMAIL }))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let body = json!({ "email": EMAIL, "token": site.mail(EMAIL).0, "type": "email" });
+        Self::of(site, "", &site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(body)).await)
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Answer {
+        let (key, bearer) = (self.site.a.as_str(), format!("Bearer {}", self.access));
+        let path = format!("{}/auth/v1{path}", self.prefix);
+        let headers = [("apikey", key), ("authorization", bearer.as_str())];
+        self.site.call(&api_host(key), method, &path, &headers, body).await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Answer {
+        self.call(Method::POST, path, Some(body)).await
+    }
+
+    /// The user object, asked for now.
+    async fn user(&self) -> Value {
+        let r = self.call(Method::GET, "/user", None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    }
+
+    fn level(&self) -> String {
+        level(&self.access)
+    }
+
+    /// Its id.
+    fn id(&self) -> String {
+        claims_of(&self.access)["session_id"].as_str().unwrap().to_owned()
+    }
+
+    /// Goes on with the refresh token.
+    async fn refresh(&mut self) -> Answer {
+        let r = self.site.refresh(&self.site.a, self.prefix, &self.refresh).await;
+        if r.status == StatusCode::OK {
+            *self = Self::of(self.site, self.prefix, &r);
+        }
+        r
+    }
+
+    async fn enroll(&self, name: &str) -> Device {
+        let r = self.post("/factors", json!({ "factor_type": "totp", "friendly_name": name })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        Device { id: id_of(&r), secret: totp::decode_secret(r.body["totp"]["secret"].as_str().unwrap()).unwrap() }
+    }
+
+    async fn challenge(&self, device: &Device) -> Uuid {
+        let r = self.post(&format!("/factors/{}/challenge", device.id), json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        id_of(&r)
+    }
+
+    async fn verify(&self, device: &Device, challenge: Uuid, code: &str) -> Answer {
+        let body = json!({ "challenge_id": challenge, "code": code });
+        self.post(&format!("/factors/{}/verify", device.id), body).await
+    }
+
+    /// Answers a new challenge with `code`. With a right one it goes on with the tokens of the answer.
+    async fn answer(&mut self, device: &Device, code: &str) -> Answer {
+        let r = self.verify(device, self.challenge(device).await, code).await;
+        if r.status == StatusCode::OK {
+            *self = Self::of(self.site, self.prefix, &r);
+        }
+        r
+    }
+
+    /// Passes `device` with the code that it shows, whether or not that one was used.
+    async fn pass(&mut self, device: &Device) {
+        self.site.forget_steps().await;
+        let r = self.answer(device, &device.code(0)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(self.level(), "aal2 totp password");
+    }
+
+    /// Ten recovery codes.
+    async fn codes(&self) -> Vec<String> {
+        let r = self.post(CODES, json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        codes_of(&r)
+    }
+}
+
+/// What an access token says: the level, and the methods from the newest on.
+fn level(access: &str) -> String {
+    let claims = claims_of(access);
+    let methods = claims["amr"].as_array().unwrap().iter().map(|method| method["method"].as_str().unwrap());
+    std::iter::once(claims["aal"].as_str().unwrap()).chain(methods).collect::<Vec<_>>().join(" ")
+}
+
+/// How a call was refused: its status and its code.
+fn refused(r: &Answer) -> String {
+    format!("{} {}", r.status.as_u16(), r.body["code"].as_str().unwrap_or(&r.text))
+}
+
+fn id_of(r: &Answer) -> Uuid {
+    r.body["id"].as_str().unwrap().parse().unwrap()
+}
+
+fn codes_of(r: &Answer) -> Vec<String> {
+    r.body["codes"].as_array().unwrap().iter().map(|code| code.as_str().unwrap().to_owned()).collect()
+}
+
+fn keys(object: &Value) -> Vec<&str> {
+    sorted(object.as_object().unwrap().keys().map(String::as_str))
+}
+
+/// `mfa.enroll`, `challenge`, `verify` and `unenroll` as supabase-js makes them: what they answer, what the tokens say
+/// before and after, and what the user object shows. No refresh token from before the step ever becomes `aal2`.
+#[tokio::test]
+async fn an_app_adds_passes_and_removes_a_second_step() {
+    let site = site().await;
+    let mut session = Session::new(&site).await;
+    assert_eq!(session.level(), "aal1 password");
+    assert_eq!(session.user().await.get("factors"), None, "without any the key is missing");
+
+    let r = session.post("/factors", json!({ "factor_type": "totp", "friendly_name": "phone" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    assert_eq!(keys(&r.body), ["friendly_name", "id", "totp", "type"]);
+    assert_eq!((&r.body["type"], &r.body["friendly_name"]), (&json!("totp"), &json!("phone")));
+    let added = &r.body["totp"];
+    assert_eq!(keys(added), ["qr_code", "secret", "uri"]);
+    let (picture, secret) = (added["qr_code"].as_str().unwrap(), added["secret"].as_str().unwrap());
+    // supabase-js makes an address of it (`data:image/svg+xml;utf-8,…`), which a `#` would end.
+    assert!(picture.starts_with("<svg") && !picture.contains('#'), "{picture}");
+    let uri = |issuer: &str, secret: &str| {
+        let who = format!("{issuer}:{EMAIL}");
+        format!("otpauth://totp/{who}?secret={secret}&issuer={issuer}&algorithm=SHA1&digits=6&period=30")
+    };
+    assert_eq!(added["uri"], uri("Shop", secret));
+    let phone = Device { id: id_of(&r), secret: totp::decode_secret(secret).unwrap() };
+    let r = session.post("/factors", json!({ "factor_type": "totp", "issuer": "Kopi & Co" })).await;
+    assert_eq!(r.body["totp"]["uri"], uri("Kopi%20%26%20Co", r.body["totp"]["secret"].as_str().unwrap()));
+
+    let user = session.user().await;
+    let shown = &user["factors"][0];
+    let all =
+        ["created_at", "factor_type", "friendly_name", "id", "last_challenged_at", "phone", "status", "updated_at"];
+    assert_eq!(keys(shown), all);
+    assert_eq!((&shown["id"], &shown["factor_type"]), (&json!(phone.id), &json!("totp")));
+    assert_eq!((&shown["friendly_name"], &shown["status"]), (&json!("phone"), &json!("unverified")));
+
+    let r = session.post(&format!("/factors/{}/challenge", phone.id), json!({})).await;
+    assert_eq!(keys(&r.body), ["expires_at", "id", "type"], "{}", r.text);
+    let left = r.body["expires_at"].as_i64().unwrap() - i64::try_from(totp::now_unix()).unwrap();
+    assert!((290..=300).contains(&left) && r.body["type"] == "totp", "{}", r.text);
+    assert_eq!(refused(&session.answer(&phone, &phone.no_code()).await), "422 mfa_verification_failed");
+
+    // A token that was used a moment ago, the one after it, and the access token of before.
+    let used = session.refresh.clone();
+    assert_eq!(session.refresh().await.status, StatusCode::OK);
+    assert_eq!(session.level(), "aal1 password");
+    let (latest, access) = (session.refresh.clone(), session.access.clone());
+    let r = session.answer(&phone, &phone.code(0)).await;
+    assert_eq!(keys(&r.body), ["access_token", "expires_at", "expires_in", "refresh_token", "token_type", "user"]);
+    assert_eq!(session.level(), "aal2 totp password");
+    let factors = r.body["user"]["factors"].as_array().unwrap();
+    assert_eq!(factors.len(), 1, "one that is not verified goes: {factors:?}");
+    assert_eq!((&factors[0]["id"], &factors[0]["status"]), (&json!(phone.id), &json!("verified")));
+    let (before, after) = (claims_of(&access), claims_of(&session.access));
+    for same in ["sub", "session_id", "sid", "client_id", "scope", "env", "iss", "aud", "email"] {
+        assert_eq!(after[same], before[same], "{same}");
+    }
+    for old in [&used, &latest] {
+        assert_eq!(refused(&site.refresh(&site.a, "", old).await), "400 refresh_token_not_found");
+    }
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.status, StatusCode::OK, "calls that are under way go on: {}", r.text);
+    for _ in 0..2 {
+        let r = session.refresh().await;
+        assert_eq!(r.body["user"]["factors"][0]["status"], "verified", "{}", r.text);
+        assert_eq!(session.level(), "aal2 totp password");
+    }
+
+    // The project's server sees them at the account, and as at GoTrue not in the list.
+    let host = api_host(&site.a);
+    let secret_key = format!("Bearer {}", site.a_secret);
+    let admin = [("apikey", site.a_secret.as_str()), ("authorization", secret_key.as_str())];
+    let path = format!("/auth/v1/admin/users/{}", after["sub"].as_str().unwrap());
+    let r = site.call(&host, Method::GET, &path, &admin, None).await;
+    assert_eq!(r.body["factors"][0]["id"], json!(phone.id), "{}", r.text);
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/users", &admin, None).await;
+    assert_eq!((r.status, r.body["users"][0].get("factors")), (StatusCode::OK, None), "{}", r.text);
+
+    // Without its factor the level falls, at the next refresh.
+    let r = session.call(Method::DELETE, &format!("/factors/{}", phone.id), None).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({ "id": phone.id })), "{}", r.text);
+    assert_eq!(session.user().await.get("factors"), None);
+    assert_eq!(session.refresh().await.status, StatusCode::OK);
+    assert_eq!(session.level(), "aal1 password");
+    site.stack.teardown().await;
+}
+
+/// What changes how an account signs in needs its second step once there is one (auth.md "What needs `aal2`"), and the
+/// database is asked, not the token alone: the step must be of a factor of this very account that is still there.
+#[tokio::test]
+async fn ways_in_change_only_after_the_second_step() {
+    let site = site().await;
+    site.set(json!({ "manual_linking": true })).await;
+    let mut owner = Session::new(&site).await;
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    let tablet = owner.enroll("tablet").await;
+    owner.pass(&tablet).await;
+    // Two whose tokens say `aal2`. One passed a factor that is gone since.
+    let mut removed = Session::new(&site).await;
+    removed.pass(&tablet).await;
+    owner.pass(&phone).await;
+    let r = owner.call(Method::DELETE, &format!("/factors/{}", tablet.id), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // The other passed the person's own step, and in another app of the same sign-on the one of the account there.
+    let mut persons = Session::new(&site).await;
+    let claims = claims_of(&persons.access);
+    let (person, of) = (claims["sub"].as_str().unwrap().parse().unwrap(), claims["session_id"].as_str().unwrap());
+    let mut conn = conn(&site.stack).await;
+    let mut verified = Vec::new();
+    for whose in [Owner::Person(person), Owner::Account { project: site.b_id, id: person }] {
+        let asking = ask(whose, None);
+        let device = enrol(&site.stack, &mut conn, &asking, "mine").await;
+        let (check, _) = typed(&site.stack, &mut conn, &asking, &device, &device.code(0)).await;
+        assert!(matches!(check, Check::Right(_)), "{check:?}");
+        verified.push(device.id);
+    }
+    drop(conn);
+    site.sql(&format!(
+        "UPDATE auth_private.refresh_tokens SET step_factor = '{}', step_method = 'totp', step_at = now() \
+          WHERE session_id = '{of}'; \
+         INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
+                                                  project_id, scope, env, confidential, expires_at, step_factor, \
+                                                  step_method, step_at) \
+         SELECT uuidv7(), uuidv7(), sha256('b'::bytea || token_hash), user_id, session_id, '{}', '{}', scope, env, \
+                confidential, expires_at, '{}', 'totp', now() \
+           FROM auth_private.refresh_tokens WHERE session_id = '{of}'",
+        verified[0], site.b, site.b_id, verified[1]
+    ))
+    .await;
+    assert_eq!(persons.refresh().await.status, StatusCode::OK);
+    assert_eq!((removed.level(), persons.level()), ("aal2 totp password".into(), "aal2 totp password".into()));
+    let (plain, mailed) = (Session::new(&site).await, Session::by_mail(&site).await);
+    assert_eq!((plain.level(), mailed.level()), ("aal1 password".into(), "aal1 otp".into()));
+
+    let open = owner.enroll("open").await;
+    let identity = owner.user().await["identities"][0]["identity_id"].as_str().unwrap().to_owned();
+    let login = "/user/identities/authorize?provider=github&skip_http_redirect=true";
+    let factor = json!({ "factor_type": "totp", "friendly_name": "one more" });
+    let password = json!({ "password": NEW_PASSWORD });
+    let both = json!({ "password": NEW_PASSWORD, "email": "new@example.test", "data": { "theme": "dark" } });
+    let calls = [
+        (Method::PUT, "/user".to_owned(), Some(both), "401 insufficient_aal"),
+        (Method::PUT, "/user".to_owned(), Some(json!({ "email": "new@example.test" })), "401 insufficient_aal"),
+        (Method::PUT, "/user".to_owned(), Some(password), "401 insufficient_aal"),
+        (Method::POST, "/factors".to_owned(), Some(factor), "403 insufficient_aal"),
+        (Method::POST, CODES.to_owned(), Some(json!({})), "403 insufficient_aal"),
+        (Method::POST, format!("{CODES}/regenerate"), None, "403 insufficient_aal"),
+        (Method::DELETE, CODES.to_owned(), None, "403 insufficient_aal"),
+        (Method::GET, login.to_owned(), None, "403 insufficient_aal"),
+        (Method::DELETE, format!("/user/identities/{identity}"), None, "403 insufficient_aal"),
+        (Method::DELETE, format!("/factors/{}", phone.id), None, "422 insufficient_aal"),
+    ];
+    let ways = "SELECT jsonb_build_array( \
+        (SELECT jsonb_agg(to_jsonb(c) - 'factors' ORDER BY c.project_id) FROM auth.consents c), \
+        (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM auth.identities i), \
+        (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.project_id) FROM auth_private.project_passwords p), \
+        (SELECT jsonb_agg(to_jsonb(f) - 'last_challenged_at' ORDER BY f.id) FROM auth_private.factors f), \
+        (SELECT count(*) FROM auth_private.recovery_codes), \
+        (SELECT count(*) FROM auth_private.challenges WHERE kind <> 'factor'))::text";
+    let before = site.stack.text(ways.to_owned()).await;
+    for (who, session) in [
+        ("with the password", &plain),
+        ("with the mailbox", &mailed),
+        ("with a factor that is gone", &removed),
+        ("with the person's step", &persons),
+    ] {
+        for (method, path, body, refusal) in &calls {
+            let r = session.call(method.clone(), path, body.clone()).await;
+            assert_eq!(refused(&r), *refusal, "{who}: {method} {path}: {}", r.text);
+        }
+        let r = session.verify(&open, session.challenge(&open).await, &open.code(0)).await;
+        assert_eq!(refused(&r), "403 insufficient_aal", "{who}");
+    }
+    assert_eq!(site.stack.text(ways.to_owned()).await, before);
+    let r = plain.call(Method::PUT, "/user", Some(json!({ "data": { "theme": "dark" } }))).await;
+    assert_eq!(r.status, StatusCode::OK, "what it says of itself needs no step: {}", r.text);
+    assert_eq!(removed.refresh().await.status, StatusCode::OK);
+    assert_eq!(removed.level(), "aal1 password");
+
+    // Whoever passed it may, and the new one passes from then on.
+    let r = owner.verify(&open, owner.challenge(&open).await, &open.code(0)).await;
+    let owner = Session::of(&site, "", &r);
+    for (method, path, body, _) in calls {
+        let r = owner.call(method.clone(), &path, body).await;
+        assert!(r.status.as_u16() < 500 && !r.text.contains("insufficient_aal"), "{method} {path}: {}", r.text);
+    }
+    let left = owner.user().await["factors"].as_array().unwrap().iter().map(|f| f["friendly_name"].clone()).collect();
+    assert_eq!(Value::Array(left), json!(["open", "one more"]));
+    site.stack.teardown().await;
+}
+
+/// GoTrue's refusals, with its status and code. An id that is no factor of this account is unknown, whosever it is.
+#[tokio::test]
+async fn refusals_are_gotrues_and_say_nothing_of_others() {
+    let site = site().await;
+    site.set(json!({ "anonymous": true })).await;
+    let session = Session::new(&site).await;
+    let totp = |more: Value| {
+        let mut body = json!({ "factor_type": "totp" });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        body
+    };
+    let long = "a".repeat(121);
+    for (body, refusal) in [
+        (json!({}), "400 validation_failed"),
+        (json!({ "factor_type": "sms" }), "400 validation_failed"),
+        (json!({ "factor_type": "phone", "phone": "+6281234567" }), "422 mfa_phone_enroll_not_enabled"),
+        (json!({ "factor_type": "webauthn" }), "422 mfa_webauthn_enroll_not_enabled"),
+        (totp(json!({ "friendly_name": long })), "400 validation_failed"),
+        (totp(json!({ "friendly_name": "a\nb" })), "400 validation_failed"),
+        (totp(json!({ "issuer": long })), "400 validation_failed"),
+        (totp(json!({ "issuer": "a\u{7}" })), "400 validation_failed"),
+    ] {
+        assert_eq!(refused(&session.post("/factors", body.clone()).await), refusal, "{body}");
+    }
+    assert_eq!(refused(&session.call(Method::POST, "/factors", None).await), "400 validation_failed");
+    let signup = Some(json!({ "data": {} }));
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&api_host(&site.a), Method::POST, "/auth/v1/signup", &key, signup).await;
+    let guest = Session::of(&site, "", &r);
+    assert_eq!(refused(&guest.post("/factors", totp(json!({}))).await), "403 no_authorization");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.factors").await, 0);
+
+    // 120 characters of any script. No name counts as a name, and each is there once.
+    let longest = "\u{1F600}".repeat(120);
+    for name in [json!({ "friendly_name": longest, "issuer": longest }), json!({})] {
+        let r = session.post("/factors", totp(name.clone())).await;
+        assert_eq!(r.body["friendly_name"], name.get("friendly_name").cloned().unwrap_or(json!("")), "{}", r.text);
+        assert_eq!(refused(&session.post("/factors", totp(name)).await), "422 mfa_factor_name_conflict");
+    }
+    // Ten at most. Those that nobody verified in five minutes go as the next one comes.
+    for n in 3..=10 {
+        session.enroll(&format!("device {n}")).await;
+    }
+    let r = session.post("/factors", totp(json!({ "friendly_name": "device 11" }))).await;
+    assert_eq!(refused(&r), "422 too_many_enrolled_mfa_factors");
+    site.sql("UPDATE auth_private.factors SET created_at = created_at - interval '6 minutes'").await;
+    let own = session.enroll("device 3").await;
+    assert_eq!(session.user().await["factors"].as_array().unwrap().len(), 1);
+
+    // Another project's, the person's, a guest's and a made-up one.
+    let mut conn = conn(&site.stack).await;
+    let claims = claims_of(&session.access);
+    let person = claims["sub"].as_str().unwrap().parse().unwrap();
+    let nobody = Device { id: Uuid::now_v7(), secret: own.secret };
+    let mut others = vec![nobody.id];
+    for whose in [Owner::Person(person), Owner::Account { project: site.b_id, id: person }] {
+        others.push(enrol(&site.stack, &mut conn, &ask(whose, None), "device 3").await.id);
+    }
+    let guests =
+        Owner::Account { project: site.a_id, id: claims_of(&guest.access)["sub"].as_str().unwrap().parse().unwrap() };
+    others.push(enrol(&site.stack, &mut conn, &ask(guests, None), "").await.id);
+    drop(conn);
+    let code = json!({ "challenge_id": nobody.id, "code": "123456" });
+    let mut answers = std::collections::BTreeSet::new();
+    for id in others.iter().map(Uuid::to_string).chain(["mine".to_owned()]) {
+        for (method, path, body) in [
+            (Method::POST, format!("/factors/{id}/challenge"), Some(json!({}))),
+            (Method::POST, format!("/factors/{id}/verify"), Some(code.clone())),
+            (Method::DELETE, format!("/factors/{id}"), None),
+        ] {
+            let r = session.call(method, &path, body).await;
+            let (unknown, no_id) = ("404 mfa_factor_not_found", "404 validation_failed");
+            assert_eq!(refused(&r), if id == "mine" { no_id } else { unknown }, "{path}: {}", r.text);
+            answers.insert(r.text);
+        }
+    }
+    assert_eq!(answers.len(), 2, "one for every id, one for what is none: {answers:?}");
+
+    // A challenge is good for its factor in its session, for five minutes and once.
+    let (other, mut second) = (session.enroll("other").await, Session::new(&site).await);
+    let challenge = session.challenge(&own).await;
+    assert_eq!(refused(&session.verify(&own, challenge, "").await), "400 validation_failed");
+    assert_eq!(refused(&session.verify(&own, challenge, &own.no_code()).await), "422 mfa_verification_failed");
+    let path = format!("/factors/{}/verify", own.id);
+    for body in [json!({ "challenge_id": challenge }), json!({ "code": 123456 }), json!([])] {
+        assert_eq!(refused(&session.post(&path, body.clone()).await), "400 validation_failed", "{body}");
+    }
+    let unknown = "422 mfa_factor_not_found";
+    assert_eq!(refused(&session.post(&path, json!({ "code": own.code(0) })).await), unknown);
+    assert_eq!(refused(&session.verify(&other, challenge, &other.code(0)).await), unknown);
+    assert_eq!(refused(&second.verify(&own, challenge, &own.code(0)).await), unknown);
+    site.sql("UPDATE auth_private.challenges SET expires_at = now()").await;
+    let r = session.verify(&own, challenge, &own.code(0)).await;
+    assert_eq!(refused(&r), "422 mfa_challenge_expired");
+    assert!(r.body["message"].as_str().unwrap().contains(&challenge.to_string()), "{}", r.text);
+    let challenge = session.challenge(&own).await;
+    let session = Session::of(&site, "", &session.verify(&own, challenge, &own.code(0)).await);
+    assert_eq!(refused(&session.verify(&own, challenge, &own.code(1)).await), unknown);
+    assert_eq!(refused(&second.refresh().await), "400 refresh_token_not_found", "it had not passed");
+    site.stack.teardown().await;
+}
+
+/// Where a project asks for a recent proof (`secure_password_change`), the first factor needs a sign-in of the last ten
+/// minutes, and what comes after it a step of the last ten.
+#[tokio::test]
+async fn a_change_needs_a_recent_proof_where_the_project_asks_for_one() {
+    let site = site().await;
+    site.set(json!({ "secure_password_change": true })).await;
+    let signed_in = "UPDATE auth_private.sessions SET auth_time = auth_time - interval '11 minutes'";
+    let passed = "UPDATE auth_private.refresh_tokens SET step_at = step_at - interval '11 minutes'";
+    let late = Session::new(&site).await;
+    site.sql(signed_in).await;
+    let factor = |name: &str| Some(json!({ "factor_type": "totp", "friendly_name": name }));
+    let r = late.call(Method::POST, "/factors", factor("phone")).await;
+    assert_eq!(refused(&r), "400 reauthentication_needed");
+    let mut session = Session::new(&site).await;
+    let phone = session.enroll("phone").await;
+    session.pass(&phone).await;
+    site.sql(signed_in).await;
+    let calls = |phone: &Device, name: &str| {
+        [
+            (Method::POST, "/factors".to_owned(), factor(name), "403 insufficient_aal"),
+            (Method::POST, CODES.to_owned(), Some(json!({})), "403 insufficient_aal"),
+            (Method::POST, format!("{CODES}/regenerate"), None, "403 insufficient_aal"),
+            (Method::DELETE, CODES.to_owned(), None, "403 insufficient_aal"),
+            (Method::DELETE, format!("/factors/{}", phone.id), None, "422 insufficient_aal"),
+        ]
+    };
+    let open = session.enroll("open").await;
+    site.sql(passed).await;
+    for (method, path, body, refusal) in calls(&phone, "late") {
+        assert_eq!(refused(&session.call(method.clone(), &path, body).await), refusal, "{method} {path}");
+    }
+    let r = session.call(Method::DELETE, &format!("/factors/{}", open.id), None).await;
+    assert_eq!(r.status, StatusCode::OK, "one that nobody verified guards nothing: {}", r.text);
+    session.pass(&phone).await;
+    for (method, path, body, _) in calls(&phone, "in time") {
+        let r = session.call(method.clone(), &path, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{method} {path}: {}", r.text);
+    }
+    // Anywhere else the step may be of any age.
+    site.set(json!({ "secure_password_change": false })).await;
+    let phone = session.enroll("another phone").await;
+    session.pass(&phone).await;
+    site.sql(passed).await;
+    for (method, path, body, _) in calls(&phone, "whenever") {
+        let r = session.call(method.clone(), &path, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{method} {path}: {}", r.text);
+    }
+    site.stack.teardown().await;
+}
+
+/// Recovery codes stand beside an authenticator and never alone. Each passes once, typed as people type it, and whoever
+/// has lost the device removes it with one.
+#[tokio::test]
+async fn recovery_codes_pass_once_and_never_stand_alone() {
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let (verify, regenerate) = (format!("{CODES}/verify"), format!("{CODES}/regenerate"));
+    assert_eq!(refused(&owner.call(Method::GET, CODES, None).await), "404 mfa_factor_not_found");
+    assert_eq!(refused(&owner.post(CODES, json!({})).await), "403 insufficient_aal", "without another factor");
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    for (method, path) in [(Method::GET, CODES), (Method::POST, regenerate.as_str()), (Method::DELETE, CODES)] {
+        assert_eq!(refused(&owner.call(method.clone(), path, None).await), "404 mfa_factor_not_found", "{method}");
+    }
+    // supabase-js sends no body without a name.
+    let r = owner.call(Method::POST, CODES, None).await;
+    assert_eq!((r.status, &r.headers["cache-control"]), (StatusCode::OK, &"no-store".parse().unwrap()), "{}", r.text);
+    assert_eq!(keys(&r.body), ["codes", "friendly_name", "id", "total", "type"]);
+    let (id, codes) = (id_of(&r), codes_of(&r));
+    assert_eq!((codes.len(), &r.body["total"], &r.body["type"]), (10, &json!(10), &json!("recovery_code")));
+    assert_eq!(refused(&owner.post(CODES, json!({})).await), "422 mfa_verified_factor_exists");
+    let status = json!({ "id": id, "type": "recovery_code", "total": 10, "remaining": 10 });
+    assert_eq!(owner.call(Method::GET, CODES, None).await.body, status);
+    let shown = owner.user().await["factors"][1].clone();
+    let expected = json!([id, "recovery_code", "verified", "Recovery codes"]);
+    assert_eq!(json!([shown["id"], shown["factor_type"], shown["status"], shown["friendly_name"]]), expected);
+    // It is no authenticator, and goes by a call of its own.
+    let as_device = Device { id, secret: phone.secret };
+    let r = owner.post(&format!("/factors/{id}/challenge"), json!({})).await;
+    assert_eq!(refused(&r), "400 validation_failed");
+    let r = owner.verify(&as_device, Uuid::now_v7(), "123456").await;
+    assert_eq!(refused(&r), "400 validation_failed");
+    let r = owner.call(Method::DELETE, &format!("/factors/{id}"), None).await;
+    assert_eq!(refused(&r), "422 validation_failed");
+
+    let lost = Session::new(&site).await;
+    for body in [json!({}), json!({ "code": "" }), json!({ "code": " - " })] {
+        assert_eq!(refused(&lost.post(&verify, body.clone()).await), "400 validation_failed", "{body}");
+    }
+    let r = lost.post(&verify, json!({ "code": "aaaa-aaaa-aaaa-aaaa" })).await;
+    assert_eq!(refused(&r), "422 mfa_verification_failed");
+    assert_eq!(r.body["message"], "Invalid recovery code entered");
+    let typed = codes[0].to_uppercase().replace('-', " ");
+    let mut lost = Session::of(&site, "", &lost.post(&verify, json!({ "code": typed })).await);
+    assert_eq!(lost.level(), "aal2 mfa/recovery_code password");
+    assert_eq!(refused(&lost.post(&verify, json!({ "code": codes[0] })).await), "422 mfa_verification_failed", "used");
+    let left = lost.call(Method::GET, CODES, None).await.body;
+    assert_eq!((&left["total"], &left["remaining"]), (&json!(10), &json!(9)));
+    assert_eq!(refused(&lost.call(Method::DELETE, CODES, None).await), "422 mfa_recovery_codes_in_use");
+    // With the device that is lost, the codes go too.
+    let r = lost.call(Method::DELETE, &format!("/factors/{}", phone.id), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(lost.user().await.get("factors"), None);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.recovery_codes").await, 0);
+
+    // New ones in place of the old, under the same id.
+    let phone = lost.enroll("new phone").await;
+    lost.pass(&phone).await;
+    let made = lost.post(CODES, json!({ "friendly_name": "in the drawer" })).await;
+    let again = lost.call(Method::POST, &regenerate, None).await;
+    assert_eq!((id_of(&again), &again.body["friendly_name"]), (id_of(&made), &json!("in the drawer")));
+    let (old, new) = (codes_of(&made), codes_of(&again));
+    let session = Session::new(&site).await;
+    assert_eq!(refused(&session.post(&verify, json!({ "code": old[0] })).await), "422 mfa_verification_failed");
+    let session = Session::of(&site, "", &session.post(&verify, json!({ "code": new[0] })).await);
+    // Five wrong ones stop the session that typed them, not the others.
+    for _ in 1..5 {
+        let r = session.post(&verify, json!({ "code": old[1] })).await;
+        assert_eq!(refused(&r), "422 mfa_verification_failed");
+    }
+    let r = session.post(&verify, json!({ "code": new[1] })).await;
+    assert_eq!(refused(&r), "429 mfa_recovery_codes_locked");
+    let wait: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((880..=900).contains(&wait), "{wait}");
+    let other = Session::new(&site).await;
+    let other = Session::of(&site, "", &other.post(&verify, json!({ "code": new[1] })).await);
+    assert_eq!(other.level(), "aal2 mfa/recovery_code password");
+    // Whoever has the device deletes them.
+    let r = lost.call(Method::DELETE, CODES, None).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({ "id": id_of(&made) })), "{}", r.text);
+    assert_eq!(lost.user().await["factors"].as_array().unwrap().len(), 1);
+    site.stack.teardown().await;
+}
+
+/// A preview's code holds the sessions of its visitors. The second step can be passed there, for that preview; nothing
+/// of production's changes with it, and a code that it has seen is spent.
+#[tokio::test]
+async fn at_a_preview_a_code_passes_for_that_preview_only() {
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    let codes = owner.codes().await;
+    let open = owner.enroll("open").await;
+    let mut waiting = Session::new(&site).await;
+    let (mut visitor, mut other) = (Session::at(&site, PREVIEW).await, Session::at(&site, PREVIEW).await);
+    for (method, path, body) in [
+        (Method::POST, "/factors".to_owned(), Some(json!({ "factor_type": "totp", "friendly_name": "one more" }))),
+        (Method::DELETE, format!("/factors/{}", phone.id), None),
+        (Method::DELETE, format!("/factors/{}", open.id), None),
+        (Method::GET, CODES.to_owned(), None),
+        (Method::POST, CODES.to_owned(), None),
+        (Method::DELETE, CODES.to_owned(), None),
+        (Method::POST, format!("{CODES}/regenerate"), None),
+        (Method::POST, format!("{CODES}/verify"), Some(json!({ "code": codes[0] }))),
+        (Method::POST, format!("/factors/{}/challenge", open.id), Some(json!({}))),
+    ] {
+        let r = visitor.call(method.clone(), &path, body).await;
+        assert_eq!(refused(&r), "403 not_in_preview", "{method} {path}");
+    }
+    let everything = "SELECT jsonb_build_array( \
+        (SELECT jsonb_agg(to_jsonb(f) - 'last_step' - 'last_used_at' ORDER BY f.id) FROM auth_private.factors f), \
+        (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.hash) FROM auth_private.recovery_codes r), \
+        (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.project_id) FROM auth.consents c), \
+        (SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM auth.users u), \
+        (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM auth.identities i), \
+        (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM auth_private.account_events e), \
+        (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM auth_private.refresh_tokens t \
+          WHERE t.env = 'production'))::text";
+    let used = visitor.refresh.clone();
+    assert_eq!(visitor.refresh().await.status, StatusCode::OK);
+    let (latest, told) = (visitor.refresh.clone(), site.told());
+    let before = site.stack.text(everything.to_owned()).await;
+    site.forget_steps().await;
+    let code = phone.code(0);
+    let r = visitor.answer(&phone, &code).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        (visitor.level().as_str(), &claims_of(&visitor.access)["env"]),
+        ("aal2 totp password", &json!("preview"))
+    );
+    for old in [&used, &latest] {
+        assert_eq!(refused(&site.refresh(&site.a, PREVIEW, old).await), "400 refresh_token_not_found");
+    }
+    assert_eq!(site.stack.text(everything.to_owned()).await, before);
+    assert_eq!(site.told(), told);
+    let r = waiting.answer(&phone, &code).await;
+    assert_eq!(refused(&r), "422 mfa_verification_failed", "the preview's code has seen it");
+    for (session, level) in [
+        (&mut owner, "aal2 totp password"),
+        (&mut waiting, "aal1 password"),
+        (&mut other, "aal1 password"),
+        (&mut visitor, "aal2 totp password"),
+    ] {
+        assert_eq!(session.refresh().await.status, StatusCode::OK, "{level}");
+        assert_eq!(session.level(), level);
+    }
+    // Its wrong codes lock previews, and nobody at production.
+    for _ in 0..5 {
+        assert_eq!(refused(&other.answer(&phone, &phone.no_code()).await), "422 mfa_verification_failed");
+    }
+    site.forget_steps().await;
+    assert_eq!(refused(&other.answer(&phone, &phone.code(0)).await), "429 over_request_rate_limit");
+    owner.pass(&phone).await;
+    // But whoever types them has the password: the owner hears of it.
+    assert_eq!(site.told()[told.len()..], ["Was this you? Wrong codes for your Shop account"]);
+    site.stack.teardown().await;
+}
+
+/// Five wrong codes lock the account's second step, in every session and for right codes too, and its owner hears of it
+/// once a day. Whoever has passed ends that with a new password of the account, and so does the project's key.
+#[tokio::test]
+async fn wrong_codes_lock_the_second_step_and_its_owner_hears_of_it() {
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    let codes = owner.codes().await;
+    let heard = site.told().len();
+    let (mut thief, mut other) = (Session::new(&site).await, Session::new(&site).await);
+    let five = async |thief: &mut Session<'_>| {
+        site.sql("DELETE FROM auth_private.attempts WHERE kind = 'mfa_address'").await;
+        for _ in 0..5 {
+            assert_eq!(refused(&thief.answer(&phone, &phone.no_code()).await), "422 mfa_verification_failed");
+        }
+        site.forget_steps().await;
+    };
+    five(&mut thief).await;
+    for session in [&mut thief, &mut other, &mut owner] {
+        let r = session.answer(&phone, &phone.code(0)).await;
+        assert_eq!(refused(&r), "429 over_request_rate_limit");
+        let wait: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((880..=900).contains(&wait), "{wait}");
+    }
+    assert_eq!(site.told()[heard..], ["Was this you? Wrong codes for your Shop account"]);
+    // Nobody guesses a recovery code, so it still passes.
+    let r = other.post(&format!("{CODES}/verify"), json!({ "code": codes[0] })).await;
+    let other = Session::of(&site, "", &r);
+    let heard = site.told().len();
+    let mut thief = Session::new(&site).await;
+    site.sql("UPDATE auth_private.attempts SET at = at - interval '16 minutes'").await;
+    five(&mut thief).await;
+    assert_eq!(refused(&owner.answer(&phone, &phone.code(0)).await), "429 over_request_rate_limit");
+    assert_eq!(site.told().len(), heard, "once a day");
+
+    // The person's password, set on the pages with the mailbox alone, would say nothing here. This one needs the step.
+    let r = other.call(Method::PUT, "/user", Some(json!({ "password": NEW_PASSWORD }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut owner = Session::with(&site, NEW_PASSWORD).await;
+    owner.pass(&phone).await;
+    five(&mut owner).await;
+    assert_eq!(refused(&owner.answer(&phone, &phone.code(0)).await), "429 over_request_rate_limit");
+    let secret = format!("Bearer {}", site.a_secret);
+    let path = format!("/auth/v1/admin/users/{}", claims_of(&owner.access)["sub"].as_str().unwrap());
+    let headers = [("authorization", secret.as_str())];
+    let by_key = "amber canyon river twelve";
+    let body = Some(json!({ "password": by_key }));
+    let r = site.call(&api_host(&site.a), Method::PUT, &path, &headers, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    Session::with(&site, by_key).await.pass(&phone).await;
+    site.stack.teardown().await;
+}
+
+/// Somebody with the password opens many sessions and sends forty guesses at once: five are looked at. Of two sessions
+/// with one code at the same moment one passes.
+#[tokio::test]
+async fn a_burst_gets_five_guesses_and_a_code_one_session() {
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    let mut second = Session::new(&site).await;
+    second.pass(&phone).await;
+    for round in 0..5 {
+        let challenges = (owner.challenge(&phone).await, second.challenge(&phone).await);
+        site.forget_steps().await;
+        let code = phone.code(0);
+        let (one, two) =
+            tokio::join!(owner.verify(&phone, challenges.0, &code), second.verify(&phone, challenges.1, &code));
+        let mut statuses = [one.status.as_u16(), two.status.as_u16()];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 422], "{round}: {} {}", one.text, two.text);
+        let (winner, passed) = if one.status == StatusCode::OK { (&mut owner, one) } else { (&mut second, two) };
+        *winner = Session::of(&site, "", &passed);
+    }
+    let mut thieves = Vec::new();
+    for _ in 0..4 {
+        let thief = Session::new(&site).await;
+        let mut challenges = Vec::new();
+        for _ in 0..10 {
+            challenges.push(thief.challenge(&phone).await);
+        }
+        thieves.push((thief, challenges));
+    }
+    let wrong = phone.no_code();
+    let guesses = thieves.iter().flat_map(|(thief, challenges)| challenges.iter().map(move |c| (thief, *c)));
+    let answers = join_all(guesses.map(|(thief, challenge)| thief.verify(&phone, challenge, &wrong))).await;
+    let count = |refusal: &str| answers.iter().filter(|r| refused(r) == refusal).count();
+    assert_eq!((count("422 mfa_verification_failed"), count("429 over_request_rate_limit")), (5, 35));
+    site.stack.teardown().await;
+}
+
+/// A device that somebody enrolled before the owner's first code never becomes one of the account's, and whoever waits
+/// at the question for a code gains nothing when the last factor goes.
+#[tokio::test]
+async fn whoever_waits_beside_the_second_step_is_out() {
+    let site = site().await;
+    let thief = Session::new(&site).await;
+    let theirs = thief.enroll("mine").await;
+    let challenge = thief.challenge(&theirs).await;
+    let mut owner = Session::new(&site).await;
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    assert_eq!(refused(&thief.verify(&theirs, challenge, &theirs.code(0)).await), "403 session_not_found");
+    let mut waiting = Session::new(&site).await;
+    let r = waiting.post(&format!("/factors/{}/challenge", theirs.id), json!({})).await;
+    assert_eq!(refused(&r), "404 mfa_factor_not_found");
+
+    let r = owner.call(Method::DELETE, &format!("/factors/{}", phone.id), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(refused(&site.get_user(&site.a, "", &waiting.access).await), "403 session_not_found");
+    assert_eq!(refused(&waiting.refresh().await), "400 refresh_token_not_found");
+    assert_eq!(owner.refresh().await.status, StatusCode::OK);
+    site.stack.teardown().await;
+}
+
+/// The first factor ends an address change that waits: it was asked for without a second step and would move the
+/// address past the one there is now. One asked for by whoever passed goes on, and the account takes its factors along.
+#[tokio::test]
+async fn the_first_factor_ends_an_address_change_that_waits() {
+    const NEW: &str = "new@example.test";
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let change = async |session: &Session<'_>| -> [(&'static str, String); 2] {
+        site.sql("UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'").await;
+        let r = session.call(Method::PUT, "/user", Some(json!({ "email": NEW }))).await;
+        assert_eq!((r.status, &r.body["new_email"]), (StatusCode::OK, &json!(NEW)), "{}", r.text);
+        [(EMAIL, site.mail(EMAIL).0), (NEW, site.mail(NEW).0)]
+    };
+    let confirm = async |email: &str, code: &str| -> Answer {
+        let body = json!({ "email": email, "token": code, "type": "email_change" });
+        let key = [("apikey", site.a.as_str())];
+        site.call(&api_host(&site.a), Method::POST, "/auth/v1/verify", &key, Some(body)).await
+    };
+    let halves = change(&owner).await;
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    assert_eq!(owner.user().await.get("new_email"), None);
+    for (email, code) in &halves {
+        assert_eq!(refused(&confirm(email, code).await), "403 otp_expired", "{email}");
+    }
+    let halves = change(&owner).await;
+    let tablet = owner.enroll("tablet").await;
+    owner.pass(&tablet).await;
+    for (email, code) in &halves {
+        let r = confirm(email, code).await;
+        assert_eq!(r.status, StatusCode::OK, "{email}: {}", r.text);
+    }
+    assert_eq!(owner.refresh().await.status, StatusCode::OK);
+    assert_eq!(owner.level(), "aal2 totp password");
+    let user = owner.user().await;
+    assert_eq!((&user["email"], user["factors"].as_array().unwrap().len()), (&json!(NEW), 2));
+    site.stack.teardown().await;
+}
+
+/// The owner hears of every change, three times a day of each kind, and the account's events keep what came and went.
+#[tokio::test]
+async fn the_owner_hears_of_every_change_and_the_events_keep_it() {
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let phone = owner.enroll("phone").await;
+    assert!(site.told().is_empty(), "nobody has it yet");
+    owner.pass(&phone).await;
+    owner.pass(&phone).await;
+    owner.codes().await;
+    let r = owner.call(Method::POST, &format!("{CODES}/regenerate"), None).await;
+    let lost = Session::new(&site).await;
+    let r = lost.post(&format!("{CODES}/verify"), json!({ "code": codes_of(&r)[3] })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    for path in [CODES.to_owned(), format!("/factors/{}", phone.id)] {
+        let r = owner.call(Method::DELETE, &path, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+    }
+    let (added, removed) = (
+        "An authenticator app was added to your Shop account",
+        "An authenticator app was removed from your Shop account",
+    );
+    let mut expected = vec![
+        added,
+        "Recovery codes were made for your Shop account",
+        "New recovery codes for your Shop account",
+        "A recovery code was used for your Shop account",
+        "The recovery codes of your Shop account were deleted",
+        removed,
+    ];
+    assert_eq!(site.told(), expected);
+    let mails = site.stack.app.state.mailer.captured();
+    assert!(mails.iter().any(|mail| mail.text.contains("Codes left: 9.")));
+    let events = "SELECT string_agg(concat_ws(' ', kind, data ->> 'way', data ->> 'by'), ', ' ORDER BY at, id) \
+                    FROM auth_private.account_events WHERE kind LIKE 'way%'";
+    assert_eq!(
+        site.stack.text(events.to_owned()).await,
+        "way_added totp user, way_added recovery_code user, way_removed recovery_code user, way_removed totp user"
+    );
+
+    let again = async |owner: &mut Session<'_>| {
+        let phone = owner.enroll("phone").await;
+        owner.pass(&phone).await;
+        let r = owner.call(Method::DELETE, &format!("/factors/{}", phone.id), None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    };
+    again(&mut owner).await;
+    again(&mut owner).await;
+    expected.extend([added, removed]);
+    assert_eq!(site.told(), expected, "each kind three times");
+    site.sql("UPDATE auth_private.attempts SET at = at - interval '1 day'").await;
+    again(&mut owner).await;
+    expected.extend([added, removed]);
+    assert_eq!(site.told(), expected);
+    site.stack.teardown().await;
+}
+
+/// Whatever meets a second step at the same moment, over and over: every call gets an answer of its own and one code
+/// passes once. No token says `aal2` that did not pass, and none from before the step outlives it.
+#[tokio::test]
+async fn whatever_meets_a_second_step_leaves_no_token_that_did_not_pass() {
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let mut phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    let mut passed = std::collections::BTreeSet::from([owner.id()]);
+    for round in 0..12 {
+        let (mut one, two) = (Session::new(&site).await, Session::new(&site).await);
+        let challenges = (one.challenge(&phone).await, two.challenge(&phone).await);
+        site.forget_steps().await;
+        let code = phone.code(0);
+        let (first, second, refreshed, last) = tokio::join!(
+            one.verify(&phone, challenges.0, &code),
+            two.verify(&phone, challenges.1, &code),
+            site.refresh(&site.a, "", &one.refresh),
+            async {
+                match round % 3 {
+                    0 => two.call(Method::POST, "/logout?scope=global", None).await,
+                    1 => two.call(Method::POST, "/logout?scope=local", None).await,
+                    _ => owner.call(Method::DELETE, &format!("/factors/{}", phone.id), None).await,
+                }
+            }
+        );
+        for (what, r) in [("one", &first), ("two", &second), ("refresh", &refreshed), ("last", &last)] {
+            assert!(r.status.as_u16() < 500, "{round} {what}: {}", r.text);
+        }
+        let right: Vec<_> = [&first, &second].into_iter().filter(|r| r.status == StatusCode::OK).collect();
+        assert!(right.len() <= 1, "{round}: {} {}", first.text, second.text);
+        for r in right {
+            let session = Session::of(&site, "", r);
+            assert_eq!(session.level(), "aal2 totp password", "{round}");
+            passed.insert(session.id());
+        }
+        if refreshed.status == StatusCode::OK {
+            one = Session::of(&site, "", &refreshed);
+            assert_eq!(one.level(), "aal1 password", "{round}");
+        }
+        let before = format!(
+            "SELECT count(*) FROM auth_private.refresh_tokens WHERE step_factor IS NULL AND session_id = '{}'",
+            one.id()
+        );
+        assert!(first.status != StatusCode::OK || site.stack.scalar(&before).await == 0, "{round}: it goes with them");
+        one.refresh().await;
+        assert_eq!(one.level(), "aal1 password", "{round}");
+        let sessions = "SELECT coalesce(string_agg(DISTINCT session_id::text, ' '), '') \
+                          FROM auth_private.refresh_tokens WHERE step_factor IS NOT NULL";
+        let sessions = site.stack.text(sessions.to_owned()).await;
+        assert!(sessions.split_whitespace().all(|id| passed.contains(id)), "{round}: {sessions} of {passed:?}");
+        // The sign-out of all took the owner's session too, and the removal the factor.
+        if round % 3 == 0 {
+            owner = Session::new(&site).await;
+        } else if round % 3 == 2 {
+            assert_eq!(last.status, StatusCode::OK, "{}", last.text);
+            phone = owner.enroll(&format!("phone {round}")).await;
+        }
+        owner.pass(&phone).await;
+        passed.insert(owner.id());
+    }
+    site.stack.teardown().await;
 }

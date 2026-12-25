@@ -51,6 +51,7 @@ use crate::state::AppState;
 use crate::wsdb::{Conn, Json, statement};
 
 pub mod admin;
+mod factors;
 mod id_token;
 pub mod oauth;
 mod signup;
@@ -93,6 +94,7 @@ pub fn routes() -> Router<AppState> {
         // served on the API host.
         .route("/auth/v1/assets/signin.css", get(crate::enduser::runtime::stylesheet))
         .route("/auth/v1/assets/accent/{file}", get(crate::enduser::runtime::accent))
+        .merge(factors::routes())
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
         .layer(from_fn(error_shape))
 }
@@ -105,11 +107,13 @@ pub(crate) struct Error {
     status: StatusCode,
     code: &'static str,
     msg: std::borrow::Cow<'static, str>,
+    /// Seconds after which another try has a chance, where a `429` knows it.
+    wait: Option<i64>,
 }
 
 impl Error {
     const fn new(status: StatusCode, code: &'static str, msg: &'static str) -> Self {
-        Self { status, code, msg: std::borrow::Cow::Borrowed(msg) }
+        Self { status, code, msg: std::borrow::Cow::Borrowed(msg), wait: None }
     }
 
     /// GoTrue's `error_code`.
@@ -120,7 +124,7 @@ impl Error {
     /// `400 validation_failed` with a message made for the call (one that
     /// names what was refused).
     fn validation_owned(msg: String) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, code: "validation_failed", msg: std::borrow::Cow::Owned(msg) }
+        Self { msg: msg.into(), ..Self::validation("") }
     }
 
     const fn invalid_credentials() -> Self {
@@ -165,6 +169,20 @@ impl Error {
     const fn unavailable() -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", "Try again in a moment")
     }
+
+    const fn not_in_preview() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview")
+    }
+
+    /// The account has a second step that the session did not pass (auth.md
+    /// "What needs `aal2`").
+    const fn needs_step(msg: &'static str) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "insufficient_aal", msg)
+    }
+
+    const fn linking_needs_step() -> Self {
+        Self::needs_step("AAL2 required to change the identities of a user with MFA enabled")
+    }
 }
 
 impl From<AppError> for Error {
@@ -208,7 +226,7 @@ impl IntoResponse for Error {
         let mut response = error_answer(self.status, self.code, self.msg.into_owned(), None);
         match self.status {
             StatusCode::TOO_MANY_REQUESTS => {
-                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("60"));
+                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(self.wait.unwrap_or(60)));
             }
             StatusCode::SERVICE_UNAVAILABLE => {
                 response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("2"));
@@ -692,6 +710,7 @@ async fn link_exchange(
             let msg = "Email address already exists in the system";
             return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "email_exists", msg));
         }
+        store::Linking::NeedsStep => return Err(Error::linking_needs_step()),
         _ => return Err(Error::session_not_found()),
     };
     // A guest account that took the address: read it as it is now (its
@@ -700,7 +719,7 @@ async fn link_exchange(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { user: &user, way: Way::oauth(&waiting.provider), attempt: None, rehash: None };
+    let proof = Proof { step_of: Some(waiting.session), ..Proof::of(&user, Way::oauth(&waiting.provider)) };
     signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
 }
 
@@ -769,7 +788,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
                     Waiting::None => {}
                 }
             }
-            let proof = Proof { user: &user, way: "pwd".into(), attempt: Some(attempt), rehash };
+            let proof = Proof { attempt: Some(attempt), rehash, ..Proof::of(&user, "pwd") };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
             answer
@@ -1351,7 +1370,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
-        let proof = Proof { user: &user, way: flow.amr().into(), attempt: None, rehash: None };
+        let proof = Proof::of(&user, flow.amr());
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
@@ -1371,7 +1390,7 @@ async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str
         .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
         .ok_or(Error::otp_expired())?;
     let user = verified_user(state, &mut conn, ctx, &live, &flow, client).await?;
-    let proof = Proof { user: &user, way: flow.amr().into(), attempt: None, rehash: None };
+    let proof = Proof::of(&user, flow.amr());
     signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
 
@@ -1508,7 +1527,7 @@ pub(crate) async fn app_end(
             web::redirect_with(end.back_to, &[("code", &code)])
         }
         None => {
-            let proof = Proof { user, way: end.way, attempt: None, rehash: None };
+            let proof = Proof::of(user, end.way);
             let mut session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
             if let Some(tokens) = end.provider_tokens {
                 with_provider_tokens(&mut session, tokens);

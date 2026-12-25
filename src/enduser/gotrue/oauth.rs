@@ -103,6 +103,9 @@ pub struct LinkOf {
     pub user: Uuid,
     #[serde(rename = "s")]
     pub session: Uuid,
+    /// The token that asked says `aal2`.
+    #[serde(rename = "l", default)]
+    pub aal2: bool,
 }
 
 impl AppFlow {
@@ -270,20 +273,22 @@ pub async fn link_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(ra
     let result = async {
         let (client, token) = super::bearer(&state, &ctx).await?;
         if ctx.preview().is_some() {
-            return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview"));
+            return Err(Error::not_in_preview());
         }
         if !client.row.manual_linking {
             return Err(Error::new(StatusCode::NOT_FOUND, "manual_linking_disabled", "Manual linking is disabled"));
         }
         let project = client.row.project_id;
         let mut conn = crate::enduser::connect(&state, ctx.tenant.workspace_id).await?;
-        match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
+        let session = (token.session_id, token.aal2);
+        match store::password_change_look(&mut conn, project, token.user_id, session, false).await? {
             Some(found) if found.banned => return Err(Error::banned_bearer()),
+            Some(found) if !found.may_change => return Err(Error::linking_needs_step()),
             Some(_) => {}
             None => return Err(Error::session_not_found()),
         }
         drop(conn);
-        let link = LinkOf { user: token.user_id, session: token.session_id };
+        let link = LinkOf { user: token.user_id, session: token.session_id, aal2: token.aal2 };
         flow_of(&ctx, &client, &pairs, Some(link))
     };
     match result.await {
@@ -434,6 +439,7 @@ fn denied_text(code: &str) -> &'static str {
         "identity_already_exists" => "Identity is already linked to another user",
         "email_exists" => "Email address already exists in the system",
         "session_not_found" => "The session that asked for the link has ended",
+        "insufficient_aal" => "The account has a second step, which the session has not passed",
         _ => "The sign-in was not allowed",
     }
 }

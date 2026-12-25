@@ -21,6 +21,7 @@ use oxarium_backend::enduser::keys::{KeyKind, Signer};
 use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
 use oxarium_backend::enduser::{connect, store, users};
 use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::totp;
 use oxarium_backend::wsdb::Conn;
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -4527,6 +4528,7 @@ fn following<'a>(presented: &'a store::Presented, hash: &'a str) -> store::NewRe
         scope: &g.scope,
         env: &g.env,
         confidential: presented.confidential,
+        step: None,
     }
 }
 
@@ -5677,6 +5679,99 @@ async fn link_identity_adds_a_way_in_to_the_asking_account_and_cannot_be_forced(
     assert!(site.account_identities(EMAIL).await.contains(&"github:903".to_owned()));
 }
 
+/// The access token of A's session of `access` after it added an authenticator and passed it.
+async fn with_a_second_step(site: &Site, access: &str) -> String {
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let post = async |path: &str, body: Value| -> Value {
+        let r = site.call(&api_host(&site.a), Method::POST, path, &headers, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        r.body
+    };
+    let added = post("/auth/v1/factors", json!({ "factor_type": "totp" })).await;
+    let factor = format!("/auth/v1/factors/{}", added["id"].as_str().unwrap());
+    let secret = totp::decode_secret(added["totp"]["secret"].as_str().unwrap()).unwrap();
+    let challenge = post(&format!("{factor}/challenge"), json!({})).await;
+    let code = totp::generate(secret, totp::now_unix()).unwrap();
+    let passed = post(&format!("{factor}/verify"), json!({ "challenge_id": challenge["id"], "code": code })).await;
+    passed["access_token"].as_str().unwrap().to_owned()
+}
+
+/// The level of an access token and its methods, the newest first.
+fn level(access: &str) -> Value {
+    let claims = claims_of(access);
+    let methods = claims["amr"].as_array().unwrap().iter().map(|method| method["method"].clone());
+    std::iter::once(claims["aal"].clone()).chain(methods).collect()
+}
+
+/// Once the account has a second step, only a session that passed it links a login. One that began before that ends
+/// wherever it is: at GitHub, at the page's button and at the exchange. The session of the exchange keeps the level.
+#[tokio::test]
+async fn a_login_is_linked_only_after_the_second_step() {
+    let (site, github) = github_site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "manual_linking": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let (api, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=s256");
+    let approved = async |access: &str, subject: u64, extra: &str| -> (String, String) {
+        let r = site.link_url(access, extra).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let (authorize, browser) = through_start(&site, r.body["url"].as_str().unwrap()).await;
+        (browser, github.approve(&authorize, subject, "octo@example.test", true))
+    };
+    let location = |r: &Answer| r.headers["location"].to_str().unwrap().to_owned();
+    let exchange = async |location: &str| -> Answer {
+        let to = url::Url::parse(location).unwrap();
+        let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+        let body = json!({ "auth_code": code, "code_verifier": VERIFIER });
+        site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(body)).await
+    };
+    let access = site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap().to_owned();
+    let at_github = approved(&access, 920, &pkce).await;
+    let (browser, answer) = approved(&access, 921, "").await;
+    let page = site.github_back(&browser, &answer).await;
+    let (csrf, link) = (field(&page.text, "csrf"), field(&page.text, "link"));
+    let form = [("csrf", csrf.as_str()), ("link", link.as_str()), ("answer", "yes")];
+    let (other, answer) = approved(&access, 922, &pkce).await;
+    let waiting = location(&site.github_back(&other, &answer).await);
+
+    let raised = with_a_second_step(&site, &access).await;
+    let refused = (StatusCode::FORBIDDEN, &json!("insufficient_aal"));
+    let r = site.link_url(&access, "").await;
+    assert_eq!((r.status, &r.body["code"]), refused, "the token of before: {}", r.text);
+    let r = exchange(&waiting).await;
+    assert_eq!((r.status, &r.body["code"]), refused, "{}", r.text);
+    for r in [
+        site.github_back(&at_github.0, &at_github.1).await,
+        site.form_post(&browser, "/signin/provider/link/app", &form).await,
+    ] {
+        let to = location(&r);
+        assert!(to.contains("error=access_denied&error_code=insufficient_aal"), "{to}");
+    }
+    assert!(site.account_identities(EMAIL).await.iter().all(|i| !i.starts_with("github:")));
+
+    let (browser, answer) = approved(&raised, 923, &pkce).await;
+    let r = exchange(&location(&site.github_back(&browser, &answer).await)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap();
+    assert_eq!(level(access), json!(["aal2", "totp", "oauth"]));
+    let r = site.refresh(&site.a, "", r.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(level(r.body["access_token"].as_str().unwrap()), json!(["aal2", "totp", "oauth"]));
+    // And only such a session removes it.
+    let linked = |i: &&Value| i["provider"] == "github";
+    let identity = r.body["user"]["identities"].as_array().unwrap().iter().find(linked).unwrap();
+    let path = format!("/auth/v1/user/identities/{}", identity["identity_id"].as_str().unwrap());
+    let weak = site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap().to_owned();
+    for (access, status) in [(weak.as_str(), StatusCode::FORBIDDEN), (access, StatusCode::OK)] {
+        let bearer = format!("Bearer {access}");
+        let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+        let r = site.call(&api, Method::DELETE, &path, &headers, None).await;
+        assert_eq!(r.status, status, "{}", r.text);
+    }
+    assert!(site.account_identities(EMAIL).await.iter().all(|i| !i.starts_with("github:")));
+}
+
 /// A link whose session ends, or whose account is banned, between the callback and the exchange links
 /// nothing.
 #[tokio::test]
@@ -6090,13 +6185,22 @@ async fn an_id_token_links_a_login_to_the_account_whose_token_asks() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["user"]["email"], EMAIL, "the account that asked, not the login's address");
     assert!(site.account_identities(EMAIL).await.contains(&"google:g-10".to_owned()));
-    let r = link(access, "", token_for("g-10", "d"), "d").await;
+    let r = link(access.clone(), "", token_for("g-10", "d"), "d").await;
     assert_eq!(
         (r.status, &r.body["code"]),
         (StatusCode::UNPROCESSABLE_ENTITY, &json!("identity_already_exists")),
         "{}",
         r.text
     );
+
+    // Once the account has a second step: only for a session that passed it, whose level the new one keeps.
+    let raised = with_a_second_step(&site, &access).await;
+    let r = link(access, "", token_for("g-11", "e"), "e").await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("insufficient_aal")), "{}", r.text);
+    let r = link(raised, "", token_for("g-11", "f"), "f").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(level(r.body["access_token"].as_str().unwrap()), json!(["aal2", "totp", "oauth"]));
+    assert!(site.account_identities(EMAIL).await.contains(&"google:g-11".to_owned()));
 }
 
 /// Every log line of this test binary from the first call on, at TRACE level.

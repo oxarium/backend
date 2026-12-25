@@ -190,6 +190,10 @@ pub async fn discovery(ctx: Ctx) -> Response {
 /// `aud` of the access tokens of a project's API host (GoTrue's).
 pub const API_AUDIENCE: &str = "authenticated";
 
+/// The `aal` claim of a chain that passed a second step, and of any other.
+pub const AAL2: &str = "aal2";
+pub const AAL1: &str = "aal1";
+
 /// Whether `scope` names `one`.
 fn has(scope: &str, one: &str) -> bool {
     scope.split(' ').any(|s| s == one)
@@ -232,6 +236,7 @@ struct IdClaims<'a> {
     iat: i64,
     exp: i64,
     auth_time: i64,
+    aal: &'static str,
     amr: Vec<&'a str>,
     sid: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,8 +306,8 @@ pub(crate) fn mint(
         jti: Uuid::now_v7(),
         attrs: has(scope, "attributes").then_some(&g.attrs.0),
         role: "authenticated",
-        aal: &g.way.aal,
-        amr: g.way.methods(),
+        aal: g.aal(),
+        amr: g.methods(),
         session_id: g.session_id,
         // The address and number only with the `email` scope (an OIDC client
         // may not have asked for it; a GoTrue client always has it).
@@ -327,7 +332,8 @@ pub(crate) fn mint(
         iat,
         exp,
         auth_time: g.way.auth_time.unix_timestamp(),
-        amr: g.way.amr().collect(),
+        aal: g.aal(),
+        amr: g.references(),
         sid: g.session_id,
         nonce,
         // The workspace's issuer and key are the same for a preview.
@@ -599,6 +605,7 @@ async fn issue(
                 scope: &granted.scope,
                 env: &granted.env,
                 confidential,
+                step: Some(&granted.step),
             },
         )
         .await?;
@@ -666,6 +673,7 @@ pub(crate) async fn refresh(
                 scope: &g.scope,
                 env: &g.env,
                 confidential: presented.confidential,
+                step: Some(&g.step),
             };
             // A refreshed ID token has no nonce (auth.md "Tokens").
             let answer = mint(&keys, ctx, g, None, Some(&new_token))?;
@@ -744,6 +752,9 @@ pub struct AccessToken {
     /// The `env` claim; empty when it has none, which counts as no
     /// production.
     pub env: String,
+    /// The `aal` claim says `aal2`. It is as old as the token: whether the
+    /// step still counts, the database knows.
+    pub aal2: bool,
 }
 
 impl crate::repo::enduser::OfEnvironment for AccessToken {
@@ -776,7 +787,8 @@ pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessTo
     }
     let (Ok(user_id), Ok(session_id)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return Ok(None) };
     let env = text("env").unwrap_or_default().to_owned();
-    Ok(Some(AccessToken { user_id, session_id, client_id: client_id.to_owned(), scope: scope.to_owned(), env }))
+    let aal2 = text("aal") == Some(AAL2);
+    Ok(Some(AccessToken { user_id, session_id, client_id: client_id.to_owned(), scope: scope.to_owned(), env, aal2 }))
 }
 
 /// `GET|POST /userinfo` with `Authorization: Bearer <access token>`: the

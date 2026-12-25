@@ -8,6 +8,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::enduser::factors::{Change, Kind};
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::pages::Lang;
 use crate::enduser::web::Ctx;
@@ -163,6 +164,132 @@ pub fn locked_out(state: &AppState, tenant: &Tenant, lang: Lang, to: &str) {
         ),
     };
     queue(state, tenant, to, subject, &[&body, &help], "locked_out");
+}
+
+/// What happened to the second step of an account of `app` (auth.md
+/// "Phase B: the second step"), to its address.
+pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str, change: Change) {
+    let device = |kind| match (lang, kind) {
+        (Lang::En, Kind::Passkey) => "A passkey",
+        (Lang::En, Kind::Phone) => "A phone number",
+        (Lang::En, _) => "An authenticator app",
+        (Lang::Id, Kind::Passkey) => "Passkey",
+        (Lang::Id, Kind::Phone) => "Nomor telepon",
+        (Lang::Id, _) => "Aplikasi autentikator",
+    };
+    let (subject, body) = match lang {
+        Lang::En => match change {
+            Change::Added(Kind::RecoveryCode) => (
+                format!("Recovery codes were made for your {app} account"),
+                "Each of them works once in place of a code from your authenticator app. Keep them where only you can \
+                 find them."
+                    .to_owned(),
+            ),
+            Change::Added(kind) => (
+                format!("{} was added to your {app} account", device(kind)),
+                "From now on it can confirm that it is you who signs in. Other sessions that had not confirmed that \
+                 were signed out."
+                    .to_owned(),
+            ),
+            Change::Removed { kind: Kind::RecoveryCode, .. } => (
+                format!("The recovery codes of your {app} account were deleted"),
+                "They no longer work. Without your authenticator app, only the app's support can help you sign in."
+                    .to_owned(),
+            ),
+            Change::Removed { kind, last: false } => (
+                format!("{} was removed from your {app} account", device(kind)),
+                "It no longer confirms that it is you who signs in. Your account still has another second step."
+                    .to_owned(),
+            ),
+            Change::Removed { kind, last: true } => (
+                format!("{} was removed from your {app} account", device(kind)),
+                "Your account has no second step any more: a password, a code by email or a connected login is \
+                 enough to sign in."
+                    .to_owned(),
+            ),
+            Change::NewCodes => (
+                format!("New recovery codes for your {app} account"),
+                "The older ones no longer work. Keep the new ones where only you can find them.".to_owned(),
+            ),
+            Change::CodeUsed { left } => (
+                format!("A recovery code was used for your {app} account"),
+                format!("One of your recovery codes just confirmed a sign-in. Codes left: {left}."),
+            ),
+        },
+        Lang::Id => match change {
+            Change::Added(Kind::RecoveryCode) => (
+                format!("Kode pemulihan dibuat untuk akun {app} Anda"),
+                "Setiap kode bisa dipakai sekali sebagai pengganti kode dari aplikasi autentikator Anda. Simpan di \
+                 tempat yang hanya Anda ketahui."
+                    .to_owned(),
+            ),
+            Change::Added(kind) => (
+                format!("{} ditambahkan ke akun {app} Anda", device(kind)),
+                "Mulai sekarang ini bisa memastikan bahwa Andalah yang masuk. Sesi lain yang belum memastikannya telah \
+                 dikeluarkan."
+                    .to_owned(),
+            ),
+            Change::Removed { kind: Kind::RecoveryCode, .. } => (
+                format!("Kode pemulihan akun {app} Anda dihapus"),
+                "Kode-kode itu tidak berlaku lagi. Tanpa aplikasi autentikator, hanya dukungan aplikasi tersebut yang \
+                 bisa membantu Anda masuk."
+                    .to_owned(),
+            ),
+            Change::Removed { kind, last: false } => (
+                format!("{} dihapus dari akun {app} Anda", device(kind)),
+                "Ini tidak lagi memastikan bahwa Andalah yang masuk. Akun Anda masih punya langkah kedua yang lain."
+                    .to_owned(),
+            ),
+            Change::Removed { kind, last: true } => (
+                format!("{} dihapus dari akun {app} Anda", device(kind)),
+                "Akun Anda tidak lagi punya langkah kedua: kata sandi, kode lewat email, atau login yang terhubung \
+                 sudah cukup untuk masuk."
+                    .to_owned(),
+            ),
+            Change::NewCodes => (
+                format!("Kode pemulihan baru untuk akun {app} Anda"),
+                "Kode yang lama tidak berlaku lagi. Simpan yang baru di tempat yang hanya Anda ketahui.".to_owned(),
+            ),
+            Change::CodeUsed { left } => (
+                format!("Kode pemulihan dipakai untuk akun {app} Anda"),
+                format!("Salah satu kode pemulihan Anda baru saja dipakai untuk masuk. Kode yang tersisa: {left}."),
+            ),
+        },
+    };
+    // Whoever added a device can keep the owner from setting a new password.
+    let theirs = matches!(change, Change::Added(kind) if kind != Kind::RecoveryCode);
+    let help = match (lang, theirs) {
+        (Lang::En, true) => {
+            "If you did not do this, somebody else can sign in to your account: contact the app's support now."
+        }
+        (Lang::En, false) => "If you did not do this, change your password and contact the app's support now.",
+        (Lang::Id, true) => {
+            "Jika bukan Anda, ada orang lain yang bisa masuk ke akun Anda: segera hubungi dukungan aplikasi tersebut."
+        }
+        (Lang::Id, false) => "Jika bukan Anda, segera ganti kata sandi Anda dan hubungi dukungan aplikasi tersebut.",
+    };
+    queue(state, tenant, to, subject, &[&body, help], "second_step");
+}
+
+/// The wrong codes that just locked an account's second step, at most once
+/// a day: whoever types them has got past everything else.
+pub fn codes_locked(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("Was this you? Wrong codes for your {app} account"),
+            "Someone signed in to your account and typed several wrong codes for its second step. No code of your \
+             authenticator app is taken for a while; your recovery codes still work.",
+            "If this was not you, nobody got past it, but they may know your password: change it as soon as you can.",
+        ),
+        Lang::Id => (
+            format!("Apakah ini Anda? Kode salah untuk akun {app} Anda"),
+            "Seseorang masuk ke akun Anda lalu beberapa kali memasukkan kode langkah kedua yang salah. Untuk sementara \
+             kode dari aplikasi autentikator Anda tidak diterima; kode pemulihan tetap bisa dipakai.",
+            "Jika bukan Anda, tidak ada yang berhasil melewatinya, tetapi orang itu mungkin tahu kata sandi Anda: \
+             ganti sesegera mungkin.",
+        ),
+    };
+    queue(state, tenant, to, subject, &[body, help], "codes_locked");
 }
 
 #[derive(Debug, Deserialize)]

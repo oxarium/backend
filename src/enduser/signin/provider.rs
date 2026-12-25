@@ -482,6 +482,7 @@ async fn app_link(
         project: client.row.project_id,
         user: link.user,
         session: link.session,
+        aal2: link.aal2,
         provider: &person.key,
         issuer: person.issuer.as_deref(),
         subject: &person.subject,
@@ -510,6 +511,7 @@ async fn app_link(
         }
         Ok(store::Linking::Taken) => return to_app(Failed::Denied("identity_already_exists")),
         Ok(store::Linking::AddressTaken) => return to_app(Failed::Denied("email_exists")),
+        Ok(store::Linking::NeedsStep) => return to_app(Failed::Denied("insufficient_aal")),
         Ok(store::Linking::Gone | store::Linking::Linked { .. }) => {
             return to_app(Failed::Denied("session_not_found"));
         }
@@ -638,6 +640,7 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         }
         Ok(store::Linking::Taken) => return end(Failed::Denied("identity_already_exists")),
         Ok(store::Linking::AddressTaken) => return end(Failed::Denied("email_exists")),
+        Ok(store::Linking::NeedsStep) => return end(Failed::Denied("insufficient_aal")),
         Ok(_) => return end(Failed::Denied("session_not_found")),
         Err(_) => return end(Failed::Unavailable),
     };

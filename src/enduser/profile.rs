@@ -54,6 +54,8 @@ crate::columns! {
         app_metadata: Json<Metadata> = "c.app_metadata",
         identities: Option<Json<Vec<Identity>>> = identities_of(project),
         address_change: Option<Json<(String, Moment)>> = address_change_of(project),
+        /// The factors of its second step, as its row keeps them for this object.
+        factors: Option<Json<Stored>> = "c.factors",
         made_by: Option<String> = "c.made_by",
         pub invited_at: Option<OffsetDateTime> = epoch("c.invited_at"),
         created_at: OffsetDateTime = epoch("c.granted_at"),
@@ -67,7 +69,6 @@ crate::columns! {
     pub struct WayIn() {
         amr: String = "array_to_string(s.amr, ',')",
         pub auth_time: OffsetDateTime = epoch("s.auth_time"),
-        pub aal: String = "s.aal",
         methods: Json<Vec<Kept>> = "s.methods",
     }
 }
@@ -207,6 +208,8 @@ pub struct User<'a> {
     app_metadata: Fields<'a>,
     user_metadata: Fields<'a>,
     identities: Option<Vec<UserIdentity<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    factors: Option<&'a Stored>,
     #[serde(with = "rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "rfc3339")]
@@ -278,10 +281,11 @@ impl Profile {
 
     /// GoTrue's user object, as the session that `way` opened sees it.
     pub fn user<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
-        User { identities: Some(self.identities()), ..self.listed(way) }
+        let factors = self.factors.as_ref().map(|Json(factors)| factors);
+        User { identities: Some(self.identities()), factors, ..self.listed(way) }
     }
 
-    /// The object in a list of users: `identities` is `null`, as GoTrue leaves them out there.
+    /// The object in a list of users: `identities` is `null` and `factors` missing, as GoTrue leaves them out there.
     pub fn listed<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
         let (new_email, email_change_sent_at) =
             self.address_change.as_ref().map(|Json((email, at))| (email.as_str(), at.0)).unzip();
@@ -303,6 +307,7 @@ impl Profile {
             app_metadata: self.app_metadata(way),
             user_metadata: self.user_metadata(),
             identities: None,
+            factors: None,
             created_at: self.created_at,
             updated_at: self.updated_at,
             banned_until: None,
@@ -427,6 +432,12 @@ pub struct Method<'a> {
     timestamp: i64,
 }
 
+impl<'a> Method<'a> {
+    pub fn new(method: &'a str, at: OffsetDateTime) -> Self {
+        Self { method, timestamp: at.unix_timestamp() }
+    }
+}
+
 impl WayIn {
     /// The methods as an ID token names them (RFC 8176): `pwd`, `otp`, `fed`.
     pub fn amr(&self) -> impl Iterator<Item = &str> {
@@ -500,6 +511,7 @@ mod tests {
             app_metadata: stored_as("{}"),
             identities: None,
             address_change: None,
+            factors: None,
             made_by: None,
             invited_at: None,
             created_at: at(0),
@@ -509,7 +521,7 @@ mod tests {
     }
 
     fn way(amr: &str, minute: i64) -> WayIn {
-        WayIn { amr: amr.to_owned(), auth_time: at(minute), aal: "aal1".to_owned(), methods: stored_as("[]") }
+        WayIn { amr: amr.to_owned(), auth_time: at(minute), methods: stored_as("[]") }
     }
 
     fn identities(rows: &[(&str, i64)]) -> Option<Json<Vec<Identity>>> {
@@ -681,6 +693,16 @@ mod tests {
         let user = Profile { address_change: Some(change), ..ana() }.user(None).value().unwrap();
         assert_eq!(user["new_email"], "new@example.test");
         assert_eq!(user["email_change_sent_at"], "2026-12-13T00:07:00.25Z");
+    }
+
+    #[test]
+    fn the_factors_show_at_the_user_and_not_in_a_list() {
+        let stored = r#"[{"id": "f", "status": "verified", "phone": null}]"#;
+        let ana = Profile { factors: Some(stored_as(stored)), ..ana() };
+        let user = ana.user(None).value().unwrap();
+        assert_eq!(user["factors"], json!([{ "id": "f", "status": "verified", "phone": null }]));
+        assert_eq!(ana.listed(None).value().unwrap().get("factors"), None);
+        assert_eq!(self::ana().user(None).value().unwrap().get("factors"), None, "no key without any");
     }
 
     #[test]

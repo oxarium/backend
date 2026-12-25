@@ -12,7 +12,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
-use crate::enduser::profile::{self, Metadata, Profile, WayIn, account_of};
+use crate::enduser::factors::Passed;
+use crate::enduser::profile::{self, Metadata, Method, Profile, WayIn, account_of};
+use crate::enduser::token::{AAL1, AAL2};
 use crate::enduser::users::ACCOUNT_ID;
 use crate::params;
 use crate::wsdb::{Conn, DbResult, Json, affected, epoch, first, rows, statement};
@@ -652,6 +654,8 @@ pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<(bo
 pub struct Opening<'a> {
     pub session: NewSession<'a>,
     pub refresh: NewRefresh<'a>,
+    /// The session whose second step it takes over (`linkIdentity`).
+    pub step_of: Option<Uuid>,
     /// A new hash of the checked password (made with older parameters).
     pub rehash: Option<&'a Rehash>,
     /// [`give_back_bans`] of the project, for an account made here.
@@ -680,6 +684,9 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
     if let Some((sql, params)) = &rehash {
         statements.push(statement(sql, params.clone()));
     }
+    if let Some(asked) = o.step_of {
+        statements.push(statement(&super::factors::STEP_TAKEN, params![r.id, asked]));
+    }
     statements.push(statement(&OPENING_ANSWER, params![r.id]));
     first(conn.run(&statements).await?.pop())
 }
@@ -692,7 +699,7 @@ static OPENING_CONSENT: LazyLock<String> =
     LazyLock::new(|| consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)", false));
 
 /// The answer of [`open_session`].
-static OPENING_ANSWER: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static OPENING_ANSWER: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {granted} FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id {account} WHERE t.id = $1",
@@ -1540,11 +1547,35 @@ crate::columns! {
         /// Whether the token's project bans the account now; `profile.status` is the person's own.
         pub project_banned: bool = "coalesce(c.banned_until > now(), false)",
         pub way: WayIn = WayIn::select(),
+        /// The second step of the chain, which decides the level of the tokens.
+        pub step: Passed = Passed::select(t),
         pub profile: Profile = Profile::select(&format!("{t}.project_id"), &format!("{t}.env = 'preview'")),
     }
 }
 
 impl Granted {
+    /// The `aal` claim.
+    pub fn aal(&self) -> &'static str {
+        if self.step.counts { AAL2 } else { AAL1 }
+    }
+
+    /// The `amr` claim of an access token: the second step first, then how the session was opened.
+    pub fn methods(&self) -> Vec<Method<'_>> {
+        let mut methods = self.way.methods();
+        if let (true, Some(method), Some(at)) = (self.step.counts, &self.step.method, self.step.at) {
+            methods.insert(0, Method::new(method, at));
+        }
+        methods
+    }
+
+    /// The `amr` claim of an ID token (RFC 8176): a second step adds `otp`, and `mfa` for the two together.
+    pub fn references(&self) -> Vec<&str> {
+        let opened: Vec<&str> = self.way.amr().collect();
+        let second = ["otp", "mfa"].into_iter().filter(|name| self.step.counts && !opened.contains(name));
+        let second: Vec<&str> = second.collect();
+        [opened, second].concat()
+    }
+
     /// GoTrue's user object, as this session sees it.
     pub fn user(&self) -> profile::User<'_> {
         self.profile.user(Some(&self.way))
@@ -1645,6 +1676,8 @@ pub struct NewRefresh<'a> {
     pub scope: &'a str,
     pub env: &'a str,
     pub confidential: bool,
+    /// The second step of the code or token that it comes from.
+    pub step: Option<&'a Passed>,
 }
 
 /// Days a refresh token lives (sliding: each rotation starts anew).
@@ -1665,7 +1698,10 @@ fn insert_refresh(r: &NewRefresh<'_>) -> (&'static str, Vec<Option<String>>) {
             r.project_id,
             r.scope,
             r.env,
-            r.confidential
+            r.confidential,
+            r.step.and_then(|step| step.factor),
+            r.step.and_then(|step| step.method.as_deref()),
+            r.step.and_then(|step| step.at)
         ],
     )
 }
@@ -1674,9 +1710,10 @@ static REFRESH_INSERT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
                                                   project_id, \
-                                                  scope, env, confidential, expires_at) \
+                                                  scope, env, confidential, step_factor, step_method, step_at, \
+                                                  expires_at) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), $4::uuid, $5::uuid, $6::text, $7::uuid, $8::text, $9::text, \
-                $10::boolean, now() + interval '{REFRESH_DAYS} days' \
+                $10::boolean, $11::uuid, $12::text, $13::timestamptz, now() + interval '{REFRESH_DAYS} days' \
           WHERE EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)"
     )
 });
@@ -1861,15 +1898,18 @@ pub struct PasswordChangeLook {
     /// Its address was confirmed (an anonymous account's was not).
     #[serde(default)]
     pub confirmed: bool,
+    /// The session may change how the account signs in: there is no second
+    /// step, or it passed it ([`super::factors::may_change`]).
+    pub may_change: bool,
 }
 
 /// Reads [`PasswordChangeLook`]; `None` when the session or the account
-/// is gone.
+/// is gone. `aal2`: the call's token says so.
 pub async fn password_change_look(
     conn: &mut Conn,
     project: Uuid,
     sub: Uuid,
-    session: Uuid,
+    (session, aal2): (Uuid, bool),
     preview: bool,
 ) -> DbResult<Option<PasswordChangeLook>> {
     let sql = format!(
@@ -1877,6 +1917,7 @@ pub async fn password_change_look(
                                    'recent', s.auth_time > now() - interval '10 minutes', \
                                    'confirmed', c.email_confirmed_at IS NOT NULL, \
                                    'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), \
+                                   'may_change', {may_change}, \
                                    'metadata', CASE WHEN $4::boolean THEN coalesce(c.preview_user_metadata, '{{}}') \
                                                     ELSE coalesce(c.user_metadata, '{{}}') END) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
@@ -1885,29 +1926,51 @@ pub async fn password_change_look(
           WHERE s.id = $3 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
         act = super::users::may_act(Some("$2")),
         consented = super::users::consented("c"),
+        may_change = super::factors::may_change("s", "c", "$5::boolean"),
     );
-    conn.query_opt(&sql, params![project, sub, session, preview]).await
+    conn.query_opt(&sql, params![project, sub, session, preview, aal2]).await
 }
 
 /// SQL that holds while the session `s` of the account `sub` of project
 /// `p` lasts, the account has not withdrawn, and, unless `read` is NULL,
 /// its metadata `column` is still `read` (all SQL expressions). Every write
 /// of a bearer call stands under it, after the session row was locked in
-/// the same transaction ([`update_account`]).
-pub fn session_guard(p: &str, sub: &str, s: &str, read: &str, column: &str) -> String {
+/// the same transaction ([`update_account`]). With `change`, how the account
+/// signs in changes, and the session may do that.
+pub fn session_guard(p: &str, sub: &str, s: &str, (read, column): (&str, &str), change: Changing) -> String {
     format!(
         "EXISTS (SELECT 1 FROM auth_private.sessions gs \
                    JOIN auth.consents gc ON gc.user_id = gs.user_id AND gc.project_id = {p} \
                                         AND coalesce(gc.subject, gc.user_id) = {sub} \
                   WHERE gs.id = {s} AND gs.expires_at > now() AND {consented} \
-                    AND ({read} IS NULL OR coalesce(gc.{column}, '{{}}'::jsonb) = {read}))",
+                    AND ({read} IS NULL OR coalesce(gc.{column}, '{{}}'::jsonb) = {read}) AND {may})",
         consented = super::users::consented("gc"),
+        may = change.sql("gs", "gc"),
     )
 }
 
-/// The lock that opens every write of a bearer call: the session row and
-/// the account's, `$1` project, `$2` sub, `$3` session, `$4` the metadata
-/// read (or NULL); answers whether the metadata `column` is still that.
+/// What a bearer call is about to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Changing {
+    /// Its data only.
+    Data,
+    /// How the account signs in, by a token that says `aal2` or does not.
+    WaysIn { aal2: bool },
+}
+
+impl Changing {
+    fn sql(self, s: &str, c: &str) -> String {
+        match self {
+            Self::Data => "true".to_owned(),
+            Self::WaysIn { aal2 } => super::factors::may_change(s, c, if aal2 { "true" } else { "false" }),
+        }
+    }
+}
+
+/// The lock that opens every write of a bearer call: the account's row and
+/// the session's, `$1` project, `$2` sub, `$3` session, `$4` the metadata
+/// read (or NULL); answers whether the metadata `column` is still that. The
+/// account first, as a second step locks them ([`super::factors`]).
 fn session_lock_sql(column: &str) -> String {
     format!(
         "SELECT jsonb_build_object('same', $4::jsonb IS NULL \
@@ -1915,9 +1978,28 @@ fn session_lock_sql(column: &str) -> String {
            FROM auth_private.sessions s \
            JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid \
           WHERE s.id = $3::uuid AND s.expires_at > now() AND {consented} \
-            FOR UPDATE OF s, c",
+            FOR UPDATE OF c, s",
         consented = super::users::consented("c"),
     )
+}
+
+/// Asks `guard` ([`session_guard`]) in a statement of its own, after the
+/// lock: a second step that was added while the lock was waited for counts.
+fn allowed_sql(guard: &str) -> String {
+    format!("SELECT to_jsonb({guard})")
+}
+
+fn is_allowed(result: Option<&crate::db::pgwire::StatementResult>) -> DbResult<bool> {
+    Ok(result.map(rows::<bool>).transpose()?.is_some_and(|answer| answer == [true]))
+}
+
+/// Why a bearer call wrote nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// The session is gone.
+    Gone,
+    /// The account has a second step that the session did not pass.
+    NeedsStep,
 }
 
 /// What `updateUser` writes ([`update_account`]).
@@ -1940,6 +2022,7 @@ pub struct AccountUpdate<'a> {
     /// The challenges of an address change asked in the same call: a new
     /// password ends every other waiting change, not these.
     pub keep: &'a [Uuid],
+    pub changing: Changing,
 }
 
 /// What [`update_account`] did.
@@ -1950,6 +2033,9 @@ pub enum Updated {
     Gone,
     /// The metadata changed since it was read: nothing was written.
     Changed,
+    /// The account has a second step now that the session did not pass:
+    /// nothing was written.
+    NeedsStep,
 }
 
 /// `updateUser` in one round trip and one transaction (auth.md
@@ -1967,7 +2053,7 @@ pub async fn update_account(
 ) -> DbResult<Updated> {
     let read = u.read.map(Value::to_string);
     let column = metadata_column(u.preview);
-    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "$4::jsonb", column);
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", ("$4::jsonb", column), u.changing);
     let lock = session_lock_sql(column);
     // The account's row as it is now: an account that joined its person
     // inside after the read has no holder any more.
@@ -1993,14 +2079,20 @@ pub async fn update_account(
           WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid AND {guard}"
     );
     let answer = gotrue_user_sql();
+    let allowed = allowed_sql(&guard);
+    let forgive = super::factors::forgive_account_sql("$1::uuid", "$2::uuid", &guard);
     // [`USER_HELD`], by the account.
     let held = format!("SELECT 1 FROM auth.users WHERE id = {row} FOR NO KEY UPDATE");
-    let mut statements = Vec::with_capacity(8);
+    let mut statements = Vec::with_capacity(10);
     if u.hash.is_some() {
         statements.push(statement(&held, params![u.project, u.sub]));
     }
     let lock_at = statements.len();
     statements.push(statement(&lock, params![u.project, u.sub, u.session, read]));
+    let gated = u.changing != Changing::Data;
+    if gated {
+        statements.push(statement(&allowed, params![u.project, u.sub, u.session, read]));
+    }
     let mut sign_out_at = None;
     if let Some(hash) = u.hash {
         statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
@@ -2010,6 +2102,7 @@ pub async fn update_account(
         let keep = format!("{{{}}}", u.keep.iter().map(Uuid::to_string).collect::<Vec<_>>().join(","));
         statements.push(statement(&waiting, params![u.project, u.sub, u.session, read, keep]));
         statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));
+        statements.push(statement(&forgive, params![u.project, u.sub, u.session, read]));
     }
     if let Some(new) = u.metadata {
         statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
@@ -2021,6 +2114,9 @@ pub async fn update_account(
     if same["same"] != Value::Bool(true) {
         return Ok(Updated::Changed);
     }
+    if gated && !is_allowed(results.get(lock_at + 1))? {
+        return Ok(Updated::NeedsStep);
+    }
     let ended = crate::enduser::ended::Ended::of(sign_out_at.and_then(|i| results.get(i)))?;
     Ok(first(results.pop())?.map_or(Updated::Gone, |user| Updated::Done(Box::new(user), ended)))
 }
@@ -2029,20 +2125,20 @@ pub async fn update_account(
 /// `email_change_new` to `new` and, when the account has a confirmed
 /// address, `email_change_current` to `current`; 24 h, each holding the
 /// other's id (`other` in `data`). A request replaces the account's waiting
-/// one. Written only while the caller's session lasts, as every bearer
-/// write ([`session_guard`]): `None` when it is gone. Else their ids, the
-/// new one's first.
+/// one. Written only while the caller's session lasts and may do it, as
+/// every bearer write ([`session_guard`]). Their ids, the new one's first.
 pub async fn request_email_change(
     conn: &mut Conn,
     project: Uuid,
     sub: Uuid,
-    session: Uuid,
+    (session, aal2): (Uuid, bool),
     current: Option<&str>,
     new: &str,
-) -> DbResult<Option<(Uuid, Option<Uuid>)>> {
+) -> DbResult<Result<(Uuid, Option<Uuid>), Blocked>> {
     let new_id = Uuid::now_v7();
     let current_id = current.map(|_| Uuid::now_v7());
-    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb", "user_metadata");
+    let read = ("NULL::jsonb", "user_metadata");
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", read, Changing::WaysIn { aal2 });
     // The account's row as it is now, by its id (`sub`).
     let row =
         format!("(SELECT c.user_id FROM auth.consents c WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid)");
@@ -2057,8 +2153,10 @@ pub async fn request_email_change(
                 now() + interval '24 hours' \
           WHERE {guard}"
     );
+    let allowed = allowed_sql(&guard);
     let mut statements = vec![
         statement(&lock, params![project, sub, session, None::<String>]),
+        statement(&allowed, params![project, sub, session]),
         statement(&delete, params![project, sub, session]),
         statement(&insert, params![project, sub, session, new_id, "email_change_new", new, current_id]),
     ];
@@ -2068,7 +2166,10 @@ pub async fn request_email_change(
     }
     let results = conn.run(&statements).await?;
     let held = results.first().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
-    Ok(held.then_some((new_id, current_id)))
+    if !held {
+        return Ok(Err(Blocked::Gone));
+    }
+    Ok(if is_allowed(results.get(1))? { Ok((new_id, current_id)) } else { Err(Blocked::NeedsStep) })
 }
 
 /// The halves of an address change of `generateLink` for the account of
@@ -2302,8 +2403,7 @@ pub enum Unlinked {
     Missing,
     /// It was the last way in.
     Last,
-    /// The session is gone.
-    Gone,
+    Blocked(Blocked),
 }
 
 /// `unlinkIdentity` in one round trip and one transaction: the session and
@@ -2311,14 +2411,22 @@ pub enum Unlinked {
 /// goes only while another way in stays (another identity, the address, or
 /// the account's password), counted after the lock, so two calls at once
 /// cannot remove the last two.
-pub async fn unlink_identity(conn: &mut Conn, project: Uuid, sub: Uuid, session: Uuid, id: Uuid) -> DbResult<Unlinked> {
+pub async fn unlink_identity(
+    conn: &mut Conn,
+    project: Uuid,
+    sub: Uuid,
+    (session, aal2): (Uuid, bool),
+    id: Uuid,
+) -> DbResult<Unlinked> {
     #[derive(Deserialize)]
     struct Done {
         found: bool,
         removed: bool,
     }
     let lock = session_lock_sql("user_metadata");
-    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb", "user_metadata");
+    let read = ("NULL::jsonb", "user_metadata");
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", read, Changing::WaysIn { aal2 });
+    let allowed = allowed_sql(&guard);
     let delete = format!(
         "WITH target AS ( \
                 SELECT i.id, i.user_id FROM auth.identities i \
@@ -2342,14 +2450,18 @@ pub async fn unlink_identity(conn: &mut Conn, project: Uuid, sub: Uuid, session:
     let results = conn
         .run(&[
             statement(&lock, params![project, sub, session, None::<String>]),
+            statement(&allowed, params![project, sub, session]),
             statement(&delete, params![project, sub, session, id]),
         ])
         .await?;
     let held = results.first().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
     if !held {
-        return Ok(Unlinked::Gone);
+        return Ok(Unlinked::Blocked(Blocked::Gone));
     }
-    let done = results.get(1).map(rows::<Done>).transpose()?.and_then(|r| r.into_iter().next());
+    if !is_allowed(results.get(1))? {
+        return Ok(Unlinked::Blocked(Blocked::NeedsStep));
+    }
+    let done = results.get(2).map(rows::<Done>).transpose()?.and_then(|r| r.into_iter().next());
     Ok(match done {
         Some(Done { removed: true, .. }) => Unlinked::Removed,
         Some(Done { found: true, .. }) => Unlinked::Last,
@@ -2572,7 +2684,7 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         "at",
         &format!(
             "< now() - interval '{window} minutes' \
-               AND (kind NOT IN ('lockout_notice', 'mfa_user') OR at < now() - interval '1 day')"
+               AND (kind NOT IN ('lockout_notice', 'mfa_user', 'mfa_mail') OR at < now() - interval '1 day')"
         ),
     );
     conn.run(&[
@@ -2599,6 +2711,8 @@ pub struct LinkIdentity<'a> {
     /// The account's id (`sub`: its own subject, else its user's id).
     pub user: Uuid,
     pub session: Uuid,
+    /// The token that asked says so.
+    pub aal2: bool,
     pub provider: &'a str,
     pub issuer: Option<&'a str>,
     pub subject: &'a str,
@@ -2626,6 +2740,8 @@ pub enum Linking {
     Gone,
     /// The address an anonymous account would take has an account here.
     AddressTaken,
+    /// The account has a second step that the session did not pass.
+    NeedsStep,
 }
 
 /// Looks at, and with `write` writes, the identity of `l` for its account,
@@ -2644,6 +2760,7 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
     #[derive(Deserialize)]
     struct Found {
         ok: bool,
+        may: bool,
         taken: bool,
         address_taken: bool,
         user: Option<User>,
@@ -2663,7 +2780,8 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
     // One statement: what it reads, the insert, its event (each account
     // keeps its newest 100, as `add_event`), and the answer.
     let sql = format!(
-        "WITH ok AS (SELECT c.user_id, coalesce(c.email, '') AS email, c.is_anonymous FROM auth.consents c \
+        "WITH ok AS (SELECT c.user_id, coalesce(c.email, '') AS email, c.is_anonymous, {may} AS may \
+                       FROM auth.consents c \
                        JOIN auth_private.sessions s ON s.user_id = c.user_id \
                        JOIN auth.users u ON u.id = c.user_id \
                       WHERE c.project_id = $5 AND {ACCOUNT_ID} = $7 AND c.withdrawn_at IS NULL \
@@ -2687,7 +2805,7 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
               ins AS (INSERT INTO auth.identities (user_id, provider, issuer, subject, email, project_id, set_by, \
                                                    last_sign_in_at) \
                       SELECT ok.user_id, $1, $2, $3, $4, $5::uuid, 'user', now() FROM ok \
-                       WHERE $8::boolean AND NOT EXISTS (SELECT 1 FROM taken) \
+                       WHERE $8::boolean AND ok.may AND NOT EXISTS (SELECT 1 FROM taken) \
                          AND NOT EXISTS (SELECT 1 FROM address_taken) \
                          AND ($9::text IS NULL OR ok.is_anonymous) \
                       ON CONFLICT DO NOTHING RETURNING user_id), \
@@ -2708,19 +2826,29 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
                          AND e.id IN (SELECT x.id FROM auth_private.account_events x \
                                        WHERE x.project_id = a.project_id AND x.user_id = a.user_id \
                                        ORDER BY x.at DESC OFFSET 99)) \
-         SELECT jsonb_build_object('ok', EXISTS (SELECT 1 FROM ok), 'taken', EXISTS (SELECT 1 FROM taken), \
+         SELECT jsonb_build_object('ok', EXISTS (SELECT 1 FROM ok), 'may', EXISTS (SELECT 1 FROM ok WHERE may), \
+                'taken', EXISTS (SELECT 1 FROM taken), \
                 'address_taken', EXISTS (SELECT 1 FROM address_taken), 'told', EXISTS (SELECT 1 FROM told), \
                 'email', (SELECT email FROM ok LIMIT 1), 'anonymous', (SELECT is_anonymous FROM ok LIMIT 1), \
                 'user', (SELECT {user} FROM ins JOIN auth.users u ON u.id = ins.user_id LIMIT 1))",
         user = user_json_in("$5::uuid"),
+        may = super::factors::may_change("s", "c", "$11::boolean"),
     );
-    let values =
-        params![l.provider, l.issuer, l.subject, l.email, l.project, l.session, l.user, write, l.address, l.owned];
-    let found: Option<Found> = conn.query_opt(&sql, values).await?;
+    let values = params![
+        l.provider, l.issuer, l.subject, l.email, l.project, l.session, l.user, write, l.address, l.owned, l.aal2
+    ];
+    // Held while it is written, so that a second step that is being added
+    // comes before it or after it.
+    let lock = format!(
+        "SELECT 1 FROM auth.consents c WHERE $3::boolean AND c.project_id = $1 AND {ACCOUNT_ID} = $2 FOR NO KEY UPDATE"
+    );
+    let results = conn.run(&[statement(&lock, params![l.project, l.user, write]), statement(&sql, values)]).await?;
+    let found = results.get(1).map(rows::<Found>).transpose()?.and_then(|rows| rows.into_iter().next());
     let Some(found) = found else { return Ok(Linking::Gone) };
     Ok(match found.user {
         Some(user) => Linking::Linked { user, tell: !found.told },
         None if !found.ok => Linking::Gone,
+        None if !found.may => Linking::NeedsStep,
         None if found.taken => Linking::Taken,
         None if write && found.address_taken => Linking::AddressTaken,
         None => Linking::Free {
@@ -2770,7 +2898,7 @@ pub async fn wait_link(
 ) -> DbResult<()> {
     let data = serde_json::json!({
         "session": l.session, "provider": l.provider, "issuer": l.issuer, "subject": l.subject, "email": l.email,
-        "address": l.address, "owned": l.owned, "user_id": l.user,
+        "address": l.address, "owned": l.owned, "user_id": l.user, "aal2": l.aal2,
     });
     let sql = format!(
         "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, code_hash, pkce_challenge, data, \
@@ -2796,6 +2924,8 @@ pub struct WaitingLink {
     pub address: Option<String>,
     #[serde(default)]
     pub owned: bool,
+    #[serde(default)]
+    pub aal2: bool,
 }
 
 impl WaitingLink {
@@ -2804,6 +2934,7 @@ impl WaitingLink {
             project,
             user: self.user_id,
             session: self.session,
+            aal2: self.aal2,
             provider: &self.provider,
             issuer: self.issuer.as_deref(),
             subject: &self.subject,
