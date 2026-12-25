@@ -623,21 +623,19 @@ impl<C: Connect> Service<C> {
         };
 
         let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
-        let claims = match &caller {
-            Caller::User { claims } => claims.clone(),
-            Caller::Anon => json!({ "role": "anon" }),
-            Caller::Service => json!({ "role": "service_role" }),
+        let role_name = caller.role();
+        let (claims_text, sub) = match caller {
+            Caller::User { claims } => (claims.json, claims.sub.unwrap_or_default()),
+            Caller::Anon => (r#"{"role":"anon"}"#.to_owned(), String::new()),
+            Caller::Service => (r#"{"role":"service_role"}"#.to_owned(), String::new()),
         };
-        let claims_text = claims.to_string();
-        let sub = claims.get("sub").and_then(Value::as_str).unwrap_or("");
         let headers_text = request_headers(headers);
         let cookies_text = request_cookies(headers);
         let search_path = search_path(&schema);
         // A call runs read-only unless it is a POST of a volatile function.
         let read_only = called.map_or(!writes, |(_, volatile)| !(writes && volatile));
         let write = called.map_or(writes, |(_, volatile)| writes && volatile);
-        let role_name = caller.role();
-        let (sub, method_name, path) = (sub.to_owned(), method.as_str().to_owned(), path.to_owned());
+        let (method_name, path) = (method.as_str().to_owned(), path.to_owned());
         let started = Instant::now();
         let (queue, deadline) = (started + QUEUE_WAIT, started + Duration::from_millis(timeout_ms) + CANCEL_AFTER);
         let pool = if role == Role::Service { db.service.clone() } else { db.user.clone() };

@@ -12,8 +12,8 @@
 
 use data_encoding::HEXLOWER;
 use ring::digest::{SHA256, digest};
-use serde_json::Value;
 
+use crate::jws::Claims;
 use crate::snapshot::Served;
 
 /// The audience of a project's access tokens.
@@ -26,7 +26,7 @@ pub enum Caller {
     Anon,
     /// A signed-in user (also an anonymous one): the verified claims.
     User {
-        claims: Value,
+        claims: Claims,
     },
     Service,
 }
@@ -91,7 +91,7 @@ pub fn resolve(
     presented: &Presented<'_>,
     now: i64,
     now_rfc3339: &str,
-    revoked: impl FnOnce(&Value) -> bool,
+    revoked: impl FnOnce(&Claims) -> bool,
 ) -> Result<Caller, Refused> {
     let token = match presented.authorization {
         Some(a) => Some(bearer(a).ok_or(Refused::Unauthorized)?),
@@ -133,7 +133,7 @@ mod tests {
 
     use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
     use ring::digest::{SHA256, digest};
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::{Caller, Presented, Refused, resolve};
     use crate::snapshot::{Database, Jwk, SecretKey, Served, Settings};
@@ -172,7 +172,7 @@ mod tests {
 
     fn call(s: &Served, apikey: Option<&str>, auth: Option<&str>, browser: bool) -> Result<Caller, Refused> {
         let p = Presented { apikey, authorization: auth, from_browser: browser };
-        resolve(s, &p, NOW, NOW_TEXT, |claims| claims.get("session_id").and_then(Value::as_str) == Some("ended"))
+        resolve(s, &p, NOW, NOW_TEXT, |claims| claims.session_id.as_deref() == Some("ended"))
     }
 
     #[test]
