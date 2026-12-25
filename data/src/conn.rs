@@ -88,6 +88,8 @@ pub struct Outcome {
     pub schema_changed: bool,
     /// The planned statement's `Parse` completed (it was sent and is prepared now).
     pub parsed: bool,
+    /// Its `Bind` completed: an error that came after it is the statement's own.
+    pub bound: bool,
     /// The `Close` sent in front of it completed.
     pub closed: bool,
     /// What the rows hold in the budget of bytes (when they were charged).
@@ -316,6 +318,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             clean: false,
             schema_changed: false,
             parsed: false,
+            bound: false,
             closed: false,
             charge: Charge::default(),
             dropped: None,
@@ -372,6 +375,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             self.own.prepared = true;
         }
         out.parsed = statement.prepare && x.parsed > settings_parse;
+        out.bound = x.bound;
         out.closed = x.closed;
         Ok(out)
     }

@@ -6,9 +6,9 @@
 //! - **The connection broke after the request was sent:** a read is sent once more on another
 //!   connection; a write may have committed, so it is not ([`Failure::Lost`]), and the answer is a
 //!   `503` that says so and does not ask for the same again.
-//! - **A prepared statement went bad** (`0A000` after DDL, `26000` after a function ran `DEALLOCATE
-//!   ALL`): nothing committed. The connection's statements are dropped on both sides and the
-//!   request is sent once more on it.
+//! - **A prepared statement went bad:** nothing committed, and the request is sent once more. After DDL
+//!   (`0A000`) the connection's statements are dropped on both sides and it goes on. One whose statement is
+//!   gone (`26000`: some function's SQL dropped it) is closed and the request takes another.
 //! - **The deadline:** the query is cancelled from outside (a function can raise its own
 //!   `statement_timeout`), and the connection is closed, never handed on after a cancel. What it
 //!   answers within [`CANCEL_GRACE`] counts: a commit that has begun is not cancelled. A write
@@ -32,6 +32,8 @@ use crate::statements::goes_bad;
 pub const CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// `query_canceled`
 const CANCELLED: &str = "57014";
+/// `invalid_sql_statement_name`: a prepared statement is gone.
+const GONE: &str = "26000";
 
 /// Asks for a running query to be cancelled: the connection's key (`BackendKeyData`), sent to where
 /// the connection goes.
@@ -100,13 +102,15 @@ pub async fn run_for<D: Dial, C: Cancel>(
         let sent = exchange(&mut lease, cancel, req, rows).await;
         match sent {
             Ok((outcome, close_skipped)) => {
-                let bad = !resent_bad && outcome.answered.as_ref().err().is_some_and(|e| goes_bad(&e.code));
-                let mut keep = outcome.clean;
+                // Later than this the same codes are the statement's own errors.
+                let code = outcome.answered.as_ref().err().filter(|_| !outcome.bound).map(|e| &*e.code);
+                let bad = !resent_bad && code.is_some_and(goes_bad);
+                let mut keep = outcome.clean && code != Some(GONE);
                 if keep && (bad || close_skipped) {
                     keep = resync(&mut lease).await;
                 }
                 if bad {
-                    // Nothing committed: once more, on this connection or a new one.
+                    // Nothing committed: once more, on this connection or another.
                     resent_bad = true;
                     if !keep {
                         drop(lease);
@@ -132,8 +136,8 @@ pub async fn run_for<D: Dial, C: Cancel>(
     }
 }
 
-/// Drops every statement of the connection on both sides, the settings' one too (a `DEALLOCATE
-/// ALL` in a function took it); `false` if the connection cannot serve on.
+/// Drops every statement of the connection on both sides, its own too; `false` if the connection cannot
+/// serve on.
 async fn resync<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(lease: &mut Lease<S>) -> bool {
     match lease.pooled.conn.query_value("DEALLOCATE ALL").await {
         Ok(Ok(_)) => {

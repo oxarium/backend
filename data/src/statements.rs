@@ -8,10 +8,9 @@
 //! A text longer than [`KEPT_MAX`] is the unnamed statement, parsed each time: Postgres drops it with the
 //! query that clears the session, where a prepared one would keep its text and plan there too.
 //!
-//! A prepared statement can go bad: after DDL Postgres answers `0A000` ("cached plan must not change
-//! result type"), and after a function ran `DEALLOCATE ALL`, `26000`. Then every statement of the
-//! connection is forgotten ([`Prepared::forget`]) and the request is sent once more: nothing was
-//! committed, so that is safe for writes too ([`goes_bad`]).
+//! A prepared statement can go bad ([`goes_bad`]): after DDL Postgres answers `0A000` ("cached plan must
+//! not change result type"), and `26000` when it is gone. Nothing was committed then, so the request is sent
+//! once more, a write too ([`crate::run`]).
 
 use std::collections::HashMap;
 
