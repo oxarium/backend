@@ -74,11 +74,22 @@ pub enum Failure {
 
 /// Runs a request. The pool's place is held until it returns.
 pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'_>) -> Result<Ran, Failure> {
+    run_for(pool, cancel, req, std::future::pending()).await
+}
+
+/// The same for somebody who may leave ([`Pool::get_for`]): a request that still waits for its
+/// connection then is given up, one that has it runs to its end.
+pub async fn run_for<D: Dial, C: Cancel>(
+    pool: &Pool<D>,
+    cancel: &C,
+    req: &Request<'_>,
+    left: impl Future<Output = ()>,
+) -> Result<Ran, Failure> {
     let mut resent_read = false;
     let mut resent_bad = false;
     let mut version = None;
     // Waiting for a place is bounded by the queue; a second try only by the deadline.
-    let mut lease = get(pool, req.queue.min(req.deadline)).await?;
+    let mut lease = get(pool, req.queue.min(req.deadline), left).await?;
     // The rows wait for room as long as the queue left of it.
     let left = req.queue.saturating_duration_since(Instant::now());
     let rows = req.rows.map(|room| Room { wait: room.wait.min(left), ..room });
@@ -99,7 +110,7 @@ pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'
                     resent_bad = true;
                     if !keep {
                         drop(lease);
-                        lease = get(pool, req.deadline).await?;
+                        lease = get(pool, req.deadline, std::future::pending()).await?;
                     }
                     continue;
                 }
@@ -115,7 +126,7 @@ pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'
                     return Err(Failure::Lost(e));
                 }
                 resent_read = true;
-                lease = get(pool, req.deadline).await?;
+                lease = get(pool, req.deadline, std::future::pending()).await?;
             }
         }
     }
@@ -134,8 +145,12 @@ async fn resync<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(lease: 
     }
 }
 
-async fn get<D: Dial>(pool: &Pool<D>, deadline: Instant) -> Result<Lease<D::Stream>, Failure> {
-    match tokio::time::timeout_at(deadline, pool.get()).await {
+async fn get<D: Dial>(
+    pool: &Pool<D>,
+    deadline: Instant,
+    left: impl Future<Output = ()>,
+) -> Result<Lease<D::Stream>, Failure> {
+    match tokio::time::timeout_at(deadline, pool.get_for(left)).await {
         Ok(Ok(lease)) => Ok(lease),
         Ok(Err(e)) => Err(Failure::Unavailable(e)),
         Err(_) => Err(Failure::Unavailable(ConnError::Timeout)),

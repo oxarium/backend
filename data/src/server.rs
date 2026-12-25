@@ -33,7 +33,7 @@ use crate::pool::{Dial, Pool, Room};
 use crate::prefer::Preferences;
 use crate::report::Report;
 use crate::revocations::Revocations;
-use crate::run::{Cancel, Failure, Request as RunRequest, run};
+use crate::run::{Cancel, Failure, Request as RunRequest, run_for};
 use crate::schema::Schema;
 use crate::snapshot::{Routes, Served};
 use crate::token::{Caller, Presented, Refused, resolve};
@@ -679,6 +679,8 @@ impl<C: Connect> Service<C> {
         // goes away meanwhile (hyper then drops this future): it goes back to the pool clean instead
         // of being closed mid-exchange, and a write that was sent runs to its end. The deadline still
         // bounds it. The task has the request's place and charges, so what it holds counts until it ends.
+        // While it still waits for a connection it ends with this future: `_here` goes with it.
+        let (_here, left) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _charge = charge;
             let settings = crate::pipeline::Settings {
@@ -712,7 +714,8 @@ impl<C: Connect> Service<C> {
                     max: ANSWER_MAX,
                 }),
             };
-            let ran = run(&pool, &*cancel, &request).await;
+            let left = async { _ = left.await };
+            let ran = run_for(&pool, &*cancel, &request, left).await;
             if let Ok(ran) = &ran
                 && (ran.version.as_ref().is_some_and(|v| cache_version.as_ref() != Some(v))
                     || ran.outcome.schema_changed)

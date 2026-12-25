@@ -320,6 +320,33 @@ async fn what_a_request_holds_is_charged_until_it_is_let_go() {
     assert_eq!(service.bytes_free(), BYTES, "all of it is given back");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_leaves_while_waiting_for_a_connection_is_given_up() {
+    let sql = "CREATE TABLE notes (n int); \
+        CREATE FUNCTION nap() RETURNS int LANGUAGE sql AS $$SELECT 1 FROM pg_sleep(1.5)$$; \
+        CREATE FUNCTION note() RETURNS int LANGUAGE sql SECURITY DEFINER AS \
+          $$INSERT INTO cpl_gone.notes VALUES (1) RETURNING 1$$; \
+        GRANT EXECUTE ON FUNCTION nap(), note() TO anon";
+    let Some((mut admin, service)) = project("cpl_gone", sql, 1).await else { return };
+    let call = |uri: &'static str| {
+        let service = service.clone();
+        tokio::spawn(async move { ask(&service, "a", "POST", uri, &[], "{}").await.0 })
+    };
+    // One has the only connection, and as many wait as a project may have at a time.
+    let naps = call("/rest/v1/rpc/nap");
+    sleep(Duration::from_millis(100)).await;
+    let waiting: Vec<_> = (1..640).map(|_| call("/rest/v1/rpc/note")).collect();
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(call("/rest/v1/rpc/note").await.unwrap(), 503, "no place for one more");
+    // They leave: their places are free at once, and what they asked for is not done.
+    waiting.iter().for_each(tokio::task::JoinHandle::abort);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(call("/rest/v1/rpc/note").await.unwrap(), 200, "the next one waits and is answered");
+    assert_eq!(naps.await.unwrap(), 200);
+    let notes = admin.query_value("SELECT count(*) FROM cpl_gone.notes").await.unwrap().unwrap().unwrap();
+    assert_eq!(&notes[..], b"1");
+}
+
 #[tokio::test]
 async fn nothing_of_a_call_is_left_for_the_next() {
     // Both run as an owner who may do more than the API's roles.

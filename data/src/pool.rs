@@ -208,6 +208,13 @@ impl<D: Dial> Pool<D> {
     /// A connection: an idle one that passes the look, else a new one while there is a place, else
     /// it waits for one to come back or a place to free up.
     pub async fn get(&self) -> Result<Lease<D::Stream>, ConnError> {
+        self.get_for(std::future::pending()).await
+    }
+
+    /// The same for somebody who may leave: `left` ends then, and whoever still waits is given up. A
+    /// connection that is being opened is opened all the same: leaving makes no work for the database.
+    pub async fn get_for(&self, left: impl Future<Output = ()>) -> Result<Lease<D::Stream>, ConnError> {
+        let mut left = std::pin::pin!(left);
         let mut waited = false;
         'look: loop {
             // An idle connection, if nobody waits ahead.
@@ -259,6 +266,14 @@ impl<D: Dial> Pool<D> {
                         continue 'look;
                     }
                     place = self.place() => break place,
+                    () = &mut left => {
+                        // A connection handed over meanwhile is for the next.
+                        rx.close();
+                        if let Ok(idle) = rx.try_recv() {
+                            self.shelve(idle);
+                        }
+                        return Err(ConnError::Timeout);
+                    }
                     // The other login's connections may go idle meanwhile: look again, still queued.
                     () = tokio::time::sleep(ROOM_AGAIN), if self.room.get().is_some() => {
                         if let Some(place) = self.try_place()? {
@@ -310,8 +325,13 @@ impl<D: Dial> Pool<D> {
     pub fn put(&self, lease: Lease<D::Stream>) {
         let Lease { mut pooled, place, .. } = lease;
         pooled.idle_since = Instant::now();
+        self.shelve(Idle { pooled, place });
+    }
+
+    /// To the request that has waited longest, else among the idle ones.
+    fn shelve(&self, idle: Idle<D::Stream>) {
         let mut shelf = lock(&self.shelf);
-        if let Some(idle) = shelf.hand(Idle { pooled, place }) {
+        if let Some(idle) = shelf.hand(idle) {
             shelf.idle.push(idle);
         }
     }
