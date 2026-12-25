@@ -240,7 +240,7 @@ async fn reads_nothing(addr: SocketAddr, who: &'static str, quiet: Duration) -> 
         Ok(Ok(_)) => status_of(&head),
         _ => 0,
     };
-    let mut sink = vec![0u8; 64 << 10];
+    let mut sink = [0u8; 2048];
     let closed = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             match s.read(&mut sink).await {

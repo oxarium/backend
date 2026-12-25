@@ -409,15 +409,21 @@ pub struct Charged {
     rest: Payload,
     charge: Charge,
     ledger: Option<Arc<Ledger>>,
+    /// Its request's place, let go with the last part.
+    place: Option<OwnedSemaphorePermit>,
 }
 
 impl Charged {
     pub fn new(body: Payload, charge: Charge, ledger: Option<Arc<Ledger>>) -> Self {
-        Self { rest: body, charge, ledger }
+        Self { rest: body, charge, ledger, place: None }
     }
 
     pub fn plain(body: Payload) -> Self {
-        Self { rest: body, charge: Charge::default(), ledger: None }
+        Self { rest: body, charge: Charge::default(), ledger: None, place: None }
+    }
+
+    pub fn keep(&mut self, place: Option<OwnedSemaphorePermit>) {
+        self.place = place;
     }
 }
 

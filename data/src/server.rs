@@ -50,6 +50,9 @@ const BODY_WITHIN: Duration = Duration::from_secs(10);
 /// Rows that find no room are given up this long before the statement's time is over: the rest of
 /// them is still read, and the answer is `503` and not a timeout.
 const ROOM_BEFORE_DEADLINE: Duration = Duration::from_millis(300);
+/// Requests of one project at a time, waiting for a connection or for their client included: of the
+/// 1,024 connections of the process some are left for the others, however many one project opens.
+const PLACES: usize = 640;
 /// How long the rest of a refused body is read and dropped, so that the answer arrives.
 const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 /// A database found not set up for the API is looked at again after this long.
@@ -87,6 +90,8 @@ pub trait Connect: Send + Sync + 'static {
 struct Db<D: Dial> {
     /// The project's share of the budget of bytes.
     bytes: Arc<tokio::sync::Semaphore>,
+    /// Its requests under way ([`PLACES`]).
+    places: Arc<tokio::sync::Semaphore>,
     /// `pool_data`: the cap of both pools together.
     size: usize,
     user: Arc<Pool<D>>,
@@ -118,6 +123,8 @@ pub struct Service<C: Connect> {
 struct Kept {
     /// The database it was for (counted in the report).
     db_ref: Option<String>,
+    /// Its place among its project's requests, until the answer is taken.
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Its project's share of the budget of bytes.
     project: Option<Arc<tokio::sync::Semaphore>>,
     /// What its rows hold in the budget.
@@ -231,6 +238,7 @@ impl<C: Connect> Service<C> {
                 service.give_room(Arc::downgrade(&u));
                 Arc::new(Db {
                     bytes: self.budget.project(),
+                    places: Arc::new(tokio::sync::Semaphore::new(PLACES)),
                     size,
                     user,
                     service,
@@ -309,6 +317,7 @@ impl<C: Connect> Service<C> {
         let answer =
             self.answer(&parts.method, &parts.uri, &parts.headers, written, &mut kept).await.unwrap_or_else(|a| a);
         let mut sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
+        sent.body_mut().keep(kept.place);
         if cors && !kept.secret_from_browser {
             allow_any_origin(sent.headers_mut());
         }
@@ -414,6 +423,7 @@ impl<C: Connect> Service<C> {
             None => exposed.first().cloned().ok_or_else(not_found)?,
         };
         let db = self.db(&served.db.db_ref, served.db.pool_data);
+        kept.place = Some(db.places.clone().try_acquire_owned().map_err(|_| busy())?);
         kept.project = Some(db.bytes.clone());
         let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
         let (schema_cache, own_timeout, default_timeout) = match role {
