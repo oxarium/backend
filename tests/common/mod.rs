@@ -499,6 +499,11 @@ pub struct User {
     pub workspace_id: Uuid,
 }
 
+/// A body of which nothing ever arrives.
+pub fn never_comes() -> Body {
+    Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>())
+}
+
 pub fn build(method: Method, path: &str, auth: &Auth, body: Option<Value>) -> Request<Body> {
     let unsafe_method = !matches!(method, Method::GET | Method::HEAD);
     let mut req = Request::builder().method(method).uri(path);
