@@ -18,6 +18,9 @@
 //! then a CRC of the list. A read goes through the parts and checks each against its own SHA-256.
 //! Overwriting or deleting such a key removes the key first, then the folder; a folder whose key
 //! does not name it is swept after a day.
+//!
+//! The store knows the bytes it holds ([`Store::used`]): counted once ([`Store::count`]), then kept
+//! with every file that comes or goes.
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
@@ -25,7 +28,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -41,6 +44,9 @@ use super::xml::CompletePart;
 /// The bytes before an object's own.
 pub const HEADER: usize = 256;
 const MAGIC: &[u8; 8] = b"OXOBJ\x01\n\0";
+/// What a file takes on disk is counted in blocks of this size (`st_blocks` is not used: some file
+/// systems fill it in seconds after the sync).
+const BLOCK: u64 = 4096;
 /// The smallest part of a multipart upload but the last (S3's rule).
 pub const PART_MIN: u64 = 5 << 20;
 /// What a directory for a key's part is named after: never in a key.
@@ -214,6 +220,10 @@ static HEADER_CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
 
 fn crc32(data: &[u8]) -> u32 {
     HEADER_CRC.checksum(data)
+}
+
+fn signed(bytes: u64) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
 /// A file's modification time in Unix seconds (`st_mtime` is `i64` on 64-bit, narrower elsewhere).
@@ -462,6 +472,8 @@ pub struct Store {
     buckets: Vec<String>,
     part_min: u64,
     damaged: AtomicU64,
+    /// Below 0 only while the first count is not done: what goes was not counted yet.
+    used: AtomicI64,
 }
 
 impl Store {
@@ -481,7 +493,30 @@ impl Store {
             buckets: buckets.iter().map(|b| (*b).to_owned()).collect(),
             part_min: PART_MIN,
             damaged: AtomicU64::new(0),
+            used: AtomicI64::new(0),
         })
+    }
+
+    /// The bytes of disk that objects, parts and open uploads take, in whole blocks; writes in
+    /// progress (`tmp/`) are not in it. Right from the first [`Store::count`] on.
+    pub fn used(&self) -> u64 {
+        u64::try_from(self.used.load(Ordering::Relaxed)).unwrap_or(0)
+    }
+
+    /// Counts [`Store::used`] from the files. What comes or goes while it counts may be missed
+    /// until the next time.
+    pub fn count(&self) -> u64 {
+        let used = [&self.objects, &self.uploads, &self.parts].into_iter().map(on_disk_below).sum();
+        self.used.store(signed(used), Ordering::Relaxed);
+        used
+    }
+
+    fn came(&self, bytes: u64) {
+        self.used.fetch_add(signed(bytes), Ordering::Relaxed);
+    }
+
+    fn went(&self, bytes: u64) {
+        self.used.fetch_sub(signed(bytes), Ordering::Relaxed);
     }
 
     /// Objects found with a damaged header since the store was opened (left out of lists, an
@@ -542,19 +577,22 @@ impl Store {
         let file = writer.file.as_ref().ok_or_else(|| internal("the write is closed"))?;
         file.write_all_at(&meta.encode(), 0).map_err(|e| std_error(&e))?;
         file.sync_all().map_err(|e| std_error(&e))?;
+        let size = on_disk(file);
         // A delete may take an empty folder away between making it and the rename: once more.
         let mut tries = 0;
         loop {
             let (dir, name) = self.parent_of(bucket, key, true)?;
-            let before = open_file(&dir, &name).ok().and_then(|mut f| read_header(&mut f)).and_then(|m| m.upload);
+            let (old_size, old_upload) = replaced(&dir, &name);
             match rustix::fs::renameat(&writer.tmp, writer.name.as_str(), &dir, name.as_str()) {
                 Ok(()) => {
                     writer.file = None;
+                    self.came(size);
+                    self.went(old_size);
                     rustix::fs::fsync(&dir).map_err(io_error)?;
-                    if let Some(old) = before
+                    if let Some(old) = old_upload
                         && Some(old) != meta.upload
                     {
-                        remove_folder(&self.parts, &id_text(&old));
+                        self.went(remove_folder(&self.parts, &id_text(&old)));
                     }
                     return Ok(());
                 }
@@ -659,7 +697,7 @@ impl Store {
         }
         sync_all(&mut dirty);
         for id in folders {
-            remove_folder(&self.parts, &id_text(&id));
+            self.went(remove_folder(&self.parts, &id_text(&id)));
         }
         answers
     }
@@ -687,9 +725,9 @@ impl Store {
             }
         }
         let Some(last) = dirs.last() else { return Ok(()) };
-        let upload = open_file(last, name).ok().and_then(|mut f| read_header(&mut f)).and_then(|m| m.upload);
+        let (size, upload) = replaced(last, name);
         match rustix::fs::unlinkat(last, name, AtFlags::empty()) {
-            Ok(()) => {}
+            Ok(()) => self.went(size),
             Err(Errno::NOENT | Errno::ISDIR) => return Ok(()),
             Err(e) => return Err(io_error(e)),
         }
@@ -763,6 +801,7 @@ impl Store {
         let mut file = create_file(&dir, "key").map_err(io_error)?;
         file.write_all(format!("{bucket}\n{key}\n{}\n", now()).as_bytes()).map_err(|e| std_error(&e))?;
         file.sync_all().map_err(|e| std_error(&e))?;
+        self.came(on_disk(&file));
         rustix::fs::fsync(&dir).map_err(io_error)?;
         Ok(id)
     }
@@ -806,11 +845,14 @@ impl Store {
         file.write_all_at(&meta.encode(), 0).map_err(|e| std_error(&e))?;
         file.sync_all().map_err(|e| std_error(&e))?;
         let name = part_name(part);
+        let (size, before) = (on_disk(file), on_disk_at(&dir, &name));
         rustix::fs::renameat(&writer.tmp, writer.name.as_str(), &dir, name.as_str()).map_err(|e| match e {
             Errno::NOENT => no_upload(),
             e => io_error(e),
         })?;
         writer.file = None;
+        self.came(size);
+        self.went(before);
         rustix::fs::fsync(&dir).map_err(io_error)?;
         Ok(meta.etag())
     }
@@ -859,7 +901,7 @@ impl Store {
         let named: Vec<String> = parts.iter().map(|p| part_name(p.number)).collect();
         for name in names(&dir) {
             if name.starts_with('p') && !named.contains(&name) {
-                let _ = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty());
+                self.went(remove_file(&dir, &name));
             }
         }
         let _ = create_file(&dir, "complete");
@@ -894,7 +936,7 @@ impl Store {
 
     pub fn abort(&self, bucket: &str, key: &str, id: &str) -> Result<(), S3Error> {
         Self::upload_in(&self.uploads, bucket, key, id)?;
-        remove_folder(&self.uploads, id);
+        self.went(remove_folder(&self.uploads, id));
         Ok(())
     }
 
@@ -915,13 +957,13 @@ impl Store {
         let _ = rustix::fs::fsync(&self.tmp);
         for name in names(&self.uploads) {
             if upload_id_ok(&name) && old(&self.uploads, &name, UPLOAD_MAX_AGE) {
-                remove_folder(&self.uploads, &name);
+                self.went(remove_folder(&self.uploads, &name));
                 swept.uploads += 1;
             }
         }
         for name in names(&self.parts) {
             if upload_id_ok(&name) && old(&self.parts, &name, UPLOAD_MAX_AGE) && !self.named(&name) {
-                remove_folder(&self.parts, &name);
+                self.went(remove_folder(&self.parts, &name));
                 swept.parts += 1;
             }
         }
@@ -956,15 +998,58 @@ fn sync_all(dirty: &mut BTreeMap<String, OwnedFd>) {
     }
 }
 
-/// Removes folder `name` in `parent` with the files in it, and syncs `parent`.
-fn remove_folder(parent: &OwnedFd, name: &str) {
+/// Removes folder `name` in `parent` with the files in it, and syncs `parent`; the bytes that went.
+fn remove_folder(parent: &OwnedFd, name: &str) -> u64 {
+    let mut went = 0;
     if let Ok(dir) = open_dir(parent, name) {
         for file in names(&dir) {
-            let _ = rustix::fs::unlinkat(&dir, file.as_str(), AtFlags::empty());
+            went += remove_file(&dir, &file);
         }
     }
     let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
     let _ = rustix::fs::fsync(parent);
+    went
+}
+
+/// Removes file `name` in `dir`; the bytes that went.
+fn remove_file(dir: &OwnedFd, name: &str) -> u64 {
+    let size = on_disk_at(dir, name);
+    if rustix::fs::unlinkat(dir, name, AtFlags::empty()).is_ok() { size } else { 0 }
+}
+
+fn blocks(stat: &rustix::fs::Stat) -> u64 {
+    u64::try_from(stat.st_size).unwrap_or(0).next_multiple_of(BLOCK)
+}
+
+/// The bytes a file takes on disk.
+fn on_disk(file: &File) -> u64 {
+    rustix::fs::fstat(file).map_or(0, |stat| blocks(&stat))
+}
+
+fn on_disk_at(dir: &OwnedFd, name: &str) -> u64 {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_or(0, |stat| blocks(&stat))
+}
+
+/// The bytes the files below `dir` take on disk.
+fn on_disk_below(dir: &OwnedFd) -> u64 {
+    let mut sum = 0;
+    for name in names(dir) {
+        let Ok(stat) = rustix::fs::statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else { continue };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            sum += open_dir(dir, &name).map_or(0, |below| on_disk_below(&below));
+        } else {
+            sum += blocks(&stat);
+        }
+    }
+    sum
+}
+
+/// What a write to `name` in `dir`, or its delete, takes away: the bytes of the file there and,
+/// for an object of parts, its upload's id.
+fn replaced(dir: &OwnedFd, name: &str) -> (u64, Option<[u8; 16]>) {
+    let Ok(mut file) = open_file(dir, name) else { return (0, None) };
+    let size = on_disk(&file);
+    (size, read_header(&mut file).and_then(|meta| meta.upload))
 }
 
 /// The names in a directory, without `.` and `..`.
@@ -1287,6 +1372,48 @@ mod tests {
         store.delete("b", "never/was").unwrap();
         store.delete("b", "a").unwrap();
         assert_eq!(get(&store, "a").unwrap_err().code, Code::NoSuchKey);
+    }
+
+    #[test]
+    fn the_bytes_held_follow_every_file() {
+        let s = Scratch::new();
+        let store = s.store();
+        let kept = |what: &str| {
+            let kept = store.used();
+            assert_eq!(kept, store.count(), "after {what}");
+            kept
+        };
+        assert_eq!(kept("nothing"), 0);
+        put(&store, "a/1", &[1; 100_000]);
+        let one = kept("a put");
+        assert!(one >= 100_000);
+        put(&store, "a/2", &[2; 5000]);
+        let two = kept("another");
+        put(&store, "a/1", b"short");
+        assert!(kept("an overwrite") < two);
+        // An upload: its parts count as they come, one sent again only once, one not named goes.
+        let id = store.create_upload("b", "big").unwrap();
+        let before = kept("an upload begun");
+        let e1 = part(&store, "big", &id, 1, &vec![3; PART_MIN as usize]);
+        part(&store, "big", &id, 2, &[4; 300_000]);
+        let e2 = part(&store, "big", &id, 2, &[5; 200_000]);
+        part(&store, "big", &id, 3, &[6; 100_000]);
+        assert!(kept("its parts") >= before + PART_MIN + 300_000);
+        store.complete("b", "big", &id, &complete_parts(&[(1, &e1), (2, &e2)])).unwrap();
+        let done = kept("its completion");
+        assert!(done >= before + PART_MIN + 200_000);
+        // Overwritten and deleted, its parts go too; an upload given up goes whole.
+        put(&store, "big", b"small");
+        assert!(kept("an overwrite of parts") < done - PART_MIN);
+        let id = store.create_upload("b", "x").unwrap();
+        part(&store, "x", &id, 1, &[7; 100_000]);
+        store.abort("b", "x", &id).unwrap();
+        kept("an abort");
+        store.create_upload("b", "x").unwrap();
+        store.sweep(now() + UPLOAD_MAX_AGE + 5);
+        kept("a sweep");
+        store.delete_many("b", &["a/1", "a/2", "big", "never"]);
+        assert_eq!(kept("the deletes"), 0);
     }
 
     #[test]
