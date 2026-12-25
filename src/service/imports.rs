@@ -720,16 +720,16 @@ async fn end(
 /// What the approval says will be written.
 fn cutover_detail(report: &Report) -> String {
     let mut parts = Vec::new();
-    if let Some(db) = &report.database {
-        let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
-        parts.push(format!("restore {} tables ({rows} rows) into production", db.tables.len()));
-    }
     if let Some(auth) = &report.auth {
         let less =
             [(auth.not_imported, "do not come"), (auth.app_metadata_left, "come closed (app_metadata over 1 KiB)")];
         let less: Vec<String> = less.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
         let less = if less.is_empty() { String::new() } else { format!(" ({})", less.join(", ")) };
         parts.push(format!("import {} users{less}", auth.importable));
+    }
+    if let Some(db) = &report.database {
+        let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
+        parts.push(format!("restore {} tables ({rows} rows) into production", db.tables.len()));
     }
     if let Some(b) = &report.biome {
         parts.push(format!(
