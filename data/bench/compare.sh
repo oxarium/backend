@@ -117,8 +117,7 @@ for round in $(seq 1 "$ROUNDS"); do
     done
   fi
   if [[ " $SETS " == *" writes "* ]]; then
-    for c in 10 60 600; do both "$round" rpc_rows "${QUERIES[rpc_rows]}" "$c"; done
-    for w_name in insert_one insert_100 upsert patch_key delete_key rpc_value; do
+    for w_name in ${ONLY:-insert_one insert_100 upsert patch_key delete_key rpc_value}; do
       read -r w_path w_kind <<< "${WRITES[$w_name]}"
       for c in 10 60 600; do both "$round" "$w_name" "$w_path" "$c" "$w_kind"; done
     done
