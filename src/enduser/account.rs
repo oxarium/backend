@@ -900,7 +900,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, lang, err),
     };
-    let result = store::set_password(&mut conn, session.user.id, &hash, &email, Some(session.id)).await;
+    let result = store::set_password(&mut conn, session.user.id, &hash, &email, session.id).await;
     drop(conn);
     match result {
         Ok(Some(ended)) => {

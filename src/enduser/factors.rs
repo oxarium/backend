@@ -20,7 +20,7 @@ use super::ended::{Ended, ended_row, held_sql, sessions_sql};
 use super::limits::{
     self, ADDRESS_FAILURES, CODE_ATTEMPTS, FAILURE_WINDOW_MIN, STEP_FAILURES, STEP_FAILURES_DAY, USER_FAILURES,
 };
-use super::store::{NewRefresh, OPENING_ANSWER, PERSON_STATUS, REFRESH_DAYS, add_event};
+use super::store::{Attempt, NewRefresh, OPENING_ANSWER, PERSON_STATUS, REFRESH_DAYS, add_event};
 use super::users::{ACCOUNT_ID, consented, may_act};
 use crate::crypto::{self, Aad, Keyring};
 use crate::db::pgwire::{DEADLOCK_DETECTED, StatementResult};
@@ -38,7 +38,9 @@ pub const MAX_NAME: usize = 120;
 pub const RECOVERY_CODES: usize = 10;
 /// Seconds for which a challenge can be answered.
 pub const CHALLENGE_S: i64 = 300;
-/// Challenges of one session at a time; the oldest goes.
+/// Seconds for which a ticket can be answered.
+const TICKET_S: i64 = 600;
+/// Challenges of one session at a time, and tickets of one person; the oldest goes.
 const CHALLENGES: i64 = 10;
 /// Minutes after which the next enrolment removes a factor that nobody verified.
 const ENROLMENT_MIN: i64 = 5;
@@ -369,6 +371,11 @@ impl Look {
     /// Recovery codes that are left.
     pub fn codes_left(&self) -> usize {
         self.codes.len()
+    }
+
+    /// Seconds until a code of an authenticator is looked at again; 0: now.
+    pub fn wait(&self) -> i64 {
+        self.owner_wait.max(self.address_wait)
     }
 
     /// The kinds of `factors`, each once: what the audit log says of them.
@@ -1243,6 +1250,40 @@ static CHALLENGE: LazyLock<String> = LazyLock::new(|| {
         consented = consented("c"),
     )
 });
+
+/// Adds the ticket `id` of the person `user`, who has passed the first step on the pages and is asked for a code now:
+/// only that person's codes answer it, and `data` waits with it. Returns the place of its row. There is none when they
+/// have no second step, or when the `attempt` of their password is over.
+pub(crate) fn ticket(writes: &mut Writes, id: Uuid, user: Uuid, data: Value, attempt: Option<&Attempt>) -> usize {
+    let mut values = params![id, user, data];
+    values.extend(Attempt::params(attempt));
+    let made = writes.add(TICKET.as_str(), values);
+    writes.add(
+        format!(
+            "DELETE FROM auth_private.challenges WHERE id IN ( \
+               SELECT id FROM auth_private.challenges WHERE user_id = $1 AND kind = 'second_step' \
+                ORDER BY created_at DESC, id DESC OFFSET {CHALLENGES})"
+        ),
+        params![user],
+    );
+    made
+}
+
+static TICKET: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO auth_private.challenges (id, kind, user_id, data, expires_at) \
+         SELECT $1::uuid, 'second_step', $2::uuid, $3::jsonb, now() + interval '{TICKET_S} seconds' \
+          WHERE {good} AND NOT {gate}",
+        good = Attempt::good_sql("$2::uuid", 4),
+        gate = pages_gate("$2::uuid", "NULL::uuid"),
+    )
+});
+
+/// The key of the one mail a day to the person `id` whose right password somebody typed at a project's API, where it
+/// opens nothing because of their second step.
+pub(crate) fn typed_key(id: Uuid) -> String {
+    format!("{}06", Owner::Person(id).key(false))
+}
 
 // ------------------------------------------------------------------ new factors
 

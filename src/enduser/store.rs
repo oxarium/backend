@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
-use crate::enduser::factors::Passed;
+use crate::enduser::factors::{Passed, Proof, Writes, pages_gate, project_gate};
 use crate::enduser::profile::{self, Metadata, Method, Profile, WayIn, account_of};
 use crate::enduser::token::{AAL1, AAL2};
 use crate::enduser::users::ACCOUNT_ID;
@@ -143,7 +143,7 @@ pub struct Rehash {
 impl Rehash {
     /// The update; with `opened`, only while session `$2` exists. `$1` user,
     /// `$3` new hash, `$4` old hash, `$5` project.
-    fn statement(&self, user_id: Uuid, session: Option<Uuid>) -> (String, Vec<Option<String>>) {
+    pub(crate) fn statement(&self, user_id: Uuid, session: Option<Uuid>) -> (String, Vec<Option<String>>) {
         // Every parameter is used, so that each has a type.
         let opened = if session.is_some() { OPENED } else { "$2::uuid IS NULL" };
         let sql = match self.project {
@@ -284,13 +284,6 @@ fn claim_notice(writes: &mut Writes, key: Option<&str>) -> usize {
                                AND key = decode($1, 'hex') AND at > now() - interval '1 day')",
         params![key],
     )
-}
-
-/// Replaces a hash made with older parameters, in its own row, unless the
-/// password changed since it was checked.
-pub async fn rehash(conn: &mut Conn, user_id: Uuid, rehash: &Rehash) -> DbResult<()> {
-    let (sql, params) = rehash.statement(user_id, None);
-    conn.execute(&sql, params).await.map(|_| ())
 }
 
 /// Gives a ban kept for `address` back (docs/auth-parity.md "A ban
@@ -579,6 +572,23 @@ impl Attempt {
                 a.project.map(|project| project.to_string()),
             ]
         })
+    }
+
+    /// Adds the count of the attempt of the user `user` as a failure, if it
+    /// is over by now. Returns the place.
+    pub(crate) fn failed_if_over(&self, writes: &mut Writes, user: Uuid) -> usize {
+        let mut values = params![user];
+        values.extend(Self::params(Some(self)));
+        writes.add(
+            format!(
+                "INSERT INTO auth_private.attempts (kind, key) \
+                 SELECT v.kind, decode(v.key, 'hex') \
+                   FROM (VALUES ('password_user', $2::text), ('password_address', $3::text)) v (kind, key) \
+                  WHERE ({}) IS NOT TRUE",
+                Self::good_sql("$1::uuid", 2)
+            ),
+            values,
+        )
     }
 
     /// Counts the attempt as a failure: a wrong password, or a right one
