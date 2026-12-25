@@ -1,13 +1,15 @@
 //! `/account` (auth.md "Account page (AU-01)"): the user's own page on the
 //! sign-in host, with the SSO session. Profile, email change (a code to the
-//! new address, a notice to the old one), password, sessions, connected
-//! projects, export and "delete my account".
+//! current address, one to the new, a notice to the old one), password,
+//! sessions, connected projects, export and "delete my account".
 //!
 //! Every form posts with the CSRF token of the pre-session. Changes that
 //! matter (email, password, export, delete) need a **recent sign-in**
 //! (`auth_time` within 10 minutes); otherwise the page asks for the
-//! password, or an email code for users without one, first. An email
-//! change to an address another user has gets the same answer and no mail.
+//! password, or an email code for users without one, first. The address
+//! takes the code in any case: it is the way back in after a password got
+//! into other hands. An email change to an address another user has gets the
+//! same answer and no mail.
 
 use std::collections::HashMap;
 
@@ -55,6 +57,7 @@ enum A {
     Picture,
     Save,
     EmailTitle,
+    EmailHelp,
     NewEmail,
     ChangeEmail,
     PasswordTitle,
@@ -78,6 +81,7 @@ enum A {
     NeedsConfirm,
     Saved,
     EmailCodeSent,
+    OwnCodeSent,
     EmailInUse,
     Deleted,
     WrongEmail,
@@ -100,6 +104,14 @@ fn a(lang: Lang, key: A) -> &'static str {
         (Lang::Id, Save) => "Simpan",
         (Lang::En, EmailTitle) => "Email address",
         (Lang::Id, EmailTitle) => "Alamat email",
+        (Lang::En, EmailHelp) => {
+            "To change it, first enter a code that we send to your current address. If you can no longer read mail \
+             there, contact the app's support."
+        }
+        (Lang::Id, EmailHelp) => {
+            "Untuk menggantinya, masukkan dulu kode yang kami kirim ke alamat Anda sekarang. Jika Anda tidak dapat \
+             lagi membuka email di alamat itu, hubungi dukungan aplikasi."
+        }
         (Lang::En, NewEmail) => "New email address",
         (Lang::Id, NewEmail) => "Alamat email baru",
         (Lang::En, ChangeEmail) => "Change email",
@@ -134,10 +146,8 @@ fn a(lang: Lang, key: A) -> &'static str {
         (Lang::Id, Delete) => "Hapus akun saya",
         (Lang::En, ConfirmTitle) => "Confirm it is you",
         (Lang::Id, ConfirmTitle) => "Konfirmasi bahwa ini Anda",
-        (Lang::En, ConfirmHelp) => "To change your email or password, export or delete, enter your password.",
-        (Lang::Id, ConfirmHelp) => {
-            "Untuk mengganti email atau kata sandi, mengekspor atau menghapus, masukkan kata sandi Anda."
-        }
+        (Lang::En, ConfirmHelp) => "To change your password, export or delete, enter your password.",
+        (Lang::Id, ConfirmHelp) => "Untuk mengganti kata sandi, mengekspor atau menghapus, masukkan kata sandi Anda.",
         (Lang::En, ConfirmCodeHelp) => "To change your email or password, export or delete, confirm with a code.",
         (Lang::Id, ConfirmCodeHelp) => {
             "Untuk mengganti email atau kata sandi, mengekspor atau menghapus, konfirmasi dengan kode."
@@ -152,6 +162,8 @@ fn a(lang: Lang, key: A) -> &'static str {
         (Lang::Id, EmailCodeSent) => {
             "Jika alamat ini dapat dipakai, kami telah mengirim kode 6 digit. Masukkan untuk menyelesaikan."
         }
+        (Lang::En, OwnCodeSent) => "We sent a 6-digit code to your current address:",
+        (Lang::Id, OwnCodeSent) => "Kami telah mengirim kode 6 digit ke alamat Anda sekarang:",
         (Lang::En, EmailInUse) => "This address cannot be used. Try another one.",
         (Lang::Id, EmailInUse) => "Alamat ini tidak dapat dipakai. Coba alamat lain.",
         (Lang::En, Deleted) => "Your account was deleted.",
@@ -203,11 +215,12 @@ async fn overview(conn: &mut Conn, user_id: Uuid) -> AppResult<Overview> {
     Ok(conn.query_one(&sql, params![user_id]).await?)
 }
 
-/// A sign-in proved again: the session's `auth_time` is now.
+/// A sign-in proved again: the session's `auth_time` is now, and `amr`
+/// begins with this proof ([`Me::by_mail`] reads it there).
 async fn reauthenticated(conn: &mut Conn, session_id: Uuid, amr: &str) -> AppResult<()> {
     conn.execute(
-        "UPDATE auth_private.sessions SET auth_time = now(), \
-                amr = ARRAY(SELECT DISTINCT unnest(amr || ARRAY[$2::text])) WHERE id = $1",
+        "UPDATE auth_private.sessions SET auth_time = now(), amr = $2::text || array_remove(amr, $2::text) \
+          WHERE id = $1",
         params![session_id, amr],
     )
     .await?;
@@ -226,6 +239,12 @@ struct Me {
 impl Me {
     fn recent(&self) -> bool {
         (OffsetDateTime::now_utc() - self.session.auth_time).whole_seconds() <= RECENT_S
+    }
+
+    /// A recent sign-in whose newest proof is a code mailed to the person's
+    /// address; a password proves only that somebody knows it.
+    fn by_mail(&self) -> bool {
+        self.recent() && self.session.amr.first().is_some_and(|proof| proof == "otp")
     }
 }
 
@@ -321,12 +340,21 @@ async fn render(
     page.button(a(lang, A::Save), None, false);
     page.end_form();
 
-    if me.recent() {
+    if me.by_mail() {
         page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::EmailTitle))));
         page.form("/account/email", &csrf, &[]);
         page.input(a(lang, A::NewEmail), "email", "email", "", "autocomplete=\"email\" maxlength=\"254\"");
         page.button(a(lang, A::ChangeEmail), None, false);
         page.end_form();
+    } else if me.recent() || overview.has_password {
+        // Without a password the code below opens this form too.
+        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::EmailTitle))));
+        page.p(a(lang, A::EmailHelp));
+        page.form("/account/reauth/code", &csrf, &[]);
+        page.button(page.t(T::SendCode), None, true);
+        page.end_form();
+    }
+    if me.recent() {
         page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::PasswordTitle))));
         page.p(page.t(T::PasswordRules));
         page.form("/account/password", &csrf, &[]);
@@ -486,12 +514,22 @@ pub async fn profile(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Re
 /// bound to this browser. `Ok(false)` when it is silently not sent (the
 /// address's limits).
 /// What [`send_code`] mails: to whom, the flow stored with the code, the
-/// subject and the line above the code.
+/// subject and the lines above and below the code.
 struct CodeMail<'a> {
     to: &'a str,
     stored_flow: &'a str,
     subject: String,
     intro: &'a str,
+    outro: &'a str,
+}
+
+/// The address an account step's code went to.
+#[derive(Clone, Copy)]
+enum SentTo {
+    /// The person's current one.
+    Current,
+    /// The one they want; the page does not say whether it is free.
+    New,
 }
 
 async fn send_code(state: &AppState, ctx: &Ctx, me: &mut Me, pre: &str, m: CodeMail<'_>) -> AppResult<Option<Uuid>> {
@@ -528,11 +566,7 @@ async fn send_code(state: &AppState, ctx: &Ctx, me: &mut Me, pre: &str, m: CodeM
     if !created.live() {
         return Ok(None);
     }
-    let valid = match me.lang {
-        Lang::En => "The code is valid for 10 minutes. If you did not ask for it, you can ignore this email.",
-        Lang::Id => "Kode berlaku 10 menit. Jika Anda tidak memintanya, abaikan email ini.",
-    };
-    let message = mail::plain_mail(&sender, m.to, m.subject, &[m.intro, valid], Some(&code));
+    let message = mail::plain_mail(&sender, m.to, m.subject, &[m.intro, m.outro], Some(&code));
     state.mailer.send(message, Priority::Code).map_err(|_| AppError::database_unavailable())?;
     Ok(Some(code_id))
 }
@@ -542,7 +576,7 @@ fn code_page(
     ctx: &Ctx,
     me: &Me,
     pre: &str,
-    action: &str,
+    to: SentTo,
     code_id: Uuid,
     error: Option<&str>,
     status: StatusCode,
@@ -552,7 +586,16 @@ fn code_page(
     let title = page.t(T::CodeSentTitle);
     page.h1(title);
     page.error(error);
-    page.p(a(lang, A::EmailCodeSent));
+    let action = match to {
+        SentTo::Current => {
+            page.p(&format!("{} {}", a(lang, A::OwnCodeSent), me.session.user.email));
+            "/account/reauth/verify"
+        }
+        SentTo::New => {
+            page.p(a(lang, A::EmailCodeSent));
+            "/account/email/verify"
+        }
+    };
     let id = code_id.to_string();
     page.form(action, &ctx.macs.csrf(pre), &[("code_id", &id)]);
     page.input(
@@ -630,7 +673,7 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
 }
 
 /// `POST /account/reauth/code`: a code to the user's own address (users
-/// without a password).
+/// without a password, and everybody for the address form).
 pub async fn reauth_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let (_, pre, mut me) = match post(&state, &ctx, &body).await {
         Ok(p) => p,
@@ -638,19 +681,27 @@ pub async fn reauth_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     };
     let to = me.session.user.email.clone();
     let stored = format!("reauth|{}", me.session.id);
-    let (subject, intro) = match me.lang {
-        Lang::En => {
-            (format!("Your confirmation code for {}", ctx.tenant.workspace_name), "Use this code to confirm it is you:")
-        }
+    let (subject, intro, outro) = match me.lang {
+        Lang::En => (
+            format!("Your confirmation code for {}", ctx.tenant.workspace_name),
+            "Use this code to confirm it is you:",
+            "The code is valid for 10 minutes. If you did not ask for it, somebody else is signed in to your account: \
+             give the code to nobody and change your password.",
+        ),
         Lang::Id => (
             format!("Kode konfirmasi {} Anda", ctx.tenant.workspace_name),
             "Gunakan kode ini untuk konfirmasi bahwa ini Anda:",
+            "Kode berlaku 10 menit. Jika Anda tidak memintanya, ada orang lain yang masuk ke akun Anda: jangan \
+             berikan kode ini kepada siapa pun dan ganti kata sandi Anda.",
         ),
     };
-    match send_code(&state, &ctx, &mut me, &pre, CodeMail { to: &to, stored_flow: &stored, subject, intro }).await {
-        // Not sent (limits): the same page; the code just never arrives.
-        Ok(id) => {
-            code_page(&ctx, &me, &pre, "/account/reauth/verify", id.unwrap_or_else(Uuid::now_v7), None, StatusCode::OK)
+    let mail = CodeMail { to: &to, stored_flow: &stored, subject, intro, outro };
+    match send_code(&state, &ctx, &mut me, &pre, mail).await {
+        Ok(Some(id)) => code_page(&ctx, &me, &pre, SentTo::Current, id, None, StatusCode::OK),
+        // Over the mail limits. Their own address: there is nothing to hide.
+        Ok(None) => {
+            let text = crate::enduser::pages::t(me.lang, T::TooMany);
+            again(&state, &ctx, &mut me, text, StatusCode::TOO_MANY_REQUESTS).await
         }
         Err(err) => failure_page(&ctx, me.lang, err),
     }
@@ -671,7 +722,7 @@ pub async fn reauth_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes)
         Ok(_) => {
             let code_id = form.get("code_id").and_then(|id| Uuid::try_parse(id).ok()).unwrap_or_else(Uuid::nil);
             let text = crate::enduser::pages::t(me.lang, T::BadCode);
-            code_page(&ctx, &me, &pre, "/account/reauth/verify", code_id, Some(text), StatusCode::UNAUTHORIZED)
+            code_page(&ctx, &me, &pre, SentTo::Current, code_id, Some(text), StatusCode::UNAUTHORIZED)
         }
         Err(err) => failure_page(&ctx, me.lang, err),
     }
@@ -679,15 +730,16 @@ pub async fn reauth_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes)
 
 // ------------------------------------------------------------------ email
 
-/// `POST /account/email` (`email`, recent sign-in): a code to the new
-/// address. An address in use gets the same page and no mail.
+/// `POST /account/email` (`email`, recent sign-in by a mailed code): a code
+/// to the new address. An address in use gets the same page and no mail.
 pub async fn email_start(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let (form, pre, mut me) = match post(&state, &ctx, &body).await {
         Ok(p) => p,
         Err(answer) => return answer,
     };
-    if let Some(answer) = needs_recent(&state, &ctx, &mut me).await {
-        return answer;
+    if !me.by_mail() {
+        let text = a(me.lang, A::NeedsConfirm);
+        return again(&state, &ctx, &mut me, text, StatusCode::FORBIDDEN).await;
     }
     let Some(new) = form.get("email").and_then(|e| web::email(e)) else {
         let text = crate::enduser::pages::t(me.lang, T::InvalidEmail);
@@ -711,23 +763,25 @@ pub async fn email_start(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     };
     if taken {
         // No enumeration: the same page, a code id that names nothing.
-        return code_page(&ctx, &me, &pre, "/account/email/verify", Uuid::now_v7(), None, StatusCode::OK);
+        return code_page(&ctx, &me, &pre, SentTo::New, Uuid::now_v7(), None, StatusCode::OK);
     }
     let stored = format!("email|{}|{new}", me.session.user.id);
-    let (subject, intro) = match me.lang {
+    let (subject, intro, outro) = match me.lang {
         Lang::En => (
             format!("Confirm your new email for {}", ctx.tenant.workspace_name),
             "Use this code to confirm your new email address:",
+            "The code is valid for 10 minutes. If you did not ask for it, you can ignore this email.",
         ),
         Lang::Id => (
             format!("Konfirmasi email baru Anda untuk {}", ctx.tenant.workspace_name),
             "Gunakan kode ini untuk mengonfirmasi alamat email baru Anda:",
+            "Kode berlaku 10 menit. Jika Anda tidak memintanya, abaikan email ini.",
         ),
     };
-    match send_code(&state, &ctx, &mut me, &pre, CodeMail { to: &new, stored_flow: &stored, subject, intro }).await {
-        Ok(id) => {
-            code_page(&ctx, &me, &pre, "/account/email/verify", id.unwrap_or_else(Uuid::now_v7), None, StatusCode::OK)
-        }
+    let mail = CodeMail { to: &new, stored_flow: &stored, subject, intro, outro };
+    match send_code(&state, &ctx, &mut me, &pre, mail).await {
+        // Not sent (limits): the same page; the code just never arrives.
+        Ok(id) => code_page(&ctx, &me, &pre, SentTo::New, id.unwrap_or_else(Uuid::now_v7), None, StatusCode::OK),
         Err(err) => failure_page(&ctx, me.lang, err),
     }
 }
@@ -751,7 +805,7 @@ pub async fn email_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     if new.is_empty() {
         let code_id = form.get("code_id").and_then(|id| Uuid::try_parse(id).ok()).unwrap_or_else(Uuid::nil);
         let text = crate::enduser::pages::t(me.lang, T::BadCode);
-        return code_page(&ctx, &me, &pre, "/account/email/verify", code_id, Some(text), StatusCode::UNAUTHORIZED);
+        return code_page(&ctx, &me, &pre, SentTo::New, code_id, Some(text), StatusCode::UNAUTHORIZED);
     }
     let old = me.session.user.email.clone();
     let announce = users::updated_events("c.user_id = $1");

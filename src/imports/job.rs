@@ -400,8 +400,16 @@ pub fn verify(report: &Report) -> Verification {
     }
     if let Some(auth) = &report.auth {
         let skipped: u64 = auth.skipped.values().sum();
-        let detail = format!("{} users, {} with a password", auth.importable, auth.with_password);
-        checks.push(if skipped == 0 && auth.unsupported_providers.is_empty() && auth.unsupported_hash == 0 {
+        let mut detail = format!("{} users, {} with a password", auth.importable, auth.with_password);
+        if auth.with_second_step > 0 {
+            detail.push_str(&format!(
+                "; {} with a second step at the source, which does not come along: they come without their password \
+                 and sign in with a mailed code or set a new one by mail",
+                auth.with_second_step
+            ));
+        }
+        let complete = auth.unsupported_providers.is_empty() && auth.unsupported_hash == 0;
+        checks.push(if skipped == 0 && complete && auth.with_second_step == 0 {
             check("users", "passed", detail)
         } else {
             check("users", "warning", format!("{detail}; {skipped} skipped, see the report"))
