@@ -233,21 +233,15 @@ impl<'q> Writer<'_, 'q> {
             // Run to completion though nothing reads it; no RETURNING but an upsert's.
             if merges {
                 let head = with_w(&actions, Some(&inserted));
-                return Ok(format!(
-                    "{head} SELECT {total} AS total, NULL::pg_catalog.int8 AS n, NULL::pg_catalog.json AS j"
-                ));
+                return Ok(format!("{head} SELECT {total} AS total, NULL::pg_catalog.json AS j"));
             }
             let head = with_w(&actions, None);
-            return Ok(format!(
-                "{head} SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.int8 AS n, \
-                 NULL::pg_catalog.json AS j WHERE false"
-            ));
+            return Ok(format!("{head} SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.json AS j WHERE false"));
         }
         let a = self.alias("a");
-        let mut row = Row::new(&a, true);
+        let mut row = Row::new(&a);
         let mut joins = String::new();
-        let obj = self.row_object(node, &mut row, &mut joins)?;
-        let json = checked(object(&obj.pairs), &obj.sizes, self.limits.answer_bytes);
+        let json = self.row_json(node, &mut row, &mut joins, self.limits.answer_bytes)?;
         // Every column the caller may read, so that the order may name any of them.
         let mut returning: Vec<String> =
             self.schema.relation(node.rel).columns.iter().map(|c| format!("{t}.{}", ident(&c.name))).collect();
@@ -259,10 +253,7 @@ impl<'q> Writer<'_, 'q> {
         let order = self.order(node, &r)?;
         let head = with_w(&actions, Some(&returning));
         Ok(format!(
-            "{head} \
-             SELECT {total} AS total, q.n, q.j FROM (\
-             SELECT {a}.n, {json} AS j FROM (SELECT p.*, pg_catalog.count(*) OVER () AS n FROM (SELECT {} FROM w {r}{order}) p) {a}{joins}\
-             ) q",
+            "{head} SELECT {total} AS total, {json} AS j FROM (SELECT {} FROM w {r}{order}) {a}{joins}",
             row.projection(&r)
         ))
     }

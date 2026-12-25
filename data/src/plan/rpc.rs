@@ -135,21 +135,21 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
         // Referenced, so that the planner keeps the call.
         Returns::Void => (
             format!(
-                "SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.int8 AS n, \
+                "SELECT NULL::pg_catalog.int8 AS total, \
                  CASE WHEN {call_sql} IS NULL THEN NULL::pg_catalog.json END AS j"
             ),
             Shape::Void,
         ),
         Returns::Scalar { .. } if !f.set => (
             format!(
-                "SELECT NULL::pg_catalog.int8 AS total, 1::pg_catalog.int8 AS n, \
+                "SELECT NULL::pg_catalog.int8 AS total, \
                  COALESCE(pg_catalog.to_json({call_sql}), 'null'::pg_catalog.json) AS j"
             ),
             Shape::One,
         ),
         Returns::Scalar { .. } => (
             format!(
-                "SELECT NULL::pg_catalog.int8 AS total, pg_catalog.count(*) OVER () AS n, \
+                "SELECT NULL::pg_catalog.int8 AS total, \
                  COALESCE(pg_catalog.to_json(v), 'null'::pg_catalog.json) AS j FROM {call_sql} v"
             ),
             Shape::Many,

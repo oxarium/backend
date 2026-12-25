@@ -10,11 +10,14 @@
 //! embeds, values, conditions (those inside each `EXISTS` included) and parameters, each checked
 //! before it is written.
 //!
-//! The statement answers rows of three columns, and always at least one row:
-//! - `total` (int8): with `count=exact`, the number of rows that match; null otherwise;
-//! - `n` (int8): the rows on this page, the same in every row; null when the page is empty (then
-//!   the one row only carries `total`);
-//! - `j` (json): one row of the answer.
+//! The statement answers rows of two columns:
+//! - `total` (int8): with `count=exact`, the number of rows that match, the same in every row; null
+//!   otherwise;
+//! - `j` (json): one row of the answer. With `count=exact` an empty page is one row without it, for
+//!   its `total`.
+//!
+//! Who reads the rows counts them. A count in the statement (`count(*) OVER ()`) would make Postgres
+//! hold the whole page before its first row goes out.
 //!
 //! The page is cut first (filters, order, limit), and the JSON of each row and its embeds is built
 //! after it, row by row, so rows stream. Before a row's JSON is built, the stored size of its text,
@@ -646,6 +649,11 @@ fn selects_nothing(node: &Node<'_>) -> bool {
     node.items.iter().all(|i| matches!(i, Item::Embed(e) if selects_nothing(&e.node)))
 }
 
+/// The stored size of a value, 0 for null.
+fn stored_size(function: &str, value: &str) -> String {
+    format!("COALESCE({function}({value})::pg_catalog.int8, 0)")
+}
+
 fn size_sum(terms: &[String]) -> Option<String> {
     if terms.is_empty() { None } else { Some(format!("({})", terms.join(" + "))) }
 }
@@ -678,40 +686,27 @@ fn object(pairs: &[(String, String)]) -> String {
     }
 }
 
-/// The columns a level's JSON reads from its page: `alias."name"`, or at the top level
-/// `alias.cN`, where the page also holds the window column `n`.
+/// The columns a level's JSON reads from its page, each once: `alias."name"`.
 struct Row {
     alias: String,
-    generated: bool,
     columns: Vec<String>,
 }
 
 impl Row {
-    fn new(alias: &str, generated: bool) -> Self {
-        Self { alias: alias.to_owned(), generated, columns: Vec::new() }
+    fn new(alias: &str) -> Self {
+        Self { alias: alias.to_owned(), columns: Vec::new() }
     }
 
     fn col(&mut self, name: &str) -> String {
-        let i = match self.columns.iter().position(|c| c == name) {
-            Some(i) => i,
-            None => {
-                self.columns.push(name.to_owned());
-                self.columns.len() - 1
-            }
-        };
-        if self.generated { format!("{}.c{}", self.alias, i + 1) } else { format!("{}.{}", self.alias, ident(name)) }
+        if !self.columns.iter().any(|c| c == name) {
+            self.columns.push(name.to_owned());
+        }
+        format!("{}.{}", self.alias, ident(name))
     }
 
     /// The page's select list, on the table alias `t`.
     fn projection(&self, t: &str) -> String {
-        let columns: Vec<String> =
-            self.columns
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    if self.generated { format!("{t}.{} AS c{}", ident(c), i + 1) } else { format!("{t}.{}", ident(c)) }
-                })
-                .collect();
+        let columns: Vec<String> = self.columns.iter().map(|c| format!("{t}.{}", ident(c))).collect();
         columns.join(", ")
     }
 }
@@ -817,28 +812,54 @@ impl<'q> Writer<'_, 'q> {
             let k = self.param(key, oid::TEXT);
             let w = self.conditions(node, &t, None)?;
             return Ok(format!(
-                "SELECT NULL::pg_catalog.int8 AS total, 1::pg_catalog.int8 AS n, \
+                "SELECT NULL::pg_catalog.int8 AS total, \
                  (SELECT pg_catalog.json_build_object({k}, pg_catalog.count(*)) FROM {table} {t} WHERE {w}) AS j"
             ));
         }
         let a = self.alias("a");
-        let mut row = Row::new(&a, true);
+        let mut row = Row::new(&a);
         let mut joins = String::new();
-        let obj = self.row_object(node, &mut row, &mut joins)?;
-        let json = checked(object(&obj.pairs), &obj.sizes, self.limits.answer_bytes);
+        let json = self.row_json(node, &mut row, &mut joins, self.limits.answer_bytes)?;
         let w = self.conditions(node, &t, None)?;
         let order = self.order(node, &t)?;
         let cut = self.limit_offset(node)?;
-        let total = match count {
-            Count::Exact => format!("(SELECT pg_catalog.count(*) FROM {table} {t} WHERE {w})"),
-            Count::None => "NULL::pg_catalog.int8".to_owned(),
-        };
-        let page = format!("SELECT {} FROM {table} {t} WHERE {w}{order}{cut}", row.projection(&t));
-        Ok(format!(
-            "SELECT c.total, q.n, q.j FROM (SELECT {total} AS total) c LEFT JOIN LATERAL (\
-             SELECT {a}.n, {json} AS j FROM (SELECT p.*, pg_catalog.count(*) OVER () AS n FROM ({page}) p) {a}{joins}\
-             ) q ON true"
-        ))
+        let rows = format!(
+            "{json} AS j FROM (SELECT {} FROM {table} {t} WHERE {w}{order}{cut}) {a}{joins}",
+            row.projection(&t)
+        );
+        Ok(match count {
+            Count::None => format!("SELECT NULL::pg_catalog.int8 AS total, {rows}"),
+            // An empty page has a total too.
+            Count::Exact => format!(
+                "SELECT c.total, q.j FROM (SELECT (SELECT pg_catalog.count(*) FROM {table} {t} WHERE {w}) AS total) c \
+                 LEFT JOIN LATERAL (SELECT {rows}) q ON true"
+            ),
+        })
+    }
+
+    /// The JSON of one row of `node`, read from `row`, behind the check of its stored size; the
+    /// lateral joins it needs go to `joins`.
+    ///
+    /// Where the keys are the columns' own names, each once and nothing beside them, the page's row is
+    /// the object: `row_to_json` costs Postgres about half of `json_build_object`, which looks up the
+    /// type of every key and value of every row. Those names are the schema cache's, not the request's.
+    fn row_json(&mut self, node: &Node<'q>, row: &mut Row, joins: &mut String, cap: u64) -> Result<String, PlanError> {
+        let own = |i: &Item<'_>| matches!(i, Item::Column { key, name, json: [], cast: None, .. } if key == name);
+        if !node.items.is_empty() && node.items.iter().all(own) {
+            let mut sizes = Vec::new();
+            for item in &node.items {
+                if let Item::Column { name, size, .. } = item {
+                    let raw = row.col(name);
+                    sizes.extend(size.map(|f| stored_size(f, &raw)));
+                }
+            }
+            // One column for each key: none was asked for twice.
+            if row.columns.len() == node.items.len() {
+                return Ok(checked(format!("pg_catalog.row_to_json({})", row.alias), &sizes, cap));
+            }
+        }
+        let obj = self.row_object(node, row, joins)?;
+        Ok(checked(object(&obj.pairs), &obj.sizes, cap))
     }
 
     /// The JSON of a node's items read from `row`; the lateral joins they need go to `joins`.
@@ -851,7 +872,7 @@ impl<'q> Writer<'_, 'q> {
                     if json.is_empty()
                         && let Some(f) = size
                     {
-                        out.sizes.push(format!("COALESCE({f}({raw})::pg_catalog.int8, 0)"));
+                        out.sizes.push(stored_size(f, &raw));
                     }
                     let mut value = self.field(raw, *type_oid, json);
                     if let Some(t) = cast {
@@ -908,11 +929,10 @@ impl<'q> Writer<'_, 'q> {
             return Ok(format!("SELECT {j} AS j FROM {table} {t} WHERE {w}"));
         }
         let a = self.alias("a");
-        let mut row = Row::new(&a, false);
+        let mut row = Row::new(&a);
         let mut joins = String::new();
-        let obj = self.row_object(&e.node, &mut row, &mut joins)?;
         let cap = self.limits.embed_bytes;
-        let json = checked(object(&obj.pairs), &obj.sizes, cap);
+        let json = self.row_json(&e.node, &mut row, &mut joins, cap)?;
         let many = e.link.many();
         let page = self.page(&e.node, &row, &t, join, !many)?;
         let rows = format!("SELECT {json} AS j FROM ({page}) {a}{joins}");
@@ -935,7 +955,7 @@ impl<'q> Writer<'_, 'q> {
         let t = self.alias("t");
         let join = self.join(&e.link, &mut Parent::Row(parent), &t);
         let a = self.alias("a");
-        let mut row = Row::new(&a, false);
+        let mut row = Row::new(&a);
         let mut joins = String::new();
         let obj = self.row_object(&e.node, &mut row, &mut joins)?;
         let page = self.page(&e.node, &row, &t, join, true)?;
