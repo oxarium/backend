@@ -89,25 +89,39 @@ fn function_privileges(role: &str) -> String {
     )
 }
 
-/// One JSON object per table, view and function of the exposed schemas, by schema and name, as
+/// Whether a column of the relation `c` gives a visitor any of the four privileges.
+const BY_COLUMN: &str = "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute at, pg_catalog.aclexplode(at.attacl) x \
+     WHERE at.attrelid = c.oid AND at.attnum <> 0 AND NOT at.attisdropped AND at.attacl IS NOT NULL \
+       AND x.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE') \
+       AND (x.grantee = 0 OR x.grantee IN (SELECT r.oid FROM r WHERE r.rolname <> 'service_role')))";
+
+/// Whether the API has seen the relation `c` in an exposed schema: `service_role` gets its grant then.
+const SEEN: &str = "EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) x \
+     WHERE x.grantee = (SELECT r.oid FROM r WHERE r.rolname = 'service_role'))";
+
+/// One JSON object per table, view and function of the schemas, by schema and name, as
 /// `DataApiObject` (docs/data-api.md section 2); with `advisor`, also `_partition` and `_definer`.
 ///
-/// - While the API serves in this database (`serving`), what `anon` and `authenticated` hold
-///   decides: an object they hold anything of is open, whatever its condition says. Its reason
+/// - In a schema that the API serves in this database (`served`), what `anon` and `authenticated`
+///   hold decides: an object they hold anything of is open, whatever its condition says. Its reason
 ///   stays: an open object with a condition that should close it is open against the rules
 ///   (`open_against_rules` in the advice), so `state` never follows from `reason`.
-/// - Otherwise the condition decides, as switching on would. Before the roles exist (the API was
-///   never on) they would get the defaults where it holds.
-fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
-    let list = schemas.iter().map(|s| literal(s)).collect::<Vec<_>>().join(", ");
+/// - In any other the list says what opening the schema gives, so the condition decides. Where it
+///   holds, the agent gives both the defaults (`fresh`), a table that was made while the API was off
+///   included. What stands instead: a grant on single columns, and what they still hold of a relation
+///   that was open before ([`SEEN`]). One that the project took back by hand is listed as opening
+///   too: only the agent's own record knows better, and `readonly` does not see that.
+fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> String {
+    let texts = |names: &[String]| names.iter().map(|s| literal(s)).collect::<Vec<_>>().join(", ");
+    let (list, served) = (texts(schemas), texts(served));
     let private = if advisor { "'_partition', o.partition, '_definer', o.definer, " } else { "" };
     format!(
-        "WITH s AS (SELECT n.oid, n.nspname FROM pg_catalog.pg_namespace n WHERE n.nspname IN ({list})), \
-         r AS (SELECT r.rolname, r.oid FROM pg_catalog.pg_roles r WHERE r.rolname IN ('anon', 'authenticated')), \
+        "WITH s AS (SELECT n.oid, n.nspname, n.nspname = ANY (ARRAY[{served}]::pg_catalog.text[]) AS serving \
+                     FROM pg_catalog.pg_namespace n WHERE n.nspname IN ({list})), \
+         r AS (SELECT r.rolname, r.oid FROM pg_catalog.pg_roles r WHERE r.rolname IN ('anon', 'authenticated', 'service_role')), \
          ext AS (SELECT d.objid, d.classid FROM pg_catalog.pg_depend d WHERE d.deptype = 'e'), \
-         d AS (SELECT {serving} AS serving, NOT EXISTS (SELECT 1 FROM r) AS never_on), \
-         rel AS ( \
-           SELECT s.nspname, c.oid, c.relname, c.relkind, c.relrowsecurity, c.relispartition, \
+         rel AS MATERIALIZED ( \
+           SELECT s.nspname, s.serving, c.oid, c.relname, c.relkind, c.relrowsecurity, c.relispartition, \
                   CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned_table' WHEN 'v' THEN 'view' \
                        WHEN 'm' THEN 'materialized_view' ELSE 'foreign_table' END AS kind, \
                   CASE WHEN c.relkind IN ('m', 'f') THEN 'kind_not_supported' \
@@ -115,7 +129,7 @@ fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
                        WHEN c.relkind = 'v' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_options_to_table(c.reloptions) ro \
                               WHERE ro.option_name = 'security_invoker' AND ro.option_value::pg_catalog.bool) \
                          THEN 'not_security_invoker' END AS condition, \
-                  {anon_rel} AS anon, {auth_rel} AS authenticated, \
+                  {anon_rel} AS anon, {auth_rel} AS authenticated, {BY_COLUMN} AS by_column, {SEEN} AS seen, \
                   coalesce((SELECT pg_catalog.json_agg(pg_catalog.json_build_object( \
                      'name', p.polname, \
                      'command', CASE p.polcmd WHEN 'r' THEN 'select' WHEN 'a' THEN 'insert' WHEN 'w' THEN 'update' \
@@ -131,8 +145,14 @@ fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
               AND NOT EXISTS (SELECT 1 FROM ext WHERE ext.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND ext.objid = c.oid) \
          ), \
-         fn AS ( \
-           SELECT s.nspname, f.oid, f.proname, f.prosecdef, pg_catalog.pg_get_function_identity_arguments(f.oid) AS signature, \
+         held AS ( \
+           SELECT rel.*, rel.anon <> '{{}}' OR rel.authenticated <> '{{}}' AS held, \
+                  NOT rel.serving AND NOT rel.by_column \
+                    AND NOT (rel.seen AND (rel.anon <> '{{}}' OR rel.authenticated <> '{{}}')) AS fresh \
+             FROM rel \
+         ), \
+         fn AS MATERIALIZED ( \
+           SELECT s.nspname, s.serving, f.oid, f.proname, f.prosecdef, pg_catalog.pg_get_function_identity_arguments(f.oid) AS signature, \
                   f.prosecdef AND NOT coalesce(EXISTS (SELECT 1 FROM pg_catalog.unnest(f.proconfig) cfg WHERE cfg LIKE 'search\\_path=%'), false) AS path_open, \
                   {anon_fn} AS anon, {auth_fn} AS authenticated \
              FROM pg_catalog.pg_proc f JOIN s ON s.oid = f.pronamespace \
@@ -141,24 +161,21 @@ fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
          ), \
          o AS ( \
            SELECT rel.nspname AS schema, rel.relname AS name, rel.kind, NULL::text AS signature, \
-                  CASE WHEN d.serving THEN rel.anon <> '{{}}' OR rel.authenticated <> '{{}}' \
-                       ELSE rel.condition IS NULL AND (d.never_on OR rel.anon <> '{{}}' OR rel.authenticated <> '{{}}') \
-                  END AS is_open, \
+                  CASE WHEN rel.serving THEN rel.held ELSE rel.condition IS NULL END AS is_open, \
                   CASE WHEN rel.condition IS NOT NULL THEN rel.condition \
-                       WHEN NOT (d.never_on AND NOT d.serving) AND rel.anon = '{{}}' AND rel.authenticated = '{{}}' \
-                         THEN 'revoked' END AS reason, \
+                       WHEN rel.serving AND NOT rel.held THEN 'revoked' END AS reason, \
                   CASE WHEN rel.relkind IN ('r', 'p') THEN rel.relrowsecurity END AS rls, \
                   rel.permits, rel.policies, rel.relispartition AS partition, false AS definer, \
-                  CASE WHEN NOT d.serving AND d.never_on THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.anon END AS anon, \
-                  CASE WHEN NOT d.serving AND d.never_on THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.authenticated END AS authenticated \
-             FROM rel, d \
+                  CASE WHEN rel.fresh THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.anon END AS anon, \
+                  CASE WHEN rel.fresh THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.authenticated END AS authenticated \
+             FROM held rel \
            UNION ALL \
            SELECT fn.nspname, fn.proname, 'function', fn.signature, \
-                  (fn.anon <> '{{}}' OR fn.authenticated <> '{{}}') AND (d.serving OR NOT fn.path_open), \
+                  (fn.anon <> '{{}}' OR fn.authenticated <> '{{}}') AND (fn.serving OR NOT fn.path_open), \
                   CASE WHEN fn.path_open THEN 'search_path_not_fixed' \
                        WHEN fn.anon = '{{}}' AND fn.authenticated = '{{}}' THEN 'not_switched_on' END, \
                   NULL, true, '[]'::json, false, fn.prosecdef, fn.anon, fn.authenticated \
-             FROM fn, d \
+             FROM fn \
          ) \
          SELECT pg_catalog.json_build_object( \
                   'schema', o.schema, 'name', o.name, 'kind', o.kind, 'signature', o.signature, \
@@ -167,7 +184,6 @@ fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
                   'anon', CASE WHEN o.is_open THEN o.anon ELSE '{{}}' END, \
                   'authenticated', CASE WHEN o.is_open THEN o.authenticated ELSE '{{}}' END)::text \
            FROM o ORDER BY o.schema, o.name, o.signature NULLS FIRST LIMIT {limit}",
-        serving = if serving { "true" } else { "false" },
         anon_rel = relation_privileges("anon"),
         auth_rel = relation_privileges("authenticated"),
         anon_fn = function_privileges("anon"),
@@ -200,15 +216,16 @@ impl Objects {
     }
 }
 
-/// What the Data API opens in one database (see [`objects_sql`]); `advisor` adds its own fields.
+/// What the Data API opens in one database's `schemas`, of which it serves `served` now (see
+/// [`objects_sql`]); `advisor` adds its own fields.
 pub async fn objects(
     state: &AppState,
     db_ref: &str,
     schemas: &[String],
-    serving: bool,
+    served: &[String],
     advisor: bool,
 ) -> AppResult<Objects> {
-    let sql = objects_sql(schemas, serving, advisor);
+    let sql = objects_sql(schemas, served, advisor);
     in_time(async {
         let (_turn, mut conn) = open(state, db_ref).await?;
         let listed = conn
