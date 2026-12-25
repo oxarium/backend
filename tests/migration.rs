@@ -1031,6 +1031,47 @@ impl World {
     }
 }
 
+/// Two imports run at a time and one of each workspace: one that waits, for its source or for its database, keeps
+/// nobody else's waiting, and the next one of its own workspace has its turn after it.
+#[tokio::test]
+async fn an_import_that_waits_keeps_no_other_workspace_waiting() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (app, owner, ws) = (&w.stack.app, &w.stack.owner.auth, w.stack.owner.workspace_id);
+    let r = app.post("/v1/workspaces", owner, json!({ "name": "Beta" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let (blog, _) = app.create_project(owner, ws, "blog").await;
+    let (site, _) = app.create_project(owner, r.id_at("/id"), "site").await;
+    let start = async |project: Uuid, body: Value| {
+        let r = app.post(&format!("/v1/projects/{project}/imports"), owner, body).await;
+        r.assert(StatusCode::CREATED, "");
+        r.id_at("/id")
+    };
+    let url = format!("postgresql://nobody:{SOURCE_PASSWORD}@{}/postgres?sslmode=disable", pg_host_port());
+    let refused = json!({ "supabase": { "database_url": url } });
+    // Nothing moves the fake fleet: the database that this one restores into never gets ready.
+    let waits = start(w.project, request(&source, false)).await;
+    let behind = start(blog, refused.clone()).await;
+    let beside = start(site, refused).await;
+
+    let worker = tokio::spawn(oxarium_backend::imports::run(app.state.clone()));
+    let state = async |id: Uuid| w.import(id).await["state"].as_str().unwrap().to_owned();
+    let started = std::time::Instant::now();
+    while state(beside).await != "failed" {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "it waits behind another workspace's");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!((state(waits).await, state(behind).await), ("importing".to_owned(), "queued".to_owned()));
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    app.post_empty(&format!("/v1/imports/{waits}/cancel"), owner).await.assert(StatusCode::OK, "");
+    assert_eq!(w.run().await, 1);
+    assert_eq!(state(behind).await, "failed");
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
 fn vercel_only(request_cutover: bool) -> Value {
     json!({ "vercel": { "token": VERCEL_TOKEN, "project": "my-app" }, "request_cutover": request_cutover })
 }

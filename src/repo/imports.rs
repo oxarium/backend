@@ -135,17 +135,23 @@ pub async fn list(
 }
 
 /// Takes the oldest queued job, or one whose worker stopped renewing its
-/// lease, and leases it to the caller (`attempts` + 1).
+/// lease, and leases it to the caller (`attempts` + 1). A job waits while
+/// another one of its workspace runs. (Of two replicas that ask in the same
+/// moment each may take one: that only costs the others their turn.)
 pub async fn claim(db: impl PgExecutor<'_>) -> Result<Option<ImportRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE imports SET \
            state = CASE WHEN state IN ('queued', 'verifying') THEN 'importing' \
                         WHEN state = 'cutover_queued' THEN 'cutting_over' ELSE state END, \
            attempts = attempts + 1, lease_until = now() + make_interval(secs => $1), updated_at = now() \
-         WHERE id = (SELECT id FROM imports \
-                      WHERE state IN ('queued', 'cutover_queued') \
-                         OR (state IN ('importing', 'verifying', 'cutting_over') AND lease_until < now()) \
-                      ORDER BY lease_until NULLS FIRST, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+         WHERE id = (SELECT i.id FROM imports i \
+                      WHERE (i.state IN ('queued', 'cutover_queued') \
+                             OR (i.state IN ('importing', 'verifying', 'cutting_over') AND i.lease_until < now())) \
+                        AND NOT EXISTS (SELECT 1 FROM imports r \
+                                         WHERE r.workspace_id = i.workspace_id AND r.id <> i.id \
+                                           AND r.state IN ('importing', 'verifying', 'cutting_over') \
+                                           AND r.lease_until >= now()) \
+                      ORDER BY i.lease_until NULLS FIRST, i.id LIMIT 1 FOR UPDATE OF i SKIP LOCKED) \
          RETURNING {COLUMNS}"
     )))
     .bind(f64::from(LEASE_S))

@@ -429,6 +429,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         self.stream
     }
 
+    pub fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
     pub async fn send(&mut self, bytes: &[u8]) -> Result<(), PgError> {
         self.stream.write_all(bytes).await?;
         self.stream.flush().await?;

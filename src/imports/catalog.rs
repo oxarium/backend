@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::JobError;
-use super::source::{SourceConn, query_error, snapshot};
+use super::source::{SILENCE_MAX, SourceConn, TABLE_MAX, query_error, snapshot};
 use crate::db::pgwire::Statement;
 
 /// Schemas Supabase manages; never restored, reported when present.
@@ -265,6 +265,14 @@ pub async fn rows<T: DeserializeOwned>(conn: &mut SourceConn, sql: &str) -> Resu
     rows_with(conn, sql, Vec::new()).await
 }
 
+/// [`rows`] of a statement that reads a whole table before it says anything: the source has more time for it.
+pub async fn rows_of_a_table<T: DeserializeOwned>(conn: &mut SourceConn, sql: &str) -> Result<Vec<T>, JobError> {
+    conn.stream_mut().wait_for(TABLE_MAX);
+    let answered = rows(conn, sql).await;
+    conn.stream_mut().wait_for(SILENCE_MAX);
+    answered
+}
+
 pub async fn rows_with<T: DeserializeOwned>(
     conn: &mut SourceConn,
     sql: &str,
@@ -320,11 +328,11 @@ async fn answer<T: DeserializeOwned>(
         .collect()
 }
 
-/// Runs `sql` under a savepoint: an error (a missing table, a permission)
-/// leaves the snapshot transaction usable and answers `None`.
-pub async fn optional<T: DeserializeOwned>(conn: &mut SourceConn, sql: &str) -> Result<Option<Vec<T>>, JobError> {
+/// Counts a table with `sql` under a savepoint: an error (a missing table, a
+/// permission) leaves the snapshot transaction usable and answers `None`.
+async fn optional<T: DeserializeOwned>(conn: &mut SourceConn, sql: &str) -> Result<Option<Vec<T>>, JobError> {
     conn.simple("SAVEPOINT oxa_optional").await.map_err(|e| query_error(&e))?;
-    match rows(conn, sql).await {
+    match rows_of_a_table(conn, sql).await {
         Ok(found) => {
             conn.simple("RELEASE SAVEPOINT oxa_optional").await.map_err(|e| query_error(&e))?;
             Ok(Some(found))
@@ -592,6 +600,7 @@ mod tests {
 
     use super::*;
     use crate::db::pgwire::PgConn;
+    use crate::imports::source::Patient;
 
     const MIB: usize = 1024 * 1024;
 
@@ -628,7 +637,7 @@ mod tests {
                 }
             }
         });
-        (PgConn::new(Box::new(ours)), served)
+        (PgConn::new(Patient::new(Box::new(ours), SILENCE_MAX)), served)
     }
 
     #[tokio::test]

@@ -498,7 +498,7 @@ impl Reader {
         };
         reader.report.passkeys_unread = columns.unread.contains("webauthn_credentials");
         if columns.has("users", "id") && columns.has("identities", "user_id") {
-            let lists: Vec<Vec<Uuid>> = catalog::rows(conn, &shared_sql(&columns)).await?;
+            let lists: Vec<Vec<Uuid>> = catalog::rows_of_a_table(conn, &shared_sql(&columns)).await?;
             reader.shared = lists.into_iter().flatten().collect();
             reader.sql = users_sql(&columns);
             reader.done = false;

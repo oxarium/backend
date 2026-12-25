@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use super::JobError;
 use super::catalog::{self, Catalog, Function, Table, View, ident, literal, qualified, valid_name};
 use super::report::{DatabaseReport, ExtensionReport, Policy, RoleReport, TableReport, clip, push};
-use super::source::{SESSION_SETTINGS, Stream};
+use super::source::{self, SESSION_SETTINGS, Stream};
 use crate::db::migrations::LOCKED_SCHEMAS;
 use crate::db::pgwire::{CopyOut, PgConn, PgError};
 use crate::domain::Extension;
@@ -26,7 +26,7 @@ fn lost(err: PgError) -> JobError {
 
 fn source_lost(err: PgError) -> JobError {
     tracing::warn!(error = %err, "import source connection failed");
-    JobError::new("source_unreachable", "The connection to the source was lost.")
+    source::lost(&err)
 }
 
 /// Session settings on the target, then the transaction.
