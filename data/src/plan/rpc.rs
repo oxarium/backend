@@ -46,6 +46,8 @@ pub struct Call<'a> {
     pub query: &'a Query,
     pub count: Count,
     pub role: Role,
+    /// Looked at in the statement where the call may write, which then changes nothing.
+    pub expected: Expected,
 }
 
 /// What the answer is made of.
@@ -153,6 +155,16 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
             w.source = Some(call_sql);
             (w.statement(&node, call.count)?, if f.set { Shape::Many } else { Shape::One })
         }
+    };
+    let guard = if shape == Shape::Many && call.post && f.volatile {
+        w.unless(call.expected, "pg_catalog.count(q.j) AS n FROM q")
+    } else {
+        String::new()
+    };
+    let sql = if guard.is_empty() {
+        sql
+    } else {
+        format!("WITH q AS MATERIALIZED ({sql}) {guard}SELECT q.total, q.j FROM q")
     };
     Ok(Called { plan: finished(sql, w.params, limits)?, shape, volatile: f.volatile })
 }
@@ -314,6 +326,7 @@ mod tests {
             query: &query,
             count: Count::None,
             role: Role::Anon,
+            expected: Expected::default(),
         };
         plan_call(&schema(), &call, &PlanLimits::default())
     }
@@ -359,6 +372,7 @@ mod tests {
                 query: &query,
                 count,
                 role,
+                expected: Expected::default(),
             };
             plan_call(&schema(), &call, &PlanLimits::default())
         };

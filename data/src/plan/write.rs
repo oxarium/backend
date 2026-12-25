@@ -9,7 +9,7 @@
 //!   of the columns it needs (only those the caller may read, so `RETURNING` needs no privilege the
 //!   caller lacks). Without it nothing is returned: no `RETURNING`, so a table that a visitor may
 //!   insert into but not read takes the insert (Postgres applies the `SELECT` policies to rows
-//!   that `RETURNING` reads).
+//!   that `RETURNING` reads). To count the rows it returns `1` for each, which reads nothing of them.
 //! - `missing=default`: the objects are grouped by the keys they have, an `INSERT` a group, each
 //!   writing only its keys, so that Postgres gives the others their defaults. The rows come back
 //!   group by group.
@@ -58,7 +58,11 @@ pub struct Write<'a> {
     /// `Prefer: missing=default`: with `columns`, a key an object lacks takes the column's default,
     /// not null.
     pub missing_default: bool,
+    pub expected: Expected,
 }
+
+/// The number of rows written.
+const COUNT_W: &str = "pg_catalog.count(*) AS n FROM w";
 
 /// Bytes of a body at most (the HTTP route's own limit).
 pub const BODY_MAX: usize = 1 << 20;
@@ -216,14 +220,12 @@ impl<'q> Writer<'_, 'q> {
         } else {
             "NULL::pg_catalog.int8".to_owned()
         };
+        let guard = self.unless(write.expected, COUNT_W);
         if !write.representation {
-            // Run to completion though nothing reads it; no RETURNING but an upsert's.
-            if merges {
-                let head = with_w(&actions, Some(&inserted));
-                return Ok(format!("{head} SELECT {total} AS total, NULL::pg_catalog.json AS j"));
-            }
-            let head = with_w(&actions, None);
-            return Ok(format!("{head} SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.json AS j WHERE false"));
+            // Run to completion though nothing reads it; RETURNING only what is counted.
+            let counted = if merges { Some(inserted.as_str()) } else { (!guard.is_empty()).then_some("1 AS one") };
+            let head = with_w(&actions, counted);
+            return Ok(format!("{head} {guard}SELECT {total} AS total, NULL::pg_catalog.json AS j"));
         }
         let a = self.alias("a");
         let mut row = Row::new(&a);
@@ -244,7 +246,7 @@ impl<'q> Writer<'_, 'q> {
         let order = self.order(node, &r)?;
         let head = with_w(&actions, Some(&returning));
         Ok(format!(
-            "{head} SELECT {total} AS total, {json} AS j FROM (SELECT {} FROM w {r}{order}) {a}{joins}",
+            "{head} {guard}SELECT {total} AS total, {json} AS j FROM (SELECT {} FROM w {r}{order}) {a}{joins}",
             row.projection(&r)
         ))
     }

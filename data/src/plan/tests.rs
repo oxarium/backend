@@ -480,7 +480,9 @@ fn write_plan(
     representation: bool,
 ) -> Result<Plan, PlanError> {
     let query = parse_query(q, &Limits::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
-    let write = Write { schema: "public", relation, query: &query, role, kind, representation, missing_default: false };
+    let (missing_default, expected) = (false, Expected::default());
+    let write =
+        Write { schema: "public", relation, query: &query, role, kind, representation, missing_default, expected };
     plan_write(&fixture(), &write, &PlanLimits::default())
 }
 
@@ -634,6 +636,7 @@ fn missing_default_writes_each_group_of_objects_with_its_own_keys() {
         kind: WriteKind::Insert { body: &rows, conflict: None },
         representation: true,
         missing_default,
+        expected: Expected::default(),
     };
     let p = plan_write(&fixture(), &write(true), &PlanLimits::default()).unwrap();
     assert!(
@@ -685,6 +688,7 @@ fn a_statement_has_a_longest_text() {
             kind: WriteKind::Insert { body: &rows, conflict: None },
             representation,
             missing_default: true,
+            expected: Expected::default(),
         };
         assert!(plan_write(&fixture(), &write, &PlanLimits::default()).is_ok());
         let short = PlanLimits { max_sql: 600, ..few };

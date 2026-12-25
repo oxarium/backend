@@ -1309,6 +1309,8 @@ impl<'q> Writer<'_, 'q> {
     }
 }
 
+mod rows;
+pub use rows::Expected;
 mod write;
 pub use write::{BODY_MAX, Body, Conflict, Write, WriteKind, plan_write, read_body};
 mod rpc;

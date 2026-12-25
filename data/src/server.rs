@@ -26,8 +26,8 @@ use crate::conn::Dropped;
 use crate::errors::{Told, told};
 use crate::parse::{Limits, parse_query};
 use crate::plan::{
-    ArgValue, Call, Conflict, Count, Plan, PlanError, PlanLimits, Read, Role, Shape, Write, WriteKind, plan_call,
-    plan_read, plan_write,
+    ArgValue, Call, Conflict, Count, Expected, Plan, PlanError, PlanLimits, Read, Role, Shape, Write, WriteKind,
+    plan_call, plan_read, plan_write,
 };
 use crate::pool::{Dial, Pool, Room};
 use crate::report::Report;
@@ -220,6 +220,7 @@ struct Asked<'a> {
     relation: &'a str,
     schema: &'a str,
     role: Role,
+    media: Media,
     settings: &'a crate::snapshot::Settings,
 }
 
@@ -233,6 +234,8 @@ struct Planned {
     /// The first row of a read's page.
     offset: u64,
     representation: bool,
+    /// What may write looks at it in its statement.
+    expected: Expected,
 }
 
 /// The settings of a request that are made from it.
@@ -623,6 +626,7 @@ impl<C: Connect> Service<C> {
             relation: &relation,
             schema: &schema,
             role,
+            media,
             settings: &served.db.settings,
         };
         // A long statement takes milliseconds to write. A project writes one at a time, so the others' requests come
@@ -632,7 +636,7 @@ impl<C: Connect> Service<C> {
         } else {
             None
         };
-        let Planned { plan, write, shape, offset, representation } =
+        let Planned { plan, write, shape, offset, representation, expected } =
             self.planned(&asked, schema_cache, body.as_ref())?;
         let role_name = caller.role();
         let (claims, sub) = match caller {
@@ -730,7 +734,7 @@ impl<C: Connect> Service<C> {
             }
         };
         if let Err(e) = &ran.outcome.answered {
-            return Err(server_error(e, role));
+            return Err(expected.refused(e).map_or_else(|| server_error(e, role), refused));
         }
         if let Some(why) = ran.outcome.dropped {
             return Err(without_rows(why, write));
@@ -744,15 +748,18 @@ impl<C: Connect> Service<C> {
                 "the database answered what the plan did not ask".into(),
             )
         })?;
+        if !write && let Some(e) = expected.refusal(page.rows) {
+            return Err(refused(e));
+        }
         if let Some(shape) = shape {
-            return call_answer(method, shape, page, media);
+            return Ok(call_answer(method, shape, page, media));
         }
         if writes {
             // An upsert that merges and inserted nothing: 200.
             let merged = method == Method::POST
                 && prefer(headers, "resolution=merge-duplicates")
                 && page.total.is_some_and(|inserted| inserted == 0);
-            return write_answer(method, representation, merged, page, media);
+            return Ok(write_answer(method, representation, merged, page, media));
         }
         // As PostgREST: with a known total, a page that does not hold every row is partial, and one
         // that starts past the end cannot be given.
@@ -772,25 +779,11 @@ impl<C: Connect> Service<C> {
             Some(total) if page.rows < total => StatusCode::PARTIAL_CONTENT,
             _ => StatusCode::OK,
         };
-        let (body, content_type) = match media {
-            Media::Json => (page.array(), "application/json; charset=utf-8"),
-            Media::Object => {
-                if page.rows != 1 {
-                    return Err(error_with(
-                        StatusCode::NOT_ACCEPTABLE,
-                        "PGRST116",
-                        "Cannot coerce the result to a single JSON object".to_owned(),
-                        Some(format!("The result contains {} rows", page.rows)),
-                    ));
-                }
-                // The array of one row without its brackets.
-                (page.object(), "application/vnd.pgrst.object+json; charset=utf-8")
-            }
-        };
+        let body = page.body(media);
         let mut answer = Response::new(if method == Method::HEAD { Bytes::new().into() } else { body });
         *answer.status_mut() = status;
         let h = answer.headers_mut();
-        h.insert("content-type", HeaderValue::from_static(content_type));
+        h.insert("content-type", media.header());
         if let Ok(v) = HeaderValue::from_str(&page.range) {
             h.insert("content-range", v);
         }
@@ -800,7 +793,7 @@ impl<C: Connect> Service<C> {
     /// The plan of a request, from all that it says: what is built on the way is gone when this returns, so
     /// only as many requests as there are threads have it at a time.
     fn planned(&self, asked: &Asked<'_>, schema_cache: &Schema, body: Option<&Bytes>) -> Result<Planned, Answer> {
-        let &Asked { method, uri, headers, function, relation, schema, role, settings } = asked;
+        let &Asked { method, uri, headers, function, relation, schema, role, media, settings } = asked;
         let writes = method != Method::GET && method != Method::HEAD;
         // A call by GET: the parameters named like an argument of the function are its arguments.
         let mut args: Vec<(String, ArgValue)> = Vec::new();
@@ -858,6 +851,7 @@ impl<C: Connect> Service<C> {
         let limits =
             PlanLimits { max_rows: settings.max_rows, answer_bytes: ANSWER_MAX as u64, ..PlanLimits::default() };
         let representation = prefer(headers, "return=representation");
+        let expected = Expected { one: media == Media::Object };
         let offset = || query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value);
         if let Some(name) = function {
             let json = body.filter(|b| !b.iter().all(u8::is_ascii_whitespace));
@@ -879,6 +873,7 @@ impl<C: Connect> Service<C> {
                 query: &query,
                 count,
                 role,
+                expected,
             };
             let called = plan_call(schema_cache, &call, &limits).map_err(refused)?;
             return Ok(Planned {
@@ -888,12 +883,14 @@ impl<C: Connect> Service<C> {
                 shape: Some(called.shape),
                 offset: offset(),
                 representation,
+                // One value or one row by its type is always one.
+                expected: if called.shape == Shape::Many { expected } else { Expected::default() },
             });
         }
         if !writes {
             let read = Read { schema, relation, query: &query, count, role };
             let plan = plan_read(schema_cache, &read, &limits).map_err(refused)?;
-            return Ok(Planned { plan, write: false, shape: None, offset: offset(), representation });
+            return Ok(Planned { plan, write: false, shape: None, offset: offset(), representation, expected });
         }
         let nothing = Bytes::new();
         let read = |array| crate::plan::read_body(body.unwrap_or(&nothing), query.columns.as_deref(), array);
@@ -915,9 +912,9 @@ impl<C: Connect> Service<C> {
             WriteKind::Delete
         };
         let missing_default = prefer(headers, "missing=default");
-        let spec = Write { schema, relation, query: &query, role, kind, representation, missing_default };
+        let spec = Write { schema, relation, query: &query, role, kind, representation, missing_default, expected };
         let plan = plan_write(schema_cache, &spec, &limits).map_err(refused)?;
-        Ok(Planned { plan, write: true, shape: None, offset: 0, representation })
+        Ok(Planned { plan, write: true, shape: None, offset: 0, representation, expected })
     }
 
     /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
@@ -1103,6 +1100,15 @@ enum Media {
     Object,
 }
 
+impl Media {
+    fn header(self) -> HeaderValue {
+        HeaderValue::from_static(match self {
+            Self::Json => "application/json; charset=utf-8",
+            Self::Object => "application/vnd.pgrst.object+json; charset=utf-8",
+        })
+    }
+}
+
 /// The media type of the answer from `Accept`, the first in the list this server makes (no
 /// `Accept` is JSON); `Err` with the list when it makes none of them (CSV is not made yet).
 fn media(headers: &HeaderMap) -> Result<Media, String> {
@@ -1161,55 +1167,31 @@ fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>
 }
 
 /// The answer of a call: nothing (`204`), the one value or row itself, or the rows.
-fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> Result<Answer, Answer> {
+fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> Answer {
     let body = match shape {
         Shape::Void => {
             let mut answer = Response::new(Bytes::new().into());
             *answer.status_mut() = StatusCode::NO_CONTENT;
             answer.headers_mut().insert("content-range", HeaderValue::from_static("0-0/*"));
-            return Ok(answer);
+            return answer;
         }
         // The array of one without its brackets; `null` when there was no row.
-        Shape::One if page.rows == 1 => page.object(),
+        Shape::One if page.rows == 1 => page.body(Media::Object),
         Shape::One => Bytes::from_static(b"null").into(),
-        Shape::Many => match media {
-            Media::Json => page.array(),
-            Media::Object => {
-                if page.rows != 1 {
-                    return Err(error_with(
-                        StatusCode::NOT_ACCEPTABLE,
-                        "PGRST116",
-                        "Cannot coerce the result to a single JSON object".to_owned(),
-                        Some(format!("The result contains {} rows", page.rows)),
-                    ));
-                }
-                page.object()
-            }
-        },
-    };
-    let content_type = if shape == Shape::Many && media == Media::Object {
-        "application/vnd.pgrst.object+json; charset=utf-8"
-    } else {
-        "application/json; charset=utf-8"
+        Shape::Many => page.body(media),
     };
     let mut answer = Response::new(if *method == Method::HEAD { Bytes::new().into() } else { body });
     let h = answer.headers_mut();
-    h.insert("content-type", HeaderValue::from_static(content_type));
+    h.insert("content-type", media.header());
     if let Ok(v) = HeaderValue::from_str(&page.range) {
         h.insert("content-range", v);
     }
-    Ok(answer)
+    answer
 }
 
 /// The answer of a write, as PostgREST gives it: `201` for an insert (`200` for an upsert that
 /// only merged), else `200`, or `204` without the rows; `Content-Range` `*/*` for an insert or a delete.
-fn write_answer(
-    method: &Method,
-    representation: bool,
-    merged: bool,
-    mut page: Page,
-    media: Media,
-) -> Result<Answer, Answer> {
+fn write_answer(method: &Method, representation: bool, merged: bool, mut page: Page, media: Media) -> Answer {
     if *method == Method::POST || *method == Method::DELETE {
         page.range = "*/*".to_owned();
     }
@@ -1222,31 +1204,16 @@ fn write_answer(
     } else {
         StatusCode::NO_CONTENT
     };
-    let (body, content_type) = match (representation, media) {
-        (false, _) => (Bytes::new().into(), None),
-        (true, Media::Json) => (page.array(), Some("application/json; charset=utf-8")),
-        (true, Media::Object) => {
-            if page.rows != 1 {
-                return Err(error_with(
-                    StatusCode::NOT_ACCEPTABLE,
-                    "PGRST116",
-                    "Cannot coerce the result to a single JSON object".to_owned(),
-                    Some(format!("The result contains {} rows", page.rows)),
-                ));
-            }
-            (page.object(), Some("application/vnd.pgrst.object+json; charset=utf-8"))
-        }
-    };
-    let mut answer = Response::new(body);
+    let mut answer = Response::new(if representation { page.body(media) } else { Bytes::new().into() });
     *answer.status_mut() = status;
     let h = answer.headers_mut();
-    if let Some(content_type) = content_type {
-        h.insert("content-type", HeaderValue::from_static(content_type));
+    if representation {
+        h.insert("content-type", media.header());
     }
     if let Ok(v) = HeaderValue::from_str(&page.range) {
         h.insert("content-range", v);
     }
-    Ok(answer)
+    answer
 }
 
 /// One page of a read.
@@ -1259,13 +1226,9 @@ struct Page {
 }
 
 impl Page {
-    fn array(&mut self) -> Payload {
-        Payload::rows(std::mem::take(&mut self.json), true)
-    }
-
-    /// The one row, without the array's brackets.
-    fn object(&mut self) -> Payload {
-        Payload::rows(std::mem::take(&mut self.json), false)
+    /// The rows as an array, or the one row by itself.
+    fn body(&mut self, media: Media) -> Payload {
+        Payload::rows(std::mem::take(&mut self.json), media == Media::Json)
     }
 }
 
@@ -1524,12 +1487,12 @@ mod tests {
         let rows = [row(&[None, Some(r#"{"id":1}"#)]), row(&[None, Some(r#"{"id":2}"#)])];
         let mut page = rows_body(rows.to_vec(), 10).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
-        assert_eq!(&page.array().part(usize::MAX).0[..], br#"[{"id":1},{"id":2}]"#);
+        assert_eq!(&page.body(Media::Json).part(usize::MAX).0[..], br#"[{"id":1},{"id":2}]"#);
         let page = rows_body(vec![row(&[Some("7"), Some("{}")]), row(&[Some("7"), Some("{}")])], 4).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("4-5/7", 2, Some(7)));
         let mut page = rows_body(vec![row(&[Some("0"), None])], 0).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
-        assert_eq!(&page.array().part(usize::MAX).0[..], b"[]");
+        assert_eq!(&page.body(Media::Json).part(usize::MAX).0[..], b"[]");
         let page = rows_body(Vec::new(), 3).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/*", 0, None));
         assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's two columns");
