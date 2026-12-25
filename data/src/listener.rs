@@ -13,7 +13,6 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
 use crate::MAX_CONNECTIONS;
-use crate::budget::{Timed, UNREAD};
 use crate::server::{Connect, Service};
 
 /// A request's head must arrive within this.
@@ -63,15 +62,12 @@ pub async fn serve<C: Connect>(listener: TcpListener, service: Arc<Service<C>>, 
         let (service, leaving, mut stopping) = (service.clone(), leaving.clone(), stopping.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            // A client that does not take its answer for this long loses the connection.
-            let tcp = Timed::new(tcp, UNREAD);
+            let tcp = service.stream(tcp);
             let ledger = tcp.ledger();
-            let asked = Arc::new(AtomicBool::new(false));
-            let asks = asked.clone();
+            let known = ledger.clone();
             let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                asks.store(true, Ordering::Relaxed);
+                ledger.begins(&mut req);
                 let (service, leaving) = (service.clone(), leaving.clone());
-                req.extensions_mut().insert(ledger.clone());
                 async move {
                     let mut answer = service.handle(req).await?;
                     if leaving.load(Ordering::Relaxed) {
@@ -88,7 +84,7 @@ pub async fn serve<C: Connect>(listener: TcpListener, service: Arc<Service<C>>, 
             tokio::pin!(conn);
             let ends = async {
                 let _ = stopping.wait_for(|stopped| *stopped).await;
-                if !asked.load(Ordering::Relaxed) {
+                if !known.asked() {
                     tokio::time::sleep(FIRST_REQUEST).await;
                 }
             };

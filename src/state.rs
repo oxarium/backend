@@ -105,6 +105,8 @@ pub struct AppInner {
     pub turns: crate::turns::Turns,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
+    /// Bodies over 64 KiB that anybody may send to the public API (GitHub's webhook).
+    pub bodies: crate::http::bodies::Bodies,
     /// A planned control-database restart (self-host.md "upgrade").
     pub hold: crate::http::hold::Hold,
     pub agent_in_flight: crate::http::inflight::InFlight,
@@ -172,6 +174,7 @@ impl AppState {
             tokens: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             setup,
             api_in_flight: crate::http::inflight::InFlight::new("api", "/v1/", config_limits.0),
+            bodies: Default::default(),
             hold: crate::http::hold::Hold::default(),
             agent_in_flight: crate::http::inflight::InFlight::new("agent", "/agent/v1/", config_limits.1)
                 .with_retryable_writes(),

@@ -10,8 +10,9 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
-use crate::schema::{Arg, Column, ForeignKey, Function, Relation, RelationId, Returns, Schema};
+use crate::schema::{Arg, Column, ForeignKey, Function, Keys, Listed, Names, Relation, RelationId, Returns, Schema};
 
 /// Schemas that are never exposed, whatever the setting says (besides `pg_*` and those the
 /// bootstrap superuser owns).
@@ -175,12 +176,16 @@ pub fn exposed(schemas: &[String]) -> Vec<String> {
     schemas.iter().filter(|s| !s.starts_with("pg_") && !SYSTEM_SCHEMAS.contains(&s.as_str())).cloned().collect()
 }
 
+/// What [`LOAD_SQL`] answers. Its parts are read one after the other: all of them at once would take several
+/// times as much as the answer.
 #[derive(Deserialize)]
-struct Loaded {
-    relations: Vec<LoadedRelation>,
-    foreign_keys: Vec<LoadedKey>,
-    #[serde(default)]
-    functions: Vec<LoadedFunction>,
+struct Loaded<'a> {
+    #[serde(borrow)]
+    relations: Vec<&'a RawValue>,
+    #[serde(borrow)]
+    foreign_keys: Vec<&'a RawValue>,
+    #[serde(borrow, default)]
+    functions: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -226,21 +231,22 @@ struct LoadedKey {
 
 /// The schema cache from what [`LOAD_SQL`] answered.
 pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
-    let loaded: Loaded = serde_json::from_slice(json)?;
+    let loaded: Loaded<'_> = serde_json::from_slice(json)?;
     let mut schema = Schema::new();
     let mut by_oid: HashMap<u32, RelationId> = HashMap::new();
     for r in loaded.relations {
-        let columns = r
-            .columns
-            .into_iter()
-            .map(|(name, type_oid, array_oid, variable_length)| Column { name, type_oid, array_oid, variable_length })
-            .collect();
-        let unique = r.unique.into_iter().flatten().collect();
-        if let Some(id) = schema.add_relation(Relation { schema: r.schema, name: r.name, columns, unique }) {
+        let r: LoadedRelation = serde_json::from_str(r.get())?;
+        let columns =
+            listed(r.columns.iter().map(|(name, ..)| name.as_str()), r.columns.iter().map(|(_, t, a, v)| (*t, *a, *v)));
+        let unique = Keys::text(r.unique.iter().flatten());
+        let relation =
+            Relation { schema: &r.schema, name: &r.name, columns: columns.columns(), unique: Keys::of(&unique) };
+        if let Some(id) = schema.add_relation(&relation) {
             by_oid.insert(r.oid, id);
         }
     }
     for f in loaded.functions {
+        let f: LoadedFunction = serde_json::from_str(f.get())?;
         let returns = if f.returns == VOID && !f.set {
             Returns::Void
         } else if let Some(&id) = by_oid.get(&f.relation) {
@@ -249,27 +255,24 @@ pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
             // Rows of a relation the role may not read: not callable for it.
             continue;
         } else if !f.columns.is_empty() {
-            let columns = f
-                .columns
-                .into_iter()
-                .enumerate()
-                .map(|(i, (name, type_oid, array_oid, variable_length))| Column {
-                    name: name.filter(|n| !n.is_empty()).unwrap_or_else(|| format!("column{}", i + 1)),
-                    type_oid,
-                    array_oid,
-                    variable_length,
-                })
-                .collect();
-            let shape = Relation { schema: f.schema.clone(), name: f.name.clone(), columns, unique: Vec::new() };
-            Returns::Rows { relation: schema.add_shape(shape) }
+            // An unnamed one is called by its place, as in Postgres.
+            let named = |(i, (name, ..)): (usize, &(Option<String>, u32, u32, bool))| match name.as_deref() {
+                None | Some("") => format!("column{}", i + 1),
+                Some(name) => name.to_owned(),
+            };
+            let names: Vec<String> = f.columns.iter().enumerate().map(named).collect();
+            let columns = listed(names.iter().map(String::as_str), f.columns.iter().map(|(_, t, a, v)| (*t, *a, *v)));
+            let shape =
+                Relation { schema: &f.schema, name: &f.name, columns: columns.columns(), unique: Keys::default() };
+            Returns::Rows { relation: schema.add_shape(&shape) }
         } else {
             Returns::Scalar { type_oid: f.returns }
         };
-        let args = f.args.into_iter().map(|(name, type_oid, array)| Arg { name, type_oid, array }).collect();
-        schema.add_function(Function {
-            schema: f.schema,
-            name: f.name,
-            args,
+        let args: Listed = f.args.iter().map(|(name, t, array)| Arg { name, type_oid: *t, array: *array }).collect();
+        schema.add_function(&Function {
+            schema: &f.schema,
+            name: &f.name,
+            args: args.args(),
             defaults: f.defaults,
             volatile: f.volatile,
             set: f.set,
@@ -277,24 +280,33 @@ pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
         });
     }
     for k in loaded.foreign_keys {
+        let k: LoadedKey = serde_json::from_str(k.get())?;
         let (Some(&from), Some(&to)) = (by_oid.get(&k.from), by_oid.get(&k.to)) else { continue };
+        let (from_columns, to_columns) = (Names::text(&k.from_columns), Names::text(&k.to_columns));
         // A key over a column the role may not read is left out by `add_foreign_key`.
-        schema.add_foreign_key(ForeignKey {
-            name: k.name,
+        schema.add_foreign_key(&ForeignKey {
+            name: &k.name,
             from,
-            from_columns: k.from_columns,
+            from_columns: Names::of(&from_columns),
             to,
-            to_columns: k.to_columns,
+            to_columns: Names::of(&to_columns),
         });
     }
+    schema.done();
     Ok(schema)
+}
+
+/// Columns of these names, and of these types: `(type oid, array type oid, variable length)`.
+fn listed<'a>(names: impl Iterator<Item = &'a str>, types: impl Iterator<Item = (u32, u32, bool)>) -> Listed {
+    let column = |(name, (type_oid, array_oid, variable_length))| Column { name, type_oid, array_oid, variable_length };
+    names.zip(types).map(column).collect()
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{Returns, build, exposed, statement_timeout_ms, timeout_ms};
+    use super::{Names, Returns, build, exposed, statement_timeout_ms, timeout_ms};
 
     #[test]
     fn role_timeouts_are_read_as_postgres_reads_them() {
@@ -327,10 +339,70 @@ mod tests {
         let s = build(json).unwrap();
         let posts = s.find("public", "posts").unwrap();
         assert_eq!(s.relation(posts).columns.len(), 2);
-        assert!(s.relation(posts).is_unique(&["id".to_owned()]));
+        assert!(s.relation(posts).is_unique(Names::of("id")));
         assert_eq!(s.foreign_keys().len(), 1, "keys over unreadable columns or other relations are left out");
-        assert_eq!(s.foreign_keys()[0].name, "posts_author_id_fkey");
+        assert_eq!(s.foreign_keys().next().unwrap().name, "posts_author_id_fkey");
         assert!(build(b"{}").is_err());
+    }
+
+    /// Whatever a schema is full of: what stays in memory is smaller than the answer it was read from, which has a
+    /// limit. Each is given in as few bytes as it can have.
+    #[test]
+    fn the_cache_takes_less_than_the_answer_it_was_read_from() {
+        let some = |n: usize, one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<Vec<_>>().join(", ");
+        let answer = |relations: String, keys: String, functions: String| {
+            format!(r#"{{"relations" : [{relations}], "foreign_keys" : [{keys}], "functions" : [{functions}]}}"#)
+        };
+        let relation = |i: usize, columns: &str, unique: &str| {
+            format!(
+                r#"{{"oid" : {}, "schema" : "a", "name" : "{i:x}", "columns" : [{columns}], "unique" : [{unique}]}}"#,
+                16384 + i
+            )
+        };
+        let function = |i: usize, args: &str, columns: &str| {
+            format!(
+                r#"{{"schema" : "a", "name" : "{i:x}", "volatile" : true, "set" : true, "returns" : 2249, "relation" : 0, "defaults" : 0, "of_table" : false, "args" : [{args}], "columns" : [{columns}]}}"#
+            )
+        };
+        let column = r#"["a", 23, 0, false]"#;
+        let columns = some(1600, &|i| format!(r#"["{i:x}", 23, 0, false]"#));
+        let list = |part: &str, n: usize| vec![part; n].join(", ");
+        for (what, answer) in [
+            ("tables of a column", answer(some(3000, &|i| relation(i, column, "")), String::new(), String::new())),
+            ("columns", answer(some(40, &|i| relation(i, &columns, "")), String::new(), String::new())),
+            (
+                "unique keys",
+                answer(some(3, &|i| relation(i, column, &list(r#"["a"]"#, 9000))), String::new(), String::new()),
+            ),
+            (
+                "foreign keys",
+                answer(
+                    relation(0, column, ""),
+                    list(
+                        r#"{"name" : "a", "from" : 16384, "to" : 16384, "from_columns" : ["a"], "to_columns" : ["a"]}"#,
+                        3000,
+                    ),
+                    String::new(),
+                ),
+            ),
+            ("functions", answer(String::new(), String::new(), some(3000, &|i| function(i, "", "")))),
+            (
+                "arguments",
+                answer(String::new(), String::new(), some(300, &|i| function(i, &list(r#"["", 23, false]"#, 100), ""))),
+            ),
+            (
+                "rows",
+                answer(
+                    String::new(),
+                    String::new(),
+                    some(300, &|i| function(i, "", &list("[null, 23, 0, false]", 100))),
+                ),
+            ),
+        ] {
+            let schema = build(answer.as_bytes()).unwrap();
+            println!("{what}: {} bytes of {}", schema.bytes(), answer.len());
+            assert!(schema.bytes() < answer.len(), "{what}: {} bytes of {}", schema.bytes(), answer.len());
+        }
     }
 
     #[test]
@@ -352,12 +424,12 @@ mod tests {
         let s = build(json).unwrap();
         assert_eq!(s.functions("api", "ping").next().unwrap().returns, Returns::Void);
         let add = s.functions("api", "add").next().unwrap();
-        assert_eq!((add.returns.clone(), add.args.len(), add.defaults), (Returns::Scalar { type_oid: 23 }, 2, 1));
+        assert_eq!((add.returns, add.args.len(), add.defaults), (Returns::Scalar { type_oid: 23 }, 2, 1));
         assert_eq!(add.args.iter().map(|a| a.array).collect::<Vec<_>>(), [false, true]);
         let authors = s.find("api", "authors").unwrap();
         assert_eq!(s.functions("api", "authors_of").next().unwrap().returns, Returns::Rows { relation: authors });
         let Returns::Rows { relation } = s.functions("api", "pairs").next().unwrap().returns else { panic!() };
-        let names: Vec<&str> = s.relation(relation).columns.iter().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = s.relation(relation).columns.iter().map(|c| c.name).collect();
         assert_eq!(names, ["x", "column2"]);
         assert!(s.find("api", "pairs").is_none(), "a function's rows are no relation by name");
         assert!(s.functions("api", "closed_rows").next().is_none(), "rows of a closed table: not callable");

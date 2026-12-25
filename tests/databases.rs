@@ -6250,6 +6250,59 @@ async fn the_data_service_waits_for_an_agent_that_knows_it() {
     c.drop_test_databases().await;
 }
 
+/// The roles of the Data API, as the agent makes them, in the test server that every test shares.
+const DATA_API_ROLES: &str = "DO $$ DECLARE r text; BEGIN \
+     FOREACH r IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP \
+       BEGIN EXECUTE format('CREATE ROLE %I NOLOGIN', r); \
+       EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; \
+     END LOOP; END $$;";
+
+/// While the API is off, its list says what switching on opens, also where the API was on before:
+/// a table with row level security that nobody granted opens with the defaults.
+#[tokio::test]
+async fn the_data_apis_list_says_what_switching_on_opens() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    // It was on before: the roles are there, and `service_role` has its grant on what it saw then.
+    let sql = format!(
+        "{DATA_API_ROLES} \
+         CREATE TABLE made_since (id int); \
+         CREATE TABLE granted_since (id int); GRANT SELECT ON granted_since TO anon; \
+         CREATE TABLE by_column (id int, secret text); GRANT SELECT (id) ON by_column TO anon; \
+         CREATE TABLE narrowed (id int); GRANT SELECT, INSERT, UPDATE, DELETE ON narrowed TO service_role; \
+         GRANT SELECT ON narrowed TO authenticated; \
+         CREATE TABLE no_rls (id int); GRANT SELECT ON no_rls TO service_role; \
+         ALTER TABLE made_since ENABLE ROW LEVEL SECURITY; ALTER TABLE granted_since ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE by_column ENABLE ROW LEVEL SECURITY; ALTER TABLE narrowed ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY everyone ON granted_since FOR SELECT USING (true); \
+         CREATE VIEW invoker_view WITH (security_invoker = on) AS SELECT 1 AS one;"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
+
+    let r = app.get(&format!("/v1/projects/{project}/data-api/objects?environment_id={prod}"), auth).await;
+    r.assert(StatusCode::OK, "");
+    let listed = |name: &str| {
+        let rows = r.body["data"].as_array().unwrap();
+        let o = rows.iter().find(|o| o["name"] == name).unwrap_or_else(|| panic!("{name}: {}", r.text));
+        json!([o["state"], o["reason"], o["anon"], o["authenticated"]])
+    };
+    let all = json!(["delete", "insert", "select", "update"]);
+    assert_eq!(listed("made_since"), json!(["no_policy", null, all, all]));
+    assert_eq!(listed("granted_since"), json!(["open", null, all, all]), "the defaults come beside its own grant");
+    assert_eq!(listed("invoker_view"), json!(["open", null, all, all]));
+    // What the project said by column stands, and what it left of a table that was open.
+    assert_eq!(listed("by_column"), json!(["no_policy", null, ["select"], []]));
+    assert_eq!(listed("narrowed"), json!(["no_policy", null, [], ["select"]]));
+    assert_eq!(listed("no_rls"), json!(["closed", "rls_off", [], []]));
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn the_data_api_switch_reaches_the_spec() {
     let c = Cluster::start_with(|env| {
@@ -6327,10 +6380,7 @@ async fn the_data_api_switch_reaches_the_spec() {
             .cloned()
             .unwrap_or_else(|| panic!("{name}: {}", r.text))
     };
-    // Roles are the test server's, shared by every test: `anon` may exist already, and then the
-    // table without grants is "revoked" instead of getting the defaults.
-    assert_ne!(object("notes")["reason"], "rls_off", "{}", r.text);
-    assert_eq!(object("notes")["rls"], true);
+    assert_eq!((object("notes")["state"].clone(), object("notes")["rls"].clone()), (json!("no_policy"), json!(true)));
     assert_eq!(
         (object("open_items")["state"].clone(), object("open_items")["reason"].clone()),
         (json!("closed"), json!("rls_off"))
@@ -6413,18 +6463,11 @@ async fn the_data_api_switch_reaches_the_spec() {
     // trigger in this database) on a table without RLS is open, and a view whose
     // security_invoker is spelled `t` is no "not_security_invoker".
     let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        "DO $$ BEGIN \
-           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF; \
-           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF; \
-         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$; \
-         GRANT SELECT ON open_items TO anon; \
+    let sql = format!(
+        "{DATA_API_ROLES} GRANT SELECT ON open_items TO anon; \
          CREATE VIEW short_invoker WITH (security_invoker = t) AS SELECT 1 AS one;"
-            .to_owned(),
-    ))
-    .execute(&mut admin)
-    .await
-    .unwrap();
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
     admin.close().await.ok();
     c.pg_block.lock().unwrap()["data_api"] = json!({ "state": "on", "error": null });
     c.converge(&c.db_node).await;

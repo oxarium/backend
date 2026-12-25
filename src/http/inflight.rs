@@ -6,9 +6,10 @@
 //! those waiting requests (and their buffers) pile up without bound and memory
 //! grows with the backlog. Long-polls give their slot back while they wait
 //! ([`Slot::release`]) and take one again when they have work to do
-//! ([`Slot::reacquire`]). Only paths under the listener's prefix count
-//! (`/v1/` on the API, `/agent/v1/` on the agent listener): probes and the
-//! dashboard's static files are served regardless.
+//! ([`Slot::reacquire`]). Of the requests that only read, those under the
+//! listener's prefix count (`/v1/` on the API, `/agent/v1/` on the agent
+//! listener): probes and the dashboard's static files are served regardless.
+//! One that may bring a body counts wherever it goes (webhooks).
 //!
 //! A request that found no pool connection within the acquire timeout is
 //! answered `503 overloaded` too, unless it had already recorded a change:
@@ -47,7 +48,7 @@ pub struct InFlight {
 }
 
 impl InFlight {
-    /// Caps requests whose path starts with `prefix` at `limit`.
+    /// Caps requests whose path starts with `prefix`, and all that may bring a body, at `limit`.
     pub fn new(name: &'static str, prefix: &'static str, limit: usize) -> Self {
         Self {
             name,
@@ -119,8 +120,9 @@ impl Slot {
 }
 
 impl InFlight {
-    fn exempt(&self, path: &str) -> bool {
-        !path.starts_with(self.prefix) || matches!(path, "/healthz" | "/readyz")
+    fn exempt(&self, req: &Request) -> bool {
+        let path = req.uri().path();
+        matches!(path, "/healthz" | "/readyz") || (req.method().is_safe() && !path.starts_with(self.prefix))
     }
 }
 
@@ -177,7 +179,7 @@ pub async fn shed_pool_timeouts(req: Request, next: Next) -> Response {
 
 /// Middleware: admits a request if its listener has a free slot.
 pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next) -> Response {
-    if limiter.exempt(req.uri().path()) {
+    if limiter.exempt(&req) {
         return next.run(req).await;
     }
     let Ok(permit) = limiter.semaphore.clone().try_acquire_owned() else {
@@ -378,6 +380,17 @@ mod tests {
         wait_in_flight(&limiter, 1).await;
         gate.notify_waiters();
         assert!(matches!(next.await, Ok(StatusCode::OK)));
+    }
+
+    #[tokio::test]
+    async fn what_may_bring_a_body_counts_outside_the_prefix_too() {
+        let limiter = InFlight::new("test", "/v1/", 1);
+        let Ok(_the_only_place) = limiter.semaphore.clone().try_acquire_owned() else { panic!("permit") };
+        let app = app(limiter, Arc::new(Notify::new()));
+        assert_eq!(call(&app, "/quick").await.status(), StatusCode::OK, "a file of the dashboard");
+        let Ok(request) = http::Request::post("/webhooks/somebody").body(Body::empty()) else { panic!("request") };
+        let Ok(answer) = app.oneshot(request).await;
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
