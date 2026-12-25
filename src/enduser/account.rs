@@ -37,7 +37,7 @@ use crate::enduser::authorize::csrf_ok;
 use crate::enduser::ended::{self, Ended};
 use crate::enduser::factors::listed_sql;
 use crate::enduser::flow::{self, token_hash};
-use crate::enduser::pages::{Lang, Page, T, esc, html};
+use crate::enduser::pages::{Lang, MAILED_CODE, Page, T, esc, html};
 use crate::enduser::signin::{PasswordOutcome, Recheck, check_password};
 use crate::enduser::store::{self, Attempt, Session, USER_HELD};
 use crate::enduser::users;
@@ -648,13 +648,7 @@ fn code_page(
     };
     let id = code_id.to_string();
     page.form(action, &ctx.macs.csrf(pre), &[("code_id", &id)]);
-    page.input(
-        page.t(T::Code),
-        "code",
-        "text",
-        "",
-        "inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\"",
-    );
+    page.input(page.t(T::Code), "code", "text", "", MAILED_CODE);
     if let SentTo::New(accounts) = to {
         step::fields(&mut page, lang, accounts, true);
     }

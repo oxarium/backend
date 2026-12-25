@@ -19,7 +19,7 @@ use crate::enduser::factors::{
     self, Ask, Enrolment, Kind, Look, MAX_NAME, Outcome, Owner, Proof, RecoveryCodes, Verdict, Written,
 };
 use crate::enduser::notices;
-use crate::enduser::pages::{Lang, Page, T, esc, html, t};
+use crate::enduser::pages::{APP_CODE, Lang, Page, T, esc, html, t};
 use crate::enduser::signin::step::{AGAIN, Refusal, Typed, proof_of};
 use crate::enduser::web::{Ctx, failure_page};
 use crate::error::{AppError, AppResult};
@@ -380,8 +380,7 @@ fn setup(
     }
     page.p(s(lang, S::Finish));
     page.form("/account/step/verify", &ctx.macs.csrf(pre), &[("factor", &factor.to_string())]);
-    let field = "inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"10\"";
-    page.input(page.t(T::Code), "code", "text", "", field);
+    page.input(page.t(T::Code), "code", "text", "", APP_CODE);
     page.button(page.t(T::Verify), None, false);
     page.end_form();
     page.link("/account", page.t(T::StepBack));

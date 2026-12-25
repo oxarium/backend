@@ -26,7 +26,7 @@ use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, Ticket, token_hash};
 use crate::enduser::limits::{ADDRESS_FAILURES, Guess, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::mail::{self, Purpose};
-use crate::enduser::pages::{Lang, Page, T, form_target, html_to};
+use crate::enduser::pages::{Lang, MAILED_CODE, Page, T, form_target, html_to};
 use crate::enduser::store;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::enduser::{clients, connect, factors, notices};
@@ -599,13 +599,7 @@ fn render_code(ctx: &Ctx, c: &Context, pre: &str, code_id: Uuid, error: Option<T
     page.p(page.t(T::CodeSent));
     let id = code_id.to_string();
     page.form("/signin/code", &ctx.macs.csrf(pre), &[("flow", c.sealed.as_str()), ("code_id", &id)]);
-    page.input(
-        page.t(T::Code),
-        "code",
-        "text",
-        "",
-        "inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\"",
-    );
+    page.input(page.t(T::Code), "code", "text", "", MAILED_CODE);
     page.button(page.t(T::Verify), None, false);
     page.end_form();
     page.link(&c.href("signin"), page.t(T::StartOver));

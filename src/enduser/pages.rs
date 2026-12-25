@@ -366,6 +366,12 @@ pub struct Brand<'a> {
     pub privacy_url: Option<&'a str>,
 }
 
+/// The field for a code that we mail: six digits, which a phone types from the message.
+pub const MAILED_CODE: &str = "class=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" \
+                               pattern=\"[0-9]{6}\" maxlength=\"6\"";
+/// The field for a code of an authenticator app, which may show it in two halves.
+pub const APP_CODE: &str = "class=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"10\"";
+
 /// A page being written.
 pub struct Page {
     pub lang: Lang,

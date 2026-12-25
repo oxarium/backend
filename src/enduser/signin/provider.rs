@@ -32,7 +32,7 @@ use crate::enduser::factors::Writes;
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::gotrue::oauth::{self, AppFlow, Failed, LinkOf};
 use crate::enduser::gotrue::{AppEnd, app_end};
-use crate::enduser::pages::{Page, T, html_to};
+use crate::enduser::pages::{MAILED_CODE, Page, T, html_to};
 use crate::enduser::provider::{self, Callback, Configured, Pending, Person, ProviderTokens, STATE_TTL_S};
 use crate::enduser::store::{self, USER_JSON, User, Way};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
@@ -1276,13 +1276,7 @@ fn code_page(
         &ctx.macs.csrf(pre),
         &[("flow", c.sealed.as_str()), ("link", link), ("code_id", &id)],
     );
-    page.input(
-        page.t(T::Code),
-        "code",
-        "text",
-        "",
-        "inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\"",
-    );
+    page.input(page.t(T::Code), "code", "text", "", MAILED_CODE);
     page.button(page.t(T::Verify), None, false);
     page.end_form();
     if p.app.is_none() {
