@@ -3308,6 +3308,7 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
 /// 8 MiB is refused whole, and with fewer accounts on a page every one of them is seen once.
 #[tokio::test]
 async fn a_page_of_users_is_whole_or_refused() {
+    // One of them is the account the site starts with.
     const PEOPLE: usize = 600;
     let site = site().await;
     let (host, good) = (api_host(&site.a), format!("Bearer {}", site.a_secret));
@@ -3324,7 +3325,7 @@ async fn a_page_of_users_is_whole_or_refused() {
            FROM people",
     )
     .bind(site.a_id)
-    .bind(PEOPLE as i32)
+    .bind(PEOPLE as i32 - 1)
     .execute(&mut db)
     .await
     .unwrap();
