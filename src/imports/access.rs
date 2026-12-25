@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use uuid::Uuid;
 
 use super::JobError;
 use super::catalog::{Catalog, PolicyRow, ident, literal, not_extension_member, qualified};
@@ -40,21 +41,39 @@ const ANSWER_ROWS: u32 = 40_000;
 const ANSWER_MAX: usize = 32 * 1024 * 1024;
 
 /// The project's Data API, as far as an import has to know it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Api {
     pub enabled: bool,
     /// The schemas that it exposes, or would expose.
     pub schemas: Vec<String>,
+    /// How long a request of a visitor, of a signed-in user and with the secret key may take.
+    pub anon_ms: u64,
+    pub user_ms: u64,
+    pub server_ms: u64,
 }
 
 impl From<DataApiRow> for Api {
     fn from(row: DataApiRow) -> Self {
-        Self { enabled: row.enabled, schemas: row.schemas }
+        let ms = |set: i32| u64::try_from(set).unwrap_or_default();
+        Self {
+            enabled: row.enabled,
+            schemas: row.schemas,
+            anon_ms: ms(row.anon_timeout_ms),
+            user_ms: ms(row.user_timeout_ms),
+            server_ms: ms(row.server_timeout_ms),
+        }
+    }
+}
+
+/// That of a project which has never set anything.
+impl Default for Api {
+    fn default() -> Self {
+        DataApiRow::defaults(Uuid::nil()).into()
     }
 }
 
 impl Api {
-    fn exposes(&self, schema: &str) -> bool {
+    pub(super) fn exposes(&self, schema: &str) -> bool {
         self.schemas.iter().any(|s| s == schema)
     }
 
@@ -1190,8 +1209,11 @@ mod tests {
 
     #[test]
     fn the_same_data_api_whatever_the_order_of_its_schemas() {
-        let api =
-            |enabled, schemas: &[&str]| Api { enabled, schemas: schemas.iter().map(|s| (*s).to_owned()).collect() };
+        let api = |enabled, schemas: &[&str]| Api {
+            enabled,
+            schemas: schemas.iter().map(|s| (*s).to_owned()).collect(),
+            ..Api::default()
+        };
         let rls = RlsReport { carried: true, exposed: api(true, &["public", "api"]).schemas, ..RlsReport::default() };
         assert!(api(true, &["api", "public"]).is_that_of(&rls));
         assert!(!api(true, &["public"]).is_that_of(&rls) && !api(false, &["public", "api"]).is_that_of(&rls));

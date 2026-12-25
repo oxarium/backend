@@ -17,6 +17,7 @@ pub mod biome;
 pub mod catalog;
 pub mod follow;
 pub mod job;
+pub mod limits;
 pub mod names;
 pub mod report;
 pub mod restore;

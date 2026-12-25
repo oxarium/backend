@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use super::JobError;
 use super::access::{self, Api};
 use super::catalog::{self, Catalog, Function, Table, View, ident, literal, qualified, valid_name};
+use super::limits;
 use super::names::Moved;
 use super::report::{DatabaseReport, ExtensionReport, Policy, RoleReport, TableReport, clip, push};
 use super::source::{self, SESSION_SETTINGS, Stream};
@@ -134,7 +135,9 @@ pub fn describe(cat: &Catalog, installed: &[String], api: &Api) -> DatabaseRepor
         };
         push(&mut r.rls.policies, &mut r.truncated, item);
     }
-    if !api.enabled {
+    if api.enabled {
+        limits::describe(&mut r, cat, api);
+    } else {
         access::describe_closed(&mut r.rls, &mut r.truncated, &cat.access, api);
     }
     r.roles.push(RoleReport { source: "postgres".to_owned(), mapped_to: "migration".to_owned(), grants: 0 });

@@ -18,7 +18,7 @@ use super::catalog::{self, Catalog};
 use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, TakenBack, Verification};
 use super::restore::{self, Restorer};
 use super::source::{self, Sealed, Source, SourceConn};
-use super::{JobError, MAX_ATTEMPTS, accounts, sessions};
+use super::{JobError, MAX_ATTEMPTS, accounts, limits, sessions};
 use crate::crypto::{Aad, new_opaque_token};
 use crate::domain::Extension;
 use crate::effects::Effects;
@@ -440,6 +440,9 @@ pub fn verify(report: &Report) -> Verification {
     if let Some(db) = &report.database {
         let (status, detail) = db.rls.check();
         checks.push(check("rls", status, detail));
+        if !db.time_limits.is_empty() {
+            checks.push(check("time_limits", "warning", limits::told(&db.time_limits)));
+        }
         let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
         let bad = db.tables.iter().filter(|t| t.status != "imported" || t.rows_read != t.rows_written).count();
         let detail = format!("{} tables, {rows} rows", db.tables.len());

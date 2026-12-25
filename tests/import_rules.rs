@@ -115,7 +115,7 @@ impl Sides {
 
     /// The restore as the import's job runs it, and the time that the rules took.
     async fn import(&self) -> Result<(DatabaseReport, Duration), JobError> {
-        let api = Api { enabled: true, schemas: vec!["public".to_owned()] };
+        let api = public();
         let (mut src, mut dst) = (self.owner("src").await, self.owner("dst").await);
         let cat = catalog::read(&mut src).await?;
         assert!(access::installed(&mut dst).await?);
@@ -148,6 +148,11 @@ impl Sides {
         run(&mut admin, &format!("DROP ROLE {name}_editors, {name}_staff")).await;
         admin.close().await.ok();
     }
+}
+
+/// A project's Data API that is on for `public`, with the time limits of one that has set none.
+fn public() -> Api {
+    Api { enabled: true, schemas: vec!["public".to_owned()], ..Api::default() }
 }
 
 /// What a connection has in the server's lock table.
@@ -608,6 +613,47 @@ async fn what_the_target_cannot_hold_is_refused_before_the_restore() {
     restore::fits(&mut dst, &cat).await.unwrap();
     drop((src, dst));
     sides.import().await.unwrap();
+    sides.drop().await;
+}
+
+/// A role's settings do not come over, so the report says where a request may take longer at the source: PostgREST gives it
+/// the limit of its role, else that of the login's connection. A function brings its own, which counts up to a minute.
+#[tokio::test]
+async fn a_request_that_may_take_longer_at_the_source_is_told() {
+    let seed = "CREATE FUNCTION public.slow() RETURNS int LANGUAGE sql SET statement_timeout = '2min' AS $$ SELECT 1 $$; \
+                CREATE FUNCTION public.quick() RETURNS int LANGUAGE sql SET statement_timeout = '30s' AS $$ SELECT 1 $$;";
+    // The roles belong to the whole server.
+    let sides = Sides::with(Box::new(SERVER.write().await), seed).await;
+    let mut admin = sides.superuser("src").await;
+    let told = async || {
+        let mut src = sides.owner("src").await;
+        let cat = catalog::read(&mut src).await.unwrap();
+        let report = restore::describe(&cat, &[], &public());
+        let off = restore::describe(&cat, &[], &Api { enabled: false, ..public() });
+        assert!(off.time_limits.is_empty(), "nobody asks anything over a Data API that is off");
+        let limits = report.time_limits.into_iter().map(|l| (l.name, l.source_ms, l.here_ms));
+        limits.collect::<Vec<_>>()
+    };
+    let slow = || ("public.slow()".to_owned(), Some(120_000), 60_000);
+    let role = |name: &str, source, here| (name.to_owned(), source, here);
+
+    // The server's own limit is none.
+    let none = [role("anon", None, 3000), role("authenticated", None, 8000), role("service_role", None, 8000), slow()];
+    assert_eq!(told().await, none);
+
+    let database = format!("{}_src", sides.name);
+    run(&mut admin, &format!("ALTER DATABASE {database} SET statement_timeout = '4s'")).await;
+    run(&mut admin, "ALTER ROLE authenticated SET statement_timeout = '7500ms'").await;
+    let first = told().await;
+    run(&mut admin, "ALTER ROLE anon SET statement_timeout = 2500").await;
+    run(&mut admin, &format!("ALTER ROLE authenticator IN DATABASE {database} SET statement_timeout = '20s'")).await;
+    let then = told().await;
+    for role in ["anon", "authenticated", &format!("authenticator IN DATABASE {database}")] {
+        run(&mut admin, &format!("ALTER ROLE {role} RESET statement_timeout")).await;
+    }
+    assert_eq!(first, [role("anon", Some(4000), 3000), slow()], "the database's, where the role has none");
+    assert_eq!(then, [role("service_role", Some(20_000), 8000), slow()], "the login's before the database's");
+    admin.close().await.ok();
     sides.drop().await;
 }
 
