@@ -141,13 +141,16 @@ fn no_store(headers: &mut HeaderMap) {
 
 /// `GET /.well-known/openid-configuration`: only what the runtime serves.
 /// The pages and the cookie of the single sign-on are the sign-in host's,
-/// whichever address the document is read at.
+/// whichever address the document is read at; a preview's document names the
+/// preview there (RFC 6749 3.1: a client keeps that query).
 pub async fn discovery(ctx: Ctx) -> Response {
     let (pages, issuer) = (&ctx.tenant.issuer, ctx.issuer());
-    let (authorize, calls) = if ctx.api.is_some() {
-        ("/oauth/authorize", format!("{issuer}/oauth"))
-    } else {
-        ("/authorize", issuer.to_owned())
+    let (authorize, calls) = match &ctx.api {
+        Some(api) => {
+            let named = api.preview.as_ref().map(|(_, name)| format!("?preview={name}")).unwrap_or_default();
+            (format!("/oauth/authorize{named}"), format!("{issuer}/oauth"))
+        }
+        None => ("/authorize".to_owned(), issuer.to_owned()),
     };
     let doc = json!({
         "issuer": issuer,

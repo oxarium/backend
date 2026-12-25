@@ -25,7 +25,7 @@ use crate::enduser::member::Waiting;
 use crate::enduser::pages::{Page, T, form_target, html, html_to};
 use crate::enduser::store::{self, Session};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
-use crate::enduser::{connect, environment_issuer, key_set, project_key_set};
+use crate::enduser::{api_preview, connect, environment_issuer, key_set, project_key_set};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::wsdb::Conn;
@@ -42,7 +42,9 @@ fn is_challenge(value: &str) -> bool {
 
 /// `GET /oauth/authorize`: the hosted sign-in with the project's issuer. The
 /// redirect URI decides the environment, and with it the issuer that the app
-/// hears of and the address where its code is known.
+/// hears of and the address where its code is known. A loopback URI is on
+/// nobody's hostname: `preview=<name>`, which a preview's discovery document
+/// has in this address, says that it is that preview's.
 pub async fn project_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
     start(&state, &ctx, query.as_deref(), true).await
 }
@@ -66,12 +68,23 @@ async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bo
         Ok(None) => return bad(T::BadClient),
         Err(err) => return failure_page(ctx, lang, err),
     };
-    // Exactly one of the client's URIs, or nothing happens.
+    // Exactly one of the client's URIs, or nothing happens. A preview that
+    // is not there is answered like a client that is not.
     let Some(redirect_uri) = get("redirect_uri") else { return bad(T::BadClient) };
-    let Some(preview) = client.redirect_preview(redirect_uri) else { return bad(T::BadClient) };
+    let preview = match get("preview").filter(|_| for_project) {
+        Some(name) => match api_preview(state, client.row.project_id, name).await {
+            Ok(Some(id)) if client.redirect_in(redirect_uri, Some(id)) => Some((id, name)),
+            Ok(_) => return bad(T::BadClient),
+            Err(err) => return failure_page(ctx, lang, err),
+        },
+        None => match client.redirect_preview(redirect_uri) {
+            Some(place) => place.map(|place| (place.environment_id, place.name.as_str())),
+            None => return bad(T::BadClient),
+        },
+    };
     let env = if preview.is_some() { EnvironmentKind::Preview } else { EnvironmentKind::Production };
     let issuer = if for_project {
-        let name = preview.map(|p| p.name.as_str());
+        let name = preview.map(|(_, name)| name);
         let Some(issuer) = environment_issuer(&state.config, &client.row.api_label, name) else {
             return bad(T::BadClient);
         };
@@ -137,7 +150,7 @@ async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bo
         scope,
         env: env.as_str().to_owned(),
         issuer: issuer.clone(),
-        preview: preview.filter(|_| for_project).map(|p| p.environment_id),
+        preview: preview.filter(|_| for_project).map(|(id, _)| id),
         fresh: prompt.contains(&"login"),
         login_hint,
         locale: get("ui_locales").filter(|l| l.len() <= 64).map(str::to_owned),

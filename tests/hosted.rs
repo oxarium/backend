@@ -23,7 +23,7 @@ use oxarium_backend::repo::data_api::{self, DataApiRow};
 use oxarium_backend::service::data_revocations;
 use serde_json::{Value, json};
 use sqlx::Connection;
-use two_projects::{Answer, CALLBACK, EMAIL, PASSWORD, Site, claims_of, issuer, site};
+use two_projects::{Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, issuer, site};
 use uuid::Uuid;
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -34,6 +34,7 @@ const SIGNED_OUT: &str = "https://app.example.test/";
 const LABEL: &str = "abcdefghijklmnopqrst";
 
 /// An app that signs people in on the hosted pages: one environment of a project.
+#[derive(Clone)]
 struct App {
     /// `https://<API host>/auth/v1`, a preview's with `/preview/<name>` before that path.
     issuer: String,
@@ -42,6 +43,8 @@ struct App {
     redirect: String,
     signed_out: String,
     env: &'static str,
+    /// The preview's name, as its discovery document has it where the pages begin; production's has none (`""`).
+    preview: &'static str,
 }
 
 /// Shop with two previews, and Blog. A person has an account in both.
@@ -97,8 +100,9 @@ async fn hosted() -> Hosted {
         redirect: CALLBACK.to_owned(),
         signed_out: SIGNED_OUT.to_owned(),
         env: "production",
+        preview: "",
     };
-    let preview = |name: &str, secret: &str| {
+    let preview = |name: &'static str, secret: &str| {
         let own = format!("https://web-{name}-{}.{APPS_DOMAIN}", site.a);
         App {
             issuer: issuer(&site.a, &format!("/preview/{name}")),
@@ -107,6 +111,7 @@ async fn hosted() -> Hosted {
             redirect: format!("{own}/auth/callback"),
             signed_out: format!("{own}/"),
             env: "preview",
+            preview: name,
         }
     };
     let shop = production(&site.a, &site.a, &site.a_secret);
@@ -137,15 +142,17 @@ impl App {
             ("nonce", "n-1"),
             ("code_challenge", CHALLENGE),
             ("code_challenge_method", "S256"),
+            ("preview", self.preview),
         ];
         asked.retain(|(name, _)| !with.iter().any(|(other, _)| other == name));
-        asked.extend(with.iter().filter(|(_, value)| !value.is_empty()));
+        asked.extend(with);
+        asked.retain(|(_, value)| !value.is_empty());
         format!("/oauth/authorize?{}", form(&asked))
     }
 
     /// The same start with the workspace's issuer.
     fn old_start(&self) -> String {
-        self.start(&[]).replacen("/oauth/authorize", "/authorize", 1)
+        self.start(&[("preview", "")]).replacen("/oauth/authorize", "/authorize", 1)
     }
 
     /// The app's server at its token endpoint.
@@ -370,12 +377,13 @@ async fn the_issuer_is_all_an_app_has_to_know() {
         let document = r.body;
         assert_eq!(document["issuer"], app.issuer.as_str());
         // The calls are below the issuer, the pages on the sign-in host.
+        let named = if app.preview.is_empty() { String::new() } else { format!("?preview={}", app.preview) };
         for (name, address) in [
             ("token_endpoint", app.at("/oauth/token")),
             ("userinfo_endpoint", app.at("/oauth/userinfo")),
             ("revocation_endpoint", app.at("/oauth/revoke")),
             ("jwks_uri", app.at("/.well-known/jwks.json")),
-            ("authorization_endpoint", format!("https://{HOST}/oauth/authorize")),
+            ("authorization_endpoint", format!("https://{HOST}/oauth/authorize{named}")),
             ("end_session_endpoint", format!("https://{HOST}/logout")),
         ] {
             assert_eq!(document[name], address, "{about}");
@@ -509,6 +517,112 @@ async fn every_way_back_names_the_issuer() {
         let r = browser.open(&path).await;
         assert_eq!((r.status, onward(&r)), (StatusCode::BAD_REQUEST, None), "{what}: {}", r.text);
     }
+    hosted.site.stack.teardown().await;
+}
+
+/// A developer's machine with a preview's variables has an address that no hostname decides about. The preview's
+/// discovery document names the preview where the pages begin: with that name its own hostnames and a registered
+/// loopback address are good, and nobody else's. Without it loopback is production's.
+#[tokio::test]
+async fn a_developers_machine_signs_in_at_the_preview_it_names() {
+    let hosted = hosted().await;
+    let (site, shop, pr_7, pr_8) = (&hosted.site, &hosted.shop, &hosted.pr_7, &hosted.pr_8);
+    let (app, owner, peer) = (&site.stack.app, &site.stack.owner, "198.51.100.80:40000");
+    // Every environment of Shop has a domain of its own as well.
+    sqlx::query(
+        "INSERT INTO domains (id, workspace_id, project_id, environment_id, service_id, hostname, status, \
+                              verification_token) \
+         SELECT gen_random_uuid(), e.workspace_id, e.project_id, e.id, s.id, e.name || '.shop.example.test', \
+                'active', 'x' \
+           FROM environments e JOIN services s ON s.project_id = e.project_id WHERE e.project_id = $1",
+    )
+    .bind(site.a_id)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    app.state.enduser.forget_workspace(owner.workspace_id);
+    let domain = |environment: &str| format!("https://{environment}.shop.example.test/auth/callback");
+
+    let mut browser = Browser::new(site, peer);
+    let local = App { redirect: LOCAL.to_owned(), ..pr_7.clone() };
+    let back = browser.sign_in(&local).await;
+    assert_eq!(back["iss"], pr_7.issuer);
+    let asked = local.redeeming(&back["code"]);
+    for other in [shop, pr_8] {
+        let r = other.token(site, peer, &asked).await;
+        assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "at {}", other.issuer);
+    }
+    let r = local.token(site, peer, &asked).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (access, refresh) = (text(&r.body, "access_token"), text(&r.body, "refresh_token"));
+    let claims = claims_of(access);
+    assert_eq!((&claims["iss"], &claims["env"]), (&json!(pr_7.issuer), &json!("preview")));
+    let r = shop.token(site, peer, &refreshing(refresh)).await;
+    assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "{}", r.text);
+    let refreshed = local.token(site, peer, &refreshing(refresh)).await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.text);
+    // What it does stays with the previews, as from the preview's own hostname.
+    let marked = format!(
+        "SELECT count(*) FROM auth.consents WHERE project_id = '{}' AND preview_seen_at IS NOT NULL",
+        site.a_id
+    );
+    assert_eq!(site.stack.scalar(&marked).await, 1);
+    let hint = form(&[("id_token_hint", text(&refreshed.body, "id_token"))]);
+    let r = browser.open(&format!("/logout?{hint}")).await;
+    assert!(r.text.contains("action=\"/logout\""), "a question: {}", r.text);
+    let (host, path) = split(&pr_7.at("/logout?scope=global"));
+    let asks = bearer(access);
+    let headers = [("apikey", pr_7.client.as_str()), ("authorization", asks.as_str())];
+    let r = site.call_from(peer, &host, Method::POST, &path, &headers, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert!(browser.is_signed_in(shop).await);
+
+    // Whose sign-in an address begins, without a page.
+    let mut begun = async |app: &App, name: &str, address: &str| {
+        browser.open(&app.start(&[("preview", name), ("redirect_uri", address), ("prompt", "none")])).await
+    };
+    for (name, address, expected) in [
+        ("", LOCAL, &shop.issuer),
+        ("pr-8", LOCAL, &pr_8.issuer),
+        ("pr-7", pr_7.redirect.as_str(), &pr_7.issuer),
+        ("pr-7", domain("pr-7").as_str(), &pr_7.issuer),
+    ] {
+        let r = begun(pr_7, name, address).await;
+        let to = onward(&r).unwrap_or_else(|| panic!("{name} {address}: {} {}", r.status, r.text));
+        assert!(to.starts_with(address), "{to}");
+        assert_eq!(carried(&to)["iss"], *expected, "{name} {address}");
+    }
+    // The page of a client nobody has, letter by letter: it tells nothing of the previews there are.
+    let unknown = begun(&App { client: "zzzzzzzzzz".to_owned(), ..shop.clone() }, "", CALLBACK).await;
+    assert_eq!((unknown.status, onward(&unknown)), (StatusCode::BAD_REQUEST, None));
+    let productions = format!("https://web-{}.{APPS_DOMAIN}/auth/callback", site.a);
+    for (what, app, name, address) in [
+        ("production's hostname", pr_7, "pr-7", productions.as_str()),
+        ("production's domain", pr_7, "pr-7", domain("production").as_str()),
+        ("an address elsewhere, registered by hand", pr_7, "pr-7", CALLBACK),
+        ("another preview's hostname", pr_7, "pr-7", pr_8.redirect.as_str()),
+        ("another preview's domain", pr_7, "pr-7", domain("pr-8").as_str()),
+        ("a loopback address nobody registered", pr_7, "pr-7", "http://localhost:4000/auth/callback"),
+        ("a preview nobody has", pr_7, "pr-9", LOCAL),
+        ("no name of one", pr_7, "pr 7/../", LOCAL),
+        ("production by its name", pr_7, "production", LOCAL),
+        ("another project's preview", &hosted.blog, "pr-7", LOCAL),
+    ] {
+        let r = begun(app, name, address).await;
+        assert_eq!((r.status, onward(&r), &r.text), (unknown.status, None, &unknown.text), "{what}");
+    }
+    // A preview that is gone.
+    let gone: Uuid = sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = 'pr-8'")
+        .bind(site.a_id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let r = app.delete(&format!("/v1/environments/{gone}"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    app.state.enduser.forget_workspace(owner.workspace_id);
+    app.state.enduser.api_previews.remove(&(site.a_id, "pr-8".to_owned()));
+    let r = begun(pr_7, "pr-8", LOCAL).await;
+    assert_eq!((r.status, onward(&r), &r.text), (unknown.status, None, &unknown.text), "a preview that is gone");
     hosted.site.stack.teardown().await;
 }
 
