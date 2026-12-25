@@ -420,7 +420,7 @@ impl WsDb {
         if let Some(idle) = pool.reuse() {
             let Idle { wire, via, slot, .. } = idle;
             reach::answers(state, db_ref, &pool.noted, false);
-            return Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) });
+            return Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit), settles: true });
         }
         let slot = match self.total.clone().try_acquire_owned() {
             Ok(slot) => slot,
@@ -436,7 +436,7 @@ impl WsDb {
         match self.open(state, db_ref).await {
             Ok((wire, via)) => {
                 reach::answers(state, db_ref, &pool.noted, false);
-                Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) })
+                Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit), settles: true })
             }
             Err((err, reason)) => {
                 if let Some(reason) = reason {
@@ -489,14 +489,17 @@ impl WsDb {
 /// and what that query answers must not reach the next request
 /// ([`TxStatus::Owed`]). When the request went out whole, a task reads the
 /// rest of the answer away ([`SETTLE_FOR`] at most) and then gives the
-/// connection back; otherwise it is closed. Until then the connection keeps
-/// its slot and its workspace's permit, so the bounds hold.
+/// connection back; otherwise it is closed, and so is every one after
+/// [`Conn::close_when_cut`]. Until then the connection keeps its slot and its
+/// workspace's permit, so the bounds hold.
 pub struct Conn {
     wire: Option<Wire>,
     via: Arc<Via>,
     slot: Option<OwnedSemaphorePermit>,
     pool: Arc<Pool>,
     permit: Option<OwnedSemaphorePermit>,
+    /// The rest of a cut request's answer is read away.
+    settles: bool,
 }
 
 /// How long the rest of a cut request's answer may take to read away.
@@ -513,7 +516,7 @@ impl Drop for Conn {
             lock(&self.pool.idle).push(Idle { wire, via, since: Instant::now(), slot });
             return;
         }
-        if !wire.settles() {
+        if !self.settles || !wire.settles() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
@@ -727,6 +730,12 @@ impl Conn {
     /// request pays nothing for it.
     pub fn answers(&self, state: &AppState) {
         reach::answers(state, &self.pool.db_ref, &self.pool.noted, true);
+    }
+
+    /// From now on, dropped in the middle of a statement, this connection is closed at once: for a
+    /// caller who goes because the answer takes too long. Nobody waits for it any more.
+    pub fn close_when_cut(&mut self) {
+        self.settles = false;
     }
 
     /// Runs the statements in one round trip (see the module text).

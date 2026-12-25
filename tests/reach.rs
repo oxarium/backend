@@ -1,6 +1,6 @@
 //! Whether each Workspace DB answers, and since when (`src/reach.rs`): found out without anybody
 //! signing in, written down when it changes, and said by the sign-in settings, the installation
-//! page, the status page and an alert.
+//! page, the status page and an alert. One that hangs does not keep the relay, which finds it out.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -10,12 +10,15 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::OWNER_EMAIL;
+use common::router::pg_role;
 use common::stack::Stack;
 use http::StatusCode;
 use oxarium_backend::alerts::{self, Audience};
 use oxarium_backend::enduser::relay;
+use oxarium_backend::webhooks::outbox::BATCH;
 use oxarium_backend::{reach, status};
 use serde_json::{Value, json};
+use sqlx::Connection;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -350,5 +353,76 @@ async fn a_full_pool_is_not_a_silent_database() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(noted(&stack).await, None);
     drop(held);
+    stack.teardown().await;
+}
+
+/// A sweep stays at one workspace for a limited time. Events that are left then wait for the next
+/// sweep, which is no failure. A database that hangs in the middle of a statement keeps it for that
+/// time and nobody after that: with one connection for all of them, the next visit has it at once.
+/// The connection that was cut is closed: it does not go back to the pool, not even when its answer
+/// comes after all.
+#[tokio::test]
+async fn a_sweep_stays_at_one_workspace_for_a_limited_time() {
+    let stack = Stack::start_with(|env| {
+        for bound in ["WORKSPACE_DB_POOL_SIZE", "WORKSPACE_DB_MAX_CONNECTIONS"] {
+            env.insert(bound.to_owned(), "1".to_owned());
+        }
+    })
+    .await;
+    let (state, workspace) = (&stack.app.state, stack.owner.workspace_id);
+    let visit = |purge: bool, moving: u64, stay: u64| {
+        relay::visit(state, workspace, purge, Duration::from_secs(moving), Duration::from_secs(stay))
+    };
+    let mut other = stack.admin().await;
+
+    // One event more than fits into a batch, and no time for a second one.
+    let events = "INSERT INTO auth_private.outbox (id, type, user_id, payload) \
+                  SELECT gen_random_uuid(), 'user.updated', gen_random_uuid(), '{}'::jsonb \
+                    FROM generate_series(0, $1::bigint)";
+    sqlx::query(events).bind(BATCH).execute(&mut other).await.unwrap();
+    assert_eq!(visit(false, 0, 30).await.unwrap(), BATCH as usize);
+    assert_eq!(visit(true, 30, 30).await.unwrap(), 1, "the next visit goes on with the rest");
+
+    // Another session holds a table that the visit deletes from.
+    assert_eq!(state.wsdb.idle_connections(), 1);
+    let opened = || stack.router.connections.load(Ordering::SeqCst);
+    let (opened_before, settled_before) = (opened(), state.wsdb.settled());
+    sqlx::raw_sql("BEGIN; LOCK TABLE auth_private.codes").execute(&mut other).await.unwrap();
+    let hangs =
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))";
+    let begun = Instant::now();
+    let (left, ()) = tokio::join!(visit(true, 1, 2), async {
+        while !sqlx::query_scalar::<_, bool>(hangs).fetch_one(&mut other).await.unwrap() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "the visit never came to that statement");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let stayed = begun.elapsed();
+    // The database itself would give up after 5 s.
+    assert!(left.is_err() && stayed < Duration::from_secs(4), "it stayed for {stayed:?}");
+
+    // The statement still hangs there; nobody waits for it.
+    let begun = Instant::now();
+    visit(false, 30, 30).await.unwrap();
+    let next = begun.elapsed();
+    sqlx::raw_sql("ROLLBACK").execute(&mut other).await.unwrap();
+    let role = pg_role(&stack.db_ref, "platform");
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sessions = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE usename = $1");
+        let sessions = sessions.bind(&role).fetch_one(&mut other).await.unwrap();
+        if sessions == 1 {
+            break;
+        }
+        assert!(Instant::now() < end, "{sessions} sessions: the one that was cut goes on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (new, back) = (opened() - opened_before, state.wsdb.settled() - settled_before);
+    assert_eq!(
+        (next < Duration::from_secs(2), new, back, state.wsdb.idle_connections()),
+        (true, 1, 0, 1),
+        "the next one waited {next:?}; connections opened, given back after the cut, in the pool"
+    );
+    other.close().await.ok();
     stack.teardown().await;
 }
