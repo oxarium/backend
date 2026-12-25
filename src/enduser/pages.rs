@@ -560,7 +560,7 @@ impl Page {
     pub fn open_row(&mut self, name: &str, known: &[String]) -> &mut Self {
         let _ = write!(self.body, "<li><div><strong>{}</strong>", esc(name));
         for fact in known {
-            let _ = write!(self.body, "<span>{}</span>", esc(fact));
+            let _ = write!(self.body, "<span>{}</span> ", esc(fact));
         }
         self
     }

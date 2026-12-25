@@ -153,7 +153,7 @@ await page.goto(SIGN_IN);
 await press(SIGN_IN_WITH_ONE);
 await atTheApp();
 await account();
-assert.match(await passkeys.innerText(), /Last used/);
+assert.match(await passkeys.innerText(), /last used/);
 console.log('signed in with it');
 
 const plain = await browser.newContext({ javaScriptEnabled: false, locale: 'en-US' });

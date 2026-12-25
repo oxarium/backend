@@ -63,12 +63,13 @@ main>:last-child,section>div>:last-child{margin-bottom:0}
 .rows li:first-child{padding-top:0;border-top:0}
 .rows div{flex:1 1 55%;min-width:0}
 .rows strong{display:block;font-weight:600;overflow-wrap:anywhere}
-.rows span{display:inline-block;margin-right:12px}
+.rows span{display:inline-block;margin-right:8px}
 .rows li:last-child{padding-bottom:0}
 .rows+form{margin-top:20px}
 .rows .tag{margin:0}
 .rows details{display:inline-block;font-size:14px}
 .rows details[open]{display:block}
+.rows li:has(details[open]){align-items:flex-start}
 .rows details form{margin-top:12px}
 summary{list-style:none;cursor:pointer;color:var(--soft);text-decoration:underline;text-decoration-color:var(--edge);text-underline-offset:3px}
 summary::-webkit-details-marker{display:none}
