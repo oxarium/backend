@@ -744,6 +744,10 @@ pub struct Session {
     pub user: User,
     #[serde(with = "time::serde::rfc3339")]
     pub auth_time: OffsetDateTime,
+    /// When the person passed their second step here; none when they have
+    /// none.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub step_at: Option<OffsetDateTime>,
     pub amr: Vec<String>,
     /// The id of the user's account in the project asked about, when they
     /// consented to it.
@@ -771,7 +775,8 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
             ),
             statement(
                 &format!(
-                    "SELECT jsonb_build_object('id', s.id, 'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, \
+                    "SELECT jsonb_build_object('id', s.id, 'user', {USER_JSON}, 'auth_time', s.auth_time, \
+                            'step_at', s.step_at, 'amr', s.amr, \
                             'account', (SELECT {ACCOUNT_ID} FROM auth.consents c \
                                          WHERE c.user_id = u.id AND c.project_id = $2 AND {consented}), \
                             'project_banned', {banned}) \

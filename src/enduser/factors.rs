@@ -144,6 +144,9 @@ pub enum Answers {
     Challenge(Uuid, Uuid),
     /// The ticket of somebody who has passed the first step on the pages: a row of `challenges`, kind `second_step`.
     Ticket(Uuid),
+    /// A field for this account in a form of `/account`, of the person whose it is. Also when they have withdrawn their
+    /// consent: the account, its address and its second step are there when they come back.
+    Form,
 }
 
 impl Ask {
@@ -178,7 +181,7 @@ impl Ask {
         match self.answers {
             Some(Answers::Challenge(id, factor)) => (Some(id), Some(self.challenge_data(factor))),
             Some(Answers::Ticket(id)) => (Some(id), None),
-            None => (None, None),
+            Some(Answers::Form) | None => (None, None),
         }
     }
 }
@@ -378,6 +381,15 @@ impl Look {
         self.owner_wait.max(self.address_wait)
     }
 
+    /// Whether they may have one more, of this `name`. Those that nobody verified in time go as it comes.
+    pub fn room_for(&self, name: &str) -> Result<(), NoRoom> {
+        let others = || self.factors.iter().filter(|factor| !factor.stale);
+        if others().any(|factor| factor.name == name) {
+            return Err(NoRoom::Name);
+        }
+        if others().count() >= MAX_FACTORS { Err(NoRoom::Number) } else { Ok(()) }
+    }
+
     /// The kinds of `factors`, each once: what the audit log says of them.
     pub fn kinds(&self, factors: &[Uuid]) -> Vec<&'static str> {
         let named =
@@ -392,6 +404,15 @@ impl Look {
         let codes = self.recovery().filter(|codes| last && codes.id != factor);
         std::iter::once(factor).chain(codes.map(|codes| codes.id)).collect()
     }
+}
+
+/// Why somebody cannot have one more factor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoRoom {
+    /// They have one of that name.
+    Name,
+    /// They have [`MAX_FACTORS`].
+    Number,
 }
 
 /// SQL: the factors `f` that are verified and `own` (SQL of a boolean), the oldest first, as the console shows them
@@ -496,7 +517,8 @@ fn owner_wait_sql(key: &str) -> String {
 }
 
 /// The query of [`look`]: `$1` project, `$2` id, `$3` session, `$4` kind of environment, `$5` and `$6` the keys of the
-/// owner's and the address's wrong codes, `$7` and `$8` what the code answers and its data.
+/// owner's and the address's wrong codes, `$7` and `$8` what the code answers and its data; of an account `$9` whether
+/// one without the person's consent counts too.
 fn look_sql(person: bool) -> String {
     let minutes = format!("{FAILURE_WINDOW_MIN} minutes");
     let (from, own, banned, shown, step, answers) = if person {
@@ -514,7 +536,8 @@ fn look_sql(person: bool) -> String {
         (
             format!(
                 "auth.consents c JOIN auth.users u ON u.id = c.user_id \
-                  WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' AND {}",
+                  WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' \
+                    AND ({} OR $9::boolean)",
                 consented("c")
             ),
             "f.user_id = u.id AND f.project_id = $1",
@@ -648,12 +671,53 @@ pub async fn read(conn: &mut Conn, ask: &Ask) -> DbResult<Option<Look>> {
 fn read_part(ask: &Ask) -> Part {
     let (project, id) = ask.owner.ids();
     let (answered, data) = ask.answered();
-    let sql = match ask.owner {
-        Owner::Account { .. } => ACCOUNT_LOOK.as_str(),
-        Owner::Person(_) => PERSON_LOOK.as_str(),
-    };
     let keys = (ask.owner_key(), ask.address_key());
-    part(sql, params![project, id, ask.session, ask.env(), keys.0, keys.1, answered, data])
+    let mut values = params![project, id, ask.session, ask.env(), keys.0, keys.1, answered, data];
+    match ask.owner {
+        Owner::Account { .. } => {
+            values.extend(params![matches!(ask.answers, Some(Answers::Form))]);
+            part(ACCOUNT_LOOK.as_str(), values)
+        }
+        Owner::Person(_) => part(PERSON_LOOK.as_str(), values),
+    }
+}
+
+/// The accounts of the person `user` that have a second step of their own, each as the forms on `/account` ask for its
+/// code ([`Answers::Form`]) and with its [`Look`]. Opens a transaction that holds the person and these accounts; the
+/// caller ends it.
+pub async fn look_at_accounts(
+    conn: &mut Conn,
+    user: Uuid,
+    session: Uuid,
+    address: IpAddr,
+) -> DbResult<Vec<(Ask, Look)>> {
+    #[derive(Deserialize)]
+    struct Guarded {
+        project: Uuid,
+        id: Uuid,
+    }
+    let guarded = format!(
+        "SELECT jsonb_build_object('project', c.project_id, 'id', {ACCOUNT_ID}) FROM auth.consents c \
+          WHERE c.user_id = $1 \
+            AND EXISTS (SELECT 1 FROM auth_private.factors f \
+                         WHERE f.user_id = c.user_id AND f.project_id = c.project_id AND f.verified_at IS NOT NULL) \
+          ORDER BY c.project_id FOR NO KEY UPDATE OF c"
+    );
+    let mut parts = vec![part("BEGIN", Vec::new())];
+    parts.extend(Owner::Person(user).locks());
+    parts.push(part(guarded, params![user]));
+    let accounts: Vec<Guarded> = run(conn, parts).await?.last().map(rows).transpose()?.unwrap_or_default();
+    let asks = accounts.into_iter().map(|Guarded { project, id }| {
+        let owner = Owner::Account { project, id };
+        Ask { owner, session: Some(session), preview: None, address, answers: Some(Answers::Form) }
+    });
+    let asks: Vec<Ask> = asks.collect();
+    if asks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let looks = run(conn, asks.iter().map(read_part).collect()).await?;
+    let looks = looks.iter().map(|look| Ok(rows::<Look>(look)?.pop())).collect::<DbResult<Vec<_>>>()?;
+    Ok(asks.into_iter().zip(looks).filter_map(|(ask, look)| Some((ask, look?))).collect())
 }
 
 // ------------------------------------------------------------------ codes
@@ -977,6 +1041,15 @@ pub(crate) fn raise(writes: &mut Writes, r: &NewRefresh<'_>, proof: &Proof) -> u
     writes.add(OPENING_ANSWER.as_str(), params![r.id])
 }
 
+/// The person whose single sign-on `session` is passed their own second step in it with `proof`.
+pub(crate) fn stepped(writes: &mut Writes, session: Uuid, proof: &Proof) {
+    writes.add(
+        "UPDATE auth_private.sessions SET step_factor = $2::uuid, step_method = $3, step_at = now() \
+          WHERE id = $1 AND project_id IS NULL",
+        params![session, proof.factor, proof.kind.method()],
+    );
+}
+
 /// Gives the new refresh token `$1` the step that the session `$2` passed in the same project and kind of environment,
 /// while it counts there.
 pub(crate) static STEP_TAKEN: LazyLock<String> = LazyLock::new(|| {
@@ -1052,17 +1125,38 @@ static ALL_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|_| "true".to
 
 /// Removes `factor`, and with the last one the recovery codes ([`Look::go_with`]). Whoever waits at the question for a
 /// code must not gain from that: then every session of the account that never passed a step ends, except the one that
-/// asks.
+/// asks. Of a person every other single sign-on ends that did not pass a factor which is left.
 pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
     let mut writes = Writes::default();
     let gone = look.go_with(factor);
-    let guarded = look.factors.iter().any(|f| f.verified && !gone.contains(&f.id));
+    let left: Vec<Uuid> = look.factors.iter().filter(|f| f.verified && !gone.contains(&f.id)).map(|f| f.id).collect();
+    let guarded = !left.is_empty();
     writes.add("DELETE FROM auth_private.factors WHERE id = ANY($1::uuid[])", params![array(&gone)]);
     if let Some(factor) = look.factor(factor).filter(|factor| factor.verified) {
         writes.tell(ask.owner, look, Change::Removed { kind: factor.kind, last: !guarded });
     }
-    if let (Some(project), true, false) = (ask.owner.ids().0, look.guarded(), guarded) {
-        writes.end(&STEPLESS_ENDS, look.user, project, ask.session);
+    match ask.owner.ids().0 {
+        Some(project) if look.guarded() && !guarded => {
+            writes.end(&STEPLESS_ENDS, look.user, project, ask.session);
+        }
+        None if look.guarded() => {
+            // The one that asks goes on with another of theirs, or without a step as everybody then does.
+            writes.add(
+                "UPDATE auth_private.sessions \
+                    SET step_factor = $2::uuid, step_method = CASE WHEN $2::uuid IS NOT NULL THEN step_method END, \
+                        step_at = CASE WHEN $2::uuid IS NOT NULL THEN step_at END \
+                  WHERE id = $1 AND NOT coalesce(step_factor = ANY($3::uuid[]), false)",
+                params![ask.session, left.first().copied(), array(&left)],
+            );
+            writes.ends(
+                sessions_sql(
+                    "user_id = $1 AND project_id IS NULL AND id IS DISTINCT FROM $2::uuid \
+                     AND NOT coalesce(step_factor = ANY($3::uuid[]), false)",
+                ),
+                params![look.user, ask.session, array(&left)],
+            );
+        }
+        _ => {}
     }
     writes
 }
@@ -1344,11 +1438,18 @@ impl RecoveryCodes {
     /// id, and its old codes end.
     pub fn new(owner: Owner, look: &Look, name: &str) -> AppResult<(Self, Writes)> {
         let mut writes = Writes::default();
+        let set = Self::add(&mut writes, owner, look, name)?;
+        let first = look.recovery().is_none();
+        writes.tell(owner, look, if first { Change::Added(Kind::RecoveryCode) } else { Change::NewCodes });
+        Ok((set, writes))
+    }
+
+    /// [`Self::new`] among other `writes`, whose mail to the owner is enough.
+    pub fn add(writes: &mut Writes, owner: Owner, look: &Look, name: &str) -> AppResult<Self> {
         let factor = match look.recovery() {
             Some(factor) => {
                 writes.add("DELETE FROM auth_private.recovery_codes WHERE factor_id = $1", params![factor.id]);
                 writes.add("UPDATE auth_private.factors SET updated_at = now() WHERE id = $1", params![factor.id]);
-                writes.tell(owner, look, Change::NewCodes);
                 factor.id
             }
             None => {
@@ -1358,7 +1459,6 @@ impl RecoveryCodes {
                      VALUES ($1, $2, $3, 'recovery_code', $4, now())",
                     params![id, look.user, owner.ids().0, name],
                 );
-                writes.tell(owner, look, Change::Added(Kind::RecoveryCode));
                 id
             }
         };
@@ -1368,7 +1468,7 @@ impl RecoveryCodes {
             "INSERT INTO auth_private.recovery_codes (factor_id, hash) SELECT $1, unnest($2::text[])",
             params![factor, array(&hashes)],
         );
-        Ok((Self { factor, codes }, writes))
+        Ok(Self { factor, codes })
     }
 }
 

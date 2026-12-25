@@ -144,6 +144,7 @@ pub enum T {
     StepUseDevice,
     StepLost,
     StepForeign,
+    StepBack,
     StepWrong,
     StepWrongRecovery,
     StepLocked,
@@ -324,6 +325,8 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         }
         (Lang::En, StepForeign) => "If you did not set this up, ask the app's support.",
         (Lang::Id, StepForeign) => "Jika bukan Anda yang mengaturnya, hubungi dukungan aplikasi.",
+        (Lang::En, StepBack) => "Back to your account",
+        (Lang::Id, StepBack) => "Kembali ke akun Anda",
         (Lang::En, StepWrong) => "This code is not right or has been used. Enter the one that your app shows now.",
         (Lang::Id, StepWrong) => {
             "Kode ini salah atau sudah dipakai. Masukkan kode yang sedang ditampilkan aplikasi Anda."

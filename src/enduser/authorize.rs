@@ -383,15 +383,16 @@ async fn flow_and_client(state: &AppState, ctx: &Ctx, raw: Option<&String>) -> R
     }
 }
 
-/// Who is signed in on the pages, with a connection and the cookie's token.
+/// Who is signed in on the pages (and their account in `project`), with a
+/// connection and the cookie's token.
 pub(super) async fn current_session(
     state: &AppState,
     ctx: &Ctx,
-    project: Uuid,
+    project: Option<Uuid>,
 ) -> AppResult<Option<(Conn, Session, String)>> {
     let Some(token) = ctx.sso_token() else { return Ok(None) };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let session = store::session(&mut conn, &token_hash(&token), Some(project)).await?;
+    let session = store::session(&mut conn, &token_hash(&token), project).await?;
     Ok(session.filter(|s| s.user.active()).map(|s| (conn, s, token)))
 }
 
@@ -406,7 +407,7 @@ pub async fn consent_page(State(state): State<AppState>, ctx: Ctx, RawQuery(quer
         Err(page) => return page,
     };
     let lang = ctx.lang(Some(&flow));
-    match current_session(&state, &ctx, client.row.project_id).await {
+    match current_session(&state, &ctx, Some(client.row.project_id)).await {
         Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang, &flow),
         Ok(Some(_)) => {}
         Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
@@ -461,7 +462,7 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Err(page) => return page,
     };
     let lang = ctx.lang(Some(&flow));
-    let (mut conn, session, _) = match current_session(&state, &ctx, client.row.project_id).await {
+    let (mut conn, session, _) = match current_session(&state, &ctx, Some(client.row.project_id)).await {
         Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang, &flow),
         Ok(Some(found)) => found,
         Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),

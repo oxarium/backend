@@ -304,7 +304,7 @@ pub async fn reset_second_step(
     let tenant = tenant(state, &workspace.slug).await?;
     if let (Some(tenant), Some((to, change))) = (tenant, notice) {
         // Nobody knows the person's language here: English, as for every mail that the console causes.
-        notices::second_step(state, &tenant, Lang::En, &to, &tenant.workspace_name, change);
+        notices::second_step(state, &tenant, Lang::En, &to, None, change);
     }
     audit(state, caller, workspace_id, "user.second_step_reset", user_id, meta).await
 }
@@ -345,7 +345,7 @@ pub async fn export(state: &AppState, caller: &Caller, workspace_id: Uuid, user_
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::EndUserErase)?;
     let mut conn = open(state, workspace_id).await?;
-    let export = users::export(&mut conn, user_id).await?.ok_or_else(AppError::not_found)?;
+    let export = users::export(&mut conn, user_id, &[]).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
     audit(state, caller, workspace_id, "user.exported", user_id, json!({})).await?;
     Ok(export)
