@@ -21,7 +21,7 @@ use crate::enduser::authorize::{self, continue_flow};
 use crate::enduser::clients::Client;
 use crate::enduser::factors::{self, Answers, Ask, Check, Kind, Look, Outcome, Owner, Proof, Verdict, Writes, Written};
 use crate::enduser::flow::{self, Flow, token_hash};
-use crate::enduser::pages::{Page, T, html_to};
+use crate::enduser::pages::{APP_CODE, Page, T, html_to};
 use crate::enduser::provider::Person;
 use crate::enduser::store::{self, Attempt, NewSession, Rehash, Session, User, Way};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
@@ -521,8 +521,7 @@ impl<'a> Step<'a> {
                 let chosen = typed.factor.map(|id| id.to_string()).unwrap_or_default();
                 page.select(page.t(T::StepDevice), "factor", &devices, &chosen);
             }
-            let field = "inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"10\"";
-            page.input(page.t(T::Code), "code", "text", "", field);
+            page.input(page.t(T::Code), "code", "text", "", APP_CODE);
         }
         page.button(page.t(T::Verify), None, false);
         page.end_form();
@@ -530,12 +529,12 @@ impl<'a> Step<'a> {
             let (text, more) = if recovery { (T::StepUseDevice, "") } else { (T::StepUseRecovery, "&recovery=1") };
             page.link(&format!("{here}{more}"), page.t(text));
         }
-        page.p(page.t(T::StepLost));
+        page.small(page.t(T::StepLost));
         match &self.whose {
             Whose::Person(_) => page.link(&c.href("signin"), page.t(T::StartOver)),
             Whose::Again(_) => page.link("/account", page.t(T::StepBack)),
             Whose::Account { flow, .. } => {
-                page.p(page.t(T::StepForeign));
+                page.small(page.t(T::StepForeign));
                 let fresh = Flow { fresh: true, ..Flow::clone(flow) };
                 page.link(&format!("/signin?flow={}", ctx.macs.flow(&fresh)), page.t(T::UseAnotherAccount))
             }

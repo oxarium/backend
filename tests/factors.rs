@@ -2679,7 +2679,7 @@ async fn a_person_manages_their_own_second_step() {
     assert_eq!(mail.subject, "An authenticator app was added to your Acme account");
     assert!(mail.text.contains(&format!("https://{HOST}/account")), "{}", mail.text);
     browser.follow("/account").await;
-    for shown in ["phone, added", "Recovery codes left: 10"] {
+    for shown in ["<strong>phone</strong><span>added ", "Recovery codes left: 10"] {
         assert!(browser.page.text.contains(shown), "{shown}: {}", browser.page.text);
     }
 
@@ -2701,7 +2701,7 @@ async fn a_person_manages_their_own_second_step() {
     assert_eq!(browser.page.status, StatusCode::BAD_REQUEST, "{}", browser.page.text);
     browser.post("/account/step/verify", form).await;
     assert_eq!(browser.at, "/account?done=step", "{}", browser.page.text);
-    assert!(browser.page.text.contains("Authenticator app 2, added"), "{}", browser.page.text);
+    assert!(browser.page.text.contains("<strong>Authenticator app 2</strong><span>added "), "{}", browser.page.text);
     assert!(!second.is_out().await, "a further one signs nobody out");
 
     browser.send("/account/step/codes", &[]).await;

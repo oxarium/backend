@@ -6248,6 +6248,135 @@ async fn the_data_service_waits_for_an_agent_that_knows_it() {
     c.drop_test_databases().await;
 }
 
+/// `on` is said once something answers at the address: a running instance of the Data API's service
+/// has the database. Not while the instance starts, nor before it took a snapshot that holds the
+/// database.
+#[tokio::test]
+async fn the_data_api_is_on_once_its_service_has_the_database() {
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("OXARIUM_EDITION", "self_host"),
+            ("APPS_DOMAIN", "apps.example.test"),
+            ("DATA_IMAGE", "registry.example/oxa-data:0.1.0"),
+            ("DATA_ADDR", "10.90.0.1:8444"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let workspace = c.owner.workspace_id;
+    let (project, prod) = app.create_project(auth, workspace, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let path = &format!("/v1/projects/{project}/data-api");
+    let sign_in = |on: bool| async move {
+        sqlx::query(
+            "INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, $2) \
+             ON CONFLICT (workspace_id) DO UPDATE SET enabled = EXCLUDED.enabled",
+        )
+        .bind(workspace)
+        .bind(on)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    };
+    // The simulated agents report an older version with every report.
+    let agents_know_it = || async {
+        sqlx::query("UPDATE nodes SET agent_version = '0.5.0'").execute(&app.owner_db).await.unwrap();
+    };
+    let switch = |on: bool| async move {
+        agents_know_it().await;
+        let r = app.patch(path, auth, json!({ "enabled": on, "server_bypasses_rls": true })).await;
+        r.assert(StatusCode::OK, "");
+    };
+    let production = || async {
+        let r = app.get(path, auth).await;
+        r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned().unwrap()
+    };
+
+    sign_in(true).await;
+    switch(true).await;
+    c.pg_block.lock().unwrap()["data_api"] = json!({ "state": "on", "error": null });
+    c.converge(&c.db_node).await;
+    agents_know_it().await;
+    schedule(app).await;
+    let instance: Uuid = sqlx::query_scalar(
+        "SELECT i.id FROM instances i JOIN system_workloads w ON w.id = i.workload_id WHERE w.name = 'data' ORDER BY i.id",
+    )
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    // What the process does: it asks after the snapshot it has, puts a newer one to use, asks after that.
+    let asks = |since: i64| async move {
+        let answer = oxarium_backend::service::data_snapshot::follow(&app.state, instance, since, Duration::ZERO, None);
+        answer.await.unwrap().map(|body| serde_json::from_slice::<Value>(&body).unwrap())
+    };
+    let follows = |mut since: i64| async move {
+        while let Some(newer) = asks(since).await {
+            since = newer["generation"].as_i64().unwrap();
+        }
+        since
+    };
+
+    let env = production().await;
+    assert_eq!(env["state"], "preparing", "the instance is placed: {env}");
+    assert!(env["state_reason"].as_str().unwrap().contains("does not serve it yet"), "{env}");
+    let first = asks(0).await.expect("a snapshot");
+    assert_eq!(first["databases"][0]["ref"], db["ref"], "{first}");
+    assert_eq!(production().await["state"], "preparing", "it has asked for the first one, and does not run");
+    c.converge(&c.edge).await;
+    assert_eq!(production().await["state"], "preparing", "it runs, and has not said that it has one");
+    let has = follows(first["generation"].as_i64().unwrap()).await;
+    let env = production().await;
+    assert_eq!((&env["state"], &env["state_reason"]), (&json!("on"), &Value::Null), "{env}");
+    // It asks after the same one about once a minute: that leaves the row as it is, without a lock.
+    let row = || async {
+        let row = sqlx::query_scalar::<_, String>("SELECT concat(xmin, ' ', xmax) FROM data_api_holders");
+        row.fetch_one(&app.owner_db).await.unwrap()
+    };
+    let before = row().await;
+    assert_eq!(follows(has).await, has);
+    assert_eq!(row().await, before);
+
+    // Something else changes: the instance is a snapshot behind and serves this database all the same.
+    let (other, _) = app.create_project(auth, workspace, "other").await;
+    sqlx::query("UPDATE projects SET suspended_at = now() WHERE id = $1")
+        .bind(other)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let newest: i64 =
+        sqlx::query_scalar("SELECT data_generation FROM fleet_state").fetch_one(&app.owner_db).await.unwrap();
+    assert!(newest > has, "{newest} after {has}");
+    assert_eq!(production().await["state"], "on");
+
+    // Off and on again: what the instance has is from while it was off.
+    switch(false).await;
+    assert_eq!(production().await["state"], "off");
+    let has = follows(has).await;
+    switch(true).await;
+    assert_eq!(production().await["state"], "preparing");
+    follows(has).await;
+    assert_eq!(production().await["state"], "on");
+
+    // The process starts anew: it has nothing until it asks after its first snapshot.
+    let first = asks(0).await.expect("a snapshot");
+    assert_eq!(production().await["state"], "preparing");
+    follows(first["generation"].as_i64().unwrap()).await;
+    assert_eq!(production().await["state"], "on");
+    c.report_one(&c.edge, instance, "starting").await;
+    assert_eq!(production().await["state"], "preparing", "it does not run");
+    c.report_one(&c.edge, instance, "running").await;
+    assert_eq!(production().await["state"], "on");
+
+    // Sign-in is off: there is no address, so nothing waits for one.
+    sign_in(false).await;
+    let env = production().await;
+    assert_eq!((&env["state"], &env["url"]), (&json!("on"), &Value::Null), "{env}");
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn the_data_api_switch_reaches_the_spec() {
     let c = Cluster::start_with(|env| {

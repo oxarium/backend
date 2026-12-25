@@ -480,7 +480,7 @@ async fn discovery_lists_what_the_runtime_serves() {
     let csp = page.headers["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("frame-ancestors 'none'") && csp.contains("style-src 'self'"), "{csp}");
     assert_eq!(page.headers["x-frame-options"], "DENY");
-    assert!(page.text.contains("ReIntrview"), "branded for the project");
+    assert!(page.text.contains("<h1>Sign in to ReIntrview</h1>"), "branded for the project: {}", page.text);
     let css = site.get(&mut b, "/assets/signin.css").await;
     assert_eq!(css.status, StatusCode::OK);
     assert!(css.headers["content-type"].to_str().unwrap().starts_with("text/css"));
@@ -1636,7 +1636,7 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
     assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, "/signin".to_owned()));
     let page = site.get(&mut b, "/account").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text);
-    assert!(page.text.contains("lia@example.test") && page.text.contains("this browser"), "{}", page.text);
+    assert!(page.text.contains("lia@example.test") && page.text.contains("This browser"), "{}", page.text);
     assert!(page.text.contains("ReIntrview"), "the connected project");
     let csrf = page.field("csrf");
 
