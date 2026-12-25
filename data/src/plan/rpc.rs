@@ -110,8 +110,10 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
     let args = if single {
         let whole = call.body.map_or_else(|| Text::from("{}"), |b| Text::Body(b.clone()));
         let p = w.param(whole, f.args.first().map_or(oid::JSON, |a| a.type_oid));
-        if f.args.first().is_some_and(|a| !a.name.is_empty()) {
-            format!("{} := {p}", ident(&f.args[0].name))
+        if let Some(Arg { name, .. }) = f.args.first()
+            && !name.is_empty()
+        {
+            format!("{} := {p}", ident(name))
         } else {
             p
         }
@@ -123,16 +125,16 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
                 ArgValue::Null => "NULL".to_owned(),
                 ArgValue::Text(text) => w.param(text.clone(), arg.type_oid),
                 ArgValue::Many(items) => w.param(array_literal(items), arg.type_oid),
-                ArgValue::Json(json) => w.param(arg_text(json, arg).map_err(refused)?, arg.type_oid),
+                ArgValue::Json(json) => w.param(arg_text(json, &arg).map_err(refused)?, arg.type_oid),
             };
-            parts.push(format!("{} := {value}", ident(&arg.name)));
+            parts.push(format!("{} := {value}", ident(arg.name)));
         }
         parts.join(", ")
     };
-    let call_sql = format!("{}.{}({args})", ident(&f.schema), ident(&f.name));
+    let call_sql = format!("{}.{}({args})", ident(f.schema), ident(f.name));
     // The number of values or rows of a function that gives one.
     let one = if call.count == Count::Exact { "1::pg_catalog.int8" } else { "NULL::pg_catalog.int8" };
-    let (sql, shape) = match &f.returns {
+    let (sql, shape) = match f.returns {
         // Referenced, so that the planner keeps the call.
         Returns::Void => (
             format!("SELECT {one} AS total, CASE WHEN {call_sql} IS NULL THEN NULL::pg_catalog.json END AS j"),
@@ -163,7 +165,7 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
         }
         Returns::Rows { relation } => {
             let mut counts = Counts { limits, values: 0, embeds: 0 };
-            let mut node = build(schema, *relation, &call.query.select, &mut counts)?;
+            let mut node = build(schema, relation, &call.query.select, &mut counts)?;
             attach(&mut node, call.query)?;
             let once = f.volatile && call.count == Count::Exact;
             w.source = Some(if once { "s".to_owned() } else { call_sql.clone() });
@@ -218,28 +220,27 @@ pub fn no_function(schema: &str, name: &str, keys: Option<&[&str]>, post: bool) 
 }
 
 /// The function a call names, and whether it takes the whole body.
-fn choose<'s>(schema: &'s Schema, call: &Call<'_>) -> Result<(&'s Function, bool), PlanError> {
-    let candidates: Vec<&Function> = schema.functions(call.schema, call.name).collect();
+fn choose<'s>(schema: &'s Schema, call: &Call<'_>) -> Result<(Function<'s>, bool), PlanError> {
+    let candidates: Vec<Function<'s>> = schema.functions(call.schema, call.name).collect();
     let mut keys: Vec<&str> = call.args.iter().map(|(k, _)| k.as_str()).collect();
     keys.sort_unstable();
     keys.dedup();
-    let named = |f: &Function| {
+    let named = |f: &Function<'_>| {
         let required = f.args.len().saturating_sub(f.defaults);
         keys.iter().all(|k| f.args.iter().any(|a| a.name == *k))
-            && f.args[..required].iter().all(|a| keys.contains(&a.name.as_str()))
+            && f.args.iter().take(required).all(|a| keys.contains(&a.name))
     };
-    let single = |f: &Function| {
+    let single = |f: &Function<'_>| {
         call.body.is_some()
             && f.args.len() == 1
-            && is_json(f.args[0].type_oid)
-            && (call.single_object || f.args[0].name.is_empty())
+            && f.args.iter().all(|a| is_json(a.type_oid) && (call.single_object || a.name.is_empty()))
     };
-    let mut found: Vec<(&Function, bool)> = Vec::new();
+    let mut found: Vec<(Function<'s>, bool)> = Vec::new();
     if !call.single_object {
-        found.extend(candidates.iter().copied().filter(|f| named(f)).map(|f| (f, false)));
+        found.extend(candidates.iter().filter(|f| named(f)).map(|f| (*f, false)));
     }
     if found.is_empty() {
-        found.extend(candidates.iter().copied().filter(|f| single(f)).map(|f| (f, true)));
+        found.extend(candidates.iter().filter(|f| single(f)).map(|f| (*f, true)));
     }
     match found.as_slice() {
         [one] => Ok(*one),
@@ -248,7 +249,7 @@ fn choose<'s>(schema: &'s Schema, call: &Call<'_>) -> Result<(&'s Function, bool
             let names: Vec<String> = several
                 .iter()
                 .map(|(f, _)| {
-                    let args: Vec<&str> = f.args.iter().map(|a| a.name.as_str()).collect();
+                    let args: Vec<&str> = f.args.iter().map(|a| a.name).collect();
                     format!("{}.{}({})", f.schema, f.name, args.join(", "))
                 })
                 .collect();
@@ -270,7 +271,7 @@ fn choose<'s>(schema: &'s Schema, call: &Call<'_>) -> Result<(&'s Function, bool
 /// A JSON value as the text Postgres reads for an argument: as it was written, but a string is its text,
 /// and a list for an argument that is an array is an array literal. (A list for any other type is its JSON,
 /// as PostgREST passes it on: `[1,2,3]` is also how a `vector` is written.)
-fn arg_text(json: &Bytes, arg: &Arg) -> Result<Text, Refused> {
+fn arg_text(json: &Bytes, arg: &Arg<'_>) -> Result<Text, Refused> {
     match json.first() {
         _ if is_json(arg.type_oid) => Ok(Text::Body(json.clone())),
         Some(b'"') => body::string(json),
@@ -289,39 +290,36 @@ mod tests {
 
     use super::*;
     use crate::parse::{Limits, parse_query};
-    use crate::schema::{Arg, Column, Relation};
+    use crate::schema::{Args, Column, Keys, Listed, Relation};
 
     fn schema() -> Schema {
         let mut s = Schema::new();
-        let int = |n: &str| Column { name: n.into(), type_oid: oid::INT4, array_oid: 1007, variable_length: false };
-        let text = |n: &str| Column { name: n.into(), type_oid: oid::TEXT, array_oid: 1009, variable_length: true };
+        let columns = [
+            Column { name: "id", type_oid: oid::INT4, array_oid: 1007, variable_length: false },
+            Column { name: "name", type_oid: oid::TEXT, array_oid: 1009, variable_length: true },
+        ];
+        let (columns, unique) = (Listed::from_iter(columns), Keys::text(&[vec!["id".to_owned()]]));
         let authors = s
-            .add_relation(Relation {
-                schema: "api".into(),
-                name: "authors".into(),
-                columns: vec![int("id"), text("name")],
-                unique: vec![vec!["id".into()]],
+            .add_relation(&Relation {
+                schema: "api",
+                name: "authors",
+                columns: columns.columns(),
+                unique: Keys::of(&unique),
             })
             .unwrap();
-        let f = |name: &str, args: &[(&str, u32)], defaults, set, returns| Function {
-            schema: "api".into(),
-            name: name.into(),
-            args: args
-                .iter()
-                .map(|(n, t)| Arg { name: (*n).into(), type_oid: *t, array: *t == oid::TEXT_ARRAY })
-                .collect(),
-            defaults,
-            volatile: false,
-            set,
-            returns,
+        let mut f = |name: &str, args: &[(&str, u32)], defaults, set, returns| {
+            let array = |t| t == oid::TEXT_ARRAY;
+            let args: Listed = args.iter().map(|&(name, t)| Arg { name, type_oid: t, array: array(t) }).collect();
+            let args = args.args();
+            s.add_function(&Function { schema: "api", name, args, defaults, volatile: false, set, returns });
         };
-        s.add_function(f("add", &[("a", oid::INT4), ("b", oid::INT4)], 1, false, Returns::Scalar { type_oid: 23 }));
-        s.add_function(f("authors_named", &[("q", oid::TEXT)], 0, true, Returns::Rows { relation: authors }));
-        s.add_function(f("ping", &[], 0, false, Returns::Void));
-        s.add_function(f("echo", &[("", oid::JSONB)], 0, false, Returns::Scalar { type_oid: oid::JSONB }));
-        s.add_function(f("twice", &[("x", oid::INT4)], 0, false, Returns::Scalar { type_oid: 23 }));
-        s.add_function(f("twice", &[("x", oid::TEXT)], 0, false, Returns::Scalar { type_oid: 25 }));
-        s.add_function(f("tags", &[("t", oid::TEXT_ARRAY)], 0, false, Returns::Scalar { type_oid: 23 }));
+        f("add", &[("a", oid::INT4), ("b", oid::INT4)], 1, false, Returns::Scalar { type_oid: 23 });
+        f("authors_named", &[("q", oid::TEXT)], 0, true, Returns::Rows { relation: authors });
+        f("ping", &[], 0, false, Returns::Void);
+        f("echo", &[("", oid::JSONB)], 0, false, Returns::Scalar { type_oid: oid::JSONB });
+        f("twice", &[("x", oid::INT4)], 0, false, Returns::Scalar { type_oid: 23 });
+        f("twice", &[("x", oid::TEXT)], 0, false, Returns::Scalar { type_oid: 25 });
+        f("tags", &[("t", oid::TEXT_ARRAY)], 0, false, Returns::Scalar { type_oid: 23 });
         s
     }
 
@@ -422,10 +420,10 @@ mod tests {
         // One that may write stands in the statement once, though its rows are counted beside the page.
         let mut s = schema();
         let relation = s.find("api", "authors").unwrap();
-        s.add_function(Function {
-            schema: "api".into(),
-            name: "add_authors".into(),
-            args: Vec::new(),
+        s.add_function(&Function {
+            schema: "api",
+            name: "add_authors",
+            args: Args::default(),
             defaults: 0,
             volatile: true,
             set: true,

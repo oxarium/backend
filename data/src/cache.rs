@@ -18,7 +18,7 @@ use crate::schema::Schema;
 use crate::wire::{ServerError, data_row};
 
 /// The largest catalogue answer for one role: that of 2,000 tables of 30 columns. What is built of it stays while
-/// the project is served, and takes two to three times as much.
+/// the project is served, and takes less ([`crate::schema`]).
 pub const ANSWER_MAX: usize = 5 << 19;
 /// The code of a project whose exposed schemas have more than that.
 pub const SCHEMA_TOO_LARGE: &str = "schema_too_large";

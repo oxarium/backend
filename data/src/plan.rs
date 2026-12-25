@@ -32,7 +32,7 @@ use std::marker::PhantomData;
 
 use crate::body::Text;
 use crate::parse::{Condition, Field, IsValue, Join, JsonKey, JsonStep, Op, Operand, OrderTerm, Query, SelectItem};
-use crate::schema::{Column, ForeignKey, RelationId, Schema, oid};
+use crate::schema::{Column, ForeignKey, Names, RelationId, Schema, oid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -338,15 +338,15 @@ fn build<'q>(
     for item in select {
         match item {
             SelectItem::Star => {
-                for c in &relation.columns {
+                for c in relation.columns.iter() {
                     counts.value()?;
                     items.push(Item::Column {
-                        key: c.name.clone(),
-                        name: c.name.clone(),
+                        key: c.name.to_owned(),
+                        name: c.name.to_owned(),
                         type_oid: c.type_oid,
                         json: &[],
                         cast: None,
-                        size: size_function(c),
+                        size: size_function(&c),
                     });
                 }
             }
@@ -357,17 +357,17 @@ fn build<'q>(
                     continue;
                 }
                 let Some(column) = relation.column(&field.name) else {
-                    return Err(no_column(&relation.name, &field.name));
+                    return Err(no_column(relation.name, &field.name));
                 };
                 let cast = cast.as_deref().map(cast_type).transpose()?;
                 let key = alias.clone().unwrap_or_else(|| default_key(field));
                 items.push(Item::Column {
                     key,
-                    name: column.name.clone(),
+                    name: column.name.to_owned(),
                     type_oid: column.type_oid,
                     json: field.json.as_slice(),
                     cast,
-                    size: size_function(column),
+                    size: size_function(&column),
                 });
             }
             SelectItem::Embed { relation: target, alias, hint, join, spread, select } => {
@@ -447,10 +447,6 @@ fn cast_type(name: &str) -> Result<&'static str, PlanError> {
     })
 }
 
-fn single(columns: &[String], name: &str) -> bool {
-    columns.len() == 1 && columns[0] == name
-}
-
 /// The relationship from `parent` to `target`, as PostgREST's `findRel` finds it.
 ///
 /// - `target` names a table, or a foreign key by its constraint or its one column
@@ -467,69 +463,62 @@ fn relationship(
     hint: Option<&str>,
 ) -> Result<(RelationId, Link), PlanError> {
     let hinted =
-        |fk: &ForeignKey| hint.is_none_or(|h| fk.name == h || single(&fk.from_columns, h) || single(&fk.to_columns, h));
-    let pairs =
-        |a: &[String], b: &[String]| -> Vec<(String, String)> { a.iter().cloned().zip(b.iter().cloned()).collect() };
-    let fks = schema.foreign_keys();
+        |fk: &ForeignKey<'_>| hint.is_none_or(|h| fk.name == h || fk.from_columns.is(h) || fk.to_columns.is(h));
+    let pairs = |a: Names<'_>, b: Names<'_>| -> Vec<(String, String)> {
+        a.iter().zip(b.iter()).map(|(a, b)| (a.to_owned(), b.to_owned())).collect()
+    };
     let mut found: Vec<(RelationId, Link)> = Vec::new();
     // For PGRST201, as PostgREST lists them: cardinality, relationship, the name a hint would use,
     // the related table.
     let mut described: Vec<(&'static str, String, String, String)> = Vec::new();
-    let cols = |c: &[String]| c.join(", ");
-    let parent_name = &schema.relation(parent).name;
-    for fk in fks {
-        if !hinted(fk) {
+    let cols = |c: Names<'_>| c.iter().collect::<Vec<_>>().join(", ");
+    let parent_name = schema.relation(parent).name;
+    for fk in schema.foreign_keys() {
+        if (fk.from != parent && fk.to != parent) || !hinted(&fk) {
             continue;
         }
-        let by_key = fk.name == target || single(&fk.from_columns, target);
+        let by_key = fk.name == target || fk.from_columns.is(target);
         let itself = fk.from == fk.to;
         // The parent holds the key.
         if fk.from == parent && (by_key || (!itself && schema.relation(fk.to).name == target)) {
-            found.push((fk.to, Link::Direct { pairs: pairs(&fk.from_columns, &fk.to_columns), many: false }));
-            let to = &schema.relation(fk.to).name;
-            let one = schema.relation(fk.from).is_unique(&fk.from_columns);
+            found.push((fk.to, Link::Direct { pairs: pairs(fk.from_columns, fk.to_columns), many: false }));
+            let to = schema.relation(fk.to).name;
+            let one = schema.relation(fk.from).is_unique(fk.from_columns);
             described.push((
                 if one { "one-to-one" } else { "many-to-one" },
-                format!(
-                    "{} using {parent_name}({}) and {to}({})",
-                    fk.name,
-                    cols(&fk.from_columns),
-                    cols(&fk.to_columns)
-                ),
-                fk.name.clone(),
-                to.clone(),
+                format!("{} using {parent_name}({}) and {to}({})", fk.name, cols(fk.from_columns), cols(fk.to_columns)),
+                fk.name.to_owned(),
+                to.to_owned(),
             ));
         }
         // The child holds the key.
         if fk.to == parent && (schema.relation(fk.from).name == target || (!itself && by_key)) {
-            let many = !schema.relation(fk.from).is_unique(&fk.from_columns);
-            found.push((fk.from, Link::Direct { pairs: pairs(&fk.to_columns, &fk.from_columns), many }));
-            let from = &schema.relation(fk.from).name;
+            let many = !schema.relation(fk.from).is_unique(fk.from_columns);
+            found.push((fk.from, Link::Direct { pairs: pairs(fk.to_columns, fk.from_columns), many }));
+            let from = schema.relation(fk.from).name;
             described.push((
                 if many { "one-to-many" } else { "one-to-one" },
                 format!(
                     "{} using {parent_name}({}) and {from}({})",
                     fk.name,
-                    cols(&fk.to_columns),
-                    cols(&fk.from_columns)
+                    cols(fk.to_columns),
+                    cols(fk.from_columns)
                 ),
-                fk.name.clone(),
-                from.clone(),
+                fk.name.to_owned(),
+                from.to_owned(),
             ));
         }
     }
-    for (i, a) in fks.iter().enumerate() {
+    for (i, a) in schema.foreign_keys().enumerate() {
         if a.to != parent || a.from == parent {
             continue;
         }
-        for (k, b) in fks.iter().enumerate() {
+        for (k, b) in schema.foreign_keys().enumerate() {
             if k == i || b.from != a.from || schema.relation(b.to).name != target {
                 continue;
             }
             let junction = schema.relation(a.from);
-            let mut columns = a.from_columns.clone();
-            columns.extend(b.from_columns.iter().cloned());
-            if !junction.in_one_unique_key(&columns) {
+            if !junction.in_one_unique_key(a.from_columns, b.from_columns) {
                 continue;
             }
             if hint.is_some_and(|h| h != junction.name && h != a.name && h != b.name) {
@@ -539,8 +528,8 @@ fn relationship(
                 b.to,
                 Link::Junction {
                     junction: a.from,
-                    parent: pairs(&a.from_columns, &a.to_columns),
-                    child: pairs(&b.from_columns, &b.to_columns),
+                    parent: pairs(a.from_columns, a.to_columns),
+                    child: pairs(b.from_columns, b.to_columns),
                 },
             ));
             described.push((
@@ -549,12 +538,12 @@ fn relationship(
                     "{} using {}({}) and {}({})",
                     junction.name,
                     a.name,
-                    cols(&a.from_columns),
+                    cols(a.from_columns),
                     b.name,
-                    cols(&b.from_columns)
+                    cols(b.from_columns)
                 ),
-                junction.name.clone(),
-                schema.relation(b.to).name.clone(),
+                junction.name.to_owned(),
+                schema.relation(b.to).name.to_owned(),
             ));
         }
     }
@@ -719,7 +708,7 @@ fn sql_op(op: Op) -> &'static str {
 
 /// The type of a field's value and of an array of them: the column's; text after `->>`; after
 /// `->` the column's JSON type, or `jsonb` (a column that is not JSON goes through `to_jsonb`).
-fn value_types(column: &Column, json: &[JsonStep]) -> (u32, u32) {
+fn value_types(column: &Column<'_>, json: &[JsonStep]) -> (u32, u32) {
     match json.last() {
         None => (column.type_oid, column.array_oid),
         Some(step) if step.text => (oid::TEXT, oid::TEXT_ARRAY),
@@ -732,7 +721,7 @@ fn value_types(column: &Column, json: &[JsonStep]) -> (u32, u32) {
 /// length: `octet_length` of text and `bytea` (from the TOAST header), `pg_column_size` of all
 /// others (the stored, maybe compressed size: a lower bound of the built one, so above the cap it
 /// can already refuse). Values of fixed length are small.
-fn size_function(column: &Column) -> Option<&'static str> {
+fn size_function(column: &Column<'_>) -> Option<&'static str> {
     match column.type_oid {
         oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::BYTEA => Some("pg_catalog.octet_length"),
         _ if column.variable_length => Some("pg_catalog.pg_column_size"),
@@ -911,7 +900,7 @@ impl<'q> Writer<'_, 'q> {
 
     fn table(&self, id: RelationId) -> String {
         let r = self.schema.relation(id);
-        format!("{}.{}", ident(&r.schema), ident(&r.name))
+        format!("{}.{}", ident(r.schema), ident(r.name))
     }
 
     /// Counts one condition or `EXISTS`, before it is written.
@@ -1161,17 +1150,17 @@ impl<'q> Writer<'_, 'q> {
                             let exists = self.exists(e, t)?;
                             Ok(if present { exists } else { format!("NOT {exists}") })
                         }
-                        _ => Err(no_column(&relation.name, &field.name)),
+                        _ => Err(no_column(relation.name, &field.name)),
                     };
                 };
-                let sql = self.filter(t, column, field, *op, operand);
+                let sql = self.filter(t, &column, field, *op, operand);
                 Ok(if *negate { format!("NOT ({sql})") } else { sql })
             }
         }
     }
 
-    fn filter(&mut self, t: &str, column: &Column, field: &'q Field, op: Op, operand: &'q Operand) -> String {
-        let target = self.field(format!("{t}.{}", ident(&column.name)), column.type_oid, &field.json);
+    fn filter(&mut self, t: &str, column: &Column<'_>, field: &'q Field, op: Op, operand: &'q Operand) -> String {
+        let target = self.field(format!("{t}.{}", ident(column.name)), column.type_oid, &field.json);
         let (value_type, array_type) = value_types(column, &field.json);
         let text_op = matches!(op, Op::Like | Op::Ilike | Op::Match | Op::Imatch);
         match operand {
@@ -1257,8 +1246,8 @@ impl<'q> Writer<'_, 'q> {
             let expr = match &term.relation {
                 None => {
                     let column =
-                        relation.column(&term.field.name).ok_or_else(|| no_column(&relation.name, &term.field.name))?;
-                    self.field(format!("{t}.{}", ident(&column.name)), column.type_oid, &term.field.json)
+                        relation.column(&term.field.name).ok_or_else(|| no_column(relation.name, &term.field.name))?;
+                    self.field(format!("{t}.{}", ident(column.name)), column.type_oid, &term.field.json)
                 }
                 Some(r) => {
                     let Some(e) = embed_of(node, r).filter(|e| !e.link.many() && !e.spread) else {
@@ -1275,9 +1264,9 @@ impl<'q> Writer<'_, 'q> {
                     };
                     let child = schema.relation(e.node.rel);
                     let column =
-                        child.column(&term.field.name).ok_or_else(|| no_column(&child.name, &term.field.name))?;
+                        child.column(&term.field.name).ok_or_else(|| no_column(child.name, &term.field.name))?;
                     let o = self.alias("o");
-                    let value = self.field(format!("{o}.{}", ident(&column.name)), column.type_oid, &term.field.json);
+                    let value = self.field(format!("{o}.{}", ident(column.name)), column.type_oid, &term.field.json);
                     let join = self.join(&e.link, &mut Parent::Table(t), &o);
                     format!("(SELECT {value} FROM {} {o} WHERE {join} LIMIT 1)", self.table(e.node.rel))
                 }

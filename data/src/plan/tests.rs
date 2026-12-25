@@ -1,6 +1,6 @@
 use super::*;
 use crate::parse::{Limits, parse_query};
-use crate::schema::{ForeignKey, Relation};
+use crate::schema::{ForeignKey, Keys, Listed, Relation};
 
 const INT4: (u32, u32) = (23, 1007);
 const TEXT: (u32, u32) = (25, 1009);
@@ -8,26 +8,24 @@ const JSONB: (u32, u32) = (3802, 3807);
 const TEXTS: (u32, u32) = (1009, 0);
 const TIMESTAMPTZ: (u32, u32) = (1184, 1185);
 
-fn rel(name: &str, columns: &[(&str, (u32, u32))], unique: &[&[&str]]) -> Relation {
-    Relation {
-        schema: "public".into(),
-        name: name.into(),
-        columns: columns
-            .iter()
-            .map(|(n, (t, a))| Column {
-                name: (*n).into(),
-                type_oid: *t,
-                array_oid: *a,
-                variable_length: ![23, 1184].contains(t),
-            })
-            .collect(),
-        unique: unique.iter().map(|u| u.iter().map(|c| (*c).to_owned()).collect()).collect(),
-    }
+/// What `public.name` is made of.
+fn rel<'a>(name: &'a str, columns: &[(&str, (u32, u32))], unique: &[&[&str]]) -> (&'a str, Listed, String) {
+    let columns = columns.iter().map(|(name, (t, a))| Column {
+        name,
+        type_oid: *t,
+        array_oid: *a,
+        variable_length: ![23, 1184].contains(t),
+    });
+    let unique: Vec<Vec<String>> = unique.iter().map(|u| u.iter().map(|c| (*c).to_owned()).collect()).collect();
+    (name, columns.collect(), Keys::text(&unique))
 }
 
 fn fixture() -> Schema {
     let mut s = Schema::new();
-    let mut add = |r: Relation| s.add_relation(r).unwrap_or_else(|| panic!("twice"));
+    let mut add = |(name, columns, unique): (&str, Listed, String)| {
+        let r = Relation { schema: "public", name, columns: columns.columns(), unique: Keys::of(&unique) };
+        s.add_relation(&r).unwrap_or_else(|| panic!("twice"))
+    };
     let users = add(rel(
         "users",
         &[("id", INT4), ("name", TEXT), ("email", TEXT), ("data", JSONB), ("manager_id", INT4)],
@@ -62,12 +60,12 @@ fn fixture() -> Schema {
         ("messages_sender_id_fkey", messages, "sender_id", users),
         ("messages_receiver_id_fkey", messages, "receiver_id", users),
     ] {
-        assert!(s.add_foreign_key(ForeignKey {
-            name: name.into(),
+        assert!(s.add_foreign_key(&ForeignKey {
+            name,
             from,
-            from_columns: vec![from_column.into()],
+            from_columns: Names::of(from_column),
             to,
-            to_columns: vec!["id".into()],
+            to_columns: Names::of("id"),
         }));
     }
     s
