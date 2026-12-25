@@ -145,6 +145,23 @@ pub async fn refresh(state: &AppState) {
     }
 }
 
+/// Wakes the long-polls of `oxa-data` that are held on this replica when something is newer than what they
+/// wait for: once the LISTEN connection is back, for what was written while nothing was heard. Without it a
+/// session that ended in that moment would stay good until the poll's own end.
+pub async fn catch_up(state: &AppState) {
+    let newest: Result<(Option<i64>, i64), sqlx::Error> =
+        sqlx::query_as("SELECT (SELECT max(seq) FROM data_revocations), data_generation FROM fleet_state")
+            .fetch_one(&state.db)
+            .await;
+    match newest {
+        Ok((seq, generation)) => {
+            state.data_on.heard(seq.unwrap_or(0));
+            state.data_snapshots.heard(generation);
+        }
+        Err(err) => tracing::warn!(error = %err, "cannot read what is new for the Data API's long-polls"),
+    }
+}
+
 /// After a change of the setting is committed. Switching on: this replica reads the set again first,
 /// so a sign-out here right after the answer writes its entry; only then `data_generation` moves,
 /// which is what makes `oxa-data` serve the project. Other replicas get the setting's NOTIFY with
