@@ -745,7 +745,12 @@ pub async fn end_follow(state: &AppState, id: Uuid, by: &'static str, audit: &Au
             .event(Some(row.workspace_id), "migration.source_erased")
             .resource(Resource::new("import", row.id, "import"))
             .project(row.project_id)
-            .meta(json!({ "ended_by": by, "renewed": last.renewed, "opened": last.opened })),
+            .meta(json!({
+                "ended_by": by,
+                "renewed": last.renewed,
+                "opened": last.opened,
+                "ended": last.ended,
+            })),
     )
     .await?;
     tx.commit().await?;

@@ -548,6 +548,16 @@ impl World {
         oxarium_backend::imports::follow::run_due(&self.stack.app.state).await
     }
 
+    /// Leaves the import `id` as a cutover does that is through: its source is looked at for tokens after `after`.
+    async fn through(&self, id: Uuid, after: i64) {
+        oxarium_backend::repo::imports::follow(&self.stack.app.db, id, after, 0).await.unwrap();
+        self.exec(&format!(
+            "UPDATE imports SET state = 'completed', source_key_id = NULL, source_sealed = NULL, \
+                                report = '{{\"cutover\": {{\"sessions\": {{}}}}}}' WHERE id = '{id}'"
+        ))
+        .await;
+    }
+
     /// What the import's report says of the looks.
     async fn newer_tokens(&self, id: Uuid) -> Value {
         self.import(id).await["report"]["cutover"]["sessions"]["newer_tokens"].clone()
@@ -2330,7 +2340,7 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     let begun = w.newer_tokens(id).await;
     let whole = json!({
         "source_kept_until": begun["source_kept_until"], "source_erased_at": null, "ended_by": null,
-        "silent_since": null, "renewed": 0, "opened": 0,
+        "silent_since": null, "renewed": 0, "opened": 0, "ended": 0,
     });
     assert!(begun["source_kept_until"].is_string() && begun == whole, "{begun}");
     let kept = "SELECT count(*) FROM import_follows f JOIN imports i ON i.id = f.import_id \
@@ -2381,7 +2391,8 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     assert_eq!(oxarium_backend::imports::follow::run_due(&app.state).await, 1);
     assert_eq!(oxarium_backend::imports::follow::run_due(&app.state).await, 0, "the next one is due in a minute");
     let looked = w.newer_tokens(id).await;
-    assert_eq!((&looked["renewed"], &looked["opened"]), (&json!(2), &json!(1)), "{looked}");
+    let sums = (&looked["renewed"], &looked["opened"], &looked["ended"]);
+    assert_eq!(sums, (&json!(2), &json!(1), &json!(1)), "{looked}");
     let signed = moved::signed(upgraded, 1, &key);
     for token in ["aaaaaaaa3333", "hhhhhhhh2222", signed.as_str(), rosas["refresh_token"].as_str().unwrap()] {
         assert!(w.api_refresh(token).await.is_ok(), "{token}");
@@ -2406,8 +2417,8 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     assert_eq!(w.i64("SELECT count(*) FROM import_follows").await, 0);
     let ended = w.newer_tokens(id).await;
     assert!(ended["source_erased_at"].is_string() && ended["source_kept_until"].is_null(), "{ended}");
-    let sums = (&ended["ended_by"], &ended["renewed"], &ended["opened"]);
-    assert_eq!(sums, (&json!("admin"), &json!(2), &json!(2)), "{ended}");
+    let sums = (&ended["ended_by"], &ended["renewed"], &ended["opened"], &ended["ended"]);
+    assert_eq!(sums, (&json!("admin"), &json!(2), &json!(2), &json!(1)), "{ended}");
     assert_eq!(w.i64("SELECT count(*) FROM audit_events WHERE action = 'migration.source_erased'").await, 1);
     at_source(&source, &session_there(Uuid::now_v7(), old, "aal = 'aal1'", &["ffffffff4444"])).await;
     assert_eq!(w.look().await, 0);
@@ -2423,6 +2434,72 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     w.cleanup().await;
 }
 
+/// Whoever signs out at the source after the cutover, is banned or deleted there gets no newer token, and is signed out
+/// here too where nobody came with the session yet. The looks go round everybody for that, a thousand at a time.
+#[tokio::test]
+async fn a_sign_out_at_the_source_counts_after_the_cutover_too() {
+    let w = World::start().await;
+    let (app, owner) = (&w.stack.app, &w.stack.owner.auth);
+    let source = seed_source_with(SESSIONS_SQL).await;
+    let [ada, grace, linus, nameless, old, _] = source.users;
+    let [phone, used, signed] = [(); 3].map(|()| Uuid::now_v7());
+    let there = [
+        session_there(phone, ada, "aal = 'aal1'", &["aaaaaaaa2222"]),
+        session_there(Uuid::now_v7(), ada, "aal = 'aal1'", &["bbbbbbbb2222"]),
+        session_there(Uuid::now_v7(), grace, "aal = 'aal1'", &["cccccccc2222"]),
+        session_there(Uuid::now_v7(), linus, "aal = 'aal1'", &["dddddddd2222"]),
+        session_there(Uuid::now_v7(), nameless, "aal = 'aal1'", &["eeeeeeee2222"]),
+        session_there(used, old, "aal = 'aal1'", &["ffffffff2222"]),
+        // Their random ids are behind those of the six.
+        many_there(1_000, 1),
+    ];
+    at_source(&source, &there.concat()).await;
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    assert_eq!(w.import_users(id, &source).await["inserted"], 1006);
+    assert_eq!(w.import_sessions(id, &source, Limits::default()).await["written"], 1006);
+    // No token at the source is newer.
+    w.through(id, 1_000_000).await;
+
+    let ours = w.api_refresh("ffffffff2222").await.unwrap();
+    let key = [0x5a_u8; 32];
+    let signs_in = format!(
+        "refresh_token_hmac_key = '{}', refresh_token_counter = 0",
+        data_encoding::BASE64URL_NOPAD.encode(&key)
+    );
+    let changes = format!(
+        "DELETE FROM auth.sessions WHERE id IN ('{phone}', '{used}'); \
+         UPDATE auth.users SET banned_until = now() + interval '1 day' WHERE id = '{grace}'; \
+         UPDATE auth.users SET deleted_at = now() WHERE id = '{linus}';"
+    );
+    at_source(&source, &(changes + &session_there(signed, nameless, &signs_in, &[]))).await;
+    let here = "SELECT count(*) FROM auth_private.sessions";
+    assert_eq!(w.look().await, 1);
+    let told = w.newer_tokens(id).await;
+    let sums = (&told["renewed"], &told["opened"], &told["ended"]);
+    assert_eq!(sums, (&json!(0), &json!(1), &json!(3)), "{told}");
+    assert_eq!(w.ws_scalar(here).await, 1004);
+    for token in ["aaaaaaaa2222", "cccccccc2222", "dddddddd2222"] {
+        assert_eq!(w.api_refresh(token).await.unwrap_err(), "refresh_token_not_found", "{token}");
+    }
+    let of_nameless = moved::signed(signed, 0, &key);
+    for token in ["bbbbbbbb2222", of_nameless.as_str(), ours["refresh_token"].as_str().unwrap()] {
+        assert!(w.api_refresh(token).await.is_ok(), "{token}");
+    }
+
+    // The second look goes on with the five accounts that are left, and the third begins anew. Three sessions are used
+    // here by now.
+    at_source(&source, "DELETE FROM auth.sessions").await;
+    for left in [999, 3, 3] {
+        assert_eq!(w.look().await, 1);
+        assert_eq!(w.ws_scalar(here).await, left);
+    }
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
 /// The looks at a source end with their day, and when it has not answered for ten minutes. An answer begins these anew.
 #[tokio::test]
 async fn the_looks_at_a_source_end_by_themselves() {
@@ -2432,14 +2509,9 @@ async fn the_looks_at_a_source_end_by_themselves() {
     let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
     r.assert(StatusCode::CREATED, "");
     let id = r.id_at("/id");
-    // As after a cutover, and once more after each end.
-    oxarium_backend::repo::imports::follow(&app.db, id, 0, 0).await.unwrap();
-    let through = format!(
-        "CREATE TABLE kept AS SELECT * FROM import_follows; \
-         UPDATE imports SET state = 'completed', source_key_id = NULL, source_sealed = NULL, \
-                            report = '{{\"cutover\": {{\"sessions\": {{}}}}}}' WHERE id = '{id}'"
-    );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(through)).execute(&app.owner_db).await.unwrap();
+    // Once more after each end.
+    w.through(id, 0).await;
+    sqlx::raw_sql("CREATE TABLE kept AS SELECT * FROM import_follows").execute(&app.owner_db).await.unwrap();
     let silent = |time: &str| format!("UPDATE import_follows SET silent_since = now() - interval '{time}'");
     let ends = async |by: &str| {
         assert_eq!(w.look().await, 1);

@@ -15,8 +15,12 @@ CREATE TABLE import_follows (
     -- reads. It reads what the last one saw again: a transaction may end after one that began later.
     seen_id       bigint NOT NULL,
     after_id      bigint NOT NULL,
-    -- Sessions that the cutover brought, that got a newer token since, and that were new since.
+    -- Whoever signed out at the source, was banned or deleted there gets no newer token. So the looks also go
+    -- round everybody who has a session from there: this is the account that they came to.
+    round_after   uuid NOT NULL,
+    -- Sessions that the cutover brought; since then got a newer token, were new, and ended at the source.
     brought       bigint NOT NULL,
     renewed       bigint NOT NULL DEFAULT 0,
-    opened        bigint NOT NULL DEFAULT 0
+    opened        bigint NOT NULL DEFAULT 0,
+    ended         bigint NOT NULL DEFAULT 0
 );

@@ -400,7 +400,8 @@ impl AuthReport {
                 "{} of them have a token that the source replaces whenever it is used. For 24 hours after the cutover \
                  the import looks for the newer ones there, once a minute, and keeps the connection to the source \
                  sealed for that long. It erases it before that when the source has not answered for ten minutes, or \
-                 when you say so (DELETE /v1/imports/<id>/source)",
+                 when you say so (DELETE /v1/imports/<id>/source). Until then whoever is signed out there is signed \
+                 out here too, unless they came here already: do not empty the source, pause it",
                 sessions.random_tokens
             ));
         }
@@ -507,9 +508,10 @@ pub struct NewerTokens {
     /// The source has not answered since.
     #[serde(with = "time::serde::rfc3339::option")]
     silent_since: Option<OffsetDateTime>,
-    /// Sessions that got a newer token, and sessions that were new.
+    /// Sessions that got a newer token, that were new, and that ended at the source before anybody used them here.
     renewed: i64,
     opened: i64,
+    ended: i64,
 }
 
 impl NewerTokens {
@@ -522,6 +524,7 @@ impl NewerTokens {
             silent_since: state.silent_since,
             renewed: state.renewed,
             opened: state.opened,
+            ended: state.ended,
         }
     }
 }

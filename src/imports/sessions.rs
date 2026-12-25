@@ -210,7 +210,7 @@ pub(super) struct Owner {
     /// The user's id at the source.
     id: Uuid,
     /// The row that holds the account here (none is there before the cutover).
-    holder: Uuid,
+    pub(super) holder: Uuid,
     /// It has a second step here.
     step: bool,
 }
@@ -507,7 +507,7 @@ fn write_sql() -> String {
            ON CONFLICT (user_id, project_id) DO UPDATE SET sessions = m.sessions + excluded.sessions) \
          SELECT jsonb_build_object( \
                   'users', count(DISTINCT x.user_id), 'sessions', count(*), 'opened', count(*) FILTER (WHERE x.new), \
-                  'renewed', (SELECT count(*) FROM renewed)) \
+                  'renewed', (SELECT count(*) FROM renewed), 'ended', (SELECT count(*) FROM gone)) \
            FROM (SELECT user_id, false AS new FROM known UNION ALL SELECT holder, true FROM new) x",
         began = date("n.started"),
         used = date("greatest(n.seen, n.started)"),
@@ -523,6 +523,8 @@ pub struct Written {
     /// Of these the new ones, and those that got another token.
     pub opened: u64,
     pub renewed: u64,
+    /// Those that were here and are not at the source any more.
+    pub ended: u64,
 }
 
 /// Writes the sessions of one import.
@@ -553,7 +555,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Those with a session from this import, [`BATCH`] at a time ([`noted_sql`]).
-    async fn noted(&self, after: Uuid) -> Result<Vec<Owner>, JobError> {
+    pub(super) async fn noted(&self, after: Uuid) -> Result<Vec<Owner>, JobError> {
         let row = self.target.row;
         let find = params![row.project_id, after, row.id];
         decoded(&self.target.run(&[statement(&noted_sql(), find)]).await?)
@@ -603,6 +605,7 @@ impl<'a> Writer<'a> {
             self.done.sessions += written.sessions;
             self.done.opened += written.opened;
             self.done.renewed += written.renewed;
+            self.done.ended += written.ended;
         }
         rest(began).await;
         Ok(())

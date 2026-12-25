@@ -1,7 +1,8 @@
 //! The browsers that are still at the source after the cutover (docs/auth-parity.md section 7 point 3): they go on
 //! there until the app's address leads here, and get a new refresh token about every hour. A random one says nothing
 //! of the one before it, so the import looks for the new ones once a minute and brings the sessions that they belong to
-//! up to date ([`super::sessions`]), under the same rules as the cutover.
+//! up to date ([`super::sessions`]), under the same rules as the cutover. Whoever signed out there, was banned or
+//! deleted has no new one: so each look also compares the sessions of some more accounts, one round after the other.
 //!
 //! It keeps the connection to the source sealed for that, in a row of its own (`import_follows`), for a day at most.
 //! Before that it ends when the source has not answered for ten minutes (whoever moved an app pauses it), or when
@@ -12,12 +13,12 @@ use std::time::Duration;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::sessions::{Limits, Reader, Writer, array, owners};
+use super::sessions::{BATCH, Limits, Reader, Writer, Written, array, owners};
 use super::source::{self, SourceConn};
 use super::users::Columns;
 use super::{JobError, catalog, job};
 use crate::repo;
-use crate::repo::imports::Follow;
+use crate::repo::imports::{Follow, Saw};
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
@@ -27,6 +28,8 @@ pub const AT_A_TIME: usize = 4;
 const LOOK_MAX: Duration = Duration::from_secs(50);
 /// Tokens of one answer of the source.
 const PAGE: usize = 1_000;
+/// Batches of accounts that a look goes on with its round.
+const ROUND: usize = 4;
 
 /// The look that has been due for the longest time.
 pub async fn due(state: &AppState) -> Option<Follow> {
@@ -104,7 +107,8 @@ impl Newer {
     }
 }
 
-/// Brings the sessions up to date that got a token since the last look but one.
+/// Brings the sessions up to date that got a token since the last look but one, and those of the next accounts of the
+/// round.
 async fn newer(state: &AppState, follow: &Follow) -> Result<(), JobError> {
     let Some(mut row) = repo::imports::get(&state.db, follow.import_id).await? else { return Ok(()) };
     row.source_key_id = Some(follow.source_key_id.clone());
@@ -124,24 +128,49 @@ async fn newer(state: &AppState, follow: &Follow) -> Result<(), JobError> {
         return Err(JobError::new("source_invalid", "The source's sessions can no longer be read."));
     }
     let accounts = owners("coalesce(c.subject, c.user_id) = ANY ($2::uuid[])");
-    let mut after = follow.after_id;
+    let (mut after, mut round_after) = (follow.after_id, follow.round_after);
     loop {
         let newer = Newer::read(&mut src, after).await?;
-        let wanted = repo::imports::follow_answered(&state.db, row.id).await?;
-        let Some(upto) = newer.upto.filter(|_| wanted) else { break };
-        let before = writer.done;
-        for users in newer.users.chunks(super::sessions::BATCH) {
+        if !repo::imports::follow_answered(&state.db, row.id).await? {
+            // Somebody ended the looks.
+            return Ok(());
+        }
+        let Some(upto) = newer.upto else { break };
+        for users in newer.users.chunks(BATCH) {
             let owners = writer.owners(&accounts, array(users.iter().copied())).await?;
             writer.bring(&mut src, &mut reader, owners, true, &|| Ok(())).await?;
         }
-        let (renewed, opened) = (writer.done.renewed - before.renewed, writer.done.opened - before.opened);
-        repo::imports::follow_saw(&state.db, follow, upto, renewed, opened).await?;
+        note(state, follow, &mut writer, Some(upto), round_after).await?;
         after = upto;
         if !newer.full {
+            break;
+        }
+    }
+    for _ in 0..ROUND {
+        let owners = writer.noted(round_after).await?;
+        let through = owners.is_empty();
+        // Every id that this import made is later than its own: from there the next round begins.
+        round_after = owners.last().map_or(row.id, |owner| owner.holder);
+        writer.bring(&mut src, &mut reader, owners, true, &|| Ok(())).await?;
+        note(state, follow, &mut writer, None, round_after).await?;
+        if through {
             break;
         }
     }
     catalog::finish(&mut src).await;
     src.close().await;
     Ok(())
+}
+
+/// Notes how far the look came, with what was written since the last note.
+async fn note(
+    state: &AppState,
+    follow: &Follow,
+    writer: &mut Writer<'_>,
+    upto: Option<i64>,
+    round_after: Uuid,
+) -> Result<(), JobError> {
+    let Written { renewed, opened, ended, .. } = std::mem::take(&mut writer.done);
+    let saw = Saw { upto, round_after, renewed, opened, ended };
+    Ok(repo::imports::follow_saw(&state.db, follow, &saw).await?)
 }
