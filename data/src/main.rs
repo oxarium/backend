@@ -9,10 +9,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use oxa_data::MAX_CONNECTIONS;
 use oxa_data::control::{Control, follow_projects, follow_revocations};
 use oxa_data::revocations::Revocations;
 use oxa_data::router::{Routers, Shared};
@@ -29,11 +25,6 @@ const IDENTITY_EVERY: Duration = Duration::from_secs(600);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How often idle connections past their time are closed.
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
-/// A request's head must arrive within this, and may be this large.
-const HEAD_WITHIN: Duration = Duration::from_secs(10);
-const HEAD_MAX: usize = 64 << 10;
-/// After `SIGTERM`, how long requests in flight may finish.
-const STOP_GRACE: Duration = Duration::from_secs(10);
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("version") {
@@ -145,49 +136,10 @@ async fn serve(listen: SocketAddr, control_addr: SocketAddr, url: &str, identity
     tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "oxa-data serves");
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
-    let open = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS as usize));
-    let (stop, stopping) = tokio::sync::watch::channel(false);
-    loop {
-        let accepted = tokio::select! {
-            a = listener.accept() => a,
-            _ = term.recv() => break,
-        };
-        let Ok((tcp, _)) = accepted else { continue };
-        let _ = tcp.set_nodelay(true);
-        let service = service.clone();
-        // Past the bound a connection is closed at once: the router tries another instance.
-        let Ok(permit) = open.clone().try_acquire_owned() else { continue };
-        let mut stopping = stopping.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            // A client that does not take its answer for this long loses the connection.
-            let tcp = oxa_data::budget::Timed::new(tcp, oxa_data::budget::UNREAD);
-            let ledger = tcp.ledger();
-            let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                let service = service.clone();
-                req.extensions_mut().insert(ledger.clone());
-                async move { service.handle(req).await }
-            });
-            let conn = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEAD_WITHIN)
-                .max_buf_size(HEAD_MAX)
-                .serve_connection(TokioIo::new(tcp), svc);
-            tokio::pin!(conn);
-            tokio::select! {
-                _ = conn.as_mut() => {}
-                _ = stopping.changed() => {
-                    // The request in flight finishes; keep-alive ends after it.
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
-                }
-            }
-        });
-    }
-    // Stop: no new connections; those open finish what they are doing, for a while.
-    drop(listener);
-    let _ = stop.send(true);
-    let _ = tokio::time::timeout(STOP_GRACE, open.acquire_many(MAX_CONNECTIONS)).await;
+    oxa_data::listener::serve(listener, service, async move {
+        term.recv().await;
+    })
+    .await;
     Ok(())
 }
 
