@@ -286,7 +286,7 @@ async fn without_a_second_step_nobody_looks_for_one() {
     assert_eq!(status, StatusCode::OK, "{first}");
     let mut admin = stack.admin().await;
     let own = "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
-               SELECT c.project_id, c.user_id, p.hash FROM auth.consents c JOIN auth_private.passwords p USING (user_id)";
+               SELECT project_id, user_id, hash FROM auth.consents JOIN auth_private.passwords USING (user_id)";
     sqlx::query(own).execute(&mut admin).await.unwrap();
     drop(admin);
 
