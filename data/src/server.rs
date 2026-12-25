@@ -1006,7 +1006,7 @@ fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> R
             return Ok(answer);
         }
         // The array of one without its brackets; `null` when there was no row.
-        Shape::One if page.rows == 1 && !page.json.is_empty() => page.object(),
+        Shape::One if page.rows == 1 => page.object(),
         Shape::One => Bytes::from_static(b"null").into(),
         Shape::Many => match media {
             Media::Json => page.array(),
@@ -1105,29 +1105,23 @@ impl Page {
     }
 }
 
-/// The page of the rows `(total, n, j)` and its `Content-Range`.
+/// The page of the rows `(total, j)` and its `Content-Range`.
 fn rows_body(rows: Vec<Bytes>, offset: u64) -> Option<Page> {
     let mut json = Vec::with_capacity(rows.len());
     let mut total: Option<String> = None;
-    let mut n: Option<u64> = None;
     for row in rows {
         let values = data_row(&row).ok()?;
-        let [t, count, j]: [Option<Bytes>; 3] = values.try_into().ok()?;
+        let [t, j]: [Option<Bytes>; 2] = values.try_into().ok()?;
         if total.is_none() {
             total = t.map(|t| String::from_utf8_lossy(&t).into_owned());
         }
-        if n.is_none() {
-            n = count.and_then(|c| std::str::from_utf8(&c).ok()?.parse().ok());
-        }
         json.extend(j);
     }
+    let rows = json.len() as u64;
     let counted = total.as_deref().and_then(|t| t.parse::<u64>().ok());
     let total = total.unwrap_or_else(|| "*".to_owned());
-    let range = match n {
-        Some(n) if n > 0 => format!("{offset}-{}/{total}", offset + n - 1),
-        _ => format!("*/{total}"),
-    };
-    Some(Page { json, range, rows: n.unwrap_or(0), total: counted })
+    let range = if rows > 0 { format!("{offset}-{}/{total}", offset + rows - 1) } else { format!("*/{total}") };
+    Some(Page { json, range, rows, total: counted })
 }
 
 fn json_answer(status: StatusCode, body: &Value) -> Answer {
@@ -1227,14 +1221,18 @@ mod tests {
 
     #[test]
     fn rows_become_the_array_and_the_range() {
-        let rows = [row(&[None, Some("2"), Some(r#"{"id":1}"#)]), row(&[None, Some("2"), Some(r#"{"id":2}"#)])];
+        let rows = [row(&[None, Some(r#"{"id":1}"#)]), row(&[None, Some(r#"{"id":2}"#)])];
         let mut page = rows_body(rows.to_vec(), 10).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
         assert_eq!(&page.array().part(usize::MAX)[..], br#"[{"id":1},{"id":2}]"#);
-        let mut page = rows_body(vec![row(&[Some("0"), None, None])], 0).unwrap();
+        let page = rows_body(vec![row(&[Some("7"), Some("{}")]), row(&[Some("7"), Some("{}")])], 4).unwrap();
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("4-5/7", 2, Some(7)));
+        let mut page = rows_body(vec![row(&[Some("0"), None])], 0).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
         assert_eq!(&page.array().part(usize::MAX)[..], b"[]");
-        assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's three columns");
+        let page = rows_body(Vec::new(), 3).unwrap();
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("*/*", 0, None));
+        assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's two columns");
     }
 
     #[test]
