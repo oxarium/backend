@@ -17,6 +17,24 @@ use sqlx::postgres::PgListener;
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
+/// How much of this thread's stack was used so far, at most, and its size, in KiB.
+fn stack_used() -> (usize, usize) {
+    let here = 0u8;
+    let here = std::ptr::from_ref(&here).addr();
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut size = 0;
+    for line in maps.lines() {
+        let range = line.split_once(' ').and_then(|(range, _)| range.split_once('-'));
+        let range = range.map(|(from, to)| (usize::from_str_radix(from, 16), usize::from_str_radix(to, 16)));
+        if let Some((Ok(from), Ok(to))) = range {
+            size = if (from..to).contains(&here) { (to - from) / 1024 } else { 0 };
+        } else if let (1.., Some(used)) = (size, line.strip_prefix("Rss:")) {
+            return (used.trim().trim_end_matches(" kB").parse().unwrap(), size);
+        }
+    }
+    (0, 0)
+}
+
 #[tokio::test]
 async fn maintenance_closes_idle_workspace_db_connections() {
     let stack = Stack::start().await;
@@ -29,7 +47,16 @@ async fn maintenance_closes_idle_workspace_db_connections() {
     app.get(&format!("/v1/workspaces/{ws}/users"), &owner.auth).await.assert(StatusCode::OK, "");
     assert!(app.state.wsdb.idle_connections() >= 1, "the connection went back to the pool");
 
-    oxarium_backend::jobs::run_once(&app.state).await;
+    let before = stack_used();
+    let pass = oxarium_backend::jobs::run_once(&app.state);
+    let size = std::mem::size_of_val(&pass);
+    pass.await;
+    // Past the harness, which keeps what `eprintln!` says of a test that passes.
+    let line = format!(
+        "MEASURED stack: {before:?} KiB used and there before a pass, {:?} after it; its future: {size} bytes\n",
+        stack_used()
+    );
+    std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
     assert!(app.state.wsdb.idle_connections() >= 1, "a connection idle for less than IDLE_FOR stays");
 
     tokio::time::sleep(oxarium_backend::wsdb::IDLE_FOR + Duration::from_secs(1)).await;

@@ -114,7 +114,6 @@ pub async fn visit(
 async fn work(state: &AppState, workspace_id: Uuid, purge: bool, moving: Duration) -> AppResult<usize> {
     let moved = {
         let mut conn = connect(state, workspace_id).await?;
-        conn.close_when_cut();
         conn.answers(state);
         move_events(state, workspace_id, &mut conn, moving).await?
     };
@@ -131,7 +130,6 @@ async fn work(state: &AppState, workspace_id: Uuid, purge: bool, moving: Duratio
             Some((_, _, true))
         );
         let mut conn = connect(state, workspace_id).await?;
-        conn.close_when_cut();
         store::purge_expired(&mut conn).await?;
         store::sync_project_roles(&mut conn, &roles, previews, production).await?;
         let ledgers = crate::db::migrations::PREVIEW_LEDGERS;

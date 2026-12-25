@@ -56,7 +56,7 @@ pub fn at_workspace<F: std::future::Future>(
             return None;
         }
         let within = PASS.try_with(|pass| pass.within).unwrap_or(wsdb::ANSWER_WITHIN);
-        let done = wsdb::answered_within(within, work).await;
+        let done = wsdb::answered_within(Duration::from_secs(86_400).max(within), work).await;
         if done.is_none() {
             let _ = PASS.try_with(|pass| pass.silent.borrow_mut().insert(workspace_id));
             tracing::warn!(workspace = %workspace_id, step, ?within, "step cut short: the workspace's database gave no answer");
