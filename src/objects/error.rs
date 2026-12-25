@@ -3,7 +3,8 @@
 use std::fmt;
 
 /// The error codes we answer with. Clients act on a few of them: WAL-G and the backend on
-/// `NoSuchKey`, the AWS SDKs retry `RequestTimeout`, `SlowDown` and `InternalError`.
+/// `NoSuchKey`, WAL-G on `PreconditionFailed`, the AWS SDKs retry `RequestTimeout`, `SlowDown` and
+/// `InternalError`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
     AccessDenied,
@@ -30,6 +31,7 @@ pub enum Code {
     NoSuchKey,
     NoSuchUpload,
     NotImplemented,
+    PreconditionFailed,
     RequestTimeTooSkewed,
     RequestTimeout,
     SignatureDoesNotMatch,
@@ -64,6 +66,7 @@ impl Code {
             Code::NoSuchKey => "NoSuchKey",
             Code::NoSuchUpload => "NoSuchUpload",
             Code::NotImplemented => "NotImplemented",
+            Code::PreconditionFailed => "PreconditionFailed",
             Code::RequestTimeTooSkewed => "RequestTimeTooSkewed",
             Code::RequestTimeout => "RequestTimeout",
             Code::SignatureDoesNotMatch => "SignatureDoesNotMatch",
@@ -82,6 +85,7 @@ impl Code {
             Code::NoSuchBucket | Code::NoSuchKey | Code::NoSuchUpload => 404,
             Code::MethodNotAllowed => 405,
             Code::MissingContentLength => 411,
+            Code::PreconditionFailed => 412,
             Code::InternalError => 500,
             Code::NotImplemented => 501,
             Code::SlowDown => 503,

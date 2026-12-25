@@ -803,8 +803,9 @@ async fn answer_request(
             on_file_thread(move || s.store.abort(&bucket, &key, &upload_id)).await?;
             Ok(respond(StatusCode::NO_CONTENT, Vec::new(), Out::Empty, id))
         }
-        Operation::PutObject { key } => {
-            let target = Target::Object { content_type: header_text(&parts.headers, CONTENT_TYPE.as_str()) };
+        Operation::PutObject { key, only_new } => {
+            let content_type = header_text(&parts.headers, CONTENT_TYPE.as_str());
+            let target = Target::Object { content_type, only_new };
             write(s, &parts.headers, upload, body, payload, chunks, bucket, key, target, id).await
         }
         Operation::UploadPart { key, upload_id, part } => {
@@ -1051,7 +1052,7 @@ async fn receive(upload: &mut Upload, sink: Sink, wire_len: u64) -> Result<(Sink
 }
 
 enum Target {
-    Object { content_type: Option<String> },
+    Object { content_type: Option<String>, only_new: bool },
     Part { upload_id: String, part: u16 },
 }
 
@@ -1108,7 +1109,9 @@ async fn write(
         sums.check(&wanted, trailer.as_ref(), signed.as_ref())?;
         let echo = sums.checksum.as_ref().map(|c| (c.algorithm.header(), data_encoding::BASE64.encode(&c.value)));
         let etag = match target {
-            Target::Object { content_type } => s.store.commit(&bucket, &key, writer, content_type.as_deref())?.etag(),
+            Target::Object { content_type, only_new } => {
+                s.store.commit(&bucket, &key, writer, content_type.as_deref(), only_new)?.etag()
+            }
             Target::Part { upload_id, part } => s.store.commit_part(&bucket, &key, &upload_id, part, writer)?,
         };
         Ok((etag, echo))
@@ -1411,6 +1414,35 @@ mod tests {
                 Err(e) => panic!("the connection did not end: {e}"),
             }
         }
+    }
+
+    // WAL-G takes the name of a base backup with a conditional PUT before it sends any data: of
+    // eight at once one gets it, and the others hear the code that WAL-G knows.
+    #[test]
+    fn a_name_is_taken_once() {
+        let server = start(0);
+        let control = As::new(server.addr, CONTROL_ID);
+        let key = "databases/x/backup_reservations/basebackups_005/base_1.json";
+        let take = &|body: &[u8]| {
+            let len = body.len().to_string();
+            let extra = [("If-None-Match", "*"), ("Content-Length", len.as_str())];
+            presigned_send(server.addr, &control.url("PUT", key), "PUT", &extra, body)
+        };
+        let answers: Vec<Answer> = std::thread::scope(|threads| {
+            let tries: Vec<_> = (b'0'..b'8').map(|who| threads.spawn(move || take(&[who; 100]))).collect();
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let (won, late): (Vec<_>, Vec<_>) = answers.iter().enumerate().partition(|(_, a)| a.status == 200);
+        assert_eq!((won.len(), late.len()), (1, 7));
+        for (_, answer) in late {
+            assert_eq!(answer.status, 412);
+            assert!(String::from_utf8_lossy(&answer.body).contains("<Code>PreconditionFailed</Code>"));
+        }
+        let kept = control.ask("GET", key, b"");
+        assert_eq!((kept.status, kept.body), (200, vec![b'0' + u8::try_from(won[0].0).unwrap(); 100]));
+        // Without the condition it is a PUT like any other.
+        assert_eq!(control.ask("PUT", key, b"over it").status, 200);
+        assert_eq!(control.ask("GET", key, b"").body, b"over it");
     }
 
     // Clients that stop reading hold their connections and no thread: twice as many as there are

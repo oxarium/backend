@@ -227,7 +227,7 @@ fn the_backends_presigned_urls() {
     let url = put.sign(valid);
     assert_eq!(
         run(presigned(&url, Method::PUT, &[("content-length", "4096")])),
-        Ok(Operation::PutObject { key: key.to_owned() })
+        Ok(Operation::PutObject { key: key.to_owned(), only_new: false })
     );
     assert_eq!(run(presigned(&url, Method::PUT, &[("content-length", "4097")])), Err(Code::SignatureDoesNotMatch));
     // A download, a size, a list page and a delete of many keys.

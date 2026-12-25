@@ -136,6 +136,9 @@ jobs:
             -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/disk.txt"
           grep -q "test result: ok. 2 passed" "$RUNNER_TEMP/disk.txt"
           sudo umount /mnt/small
+      # WAL-G itself, from the platform's Postgres image: archive, base backups, retention, restore.
+      - name: The storage under WAL-G
+        run: tests/storage/walg.sh target/debug/oxarium-backend
       - name: What Pebble said
         if: failure()
         run: docker logs --tail 60 pebble

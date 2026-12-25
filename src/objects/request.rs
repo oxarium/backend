@@ -17,12 +17,13 @@ pub const XML_MAX: u64 = 2 << 20;
 /// Part numbers of a multipart upload.
 pub const PARTS_MAX: u16 = 10_000;
 
-/// An operation and what it names.
+/// An operation and what it names. A PUT that is `only_new` (`If-None-Match: *`) writes only where
+/// there is no object yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     GetObject { key: String },
     HeadObject { key: String },
-    PutObject { key: String },
+    PutObject { key: String, only_new: bool },
     DeleteObject { key: String },
     CreateMultipartUpload { key: String },
     UploadPart { key: String, upload_id: String, part: u16 },
@@ -40,7 +41,7 @@ impl Operation {
         match self {
             Operation::GetObject { key }
             | Operation::HeadObject { key }
-            | Operation::PutObject { key }
+            | Operation::PutObject { key, .. }
             | Operation::DeleteObject { key }
             | Operation::CreateMultipartUpload { key }
             | Operation::UploadPart { key, .. }
@@ -149,7 +150,6 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
         "x-amz-server-side-encryption-aws-kms-key-id",
         "range",
         "if-match",
-        "if-none-match",
         "if-modified-since",
         "if-unmodified-since",
         "x-amz-write-offset-bytes",
@@ -158,6 +158,12 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
             return Err(not_implemented("copies, tags, locks, encryption by the server, ranges and conditions"));
         }
     }
+    // The one condition our clients set: WAL-G takes the name of a base backup with it.
+    let only_new = match headers.get(http::header::IF_NONE_MATCH) {
+        None => false,
+        Some(value) if value.as_bytes() == b"*" => true,
+        Some(_) => return Err(not_implemented("the only condition is If-None-Match: *")),
+    };
     if headers.keys().any(|n| n.as_str().starts_with("x-amz-meta-")) {
         return Err(not_implemented("metadata of one's own is not kept"));
     }
@@ -192,7 +198,7 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
         match *method {
             Method::GET if params.is_empty() => Operation::GetObject { key },
             Method::HEAD if params.is_empty() => Operation::HeadObject { key },
-            Method::PUT if params.is_empty() => Operation::PutObject { key },
+            Method::PUT if params.is_empty() => Operation::PutObject { key, only_new },
             Method::DELETE if params.is_empty() => Operation::DeleteObject { key },
             Method::POST if has("uploads") && only(&["uploads"]) => Operation::CreateMultipartUpload { key },
             Method::PUT if has("uploadId") && only(&["partNumber", "uploadId"]) => {
@@ -213,6 +219,9 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
             _ => return Err(not_implemented("this object operation")),
         }
     };
+    if only_new && !matches!(operation, Operation::PutObject { .. }) {
+        return Err(not_implemented("only a PUT of an object has a condition"));
+    }
     Ok(Parsed { bucket, operation })
 }
 
@@ -391,7 +400,9 @@ mod tests {
         let at = |q: &str| format!("/oxarium-backups/{key}{q}");
         assert_eq!(op("GET", &at("?x-id=GetObject")), Ok(Operation::GetObject { key: key.clone() }));
         assert_eq!(op("HEAD", &at("")), Ok(Operation::HeadObject { key: key.clone() }));
-        assert_eq!(op("PUT", &at("?x-id=PutObject")), Ok(Operation::PutObject { key: key.clone() }));
+        let put = |only_new| Ok(Operation::PutObject { key: key.clone(), only_new });
+        assert_eq!(op("PUT", &at("?x-id=PutObject")), put(false));
+        assert_eq!(op_with("PUT", &at("?x-id=PutObject"), &[("if-none-match", "*")]), put(true));
         assert_eq!(op("DELETE", &at("")), Ok(Operation::DeleteObject { key: key.clone() }));
         assert_eq!(op("POST", &at("?uploads=")), Ok(Operation::CreateMultipartUpload { key: key.clone() }));
         let id = "71774f2e4d70456a91df81a6e1e0d6f9";
@@ -409,7 +420,7 @@ mod tests {
         );
         // A presigned URL's parameters belong to its signature.
         let presigned = "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=c&X-Amz-Date=d&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=s";
-        assert_eq!(op("PUT", &at(presigned)), Ok(Operation::PutObject { key: key.clone() }));
+        assert_eq!(op("PUT", &at(presigned)), put(false));
         assert_eq!(op("GET", "/oxarium-backups?versioning="), Ok(Operation::GetBucketVersioning));
         assert_eq!(op("POST", "/oxarium-backups?delete="), Ok(Operation::DeleteObjects));
         assert_eq!(op("POST", "/oxarium-backups/?delete"), Ok(Operation::DeleteObjects));
@@ -486,7 +497,8 @@ mod tests {
         for header in [
             ("x-amz-copy-source", "/oxarium-backups/c"),
             ("range", "bytes=0-9"),
-            ("if-none-match", "*"),
+            ("if-match", "\"9b2c\""),
+            ("if-none-match", "\"9b2c\""),
             ("x-amz-server-side-encryption", "AES256"),
             ("x-amz-meta-owner", "me"),
             ("x-amz-storage-class", "GLACIER"),
@@ -496,6 +508,12 @@ mod tests {
             assert_eq!(code(op_with("PUT", key, &[header])), Code::NotImplemented, "{header:?}");
         }
         assert!(op_with("PUT", key, &[("x-amz-storage-class", "STANDARD"), ("x-amz-acl", "private")]).is_ok());
+        // "Only where there is none" is for a PUT of an object, not for a read, a part or a list.
+        let part = format!("{key}?partNumber=1&uploadId=71774f2e4d70456a91df81a6e1e0d6f9");
+        for (method, target) in [("GET", key), ("DELETE", key), ("PUT", part.as_str()), ("HEAD", "/oxarium-backups")] {
+            assert!(op(method, target).is_ok(), "{method} {target}");
+            assert_eq!(code(op_with(method, target, &[("if-none-match", "*")])), Code::NotImplemented, "{method}");
+        }
     }
 
     fn body_of(operation: &Operation, pairs: &[(&str, &str)], payload: Payload) -> Result<Body, Code> {
@@ -504,7 +522,7 @@ mod tests {
 
     #[test]
     fn bodies_come_with_their_length() {
-        let put = Operation::PutObject { key: "a".to_owned() };
+        let put = Operation::PutObject { key: "a".to_owned(), only_new: false };
         let get = Operation::GetObject { key: "a".to_owned() };
         let sha = Payload::Sha256([0; 32]);
         assert_eq!(body_of(&put, &[("content-length", "4194")], sha), Ok(Body::Plain { len: 4194 }));
@@ -577,7 +595,7 @@ mod tests {
         }
         let upload_id = "0".repeat(32);
         for write in [
-            Operation::PutObject { key: key() },
+            Operation::PutObject { key: key(), only_new: false },
             Operation::DeleteObject { key: key() },
             Operation::CreateMultipartUpload { key: key() },
             Operation::UploadPart { key: key(), upload_id: upload_id.clone(), part: 1 },

@@ -619,8 +619,9 @@ impl Store {
     }
 
     /// Puts what `writer` wrote at `key`: header, sync, rename, sync of the directory. An object
-    /// of parts that was at the key loses its parts' folder after that.
-    fn place(&self, bucket: &str, key: &str, mut writer: Writer, meta: &Meta) -> Result<(), S3Error> {
+    /// of parts that was at the key loses its parts' folder after that. With `only_new`, never over
+    /// an object: of several at once, the kernel lets one through.
+    fn place(&self, bucket: &str, key: &str, mut writer: Writer, meta: &Meta, only_new: bool) -> Result<(), S3Error> {
         let file = writer.file.as_ref().ok_or_else(|| internal("the write is closed"))?;
         file.write_all_at(&meta.encode(), 0).map_err(|e| std_error(&e))?;
         file.sync_all().map_err(|e| std_error(&e))?;
@@ -629,6 +630,22 @@ impl Store {
         let mut tries = 0;
         loop {
             let (dir, name) = self.parent_of(bucket, key, true)?;
+            if only_new {
+                // A second name for the file; the one in `tmp/` goes with the writer. (A rename that
+                // replaces nothing is not known to every file system, a link is.)
+                match rustix::fs::linkat(&writer.tmp, writer.name.as_str(), &dir, name.as_str(), AtFlags::empty()) {
+                    Ok(()) => {
+                        self.came(size);
+                        return rustix::fs::fsync(&dir).map_err(io_error);
+                    }
+                    Err(Errno::NOENT) if tries < 3 => tries += 1,
+                    Err(Errno::EXIST) => {
+                        return Err(S3Error::new(Code::PreconditionFailed, "there is an object at this key already"));
+                    }
+                    Err(e) => return Err(io_error(e)),
+                }
+                continue;
+            }
             let (old_size, old_upload) = replaced(&dir, &name);
             match rustix::fs::renameat(&writer.tmp, writer.name.as_str(), &dir, name.as_str()) {
                 Ok(()) => {
@@ -652,8 +669,15 @@ impl Store {
         }
     }
 
-    /// Commits a write whose sums the caller has checked.
-    pub fn commit(&self, bucket: &str, key: &str, writer: Writer, content_type: Option<&str>) -> Result<Meta, S3Error> {
+    /// Commits a write whose sums the caller has checked; with `only_new`, only where no object is.
+    pub fn commit(
+        &self,
+        bucket: &str,
+        key: &str,
+        writer: Writer,
+        content_type: Option<&str>,
+        only_new: bool,
+    ) -> Result<Meta, S3Error> {
         let sums = writer.sums();
         let meta = Meta {
             len: sums.len,
@@ -664,7 +688,7 @@ impl Store {
             content_type: clean_content_type(content_type),
             modified: now(),
         };
-        self.place(bucket, key, writer, &meta)?;
+        self.place(bucket, key, writer, &meta, only_new)?;
         Ok(meta)
     }
 
@@ -961,7 +985,7 @@ impl Store {
         rustix::fs::fsync(&self.uploads).map_err(io_error)?;
         let placed = self.writer(None, false).and_then(|mut list| {
             list.write(&encode_entries(&entries))?;
-            self.place(bucket, key, list, &meta)
+            self.place(bucket, key, list, &meta, false)
         });
         if let Err(e) = placed {
             // Not placed (a folder of the key's name, a full disk): the upload is open again.
@@ -1330,7 +1354,13 @@ mod tests {
     fn put(store: &Store, key: &str, data: &[u8]) -> Meta {
         let mut w = store.writer(None, false).unwrap();
         w.write(data).unwrap();
-        store.commit("b", key, w, Some("text/plain")).unwrap()
+        store.commit("b", key, w, Some("text/plain"), false).unwrap()
+    }
+
+    fn put_new(store: &Store, key: &str, data: &[u8]) -> Result<Meta, Code> {
+        let mut w = store.writer(None, false).unwrap();
+        w.write(data).unwrap();
+        store.commit("b", key, w, None, true).map_err(|e| e.code)
     }
 
     fn get(store: &Store, key: &str) -> Result<Vec<u8>, S3Error> {
@@ -1400,6 +1430,40 @@ mod tests {
         assert_eq!(store.sweep(now()), Swept::default());
         assert_eq!(store.sweep(now() + TMP_MAX_AGE + 5), Swept { tmp: 1, ..Swept::default() });
         assert_eq!(s.count("tmp"), 0);
+    }
+
+    #[test]
+    fn a_new_object_never_goes_over_one() {
+        let s = Scratch::new();
+        let store = s.store();
+        let key = "databases/x/backup_reservations/basebackups_005/base_1.json";
+        assert_eq!(put_new(&store, key, b"mine").unwrap().len, 4);
+        let held = store.used();
+        assert_eq!(put_new(&store, key, b"no, mine"), Err(Code::PreconditionFailed));
+        assert_eq!((get(&store, key).unwrap(), store.used()), (b"mine".to_vec(), held));
+        assert_eq!(s.count("tmp"), 0, "both writes are gone from tmp/");
+        // Also not over an object of parts; and once it is deleted, the name is free again.
+        let id = store.create_upload("b", "big").unwrap();
+        let etag = part(&store, "big", &id, 1, b"a part");
+        store.complete("b", "big", &id, &complete_parts(&[(1, &etag)])).unwrap();
+        assert_eq!(put_new(&store, "big", b"small"), Err(Code::PreconditionFailed));
+        assert_eq!(get(&store, "big").unwrap(), b"a part");
+        store.delete("b", key).unwrap();
+        put_new(&store, key, b"again").unwrap();
+        assert_eq!(store.used(), store.count(), "counted as the others are");
+        // Many at once: one of them, whole.
+        let won: Vec<usize> = std::thread::scope(|threads| {
+            let tries: Vec<_> = (0..16_usize)
+                .map(|i| {
+                    let store = &store;
+                    threads.spawn(move || put_new(store, "a/race", &[u8::try_from(i).unwrap(); 5000]).map(|_| i))
+                })
+                .collect();
+            tries.into_iter().filter_map(|t| t.join().unwrap().ok()).collect()
+        });
+        assert_eq!(won.len(), 1, "{won:?}");
+        assert_eq!(get(&store, "a/race").unwrap(), [u8::try_from(won[0]).unwrap(); 5000]);
+        assert_eq!((s.count("tmp"), store.used()), (0, store.count()));
     }
 
     #[test]
