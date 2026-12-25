@@ -336,6 +336,10 @@ pub struct DataApiAdviceList {
 }
 
 const ADVICE_MAX: usize = 500;
+/// `policy_column_without_index`: named from this many rows on (reading fewer takes no time), and with a statement that
+/// repairs it up to so many (the console ends a statement after 30 s, and a build that ends half-way leaves its index).
+const INDEX_FROM_ROWS: i64 = 1_000;
+const INDEX_FIX_ROWS: i64 = 1_000_000;
 
 /// Findings about the policies, views and functions of one environment (docs/data-api.md
 /// section 6), errors first.
@@ -478,6 +482,30 @@ pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<D
             if roles == ["public"] {
                 push("policy_without_role", "info", policy.clone(), None);
             }
+        }
+        if !open {
+            continue;
+        }
+        let mut about = |rule: &'static str, policy: Option<String>, column: &str, fix: Option<String>| {
+            let (schema, object, column) = (schema.clone(), object.clone(), Some(column.to_owned()));
+            out.push(DataApiAdvice { rule, level: "info", schema, object, policy, column, fix });
+        };
+        let rows = o["_rows"].as_i64().unwrap_or(-1);
+        let mut named: Vec<&str> = Vec::new();
+        for p in policies.iter().filter(|_| rows >= INDEX_FROM_ROWS) {
+            let visitors = p["roles"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|r| r == "anon" || r == "authenticated" || r == "public"));
+            // Once for a column, whatever the number of policies that ask for it.
+            let Some(column) = p["_column"].as_str().filter(|c| visitors && !named.contains(c)) else { continue };
+            named.push(column);
+            // A partitioned table takes no index CONCURRENTLY, and any other blocks its writes.
+            let fix = (kind == "table" && rows <= INDEX_FIX_ROWS)
+                .then(|| format!("CREATE INDEX CONCURRENTLY ON {qualified} ({});", ident(column)));
+            about("policy_column_without_index", text(p, "name"), column, fix);
+        }
+        for column in o["_tells"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            about("constraint_tells_existence", None, column, None);
         }
     }
     sort_advice(&mut out);
@@ -1214,6 +1242,37 @@ mod tests {
         ];
         let found = advise(&only_visitors, false);
         assert_eq!(found.iter().map(|a| a.rule).collect::<Vec<_>>(), ["no_policy_for_server"]);
+    }
+
+    #[test]
+    fn an_index_is_advised_where_it_helps_and_can_be_built() {
+        let policy = |name: &str, role: &str| {
+            json!({ "name": name, "command": "select", "permissive": true, "roles": [role],
+                    "using": "(owner = ( SELECT auth.uid() AS uid))", "check": null, "_column": "owner" })
+        };
+        let table = |kind: &str, state: &str, rows: i64, policies: Vec<serde_json::Value>| {
+            json!({ "schema": "public", "name": "notes", "kind": kind, "signature": null, "state": state, "reason": null,
+                    "rls": true, "policies": policies, "_partition": false, "_definer": false, "_rows": rows, "_tells": ["email"] })
+        };
+        let found = |table: serde_json::Value| -> Vec<String> {
+            let line = |a: DataApiAdvice| {
+                let said = [Some(a.rule.to_owned()), a.policy, a.column, a.fix];
+                said.into_iter().flatten().collect::<Vec<_>>().join(" | ")
+            };
+            advise(&[table], true).into_iter().map(line).collect()
+        };
+        let own = || vec![policy("read", "authenticated"), policy("change", "authenticated")];
+        let tells = "constraint_tells_existence | email";
+        let index = "policy_column_without_index | read | owner";
+        let with_fix = format!(r#"{index} | CREATE INDEX CONCURRENTLY ON "public"."notes" ("owner");"#);
+        assert_eq!(found(table("table", "open", 1_000, own())), [tells, with_fix.as_str()], "once for the column");
+        assert_eq!(found(table("table", "open", 1_000_001, own())), [tells, index], "too large for a click");
+        assert_eq!(found(table("partitioned_table", "open", 5_000, own())), [tells, index]);
+        assert_eq!(found(table("table", "open", 999, own())), [tells], "few rows are read at once");
+        assert_eq!(found(table("table", "open", -1, own())), [tells], "never counted");
+        let of_the_server = vec![policy("server", "app")];
+        assert_eq!(found(table("table", "open", 5_000, of_the_server)), [tells], "no visitor waits for it");
+        assert!(found(table("table", "closed", 5_000, own())).is_empty(), "nobody reads or writes there");
     }
 
     #[test]
