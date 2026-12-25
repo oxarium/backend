@@ -2,9 +2,11 @@
 //!
 //! HTTP/1.1 on a single-threaded runtime; every file operation (and the hashing of bodies) runs on
 //! a small pool of threads of its own ([`FILE_THREADS`]), never on the one that serves the
-//! connections. At most [`CONNECTIONS`] connections; a request whose body stops for
-//! [`BODY_IDLE`] ends. Started by its socket (systemd), it exits after [`IDLE_EXIT`] without a
-//! connection and the socket starts it again.
+//! connections. A thread does a piece of work, at most [`PIECE`] bytes of a transfer: a client that
+//! is slow, or stops, holds a connection and two pieces, and no thread. At most [`CONNECTIONS`]
+//! connections; a body that stops coming, or an answer nobody takes, for [`STALLED`] ends its
+//! connection. Started by its socket (systemd), it exits after [`IDLE_EXIT`] without a connection
+//! and the socket starts it again.
 //!
 //! Room: everything but WAL segments is refused with `507` when the file system has less than
 //! twice the agent's reserve free, or when the storage holds more than [`CAP_PERCENT`] of it; WAL
@@ -12,47 +14,56 @@
 //! disk).
 
 use std::convert::Infallible;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, LAST_MODIFIED};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, HeaderName, HeaderValue, LAST_MODIFIED};
+use http::request::Parts;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::Sleep;
 
 use super::answer;
-use super::checksum::{Hasher, Wanted};
+use super::checksum::{Expected, Hasher, Wanted};
 use super::chunked::{Decoder, Mode};
 use super::error::{Code, S3Error};
 use super::keys::{Principal, Root, check_key};
 use super::request::{self, Body, OBJECT_MAX, Operation, XML_MAX};
 use super::sigv4::{self, Payload, Verified};
-use super::store::{self, Store};
+use super::store::{self, Reader, Store, Writer};
 use super::xml;
 
-/// Threads for file work: a base backup's parts and a restore's reads at once, no more.
+/// Threads for file work, whatever the number of transfers.
 pub const FILE_THREADS: usize = 4;
+/// The bytes of a transfer a thread reads or writes at a time.
+pub const PIECE: usize = 256 * 1024;
 pub const CONNECTIONS: usize = 64;
-pub const BODY_IDLE: Duration = Duration::from_secs(30);
+/// How long a client may leave its body, or our answer, standing.
+pub const STALLED: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
 pub const CAP_PERCENT: u64 = 30;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 64;
 /// The request head: S3 allows 8 KiB of headers; with the request line, twice that.
 const MAX_HEAD: usize = 16 * 1024;
-/// Bytes a read hands to the connection at a time.
-const READ_CHUNK: usize = 64 * 1024;
-/// Chunks between the connection and the file thread, each way.
-const CHANNEL: usize = 4;
+/// How much of a refused request's body is read on, and for how long, before the answer.
+const DRAIN_MAX: u64 = 32 << 20;
+const DRAIN_WITHIN: Duration = Duration::from_secs(10);
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// What the storage serves.
@@ -64,10 +75,22 @@ pub struct Settings {
     pub root: Root,
     /// Exit after this long without a connection (socket activation).
     pub idle_exit: Option<Duration>,
-    /// Seconds added to the clock: 0, but for replaying recorded requests in tests.
+    pub tuning: Tuning,
+}
+
+/// What only a test sets otherwise.
+pub struct Tuning {
+    /// Seconds added to the clock, for replaying recorded requests.
     pub clock_skew: i64,
     /// The disk's reserve in bytes; `None`: the agent's (5 % of the file system, 1-10 GiB).
     pub reserve: Option<u64>,
+    pub stalled: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self { clock_skew: 0, reserve: None, stalled: STALLED }
+    }
 }
 
 /// The disk's room, as the agent counts its read-only line: 5 % of the file system, between
@@ -139,6 +162,7 @@ struct Shared {
     bucket: String,
     root: Root,
     clock_skew: i64,
+    stalled: Duration,
     connections: AtomicUsize,
     last_seen: std::sync::Mutex<Instant>,
 }
@@ -159,16 +183,17 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
         .map_err(|e| format!("cannot open {}: {e}", settings.data.display()))?;
     let shared = Arc::new(Shared {
         store,
-        room: Room { data: settings.data.clone(), reserve: settings.reserve, used: AtomicU64::new(0) },
+        room: Room { data: settings.data.clone(), reserve: settings.tuning.reserve, used: AtomicU64::new(0) },
         bucket: settings.bucket,
         root: settings.root,
-        clock_skew: settings.clock_skew,
+        clock_skew: settings.tuning.clock_skew,
+        stalled: settings.tuning.stalled,
         connections: AtomicUsize::new(0),
         last_seen: std::sync::Mutex::new(Instant::now()),
     });
     // What a crash left, and the room, before the first request is answered.
     let at_start = shared.clone();
-    tokio::task::spawn_blocking(move || {
+    spawn_blocking(move || {
         at_start.store.sweep(store::now());
         at_start.room.count();
     })
@@ -179,7 +204,7 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
         loop {
             tokio::time::sleep(SWEEP_EVERY).await;
             let s = sweeper.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = spawn_blocking(move || {
                 let swept = s.store.sweep(store::now());
                 s.room.count();
                 if swept != store::Swept::default() {
@@ -191,7 +216,7 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
     });
 
     let limit = Arc::new(Semaphore::new(CONNECTIONS));
-    let (accepted_tx, mut accepted) = mpsc::channel::<(tokio::net::TcpStream, SocketAddr)>(CONNECTIONS);
+    let (accepted_tx, mut accepted) = mpsc::channel::<(TcpStream, SocketAddr)>(CONNECTIONS);
     for listener in listeners {
         listener.set_nonblocking(true).map_err(|e| format!("socket: {e}"))?;
         let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| format!("socket: {e}"))?;
@@ -239,7 +264,7 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
                         async move { Ok::<_, Infallible>(handle(shared, req).await) }
                     }
                 });
-                let conn = builder.serve_connection(TokioIo::new(stream), service);
+                let conn = builder.serve_connection(TokioIo::new(Taken::new(stream, shared.stalled)), service);
                 tokio::spawn(async move {
                     let _ = conn.await;
                     shared.connections.fetch_sub(1, Ordering::Relaxed);
@@ -261,11 +286,136 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
     }
 }
 
-/// An answer's body: nothing, bytes, or a read streamed from a file thread.
+/// A connection whose answers must be taken: a write that waits longer than `limit` for the client
+/// is an error, and the connection ends with it.
+struct Taken {
+    stream: TcpStream,
+    limit: Duration,
+    /// Runs while a write waits.
+    waiting: Option<Pin<Box<Sleep>>>,
+}
+
+impl Taken {
+    fn new(stream: TcpStream, limit: Duration) -> Self {
+        Self { stream, limit, waiting: None }
+    }
+
+    fn within(&mut self, cx: &mut Context<'_>, written: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if written.is_ready() {
+            self.waiting = None;
+            return written;
+        }
+        let limit = self.limit;
+        let waiting = self.waiting.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        ready!(waiting.as_mut().poll(cx));
+        // What the kernel still holds for this client is dropped with the connection.
+        let _ = self.stream.set_zero_linger();
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for Taken {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Taken {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.within(cx, written)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.within(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// An answer's body: nothing, bytes, or an object read a piece at a time.
 pub enum Out {
     Empty,
     Full(Option<Bytes>),
-    Stream { rx: mpsc::Receiver<Result<Bytes, S3Error>>, len: u64 },
+    Object(Reading),
+}
+
+/// An object on its way out: the next piece is read while the one before is sent.
+pub struct Reading {
+    /// For the log, when a read stops.
+    key: String,
+    here: Option<Bytes>,
+    coming: Option<JoinHandle<Result<(Reader, Bytes), S3Error>>>,
+    /// Bytes not handed out yet.
+    left: u64,
+}
+
+impl Reading {
+    /// The object `reader` reads, whose first piece was read already.
+    fn new(key: String, reader: Reader, first: Bytes) -> Self {
+        let left = reader.meta().len;
+        let coming = read_on(reader, left - first.len() as u64);
+        Self { key, here: Some(first), coming, left }
+    }
+
+    fn poll_piece(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, S3Error>>> {
+        let bytes = match (self.here.take(), &mut self.coming) {
+            (Some(bytes), _) => bytes,
+            (None, None) => return Poll::Ready(None),
+            (None, Some(job)) => {
+                let read = ready!(Pin::new(job).poll(cx)).unwrap_or_else(|_| Err(stopped()));
+                self.coming = None;
+                match read {
+                    Ok((reader, bytes)) => {
+                        self.coming = read_on(reader, self.left - bytes.len() as u64);
+                        bytes
+                    }
+                    // The connection is cut before the last byte: the client sees a short read.
+                    Err(e) => {
+                        tracing::warn!(error = %e, key = self.key, "a read stopped");
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                }
+            }
+        };
+        self.left -= bytes.len() as u64;
+        Poll::Ready(Some(Ok(bytes)))
+    }
+}
+
+/// Reads the next piece on a file thread; nothing when no byte is left.
+fn read_on(mut reader: Reader, left: u64) -> Option<JoinHandle<Result<(Reader, Bytes), S3Error>>> {
+    (left > 0).then(|| {
+        spawn_blocking(move || {
+            let bytes = read_piece(&mut reader, left)?;
+            Ok((reader, bytes))
+        })
+    })
+}
+
+fn read_piece(reader: &mut Reader, left: u64) -> Result<Bytes, S3Error> {
+    let mut buf = vec![0u8; usize::try_from(left).unwrap_or(PIECE).min(PIECE)];
+    let n = reader.read(&mut buf)?;
+    if n == 0 && left > 0 {
+        return Err(S3Error::new(Code::InternalError, "a stored object is shorter than it says"));
+    }
+    buf.truncate(n);
+    Ok(Bytes::from(buf))
 }
 
 impl HttpBody for Out {
@@ -276,8 +426,7 @@ impl HttpBody for Out {
         match &mut *self {
             Out::Empty => Poll::Ready(None),
             Out::Full(bytes) => Poll::Ready(bytes.take().map(|b| Ok(Frame::data(b)))),
-            // An error cuts the connection before the last byte: the client sees a short read.
-            Out::Stream { rx, .. } => rx.poll_recv(cx).map(|next| next.map(|r| r.map(Frame::data))),
+            Out::Object(reading) => reading.poll_piece(cx).map(|next| next.map(|r| r.map(Frame::data))),
         }
     }
 
@@ -285,7 +434,7 @@ impl HttpBody for Out {
         match self {
             Out::Empty => true,
             Out::Full(bytes) => bytes.is_none(),
-            Out::Stream { .. } => false,
+            Out::Object(reading) => reading.here.is_none() && reading.coming.is_none(),
         }
     }
 
@@ -293,7 +442,7 @@ impl HttpBody for Out {
         match self {
             Out::Empty => SizeHint::with_exact(0),
             Out::Full(bytes) => SizeHint::with_exact(bytes.as_ref().map_or(0, |b| b.len() as u64)),
-            Out::Stream { len, .. } => SizeHint::with_exact(*len),
+            Out::Object(reading) => SizeHint::with_exact(reading.left),
         }
     }
 }
@@ -333,28 +482,41 @@ fn error_answer(e: &S3Error, resource: &str, id: &str, head: bool) -> Response<O
 
 async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Out> {
     let id = request_id();
-    let head = req.method() == Method::HEAD;
-    let resource = req.uri().path().to_owned();
-    match answer_request(&shared, req, &id).await {
+    let (parts, incoming) = req.into_parts();
+    let mut upload = Upload { incoming, begun: false, stalled: shared.stalled };
+    match answer_request(&shared, &parts, &mut upload, &id).await {
         Ok(response) => response,
         Err(e) => {
+            let resource = parts.uri.path();
             if e.code == Code::InternalError {
                 tracing::warn!(error = %e, resource, "storage request failed");
             }
-            error_answer(&e, &resource, &id, head)
+            let waits = parts.headers.get(EXPECT).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+            if (upload.begun || !waits) && e.code != Code::RequestTimeout {
+                upload.drain().await;
+            }
+            error_answer(&e, resource, &id, parts.method == Method::HEAD)
         }
     }
+}
+
+fn stopped() -> S3Error {
+    S3Error::new(Code::InternalError, "a file operation stopped")
 }
 
 /// Runs `job` on a file thread.
 async fn on_file_thread<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, S3Error> + Send + 'static,
 ) -> Result<T, S3Error> {
-    tokio::task::spawn_blocking(job).await.map_err(|_| S3Error::new(Code::InternalError, "a file operation stopped"))?
+    spawn_blocking(job).await.unwrap_or_else(|_| Err(stopped()))
 }
 
-async fn answer_request(shared: &Arc<Shared>, req: Request<Incoming>, id: &str) -> Result<Response<Out>, S3Error> {
-    let (parts, incoming) = req.into_parts();
+async fn answer_request(
+    shared: &Arc<Shared>,
+    parts: &Parts,
+    upload: &mut Upload,
+    id: &str,
+) -> Result<Response<Out>, S3Error> {
     let Verified { principal, payload, chunks } =
         sigv4::verify(&shared.root, &parts.method, &parts.uri, &parts.headers, store::now() + shared.clock_skew)?;
     let parsed = request::parse(&parts.method, &parts.uri, &parts.headers)?;
@@ -396,21 +558,21 @@ async fn answer_request(shared: &Arc<Shared>, req: Request<Incoming>, id: &str) 
         }
         Operation::PutObject { key } => {
             let target = Target::Object { content_type: header_text(&parts.headers, CONTENT_TYPE.as_str()) };
-            write(s, &parts.headers, incoming, body, payload, chunks, bucket, key, target, id).await
+            write(s, &parts.headers, upload, body, payload, chunks, bucket, key, target, id).await
         }
         Operation::UploadPart { key, upload_id, part } => {
             let target = Target::Part { upload_id, part };
-            write(s, &parts.headers, incoming, body, payload, chunks, bucket, key, target, id).await
+            write(s, &parts.headers, upload, body, payload, chunks, bucket, key, target, id).await
         }
         Operation::CompleteMultipartUpload { key, upload_id } => {
-            let bytes = small_body(incoming, body).await?;
+            let bytes = small_body(upload, body).await?;
             let named = xml::parse_complete(&bytes)?;
             let (b, k) = (bucket.clone(), key.clone());
             let meta = on_file_thread(move || s.store.complete(&b, &k, &upload_id, &named)).await?;
             Ok(xml_answer(answer::completed(&bucket, &key, &meta), id))
         }
         Operation::DeleteObjects => {
-            let bytes = small_body(incoming, body).await?;
+            let bytes = small_body(upload, body).await?;
             let wanted = Wanted::from_headers(&parts.headers)?;
             let mut hasher = Hasher::new(wanted.checksum.as_ref().map(|c| c.algorithm), wanted.md5.is_some());
             hasher.update(&bytes);
@@ -471,51 +633,90 @@ fn object_headers(meta: &store::Meta) -> Vec<(HeaderName, HeaderValue)> {
 }
 
 async fn get(s: Arc<Shared>, bucket: String, key: String, id: &str) -> Result<Response<Out>, S3Error> {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, S3Error>>(CHANNEL);
-    let (meta_tx, meta_rx) = tokio::sync::oneshot::channel();
-    tokio::task::spawn_blocking(move || {
-        let mut reader = match s.store.read(&bucket, &key) {
-            Ok(reader) => reader,
-            Err(e) => {
-                let _ = meta_tx.send(Err(e));
-                return;
-            }
-        };
-        if meta_tx.send(Ok(reader.meta().clone())).is_err() {
-            return;
-        }
+    let name = key.clone();
+    // The first piece with the header: an object that small is whole, and checked, before the answer.
+    let (reader, first) = on_file_thread(move || {
+        let mut reader = s.store.read(&bucket, &key)?;
+        let len = reader.meta().len;
+        let first = read_piece(&mut reader, len)?;
+        Ok((reader, first))
+    })
+    .await?;
+    let headers = object_headers(reader.meta());
+    let body = if first.is_empty() { Out::Empty } else { Out::Object(Reading::new(name, reader, first)) };
+    Ok(respond(StatusCode::OK, headers, body, id))
+}
+
+/// A request's body.
+struct Upload {
+    incoming: Incoming,
+    /// Whether any of it was asked for: a client that sent `Expect: 100-continue` sends nothing
+    /// until then.
+    begun: bool,
+    stalled: Duration,
+}
+
+impl Upload {
+    /// The next data; `None` at the end. Waits `stalled` at most.
+    async fn next(&mut self) -> Result<Option<Bytes>, S3Error> {
+        self.begun = true;
         loop {
-            let mut buf = vec![0u8; READ_CHUNK];
-            match reader.read(&mut buf) {
-                Ok(0) => return,
-                Ok(n) => {
-                    buf.truncate(n);
-                    if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
-                        return;
+            let frame = tokio::time::timeout(self.stalled, self.incoming.frame())
+                .await
+                .map_err(|_| S3Error::new(Code::RequestTimeout, "the body stopped coming"))?;
+            match frame {
+                None => return Ok(None),
+                Some(Err(_)) => return Err(S3Error::new(Code::IncompleteBody, "the body ended early")),
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data));
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, bucket, key, "a read stopped");
-                    let _ = tx.blocking_send(Err(e));
-                    return;
-                }
             }
         }
-    });
-    let meta = meta_rx.await.map_err(|_| S3Error::new(Code::InternalError, "a file operation stopped"))??;
-    let len = meta.len;
-    Ok(respond(StatusCode::OK, object_headers(&meta), Out::Stream { rx, len }, id))
+    }
+
+    /// The next [`PIECE`], or what was left: the data, its length, and whether more comes.
+    async fn piece(&mut self) -> (Vec<Bytes>, u64, Result<bool, S3Error>) {
+        let (mut piece, mut len) = (Vec::new(), 0);
+        while len < PIECE as u64 {
+            match self.next().await {
+                Ok(Some(data)) => {
+                    len += data.len() as u64;
+                    piece.push(data);
+                }
+                Ok(None) => return (piece, len, Ok(false)),
+                Err(e) => return (piece, len, Err(e)),
+            }
+        }
+        (piece, len, Ok(true))
+    }
+
+    /// Reads on what is left of a refused request's body. A client reads the answer when it has
+    /// sent its body; a connection closed with bytes unread is reset, and the answer with it.
+    async fn drain(&mut self) {
+        let mut len = 0;
+        let rest = async {
+            while len < DRAIN_MAX {
+                match self.incoming.frame().await {
+                    Some(Ok(frame)) => len += frame.data_ref().map_or(0, |data| data.len() as u64),
+                    Some(Err(_)) | None => return,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(DRAIN_WITHIN, rest).await;
+    }
 }
 
 /// Reads a small body (an XML request) whole, within its length and [`XML_MAX`].
-async fn small_body(mut incoming: Incoming, body: Body) -> Result<Vec<u8>, S3Error> {
+async fn small_body(upload: &mut Upload, body: Body) -> Result<Vec<u8>, S3Error> {
     let len = match body {
         Body::Plain { len } if len <= XML_MAX => len,
         _ => return Err(S3Error::new(Code::InvalidRequest, "this request's body is plain XML")),
     };
     let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    while let Some(frame) = next_frame(&mut incoming).await? {
-        out.extend_from_slice(&frame);
+    while let Some(data) = upload.next().await? {
+        out.extend_from_slice(&data);
         if out.len() as u64 > len {
             return Err(S3Error::new(Code::IncompleteBody, "the body is longer than it said"));
         }
@@ -526,21 +727,71 @@ async fn small_body(mut incoming: Incoming, body: Body) -> Result<Vec<u8>, S3Err
     Ok(out)
 }
 
-/// The next data of a body; `None` at its end. Waits [`BODY_IDLE`] at most.
-async fn next_frame(incoming: &mut Incoming) -> Result<Option<Bytes>, S3Error> {
-    loop {
-        let frame = tokio::time::timeout(BODY_IDLE, incoming.frame())
-            .await
-            .map_err(|_| S3Error::new(Code::RequestTimeout, "the body stopped coming"))?;
-        match frame {
-            None => return Ok(None),
-            Some(Err(_)) => return Err(S3Error::new(Code::IncompleteBody, "the body ended early")),
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    return Ok(Some(data));
-                }
+/// A write in progress: it goes to a file thread with each piece of the body and comes back.
+struct Sink {
+    /// There until the write ends.
+    writer: Option<Writer>,
+    decoder: Option<Decoder>,
+}
+
+impl Sink {
+    fn take(mut self, piece: &[Bytes]) -> Result<Self, S3Error> {
+        let writer = self.writer.as_mut().ok_or_else(stopped)?;
+        for data in piece {
+            match &mut self.decoder {
+                Some(decoder) => decoder.feed(data, &mut |decoded| writer.write(decoded))?,
+                None => writer.write(data)?,
             }
         }
+        Ok(self)
+    }
+
+    /// The write, and the checksum its trailer carried.
+    fn end(mut self) -> Result<(Writer, Option<Expected>), S3Error> {
+        let trailer = match self.decoder.take() {
+            Some(decoder) => decoder.finish()?,
+            None => None,
+        };
+        Ok((self.writer.take().ok_or_else(stopped)?, trailer))
+    }
+}
+
+/// A write given up removes its file: file work, too.
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(writer));
+        }
+    }
+}
+
+/// Takes a body of `wire_len` bytes in: a piece is written while the next one comes. Gives back
+/// the write and the last piece, for the job that ends it.
+async fn receive(upload: &mut Upload, sink: Sink, wire_len: u64) -> Result<(Sink, Vec<Bytes>), S3Error> {
+    let mut here = Some(sink);
+    let mut writing: Option<JoinHandle<Result<Sink, S3Error>>> = None;
+    let mut came = 0;
+    loop {
+        let (piece, len, more) = upload.piece().await;
+        // The write's own error goes first: whatever else went wrong came after it.
+        if let Some(job) = writing.take() {
+            here = Some(job.await.unwrap_or_else(|_| Err(stopped()))?);
+        }
+        let more = more?;
+        came += len;
+        if came > wire_len {
+            return Err(S3Error::new(Code::IncompleteBody, "the body is longer than it said"));
+        }
+        let sink = here.take().ok_or_else(stopped)?;
+        if !more {
+            if came != wire_len {
+                return Err(S3Error::new(Code::IncompleteBody, "the body is shorter than it said"));
+            }
+            return Ok((sink, piece));
+        }
+        writing = Some(spawn_blocking(move || sink.take(&piece)));
     }
 }
 
@@ -549,13 +800,13 @@ enum Target {
     Part { upload_id: String, part: u16 },
 }
 
-/// A PUT of an object or a part: the body goes to a file thread, which decodes, hashes and
-/// writes it, checks what the client said, and commits.
+/// A PUT of an object or a part: decoded, hashed and written a piece at a time, checked against
+/// what the client said, and committed.
 #[allow(clippy::too_many_arguments)]
 async fn write(
     s: Arc<Shared>,
     headers: &HeaderMap,
-    mut incoming: Incoming,
+    upload: &mut Upload,
     body: Body,
     payload: Payload,
     chunks: sigv4::ChunkSigner,
@@ -582,23 +833,15 @@ async fn write(
         Payload::Sha256(hash) => Some(hash),
         _ => None,
     };
-    let (tx, mut rx) = mpsc::channel::<Bytes>(CHANNEL);
-    let job_shared = s.clone();
-    type Done = (String, Option<(&'static str, String)>);
-    let job = tokio::task::spawn_blocking(move || -> Result<Done, S3Error> {
-        let s = job_shared;
-        let mut writer = s.store.writer(algorithm, wanted.md5.is_some())?;
-        let mut decoder = mode.map(|m| Decoder::new(m, decoded_len));
-        while let Some(bytes) = rx.blocking_recv() {
-            match &mut decoder {
-                Some(d) => d.feed(&bytes, &mut |data| writer.write(data))?,
-                None => writer.write(&bytes)?,
-            }
-        }
-        let trailer = match decoder {
-            Some(d) => d.finish()?,
-            None => None,
-        };
+    let (shared, md5) = (s.clone(), wanted.md5.is_some());
+    let sink = on_file_thread(move || {
+        let writer = Some(shared.store.writer(algorithm, md5)?);
+        Ok(Sink { writer, decoder: mode.map(|m| Decoder::new(m, decoded_len)) })
+    })
+    .await?;
+    let (sink, last) = receive(upload, sink, wire_len).await?;
+    let (etag, echo) = on_file_thread(move || {
+        let (writer, trailer) = sink.take(&last)?.end()?;
         let sums = writer.sums();
         if sums.len != decoded_len {
             return Err(S3Error::new(Code::IncompleteBody, "the body is not as long as it said"));
@@ -611,37 +854,8 @@ async fn write(
         };
         s.room.grew(sums.len);
         Ok((etag, echo))
-    });
-    let mut came = 0u64;
-    let mut failed = None;
-    loop {
-        match next_frame(&mut incoming).await {
-            Ok(Some(bytes)) => {
-                came += bytes.len() as u64;
-                if came > wire_len {
-                    failed = Some(S3Error::new(Code::IncompleteBody, "the body is longer than it said"));
-                    break;
-                }
-                if tx.send(bytes).await.is_err() {
-                    break; // The file thread stopped: its error is the answer.
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                failed = Some(e);
-                break;
-            }
-        }
-    }
-    drop(tx);
-    let done = job.await.map_err(|_| S3Error::new(Code::InternalError, "a file operation stopped"))?;
-    if let Some(e) = failed {
-        return Err(e);
-    }
-    if came != wire_len {
-        return Err(S3Error::new(Code::IncompleteBody, "the body is shorter than it said"));
-    }
-    let (etag, echo) = done?;
+    })
+    .await?;
     // The ETag, and the client's checksum given back as S3 does.
     let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     if let Ok(value) = HeaderValue::from_str(&etag) {
@@ -666,6 +880,15 @@ mod tests {
 
     /// A server on a loopback port with a data root of its own (left in the temporary folder).
     fn start(clock_skew: i64) -> SocketAddr {
+        start_with(Tuning { clock_skew, ..tuning() })
+    }
+
+    /// The test machine's disk may be small: the lines are tested on their own.
+    fn tuning() -> Tuning {
+        Tuning { reserve: Some(0), ..Tuning::default() }
+    }
+
+    fn start_with(tuning: Tuning) -> SocketAddr {
         let data = std::env::temp_dir().join(format!("oxarium-storage-{}", request_id()));
         std::fs::create_dir(&data).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -675,9 +898,7 @@ mod tests {
             bucket: "oxarium-backups".to_owned(),
             root: Root::new(*golden::ROOT),
             idle_exit: None,
-            clock_skew,
-            // The test machine's disk may be small: the lines are tested on their own.
-            reserve: Some(0),
+            tuning,
         };
         std::thread::spawn(move || run(settings, vec![listener]).unwrap());
         addr
@@ -697,6 +918,13 @@ mod tests {
 
     /// One request on a connection of its own, as the bytes given.
     fn send(addr: SocketAddr, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> Answer {
+        let mut stream = begin(addr, method, target, headers);
+        stream.write_all(body).unwrap();
+        answer(&mut stream, method)
+    }
+
+    /// A connection with a request's head sent on it.
+    fn begin(addr: SocketAddr, method: &str, target: &str, headers: &[(String, String)]) -> TcpStream {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let mut head = format!("{method} {target} HTTP/1.1\r\n");
@@ -705,7 +933,10 @@ mod tests {
         }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes()).unwrap();
-        stream.write_all(body).unwrap();
+        stream
+    }
+
+    fn answer(stream: &mut TcpStream, method: &str) -> Answer {
         let mut raw = Vec::new();
         let mut buf = [0u8; 65536];
         let split = loop {
@@ -787,6 +1018,165 @@ mod tests {
         let mut headers = vec![("Host".to_owned(), format!("{}:{}", url.host_str().unwrap(), url.port().unwrap()))];
         headers.extend(extra.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())));
         send(addr, method, &url[url::Position::BeforePath..], &headers, body)
+    }
+
+    /// Presigned requests of one key id.
+    struct As {
+        addr: SocketAddr,
+        bucket: rusty_s3::Bucket,
+        credentials: rusty_s3::Credentials,
+    }
+
+    impl As {
+        fn new(addr: SocketAddr, id: &str) -> Self {
+            let endpoint = format!("http://{addr}").parse().unwrap();
+            let bucket = rusty_s3::Bucket::new(endpoint, rusty_s3::UrlStyle::Path, "oxarium-backups", "local").unwrap();
+            let secret = Root::new(*golden::ROOT).secret_for(id);
+            Self { addr, bucket, credentials: rusty_s3::Credentials::new(id, secret) }
+        }
+
+        fn url(&self, method: &str, key: &str) -> url::Url {
+            use rusty_s3::S3Action;
+            let (who, valid) = (Some(&self.credentials), Duration::from_secs(300));
+            match method {
+                "PUT" => self.bucket.put_object(who, key).sign(valid),
+                "GET" => self.bucket.get_object(who, key).sign(valid),
+                "HEAD" => self.bucket.head_object(who, key).sign(valid),
+                "DELETE" => self.bucket.delete_object(who, key).sign(valid),
+                _ => panic!("no URL for {method}"),
+            }
+        }
+
+        fn ask(&self, method: &str, key: &str, body: &[u8]) -> Answer {
+            let mut stream = self.begin(method, key, body.len());
+            stream.write_all(body).unwrap();
+            answer(&mut stream, method)
+        }
+
+        /// The head of a request whose body, of `len` bytes, is still to be sent.
+        fn begin(&self, method: &str, key: &str, len: usize) -> TcpStream {
+            let url = self.url(method, key);
+            let mut headers = vec![("Host".to_owned(), self.addr.to_string())];
+            if method == "PUT" {
+                headers.push(("Content-Length".to_owned(), len.to_string()));
+            }
+            begin(self.addr, method, &url[url::Position::BeforePath..], &headers)
+        }
+    }
+
+    /// Reads until the connection ends; the bytes that came.
+    fn read_to_the_end(stream: &mut TcpStream) -> usize {
+        let (mut came, mut buf) = (0, [0u8; 65536]);
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return came,
+                Ok(n) => came += n,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return came,
+                Err(e) => panic!("the connection did not end: {e}"),
+            }
+        }
+    }
+
+    // Clients that stop reading hold their connections and no thread: twice as many as there are
+    // threads, and others are served at once. After a while they are cut off.
+    #[test]
+    fn readers_that_stop_hold_nobody_up() {
+        let addr = start_with(Tuning { stalled: Duration::from_secs(3), ..tuning() });
+        let control = As::new(addr, CONTROL_ID);
+        let big = vec![7u8; 16 << 20];
+        assert_eq!(control.ask("PUT", "platform/big", &big).status, 200);
+        let mut readers: Vec<TcpStream> =
+            (0..2 * FILE_THREADS).map(|_| control.begin("GET", "platform/big", 0)).collect();
+        for reader in &mut readers {
+            let mut line = [0u8; 12];
+            reader.read_exact(&mut line).unwrap();
+            assert_eq!(&line, b"HTTP/1.1 200");
+        }
+        let began = Instant::now();
+        assert_eq!(control.ask("PUT", "platform/small", b"small").status, 200);
+        assert_eq!(control.ask("HEAD", "platform/small", &[]).status, 200);
+        assert!(began.elapsed() < Duration::from_secs(1), "a PUT and a HEAD took {:?}", began.elapsed());
+        std::thread::sleep(Duration::from_secs(4));
+        for reader in &mut readers {
+            assert!(read_to_the_end(reader) < big.len(), "cut off before the end");
+        }
+    }
+
+    // The other way: a body that stops coming ends its request, and leaves nothing.
+    #[test]
+    fn a_body_that_stops_ends_its_request() {
+        let addr = start_with(Tuning { stalled: Duration::from_secs(1), ..tuning() });
+        let control = As::new(addr, CONTROL_ID);
+        let mut writer = control.begin("PUT", "platform/half", 100);
+        writer.write_all(&[1; 50]).unwrap();
+        let answer = answer(&mut writer, "PUT");
+        assert_eq!(answer.status, 400);
+        assert!(String::from_utf8_lossy(&answer.body).contains("<Code>RequestTimeout</Code>"));
+        assert_eq!(read_to_the_end(&mut writer), 0);
+        assert_eq!(control.ask("HEAD", "platform/half", &[]).status, 404);
+    }
+
+    /// A PUT signed in its headers, its body in signed chunks of 64 KiB; chunk `wrong` carries
+    /// another chunk's signature.
+    fn put_in_signed_chunks(addr: SocketAddr, key: &str, data: &[u8], wrong: Option<usize>) -> Answer {
+        let t = time::OffsetDateTime::from_unix_timestamp(store::now()).unwrap();
+        let day = format!("{:04}{:02}{:02}", t.year(), u8::from(t.month()), t.day());
+        let date = format!("{day}T{:02}{:02}{:02}Z", t.hour(), t.minute(), t.second());
+        let scope = format!("{day}/local/s3/aws4_request");
+        let signing_key = sigv4::signing_key(&Root::new(*golden::ROOT).secret_for(CONTROL_ID), &day, "local");
+        let target = format!("/oxarium-backups/{key}");
+        let mut headers = vec![
+            ("content-encoding".to_owned(), "aws-chunked".to_owned()),
+            ("host".to_owned(), addr.to_string()),
+            ("x-amz-content-sha256".to_owned(), sigv4::STREAMING_SIGNED.to_owned()),
+            ("x-amz-date".to_owned(), date.clone()),
+            ("x-amz-decoded-content-length".to_owned(), data.len().to_string()),
+        ];
+        let lines: String = headers.iter().map(|(n, v)| format!("{n}:{v}\n")).collect();
+        let names = headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(";");
+        let canonical = format!("PUT\n{target}\n\n{lines}\n{names}\n{}", sigv4::STREAMING_SIGNED);
+        let hash = sigv4::hex(&sigv4::sha256(canonical.as_bytes()));
+        let text = format!("{}\n{date}\n{scope}\n{hash}", sigv4::ALGORITHM);
+        let seed = sigv4::hmac_sha256(&signing_key, &[text.as_bytes()]);
+        let signer = sigv4::ChunkSigner::new(signing_key, &date, &scope, seed);
+        let (mut body, mut previous) = (Vec::new(), seed);
+        for (i, chunk) in data.chunks(65536).chain([&[][..]]).enumerate() {
+            let signature = signer.sign(&previous, &sigv4::sha256(chunk));
+            let sent = if wrong == Some(i) { previous } else { signature };
+            body.extend_from_slice(format!("{:x};chunk-signature={}\r\n", chunk.len(), sigv4::hex(&sent)).as_bytes());
+            body.extend_from_slice(chunk);
+            body.extend_from_slice(b"\r\n");
+            previous = signature;
+        }
+        let credential = format!("{CONTROL_ID}/{scope}");
+        headers.push((
+            "authorization".to_owned(),
+            format!(
+                "{} Credential={credential},SignedHeaders={names},Signature={}",
+                sigv4::ALGORITHM,
+                sigv4::hex(&seed)
+            ),
+        ));
+        headers.push(("content-length".to_owned(), body.len().to_string()));
+        send(addr, "PUT", &target, &headers, &body)
+    }
+
+    // What stops a write is what the client hears, not that its body was not read to the end.
+    #[test]
+    fn a_bad_chunk_is_the_answer() {
+        let addr = start(0);
+        let control = As::new(addr, CONTROL_ID);
+        let data: Vec<u8> = (0..3 << 20).map(|i| (i % 253) as u8).collect();
+        let right = put_in_signed_chunks(addr, "platform/chunks", &data, None);
+        assert_eq!(right.status, 200, "{}", String::from_utf8_lossy(&right.body));
+        assert_eq!(control.ask("GET", "platform/chunks", &[]).body, data);
+        for wrong in [0, 20, 48] {
+            let refused = put_in_signed_chunks(addr, "platform/refused", &data, Some(wrong));
+            let text = String::from_utf8_lossy(&refused.body).into_owned();
+            assert_eq!(refused.status, 403, "chunk {wrong}: {text}");
+            assert!(text.contains("<Code>SignatureDoesNotMatch</Code>"), "chunk {wrong}: {text}");
+        }
+        assert_eq!(control.ask("HEAD", "platform/refused", &[]).status, 404);
     }
 
     // The backend's presigned URLs (rusty-s3): a log chunk put and read, its size, a list page, a
