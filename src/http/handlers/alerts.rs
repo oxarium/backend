@@ -2,16 +2,15 @@
 //! the Telegram bot's webhook and the address confirmation link.
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::response::{Html, IntoResponse};
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::alerts::links;
 use crate::error::{AppError, AppResult};
-use crate::http::extract::{ApiJson, Auth};
+use crate::http::extract::{ApiJson, Auth, read_body};
 use crate::http::handlers::path_id;
 use crate::service::alerts::{self as service, AlertsQuery, RulesUpdate};
 use crate::state::AppState;
@@ -97,14 +96,14 @@ pub async fn test_channel(
 /// `POST /webhooks/telegram`: an update for the bot, checked by
 /// `X-Telegram-Bot-Api-Secret-Token`. Every checked update is answered 200
 /// (Telegram retries anything else).
-pub async fn telegram_webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> AppResult<StatusCode> {
+pub async fn telegram_webhook(State(state): State<AppState>, req: Request) -> AppResult<StatusCode> {
     let Some(cfg) = state.config.telegram.as_ref() else { return Err(AppError::not_found()) };
     let Some(secret) = cfg.webhook_secret.as_deref() else { return Err(AppError::not_found()) };
-    let given = headers.get("x-telegram-bot-api-secret-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let given = req.headers().get("x-telegram-bot-api-secret-token").and_then(|v| v.to_str().ok()).unwrap_or("");
     if !crate::crypto::ct_eq_secret(given.as_bytes(), secret.as_bytes()) {
         return Err(AppError::unauthenticated());
     }
-    if let Ok(update) = serde_json::from_slice::<Value>(&body) {
+    if let Ok(update) = serde_json::from_slice::<Value>(&read_body(req).await?) {
         links::handle_update(&state, cfg, &update).await;
     }
     Ok(StatusCode::OK)
@@ -136,7 +135,8 @@ pub async fn confirm_page(
 }
 
 /// `POST /alerts/confirm` (form `token=`): the button of the link's page.
-pub async fn confirm(State(state): State<AppState>, body: Bytes) -> AppResult<impl IntoResponse> {
+pub async fn confirm(State(state): State<AppState>, req: Request) -> AppResult<impl IntoResponse> {
+    let body = read_body(req).await?;
     let token = url::form_urlencoded::parse(&body).find(|(k, _)| k == "token").map(|(_, v)| v.into_owned());
     let workspace = links::confirm_address(&state, token.as_deref().unwrap_or("")).await?;
     Ok(match workspace {

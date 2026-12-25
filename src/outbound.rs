@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::{HOST, HeaderMap, USER_AGENT};
 use tokio::net::TcpStream;
@@ -446,7 +446,7 @@ where
     let result = async {
         let response = sender.send_request(request).await.map_err(io)?;
         let (parts, body) = response.into_parts();
-        let body = Limited::new(body, max_bytes).collect().await.map_err(|_| FetchError::TooLarge)?.to_bytes();
+        let body = crate::http::bodies::whole(body, max_bytes).await.map_err(|_| FetchError::TooLarge)?;
         Ok(Response { status: parts.status, headers: parts.headers, body })
     }
     .await;

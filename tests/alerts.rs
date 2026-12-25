@@ -338,6 +338,10 @@ async fn telegram_updates_pass_the_csrf_check_and_need_the_secret() {
     })
     .await;
     let update = start_update(7, "Ops", "hello");
+    let unread = Request::post("/webhooks/telegram").header("x-telegram-bot-api-secret-token", "wrong");
+    let answer = app.send(unread.body(common::never_comes()).unwrap());
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), answer).await;
+    answer.expect("an answer without the body").assert(StatusCode::UNAUTHORIZED, "unauthenticated");
     for (secret, status) in [("hook-secret_1-0123456789", StatusCode::OK), ("wrong", StatusCode::UNAUTHORIZED)] {
         let mut req = build(Method::POST, "/webhooks/telegram", &Auth::None, Some(update.clone()));
         req.headers_mut().insert("x-telegram-bot-api-secret-token", secret.parse().unwrap());

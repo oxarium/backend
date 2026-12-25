@@ -1,15 +1,16 @@
 //! The GitHub App (`contract/compute.md` "GitHub").
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
+use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
-use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 
+use crate::enduser::limits::address_key;
 use crate::error::{AppError, AppResult};
-use crate::http::extract::{ApiJson, Auth, OperatorAuth};
+use crate::http::bodies;
+use crate::http::extract::{ApiJson, Auth, OperatorAuth, client_ip};
 use crate::http::handlers::path_id;
 use crate::service::github;
 use crate::service::workspaces::ConfirmNameRequest;
@@ -139,10 +140,19 @@ pub async fn delete_link(
 }
 
 /// `POST /webhooks/github`: no session, no token; the signature is the
-/// authentication.
-pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> AppResult<StatusCode> {
-    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    github::webhook(&state, text("x-github-event"), text("x-github-delivery"), text("x-hub-signature-256"), &body)
-        .await?;
+/// authentication. Anybody can send something here: what can be refused
+/// without its body is, and the bytes of the others are counted for as long
+/// as they are held.
+pub async fn webhook(State(state): State<AppState>, req: Request) -> Result<StatusCode, Response> {
+    let (parts, body) = req.into_parts();
+    let text = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let signature = text("x-hub-signature-256");
+    let secret = github::webhook_secret(&state, signature).await.map_err(IntoResponse::into_response)?;
+    let from = address_key(client_ip(&parts, &state));
+    let read = state.bodies.read(body, github::WEBHOOK_BODY_MAX, from, bodies::DEADLINE).await;
+    let (body, _held) = read.map_err(IntoResponse::into_response)?;
+    github::webhook(&state, &secret, text("x-github-event"), text("x-github-delivery"), signature, &body)
+        .await
+        .map_err(IntoResponse::into_response)?;
     Ok(StatusCode::NO_CONTENT)
 }
