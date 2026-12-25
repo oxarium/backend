@@ -123,7 +123,7 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
     let connect = Straight { addr: pg.clone(), login, cancel: Arc::new(DirectCancel { addr: pg }) };
     let service = Arc::new(Service::new(connect, revocations).with_pool_data(pool));
     service.set_routes(Routes::new(snapshot));
-    let listener = tokio::net::TcpListener::bind(listen).await.unwrap();
+    let listener = oxa_data::listen(listen).unwrap();
     eprintln!("direct: serving on {listen}");
     loop {
         let Ok((tcp, _)) = listener.accept().await else { continue };

@@ -12,6 +12,7 @@ use std::time::Duration;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use oxa_data::MAX_CONNECTIONS;
 use oxa_data::control::{Control, follow_projects, follow_revocations};
 use oxa_data::revocations::Revocations;
 use oxa_data::router::{Routers, Shared};
@@ -33,8 +34,6 @@ const HEAD_WITHIN: Duration = Duration::from_secs(10);
 const HEAD_MAX: usize = 64 << 10;
 /// After `SIGTERM`, how long requests in flight may finish.
 const STOP_GRACE: Duration = Duration::from_secs(10);
-/// Client connections at once (each holds buffers; the HTTP routers keep theirs alive).
-const MAX_CONNECTIONS: u32 = 1024;
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("version") {
@@ -142,7 +141,7 @@ async fn serve(listen: SocketAddr, control_addr: SocketAddr, url: &str, identity
         }
     });
 
-    let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("bind {listen}: {e}"))?;
+    let listener = oxa_data::listen(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "oxa-data serves");
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;

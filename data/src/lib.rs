@@ -35,3 +35,46 @@ pub mod statements;
 pub mod tls;
 pub mod token;
 pub mod wire;
+
+/// Connections served at once (each holds buffers; the HTTP routers keep theirs alive).
+pub const MAX_CONNECTIONS: u32 = 1024;
+
+/// Listens on `addr`, with room in the kernel for as many connections that wait to be accepted as are
+/// served at once. The default of 128 is less than an HTTP router opens when hundreds of requests
+/// come in one moment: the kernel drops the rest, and their next try is a second later.
+pub fn listen(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(MAX_CONNECTIONS)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::time::Duration;
+
+    /// Nobody accepts here, so every connection stands in the kernel's queue. One that found no room
+    /// there would come back after a second.
+    #[tokio::test]
+    async fn a_burst_of_connections_finds_room_to_wait() {
+        let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut burst = tokio::task::JoinSet::new();
+        for _ in 0..600 {
+            burst.spawn(tokio::net::TcpStream::connect(addr));
+        }
+        let (mut open, mut first_error) = (Vec::new(), None);
+        let _ = tokio::time::timeout(Duration::from_millis(900), async {
+            while let Some(one) = burst.join_next().await {
+                match one.unwrap() {
+                    Ok(stream) => open.push(stream),
+                    Err(e) => first_error = Some(e),
+                }
+            }
+        })
+        .await;
+        assert_eq!(open.len(), 600, "connected within 0.9 s; {first_error:?}");
+    }
+}
