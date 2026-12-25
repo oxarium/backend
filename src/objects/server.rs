@@ -8,18 +8,19 @@
 //! connection. Started by its socket (systemd), it exits after [`IDLE_EXIT`] without a connection
 //! and the socket starts it again.
 //!
-//! Room: everything but WAL segments is refused with `507` when the file system has less than
-//! twice the agent's reserve free, or when the storage holds more than [`CAP_PERCENT`] of it; WAL
-//! segments are taken down to the reserve itself (refusing them would grow `pg_wal` on the same
-//! disk).
+//! Room: everything but WAL segments is refused with `507` when it would leave the file system
+//! less than twice the agent's reserve, or when the storage would hold more than [`CAP_PERCENT`]
+//! of it; WAL segments are taken down to the reserve itself (refusing them would grow `pg_wal` on
+//! the same disk). A write counts from its first byte, so that several at once cannot cross a line
+//! that each alone would keep, and what a delete frees counts at once.
 
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -82,21 +83,43 @@ pub struct Settings {
 pub struct Tuning {
     /// Seconds added to the clock, for replaying recorded requests.
     pub clock_skew: i64,
-    /// The disk's reserve in bytes; `None`: the agent's (5 % of the file system, 1-10 GiB).
-    pub reserve: Option<u64>,
+    /// `None`: from the size of the disk.
+    pub limits: Option<Limits>,
     pub stalled: Duration,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Self { clock_skew: 0, reserve: None, stalled: STALLED }
+        Self { clock_skew: 0, limits: None, stalled: STALLED }
     }
 }
 
-/// The disk's room, as the agent counts its read-only line: 5 % of the file system, between
-/// 1 and 10 GiB.
-fn reserve(total: u64) -> u64 {
-    (total / 20).clamp(1 << 30, 10 << 30)
+/// What a write must leave, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The disk's free space a WAL segment must leave; anything else must leave twice this.
+    pub reserve: u64,
+    /// The most the storage holds; WAL segments are taken above it.
+    pub cap: u64,
+}
+
+impl Limits {
+    /// For a file system of `total` bytes: the agent's read-only line (5 %, between 1 and 10 GiB),
+    /// and [`CAP_PERCENT`].
+    fn of(total: u64) -> Self {
+        Self { reserve: (total / 20).clamp(1 << 30, 10 << 30), cap: total / 100 * CAP_PERCENT }
+    }
+
+    /// Whether `len` more bytes leave enough: `free` on the disk now, `used` by the storage, and
+    /// what other writes still bring.
+    fn allow(self, wal: bool, len: u64, free: u64, used: u64, others: OnItsWay) -> bool {
+        let unwritten = others.announced.saturating_sub(others.written);
+        let left = free.saturating_sub(unwritten).saturating_sub(len);
+        if wal {
+            return left >= self.reserve;
+        }
+        left >= self.reserve.saturating_mul(2) && used.saturating_add(others.announced).saturating_add(len) <= self.cap
+    }
 }
 
 /// Whether a key is a WAL segment (WAL-G's `wal_005/`), taken down to the reserve.
@@ -104,56 +127,68 @@ fn is_wal(key: &str) -> bool {
     key.split('/').any(|part| part == "wal_005")
 }
 
+/// What the running writes said they bring, and how much of it is in their files (and so no
+/// longer free on the disk).
+#[derive(Clone, Copy, Debug, Default)]
+struct OnItsWay {
+    announced: u64,
+    written: u64,
+}
+
 struct Room {
     data: PathBuf,
-    reserve: Option<u64>,
-    /// Bytes the storage holds, counted at start and by each sweep, grown by each write.
-    used: AtomicU64,
+    limits: Option<Limits>,
+    on_its_way: Mutex<OnItsWay>,
 }
 
 impl Room {
+    fn on_its_way(&self) -> std::sync::MutexGuard<'_, OnItsWay> {
+        self.on_its_way.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The disk's size and what of it is free, in bytes.
     fn disk(&self) -> Option<(u64, u64)> {
         let st = rustix::fs::statvfs(&self.data).ok()?;
         Some((st.f_blocks.saturating_mul(st.f_frsize), st.f_bavail.saturating_mul(st.f_frsize)))
     }
+}
 
-    /// Refuses `len` more bytes for `key` when they would cross the line for its kind.
-    fn check(&self, key: &str, len: u64) -> Result<(), S3Error> {
-        let full = || S3Error::new(Code::InsufficientStorage, "the server's disk is too full for this");
-        let Some((total, free)) = self.disk() else { return Ok(()) };
-        let reserve = self.reserve.unwrap_or_else(|| reserve(total));
-        let line = if is_wal(key) { reserve } else { reserve.saturating_mul(2) };
-        if free.saturating_sub(len) < line {
-            return Err(full());
+/// A write's bytes in the room, from its start until it is stored or given up.
+struct Coming {
+    shared: Arc<Shared>,
+    len: u64,
+    written: u64,
+}
+
+impl Coming {
+    /// Room for `len` more bytes at `key`, or `507`.
+    fn begin(shared: &Arc<Shared>, key: &str, len: u64) -> Result<Self, S3Error> {
+        let room = &shared.room;
+        let mut on_its_way = room.on_its_way();
+        // A disk that does not tell its size is left to refuse the write itself.
+        if let Some((total, free)) = room.disk() {
+            let limits = room.limits.unwrap_or_else(|| Limits::of(total));
+            if !limits.allow(is_wal(key), len, free, shared.store.used(), *on_its_way) {
+                return Err(S3Error::new(Code::InsufficientStorage, "the server's disk is too full for this"));
+            }
         }
-        if !is_wal(key) && self.used.load(Ordering::Relaxed).saturating_add(len) > total / 100 * CAP_PERCENT {
-            return Err(full());
-        }
-        Ok(())
+        on_its_way.announced += len;
+        Ok(Self { shared: shared.clone(), len, written: 0 })
     }
 
-    fn grew(&self, len: u64) {
-        self.used.fetch_add(len, Ordering::Relaxed);
-    }
-
-    /// Counts what is stored, by allocated blocks.
-    fn count(&self) {
-        self.used.store(allocated(&self.data), Ordering::Relaxed);
+    fn wrote(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.len - self.written);
+        self.written += bytes;
+        self.shared.room.on_its_way().written += bytes;
     }
 }
 
-fn allocated(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
-    let mut sum = 0;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            sum += allocated(&entry.path());
-        } else {
-            sum += std::os::unix::fs::MetadataExt::blocks(&meta) * 512;
-        }
+impl Drop for Coming {
+    fn drop(&mut self) {
+        let mut on_its_way = self.shared.room.on_its_way();
+        on_its_way.announced -= self.len;
+        on_its_way.written -= self.written;
     }
-    sum
 }
 
 struct Shared {
@@ -183,7 +218,7 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
         .map_err(|e| format!("cannot open {}: {e}", settings.data.display()))?;
     let shared = Arc::new(Shared {
         store,
-        room: Room { data: settings.data.clone(), reserve: settings.tuning.reserve, used: AtomicU64::new(0) },
+        room: Room { data: settings.data, limits: settings.tuning.limits, on_its_way: Mutex::default() },
         bucket: settings.bucket,
         root: settings.root,
         clock_skew: settings.tuning.clock_skew,
@@ -195,7 +230,7 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
     let at_start = shared.clone();
     spawn_blocking(move || {
         at_start.store.sweep(store::now());
-        at_start.room.count();
+        at_start.store.count();
     })
     .await
     .map_err(|e| format!("the first sweep failed: {e}"))?;
@@ -206,7 +241,7 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
             let s = sweeper.clone();
             let _ = spawn_blocking(move || {
                 let swept = s.store.sweep(store::now());
-                s.room.count();
+                s.store.count();
                 if swept != store::Swept::default() {
                     tracing::info!(?swept, "swept what was left");
                 }
@@ -547,9 +582,12 @@ async fn answer_request(
             Ok(xml_answer(answer::list(&bucket, &query, &page), id))
         }
         Operation::CreateMultipartUpload { key } => {
-            shared.room.check(&key, 0)?;
             let (b, k) = (bucket.clone(), key.clone());
-            let upload = on_file_thread(move || s.store.create_upload(&b, &k)).await?;
+            let upload = on_file_thread(move || {
+                let _room = Coming::begin(&s, &k, 0)?;
+                s.store.create_upload(&b, &k)
+            })
+            .await?;
             Ok(xml_answer(answer::initiated(&bucket, &key, &upload), id))
         }
         Operation::AbortMultipartUpload { key, upload_id } => {
@@ -732,6 +770,7 @@ struct Sink {
     /// There until the write ends.
     writer: Option<Writer>,
     decoder: Option<Decoder>,
+    coming: Coming,
 }
 
 impl Sink {
@@ -743,11 +782,12 @@ impl Sink {
                 None => writer.write(data)?,
             }
         }
+        self.coming.wrote(piece.iter().map(|data| data.len() as u64).sum());
         Ok(self)
     }
 
     /// The write, and the checksum its trailer carried.
-    fn end(mut self) -> Result<(Writer, Option<Expected>), S3Error> {
+    fn end(&mut self) -> Result<(Writer, Option<Expected>), S3Error> {
         let trailer = match self.decoder.take() {
             Some(decoder) => decoder.finish()?,
             None => None,
@@ -816,7 +856,6 @@ async fn write(
     id: &str,
 ) -> Result<Response<Out>, S3Error> {
     let decoded_len = body.decoded_len();
-    s.room.check(&key, decoded_len)?;
     let wire_len = match body {
         Body::None => 0,
         Body::Plain { len } => len,
@@ -833,15 +872,17 @@ async fn write(
         Payload::Sha256(hash) => Some(hash),
         _ => None,
     };
-    let (shared, md5) = (s.clone(), wanted.md5.is_some());
+    let (shared, name, md5) = (s.clone(), key.clone(), wanted.md5.is_some());
     let sink = on_file_thread(move || {
+        let coming = Coming::begin(&shared, &name, decoded_len)?;
         let writer = Some(shared.store.writer(algorithm, md5)?);
-        Ok(Sink { writer, decoder: mode.map(|m| Decoder::new(m, decoded_len)) })
+        Ok(Sink { writer, decoder: mode.map(|m| Decoder::new(m, decoded_len)), coming })
     })
     .await?;
     let (sink, last) = receive(upload, sink, wire_len).await?;
     let (etag, echo) = on_file_thread(move || {
-        let (writer, trailer) = sink.take(&last)?.end()?;
+        let mut sink = sink.take(&last)?;
+        let (writer, trailer) = sink.end()?;
         let sums = writer.sums();
         if sums.len != decoded_len {
             return Err(S3Error::new(Code::IncompleteBody, "the body is not as long as it said"));
@@ -852,7 +893,6 @@ async fn write(
             Target::Object { content_type } => s.store.commit(&bucket, &key, writer, content_type.as_deref())?.etag(),
             Target::Part { upload_id, part } => s.store.commit_part(&bucket, &key, &upload_id, part, writer)?,
         };
-        s.room.grew(sums.len);
         Ok((etag, echo))
     })
     .await?;
@@ -885,7 +925,7 @@ mod tests {
 
     /// The test machine's disk may be small: the lines are tested on their own.
     fn tuning() -> Tuning {
-        Tuning { reserve: Some(0), ..Tuning::default() }
+        Tuning { limits: Some(Limits { reserve: 0, cap: u64::MAX }), ..Tuning::default() }
     }
 
     fn start_with(tuning: Tuning) -> SocketAddr {
@@ -1051,6 +1091,19 @@ mod tests {
             let mut stream = self.begin(method, key, body.len());
             stream.write_all(body).unwrap();
             answer(&mut stream, method)
+        }
+
+        /// A PUT whose body the server asked for (`100 Continue`), all of it still to be sent.
+        fn begin_put(&self, key: &str, len: usize) -> TcpStream {
+            let url = self.url("PUT", key);
+            let headers = [("Host", self.addr.to_string()), ("Content-Length", len.to_string())];
+            let mut headers: Vec<_> = headers.into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
+            headers.push(("Expect".to_owned(), "100-continue".to_owned()));
+            let mut stream = begin(self.addr, "PUT", &url[url::Position::BeforePath..], &headers);
+            let mut line = [0u8; 25];
+            stream.read_exact(&mut line).unwrap();
+            assert_eq!(&line, b"HTTP/1.1 100 Continue\r\n\r\n");
+            stream
         }
 
         /// The head of a request whose body, of `len` bytes, is still to be sent.
@@ -1266,11 +1319,64 @@ mod tests {
 
     #[test]
     fn room_lines() {
-        assert_eq!(reserve(10 << 30), 1 << 30, "a 10 GiB disk keeps 1 GiB");
-        assert_eq!(reserve(100 << 30), 5 << 30);
-        assert_eq!(reserve(1 << 40), 10 << 30);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(Limits::of(10 * GIB).reserve, GIB, "a 10 GiB disk keeps 1 GiB");
+        assert_eq!(Limits::of(100 * GIB).reserve, 5 * GIB);
+        assert_eq!(Limits::of(1024 * GIB).reserve, 10 * GIB);
         assert!(is_wal("databases/x/wal_005/000000010000000000000003.lz4"));
         assert!(!is_wal("databases/x/basebackups_005/base_1/tar_partitions/part_1.tar.lz4"));
         assert!(!is_wal("databases/x/wal_0050"));
+        let limits = Limits { reserve: GIB, cap: 3 * GIB };
+        let none = OnItsWay::default();
+        // The disk: a backup leaves twice the reserve, a segment the reserve.
+        assert!(limits.allow(false, GIB, 3 * GIB, 0, none));
+        assert!(!limits.allow(false, GIB + 1, 3 * GIB, 0, none));
+        assert!(limits.allow(true, 2 * GIB, 3 * GIB, 0, none));
+        assert!(!limits.allow(true, 2 * GIB + 1, 3 * GIB, 0, none));
+        // The cap: not for WAL.
+        assert!(limits.allow(false, GIB, 100 * GIB, 2 * GIB, none));
+        assert!(!limits.allow(false, GIB + 1, 100 * GIB, 2 * GIB, none));
+        assert!(limits.allow(true, GIB, 100 * GIB, 9 * GIB, none));
+        // Others' bytes: all of them for the cap, those not written yet for the disk.
+        let others = OnItsWay { announced: 2 * GIB, written: GIB };
+        assert!(limits.allow(false, GIB, 100 * GIB, 0, others));
+        assert!(!limits.allow(false, GIB + 1, 100 * GIB, 0, others));
+        assert!(limits.allow(true, GIB, 3 * GIB, 0, others));
+        assert!(!limits.allow(true, GIB + 1, 3 * GIB, 0, others));
+    }
+
+    // A full storage takes a backup again as soon as one was deleted, and one on its way counts
+    // before it is there. WAL is taken all along.
+    #[test]
+    fn room_is_counted_as_it_changes() {
+        const MIB: usize = 1 << 20;
+        let limits = Limits { reserve: 0, cap: 5 << 20 };
+        let addr = start_with(Tuning { limits: Some(limits), ..tuning() });
+        let database = As::new(addr, &format!("db-{}", golden::DB));
+        let key = |n: u8| format!("databases/{}/basebackups_005/base_{n}/part_1.tar.lz4", golden::DB);
+        let full = vec![1u8; 2 * MIB];
+        let refused = |answer: Answer| {
+            assert_eq!(answer.status, 507);
+            assert!(String::from_utf8_lossy(&answer.body).contains("<Code>InsufficientStorage</Code>"));
+        };
+        assert_eq!(database.ask("PUT", &key(1), &full).status, 200);
+        assert_eq!(database.ask("PUT", &key(2), &full).status, 200);
+        refused(database.ask("PUT", &key(3), &full));
+        assert_eq!(database.ask("DELETE", &key(1), &[]).status, 204);
+        assert_eq!(database.ask("PUT", &key(3), &full).status, 200, "at once after the delete");
+        // An overwrite takes the old one's place once it is there.
+        assert_eq!(database.ask("PUT", &key(3), b"small").status, 200);
+        let mut coming = database.begin_put(&key(4), 2 * MIB);
+        coming.write_all(&full[..MIB]).unwrap();
+        refused(database.ask("PUT", &key(5), &full));
+        drop(coming);
+        let given_up = Instant::now();
+        while database.ask("PUT", &key(5), &full).status != 200 {
+            assert!(given_up.elapsed() < Duration::from_secs(5), "a write given up leaves the room");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let segment = format!("databases/{}/wal_005/000000010000000000000003.lz4", golden::DB);
+        assert_eq!(database.ask("PUT", &segment, &full).status, 200);
+        refused(database.ask("PUT", &key(6), b"small"));
     }
 }
