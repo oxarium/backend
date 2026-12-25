@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           nproc; grep -m1 'model name' /proc/cpuinfo; uname -r; df -h /var/tmp | tail -n 1
           sysctl net.ipv4.tcp_wmem net.ipv4.tcp_rmem net.ipv4.tcp_mem
-          sudo python3 -I -B tests/storage/buffers.py run target/release/oxarium-backend "$RUNNER_TEMP/buffers.jsonl"
+          sudo python3 -I -B tests/storage/buffers.py attack target/release/oxarium-backend "$RUNNER_TEMP/buffers.jsonl"
       - name: Report
         if: ${{ !cancelled() }}
         run: python3 -I -B tests/storage/buffers.py report "$RUNNER_TEMP/buffers.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
