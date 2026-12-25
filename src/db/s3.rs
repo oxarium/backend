@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use rusty_s3::actions::{ListObjectsV2, ListObjectsV2Response, ObjectIdentifier};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
@@ -549,7 +549,7 @@ where
         let status = response.status();
         let headers = response.headers().clone();
         let Some(file) = into.filter(|_| status.is_success()) else {
-            let body = Limited::new(response.into_body(), BODY_MAX).collect().await.map_err(err)?.to_bytes();
+            let body = crate::http::bodies::whole(response.into_body(), BODY_MAX).await.map_err(err)?;
             return Ok((status, headers, Some(body)));
         };
         use tokio::io::AsyncWriteExt;

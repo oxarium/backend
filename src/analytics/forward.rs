@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::Bytes;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -632,11 +632,8 @@ where
             .get(hyper::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        let body = http_body_util::Limited::new(response.into_body(), ANSWER_MAX)
-            .collect()
-            .await
-            .map_err(|e| format!("answer: {e}"))?
-            .to_bytes();
+        let body =
+            crate::http::bodies::whole(response.into_body(), ANSWER_MAX).await.map_err(|e| format!("answer: {e}"))?;
         Ok(ShardAnswer { status, retry_after: retry, body })
     }
     .await;

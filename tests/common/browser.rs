@@ -152,15 +152,25 @@ impl<'a> Browser<'a> {
 
     /// The page has a form for `path`.
     pub fn asks(&self, path: &str) -> bool {
-        self.page.text.contains(&format!("<form method=\"post\" action=\"{path}\">"))
+        self.form(path).is_some()
+    }
+
+    /// The form for `path`, or the one with a button that sends it there: that button is its first tag then.
+    fn form(&self, path: &str) -> Option<String> {
+        let forms = || self.page.text.split("<form ").skip(1).map(|rest| &rest[..rest.find("</form>").unwrap()]);
+        let own = forms().find(|form| attribute(form, "action").as_deref() == Some(path)).map(str::to_owned);
+        own.or_else(|| {
+            forms().find_map(|form| {
+                let mut buttons = form.split("<button").skip(1);
+                let there = buttons.find(|button| attribute(button, "formaction").as_deref() == Some(path))?;
+                Some(format!("<input{}{form}", &there[..=there.find('>').unwrap()]))
+            })
+        })
     }
 
     /// The hidden and prefilled fields of the form for `path`, and of a list what it stands at.
     pub fn fields(&self, path: &str) -> BTreeMap<String, String> {
-        let html = &self.page.text;
-        let from = html.find(&format!("<form method=\"post\" action=\"{path}\">"));
-        let from = from.unwrap_or_else(|| panic!("no form for {path} at {}: {html}", self.at));
-        let form = &html[from..from + html[from..].find("</form>").unwrap()];
+        let form = self.form(path).unwrap_or_else(|| panic!("no form for {path} at {}: {}", self.at, self.page.text));
         let tags = form.split("<input").skip(1).map(|rest| &rest[..rest.find('>').unwrap()]);
         let inputs =
             tags.filter_map(|tag| Some((attribute(tag, "name")?, attribute(tag, "value").unwrap_or_default())));

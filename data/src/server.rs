@@ -1064,10 +1064,12 @@ fn request_cookies(headers: &HeaderMap) -> String {
     Value::Object(map).to_string()
 }
 
-/// The schema asked for, then `public` (PostgREST's `db-extra-search-path`).
+/// The schema asked for, then `public` and the project's extensions (PostgREST's `db-extra-search-path`). An operator is
+/// found by this path alone: without the last one two `citext` are compared as `text`. Only the superuser makes anything
+/// in `extensions`.
 fn search_path(schema: &str) -> String {
-    let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
-    if schema == "public" { quoted } else { format!("{quoted}, \"public\"") }
+    let more = if schema == "public" { "" } else { "\"public\", " };
+    format!("\"{}\", {more}\"extensions\"", schema.replace('"', "\"\""))
 }
 
 /// The SQLSTATE-like code of a range that cannot be given (416).
@@ -1632,7 +1634,7 @@ mod tests {
         assert_eq!(headers["x-app"], "1");
         let cookies: serde_json::Value = serde_json::from_str(&request_cookies(&h)).unwrap();
         assert_eq!(cookies["b"], "2");
-        assert_eq!(search_path("public"), "\"public\"");
-        assert_eq!(search_path("a\"b"), "\"a\"\"b\", \"public\"");
+        assert_eq!(search_path("public"), "\"public\", \"extensions\"");
+        assert_eq!(search_path("a\"b"), "\"a\"\"b\", \"public\", \"extensions\"");
     }
 }

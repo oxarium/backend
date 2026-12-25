@@ -188,10 +188,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/status/incidents", post(handlers::status::create_incident))
         .route("/v1/admin/status/incidents/{incident_id}/updates", post(handlers::status::add_update))
         .route("/alerts/confirm", get(handlers::alerts::confirm_page).post(handlers::alerts::confirm))
-        .route(
-            "/webhooks/github",
-            post(handlers::github::webhook).layer(DefaultBodyLimit::max(crate::service::github::WEBHOOK_BODY_MAX)),
-        )
+        .route("/webhooks/github", post(handlers::github::webhook))
         .route("/v1/admin/overview", get(admin::overview))
         .route("/v1/admin/nodes", get(admin::list_nodes))
         .route("/v1/admin/nodes/{node_id}", get(admin::get_node))
