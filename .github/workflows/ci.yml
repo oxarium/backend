@@ -47,13 +47,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: data
-      - name: Attack, built for tests
+      - name: Both builds
         run: |
-          ulimit -n 4096
-          cargo test --locked --test attack -- --nocapture 2>&1 | grep -v "Compiling\|Checking" | tee "$RUNNER_TEMP/attack.txt"
-      - name: Attack, optimised
-        if: always()
+          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1
+          cargo build --release --locked --example direct 2>&1 | tail -3
+          cp target/release/examples/direct "$RUNNER_TEMP/after"
+          git -C .. fetch -q --depth 50 origin ci/data-next
+          git -C .. show b6032cf:data/src/plan.rs > src/plan.rs
+          cargo build --release --locked --example direct 2>&1 | tail -3
+          cp target/release/examples/direct "$RUNNER_TEMP/before"
+      - name: The profile
         run: |
-          ulimit -n 4096
-          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-          cargo test --release --locked --test attack -- --nocapture 2>&1 | grep -v "Compiling\|Checking" | tee "$RUNNER_TEMP/attack-release.txt"
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" strace > /dev/null
+          psql -q -v ON_ERROR_STOP=1 -v doomed=10 -h 127.0.0.1 -U postgres -f bench/setup.sql
+          psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -c "CREATE TABLE bench.wide ($(seq 0 14 | sed 's/.*/c& int/' | paste -sd,), v text); GRANT SELECT ON bench.wide TO anon; ALTER TABLE bench.wide ENABLE ROW LEVEL SECURITY; CREATE POLICY read ON bench.wide USING (true)"
+          bash bench/profile.sh "$RUNNER_TEMP/before" before 2>&1
+          bash bench/profile.sh "$RUNNER_TEMP/after" after 2>&1
