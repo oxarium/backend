@@ -506,6 +506,13 @@ pub struct CutoverReport {
     pub history: Option<Value>,
 }
 
+impl CutoverReport {
+    /// The database is restored and committed. Without `committing` next to its counts, that is: with it nobody knows yet.
+    pub fn database_done(&self) -> bool {
+        self.database.as_ref().is_some_and(|done| done.get("committing").is_none())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
