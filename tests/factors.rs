@@ -3,14 +3,19 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/browser.rs"]
+mod browser;
 mod common;
 #[path = "common/two_projects.rs"]
 mod two_projects;
 
+use browser::Browser;
 use common::stack::{Stack, api_host};
 use futures_util::future::join_all;
 use http::{Method, StatusCode};
 use oxarium_backend::enduser::factors::{self, Ask, Check, Enrolment, Kind, Look, Owner, RecoveryCodes};
+use oxarium_backend::enduser::flow::token_hash;
+use oxarium_backend::enduser::relay::relay_workspace;
 use oxarium_backend::enduser::{connect, store};
 use oxarium_backend::totp;
 use oxarium_backend::wsdb::{Conn, rows};
@@ -663,6 +668,29 @@ impl Site {
         app.patch(&path, &owner.auth, json!({ "api_auth": api_auth })).await.assert(StatusCode::OK, "");
     }
 
+    /// A call of A's server for the account in `path`.
+    async fn by_key(&self, method: Method, path: &str) -> Answer {
+        let (path, key) = (format!("/auth/v1/admin/users/{path}"), [("apikey", self.a_secret.as_str())]);
+        self.call(&api_host(&self.a), method, &path, &key, None).await
+    }
+
+    /// The events of all accounts whose kind is like `kind`, each with its way and who did it, sorted.
+    async fn events(&self, kind: &str) -> String {
+        let sql = "SELECT coalesce(string_agg(e, ', ' ORDER BY e), '') \
+                     FROM (SELECT concat_ws(' ', kind, data ->> 'way', data ->> 'by') AS e \
+                             FROM auth_private.account_events WHERE kind LIKE '{kind}') events";
+        self.stack.text(sql.replace("{kind}", kind)).await
+    }
+
+    /// The audit log of `action`: whose account it was and what it says, oldest first.
+    async fn audit(&self, action: &str) -> Vec<(String, Value)> {
+        sqlx::query_as("SELECT resource_id, metadata FROM audit_events WHERE action = $1 ORDER BY occurred_at, id")
+            .bind(action)
+            .fetch_all(&self.stack.app.state.db)
+            .await
+            .unwrap()
+    }
+
     /// The mails about the second step that the person got: their subjects, the newest last.
     fn told(&self) -> Vec<String> {
         let ours = ["authenticator app", "ecovery code", "Wrong codes"];
@@ -779,7 +807,7 @@ impl<'a> Session<'a> {
         self.site.forget_steps().await;
         let r = self.answer(device, &device.code(0)).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert_eq!(self.level(), "aal2 totp password");
+        assert!(self.level().starts_with("aal2 totp "), "{}", self.level());
     }
 
     /// Ten recovery codes.
@@ -1527,6 +1555,381 @@ async fn the_owner_hears_of_every_change_and_the_events_keep_it() {
     again(&mut owner).await;
     expected.extend([added, removed]);
     assert_eq!(site.told(), expected);
+    site.stack.teardown().await;
+}
+
+/// `admin.mfa.listFactors` and `admin.mfa.deleteFactor`: a project's server sees the factors of its own accounts and
+/// takes one away. One that was verified ends every session of the account in this project and the address change that
+/// one of them asked for, and its owner hears of it. The audit log and the account's events name the kinds only.
+#[tokio::test]
+async fn a_key_sees_the_factors_of_its_accounts_and_takes_them_away() {
+    let site = site().await;
+    let mut owner = Session::new(&site).await;
+    let account = claims_of(&owner.access)["sub"].as_str().unwrap().to_owned();
+    let list = async || site.by_key(Method::GET, &format!("{account}/factors")).await;
+    let r = list().await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &json!([])), "{}", r.text);
+    let phone = owner.enroll("phone").await;
+    owner.pass(&phone).await;
+    owner.codes().await;
+    let tablet = owner.enroll("tablet").await;
+    let r = list().await;
+    assert_eq!(r.body, owner.user().await["factors"], "{}", r.text);
+    let shown = |r: &Answer, id: Uuid| r.body.as_array().unwrap().iter().find(|f| f["id"] == json!(id)).cloned();
+    let unverified = shown(&r, tablet.id).unwrap();
+
+    // Another project's account and factor, the person's, and what is none.
+    let headers = [("apikey", site.b_secret.as_str())];
+    let new = Some(json!({ "email": "bo@example.test" }));
+    let r = site.call(&api_host(&site.b), Method::POST, "/auth/v1/admin/users", &headers, new).await;
+    let bo = r.body["id"].as_str().unwrap().to_owned();
+    let person: Uuid = account.parse().unwrap();
+    let mut conn = conn(&site.stack).await;
+    let mut others = vec![Uuid::now_v7()];
+    for whose in [Owner::Person(person), Owner::Account { project: site.b_id, id: person }] {
+        others.push(enrol(&site.stack, &mut conn, &ask(whose, None), "theirs").await.id);
+    }
+    drop(conn);
+    for (method, path, refusal) in [
+        (Method::GET, format!("{bo}/factors"), "404 user_not_found"),
+        (Method::DELETE, format!("{bo}/factors/{}", phone.id), "404 user_not_found"),
+        (Method::GET, "me/factors".to_owned(), "404 validation_failed"),
+        (Method::DELETE, format!("me/factors/{}", phone.id), "404 validation_failed"),
+        (Method::DELETE, format!("{account}/factors/phone"), "404 validation_failed"),
+        (Method::DELETE, format!("{account}/factors/{}", others[0]), "404 mfa_factor_not_found"),
+        (Method::DELETE, format!("{account}/factors/{}", others[1]), "404 mfa_factor_not_found"),
+        (Method::DELETE, format!("{account}/factors/{}", others[2]), "404 mfa_factor_not_found"),
+    ] {
+        assert_eq!(refused(&site.by_key(method.clone(), &path).await), refusal, "{method} {path}");
+    }
+
+    // One that nobody verified has guarded nothing.
+    let told = site.told();
+    let r = site.by_key(Method::DELETE, &format!("{account}/factors/{}", tablet.id)).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &unverified), "{}", r.text);
+    assert_eq!(owner.refresh().await.status, StatusCode::OK);
+    assert_eq!((owner.level(), site.told()), ("aal2 totp password".to_owned(), told.clone()));
+
+    let r = owner.call(Method::PUT, "/user", Some(json!({ "email": "new@example.test" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (mut waiting, elsewhere) = (Session::new(&site).await, site.sign_in(&site.b, "").await);
+    let verified = shown(&list().await, phone.id).unwrap();
+    let r = site.by_key(Method::DELETE, &format!("{account}/factors/{}", phone.id)).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &verified), "{}", r.text);
+    assert_eq!(list().await.body, json!([]), "the recovery codes go with the last one");
+    for session in [&mut owner, &mut waiting] {
+        assert_eq!(refused(&site.get_user(&site.a, "", &session.access).await), "403 session_not_found");
+        assert_eq!(refused(&session.refresh().await), "400 refresh_token_not_found");
+    }
+    let r = site.refresh(&site.b, "", elsewhere.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "another project's go on: {}", r.text);
+    let change = "SELECT count(*) FROM auth_private.challenges WHERE kind LIKE 'email_change%'";
+    assert_eq!(site.stack.scalar(change).await, 0);
+    let removed = "An authenticator app was removed from your Shop account".to_owned();
+    assert_eq!(site.told(), [told, vec![removed]].concat());
+    assert_eq!(site.events("way_removed").await, "way_removed recovery_code key, way_removed totp key");
+    let mut audit = Vec::new();
+    for _ in 0..50 {
+        // The relay that the call began may have the rows for a moment.
+        relay_workspace(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
+        audit = site.audit("auth.factor_deleted").await;
+        if audit.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let of = |kinds: Value| (account.clone(), json!({ "fields": [], "kinds": kinds }));
+    assert_eq!(audit, [of(json!(["totp"])), of(json!(["recovery_code", "totp"]))]);
+    site.stack.teardown().await;
+}
+
+/// "Reset the second step" of an account in the console: its page and its export show the factors and no secret; a
+/// reset takes them, its sessions and by default its own password, tells its address, and leaves the way back in
+/// through the mailbox. An account whose address nobody has proved stays, however old it is.
+#[tokio::test]
+async fn the_console_resets_the_second_step_of_an_account() {
+    const LEE: &str = "lee@example.test";
+    let site = site().await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    site.set(json!({ "confirm_email": false })).await;
+    let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let post = async |path: &str, body: Value| site.call(&host, Method::POST, path, &key, Some(body)).await;
+    let sign_in = async |password: &str| {
+        post("/auth/v1/token?grant_type=password", json!({ "email": LEE, "password": password })).await
+    };
+    let r = post("/auth/v1/signup", json!({ "email": LEE, "password": NEW_PASSWORD })).await;
+    let mut lee = Session::of(&site, "", &r);
+    let id = claims_of(&lee.access)["sub"].as_str().unwrap().to_owned();
+    let page = format!("/v1/projects/{}/users/{id}", site.a_id);
+    let reset = format!("{page}/second-step/reset");
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::CONFLICT, "conflict");
+
+    let phone = lee.enroll("phone").await;
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::CONFLICT, "conflict");
+    lee.pass(&phone).await;
+    let codes = lee.codes().await;
+    let lost = Session::of(&site, "", &sign_in(NEW_PASSWORD).await);
+    let r = lost.post(&format!("{CODES}/verify"), json!({ "code": codes[0] })).await;
+    let mut lost = Session::of(&site, "", &r);
+    lee.enroll("tablet").await;
+    let r = app.get(&page, &admin.auth).await;
+    let factors = r.body["factors"].as_array().unwrap();
+    let all = ["before_proof", "codes_left", "created_at", "id", "kind", "last_used_at", "name", "set_by"];
+    assert_eq!(factors.iter().map(keys).collect::<Vec<_>>(), [all, all], "the verified ones: {}", r.text);
+    let said = |f: &Value| json!([f["kind"], f["name"], f["set_by"], f["codes_left"], f["before_proof"]]);
+    assert_eq!(said(&factors[0]), json!(["totp", "phone", "user", null, false]));
+    assert_eq!(said(&factors[1]), json!(["recovery_code", "Recovery codes", "user", 9, false]));
+    assert!(factors.iter().all(|factor| factor["last_used_at"].is_string()), "{}", r.text);
+    let export = app.get(&format!("{page}/export"), &admin.auth).await;
+    assert_eq!(export.body["factors"], r.body["factors"], "{}", export.text);
+    for clear in [&totp::encode_secret(&phone.secret), &codes[1], &codes[1].replace('-', "")] {
+        assert!(!r.text.contains(clear) && !export.text.contains(clear), "{clear}");
+    }
+
+    let ws = admin.workspace_id;
+    let developer = app.add_member(&admin.auth, ws, "dev@example.com", "developer").await.auth;
+    let (_, token) = app.create_token(&admin.auth, ws, &["auth:read", "auth:write"], None).await;
+    for who in [&developer, &token] {
+        app.post(&reset, who, json!({})).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let unknown = format!("/v1/projects/{}/users/{}/second-step/reset", site.a_id, Uuid::now_v7());
+    app.post(&unknown, &admin.auth, json!({})).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let elsewhere = format!("/v1/projects/{}/users/{id}/second-step/reset", site.b_id);
+    app.post(&elsewhere, &admin.auth, json!({})).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.post(&reset, &admin.auth, json!({ "keep_password": "no" })).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+
+    // The password stays: it alone is enough again. The wrong codes were for a secret that is gone.
+    for _ in 0..5 {
+        assert_eq!(refused(&lee.answer(&phone, &phone.no_code()).await), "422 mfa_verification_failed");
+    }
+    app.post(&reset, &admin.auth, json!({ "keep_password": true })).await.assert(StatusCode::NO_CONTENT, "");
+    for session in [&mut lee, &mut lost] {
+        assert_eq!(refused(&site.get_user(&site.a, "", &session.access).await), "403 session_not_found");
+        assert_eq!(refused(&session.refresh().await), "400 refresh_token_not_found");
+    }
+    assert_eq!(app.get(&page, &admin.auth).await.body["factors"], json!([]));
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::CONFLICT, "conflict");
+    let mails = || site.stack.app.state.mailer.captured().into_iter().filter(|mail| mail.to == LEE);
+    let told = || mails().filter(|mail| mail.subject == "The second step of your Shop account was reset");
+    let last = told().next_back().unwrap().text;
+    assert!(last.contains("Your password is still the same."), "{last}");
+    let mut lee = Session::of(&site, "", &sign_in(NEW_PASSWORD).await);
+    let phone = lee.enroll("phone").await;
+    lee.pass(&phone).await;
+
+    // By default it goes too, and with it whoever knows it.
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(refused(&site.get_user(&site.a, "", &lee.access).await), "403 session_not_found");
+    assert_eq!(refused(&sign_in(NEW_PASSWORD).await), "400 invalid_credentials");
+    let r = app.get(&page, &admin.auth).await;
+    assert_eq!((&r.body["methods"], &r.body["sessions"]), (&json!(["email_code"]), &json!([])), "{}", r.text);
+    let last = told().next_back().unwrap().text;
+    assert!(last.contains("that one no longer works"), "{last}");
+    let gone = "way_removed recovery_code admin, way_removed totp admin, way_removed totp admin";
+    assert_eq!(site.events("way_removed").await, gone);
+    assert_eq!(site.events("password_ended").await, "password_ended admin", "only when it went");
+    let audit = site.audit("user.second_step_reset").await;
+    let of = |kinds: Value, keep: bool| (id.clone(), json!({ "kinds": kinds, "keep_password": keep }));
+    assert_eq!(audit, [of(json!(["recovery_code", "totp"]), true), of(json!(["totp"]), false)]);
+
+    site.sql(
+        "UPDATE auth.consents SET granted_at = granted_at - interval '8 days', \
+                                  last_seen_at = last_seen_at - interval '8 days'",
+    )
+    .await;
+    store::purge_expired(&mut conn(&site.stack).await).await.unwrap();
+    let r = post("/auth/v1/recover", json!({ "email": LEE })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let body = json!({ "email": LEE, "token": site.mail(LEE).0, "type": "recovery" });
+    let lee = Session::of(&site, "", &post("/auth/v1/verify", body).await);
+    assert_eq!(claims_of(&lee.access)["sub"], json!(id));
+    let r = lee.call(Method::PUT, "/user", Some(json!({ "password": "copper meadow drum nine" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(sign_in("copper meadow drum nine").await.status, StatusCode::OK);
+    site.stack.teardown().await;
+}
+
+/// The account of somebody who has a password on the workspace's pages: with it, or with a session there, anybody
+/// enters the project, so a reset ends both. What other projects have for themselves stays, and so does everything of
+/// the person's when a second step of their own guards it.
+#[tokio::test]
+async fn a_reset_closes_the_way_through_the_pages_too() {
+    let site = site().await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let at_b = async |method: Method, path: &str, key: &str, body: Value| {
+        site.call(&api_host(&site.b), method, path, &[("apikey", key)], Some(body)).await
+    };
+    let mut ana = Session::new(&site).await;
+    let person = claims_of(&ana.access)["sub"].as_str().unwrap().to_owned();
+    // The account in B has a password of its own and a session opened with it.
+    let r = at_b(
+        Method::PUT,
+        &format!("/auth/v1/admin/users/{person}"),
+        &site.b_secret,
+        json!({ "password": NEW_PASSWORD }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let own = json!({ "email": EMAIL, "password": NEW_PASSWORD });
+    let sign_in_at_b = || at_b(Method::POST, "/auth/v1/token?grant_type=password", &site.b, own.clone());
+    let theirs = sign_in_at_b().await;
+    // Somebody who knows the person's password has signed in on the pages and entered B.
+    let mut thief = Browser::at(&site, &site.b).await;
+    assert!(thief.password().await.onward().await.is_some(), "{}", thief.page.text);
+    let through = thief.redeem(&site.b, &site.b_secret).await;
+    assert_eq!(through.status, StatusCode::OK, "{}", through.text);
+
+    let page = format!("/v1/projects/{}/users/{person}", site.a_id);
+    let reset = format!("{page}/second-step/reset");
+    let ways = |r: &common::Resp| -> Vec<Value> {
+        r.body["ways_in"].as_array().unwrap().iter().map(|way| way["id"].clone()).collect()
+    };
+    let phone = ana.enroll("phone").await;
+    ana.pass(&phone).await;
+    let r = app.get(&page, &admin.auth).await;
+    assert_eq!(r.body["person"], json!({ "id": person, "accounts": 2, "second_step": false }), "{}", r.text);
+    assert!(ways(&r).contains(&json!("person_password")), "{}", r.text);
+    app.post(&reset, &admin.auth, json!({ "keep_password": true })).await.assert(StatusCode::NO_CONTENT, "");
+    assert!(thief.enter(&site.a).await.onward().await.is_some(), "the admin kept it: {}", thief.page.text);
+    let mut ana = Session::new(&site).await;
+    assert!(site.audit("user.password_ended").await.is_empty());
+
+    let phone = ana.enroll("phone").await;
+    ana.pass(&phone).await;
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(refused(&site.sign_in(&site.a, "").await), "400 invalid_credentials");
+    let mut again = Browser::at(&site, &site.a).await;
+    again.password().await;
+    assert_eq!(again.page.status, StatusCode::UNAUTHORIZED, "{}", again.page.text);
+    assert!(thief.enter(&site.a).await.asks("/signin/password"), "{}: {}", thief.at, thief.page.text);
+    // The tokens in B that hang on the pages are gone; B's own password and session stay.
+    let live = |token: &Value| {
+        let sql = "SELECT 'live' FROM auth_private.refresh_tokens WHERE token_hash = decode('{hash}', 'hex') \
+                   UNION ALL SELECT 'gone' LIMIT 1";
+        site.stack.text(sql.replace("{hash}", &token_hash(token.as_str().unwrap())))
+    };
+    assert_eq!(live(&through.body["refresh_token"]).await, "gone");
+    let r = site.refresh(&site.b, "", theirs.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(sign_in_at_b().await.status, StatusCode::OK);
+    let r = app.get(&page, &admin.auth).await;
+    assert!(!ways(&r).contains(&json!("person_password")), "{}", r.text);
+    assert_eq!(site.events("password_ended").await, "password_ended admin", "A's: B had its own");
+    let gone = [(person.clone(), json!({ "project_id": site.a_id, "account_id": person }))];
+    assert_eq!(site.audit("user.password_ended").await, gone);
+    let keeps: Vec<Value> =
+        site.audit("user.second_step_reset").await.into_iter().map(|(_, said)| said["keep_password"].clone()).collect();
+    assert_eq!(keeps, [true, false]);
+    let last = || site.stack.app.state.mailer.captured().into_iter().rfind(|mail| mail.to == EMAIL).unwrap().text;
+    let pages = "Your password for the sign-in page of Acme no longer works either";
+    assert!(last().contains(pages), "{}", last());
+
+    // A new password there, and a second step of the person's own: whoever knows the password is not in with it.
+    let id: Uuid = person.parse().unwrap();
+    let mut conn = conn(&site.stack).await;
+    let hash = site.stack.app.state.passwords.hash(NEW_PASSWORD.to_owned()).await.unwrap();
+    let _ = store::set_password(&mut conn, id, &hash, EMAIL, None).await.unwrap().unwrap();
+    let mut ana = Session::by_mail(&site).await;
+    let phone = ana.enroll("phone").await;
+    ana.pass(&phone).await;
+    let asking = ask(Owner::Person(id), None);
+    let tablet = enrol(&site.stack, &mut conn, &asking, "tablet").await;
+    let (check, _) = typed(&site.stack, &mut conn, &asking, &tablet, &tablet.code(0)).await;
+    assert!(matches!(check, Check::Right(_)), "{check:?}");
+    site.sql(
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, expires_at) \
+         SELECT uuidv7(), user_id, sha256(convert_to(hash, 'UTF8')), '{pwd}', now() + interval '1 day' \
+           FROM auth_private.passwords",
+    )
+    .await;
+    let on_the_pages = || {
+        site.stack.text(
+            "SELECT concat((SELECT string_agg(to_jsonb(p)::text, ' ') FROM auth_private.passwords p), ' ', \
+                           (SELECT string_agg(id::text, ' ' ORDER BY id) FROM auth_private.sessions \
+                             WHERE project_id IS NULL), ' ', \
+                           (SELECT string_agg(id::text, ' ') FROM auth_private.factors WHERE project_id IS NULL))"
+                .to_owned(),
+        )
+    };
+    let before = on_the_pages().await;
+    let r = app.get(&page, &admin.auth).await;
+    assert_eq!(r.body["person"], json!({ "id": person, "accounts": 2, "second_step": true }), "{}", r.text);
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(on_the_pages().await, before);
+    assert_eq!(site.audit("user.password_ended").await, gone);
+    assert!(!last().contains(pages), "{}", last());
+    site.stack.teardown().await;
+}
+
+/// The second step that a person set on the sign-in pages is reset on the workspace: every session of theirs ends, in
+/// each project, and by default their password. What they set in a project stays there.
+#[tokio::test]
+async fn the_console_resets_the_second_step_of_a_person() {
+    let site = site().await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let mut ana = Session::new(&site).await;
+    let elsewhere = site.sign_in(&site.b, "").await;
+    let person: Uuid = claims_of(&ana.access)["sub"].as_str().unwrap().parse().unwrap();
+    // As the pages keep a password that somebody sets there.
+    site.sql(
+        "INSERT INTO auth.identities (user_id, provider, subject, set_by) \
+         SELECT user_id, 'password', 'ana', 'user' FROM auth_private.passwords",
+    )
+    .await;
+    let phone = ana.enroll("phone").await;
+    ana.pass(&phone).await;
+    let page = format!("/v1/workspaces/{}/users/{person}", admin.workspace_id);
+    let reset = format!("{page}/second-step/reset");
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::CONFLICT, "conflict");
+    let theirs = async || {
+        let mut conn = conn(&site.stack).await;
+        let asking = ask(Owner::Person(person), None);
+        let tablet = enrol(&site.stack, &mut conn, &asking, "tablet").await;
+        let (check, _) = typed(&site.stack, &mut conn, &asking, &tablet, &tablet.code(0)).await;
+        assert!(matches!(check, Check::Right(_)), "{check:?}");
+        tablet.id
+    };
+    let tablet = theirs().await;
+
+    let ids = |r: &common::Resp| -> Vec<Value> {
+        r.body["factors"].as_array().unwrap().iter().map(|f| json!([f["id"], f["project_id"]])).collect()
+    };
+    let r = app.get(&page, &admin.auth).await;
+    assert_eq!(ids(&r), [json!([tablet, null])], "{}", r.text);
+    let r = app.get(&format!("/v1/projects/{}/users/{person}", site.a_id), &admin.auth).await;
+    assert_eq!(ids(&r), [json!([phone.id, null])], "nothing here tells of the person's: {}", r.text);
+    let r = app.get(&format!("{page}/export"), &admin.auth).await;
+    assert_eq!(ids(&r), [json!([phone.id, site.a_id]), json!([tablet, null])], "{}", r.text);
+    let developer = app.add_member(&admin.auth, admin.workspace_id, "dev@example.com", "developer").await.auth;
+    let (_, token) = app.create_token(&admin.auth, admin.workspace_id, &["auth:read", "auth:write"], None).await;
+    for who in [&developer, &token] {
+        app.post(&reset, who, json!({})).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let unknown = format!("/v1/workspaces/{}/users/{}/second-step/reset", admin.workspace_id, Uuid::now_v7());
+    app.post(&unknown, &admin.auth, json!({})).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    app.post(&reset, &admin.auth, json!({ "keep_password": true })).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(refused(&site.get_user(&site.a, "", &ana.access).await), "403 session_not_found");
+    let r = site.refresh(&site.b, "", elsewhere.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(refused(&r), "400 refresh_token_not_found");
+    let r = app.get(&page, &admin.auth).await;
+    assert_eq!((ids(&r).len(), &r.body["methods"]), (0, &json!(["password"])), "{}", r.text);
+    let ana = Session::new(&site).await;
+    assert_eq!(ana.user().await["factors"][0]["id"], json!(phone.id), "the project's own stays");
+
+    theirs().await;
+    app.post(&reset, &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    for key in [&site.a, &site.b] {
+        assert_eq!(refused(&site.sign_in(key, "").await), "400 invalid_credentials");
+    }
+    let r = app.get(&page, &admin.auth).await;
+    assert_eq!(r.body["methods"], json!([]), "{}", r.text);
+    assert_eq!(site.events("%_ended").await, "password_ended admin, password_ended admin", "in each project");
+    let mails = site.stack.app.state.mailer.captured();
+    let told = mails.iter().filter(|mail| mail.subject == "The second step of your Acme account was reset");
+    assert_eq!(told.map(|mail| mail.to.as_str()).collect::<Vec<_>>(), [EMAIL, EMAIL]);
+    let of = |keep: bool| (person.to_string(), json!({ "kinds": ["totp"], "keep_password": keep }));
+    assert_eq!(site.audit("user.second_step_reset").await, [of(true), of(false)]);
     site.stack.teardown().await;
 }
 

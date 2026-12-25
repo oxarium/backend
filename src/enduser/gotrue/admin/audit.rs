@@ -22,8 +22,14 @@ use crate::state::AppState;
 use crate::wsdb::statement;
 
 /// The actions an outbox row may name; any other `auth.*` row is dropped.
-const ACTIONS: [&str; 5] =
-    ["auth.user_created", "auth.user_updated", "auth.user_deleted", "auth.user_invited", "auth.link_generated"];
+const ACTIONS: [&str; 6] = [
+    "auth.user_created",
+    "auth.user_updated",
+    "auth.user_deleted",
+    "auth.user_invited",
+    "auth.link_generated",
+    "auth.factor_deleted",
+];
 /// The action of the hourly count of reads.
 const READ: &str = "auth.users_read";
 
@@ -207,7 +213,7 @@ pub async fn record_rows(cp: &mut sqlx::PgConnection, rows: &[(Row<'_>, Uuid)]) 
         let name = audit.get("key_name").and_then(Value::as_str).unwrap_or("secret key");
         let actor = Actor::token(key_id, name);
         let mut metadata = serde_json::Map::new();
-        for field in ["fields", "soft", "type"] {
+        for field in ["fields", "soft", "type", "kinds"] {
             if let Some(value) = audit.get(field) {
                 metadata.insert(field.to_owned(), value.clone());
             }

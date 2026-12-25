@@ -9,10 +9,11 @@ use uuid::Uuid;
 
 use crate::enduser::accounts::{self, Filter};
 use crate::enduser::attributes::Writer;
+use crate::enduser::factors::Owner;
 use crate::enduser::gotrue::admin::write::{Invite, InviteFailure, Who, invite_account};
 use crate::enduser::store::{self, KeyAccount, NewAccount};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{ended, member, relay, signin};
+use crate::enduser::{ended, member, notices, relay, signin};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::policy::{Access, Action};
 use crate::principal::Caller;
@@ -20,7 +21,7 @@ use crate::repo::projects::ProjectRow;
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::projects::project_access;
-use crate::service::users::{ListQuery, open};
+use crate::service::users::{ListQuery, Reset, ResetRequest, end_second_step, open};
 use crate::state::AppState;
 use crate::validation::{Page, TimePageRequest, Validator};
 use crate::wsdb::{Json, first};
@@ -101,10 +102,22 @@ async fn console_ctx(state: &AppState, caller: &Caller, project: &ProjectRow) ->
 /// with the person as its actor; the names of the fields given, never a
 /// value. The same actions as the key's calls.
 async fn audit(state: &AppState, caller: &Caller, project: &ProjectRow, action: &'static str, id: Uuid, meta: Value) {
+    audit_in(state, caller, project.workspace_id, Some(project.id), action, id, meta).await;
+}
+
+/// [`audit`], or without a project for what concerns the person in the whole workspace.
+async fn audit_in(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    action: &'static str,
+    id: Uuid,
+    meta: Value,
+) {
     let ctx = AuditCtx::from_caller(caller);
-    let mut event =
-        ctx.event(Some(project.workspace_id), action).resource(Resource::new("end_user", id, "")).meta(meta);
-    event.project_id = Some(project.id);
+    let mut event = ctx.event(Some(workspace_id), action).resource(Resource::new("end_user", id, "")).meta(meta);
+    event.project_id = project_id;
     if let Err(err) = repo::audit::insert(&state.db, &event).await {
         tracing::error!(error = %err, action, "the audit event of a console account change was not written");
     }
@@ -508,6 +521,33 @@ pub async fn password_link(state: &AppState, caller: &Caller, project_id: Uuid, 
         Err(signin::CodeError::App(err)) => return Err(err),
     }
     audit(state, caller, &project, "user.password_link_sent", id, json!({})).await;
+    Ok(())
+}
+
+/// `POST /v1/projects/{id}/users/{user_id}/second-step/reset`
+/// `{ keep_password }`: the second step that was set in this project, for
+/// somebody who has lost it. The person's is reset on the workspace.
+pub async fn reset_second_step(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    id: Uuid,
+    req: ResetRequest,
+) -> AppResult<()> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    admin_only(&access)?;
+    let ctx = console_ctx(state, caller, &project).await?;
+    let client = web::client_of(state, &ctx, &project.project_ref).await?.ok_or_else(AppError::auth_disabled)?;
+    let owner = Owner::Account { project: project.id, id };
+    let Reset { meta, notice, person } = end_second_step(state, project.workspace_id, owner, &req).await?;
+    if let Some((to, change)) = notice {
+        notices::second_step(state, &ctx.tenant, ctx.lang(None), &to, &client.branding.app_name, change);
+    }
+    audit(state, caller, &project, "user.second_step_reset", id, meta).await;
+    if let Some(person) = person {
+        let meta = json!({ "project_id": project.id, "account_id": id });
+        audit_in(state, caller, project.workspace_id, None, "user.password_ended", person, meta).await;
+    }
     Ok(())
 }
 

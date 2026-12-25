@@ -1952,7 +1952,8 @@ async fn a_sign_up_goes_after_seven_days() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let mut admin = site.stack.admin().await;
     for sql in [
-        "UPDATE auth.consents SET granted_at = now() - interval '8 days'",
+        "UPDATE auth.consents SET granted_at = granted_at - interval '8 days', \
+                                  last_seen_at = last_seen_at - interval '8 days'",
         "UPDATE auth_private.challenges \
             SET expires_at = now() - interval '1 day', created_at = now() - interval '8 days'",
     ] {
@@ -3203,7 +3204,7 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
 
     let nil = Uuid::nil().to_string();
     for (route, methods) in ROUTES {
-        let path = route.replace("{id}", &nil).replace("{*rest}", "audit");
+        let path = route.replace("{id}", &nil).replace("{factor_id}", &nil).replace("{*rest}", "audit");
         for method in methods.iter() {
             let body =
                 (*method == Method::POST || *method == Method::PUT).then(|| json!({ "email": "x@example.test" }));

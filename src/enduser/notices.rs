@@ -215,6 +215,27 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
                 format!("A recovery code was used for your {app} account"),
                 format!("One of your recovery codes just confirmed a sign-in. Codes left: {left}."),
             ),
+            Change::Reset { password, pages } => (
+                format!("The second step of your {app} account was reset"),
+                format!(
+                    "The support of {app} removed your authenticator apps and recovery codes and signed your account \
+                     out everywhere. {}{} You can add a second step again once you have signed in.",
+                    if password {
+                        "If it had a password, that one no longer works: choose \"Forgot password\" to set a new one."
+                    } else {
+                        "Your password is still the same."
+                    },
+                    if pages {
+                        format!(
+                            " Your password for the sign-in page of {} no longer works either, and every app that you \
+                             entered through that page has signed you out.",
+                            tenant.workspace_name
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
+            ),
         },
         Lang::Id => match change {
             Change::Added(Kind::RecoveryCode) => (
@@ -254,19 +275,48 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
                 format!("Kode pemulihan dipakai untuk akun {app} Anda"),
                 format!("Salah satu kode pemulihan Anda baru saja dipakai untuk masuk. Kode yang tersisa: {left}."),
             ),
+            Change::Reset { password, pages } => (
+                format!("Langkah kedua akun {app} Anda direset"),
+                format!(
+                    "Dukungan {app} menghapus aplikasi autentikator dan kode pemulihan Anda serta mengeluarkan akun \
+                     Anda dari semua perangkat. {}{} Anda bisa menambahkan langkah kedua lagi setelah masuk.",
+                    if password {
+                        "Jika akun Anda punya kata sandi, kata sandi itu tidak berlaku lagi: pilih \"Lupa kata sandi\" \
+                         untuk membuat yang baru."
+                    } else {
+                        "Kata sandi Anda tetap sama."
+                    },
+                    if pages {
+                        format!(
+                            " Kata sandi Anda untuk halaman masuk {} juga tidak berlaku lagi, dan semua aplikasi yang \
+                             Anda masuki lewat halaman itu telah mengeluarkan Anda.",
+                            tenant.workspace_name
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
+            ),
         },
     };
-    // Whoever added a device can keep the owner from setting a new password.
-    let theirs = matches!(change, Change::Added(kind) if kind != Kind::RecoveryCode);
-    let help = match (lang, theirs) {
-        (Lang::En, true) => {
+    let help = match (lang, change) {
+        // Whoever added a device can keep the owner from setting a new password.
+        (Lang::En, Change::Added(kind)) if kind != Kind::RecoveryCode => {
             "If you did not do this, somebody else can sign in to your account: contact the app's support now."
         }
-        (Lang::En, false) => "If you did not do this, change your password and contact the app's support now.",
-        (Lang::Id, true) => {
+        (Lang::Id, Change::Added(kind)) if kind != Kind::RecoveryCode => {
             "Jika bukan Anda, ada orang lain yang bisa masuk ke akun Anda: segera hubungi dukungan aplikasi tersebut."
         }
-        (Lang::Id, false) => "Jika bukan Anda, segera ganti kata sandi Anda dan hubungi dukungan aplikasi tersebut.",
+        (Lang::En, Change::Reset { .. }) => {
+            "If you did not ask for this, somebody may be trying to get into your account: contact the app's support \
+             now."
+        }
+        (Lang::Id, Change::Reset { .. }) => {
+            "Jika Anda tidak memintanya, mungkin ada orang yang mencoba masuk ke akun Anda: segera hubungi dukungan \
+             aplikasi tersebut."
+        }
+        (Lang::En, _) => "If you did not do this, change your password and contact the app's support now.",
+        (Lang::Id, _) => "Jika bukan Anda, segera ganti kata sandi Anda dan hubungi dukungan aplikasi tersebut.",
     };
     queue(state, tenant, to, subject, &[&body, help], "second_step");
 }

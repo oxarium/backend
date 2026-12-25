@@ -38,6 +38,7 @@ use crate::state::AppState;
 use crate::wsdb::{DbError, DbResult, epoch, first, statement};
 
 pub mod audit;
+mod factors;
 pub(crate) mod write;
 
 /// Every admin route and the methods it serves: [`routes`] builds the
@@ -45,11 +46,13 @@ pub(crate) mod write;
 pub const ROUTES: &[(&str, &[Method])] = &[
     ("/auth/v1/admin/users", &[Method::GET, Method::POST]),
     ("/auth/v1/admin/users/{id}", &[Method::GET, Method::PUT, Method::DELETE]),
+    ("/auth/v1/admin/users/{id}/factors", &[Method::GET]),
+    ("/auth/v1/admin/users/{id}/factors/{factor_id}", &[Method::DELETE]),
     ("/auth/v1/invite", &[Method::POST]),
     ("/auth/v1/admin/generate_link", &[Method::POST]),
     // The providers are the workspace's (docs/auth-parity.md section 5).
     ("/auth/v1/admin/custom-providers", &[Method::GET, Method::POST]),
-    // Factors, passkeys, OAuth clients, SSO and the audit come later.
+    // Passkeys, OAuth clients, SSO and the audit come later.
     ("/auth/v1/admin/{*rest}", &[Method::GET, Method::POST, Method::PUT, Method::DELETE]),
 ];
 
@@ -74,6 +77,8 @@ fn handlers(path: &str) -> MethodRouter<AppState> {
     match path {
         "/auth/v1/admin/users" => get(list_users).post(write::create_user),
         "/auth/v1/admin/users/{id}" => get(get_user_by_id).put(write::update_user).delete(write::delete_user),
+        "/auth/v1/admin/users/{id}/factors" => get(factors::list),
+        "/auth/v1/admin/users/{id}/factors/{factor_id}" => axum::routing::delete(factors::delete),
         "/auth/v1/invite" => axum::routing::post(write::invite_user),
         "/auth/v1/admin/generate_link" => axum::routing::post(write::generate_link),
         "/auth/v1/admin/custom-providers" => any(|| async { not_admin().into_response() }),
@@ -210,6 +215,16 @@ fn project_of(ctx: &Ctx) -> Result<Uuid, Error> {
     ctx.api.as_ref().map(|api| api.project.project_id).ok_or_else(invalid_api_key)
 }
 
+/// The account's id in the path.
+fn user_id(id: &str) -> Result<Uuid, Error> {
+    let refused = Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID");
+    Uuid::try_parse(id).map_err(|_| refused)
+}
+
+const fn no_user() -> Error {
+    Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found")
+}
+
 /// `GET /admin/users/{id}`: the account `id` of this project. Another
 /// project's account, a person's id and an unknown one are the same
 /// `404`, from the same one query.
@@ -220,12 +235,10 @@ async fn get_user_by_id(
     Path(id): Path<String>,
 ) -> Response {
     let result = async {
-        let project = project_of(&ctx)?;
-        let id = Uuid::try_parse(&id)
-            .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
+        let (project, id) = (project_of(&ctx)?, user_id(&id)?);
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         let found: Option<Account> = conn.row(&USER_BY_ID, params![project, id]).await?;
-        let found = found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))?;
+        let found = found.ok_or(no_user())?;
         audit::read(&state, &key, 1);
         Ok::<_, Error>(found)
     };

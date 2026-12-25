@@ -41,7 +41,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 // ------------------------------------------------------------------ refusals, in GoTrue's words
 
-const fn no_factor() -> Error {
+pub(super) const fn no_factor() -> Error {
     Error::new(StatusCode::NOT_FOUND, "mfa_factor_not_found", "Factor not found")
 }
 
@@ -70,7 +70,7 @@ const fn empty_code() -> Error {
 }
 
 /// The id in the path.
-fn factor_id(id: &str) -> Result<Uuid, Error> {
+pub(super) fn factor_id(id: &str) -> Result<Uuid, Error> {
     let refused = Error::new(StatusCode::NOT_FOUND, "validation_failed", "factor_id must be an UUID");
     Uuid::try_parse(id).map_err(|_| refused)
 }

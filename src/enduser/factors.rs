@@ -6,7 +6,8 @@
 //! requests with the same code one is the first, and no burst of guesses gets past the limit.
 
 use std::borrow::Cow;
-use std::net::IpAddr;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::LazyLock;
 
 use data_encoding::HEXLOWER;
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::ended::{Ended, ended_row, held_sql};
+use super::ended::{Ended, ended_row, held_sql, sessions_sql};
 use super::limits::{
     self, ADDRESS_FAILURES, CODE_ATTEMPTS, FAILURE_WINDOW_MIN, STEP_FAILURES, STEP_FAILURES_DAY, USER_FAILURES,
 };
@@ -135,6 +136,11 @@ pub struct Ask {
 }
 
 impl Ask {
+    /// An admin asks, who has no session here and types no code.
+    pub fn of_an_admin(owner: Owner) -> Self {
+        Self { owner, session: None, preview: None, address: Ipv4Addr::UNSPECIFIED.into(), challenge: None }
+    }
+
     /// The kind of environment whose tokens the call is about.
     fn env(&self) -> &'static str {
         let kind = if self.preview.is_some() { EnvironmentKind::Preview } else { EnvironmentKind::Production };
@@ -207,6 +213,12 @@ pub enum Change {
     CodeUsed {
         left: usize,
     },
+    /// An admin took all of it away, and with `password` that too; for an account with `pages` also the password of the
+    /// workspace's pages and the sessions there.
+    Reset {
+        password: bool,
+        pages: bool,
+    },
 }
 
 impl Change {
@@ -217,6 +229,7 @@ impl Change {
             Self::Removed { .. } => 2,
             Self::NewCodes => 3,
             Self::CodeUsed { .. } => 4,
+            Self::Reset { .. } => 5,
         }
     }
 }
@@ -278,6 +291,10 @@ pub struct Look {
     /// Where they hear of changes.
     pub email: Option<String>,
     pub anonymous: bool,
+    /// To an admin of an account: its user has a password of the workspace's pages, and no second step there that would
+    /// ask for more.
+    #[serde(default)]
+    pub pages_password: bool,
     /// None when it has ended.
     pub session: Option<Asking>,
     /// Oldest first.
@@ -337,6 +354,13 @@ impl Look {
         self.codes.len()
     }
 
+    /// The kinds of `factors`, each once: what the audit log says of them.
+    pub fn kinds(&self, factors: &[Uuid]) -> Vec<&'static str> {
+        let named =
+            self.factors.iter().filter(|factor| factors.contains(&factor.id)).map(|factor| factor.kind.as_str());
+        named.collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     /// What goes when `factor` does: with the last other one the recovery codes too, which are never the only way.
     pub fn go_with(&self, factor: Uuid) -> Vec<Uuid> {
         let stays = |f: &&Factor| f.id != factor && f.verified && f.kind != Kind::RecoveryCode;
@@ -344,6 +368,21 @@ impl Look {
         let codes = self.recovery().filter(|codes| last && codes.id != factor);
         std::iter::once(factor).chain(codes.map(|codes| codes.id)).collect()
     }
+}
+
+/// SQL: the factors `f` that are verified and `own` (SQL of a boolean), the oldest first, as the console shows them
+/// (openapi `EndUserFactor`), each with the fields `more` too. Never a secret or a code.
+pub(crate) fn listed_sql(own: &str, more: &str) -> String {
+    format!(
+        "coalesce((SELECT jsonb_agg(jsonb_build_object( \
+                                      'id', f.id, 'kind', f.kind, 'name', nullif(f.name, ''), 'set_by', f.set_by, \
+                                      'created_at', f.created_at, 'last_used_at', f.last_used_at, \
+                                      'codes_left', CASE WHEN f.kind = 'recovery_code' THEN \
+                                         (SELECT count(*) FROM auth_private.recovery_codes r \
+                                           WHERE r.factor_id = f.id AND r.used_at IS NULL) END, \
+                                      'before_proof', f.before_proof{more}) ORDER BY f.created_at, f.id) \
+                     FROM auth_private.factors f WHERE f.verified_at IS NOT NULL AND {own}), '[]'::jsonb)"
+    )
 }
 
 crate::columns! {
@@ -435,7 +474,11 @@ fn look_sql(person: bool) -> String {
             ),
             "f.user_id = u.id AND f.project_id = $1",
             format!("{PERSON_STATUS} = 'banned' OR NOT ({})", may_act(Some("$2"))),
-            "'email', coalesce(c.email, u.email), 'anonymous', c.is_anonymous",
+            "'email', coalesce(c.email, u.email), 'anonymous', c.is_anonymous, \
+             'pages_password', $3::uuid IS NULL \
+                AND EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = u.id) \
+                AND NOT EXISTS (SELECT 1 FROM auth_private.factors p \
+                                 WHERE p.user_id = u.id AND p.project_id IS NULL AND p.verified_at IS NOT NULL)",
             "SELECT f.kind, t.step_at AS at \
                FROM auth_private.refresh_tokens t JOIN auth_private.factors f ON f.id = t.step_factor \
               WHERE t.session_id = s.id AND t.project_id = $1 AND t.env = $4::text \
@@ -702,8 +745,8 @@ static LOCKOUT_NOTICE: LazyLock<String> = LazyLock::new(|| {
 #[derive(Debug, Default)]
 pub struct Writes {
     parts: Vec<Part>,
-    /// Which of them says what sessions it ended.
-    ended: Option<usize>,
+    /// Which of them say what sessions they ended.
+    ended: Vec<usize>,
     /// What the owner hears of, at which address, and which of them takes one of the day's mails for it.
     notice: Option<(usize, String, Change)>,
 }
@@ -728,24 +771,35 @@ impl Writes {
     pub async fn commit(mut self, conn: &mut Conn) -> DbResult<Written> {
         self.add("COMMIT", Vec::new());
         let results = run(conn, &self.parts).await?;
-        let ended = self.ended.map_or(Ok(Ended::default()), |at| Ended::of(results.get(at)))?;
+        let mut ended = Ended::default();
+        for at in self.ended {
+            ended.add(Ended::of(results.get(at))?);
+        }
         let claimed = |at: usize| results.get(at).is_some_and(|claim| affected(claim) == 1);
         let notice = self.notice.filter(|(at, ..)| claimed(*at)).map(|(_, to, change)| (to, change));
         Ok(Written { results, ended, notice })
     }
 
-    /// The owner, whose [`look`] this is, hears of `change`, and the events of an account tell of a factor that came or
-    /// went.
+    /// The owner, whose [`look`] this is, hears of what they changed themselves, and the events of an account tell of a
+    /// factor that came or went.
     fn tell(&mut self, owner: Owner, look: &Look, change: Change) {
-        let event = match change {
-            Change::Added(kind) => Some(("way_added", kind)),
-            Change::Removed { kind, .. } => Some(("way_removed", kind)),
-            Change::NewCodes | Change::CodeUsed { .. } => None,
-        };
-        if let (Some(project), Some((event, kind))) = (owner.ids().0, event) {
-            let account = "SELECT $1::uuid AS project_id, $2::uuid AS user_id";
-            self.add(add_event("", account, event, "user", Some(kind.as_str())), params![project, look.user]);
+        match change {
+            Change::Added(kind) => self.event(owner, look, "way_added", kind, "user"),
+            Change::Removed { kind, .. } => self.event(owner, look, "way_removed", kind, "user"),
+            Change::NewCodes | Change::CodeUsed { .. } | Change::Reset { .. } => {}
         }
+        self.mail(owner, look, change);
+    }
+
+    /// Writes into the events of an account, not of a person: every project of theirs would read it.
+    fn event(&mut self, owner: Owner, look: &Look, event: &'static str, kind: Kind, by: &'static str) {
+        let Some(project) = owner.ids().0 else { return };
+        let account = "SELECT $1::uuid AS project_id, $2::uuid AS user_id";
+        self.add(add_event("", account, event, by, Some(kind.as_str())), params![project, look.user]);
+    }
+
+    /// The owner hears of `change` by mail, if they have an address and not too many of these today.
+    pub fn mail(&mut self, owner: Owner, look: &Look, change: Change) {
         let Some(to) = &look.email else { return };
         let key = format!("{}{:02x}", owner.key(false), change.mail());
         let claim = self.add(
@@ -765,9 +819,19 @@ impl Writes {
     /// refresh that has begun is waited for first ([`held_sql`]).
     fn end(&mut self, weak: &'static str, user: Uuid, project: Uuid, session: Option<Uuid>) {
         self.add(CHAINS_HELD.as_str(), params![user, project]);
-        self.ended = Some(self.add(weak, params![user, project, session]));
+        self.ends(weak, params![user, project, session]);
+    }
+
+    /// Adds a statement that ends sessions and says which ([`Ended::of`]).
+    fn ends(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) {
+        let at = self.add(sql, params);
+        self.ended.push(at);
     }
 }
+
+/// The changes of address of the account of user `$1` in project `$2` that wait for a click in a mail.
+const ADDRESS_CHANGES_END: &str = "DELETE FROM auth_private.challenges \
+    WHERE user_id = $1 AND project_id = $2 AND kind IN ('email_change_current', 'email_change_new')";
 
 static CHAINS_HELD: LazyLock<String> = LazyLock::new(|| held_sql("user_id = $1 AND project_id = $2"));
 
@@ -821,11 +885,7 @@ pub fn passed(ask: &Ask, look: &Look, proof: &Proof) -> Writes {
     if let Some(project) = project {
         if !look.guarded() {
             // Asked for without a second step, and it would move the address past the one there is now.
-            writes.add(
-                "DELETE FROM auth_private.challenges \
-                  WHERE user_id = $1 AND project_id = $2 AND kind IN ('email_change_current', 'email_change_new')",
-                params![look.user, project],
-            );
+            writes.add(ADDRESS_CHANGES_END, params![look.user, project]);
         }
         writes.end(&UNPASSED_ENDS, look.user, project, ask.session);
     }
@@ -929,6 +989,9 @@ static UNPASSED_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|t| form
 /// What never passed any step.
 static STEPLESS_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|t| format!("{t}.step_factor IS NULL")));
 
+/// Everything.
+static ALL_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|_| "true".to_owned()));
+
 /// Removes `factor`, and with the last one the recovery codes ([`Look::go_with`]). Whoever waits at the question for a
 /// code must not gain from that: then every session of the account that never passed a step ends, except the one that
 /// asks.
@@ -945,6 +1008,86 @@ pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
     }
     writes
 }
+
+/// Takes `gone` away for an admin (`by`: `key` or `admin`) from the `owner` whose [`look`] this is. With one that was
+/// verified every session of theirs ends and a change of address that waits goes: nobody proves to an admin which of
+/// them are the owner's. Without a verified one left, the wrong codes that were counted were for secrets that are
+/// gone. The caller adds the mail.
+pub fn take_away(writes: &mut Writes, owner: Owner, look: &Look, gone: &[Uuid], by: &'static str) {
+    writes.add("DELETE FROM auth_private.factors WHERE id = ANY($1::uuid[])", params![array(gone)]);
+    let verified = look.factors.iter().filter(|factor| factor.verified);
+    let (went, stay): (Vec<&Factor>, Vec<&Factor>) = verified.partition(|factor| gone.contains(&factor.id));
+    if went.is_empty() {
+        return;
+    }
+    for factor in went {
+        writes.event(owner, look, "way_removed", factor.kind, by);
+    }
+    if stay.is_empty() {
+        let (sql, params) = forgive(owner);
+        writes.add(sql, params);
+    }
+    match owner.ids().0 {
+        Some(project) => {
+            writes.add(ADDRESS_CHANGES_END, params![look.user, project]);
+            writes.end(&ALL_ENDS, look.user, project, None);
+        }
+        // On the pages a change of address needs the session that asked for it.
+        None => writes.ends(sessions_sql("user_id = $1"), params![look.user]),
+    }
+}
+
+/// Takes the whole second step of `owner` away in the console, and unless `keep_password` their password too, which
+/// they set again by mail: whoever knows it and talks the support into this is not in with it alone. That holds for the
+/// password of the workspace's pages as well, and for the sessions there: with either somebody enters this project. A
+/// second step that the person set there guards both, and then they stay ([`Look::pages_password`]).
+pub fn reset(owner: Owner, look: &Look, keep_password: bool) -> Writes {
+    let mut writes = Writes::default();
+    let all: Vec<Uuid> = look.factors.iter().map(|factor| factor.id).collect();
+    take_away(&mut writes, owner, look, &all, "admin");
+    let password = !keep_password;
+    let pages = password && look.pages_password;
+    let project = owner.ids().0;
+    if pages || (password && project.is_none()) {
+        writes.add(PERSON_PASSWORD_ENDS.as_str(), params![look.user]);
+    }
+    if pages {
+        writes.ends(sessions_sql("user_id = $1 AND project_id IS NULL"), params![look.user]);
+    }
+    if let Some(project) = project.filter(|_| password) {
+        // After the person's: that one tells the accounts that have none of their own.
+        writes.add(ACCOUNT_PASSWORD_ENDS.as_str(), params![look.user, project]);
+    }
+    writes.mail(owner, look, Change::Reset { password, pages });
+    writes
+}
+
+/// The own password of the account of user `$1` in project `$2`.
+static ACCOUNT_PASSWORD_ENDS: LazyLock<String> = LazyLock::new(|| {
+    add_event(
+        "own AS (DELETE FROM auth_private.project_passwords \
+                  WHERE user_id = $1 AND project_id = $2 RETURNING project_id, user_id), ",
+        "SELECT project_id, user_id FROM own",
+        "password_ended",
+        "admin",
+        None,
+    )
+});
+
+/// The password of the person `$1`: every account of theirs without one of its own had this one.
+static PERSON_PASSWORD_ENDS: LazyLock<String> = LazyLock::new(|| {
+    add_event(
+        "own AS (DELETE FROM auth_private.passwords WHERE user_id = $1 RETURNING user_id), \
+         way AS (DELETE FROM auth.identities \
+                  WHERE user_id = $1 AND provider = 'password' AND project_id IS NULL), ",
+        "SELECT c.project_id, c.user_id FROM auth.consents c JOIN own ON own.user_id = c.user_id \
+          WHERE NOT EXISTS (SELECT 1 FROM auth_private.project_passwords pp \
+                             WHERE pp.project_id = c.project_id AND pp.user_id = c.user_id)",
+        "password_ended",
+        "admin",
+        None,
+    )
+});
 
 /// `items` as the text of a Postgres array; none of them has a character that would need quotes.
 fn array(items: &[impl ToString]) -> String {
@@ -1161,6 +1304,7 @@ mod tests {
             banned: false,
             email: None,
             anonymous: false,
+            pages_password: false,
             session: None,
             factors,
             codes: Vec::new(),

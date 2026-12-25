@@ -176,6 +176,35 @@ async fn sign_in_refresh_and_get_user_stay_within_their_round_trips() {
     stack.teardown().await;
 }
 
+/// The reset of a second step in the console, with everything that it can end: the account is held and read, then one
+/// write.
+#[tokio::test]
+async fn a_reset_of_the_second_step_stays_within_its_round_trips() {
+    let (stack, key, email) = site(&[]).await;
+    let state = stack.app.state.clone();
+    let project = "SELECT id FROM projects WHERE ref = $1";
+    let project: Uuid = sqlx::query_scalar(project).bind(&key).fetch_one(&stack.app.owner_db).await.unwrap();
+    let mut admin = stack.admin().await;
+    let mut reset = NONE_YET;
+    for _ in 0..3 {
+        let (status, first) = sign_in(&state, "203.0.113.7:40000", &key, &email, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let guarded = "INSERT INTO auth_private.factors (id, user_id, project_id, kind, verified_at, key_id, sealed) \
+                       SELECT uuidv7(), user_id, project_id, 'totp', now(), 'k', '\\x00' FROM auth.consents; \
+                       CREATE TEMP TABLE kept AS SELECT * FROM auth_private.passwords";
+        sqlx::raw_sql(guarded).execute(&mut admin).await.unwrap();
+        let account = claims_of(first["access_token"].as_str().unwrap())["sub"].as_str().unwrap().to_owned();
+        let path = format!("/v1/projects/{project}/users/{account}/second-step/reset");
+        let before = state.wsdb.counts();
+        stack.app.post(&path, &stack.owner.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+        reset = fewest(reset, before, state.wsdb.counts());
+        let again = "INSERT INTO auth_private.passwords SELECT * FROM kept; DROP TABLE kept";
+        sqlx::raw_sql(again).execute(&mut admin).await.unwrap();
+    }
+    assert_eq!(reset, (2, 1), "reset of the second step (round trips, commits)");
+    stack.teardown().await;
+}
+
 /// One call of an app that uses the hosted sign-in: a form, or without one a read.
 async fn app_call(state: &AppState, address: &str, authorization: &str, asked: &[(&str, &str)]) -> (StatusCode, Value) {
     let method = if asked.is_empty() { Method::GET } else { Method::POST };

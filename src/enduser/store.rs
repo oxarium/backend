@@ -2635,7 +2635,9 @@ pub async fn sync_project_roles(
 /// nothing else (auth.md "Sign-up"): an account without a person or an
 /// address of its own (a holder), never confirmed, not anonymous, without
 /// a ban, a session, a password, an identity or another project, whose
-/// sign-ups all ended, made over seven days ago. Its project is told
+/// sign-ups all ended, made over seven days ago and never signed in to (a
+/// project that confirms no address has such accounts, and an admin can
+/// take their password and sessions away). Its project is told
 /// `user.deleted`, as it was told `user.created`. Its challenges go when
 /// they expire, with the password and metadata they hold. Before the
 /// challenges' own purge, so it sees their end.
@@ -2644,6 +2646,7 @@ fn waited_out_sql() -> String {
         "WITH gone AS (SELECT u.id FROM auth.users u JOIN auth.consents c ON c.user_id = u.id \
                         WHERE u.email IS NULL AND c.email_confirmed_at IS NULL AND NOT c.is_anonymous \
                           AND c.banned_until IS NULL AND c.granted_at < now() - interval '7 days' \
+                          AND c.last_seen_at <= c.granted_at \
                           AND NOT EXISTS (SELECT 1 FROM auth_private.challenges ch \
                                            WHERE ch.user_id = u.id AND ch.kind = 'signup' AND ch.expires_at > now()) \
                           AND NOT EXISTS (SELECT 1 FROM auth_private.sessions s WHERE s.user_id = u.id) \

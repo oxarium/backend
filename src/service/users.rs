@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::enduser::attributes::{self, Writer};
+use crate::enduser::factors::{self, Ask, Change, Outcome, Owner, Verdict};
+use crate::enduser::pages::Lang;
 use crate::enduser::users::{self, Filter};
-use crate::enduser::{connect_api, relay};
+use crate::enduser::{connect_api, notices, relay, tenant};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
@@ -44,6 +46,12 @@ pub struct DetailQuery {
 #[derive(Debug, Default, Deserialize)]
 pub struct BanRequest {
     pub reason: Option<String>,
+}
+
+/// The body of a reset of the second step, an account's or a person's.
+#[derive(Debug, Default, Deserialize)]
+pub struct ResetRequest {
+    pub keep_password: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -236,6 +244,69 @@ pub async fn revoke_sessions(state: &AppState, caller: &Caller, workspace_id: Uu
     drop(conn);
     ended.tell(state, workspace_id).await;
     audit(state, caller, workspace_id, "user.sessions_revoked", user_id, json!({})).await
+}
+
+/// What a reset did ([`end_second_step`]).
+pub(crate) struct Reset {
+    /// Of the audit event.
+    pub meta: Value,
+    /// Who hears of it, and what.
+    pub notice: Option<(String, Change)>,
+    /// The person whose password of the workspace's pages went with their account's second step.
+    pub person: Option<Uuid>,
+}
+
+/// Takes the second step of `owner` away ([`factors::reset`]): `404` without such an owner, `409` when they have none.
+/// The caller has checked who may, writes the audit log and sends the mail.
+pub(crate) async fn end_second_step(
+    state: &AppState,
+    workspace_id: Uuid,
+    owner: Owner,
+    req: &ResetRequest,
+) -> AppResult<Reset> {
+    let keep_password = req.keep_password.unwrap_or(false);
+    let mut conn = open(state, workspace_id).await?;
+    let outcome = factors::settle(&mut conn, &Ask::of_an_admin(owner), |look| {
+        if !look.guarded() {
+            return Err(AppError::conflict(ErrorCode::Conflict, "There is no second step to reset."));
+        }
+        let all: Vec<Uuid> = look.factors.iter().map(|factor| factor.id).collect();
+        let meta = json!({ "kinds": look.kinds(&all), "keep_password": keep_password });
+        let person = (look.pages_password && !keep_password).then_some(look.user);
+        Ok(Verdict::Write((meta, person), factors::reset(owner, look, keep_password)))
+    })
+    .await?;
+    drop(conn);
+    match outcome {
+        Outcome::Written((meta, person), written) => {
+            written.ended.tell(state, workspace_id).await;
+            Ok(Reset { meta, notice: written.notice, person })
+        }
+        Outcome::Refused(refused) => Err(refused),
+        Outcome::Wrong(..) | Outcome::Gone => Err(AppError::not_found()),
+    }
+}
+
+/// `POST /v1/workspaces/{id}/users/{user_id}/second-step/reset`
+/// `{ keep_password }`: the second step that the person set on the sign-in
+/// pages. An account's own is reset in its project.
+pub async fn reset_second_step(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    user_id: Uuid,
+    req: ResetRequest,
+) -> AppResult<()> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::EndUserErase)?;
+    let workspace = repo::workspaces::get(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    let Reset { meta, notice, .. } = end_second_step(state, workspace_id, Owner::Person(user_id), &req).await?;
+    let tenant = tenant(state, &workspace.slug).await?;
+    if let (Some(tenant), Some((to, change))) = (tenant, notice) {
+        // Nobody knows the person's language here: English, as for every mail that the console causes.
+        notices::second_step(state, &tenant, Lang::En, &to, &tenant.workspace_name, change);
+    }
+    audit(state, caller, workspace_id, "user.second_step_reset", user_id, meta).await
 }
 
 /// `DELETE /v1/workspaces/{id}/users/{user_id}` `{ confirm_email }`: erases

@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
+use crate::enduser::factors::listed_sql;
 use crate::enduser::store::PERSON_STATUS;
 use crate::enduser::users::{ACCOUNT_ID, consented, like_prefix};
 use crate::params;
@@ -104,6 +105,7 @@ fn detail_object(project: &str) -> String {
     format!(
         "{account} || jsonb_build_object( \
            'ways_in', (SELECT coalesce(jsonb_agg(w), '[]'::jsonb) FROM {ways} w), \
+           'factors', {factors}, \
            'sessions', coalesce((SELECT jsonb_agg(jsonb_build_object('id', s.id, 'user_agent', s.user_agent, \
                                                     'created_at', s.created_at, 'last_active_at', s.last_seen_at) \
                                   ORDER BY s.last_seen_at DESC) \
@@ -125,11 +127,21 @@ fn detail_object(project: &str) -> String {
            'person', CASE WHEN u.email IS NOT NULL \
                           THEN jsonb_build_object('id', u.id, \
                                                   'accounts', (SELECT count(*) FROM auth.consents pc \
-                                                                WHERE pc.user_id = u.id)) END)",
+                                                                WHERE pc.user_id = u.id), \
+                                                  'second_step', EXISTS ( \
+                                                      SELECT 1 FROM auth_private.factors pf \
+                                                       WHERE pf.user_id = u.id AND pf.project_id IS NULL \
+                                                         AND pf.verified_at IS NOT NULL)) END)",
         account = account_object(project),
         ways = ways_in(project),
+        factors = factors_of(project),
         attributes = crate::enduser::users::attributes_sql("c.user_id", project),
     )
+}
+
+/// The second step of the account `c` in `project`, never the person's.
+fn factors_of(project: &str) -> String {
+    listed_sql(&format!("f.user_id = c.user_id AND f.project_id = {project}"), "")
 }
 
 /// Names the browser and the system of each session of a detail and drops
@@ -198,10 +210,11 @@ pub async fn address_of(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Op
 
 /// Everything stored about the account `id` in `project` (UU PDP): what
 /// its page shows, with its consent, its own password's date, its own
-/// identities, every session of this project with its address and agent,
-/// and every event of this project. Nothing of another project and
-/// nothing of the person's alone (their password, their identities,
-/// their other accounts). Never a hash, code or token. One round trip.
+/// identities, its second step, every session of this project with its
+/// address and agent, and every event of this project. Nothing of another
+/// project and nothing of the person's alone (their password, their
+/// identities, their second step, their other accounts). Never a hash,
+/// secret, code or token. One round trip.
 pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Value>> {
     let sql = format!(
         "SELECT jsonb_build_object( \
@@ -218,6 +231,7 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
                                                       'last_sign_in_at', i.last_sign_in_at) ORDER BY i.created_at) \
                                      FROM auth.identities i \
                                     WHERE i.user_id = c.user_id AND i.project_id = $1), '[]'::jsonb), \
+           'factors', {factors}, \
            'sessions', coalesce((SELECT jsonb_agg(jsonb_build_object('id', s.id, 'created_at', s.created_at, \
                                                     'last_active_at', s.last_seen_at, 'expires_at', s.expires_at, \
                                                     'ip', s.ip, 'user_agent', s.user_agent, 'methods', s.amr) \
@@ -238,6 +252,7 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
            FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {live}",
         account = account_object("$1::uuid"),
+        factors = factors_of("$1::uuid"),
         attributes = crate::enduser::users::attributes_sql("c.user_id", "$1::uuid"),
         live = live(),
     );
