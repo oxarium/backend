@@ -26,9 +26,8 @@ jobs:
     timeout-minutes: 75
     env:
       BEFORE: ${{ inputs.before }}
-      # As the control plane starts the service (src/service/data_workload.rs).
-      MIMALLOC_PURGE_DELAY: "0"
-      ROUNDS: ${{ inputs.rounds || '3' }}
+      ROUNDS: ${{ inputs.rounds || '10' }}
+      SETS: reads
     services:
       postgres:
         image: postgres:18
@@ -69,9 +68,12 @@ jobs:
           set -euo pipefail
           nproc; grep -m1 'model name' /proc/cpuinfo
           POOL=$((2 * $(nproc)))
-          "$RUNNER_TEMP/after" 127.0.0.1:5432 authenticator 127.0.0.1:8080 "$POOL" bench &
+          # Each build runs with the allocator's settings of its own image.
+          settings() { sed -n 's/^ENV \(MIMALLOC_.*\)$/\1/p' "$1/data/Dockerfile"; }
+          echo "after: $(settings .); before: $(settings "$RUNNER_TEMP/src")"
+          env $(settings .) "$RUNNER_TEMP/after" 127.0.0.1:5432 authenticator 127.0.0.1:8080 "$POOL" bench &
           AFTER=$!
-          "$RUNNER_TEMP/before" 127.0.0.1:5432 authenticator 127.0.0.1:8081 "$POOL" bench &
+          env $(settings "$RUNNER_TEMP/src") "$RUNNER_TEMP/before" 127.0.0.1:5432 authenticator 127.0.0.1:8081 "$POOL" bench &
           BEFORE_PID=$!
           for i in $(seq 1 50); do
             curl -fs -o /dev/null http://127.0.0.1:8080/healthz && curl -fs -o /dev/null http://127.0.0.1:8081/healthz && break

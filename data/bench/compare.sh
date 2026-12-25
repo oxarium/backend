@@ -66,16 +66,20 @@ backends() { # server
 
 run() { # server url pid query-name query connections [write kind]
   local name=$1 base=$2 pid=$3 q_name=$4 q=$5 c=$6 kind=${7:-} extra=() first=0
+  local threads=4; if [ "$c" -lt 4 ]; then threads=1; fi
   if [ "$name" != postgrest ]; then extra=(-H "Host: bench.local" -H "apikey: bench"); fi
   if [ -n "$kind" ]; then extra+=(-s "$HERE/write.lua"); else extra+=(-s "$HERE/latency.lua"); fi
+  # Inserts start with an empty table and no checkpoint due: one that falls into a run holds every
+  # commit back for up to a second or two on a runner's disk, whichever server it meets.
+  if [[ "$kind" = insert* ]]; then psql -q "$PGURI" -c "TRUNCATE bench.notes" -c "CHECKPOINT"; fi
   # Warm: the schema cache, the prepared statements, the pool.
   if [ "$kind" = delete ]; then take_keys; first=$FIRST_KEY; fi
-  KIND=$kind BASE=$first THREADS=4 wrk -t4 -c"$c" -d2s "${extra[@]}" "$base/$q" > /dev/null
+  KIND=$kind BASE=$first THREADS=$threads wrk -t$threads -c"$c" -d2s "${extra[@]}" "$base/$q" > /dev/null
   local cpu0 pg0 cpu1 pg1 out
   if [ "$kind" = delete ]; then take_keys; first=$FIRST_KEY; fi
   local b0 b1; b0=$(backends "$name")
   cpu0=$(cpu_of "$pid"); pg0=$(pg_cpu)
-  out=$(KIND=$kind BASE=$first THREADS=4 wrk -t4 -c"$c" -d"${SECONDS_PER_RUN}s" --latency "${extra[@]}" "$base/$q")
+  out=$(KIND=$kind BASE=$first THREADS=$threads wrk -t$threads -c"$c" -d"${SECONDS_PER_RUN}s" --latency "${extra[@]}" "$base/$q")
   cpu1=$(cpu_of "$pid"); pg1=$(pg_cpu)
   b1=$(backends "$name")
   local n rps p50 p99 bad
@@ -109,8 +113,8 @@ both() { # round name path connections [kind]
 }
 for round in $(seq 1 "$ROUNDS"); do
   if [[ " $SETS " == *" reads "* ]]; then
-    for q_name in one page embed; do
-      for c in 10 60 600; do both "$round" "$q_name" "${QUERIES[$q_name]}" "$c"; done
+    for q_name in one; do
+      for c in 1 10 60; do both "$round" "$q_name" "${QUERIES[$q_name]}" "$c"; done
     done
   fi
   if [[ " $SETS " == *" writes "* ]]; then
