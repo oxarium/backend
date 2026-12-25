@@ -68,6 +68,8 @@ pub struct Called {
     pub shape: Shape,
     /// `VOLATILE`: it may write.
     pub volatile: bool,
+    /// The function's own `statement_timeout` ([`Function::timeout_ms`]).
+    pub timeout_ms: Option<u64>,
 }
 
 /// The arguments of a JSON body, and how many objects of them there are ([`body::arguments`]).
@@ -184,7 +186,7 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
     } else {
         format!("WITH q AS MATERIALIZED ({sql}) {guard}SELECT q.total, q.j FROM q")
     };
-    Ok(Called { plan: finished(sql, w.params, limits)?, shape, volatile: f.volatile })
+    Ok(Called { plan: finished(sql, w.params, limits)?, shape, volatile: f.volatile, timeout_ms: f.timeout_ms })
 }
 
 /// The most arguments that a message names: no function of Postgres has more.
@@ -314,6 +316,7 @@ mod tests {
             volatile: false,
             set,
             returns,
+            timeout_ms: None,
         };
         s.add_function(f("add", &[("a", oid::INT4), ("b", oid::INT4)], 1, false, Returns::Scalar { type_oid: 23 }));
         s.add_function(f("authors_named", &[("q", oid::TEXT)], 0, true, Returns::Rows { relation: authors }));
@@ -430,6 +433,7 @@ mod tests {
             volatile: true,
             set: true,
             returns: Returns::Rows { relation },
+            timeout_ms: Some(20_000),
         });
         let query = parse_query("select=id&limit=2", &Limits::default()).unwrap();
         let mut call = Call {
@@ -451,6 +455,7 @@ mod tests {
             assert_eq!(sql.matches("\"add_authors\"()").count(), 1, "{sql}");
             assert_eq!(sql.matches(" FROM s t1 ").count(), 2, "{sql}");
         }
+        assert_eq!(plan_call(&s, &call, &PlanLimits::default()).unwrap().timeout_ms, Some(20_000), "its own limit");
     }
 
     #[test]

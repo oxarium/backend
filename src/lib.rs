@@ -40,6 +40,7 @@ pub mod pool;
 pub mod principal;
 pub mod qr;
 pub mod ratelimit;
+pub mod reach;
 pub mod repo;
 pub mod server;
 pub mod service;

@@ -39,10 +39,7 @@ use crate::snapshot::{Routes, Served};
 use crate::token::{Caller, Presented, Refused, resolve};
 use crate::wire::{ServerError, data_row};
 
-/// Statement timeouts by default (`docs/data-api.md` "Limits").
-pub const ANON_TIMEOUT_MS: u64 = 3000;
-pub const USER_TIMEOUT_MS: u64 = 8000;
-/// The longest a statement may run, whatever a role sets for itself.
+/// The longest a statement may run, whatever a project sets or a function sets for itself.
 pub const DEADLINE_MS: u64 = 60_000;
 /// The external cancel comes this long after the statement timeout (Postgres ends it first).
 const CANCEL_AFTER: Duration = Duration::from_millis(250);
@@ -237,6 +234,8 @@ struct Planned {
     offset: u64,
     /// What may write looks at it in its statement.
     expected: Expected,
+    /// The called function's own `statement_timeout`.
+    own_timeout: Option<u64>,
 }
 
 /// The settings of a request that are made from it.
@@ -565,10 +564,11 @@ impl<C: Connect> Service<C> {
             kept.head_charge = room.charge(kept.head, kept.head).await.ok_or_else(busy)?;
         }
         let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
-        let (schema_cache, own_timeout, default_timeout) = match role {
-            Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),
-            Role::Authenticated => (&cache.authenticated, cache.timeouts.authenticated, USER_TIMEOUT_MS),
-            Role::Service => (&cache.service_role, cache.timeouts.service_role, USER_TIMEOUT_MS),
+        let timeouts = &served.db.settings.timeouts_ms;
+        let (schema_cache, callers_timeout) = match role {
+            Role::Anon => (&cache.anon, timeouts.anon),
+            Role::Authenticated => (&cache.authenticated, timeouts.authenticated),
+            Role::Service => (&cache.service_role, timeouts.service_role),
         };
 
         // The body last, and only for a request that will be planned: host, path, method, media
@@ -642,7 +642,8 @@ impl<C: Connect> Service<C> {
         } else {
             None
         };
-        let Planned { plan, write, shape, offset, expected } = self.planned(&asked, schema_cache, body.as_ref())?;
+        let planned = self.planned(&asked, schema_cache, body.as_ref())?;
+        let Planned { plan, write, shape, offset, expected, own_timeout } = planned;
         let role_name = caller.role();
         let (claims, sub) = match caller {
             Caller::User { claims } => (claims.json, claims.sub.unwrap_or_default()),
@@ -666,7 +667,7 @@ impl<C: Connect> Service<C> {
         let charge = recharged(&mut room, body_charge, body_held, weight).await.ok_or_else(busy)?;
         drop(turn);
 
-        let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
+        let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, callers_timeout, DEADLINE_MS);
         let started = Instant::now();
         let left = room.left();
         let (queue, deadline) = (started + left, started + Duration::from_millis(timeout_ms) + CANCEL_AFTER);
@@ -881,12 +882,13 @@ impl<C: Connect> Service<C> {
                 offset: offset(),
                 // One value or one row by its type is always one.
                 expected: if called.shape == Shape::Many { expected } else { Expected::default() },
+                own_timeout: called.timeout_ms,
             });
         }
         if !writes {
             let read = Read { schema, relation, query: &query, count, role };
             let plan = plan_read(schema_cache, &read, &limits).map_err(refused)?;
-            return Ok(Planned { plan, write: false, shape: None, offset: offset(), expected });
+            return Ok(Planned { plan, write: false, shape: None, offset: offset(), expected, own_timeout: None });
         }
         let nothing = Bytes::new();
         let read = |array| crate::plan::read_body(body.unwrap_or(&nothing), query.columns.as_deref(), array);
@@ -904,7 +906,7 @@ impl<C: Connect> Service<C> {
         let query = &query;
         let spec = Write { schema, relation, query, role, kind, representation, missing_default, count, expected };
         let plan = plan_write(schema_cache, &spec, &limits).map_err(refused)?;
-        Ok(Planned { plan, write: true, shape: None, offset: 0, expected })
+        Ok(Planned { plan, write: true, shape: None, offset: 0, expected, own_timeout: None })
     }
 
     /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
@@ -1427,7 +1429,7 @@ mod tests {
         Connect, Loaded, Login, Media, Role, Service, apply_range, error_status, host_of, media, range_header,
         relation_of, request_cookies, request_headers, rows_body, search_path,
     };
-    use crate::cache::{Cache, SCHEMA_TOO_LARGE, Timeouts};
+    use crate::cache::{Cache, SCHEMA_TOO_LARGE};
     use crate::conn::{Conn, ConnError};
     use crate::pool::Dial;
     use crate::revocations::Revocations;
@@ -1495,13 +1497,8 @@ mod tests {
         let service = Service::new(gone.clone(), Arc::new(RwLock::new(Revocations::new())));
         let (db, schemas) = (service.db("gone", None), ["public".to_owned()]);
         let none = Arc::new(Schema::new());
-        let old = Arc::new(Cache {
-            version: None,
-            anon: none.clone(),
-            authenticated: none.clone(),
-            service_role: none,
-            timeouts: Timeouts::default(),
-        });
+        let old =
+            Arc::new(Cache { version: None, anon: none.clone(), authenticated: none.clone(), service_role: none });
         *db.cache.write().unwrap() = Some(Loaded { cache: old, schemas: schemas.to_vec(), mark: 0 });
         assert!(service.cache(&db, "gone", &schemas).await.is_ok());
 

@@ -267,12 +267,12 @@ async fn http_router_report(
 async fn data_projects(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
-    DataCaller(_, _): DataCaller,
+    DataCaller(instance_id, _): DataCaller,
     Query(query): Query<DesiredQuery>,
 ) -> AppResult<Response> {
     let (since, wait) = query.parse()?;
     let slot = slot.as_ref().map(|Extension(slot)| slot);
-    match crate::service::data_snapshot::long_poll(&state, since, Duration::from_secs(wait), slot).await? {
+    match crate::service::data_snapshot::follow(&state, instance_id, since, Duration::from_secs(wait), slot).await? {
         None => Ok(StatusCode::NO_CONTENT.into_response()),
         Some(body) => {
             let mut response = Response::new(axum::body::Body::from(axum::body::Bytes::from_owner(SharedSlice(body))));
