@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -755,9 +755,25 @@ impl Config {
         })
     }
 
-    /// The instance settings groups the environment sets (read-only to the settings API).
+    /// The instance settings groups the environment sets (read-only to the settings API). A storage
+    /// on this server is none of them: a bucket set later takes over from it.
     pub fn settings_env_groups(&self) -> Vec<&'static str> {
-        crate::service::instance_settings::groups_set_in(|var| self.settings_env.contains_key(var))
+        let garage = self.garage_here();
+        crate::service::instance_settings::groups_set_in(|var| {
+            self.settings_env.contains_key(var) && !(garage && var.starts_with("BACKUP_S3_"))
+        })
+    }
+
+    /// Whether `BACKUP_S3_*` name the Garage that `oxarium-install --local-s3` set up on this
+    /// server: its region and its bucket, on the instances' gateway.
+    fn garage_here(&self) -> bool {
+        let var = |name: &str| self.settings_env.get(name).map(|v| v.trim());
+        let host = var("BACKUP_S3_ENDPOINT")
+            .and_then(|url| url.strip_prefix("http://"))
+            .and_then(|at| at.split(':').next()?.parse::<Ipv4Addr>().ok());
+        var("BACKUP_S3_REGION") == Some("garage")
+            && var("BACKUP_S3_BUCKET") == Some(BUCKET)
+            && host.is_some_and(|host| self.fleet.instance_cidr.contains(host))
     }
 
     /// Origins accepted by the CSRF check: the CORS allowlist plus the
@@ -2153,6 +2169,18 @@ mod tests {
         let cfg = config(&own).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cfg.databases.backup.map(|b| b.access_key_id).as_deref(), Some("AKIA"));
         assert!(cfg.databases.storage_root.is_none());
+        // An installer's Garage on this server gives way like that, too; one elsewhere is a bucket.
+        for (endpoint, here) in
+            [("http://10.96.0.1:3900", true), ("http://192.0.2.7:3900", false), ("https://s3.example.com", false)]
+        {
+            let mut garage = base.to_vec();
+            garage.extend([("BACKUP_S3_ENDPOINT", endpoint), ("BACKUP_S3_REGION", "garage")]);
+            garage.extend([("BACKUP_S3_BUCKET", "oxarium-backups"), ("BACKUP_S3_ACCESS_KEY_ID", "GK1")]);
+            garage.push(("BACKUP_S3_SECRET_ACCESS_KEY", "secret"));
+            let cfg = config(&garage).unwrap_or_else(|e| panic!("{e}"));
+            assert!(cfg.databases.backup.is_some());
+            assert_eq!(cfg.settings_env_groups().contains(&"storage"), !here, "{endpoint}");
+        }
         for (endpoint, secret) in [("http://10.96.0.1:3900/x", secret.as_str()), ("http://10.96.0.1:3900", "07")] {
             let mut bad = base.to_vec();
             bad.extend([("STORAGE_LOCAL_ENDPOINT", endpoint), ("STORAGE_ROOT_SECRET", secret)]);

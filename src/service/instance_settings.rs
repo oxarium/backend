@@ -238,6 +238,16 @@ pub async fn overlay(
     Ok((vars, applied))
 }
 
+/// What a start reads for `name`: the environment's value, or the `stored` groups'. A stored bucket
+/// stands alone: nothing of the storage on this server that the environment may name is mixed in.
+fn read<'a>(env: &'a BTreeMap<String, String>, stored: &'a BTreeMap<String, String>, name: &str) -> Option<&'a String> {
+    const BUCKET: &str = "BACKUP_S3_";
+    if name.starts_with(BUCKET) && stored.keys().any(|var| var.starts_with(BUCKET)) {
+        return stored.get(name);
+    }
+    env.get(name).or_else(|| stored.get(name))
+}
+
 /// The configuration to start with: the stored groups laid under the environment
 /// (main.rs, after migrations). If they cannot be read or the backend would not start
 /// with them, it starts without them and says so: a bad stored value must not keep the
@@ -256,7 +266,7 @@ pub async fn apply(config: Config, db: &crate::pool::Db) -> Config {
         return config;
     }
     let base = config.settings_env.clone();
-    match Config::from_lookup(|name| base.get(name).or_else(|| vars.get(name)).cloned()) {
+    match Config::from_lookup(|name| read(&base, &vars, name).cloned()) {
         Ok(mut next) => {
             let groups: Vec<&str> = applied.iter().map(|(g, _)| g.as_str()).collect();
             tracing::info!(?groups, "instance settings applied");
@@ -425,14 +435,13 @@ fn merge(group: Group, body: &Value, before: Option<&Stored>) -> AppResult<Store
 }
 
 /// The configuration the backend would start with if `group` held `vars`: the
-/// environment, the other stored groups, then these. A start would refuse it on any error.
+/// environment, the other stored groups and these. A start would refuse it on any error.
 async fn candidate(state: &AppState, group: Group, vars: &BTreeMap<String, String>) -> AppResult<Config> {
     let env_groups = state.config.settings_env_groups();
-    let (mut others, _) = overlay(&state.db, &state.keyring, &env_groups).await?;
-    others.retain(|var, _| !group.fields().iter().any(|f| f.var == var));
-    let base = state.config.settings_env.clone();
-    let lookup = |name: &str| vars.get(name).or_else(|| others.get(name)).or_else(|| base.get(name)).cloned();
-    Config::from_lookup(lookup).map_err(|e| {
+    let (mut stored, _) = overlay(&state.db, &state.keyring, &env_groups).await?;
+    stored.retain(|var, _| !group.fields().iter().any(|f| f.var == var));
+    stored.extend(vars.clone());
+    Config::from_lookup(|name| read(&state.config.settings_env, &stored, name).cloned()).map_err(|e| {
         AppError::unprocessable(
             ErrorCode::ValidationFailed,
             format!("The backend would not start with these settings: {e}"),
@@ -690,4 +699,26 @@ async fn check_analytics(config: &Config) -> AppResult<String> {
         return Err(failed(format!("The shard answered {} to its health check.", answer.status)));
     }
     Ok("the shard answered its health check".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_bucket_stands_alone() {
+        let map = |all: &[(&str, &str)]| -> BTreeMap<String, String> {
+            all.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
+        };
+        let env = map(&[("BACKUP_S3_REGION", "garage"), ("BACKUP_S3_BUCKET", "here"), ("SMTP_HOST", "env")]);
+        let none = BTreeMap::new();
+        let stored = map(&[("BACKUP_S3_BUCKET", "elsewhere"), ("SMTP_HOST", "stored"), ("SMTP_FROM", "stored")]);
+        let value = |stored, name| read(&env, stored, name).map(String::as_str);
+        assert_eq!(
+            (value(&none, "BACKUP_S3_BUCKET"), value(&none, "BACKUP_S3_REGION")),
+            (Some("here"), Some("garage"))
+        );
+        assert_eq!((value(&stored, "BACKUP_S3_BUCKET"), value(&stored, "BACKUP_S3_REGION")), (Some("elsewhere"), None));
+        assert_eq!((value(&stored, "SMTP_HOST"), value(&stored, "SMTP_FROM")), (Some("env"), Some("stored")));
+    }
 }
