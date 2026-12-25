@@ -16,6 +16,7 @@ pub struct WorkspaceAuthRow {
     pub method_google: bool,
     pub method_email_code: bool,
     pub method_password: bool,
+    pub method_passkey: bool,
     pub google_client_id: Option<String>,
     pub google_secret_key_id: Option<String>,
     pub google_secret_sealed: Option<Vec<u8>>,
@@ -43,6 +44,7 @@ impl WorkspaceAuthRow {
             method_google: false,
             method_email_code: true,
             method_password: false,
+            method_passkey: false,
             google_client_id: None,
             google_secret_key_id: None,
             google_secret_sealed: None,
@@ -186,8 +188,8 @@ pub async fn put_providers(db: &mut PgConnection, workspace_id: Uuid, rows: &[Pr
 }
 
 const WORKSPACE_AUTH_COLUMNS: &str = "workspace_id, enabled, signup, method_google, method_email_code, \
-    method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, smtp_host, \
-    smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, users_total, users_new_7d, \
+    method_password, method_passkey, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, \
+    smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, users_total, users_new_7d, \
     users_active_7d, users_banned, notify_new_device";
 
 pub async fn settings(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<WorkspaceAuthRow>, sqlx::Error> {
@@ -204,8 +206,9 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
     sqlx::query(
         "INSERT INTO workspace_auth (workspace_id, enabled, signup, method_google, method_email_code, \
                 method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, \
-                smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, notify_new_device) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+                smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, notify_new_device, \
+                method_passkey) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
          ON CONFLICT (workspace_id) DO UPDATE SET \
            enabled = EXCLUDED.enabled, signup = EXCLUDED.signup, method_google = EXCLUDED.method_google, \
            method_email_code = EXCLUDED.method_email_code, method_password = EXCLUDED.method_password, \
@@ -214,7 +217,8 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
            smtp_host = EXCLUDED.smtp_host, smtp_port = EXCLUDED.smtp_port, smtp_username = EXCLUDED.smtp_username, \
            smtp_password_key_id = EXCLUDED.smtp_password_key_id, \
            smtp_password_sealed = EXCLUDED.smtp_password_sealed, \
-           notify_new_device = EXCLUDED.notify_new_device, updated_at = now()",
+           notify_new_device = EXCLUDED.notify_new_device, method_passkey = EXCLUDED.method_passkey, \
+           updated_at = now()",
     )
     .bind(row.workspace_id)
     .bind(row.enabled)
@@ -232,6 +236,7 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
     .bind(&row.smtp_password_key_id)
     .bind(&row.smtp_password_sealed)
     .bind(row.notify_new_device)
+    .bind(row.method_passkey)
     .execute(db)
     .await
     .map(|_| ())

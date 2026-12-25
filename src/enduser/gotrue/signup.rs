@@ -113,7 +113,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         }
         return anonymous(state, ctx, &client, &metadata).await;
     };
-    if !methods(ctx, &client).password {
+    if !methods(state, ctx, &client).password {
         return Err(refuse("email_provider_disabled", "Email signups are disabled"));
     }
     let email = web::email(raw_email)

@@ -150,6 +150,9 @@ async fn every_marked_operation_needs_a_recent_sign_in() {
     assert_eq!(count(&stack, &alive).await, 1);
 
     // The whole sign-in document comes each time: a change that gives no way in needs nothing.
+    let passkeys = json!({ "enabled": true, "slug": "kopi", "methods": { "passkey": true } });
+    let r = app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, passkeys).await;
+    r.assert(StatusCode::FORBIDDEN, "recent_sign_in_required");
     let r = app
         .put(
             &format!("/v1/workspaces/{ws}/auth"),

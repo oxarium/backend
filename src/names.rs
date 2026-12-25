@@ -61,7 +61,7 @@ pub struct Former {
 }
 
 /// What stands in front of `.<parent>` in a name below it.
-fn below<'a>(name: &'a str, parent: &str) -> Option<&'a str> {
+pub(crate) fn below<'a>(name: &'a str, parent: &str) -> Option<&'a str> {
     let rest = name.strip_suffix(parent)?.strip_suffix('.')?;
     (!parent.is_empty() && !rest.is_empty()).then_some(rest)
 }

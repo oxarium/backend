@@ -24,9 +24,6 @@ async fn spawn(mail: bool) -> TestApp {
 
 async fn spawn_extra(mail: bool, extra: &[(&str, &str)]) -> TestApp {
     TestApp::spawn_with(|env| {
-        for (k, v) in extra {
-            env.insert((*k).to_owned(), (*v).to_owned());
-        }
         for (k, v) in [
             ("POSTGRES_IMAGE", "registry.example/postgres:18"),
             ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0"),
@@ -43,6 +40,9 @@ async fn spawn_extra(mail: bool, extra: &[(&str, &str)]) -> TestApp {
         if mail {
             env.insert("MAIL_SMTP_URL".to_owned(), "smtp://mail.example.test:1025?tls=none".to_owned());
             env.insert("MAIL_FROM".to_owned(), "Oxarium <login@example.test>".to_owned());
+        }
+        for (k, v) in extra {
+            env.insert((*k).to_owned(), (*v).to_owned());
         }
     })
     .await
@@ -148,7 +148,7 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!(r.body["login_url"], Value::Null);
     assert_eq!(r.body["custom_domain"], Value::Null);
     assert_eq!(r.body["signup"], "open");
-    assert_eq!(r.body["methods"], json!({ "google": false, "email_code": true, "password": false }));
+    assert_eq!(r.body["methods"], json!({ "google": false, "email_code": true, "password": false, "passkey": false }));
     // No instance sender and none of the workspace's: no mail can be sent.
     assert_eq!(r.body["sender"]["source"], "none");
     assert_eq!(r.body["sender"]["from"], Value::Null);
@@ -292,7 +292,7 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["signup"], "open");
     assert_eq!(r.body["slug"], "kopi");
-    assert_eq!(r.body["methods"], json!({ "google": true, "email_code": true, "password": false }));
+    assert_eq!(r.body["methods"], json!({ "google": true, "email_code": true, "password": false, "passkey": false }));
     assert_eq!(r.body["google"]["has_client_secret"], true);
     assert_eq!(r.body["sender"]["has_smtp_password"], true);
     assert_eq!(r.body["sender"]["smtp_port"], 465);
@@ -313,7 +313,7 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!(r.body["sender"]["source"], "none", "Google alone needs no mail");
     assert_eq!(r.body["sender"]["from"], Value::Null);
     let r = app.get(&auth_path(ws), &owner.auth).await;
-    assert_eq!(r.body["methods"], json!({ "google": true, "email_code": false, "password": false }));
+    assert_eq!(r.body["methods"], json!({ "google": true, "email_code": false, "password": false, "passkey": false }));
 
     // PUT replaces: without `methods`, `email_code` would be on again, and
     // nothing could mail its codes.
@@ -400,6 +400,61 @@ async fn workspace_settings_are_validated() {
         .assert(StatusCode::CONFLICT, "issuer_in_use");
     let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi-two" })).await;
     assert_eq!(r.status, StatusCode::OK, "the same slug is no change: {}", r.text);
+}
+
+/// auth.md "Phase B: passkeys": off until somebody switches them on, never the only way in, and only where the sign-in
+/// pages have a name that a passkey can be bound to.
+#[tokio::test]
+async fn passkeys_are_a_method_where_the_pages_have_a_name() {
+    let app = spawn(true).await;
+    let owner = app.setup_owner().await;
+    let path = auth_path(owner.workspace_id);
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    enable(&app, &owner).await;
+    let body = |methods: Value| json!({ "enabled": true, "slug": "kopi", "methods": methods });
+
+    let r = app.put(&path, &owner.auth, body(json!({ "email_code": false, "passkey": true }))).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert!(r.text.contains("\"methods\""), "whoever adds a passkey has signed in before: {}", r.text);
+    let r = app.put(&path, &owner.auth, body(json!({ "passkey": true }))).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["methods"], json!({ "google": false, "email_code": true, "password": false, "passkey": true }));
+    // A client that does not know them yet switches nothing off.
+    for body in [body(json!({ "password": true })), json!({ "enabled": true, "slug": "kopi" })] {
+        let r = app.put(&path, &owner.auth, body).await;
+        assert_eq!(r.body["methods"]["passkey"], true, "{}", r.text);
+    }
+
+    let project = format!("/v1/projects/{project}/auth");
+    let r = app.get(&project, &owner.auth).await;
+    assert_eq!(r.body["methods"]["passkey"], true, "{}", r.text);
+    let r = app.patch(&project, &owner.auth, json!({ "disabled_methods": ["passkey"] })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["disabled_methods"], json!(["passkey"]));
+    assert_eq!(r.body["methods"]["passkey"], false, "{}", r.text);
+
+    let r = app.put(&path, &owner.auth, body(json!({ "passkey": false }))).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["methods"]["passkey"], false, "{}", r.text);
+
+    // A server without a domain of its own.
+    let app = spawn_extra(true, &[("AUTH_DOMAIN", "auth.203-0-113-5.nip.io")]).await;
+    let owner = app.setup_owner().await;
+    let path = auth_path(owner.workspace_id);
+    enable(&app, &owner).await;
+    let r = app.put(&path, &owner.auth, body(json!({ "passkey": true }))).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert!(r.text.contains("\"methods.passkey\"") && r.text.contains("needs_domain"), "{}", r.text);
+    // It had one when they were switched on.
+    sqlx::query("UPDATE workspace_auth SET method_passkey = true WHERE workspace_id = $1")
+        .bind(owner.workspace_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    for r in [app.get(&path, &owner.auth).await, app.put(&path, &owner.auth, body(json!({}))).await] {
+        r.assert(StatusCode::OK, "");
+        assert_eq!(r.body["methods"]["passkey"], false, "{}", r.text);
+    }
 }
 
 /// auth.md "The project's API host": the variables of an environment name its own addresses, a
@@ -697,7 +752,7 @@ async fn project_settings_and_secret_keys() {
     // Production's issuer, below its API host; the pages stay at the sign-in host.
     assert_eq!(r.body["oidc"]["issuer"], format!("https://{project_ref}.apps.example.test/auth/v1"));
     assert_eq!(r.body["login_url"], format!("https://kopi.{AUTH_DOMAIN}/signin?client_id={project_ref}"));
-    assert_eq!(r.body["methods"], json!({ "google": false, "email_code": true, "password": false }));
+    assert_eq!(r.body["methods"], json!({ "google": false, "email_code": true, "password": false, "passkey": false }));
 
     for (body, field) in [
         (json!({ "redirect_uris": ["http://shop.example/cb"] }), "redirect_uris[0]"),

@@ -2839,6 +2839,7 @@ async fn approvals_allow_every_contract_action() {
         "billing.entitlement",
         "ledger.adjust",
         "migration.cutover",
+        "auth.passkeys",
     ];
     let known = oxarium_backend::domain::ApprovalAction::ALL.iter().map(|a| a.as_str());
     for action in contract.into_iter().chain(known) {

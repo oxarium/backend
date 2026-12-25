@@ -214,7 +214,7 @@ async fn context(
     if flow.is_some() && client.is_none() {
         return Err(message_page(ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient));
     }
-    let workspace = Methods::of(&ctx.tenant.settings);
+    let workspace = Methods::of(&state.config, &ctx.tenant.settings);
     let methods = client.as_ref().map_or(workspace, |c| c.methods(workspace));
     let sealed = flow.as_ref().map(|f| ctx.macs.flow(f)).unwrap_or_default();
     let disabled: &[String] = client.as_ref().map_or(&[], |c| c.row.disabled_methods.as_slice());

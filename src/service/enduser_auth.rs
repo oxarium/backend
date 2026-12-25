@@ -14,7 +14,7 @@ use crate::compute::spec;
 use crate::config::{Config, is_domain_name, is_mail_from};
 use crate::crypto::{Aad, Keyring, new_secret_key, sha256};
 use crate::effects::Effects;
-use crate::enduser::{self, Method};
+use crate::enduser::{self, Method, passkeys};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
@@ -46,11 +46,19 @@ pub struct Methods {
     pub google: bool,
     pub email_code: bool,
     pub password: bool,
+    pub passkey: bool,
 }
 
 impl Methods {
-    pub fn of(row: &WorkspaceAuthRow) -> Self {
-        Self { google: row.method_google, email_code: row.method_email_code, password: row.method_password }
+    /// Those that are on. Passkeys only where the sign-in pages can have some, whatever `row` says: the server may have
+    /// had another domain when they were switched on.
+    pub fn of(config: &Config, row: &WorkspaceAuthRow) -> Self {
+        Self {
+            google: row.method_google,
+            email_code: row.method_email_code,
+            password: row.method_password,
+            passkey: row.method_passkey && passkeys::on_pages(config),
+        }
     }
 
     pub fn has(self, method: Method) -> bool {
@@ -58,6 +66,7 @@ impl Methods {
             Method::Google => self.google,
             Method::EmailCode => self.email_code,
             Method::Password => self.password,
+            Method::Passkey => self.passkey,
         }
     }
 
@@ -68,9 +77,11 @@ impl Methods {
             google: self.google && !off(Method::Google),
             email_code: self.email_code && !off(Method::EmailCode),
             password: self.password && !off(Method::Password),
+            passkey: self.passkey && !off(Method::Passkey),
         }
     }
 
+    /// A way in for somebody new. A passkey is none: whoever adds one has signed in before.
     pub fn any(self) -> bool {
         self.google || self.email_code || self.password
     }
@@ -121,6 +132,8 @@ pub struct MethodsUpdate {
     pub google: Option<bool>,
     pub email_code: Option<bool>,
     pub password: Option<bool>,
+    /// Left out, it stays as it is: a client from before passkeys must not take away a way in.
+    pub passkey: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -161,7 +174,7 @@ fn ensure_ready(state: &AppState) -> AppResult<()> {
     if state.config.auth_enabled() { Ok(()) } else { Err(AppError::auth_not_ready()) }
 }
 
-/// The longest `disabled_methods`: the three methods and every preset, with
+/// The longest `disabled_methods`: the methods and every preset, with
 /// room for custom providers.
 const LIST_MAX: usize = 32;
 
@@ -219,7 +232,7 @@ fn workspace_view(
         issuer,
         custom_domain: None,
         signup: row.signup.clone(),
-        methods: Methods::of(row),
+        methods: Methods::of(&state.config, row),
         sender: SenderView {
             source,
             from: match source {
@@ -424,6 +437,7 @@ fn apply_update(
 
     row.enabled = req.enabled.unwrap_or(false);
     row.notify_new_device = req.notify_new_device.unwrap_or(current.notify_new_device);
+    row.method_passkey = current.method_passkey;
     if req.custom_domain.is_some() {
         // The domain flow of a sign-in host is not built yet.
         err("custom_domain", "not_supported");
@@ -437,6 +451,10 @@ fn apply_update(
         row.method_google = methods.google.unwrap_or(false);
         row.method_email_code = methods.email_code.unwrap_or(true);
         row.method_password = methods.password.unwrap_or(false);
+        if methods.passkey == Some(true) && !passkeys::on_pages(&state.config) {
+            err("methods.passkey", "needs_domain");
+        }
+        row.method_passkey = methods.passkey.unwrap_or(current.method_passkey);
     }
     let mut google_secret = None;
     if let Some(google) = &req.google {
@@ -489,8 +507,8 @@ fn apply_update(
         }
     }
     let can_send = row.smtp_host.is_some() || state.config.auth.mail.is_some();
-    let methods = Methods::of(&row);
-    let before = Methods::of(current);
+    let methods = Methods::of(&state.config, &row);
+    let before = Methods::of(&state.config, current);
     // Codes, sign-up with a password and recovery all need email. With
     // `sender.source: none`, turning such a method on fails even while
     // sign-in is off (auth.md "Failure mapping").
@@ -720,8 +738,6 @@ pub async fn add_new_addresses(state: &AppState) -> AppResult<()> {
     }
 }
 
-/// A provider (a method, the Google client), the sender (address and mail server) or the sign-in
-/// domain changes, or a new secret comes. Not the sign-up mode or the notifications.
 /// Google's entry of `providers` is the old `methods.google` and `google`:
 /// sent both ways with different values is `422 validation_failed`.
 fn take_google_entry(
@@ -744,12 +760,15 @@ fn take_google_entry(
     }
 }
 
+/// A provider (a method, the Google client), the sender (address and mail server) or the sign-in
+/// domain changes, or a new secret comes. Not the sign-up mode or the notifications.
 fn changes_ways_in(current: &WorkspaceAuthRow, next: &WorkspaceAuthRow, new_secret: bool, slug_changes: bool) -> bool {
     new_secret
         || slug_changes
         || current.method_google != next.method_google
         || current.method_email_code != next.method_email_code
         || current.method_password != next.method_password
+        || current.method_passkey != next.method_passkey
         || current.google_client_id != next.google_client_id
         || current.sender_from != next.sender_from
         || current.smtp_host != next.smtp_host
@@ -888,7 +907,7 @@ pub async fn put_workspace(
                 "enabled": { "from": current.enabled, "to": row.enabled },
                 "slug": slug,
                 "signup": row.signup,
-                "methods": Methods::of(&row),
+                "methods": Methods::of(&state.config, &row),
                 "sender": if row.smtp_host.is_some() { "workspace" } else { "instance" },
                 "google_client": row.google_client_id.is_some(),
                 "providers": provider_keys,
@@ -1100,7 +1119,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
             url: api_label.as_deref().and_then(|label| enduser::api_url(&state.config, label)),
             publishable_key: row.project_ref.clone(),
         },
-        methods: Methods::of(&settings).without(&row.disabled_methods),
+        methods: Methods::of(&state.config, &settings).without(&row.disabled_methods),
         disabled_methods: row.disabled_methods.clone(),
         branding: Branding::of(row),
         oidc: OidcView {
@@ -1182,7 +1201,7 @@ pub async fn patch_project(
     let mut errors = Vec::new();
     let mut changed = Vec::new();
     if let Some(disabled) = &req.disabled_methods {
-        // The three methods, and any provider's key (auth.md "Sign-in providers": a project
+        // The methods, and any provider's key (auth.md "Sign-in providers": a project
         // turns a provider off for itself, never on).
         let mut list: Vec<String> = Vec::new();
         for (i, name) in disabled.iter().take(LIST_MAX).enumerate() {
@@ -1205,7 +1224,7 @@ pub async fn patch_project(
             providers.iter().any(|p| p.enabled && p.client_id.is_some() && p.key != "google" && !list.contains(&p.key));
         if let Some(settings) = settings
             && settings.enabled
-            && !Methods::of(&settings).without(&list).any()
+            && !Methods::of(&state.config, &settings).without(&list).any()
             && !provider_left
         {
             // The project would have no way to sign in.

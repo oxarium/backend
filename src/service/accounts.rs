@@ -505,7 +505,7 @@ pub async fn password_link(state: &AppState, caller: &Caller, project_id: Uuid, 
     access.require(Action::EndUserModerate)?;
     let ctx = console_ctx(state, caller, &project).await?;
     let client = web::client_of(state, &ctx, &project.project_ref).await?.ok_or_else(AppError::auth_disabled)?;
-    if !crate::enduser::gotrue::offers_passwords(&ctx, &client) {
+    if !crate::enduser::gotrue::offers_passwords(state, &ctx, &client) {
         return Err(AppError::conflict(ErrorCode::Conflict, "The project offers no passwords."));
     }
     let mut conn = open(state, project.workspace_id).await?;

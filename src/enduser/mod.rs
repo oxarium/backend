@@ -39,6 +39,7 @@ pub mod member;
 pub mod moved;
 pub mod notices;
 pub mod pages;
+pub mod passkeys;
 pub mod profile;
 pub mod project_end;
 pub mod provider;
@@ -65,22 +66,24 @@ use crate::config::Config;
 use crate::error::AppResult;
 use crate::state::AppState;
 
-/// Sign-in methods (auth.md "Sign-in methods"), in the order pages show them.
+/// Sign-in methods (auth.md "Sign-in methods").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Google,
     EmailCode,
     Password,
+    Passkey,
 }
 
 impl Method {
-    pub const ALL: [Method; 3] = [Method::Google, Method::EmailCode, Method::Password];
+    pub const ALL: [Method; 4] = [Method::Google, Method::EmailCode, Method::Password, Method::Passkey];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Method::Google => "google",
             Method::EmailCode => "email_code",
             Method::Password => "password",
+            Method::Passkey => "passkey",
         }
     }
 

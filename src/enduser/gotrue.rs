@@ -352,8 +352,8 @@ async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
     Ok(client)
 }
 
-fn methods(ctx: &Ctx, client: &Client) -> Methods {
-    client.methods(Methods::of(&ctx.tenant.settings))
+fn methods(state: &AppState, ctx: &Ctx, client: &Client) -> Methods {
+    client.methods(Methods::of(&state.config, &ctx.tenant.settings))
 }
 
 /// Whether the project's API creates accounts: its own `signup`, else the
@@ -404,7 +404,7 @@ async fn settings(State(state): State<AppState>, ctx: Ctx) -> Response {
         Ok(client) => client,
         Err(err) => return reply(Err(err)),
     };
-    let m = methods(&ctx, &client);
+    let m = methods(&state, &ctx, &client);
     // Each name GoTrue knows, `true` where its provider is on for this
     // project; on custom records, `custom:<slug>` as well.
     let disabled = &client.row.disabled_methods;
@@ -757,7 +757,7 @@ async fn joined_inside(
 }
 
 async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) -> Result<Value, Error> {
-    if !methods(ctx, client).password {
+    if !methods(state, ctx, client).password {
         return Err(Error::new(StatusCode::BAD_REQUEST, "email_provider_disabled", "Email logins are disabled"));
     }
     let password = b.password.unwrap_or_default();
@@ -940,7 +940,7 @@ fn pkce_of(challenge: Option<&str>, method: Option<&str>) -> Result<Option<Strin
 async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
     let result = async {
         let client = client(&state, &ctx).await?;
-        if !methods(&ctx, &client).email_code {
+        if !methods(&state, &ctx, &client).email_code {
             return Err(Error::new(StatusCode::BAD_REQUEST, "otp_disabled", "Signups not allowed for otp"));
         }
         let b: OtpBody = body(&raw_body)?;
@@ -1005,7 +1005,7 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
         if ctx.preview().is_some() {
             return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview"));
         }
-        if !methods(&ctx, &client).password {
+        if !methods(&state, &ctx, &client).password {
             return Err(Error::new(StatusCode::BAD_REQUEST, "email_provider_disabled", "Email logins are disabled"));
         }
         let b: OtpBody = body(&raw_body)?;
@@ -1027,8 +1027,8 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
 }
 
 /// Whether the project offers passwords to its app (`client`).
-pub(crate) fn offers_passwords(ctx: &Ctx, client: &Client) -> bool {
-    methods(ctx, client).password
+pub(crate) fn offers_passwords(state: &AppState, ctx: &Ctx, client: &Client) -> bool {
+    methods(state, ctx, client).password
 }
 
 /// Mails `email` the link to set a new password, as `resetPasswordForEmail`
