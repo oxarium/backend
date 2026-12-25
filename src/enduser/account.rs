@@ -13,8 +13,10 @@
 //!
 //! Whoever has a second step passed it within these 10 minutes too, and what
 //! an account of theirs guards with one of its own changes only with a code
-//! of that ([`step`]).
+//! of that ([`step`]). A passkey is added only after more than a password
+//! ([`passkey`]).
 
+pub mod passkey;
 pub mod step;
 
 use std::collections::HashMap;
@@ -35,9 +37,10 @@ use uuid::Uuid;
 use crate::crypto::random_array;
 use crate::enduser::authorize::csrf_ok;
 use crate::enduser::ended::{self, Ended};
-use crate::enduser::factors::listed_sql;
+use crate::enduser::factors::{Passkey, listed_sql, passkeys_sql};
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::pages::{Lang, Page, T, esc, html};
+use crate::enduser::passkeys::PASSKEY;
 use crate::enduser::signin::{PasswordOutcome, Recheck, check_password};
 use crate::enduser::store::{self, Attempt, Session, USER_HELD};
 use crate::enduser::users;
@@ -213,6 +216,7 @@ struct Overview {
     consents: Vec<Consent>,
     /// The second step of the person's own.
     factors: Vec<step::Own>,
+    passkeys: Vec<Passkey>,
     guarded: Vec<Guarded>,
 }
 
@@ -227,9 +231,10 @@ async fn overview(conn: &mut Conn, user_id: Uuid) -> AppResult<Overview> {
                  ORDER BY s.last_seen_at DESC LIMIT {SESSIONS_SHOWN}) l), '[]'::jsonb), \
            'consents', COALESCE((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id) ORDER BY c.granted_at) \
                                    FROM auth.consents c WHERE c.user_id = $1 AND {consented}), '[]'::jsonb), \
-           'factors', {factors}, 'guarded', {guarded})",
+           'factors', {factors}, 'passkeys', {passkeys}, 'guarded', {guarded})",
         consented = users::consented("c"),
         factors = listed_sql("f.user_id = $1 AND f.project_id IS NULL", ""),
+        passkeys = passkeys_sql("f.user_id = $1 AND f.project_id IS NULL"),
         guarded = step::GUARDED,
     );
     Ok(conn.query_one(&sql, params![user_id]).await?)
@@ -275,6 +280,11 @@ impl Me {
     /// address; a password proves only that somebody knows it.
     fn by_mail(&self) -> bool {
         self.recent() && self.session.amr.first().is_some_and(|proof| proof == "otp")
+    }
+
+    /// [`Self::by_mail`], or a recent sign-in whose newest proof is a passkey.
+    fn by_more_than_a_password(&self) -> bool {
+        self.by_mail() || (self.recent() && self.session.amr.first().is_some_and(|proof| proof == PASSKEY))
     }
 }
 
@@ -423,6 +433,9 @@ async fn render(
         }
         page.end_form();
     }
+    if let Err(err) = passkey::section(&mut page, state, ctx, me, &csrf, &overview) {
+        return failure_page(ctx, lang, err);
+    }
     step::section(&mut page, me, &csrf, &overview);
 
     page.raw(&format!("<h2>{}</h2><ul>", esc(a(lang, A::Sessions))));
@@ -481,7 +494,7 @@ async fn render(
         page.button(a(lang, A::Delete), None, true);
         page.end_form();
     }
-    web::with_cookies(html(status, page.render(title, &ctx.brand(None))), &[cookie])
+    web::with_cookies(page.answer(status, title, &ctx.brand(None), &[]), &[cookie])
 }
 
 /// In place of a form that wants a code mailed to the person's address

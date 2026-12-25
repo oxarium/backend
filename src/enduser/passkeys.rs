@@ -9,15 +9,18 @@ use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
 
+use super::factors::Passkey;
 use super::flow::{FLOW_TTL_S, Macs};
 use super::store::{USER_JSON, User};
-use super::webauthn::{Kept, Place, Refused, Shown};
+use super::webauthn::{ALGORITHMS, Kept, Place, Refused, Shown};
 use crate::config::{Config, is_domain_name};
 use crate::crypto::random_array;
 use crate::error::AppResult;
 use crate::names::below;
-use crate::params;
+use crate::service::enduser_auth::Methods;
+use crate::state::AppState;
 use crate::wsdb::{Conn, DbResult, Json};
+use crate::{params, repo};
 
 /// How a session says that a passkey opened it (`amr`, GoTrue's word).
 pub const PASSKEY: &str = "passkey";
@@ -42,6 +45,13 @@ pub fn on_pages(config: &Config) -> bool {
     config.auth.domain.as_deref().is_some_and(bindable)
 }
 
+/// Whether the workspace has passkeys on its pages now. This process remembers the settings for a while, and passkeys
+/// that somebody has just switched off open nothing.
+pub async fn on_now(state: &AppState, workspace_id: Uuid) -> AppResult<bool> {
+    let settings = repo::enduser::settings(&state.db, workspace_id).await?;
+    Ok(settings.is_some_and(|row| Methods::of(&state.config, &row).passkey))
+}
+
 /// Where passkeys sign somebody in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Site {
@@ -64,6 +74,11 @@ impl Site {
     /// On the pages a passkey is both steps, so there the device has to check who holds it.
     pub fn place(&self) -> Place<'_> {
         Place { name: &self.name, origins: &self.origins, verified: self.project.is_none() }
+    }
+
+    /// Whether the device has to check who holds it, as the browser is told.
+    fn verification(&self) -> &'static str {
+        if self.place().verified { "required" } else { "preferred" }
     }
 
     /// Seconds for which a question counts. One of the pages stands in the page and is for one browser only, so it
@@ -154,9 +169,57 @@ impl Challenge {
             "timeout": ANSWER_S * 1000,
             "rpId": site.name,
             "allowCredentials": [],
-            "userVerification": if site.place().verified { "required" } else { "preferred" },
+            "userVerification": site.verification(),
         })
     }
+
+    /// What the browser's `create` takes: a passkey that the device finds by itself. A device that has one of `known`
+    /// makes no other.
+    pub fn to_add(&self, site: &Site, holder: &Holder<'_>, known: &[Passkey]) -> Value {
+        let known = known.iter().filter(|passkey| passkey.rp_id == site.name).filter_map(|passkey| {
+            let id = HEXLOWER.decode(passkey.credential_id.as_bytes()).ok()?;
+            Some(json!({ "type": "public-key", "id": BASE64URL_NOPAD.encode(&id), "transports": passkey.transports }))
+        });
+        json!({
+            "challenge": self.text(),
+            "timeout": ANSWER_S * 1000,
+            "rp": { "id": site.name, "name": holder.at },
+            "user": {
+                "id": BASE64URL_NOPAD.encode(holder.id.to_string().as_bytes()),
+                "name": holder.name,
+                "displayName": holder.shown,
+            },
+            "pubKeyCredParams": ALGORITHMS.map(|alg| json!({ "type": "public-key", "alg": alg })),
+            "excludeCredentials": known.collect::<Vec<_>>(),
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": true,
+                "userVerification": site.verification(),
+            },
+            "attestation": "none",
+        })
+    }
+}
+
+/// Whose passkey a device makes.
+#[derive(Clone, Copy, Debug)]
+pub struct Holder<'a> {
+    /// The account's id, or the person's: the passkey keeps it and says it at each sign-in.
+    pub id: Uuid,
+    /// What the device lists it under.
+    pub name: &'a str,
+    pub shown: &'a str,
+    /// The app, or the workspace.
+    pub at: &'a str,
+}
+
+/// SQL: writes down that the question `id` (SQL of a uuid) was answered. The row stays for two hours
+/// ([`purge_expired`](super::store::purge_expired)), and no question counts for that long.
+pub(crate) fn answered_sql(id: &str) -> String {
+    format!(
+        "INSERT INTO auth_private.challenges (id, kind, expires_at) \
+         VALUES ({id}, 'webauthn', now() + interval '1 hour')"
+    )
 }
 
 // ------------------------------------------------------------------ what is kept
@@ -273,6 +336,50 @@ mod tests {
         assert_eq!(ported.origins, ["https://kopi.auth.example.com:8443"]);
         assert_eq!(Site::pages("kopi"), None);
         assert!(site.place().verified && !Site { project: Some(Uuid::nil()), ..site }.place().verified);
+    }
+
+    #[test]
+    fn a_device_is_told_what_it_has_already() {
+        let site = Site::pages("https://kopi.auth.example.com").unwrap();
+        let question = Question { site: &site, purpose: Purpose::Add, whom: b"a session" };
+        let asked = question.ask(&Macs::new([7; 32], Uuid::nil()), OffsetDateTime::now_utc()).unwrap();
+        let known = |rp_id: &str| Passkey {
+            id: Uuid::nil(),
+            name: String::new(),
+            rp_id: rp_id.to_owned(),
+            credential_id: "00ff".to_owned(),
+            transports: vec!["usb".to_owned()],
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_used_at: None,
+        };
+        let holder = Holder { id: Uuid::nil(), name: "ana@example.com", shown: "Ana", at: "Kopi" };
+        let options = asked.to_add(&site, &holder, &[known("kopi.auth.example.com"), known("auth.example.com")]);
+        assert_eq!(
+            options,
+            json!({
+                "challenge": asked.text(),
+                "timeout": 300_000,
+                "rp": { "id": "kopi.auth.example.com", "name": "Kopi" },
+                "user": {
+                    "id": "MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAw",
+                    "name": "ana@example.com",
+                    "displayName": "Ana",
+                },
+                "pubKeyCredParams": [
+                    { "type": "public-key", "alg": -7 },
+                    { "type": "public-key", "alg": -8 },
+                    { "type": "public-key", "alg": -257 },
+                ],
+                "excludeCredentials": [{ "type": "public-key", "id": "AP8", "transports": ["usb"] }],
+                "authenticatorSelection": {
+                    "residentKey": "required",
+                    "requireResidentKey": true,
+                    "userVerification": "required",
+                },
+                "attestation": "none",
+            })
+        );
+        assert_eq!(asked.to_sign_in(&Site { project: Some(Uuid::nil()), ..site })["userVerification"], "preferred");
     }
 
     #[test]

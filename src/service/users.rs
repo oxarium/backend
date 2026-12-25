@@ -282,7 +282,7 @@ pub(crate) async fn end_second_step(
             Ok(Reset { meta, notice: written.notice, person })
         }
         Outcome::Refused(refused) => Err(refused),
-        Outcome::Wrong(..) | Outcome::Gone => Err(AppError::not_found()),
+        Outcome::Wrong(..) | Outcome::Gone | Outcome::Taken => Err(AppError::not_found()),
     }
 }
 

@@ -18,6 +18,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::Value;
 
 use crate::crypto::sha256;
+use crate::enduser::passkeys::Purpose;
 
 /// auth.md "Pages". `form-action` gains the app's origin ([`csp_with`]),
 /// never a provider's: the start goes on with a refresh
@@ -160,6 +161,9 @@ pub enum T {
     PasskeyLate,
     /// The device or the person has said no: all that the browser tells.
     PasskeyUnused,
+    /// The same when one was to be added, and whatever we refuse then.
+    PasskeyNotAdded,
+    PasskeyKnown,
 }
 
 pub fn t(lang: Lang, key: T) -> &'static str {
@@ -359,6 +363,10 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, PasskeyLate) => "Waktunya sudah habis. Silakan coba lagi.",
         (Lang::En, PasskeyUnused) => "No passkey was used. Try again, or sign in another way.",
         (Lang::Id, PasskeyUnused) => "Tidak ada passkey yang dipakai. Coba lagi, atau masuk dengan cara lain.",
+        (Lang::En, PasskeyNotAdded) => "No passkey was added. Please try again.",
+        (Lang::Id, PasskeyNotAdded) => "Tidak ada passkey yang ditambahkan. Silakan coba lagi.",
+        (Lang::En, PasskeyKnown) => "This device has a passkey for this account already.",
+        (Lang::Id, PasskeyKnown) => "Perangkat ini sudah punya passkey untuk akun ini.",
     }
 }
 
@@ -468,19 +476,24 @@ impl Page {
     }
 
     /// A form that [`PASSKEY_SCRIPT`] shows and sends, where the browser knows passkeys: its button makes the
-    /// browser's `call` for them (`get` or `create`) with `options`.
+    /// browser's call for `purpose` with `options`.
     pub fn passkey_form(
         &mut self,
         action: &str,
         csrf: &str,
         hidden: &[(&str, &str)],
-        call: &str,
+        purpose: Purpose,
         options: &Value,
     ) -> &mut Self {
         self.script = true;
+        let (call, unused, known) = match purpose {
+            Purpose::SignIn => ("get", T::PasskeyUnused, None),
+            Purpose::Add => ("create", T::PasskeyNotAdded, Some(("known", self.t(T::PasskeyKnown)))),
+        };
         let options = options.to_string();
         let mut attributes = " hidden".to_owned();
-        for (name, value) in [("passkey", call), ("options", &options), ("unused", self.t(T::PasskeyUnused))] {
+        let given = [("passkey", call), ("options", options.as_str()), ("unused", self.t(unused))];
+        for (name, value) in given.into_iter().chain(known) {
             let _ = write!(attributes, " data-{name}=\"{}\"", esc(value));
         }
         self.form_with(action, &attributes, csrf, hidden);
@@ -813,7 +826,7 @@ mod tests {
         assert!(!policy(&page).contains("script") && !page.render("t", &brand).contains("script"));
 
         let options = serde_json::json!({ "challenge": "\"><script>" });
-        page.passkey_form("/signin/passkey", "c", &[("flow", "f")], "get", &options).end_form();
+        page.passkey_form("/signin/passkey", "c", &[("flow", "f")], Purpose::SignIn, &options).end_form();
         let (csp, html) = (policy(&page), page.render("t", &brand));
         assert!(csp.starts_with("default-src 'none'; script-src 'self'; style-src 'self';"), "{csp}");
         assert!(csp.contains("form-action 'self' http://app.example.test;"), "{csp}");
@@ -821,6 +834,10 @@ mod tests {
         assert!(html.contains(&script) && html.matches("<script").count() == 1, "{html}");
         let form = "<form method=\"post\" action=\"/signin/passkey\" hidden data-passkey=\"get\" \
                     data-options=\"{&quot;challenge&quot;:&quot;\\&quot;&gt;&lt;script&gt;&quot;}\" data-unused=\"";
-        assert!(html.contains(form), "{html}");
+        assert!(html.contains(form) && !html.contains("data-known"), "{html}");
+        let mut page = Page::new(Lang::En);
+        page.passkey_form("/account/passkey", "c", &[], Purpose::Add, &options).end_form();
+        let html = page.render("t", &brand);
+        assert!(html.contains(" data-passkey=\"create\"") && html.contains(" data-known=\"This device"), "{html}");
     }
 }

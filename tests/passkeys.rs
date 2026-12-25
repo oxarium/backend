@@ -12,22 +12,28 @@ mod devices;
 mod two_projects;
 
 use browser::Browser;
-use common::authenticator::{BACKUP_ELIGIBLE, PRESENT, Passkey, Says, VERIFIED, encode};
+use common::authenticator::{BACKUP_ELIGIBLE, PRESENT, Passkey, Says, VERIFIED, decode, encode};
 use common::stack::HOST;
 use data_encoding::HEXLOWER;
 use devices::{PAGES, shown};
 use futures_util::future::join_all;
 use http::{Method, StatusCode};
+use oxarium_backend::enduser::factors::MAX_PASSKEYS;
 use oxarium_backend::enduser::flow::{Macs, PRE_COOKIE, runtime_key};
 use oxarium_backend::enduser::pages::{CSP, PASSKEY_SCRIPT};
-use oxarium_backend::enduser::passkeys::{Purpose, Question, Site as Bound};
+use oxarium_backend::enduser::passkeys::{Challenge, Purpose, Question, Site as Bound};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use two_projects::{EMAIL, Site, claims_of, site, site_with};
+use uuid::Uuid;
 
 const PATH: &str = "/signin/passkey";
 /// The one answer to whatever does not fit.
 const REFUSED: &str = "This passkey cannot sign you in here.";
+const ADD: &str = "/account/passkey";
+const RENAME: &str = "/account/passkey/rename";
+const REMOVE: &str = "/account/passkey/remove";
+const DONE: &str = "/account?done=passkey";
 
 impl Site {
     async fn sql(&self, text: &str) {
@@ -40,6 +46,32 @@ impl Site {
         let sessions = "SELECT count(*) FROM auth_private.sessions WHERE project_id IS NULL";
         let used = "SELECT count(*) FROM auth_private.challenges WHERE kind = 'webauthn'";
         (self.stack.scalar(sessions).await, self.stack.scalar(used).await)
+    }
+
+    /// Passkeys, and questions that were answered.
+    async fn kept(&self) -> (i64, i64) {
+        let passkeys = self.stack.scalar("SELECT count(*) FROM auth_private.factors WHERE kind = 'passkey'").await;
+        (passkeys, self.written().await.1)
+    }
+
+    /// The ids of the passkeys, the oldest first.
+    async fn ids(&self) -> Vec<String> {
+        let ids = "SELECT string_agg(id::text, ' ' ORDER BY created_at, id) FROM auth_private.factors \
+                    WHERE kind = 'passkey'";
+        self.stack.text(ids.to_owned()).await.split(' ').map(str::to_owned).collect()
+    }
+
+    /// What the person has heard of their passkeys by mail.
+    fn told(&self) -> Vec<String> {
+        let mails = self.stack.app.state.mailer.captured();
+        mails.into_iter().map(|mail| mail.subject).filter(|subject| subject.contains("passkey")).collect()
+    }
+
+    /// A question of the pages, as the server asks it: `whom` it is for, and so many seconds ago.
+    async fn asks(&self, purpose: Purpose, whom: &[u8], seconds: i64) -> Challenge {
+        let macs = Macs::new(runtime_key(&self.stack.app.state).await.unwrap(), self.stack.owner.workspace_id);
+        let question = Question { site: &Bound::pages(PAGES).unwrap(), purpose, whom };
+        question.ask(&macs, OffsetDateTime::now_utc() - Duration::seconds(seconds)).unwrap()
     }
 
     /// Switches passkeys on or off where nobody tells the runtime.
@@ -68,6 +100,34 @@ impl<'a> Browser<'a> {
         self.send(PATH, &[("credential", &said.to_string())]).await
     }
 
+    /// A new one on the person's own page, signed in with their password.
+    async fn home(site: &'a Site) -> Self {
+        let mut browser = Self::new(site);
+        browser.open("/account").await.password().await.open("/account").await;
+        assert_eq!(browser.at, "/account", "{}", browser.page.text);
+        browser
+    }
+
+    /// Sends what a new passkey's device has said.
+    async fn add(&mut self, made: &Value) -> &mut Self {
+        self.send(ADD, &[("credential", &made.to_string())]).await
+    }
+
+    /// Whoever used it is signed in still.
+    async fn stays(&mut self) -> bool {
+        self.open("/account").await.at == "/account"
+    }
+
+    /// The page says as its error `text`, which stands in the forms as well.
+    fn refuses(&self, status: StatusCode, text: &str, what: &str) {
+        self.says(status, &format!("<p class=\"error\" role=\"alert\">{text}"), what);
+    }
+
+    fn says(&self, status: StatusCode, text: &str, what: &str) {
+        assert_eq!(self.page.status, status, "{what}: {}", self.page.text);
+        assert!(self.page.text.contains(text), "{what}: {}", self.page.text);
+    }
+
     fn policy(&self) -> &str {
         self.page.headers["content-security-policy"].to_str().unwrap()
     }
@@ -90,7 +150,7 @@ async fn a_passkey_is_both_steps_on_the_pages() {
 
     let mut browser = Browser::at(&site, &site.a).await;
     assert!(browser.asks("/signin/password") && !browser.asks(PATH), "{}", browser.page.text);
-    assert!(!browser.page.text.contains("<script") && browser.policy() == CSP, "{}", browser.page.text);
+    assert!(!browser.page.text.contains("<script") && !browser.policy().contains("script"), "{}", browser.policy());
     let fields = browser.fields("/signin/password");
     browser.post(PATH, fields).await.is_out(StatusCode::BAD_REQUEST, "This sign-in request is not valid.", "off");
 
@@ -237,17 +297,13 @@ async fn an_answer_counts_once_and_not_for_ever() {
                   FROM auth_private.challenges WHERE kind = 'webauthn'";
     assert_eq!(site.stack.text(mark.to_owned()).await, "t t t");
 
-    let macs = Macs::new(runtime_key(&site.stack.app.state).await.unwrap(), site.stack.owner.workspace_id);
     let (bound, pre) = (Bound::pages(PAGES).unwrap(), browser.cookie(PRE_COOKIE).unwrap().to_owned());
-    let asked = |purpose: Purpose, seconds: i64| {
-        let question = Question { site: &bound, purpose, whom: pre.as_bytes() };
-        question.ask(&macs, OffsetDateTime::now_utc() - Duration::seconds(seconds)).unwrap().to_sign_in(&bound)
-    };
-    let late = phone.sign(&asked(Purpose::SignIn, 3_600), &says);
+    let asked = async |purpose, seconds| site.asks(purpose, pre.as_bytes(), seconds).await.to_sign_in(&bound);
+    let late = phone.sign(&asked(Purpose::SignIn, 3_600).await, &says);
     browser.say(&late).await.is_out(StatusCode::BAD_REQUEST, "That took too long.", "an hour later");
-    let other = phone.sign(&asked(Purpose::Add, 0), &says);
+    let other = phone.sign(&asked(Purpose::Add, 0).await, &says);
     browser.say(&other).await.is_out(StatusCode::UNAUTHORIZED, REFUSED, "asked to add one");
-    let slow = phone.sign(&asked(Purpose::SignIn, 3_500), &says);
+    let slow = phone.sign(&asked(Purpose::SignIn, 3_500).await, &says);
     assert!(browser.say(&slow).await.sso().is_some(), "{}", browser.page.text);
     site.stack.teardown().await;
 }
@@ -354,5 +410,210 @@ async fn beside_a_passkey_the_password_is_enough() {
                   WHERE action = 'user.second_step_reset' AND metadata -> 'kinds' = '[\"passkey\"]'";
     let audited: i64 = sqlx::query_scalar(kinds).fetch_one(&app.state.db).await.unwrap();
     assert_eq!(audited, 2);
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ the account page
+
+/// A person adds passkeys, names them and removes one: what that takes, what they are told, and who is signed out by
+/// it. Whoever knows only the password adds none, for it would let them in after a new password too.
+#[tokio::test]
+async fn a_person_manages_their_own_passkeys() {
+    let site = site().await;
+    let (person, says) = (site.person().await, Says::at(PAGES));
+    let mut browser = Browser::home(&site).await;
+    assert!(!browser.page.text.contains("asskey") && browser.policy() == CSP, "{}", browser.page.text);
+
+    site.allow_passkeys(true).await;
+    browser.open("/account").await;
+    browser.says(StatusCode::OK, "So nobody who only knows your password can add a passkey", "the password alone");
+    assert!(!browser.asks(ADD) && browser.policy() == CSP, "{}", browser.page.text);
+    let session = "SELECT id::text FROM auth_private.sessions WHERE project_id IS NULL";
+    let session: Uuid = site.stack.text(session.to_owned()).await.parse().unwrap();
+    let asked = json!({
+        "challenge": site.asks(Purpose::Add, session.as_bytes(), 0).await.text(), "rp": { "id": HOST },
+        "user": { "id": encode(person.to_string().as_bytes()) },
+    });
+    let mut form = browser.fields("/account/reauth/code");
+    form.insert("credential".to_owned(), Passkey::create(&asked, &says).1.to_string());
+    browser.post(ADD, form).await.refuses(StatusCode::FORBIDDEN, "Confirm it is you first.", "past the page");
+    assert_eq!(site.kept().await, (0, 0));
+
+    browser.send("/account/reauth/code", &[]).await.type_code("/account/reauth/verify").await;
+    let options = browser.options(ADD);
+    assert_eq!((&options["rp"]["id"], &options["user"]["name"]), (&json!(HOST), &json!(EMAIL)), "{options}");
+    assert_eq!(decode(&options["user"]["id"]), person.to_string().into_bytes());
+    assert_eq!((&options["excludeCredentials"], &options["attestation"]), (&json!([]), &json!("none")));
+    let selection = &options["authenticatorSelection"];
+    assert_eq!((&selection["residentKey"], &selection["userVerification"]), (&json!("required"), &json!("required")));
+    assert!(browser.policy().contains("script-src 'self';") && browser.page.text.contains(" data-known=\""));
+    let google = Says { aaguid: Uuid::from_u128(0xea9b8d66_4d01_1d21_3ce4_b6b48cb575d4), ..says.clone() };
+    let (mut phone, made) = Passkey::create(&options, &google);
+    browser.add(&made).await.says(StatusCode::OK, "Google Password Manager, added 20", "the first");
+    assert_eq!(browser.at, DONE);
+    let known = json!([{ "type": "public-key", "id": encode(&phone.id), "transports": ["internal", "hybrid"] }]);
+    assert_eq!(browser.options(ADD)["excludeCredentials"], known);
+
+    // Whoever signs in with a passkey has shown more than a password. It says nothing of the mailbox, though.
+    let mut second = Browser::waiting(&site).await;
+    second.use_passkey(&mut phone, &says).await.open("/account").await;
+    second.says(StatusCode::OK, "last used 20", "used");
+    assert!(!second.asks("/account/step") && !second.asks("/account/email"), "{}", second.page.text);
+    let (mut key, made) = Passkey::create(&second.options(ADD), &says);
+    second.add(&made).await.says(StatusCode::OK, "Passkey, added 20", "the second");
+    let ids = site.ids().await;
+    second.send(RENAME, &[("passkey", &ids[1]), ("name", " Blue <key> ")]).await;
+    second.says(StatusCode::OK, "Blue &lt;key&gt;, added 20", "renamed");
+    for name in [" ", "a\u{7}", &"a".repeat(121)] {
+        second.send(RENAME, &[("passkey", &ids[1]), ("name", name)]).await;
+        second.says(StatusCode::BAD_REQUEST, "Blue &lt;key&gt;, added 20", "no name");
+    }
+
+    // Somebody else's is not theirs to change.
+    let bo = site.stack.user("bo@example.test").await;
+    site.passkey(bo, None, &says).await;
+    let of_bo = site.ids().await.pop().unwrap();
+    second.send(RENAME, &[("passkey", &of_bo), ("name", "mine")]).await.send(REMOVE, &[("passkey", &of_bo)]).await;
+    let named = "SELECT string_agg(name, ', ' ORDER BY created_at, id) FROM auth_private.factors";
+    assert_eq!(site.stack.text(named.to_owned()).await, "Google Password Manager, Blue <key>, Phone");
+
+    // Out goes whoever came in with the one that goes, but not who removes it.
+    let mut others = [Browser::waiting(&site).await, Browser::waiting(&site).await];
+    others[0].use_passkey(&mut phone, &says).await;
+    others[1].use_passkey(&mut key, &says).await;
+    second.send(REMOVE, &[("passkey", &ids[0])]).await;
+    assert_eq!(second.at, DONE, "{}", second.page.text);
+    assert_eq!((others[0].stays().await, others[1].stays().await), (false, true));
+    assert_eq!((browser.stays().await, second.stays().await), (true, true));
+    let mut gone = Browser::waiting(&site).await;
+    gone.use_passkey(&mut phone, &says).await.is_out(StatusCode::UNAUTHORIZED, REFUSED, "removed");
+    let added = "A passkey was added to your Acme account";
+    assert_eq!(site.told(), [added, added, "A passkey was removed from your Acme account"]);
+
+    // Where they are off, they can be removed still.
+    site.allow_passkeys(false).await;
+    second.open("/account").await.says(StatusCode::OK, "Passkeys are switched off here", "off");
+    assert!(!second.asks(ADD) && second.policy() == CSP, "{}", second.page.text);
+    second.send(REMOVE, &[]).await;
+    assert!(second.at == DONE && !second.page.text.contains("asskey"), "{}", second.page.text);
+    site.stack.teardown().await;
+}
+
+/// An answer adds one passkey, once, for the session that was asked. Nothing is written of any other.
+#[tokio::test]
+async fn a_passkey_is_added_once_and_for_whom_it_was_asked() {
+    let site = site().await;
+    site.allow_passkeys(true).await;
+    let (person, says) = (site.person().await, Says::at(PAGES));
+    let (mut browser, mut another) = (Browser::home(&site).await, Browser::home(&site).await);
+    // As if both had typed a mailed code.
+    site.sql("UPDATE auth_private.sessions SET amr = '{otp,pwd}'").await;
+    let options = browser.open("/account").await.options(ADD);
+    let theirs = another.open("/account").await.options(ADD);
+    let session = "SELECT id::text FROM auth_private.sessions WHERE project_id IS NULL ORDER BY id LIMIT 1";
+    let session: Uuid = site.stack.text(session.to_owned()).await.parse().unwrap();
+    let asked = async |purpose, seconds| {
+        let challenge = site.asks(purpose, session.as_bytes(), seconds).await.text();
+        let mut options = options.clone();
+        options["challenge"] = json!(challenge);
+        options
+    };
+    let made = |options: &Value, says: &Says| Passkey::create(options, says).1;
+    let (not_added, late) = ("No passkey was added.", "That took too long.");
+    let client = |client: Value| says.clone().client(client);
+    let answers = [
+        ("another session was asked", not_added, made(&theirs, &says)),
+        ("asked to sign in", not_added, made(&asked(Purpose::SignIn, 0).await, &says)),
+        ("nobody asked", not_added, made(&options, &client(json!({ "challenge": encode(&[7; 40]) })))),
+        ("an hour later", late, made(&asked(Purpose::Add, 3_600).await, &says)),
+        ("nobody has checked who it was", not_added, made(&options, &says.clone().flags(PRESENT))),
+        ("the name above", not_added, made(&options, &says.clone().name("auth.example.test"))),
+        ("an app's page", not_added, made(&options, &Says::at("https://app.example.test"))),
+        ("made to sign in", not_added, made(&options, &client(json!({ "type": "webauthn.get" })))),
+        ("no answer", not_added, json!({})),
+    ];
+    for (what, text, answer) in &answers {
+        browser.add(answer).await.refuses(StatusCode::BAD_REQUEST, text, what);
+    }
+    assert_eq!(site.kept().await, (0, 0));
+
+    // The same form more than once, also at the same moment, is one passkey and one mail.
+    let (phone, answer) = Passkey::create(&asked(Purpose::Add, 3_500).await, &says);
+    let answer = answer.to_string();
+    let typed = [("credential", answer.as_str())];
+    let answers = join_all((0..4).map(|_| browser.once(ADD, &typed))).await;
+    let sent = |answer: &two_projects::Answer| answer.headers.get("location").map(|to| to.to_str().unwrap().to_owned());
+    assert!(answers.iter().all(|answer| sent(answer).as_deref() == Some(DONE)), "{:?}", answers[0].text);
+    assert_eq!((site.kept().await, site.told().len()), ((1, 1), 1));
+
+    // Its question is used up, and one passkey is not added twice, nor somebody else's.
+    let options = browser.open("/account").await.options(ADD);
+    let (_, first) = Passkey::create(&options, &says);
+    browser.add(&first).await;
+    assert_eq!((browser.at.as_str(), site.kept().await), (DONE, (2, 2)), "{}", browser.page.text);
+    browser.add(&made(&options, &says)).await.refuses(StatusCode::BAD_REQUEST, late, "asked before");
+    let bo = site.stack.user("bo@example.test").await;
+    let of_bo = site.passkey(bo, None, &says).await;
+    for (what, text, passkey) in [("theirs", "This device has a passkey", &phone), ("Bo's", not_added, &of_bo)] {
+        let answer = passkey.made(&browser.options(ADD), &says);
+        browser.add(&answer).await.refuses(StatusCode::CONFLICT, text, what);
+    }
+    assert_eq!((site.kept().await, site.told().len()), ((3, 2), 2));
+
+    // There are ten at most. Those of a name that the pages had before do not count, and say so.
+    let made = made(&browser.options(ADD), &says).to_string();
+    let form = [("credential", made.as_str())];
+    for _ in 2..MAX_PASSKEYS {
+        site.passkey(person, None, &says).await;
+    }
+    assert_eq!(browser.once(ADD, &form).await.status, StatusCode::CONFLICT);
+    another.open("/account").await.says(StatusCode::OK, "You have as many passkeys as you can have.", "ten");
+    assert!(!another.asks(ADD), "{}", another.page.text);
+    let old = &site.ids().await[0];
+    site.sql(&format!("UPDATE auth_private.factors SET rp_id = 'old.example.test' WHERE id = '{old}'")).await;
+    another.open("/account").await.says(StatusCode::OK, "(made for old.example.test, signs nobody in here)", "old");
+    assert!(another.asks(ADD), "{}", another.page.text);
+    // Somebody has switched them off since the page was open.
+    site.silently(false).await;
+    browser.send(ADD, &form).await.refuses(StatusCode::BAD_REQUEST, "Passkeys are switched off here", "off");
+    site.stack.teardown().await;
+}
+
+/// Beside an authenticator app a passkey is added after the app's code, without a mail. Who has signed in with the
+/// passkey and removes it goes on with the app.
+#[tokio::test]
+async fn passkeys_beside_an_authenticator_app() {
+    let site = site().await;
+    site.allow_passkeys(true).await;
+    let says = Says::at(PAGES);
+    let secret = site.authenticator_app(None).await;
+    let mut browser = Browser::new(&site);
+    browser.open("/account").await.password().await.step(&shown(&secret, 0)).await.open("/account").await;
+    let (mut phone, made) = Passkey::create(&browser.options(ADD), &says);
+    browser.add(&made).await;
+    assert_eq!(browser.at, DONE, "{}", browser.page.text);
+
+    // The step is too old, or the sign-in.
+    let mut form = browser.fields(ADD);
+    form.insert("credential".to_owned(), Passkey::create(&browser.options(ADD), &says).1.to_string());
+    for at in ["step_at", "auth_time"] {
+        site.sql(&format!("UPDATE auth_private.sessions SET {at} = {at} - interval '11 minutes'")).await;
+        browser.post(ADD, form.clone()).await.refuses(StatusCode::FORBIDDEN, "Confirm it is you first.", at);
+        assert!(!browser.asks(ADD) && !browser.asks(REMOVE), "{at}: {}", browser.page.text);
+        site.sql(&format!("UPDATE auth_private.sessions SET {at} = now()")).await;
+    }
+    assert_eq!(site.kept().await, (1, 1));
+
+    let (mut with_phone, mut other) = (Browser::waiting(&site).await, Browser::waiting(&site).await);
+    for one in [&mut with_phone, &mut other] {
+        one.use_passkey(&mut phone, &says).await.open("/account").await;
+        assert!(one.asks("/account/step/remove"), "{}", one.page.text);
+    }
+    with_phone.send(REMOVE, &[]).await;
+    assert_eq!((with_phone.at.as_str(), site.kept().await.0), (DONE, 0), "{}", with_phone.page.text);
+    assert_eq!((with_phone.stays().await, other.stays().await, browser.stays().await), (true, false, true));
+    let steps = "SELECT count(*) FROM auth_private.sessions s JOIN auth_private.factors f ON f.id = s.step_factor \
+                  WHERE f.kind = 'totp' AND s.step_at IS NOT NULL";
+    assert_eq!(site.stack.scalar(steps).await, 2, "both have passed a step that is there");
     site.stack.teardown().await;
 }

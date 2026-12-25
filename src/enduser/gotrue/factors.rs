@@ -158,7 +158,7 @@ impl<'a> Call<'a> {
                 Err(wrong_code(kind))
             }
             Outcome::Refused(refused) => Err(refused),
-            Outcome::Gone => Err(Error::session_not_found()),
+            Outcome::Gone | Outcome::Taken => Err(Error::session_not_found()),
         }
     }
 

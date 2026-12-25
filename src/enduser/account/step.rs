@@ -15,7 +15,8 @@ use uuid::Uuid;
 use super::{A, Me, Overview, a, again, back, mail_first, optional_input, post, when};
 use crate::enduser::ended::{Ended, sessions_sql};
 use crate::enduser::factors::{
-    self, Ask, Enrolment, Kind, Look, MAX_NAME, Outcome, Owner, Proof, RecoveryCodes, Tried, Verdict, Written,
+    self, Answers, Ask, Enrolment, Kind, Look, MAX_NAME, Outcome, Owner, Proof, RecoveryCodes, Tried, Verdict, Written,
+    name_fits,
 };
 use crate::enduser::notices;
 use crate::enduser::pages::{Lang, Page, T, esc, html, t};
@@ -27,7 +28,7 @@ use crate::state::AppState;
 
 /// The section's own texts.
 #[derive(Clone, Copy)]
-enum S {
+pub(super) enum S {
     Title,
     Help,
     Warning,
@@ -59,7 +60,7 @@ enum S {
     AccountLocked,
 }
 
-fn s(lang: Lang, key: S) -> &'static str {
+pub(super) fn s(lang: Lang, key: S) -> &'static str {
     use S::*;
     match (lang, key) {
         (Lang::En, Title) => "Second step",
@@ -227,14 +228,12 @@ pub(super) fn confirm(page: &mut Page, lang: Lang) {
 // ------------------------------------------------------------------ the person's own
 
 /// Why nothing is changed.
-enum Not {
+pub(super) enum Not {
     /// They did not sign in or pass their second step lately, not with a mailed code for the first one, or the
     /// session has ended.
     Recent,
-    /// They have a device of that name.
-    Named,
-    /// They have as many as they can have.
-    Full,
+    /// The page says why.
+    Says(&'static str, StatusCode),
     Code(Refusal),
 }
 
@@ -251,19 +250,18 @@ impl From<AppError> for Not {
 }
 
 /// A change that was not made, and who asked for it.
-struct Refused {
-    me: Box<Me>,
-    why: Not,
+pub(super) struct Refused {
+    pub me: Box<Me>,
+    pub why: Not,
 }
 
 impl Refused {
     /// The account page, which says why.
-    async fn page(mut self, state: &AppState, ctx: &Ctx) -> Response {
+    pub async fn page(mut self, state: &AppState, ctx: &Ctx) -> Response {
         let lang = self.me.lang;
         let (text, status) = match self.why {
             Not::Recent => (a(lang, A::NeedsConfirm), StatusCode::FORBIDDEN),
-            Not::Named => (s(lang, S::NameTaken), StatusCode::CONFLICT),
-            Not::Full => (s(lang, S::Full), StatusCode::CONFLICT),
+            Not::Says(text, status) => (text, status),
             Not::Code(Refusal::Failed(err)) => return failure_page(ctx, lang, err),
             Not::Code(Refusal::Closed) => (t(lang, T::Expired), StatusCode::BAD_REQUEST),
             Not::Code(Refusal::Locked(wait)) => {
@@ -285,17 +283,18 @@ pub(super) fn retry_after(mut page: Response, wait: Option<i64>) -> Response {
     page
 }
 
-/// Decides on the person's second step while they are held, writes that and tells it. Only of somebody who signed in
-/// lately, and passed the step that there is.
-async fn change<T>(
+/// Decides on the person's second step or their passkeys while they are held, writes that and tells it. Only of
+/// somebody who signed in lately, and passed the step that there is.
+pub(super) async fn change<D>(
     state: &AppState,
     ctx: &Ctx,
     mut me: Me,
-    decide: impl Fn(&Ask, &Look) -> Result<Verdict<T>, Not>,
-) -> Result<T, Refused> {
+    answers: Option<Answers>,
+    decide: impl Fn(&Ask, &Look) -> Result<Verdict<D>, Not>,
+) -> Result<D, Refused> {
     let (tenant, lang) = (&ctx.tenant, me.lang);
     let owner = Owner::Person(me.session.user.id);
-    let ask = Ask { owner, session: Some(me.session.id), preview: None, address: ctx.ip, answers: None };
+    let ask = Ask { owner, session: Some(me.session.id), preview: None, address: ctx.ip, answers };
     let decide = |look: &Look| {
         let recent = look.signed_in_recently() && (!look.guarded() || look.passed_recently());
         if recent && !look.banned { decide(&ask, look) } else { Err(Not::Recent) }
@@ -318,6 +317,7 @@ async fn change<T>(
         }
         Ok(Outcome::Refused(why)) => why,
         Ok(Outcome::Gone) => Refusal::Closed.into(),
+        Ok(Outcome::Taken) => Not::Says(t(lang, T::PasskeyNotAdded), StatusCode::CONFLICT),
         Err(err) => err.into(),
     };
     Err(Refused { me: Box::new(me), why })
@@ -332,20 +332,20 @@ pub async fn add(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Respon
         Err(answer) => return answer,
     };
     let name = form.get("name").map(|name| name.trim()).unwrap_or_default();
-    if name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+    if !name_fits(name) {
         let text = t(me.lang, T::BadRequest);
         return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
     }
     let (lang, email, by_mail) = (me.lang, me.session.user.email.clone(), me.by_mail());
-    let added = change(&state, &ctx, me, |ask, look| {
+    let added = change(&state, &ctx, me, None, |ask, look| {
         if !look.guarded() && !by_mail {
             return Err(Not::Recent);
         }
         if !name.is_empty() && look.named(name) {
-            return Err(Not::Named);
+            return Err(Not::Says(s(lang, S::NameTaken), StatusCode::CONFLICT));
         }
         if look.full() {
-            return Err(Not::Full);
+            return Err(Not::Says(s(lang, S::Full), StatusCode::CONFLICT));
         }
         let new = Enrolment::new()?;
         let writes = new.store(&state.keyring, ctx.tenant.workspace_id, ask.owner, look, name)?;
@@ -398,7 +398,7 @@ pub async fn verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
     };
     let (id, code) = (factor_of(&form), form.get("code").map(|code| code.trim()).unwrap_or_default());
     let (lang, session, workspace) = (me.lang, me.session.id, ctx.tenant.workspace_id);
-    let verified = change(&state, &ctx, me, |ask, look| {
+    let verified = change(&state, &ctx, me, None, |ask, look| {
         let factor = look.factor(id).filter(|factor| !factor.verified).ok_or(Refusal::Closed)?;
         let checked = look.check(&state.keyring, workspace, factor, code)?;
         let proof = match proof_of(&state, workspace, factor.kind, checked) {
@@ -459,7 +459,7 @@ pub async fn remove(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         Err(answer) => return answer,
     };
     let id = factor_of(&form);
-    let removed = change(&state, &ctx, me, |ask, look| {
+    let removed = change(&state, &ctx, me, None, |ask, look| {
         let device = look.devices().find(|device| device.id == id).ok_or(Refusal::Closed)?;
         Ok(Verdict::Write((), factors::remove(ask, look, device.id)))
     });
@@ -477,7 +477,7 @@ pub async fn codes(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Resp
         Err(answer) => return answer,
     };
     let lang = me.lang;
-    let made = change(&state, &ctx, me, |ask, look| {
+    let made = change(&state, &ctx, me, None, |ask, look| {
         look.devices().next().ok_or(Refusal::Closed)?;
         let (set, writes) = RecoveryCodes::new(ask.owner, look, CODES)?;
         Ok(Verdict::Write(set, writes))

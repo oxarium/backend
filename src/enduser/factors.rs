@@ -21,8 +21,10 @@ use super::ended::{Ended, ended_row, held_sql, sessions_sql};
 use super::limits::{
     self, ADDRESS_FAILURES, CODE_ATTEMPTS, FAILURE_WINDOW_MIN, STEP_FAILURES, STEP_FAILURES_DAY, USER_FAILURES,
 };
+use super::passkeys::answered_sql;
 use super::store::{Attempt, NewRefresh, OPENING_ANSWER, PERSON_STATUS, REFRESH_DAYS, add_event};
 use super::users::{ACCOUNT_ID, consented, may_act};
+use super::webauthn::Added;
 use crate::crypto::{self, Aad, Keyring};
 use crate::db::pgwire::{DEADLOCK_DETECTED, StatementResult};
 use crate::domain::EnvironmentKind;
@@ -34,6 +36,8 @@ use crate::wsdb::{Conn, DbError, DbResult, affected, epoch, rows, statement};
 
 /// Factors that one account or person may have, verified or not.
 pub const MAX_FACTORS: usize = 10;
+/// Passkeys that one account or person may have for one name.
+pub const MAX_PASSKEYS: usize = 10;
 /// Characters of a factor's name, and of the issuer that an app gives.
 pub const MAX_NAME: usize = 120;
 /// Recovery codes of one set.
@@ -146,6 +150,8 @@ pub enum Answers {
     Challenge(Uuid, Uuid),
     /// The ticket of somebody who has passed the first step on the pages: a row of `challenges`, kind `second_step`.
     Ticket(Uuid),
+    /// The question that a new passkey answers. Its row, of the kind `webauthn`, is there once it was answered.
+    Question(Uuid),
     /// A field for this account in a form of `/account`, of the person whose it is. Also when they have withdrawn their
     /// consent: the account, its address and its second step are there when they come back.
     Form,
@@ -178,11 +184,11 @@ impl Ask {
     }
 
     /// The row that the code answers, and the data that it must have where a client says which row it is. That of a
-    /// ticket comes from a page's own seal.
+    /// ticket comes from a page's own seal, that of a question from its MAC.
     fn answered(&self) -> (Option<Uuid>, Option<Value>) {
         match self.answers {
             Some(Answers::Challenge(id, factor)) => (Some(id), Some(self.challenge_data(factor))),
-            Some(Answers::Ticket(id)) => (Some(id), None),
+            Some(Answers::Ticket(id) | Answers::Question(id)) => (Some(id), None),
             Some(Answers::Form) | None => (None, None),
         }
     }
@@ -275,11 +281,16 @@ pub struct Factor {
 #[derive(Debug, Deserialize)]
 pub struct Passkey {
     pub id: Uuid,
+    pub name: String,
     /// The name of the site that it was added under.
     pub rp_id: String,
     /// The id that its device gave it, in hex.
     pub credential_id: String,
     pub transports: Vec<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
 }
 
 /// The session that asks.
@@ -299,7 +310,7 @@ pub struct Step {
     age: f64,
 }
 
-/// What the code answers ([`Answers`]), when it is still there.
+/// What the code or the new passkey answers ([`Answers`]), when it is there.
 #[derive(Debug, Deserialize)]
 pub struct Challenge {
     pub expired: bool,
@@ -410,6 +421,10 @@ impl Look {
         self.staying().any(|factor| factor.name == name)
     }
 
+    pub fn passkey(&self, id: Uuid) -> Option<&Passkey> {
+        self.passkeys.iter().find(|passkey| passkey.id == id)
+    }
+
     /// They are as many as somebody may have.
     pub fn full(&self) -> bool {
         self.staying().count() >= MAX_FACTORS
@@ -472,6 +487,18 @@ crate::columns! {
                           AND (sf.project_id IS NULL OR sf.project_id = {t}.project_id)) END"
         ),
     }
+}
+
+/// SQL: the passkeys `f` that are `own` (SQL of a boolean), the oldest first ([`Passkey`]).
+pub(crate) fn passkeys_sql(own: &str) -> String {
+    format!(
+        "coalesce((SELECT jsonb_agg(jsonb_build_object( \
+                                      'id', f.id, 'name', f.name, 'rp_id', f.rp_id, 'transports', f.transports, \
+                                      'credential_id', encode(f.credential_id, 'hex'), \
+                                      'created_at', f.created_at, 'last_used_at', f.last_used_at) \
+                                    ORDER BY f.created_at, f.id) \
+                     FROM auth_private.factors f WHERE {own} AND f.kind = 'passkey'), '[]'::jsonb)"
+    )
 }
 
 /// SQL: the refresh token or code `t` passed a factor of its own account that is still there. The person's step, or
@@ -561,7 +588,7 @@ fn look_sql(person: bool) -> String {
             // Only production's pages open single sign-ons.
             "SELECT f.kind, s.step_at AS at FROM auth_private.factors f \
               WHERE f.id = s.step_factor AND $4::text = 'production'",
-            "ch.kind = 'second_step' AND ch.user_id = u.id AND $8::jsonb IS NULL",
+            "(ch.kind = 'second_step' AND ch.user_id = u.id OR ch.kind = 'webauthn') AND $8::jsonb IS NULL",
         )
     } else {
         (
@@ -584,7 +611,7 @@ fn look_sql(person: bool) -> String {
                FROM auth_private.refresh_tokens t JOIN auth_private.factors f ON f.id = t.step_factor \
               WHERE t.session_id = s.id AND t.project_id = $1 AND t.env = $4::text \
                 AND t.rotated_at IS NULL AND t.expires_at > now()",
-            "ch.kind = 'factor' AND ch.data = $8::jsonb",
+            "(ch.kind = 'factor' AND ch.data = $8::jsonb OR ch.kind = 'webauthn' AND $8::jsonb IS NULL)",
         )
     };
     format!(
@@ -605,11 +632,7 @@ fn look_sql(person: bool) -> String {
                                          'key_id', f.key_id, 'sealed', encode(f.sealed, 'hex'), \
                                          'last_step', f.last_step) ORDER BY f.created_at, f.id) \
                                   FROM auth_private.factors f WHERE {own} AND f.kind <> 'passkey'), '[]'), \
-           'passkeys', coalesce((SELECT jsonb_agg(jsonb_build_object( \
-                                          'id', f.id, 'rp_id', f.rp_id, 'transports', f.transports, \
-                                          'credential_id', encode(f.credential_id, 'hex')) \
-                                        ORDER BY f.created_at, f.id) \
-                                   FROM auth_private.factors f WHERE {own} AND f.kind = 'passkey'), '[]'), \
+           'passkeys', {passkeys}, \
            'codes', coalesce((SELECT jsonb_agg(rc.hash) \
                                 FROM auth_private.recovery_codes rc JOIN auth_private.factors f ON f.id = rc.factor_id \
                                WHERE {own} AND rc.used_at IS NULL), '[]'), \
@@ -622,6 +645,7 @@ fn look_sql(person: bool) -> String {
                                                    'data', ch.data) \
                            FROM auth_private.challenges ch WHERE ch.id = $7 AND {answers})) \
            FROM {from}",
+        passkeys = passkeys_sql(own),
         owner_wait = owner_wait_sql("decode($5, 'hex')"),
         address_wait = wait_sql("mfa_address", "decode($6, 'hex')", &[(ADDRESS_FAILURES, &minutes)]),
         codes_wait = wait_sql("mfa_recovery", "uuid_send($3)", &[(USER_FAILURES, &minutes)]),
@@ -665,6 +689,8 @@ pub enum Outcome<T, E> {
     Refused(E),
     /// The owner is gone or has withdrawn the consent.
     Gone,
+    /// Somebody else in the same place has the passkey that it adds. Nothing is written.
+    Taken,
 }
 
 /// One change of a second step, or one code for it: `decide` sees it while its owner is locked, and what it says is
@@ -680,6 +706,10 @@ pub async fn settle<T, E>(
     let mut tried = None;
     loop {
         let settled = match settle_once(conn, ask, tried.as_ref(), &decide).await {
+            Err(err) if err.unique_violation() == Some("factors_credential_key") => {
+                conn.rollback().await?;
+                return Ok(Outcome::Taken);
+            }
             Err(err) if err.sqlstate() == Some(DEADLOCK_DETECTED) => {
                 conn.rollback().await?;
                 settle_once(conn, ask, tried.as_ref(), &decide).await?
@@ -1260,15 +1290,7 @@ pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
             writes.end(&STEPLESS_ENDS, look.user, project, ask.session);
         }
         None if look.guarded() => {
-            // The one that asks goes on with another device of theirs, or without a step as everybody then does.
-            let next = look.devices().map(|device| device.id).find(|id| left.contains(id));
-            writes.add(
-                "UPDATE auth_private.sessions \
-                    SET step_factor = $2::uuid, step_method = CASE WHEN $2::uuid IS NOT NULL THEN step_method END, \
-                        step_at = CASE WHEN $2::uuid IS NOT NULL THEN step_at END \
-                  WHERE id = $1 AND NOT coalesce(step_factor = ANY($3::uuid[]), false)",
-                params![ask.session, next, array(&left)],
-            );
+            goes_on(&mut writes, ask, look, &left);
             writes.ends(
                 sessions_sql(
                     "user_id = $1 AND project_id IS NULL AND id IS DISTINCT FROM $2::uuid \
@@ -1279,6 +1301,36 @@ pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
         }
         _ => {}
     }
+    writes
+}
+
+/// The single sign-on that asks goes on when the factor that it passed is not among those that are `left`: with another
+/// device of the person, or without a step as everybody then does.
+fn goes_on(writes: &mut Writes, ask: &Ask, look: &Look, left: &[Uuid]) {
+    let next = look.devices().map(|device| device.id).find(|id| left.contains(id));
+    writes.add(
+        "UPDATE auth_private.sessions \
+            SET step_factor = $2::uuid, step_method = CASE WHEN $2::uuid IS NOT NULL THEN step_method END, \
+                step_at = CASE WHEN $2::uuid IS NOT NULL THEN step_at END \
+          WHERE id = $1 AND NOT coalesce(step_factor = ANY($3::uuid[]), false)",
+        params![ask.session, next, array(left)],
+    );
+}
+
+/// Removes `passkey`. The other sessions that it opened end, and nothing else: it guarded nothing.
+pub fn remove_passkey(ask: &Ask, look: &Look, passkey: Uuid) -> Writes {
+    let mut writes = Writes::default();
+    writes.add("DELETE FROM auth_private.factors WHERE id = $1", params![passkey]);
+    writes.tell(ask.owner, look, Change::Removed { kind: Kind::Passkey, last: false });
+    if ask.owner.ids().0.is_none() {
+        let left: Vec<Uuid> = look.all().into_iter().filter(|id| *id != passkey).collect();
+        goes_on(&mut writes, ask, look, &left);
+    }
+    let opened = json!([{ "method": Kind::Passkey.method(), "factor": passkey }]);
+    writes.ends(
+        sessions_sql("user_id = $1 AND id IS DISTINCT FROM $2::uuid AND methods @> $3::jsonb"),
+        params![look.user, ask.session, opened],
+    );
     writes
 }
 
@@ -1508,6 +1560,11 @@ pub(crate) fn typed_key(id: Uuid) -> String {
 
 // ------------------------------------------------------------------ new factors
 
+/// Whether mails and pages can show `name` as it is.
+pub fn name_fits(name: &str) -> bool {
+    name.chars().count() <= MAX_NAME && !name.chars().any(char::is_control)
+}
+
 /// An authenticator that is being added. The secret goes to whoever adds it, this once, and is stored sealed.
 pub struct Enrolment {
     pub id: Uuid,
@@ -1597,6 +1654,76 @@ impl RecoveryCodes {
         );
         Ok(Self { factor, codes })
     }
+}
+
+/// A passkey that a device has just made.
+pub struct NewPasskey<'a> {
+    pub id: Uuid,
+    /// What it is called at first.
+    pub name: &'a str,
+    pub rp_id: &'a str,
+    /// The question that the device answers with it.
+    pub asked: Uuid,
+    pub device: &'a Added,
+}
+
+/// Why a passkey is not added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfit {
+    /// Its question was answered before; `added`: with this very passkey.
+    Used { added: bool },
+    /// They have it.
+    Known,
+    /// They have as many as they may have.
+    Full,
+}
+
+/// `passkeys` are as many as one account or person may have for `rp_id`. Those of a name from before do not count.
+pub fn enough(passkeys: &[Passkey], rp_id: &str) -> bool {
+    passkeys.iter().filter(|passkey| passkey.rp_id == rp_id).count() >= MAX_PASSKEYS
+}
+
+/// Adds a passkey for `owner`, whose [`look`] this is and says of [`Answers::Question`] whether it was answered
+/// before. When somebody else has it, the change comes to [`Outcome::Taken`]. No session ends: it guards nothing.
+pub fn add_passkey(owner: Owner, look: &Look, new: &NewPasskey<'_>) -> Result<Writes, Unfit> {
+    let device = new.device;
+    let credential_id = HEXLOWER.encode(&device.credential_id);
+    let known = look.passkeys.iter().any(|passkey| passkey.credential_id == credential_id);
+    if look.challenge.is_some() {
+        return Err(Unfit::Used { added: known });
+    }
+    if known {
+        return Err(Unfit::Known);
+    }
+    if enough(&look.passkeys, new.rp_id) {
+        return Err(Unfit::Full);
+    }
+    let mut writes = Writes::default();
+    writes.add(answered_sql("$1::uuid"), params![new.asked]);
+    writes.add(
+        "INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, verified_at, credential_id, \
+                                           public_key, rp_id, sign_count, transports, aaguid, backup_eligible, \
+                                           backed_up, holder_checked) \
+         VALUES ($1, $2, $3, 'passkey', $4, now(), decode($5, 'hex'), decode($6, 'hex'), $7, $8, $9, $10, $11, $12, \
+                 $13)",
+        params![
+            new.id,
+            look.user,
+            owner.ids().0,
+            new.name,
+            credential_id,
+            HEXLOWER.encode(&device.public_key),
+            new.rp_id,
+            device.sign_count,
+            json!(device.transports),
+            device.aaguid,
+            device.backup_eligible,
+            device.backed_up,
+            device.verified
+        ],
+    );
+    writes.tell(owner, look, Change::Added(Kind::Passkey));
+    Ok(writes)
 }
 
 #[cfg(test)]

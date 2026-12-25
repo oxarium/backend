@@ -590,7 +590,7 @@ impl<'a> Step<'a> {
                 Err(Refusal::Wrong(kind))
             }
             Outcome::Refused(refusal) => Err(refusal),
-            Outcome::Gone => Err(Refusal::Closed),
+            Outcome::Gone | Outcome::Taken => Err(Refusal::Closed),
         }
     }
 

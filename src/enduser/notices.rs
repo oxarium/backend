@@ -197,17 +197,16 @@ pub fn password_elsewhere(state: &AppState, tenant: &Tenant, lang: Lang, to: &st
     queue(state, tenant, to, subject, &[&body, &help], "password_elsewhere");
 }
 
-/// What happened to the second step of an account of `app` (auth.md
-/// "Phase B: the second step"), to its address; without one to the person's
-/// own, which guards the workspace's pages and is set on `/account`.
+/// What happened to the second step or a passkey of an account of `app`
+/// (auth.md "Phase B: the second step", "Phase B: passkeys"), to its
+/// address; without one to the person's own, which are for the workspace's
+/// pages and stand on `/account`.
 pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: Option<&str>, change: Change) {
     let own = app.is_none();
     let app = app.unwrap_or(&tenant.workspace_name);
     let device = |kind| match (lang, kind) {
-        (Lang::En, Kind::Passkey) => "A passkey",
         (Lang::En, Kind::Phone) => "A phone number",
         (Lang::En, _) => "An authenticator app",
-        (Lang::Id, Kind::Passkey) => "Passkey",
         (Lang::Id, Kind::Phone) => "Nomor telepon",
         (Lang::Id, _) => "Aplikasi autentikator",
     };
@@ -219,6 +218,11 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
                  find them."
                     .to_owned(),
             ),
+            Change::Added(Kind::Passkey) => (
+                format!("A passkey was added to your {app} account"),
+                "From now on whoever has it can sign in to your account without a password and without a code."
+                    .to_owned(),
+            ),
             Change::Added(kind) => (
                 format!("{} was added to your {app} account", device(kind)),
                 "From now on it can confirm that it is you who signs in. Other sessions that had not confirmed that \
@@ -228,6 +232,11 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
             Change::Removed { kind: Kind::RecoveryCode, .. } => (
                 format!("The recovery codes of your {app} account were deleted"),
                 "They no longer work. Without your authenticator app, only the app's support can help you sign in."
+                    .to_owned(),
+            ),
+            Change::Removed { kind: Kind::Passkey, .. } => (
+                format!("A passkey was removed from your {app} account"),
+                "It no longer signs in to your account. Other sessions that it had opened were signed out."
                     .to_owned(),
             ),
             Change::Removed { kind, last: false } => (
@@ -252,8 +261,8 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
             Change::Reset { password, pages } => (
                 format!("The second step of your {app} account was reset"),
                 format!(
-                    "The support of {app} removed your authenticator apps and recovery codes and signed your account \
-                     out everywhere. {}{} You can add a second step again once you have signed in.",
+                    "The support of {app} removed your authenticator apps, recovery codes and passkeys and signed your \
+                     account out everywhere. {}{} You can add them again once you have signed in.",
                     if password {
                         "If it had a password, that one no longer works: choose \"Forgot password\" to set a new one."
                     } else {
@@ -278,6 +287,11 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
                  tempat yang hanya Anda ketahui."
                     .to_owned(),
             ),
+            Change::Added(Kind::Passkey) => (
+                format!("Passkey ditambahkan ke akun {app} Anda"),
+                "Mulai sekarang siapa pun yang memegangnya bisa masuk ke akun Anda tanpa kata sandi dan tanpa kode."
+                    .to_owned(),
+            ),
             Change::Added(kind) => (
                 format!("{} ditambahkan ke akun {app} Anda", device(kind)),
                 "Mulai sekarang ini bisa memastikan bahwa Andalah yang masuk. Sesi lain yang belum memastikannya telah \
@@ -288,6 +302,12 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
                 format!("Kode pemulihan akun {app} Anda dihapus"),
                 "Kode-kode itu tidak berlaku lagi. Tanpa aplikasi autentikator, hanya dukungan aplikasi tersebut yang \
                  bisa membantu Anda masuk."
+                    .to_owned(),
+            ),
+            Change::Removed { kind: Kind::Passkey, .. } => (
+                format!("Passkey dihapus dari akun {app} Anda"),
+                "Passkey itu tidak bisa lagi dipakai untuk masuk ke akun Anda. Sesi lain yang dibuka dengannya telah \
+                 dikeluarkan."
                     .to_owned(),
             ),
             Change::Removed { kind, last: false } => (
@@ -312,8 +332,8 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
             Change::Reset { password, pages } => (
                 format!("Langkah kedua akun {app} Anda direset"),
                 format!(
-                    "Dukungan {app} menghapus aplikasi autentikator dan kode pemulihan Anda serta mengeluarkan akun \
-                     Anda dari semua perangkat. {}{} Anda bisa menambahkan langkah kedua lagi setelah masuk.",
+                    "Dukungan {app} menghapus aplikasi autentikator, kode pemulihan, dan passkey Anda serta \
+                     mengeluarkan akun Anda dari semua perangkat. {}{} Anda bisa menambahkannya lagi setelah masuk.",
                     if password {
                         "Jika akun Anda punya kata sandi, kata sandi itu tidak berlaku lagi: pilih \"Lupa kata sandi\" \
                          untuk membuat yang baru."
@@ -334,6 +354,14 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
         },
     };
     let help = match (lang, change) {
+        (Lang::En, Change::Added(Kind::Passkey)) if own => {
+            "If you did not do this, somebody else can sign in to your account: remove the passkey on your account \
+             page now and set a new password."
+        }
+        (Lang::Id, Change::Added(Kind::Passkey)) if own => {
+            "Jika bukan Anda, ada orang lain yang bisa masuk ke akun Anda: segera hapus passkey itu di halaman akun \
+             Anda dan buat kata sandi baru."
+        }
         // Whoever added a device can keep the owner from setting a new password.
         (Lang::En, Change::Added(kind)) if kind != Kind::RecoveryCode => {
             "If you did not do this, somebody else can sign in to your account: contact the app's support now."
@@ -352,10 +380,14 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
         (Lang::En, _) => "If you did not do this, change your password and contact the app's support now.",
         (Lang::Id, _) => "Jika bukan Anda, segera ganti kata sandi Anda dan hubungi dukungan aplikasi tersebut.",
     };
-    let page = match lang {
-        Lang::En => format!("Your second step is on your account page: {}", account_url(tenant)),
-        Lang::Id => format!("Langkah kedua Anda ada di halaman akun Anda: {}", account_url(tenant)),
+    let passkey = matches!(change, Change::Added(Kind::Passkey) | Change::Removed { kind: Kind::Passkey, .. });
+    let stands = match lang {
+        Lang::En if passkey => "Your passkeys are on your account page:",
+        Lang::En => "Your second step is on your account page:",
+        Lang::Id if passkey => "Passkey Anda ada di halaman akun Anda:",
+        Lang::Id => "Langkah kedua Anda ada di halaman akun Anda:",
     };
+    let page = format!("{stands} {}", account_url(tenant));
     let lines = [body.as_str(), help, page.as_str()];
     queue(state, tenant, to, subject, &lines[..if own { 3 } else { 2 }], "second_step");
 }

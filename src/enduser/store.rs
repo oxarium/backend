@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
 use crate::enduser::factors::{Passed, Proof, Writes, pages_gate, project_gate};
-use crate::enduser::passkeys::{PASSKEY, Used};
+use crate::enduser::passkeys::{PASSKEY, Used, answered_sql};
 use crate::enduser::profile::{self, Metadata, Method, Profile, WayIn, account_of};
 use crate::enduser::token::{AAL1, AAL2};
 use crate::enduser::users::ACCOUNT_ID;
@@ -681,9 +681,8 @@ static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
 
 /// The session that a passkey opens; `$8` to `$13` are [`Used::params`]. What its device has signed counts once: the
 /// random part of the question is written down as the id of a row, and of two such calls, also at the same moment, the
-/// second finds it there. The row stays for two hours ([`purge_expired`]), and no question counts for that long.
-/// The passkey has to be there still, under the name that was asked for, with a counter that goes up where it has one.
-/// On the pages it is both steps, and only when the device has checked who holds it.
+/// second finds it there. The passkey has to be there still, under the name that was asked for, with a counter that
+/// goes up where it has one. On the pages it is both steps, and only when the device has checked who holds it.
 static PASSKEY_SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     let insert = session_insert(
         "jsonb_build_array(jsonb_build_object('method', 'passkey', 'factor', used.id, \
@@ -693,9 +692,7 @@ static PASSKEY_SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
         &format!("FROM used WHERE $7::uuid IS NOT NULL OR ($13::boolean AND {})", pages_gate("$2::uuid", "$9::uuid")),
     );
     format!(
-        "WITH asked AS (INSERT INTO auth_private.challenges (id, kind, expires_at) \
-                        VALUES ($8::uuid, 'webauthn', now() + interval '1 hour') \
-                        ON CONFLICT DO NOTHING RETURNING id), \
+        "WITH asked AS ({answered} ON CONFLICT DO NOTHING RETURNING id), \
               used AS (UPDATE auth_private.factors f \
                           SET sign_count = $11::bigint, backed_up = $12::boolean, last_used_at = now() \
                          FROM asked \
@@ -703,7 +700,8 @@ static PASSKEY_SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
                           AND f.project_id IS NOT DISTINCT FROM $7::uuid AND f.rp_id = $10::text \
                           AND (f.sign_count < $11::bigint OR (f.sign_count = 0 AND $11::bigint = 0)) \
                        RETURNING f.id) \
-         {insert}"
+         {insert}",
+        answered = answered_sql("$8::uuid"),
     )
 });
 

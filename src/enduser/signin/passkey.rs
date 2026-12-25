@@ -21,8 +21,6 @@ use crate::enduser::web::{Ctx, failure_page, message_page};
 use crate::enduser::webauthn::{Answer, Refused, Shown};
 use crate::enduser::{connect, limit_tripped, mail};
 use crate::error::{AppError, AppResult};
-use crate::repo;
-use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
 use crate::wsdb::Conn;
 
@@ -35,7 +33,13 @@ fn question<'a>(site: &'a Site, pre: &'a str) -> Question<'a> {
 pub(super) fn button(page: &mut Page, ctx: &Ctx, c: &Context, pre: &str) -> AppResult<()> {
     let Some(site) = Site::pages(&ctx.tenant.issuer) else { return Ok(()) };
     let options = question(&site, pre).ask(&ctx.macs, OffsetDateTime::now_utc())?.to_sign_in(&site);
-    page.passkey_form("/signin/passkey", &ctx.macs.csrf(pre), &[("flow", c.sealed.as_str())], "get", &options);
+    page.passkey_form(
+        "/signin/passkey",
+        &ctx.macs.csrf(pre),
+        &[("flow", c.sealed.as_str())],
+        Purpose::SignIn,
+        &options,
+    );
     page.button(page.t(T::PasskeySignIn), None, c.methods.password || c.methods.email_code);
     page.end_form();
     Ok(())
@@ -123,9 +127,7 @@ async fn proven(
         return Err(No::Blocked);
     }
     let (asked, shown) = read(ctx, &site, pre, credential)?;
-    // This process remembers the settings for a while. Passkeys that somebody has just switched off open nothing.
-    let settings = repo::enduser::settings(&state.db, ctx.tenant.workspace_id).await?;
-    if !settings.is_some_and(|row| Methods::of(&state.config, &row).passkey) {
+    if !passkeys::on_now(state, ctx.tenant.workspace_id).await? {
         return Err(No::Off);
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;

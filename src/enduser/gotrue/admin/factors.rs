@@ -87,7 +87,7 @@ pub(super) async fn delete(
         let (shown, written) = match outcome {
             Outcome::Written(shown, written) => (shown, written),
             Outcome::Refused(refused) => return Err(refused),
-            Outcome::Wrong(..) | Outcome::Gone => return Err(no_user()),
+            Outcome::Wrong(..) | Outcome::Gone | Outcome::Taken => return Err(no_user()),
         };
         written.ended.tell(&state, workspace).await;
         if let Some((to, change)) = written.notice {
