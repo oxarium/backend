@@ -5175,6 +5175,64 @@ async fn what_a_bucket_replaced_on_the_server_goes_a_week_later() {
     c.drop_test_databases().await;
 }
 
+/// A database that was archived before a bucket took over from the storage on the server comes back
+/// from there, and goes to the bucket once it runs.
+#[tokio::test]
+async fn a_database_archived_before_the_bucket_came_is_woken_from_the_server() {
+    use oxarium_backend::db::storage::follow;
+    let here = FakeS3::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), here.endpoint.clone());
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "quiet").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    app.post_empty(&format!("/v1/databases/{id}/archive"), auth).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let last = desired["operations"].as_array().unwrap().iter().find(|o| o["kind"] == "postgres.backup").unwrap();
+    let done =
+        json!([{ "id": last["id"], "state": "succeeded", "result": { "backup": "base_000000010000000000000002" } }]);
+    c.db_node.report(desired["generation"].as_i64().unwrap(), json!([]), done).await.assert(200, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "archived");
+    backed_up(&here, id);
+    sqlx::query("INSERT INTO database_backups VALUES ($1, 'base_000000010000000000000002', now(), now(), 1)")
+        .bind(id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+
+    app.post_empty(&format!("/v1/databases/{id}/unarchive"), auth).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    // Its node reads there with this database's own key, and nothing moves it before it is back.
+    let told = async || {
+        let woken = postgres_instances(&c.db_node.desired(0, 0).await.body);
+        woken.into_iter().find(|i| i["spec"]["database_id"] == id.to_string()).unwrap()["spec"].clone()
+    };
+    let spec = told().await;
+    let root = app.state.config.server_storage().unwrap().1.unwrap();
+    assert_eq!(spec["init"]["from_prefix"], format!("databases/{id}/"));
+    let from = &spec["backup"]["storage"];
+    assert_eq!((&from["endpoint"], &from["access_key_id"]), (&json!(here.endpoint), &json!(format!("db-{id}"))));
+    assert_eq!(from["secret_access_key"], json!(root.secret_for(&format!("db-{id}"))));
+    follow(&app.state).await;
+    assert_eq!(told().await, spec, "it is still being restored");
+
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+    follow(&app.state).await;
+    let to = &told().await["backup"]["storage"];
+    assert_eq!((&to["endpoint"], &to["access_key_id"]), (&json!(c.s3.endpoint), &json!("test-access-key")));
+    c.drop_test_databases().await;
+}
+
 /// Backup downloads (database.md "Retention by plan"): a throwaway restore of
 /// the backup dumps it to a presigned URL; the link is handed out only from
 /// the download itself, admin+ only, one at a time and three a day. The storage

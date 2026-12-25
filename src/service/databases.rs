@@ -1444,6 +1444,7 @@ pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> 
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Write)?;
     crate::db::storage::require(state)?;
+    let from_server = crate::db::storage::archived_here(state, row.id).await?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
@@ -1454,8 +1455,13 @@ pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> 
     if let (Some(workspace_id), Some(project_id)) = (row.workspace_id, row.project_id) {
         crate::platform::free::ensure_active_room(&mut tx, state, workspace_id, project_id).await?;
     }
-    let params =
-        json!({ "reason": crate::db::controller::UNARCHIVE, "node_id": null, "force": true, "phase": "restoring" });
+    let params = json!({
+        "reason": crate::db::controller::UNARCHIVE,
+        "node_id": null,
+        "force": true,
+        "phase": "restoring",
+        "from_server": from_server,
+    });
     repo::databases::set_op(&mut *tx, row.id, "restoring", Some("move"), Some(&params)).await?;
     audit_db(&mut tx, &audit, &row, "database.restore_requested", json!({ "unarchive": true })).await?;
     repo::fleet::notify_scheduler(&mut tx).await?;

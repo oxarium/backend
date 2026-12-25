@@ -611,13 +611,24 @@ fn inject_backup_secrets(
     instances: &mut [DesiredInstance],
     keys: &[repo::databases::BackupKey],
 ) -> AppResult<()> {
-    let Some(storage) = state.config.databases.backup.as_ref() else { return Ok(()) };
+    let Some(in_use) = state.config.databases.backup.as_ref() else { return Ok(()) };
     for inst in instances.iter_mut().filter(|i| i.kind == "postgres") {
         let Some(database_id) = spec::database_id(&inst.spec) else { continue };
         let Some(row) = keys.iter().find(|k| k.id == database_id) else { continue };
         let key = state.keyring.open(&row.backup_key_id, &row.backup_key_sealed, Aad::DbBackupKey { database_id })?;
+        // Its spec may still name the storage that a bucket replaced on this server.
+        let named = inst.spec.pointer("/backup/storage/endpoint").and_then(Value::as_str);
+        let left = if named == Some(in_use.endpoint.as_str()) {
+            None
+        } else {
+            state.config.server_storage().filter(|(left, _)| named == Some(left.endpoint.as_str()))
+        };
+        let (storage, root) = match &left {
+            Some((left, root)) => (left, root.as_ref()),
+            None => (in_use, state.config.databases.storage_root.as_ref()),
+        };
         // The server's own storage: a key of this database's, never the installation's.
-        let own = state.config.databases.storage_root.as_ref().map(|root| {
+        let own = root.map(|root| {
             let key_id = spec::storage_principal(&inst.spec, database_id, row.backed_up).key_id();
             let secret = root.secret_for(&key_id);
             (key_id, secret)

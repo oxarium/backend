@@ -262,7 +262,11 @@ pub(super) async fn create_instance(
     let windows = plan_windows(state, row).await?;
     repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let versions = repo::fleet::agent_versions(&mut *conn, &[node_id]).await?;
-    let storage = crate::db::storage::of(&mut *conn, state).await?;
+    let left = crate::db::storage::woken_from(state, row);
+    let storage = match &left {
+        Some(left) => Some(left),
+        None => crate::db::storage::of(&mut *conn, state).await?,
+    };
     let spec = spec::build(&spec::SpecInput {
         db: row,
         credentials: &credentials,
@@ -1007,8 +1011,9 @@ async fn move_step(
             if let Some(arch) = row.archived_arch.as_deref() {
                 exclude.extend(cap.arch.iter().filter(|(_, a)| a.as_str() != arch).map(|(id, _)| *id));
             }
-            let init =
-                spec::init_restore(spec::key_prefix(state.config.databases.backup.as_ref()), row.id, json!("latest"));
+            let left = crate::db::storage::woken_from(state, row);
+            let from = left.as_ref().or(state.config.databases.backup.as_ref());
+            let init = spec::init_restore(spec::key_prefix(from), row.id, json!("latest"));
             if let Some(id) = place_new(conn, state, cap, row, preferred, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
             }
@@ -1021,6 +1026,9 @@ async fn move_step(
             finish_op(conn, row.id, "ready", None).await?;
             if reason == UNARCHIVE {
                 repo::databases::set_unarchived(&mut *conn, row.id).await?;
+                if crate::db::storage::woken_from(state, row).is_some() {
+                    crate::db::storage::look_again(state);
+                }
                 audit(conn, row, "database.unarchived", json!({ "node_id": t.node_id })).await?;
                 *routes = true;
                 return Ok(());

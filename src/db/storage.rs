@@ -20,7 +20,7 @@ use crate::db::{controller, spec};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
 use crate::platform_backup::epoch;
-use crate::repo;
+use crate::repo::{self, databases::DatabaseRow};
 use crate::state::AppState;
 
 /// Databases whose specs are built again per maintenance pass.
@@ -85,22 +85,54 @@ async fn follow_batch(state: &AppState) -> AppResult<()> {
     )
     .await?;
     conn.done();
+    let mut told = 0;
     for id in &ids {
         let mut tx = state.db.begin().await?;
         match repo::databases::lock_one(&mut tx, *id).await? {
-            Some(row) if row.status != "deleting" => {}
+            // One that comes back from the storage on this server follows once it runs.
+            Some(row) if row.status != "deleting" && woken_from(state, &row).is_none() => {}
             _ => continue,
         }
         let bumped = controller::respec(&mut tx, state, *id).await?;
         repo::databases::backup_place_changed(&mut *tx, *id).await?;
         Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
+        told += 1;
     }
     if ids.is_empty() {
         *agreed.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), storage.is_some()));
-    } else {
-        tracing::info!(databases = ids.len(), archive = storage.is_some(), "database specs follow the backup storage");
+    } else if told > 0 {
+        tracing::info!(databases = told, archive = storage.is_some(), "database specs follow the backup storage");
     }
     Ok(())
+}
+
+/// [`follow`] compares the specs in its next pass.
+pub fn look_again(state: &AppState) {
+    *state.databases.storage_agreed.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Whether an archived database's last backup is in the storage that a bucket replaced on this
+/// server and not in the bucket: it comes back from there.
+pub async fn archived_here(state: &AppState, id: Uuid) -> AppResult<bool> {
+    let (Some(left), Some(bucket)) = (state.config.storage_left(), &state.config.databases.backup) else {
+        return Ok(false);
+    };
+    let Some(last) = repo::databases::backups(&state.db, id).await?.into_iter().next() else { return Ok(false) };
+    let name = format!("{}basebackups_005/{}", spec::backup_prefix(id), last.name);
+    for (storage, expected) in [(bucket, false), (&left, true)] {
+        let client = S3Client::new(storage, state.fleet.provider.clone()).map_err(AppError::internal)?;
+        let holds = client.prefix_bytes(&name, 1).await.map_err(AppError::internal)? != Some(0);
+        if holds != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The storage a database is being woken from when it is not the one in use ([`archived_here`]).
+pub fn woken_from(state: &AppState, row: &DatabaseRow) -> Option<BackupStorage> {
+    let here = row.op_params.as_ref()?.get("from_server")?.as_bool()?;
+    here.then(|| state.config.storage_left())?
 }
 
 /// The object at `key`: one from before a bucket took over is still on this server. `bucket` is the
