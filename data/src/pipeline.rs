@@ -23,13 +23,16 @@
 
 use crate::wire::{self, Out, ServerError, WireError, frontend};
 
-/// Every variable of a request, for this transaction only.
+/// Every variable of a request, for this transaction only. A request that may write keeps what the database says
+/// (`default_transaction_read_only`, on while it has no room): Postgres refuses `off` after a transaction's first
+/// query, and functions that only read have to go on.
 pub const SETTINGS_SQL: &str = "SELECT set_config('role', $1, true), set_config('request.jwt.claims', $2, true), \
      set_config('request.jwt.claim.sub', $3, true), set_config('request.method', $4, true), \
      set_config('request.path', $5, true), set_config('request.headers', $6, true), \
      set_config('request.cookies', $7, true), set_config('statement_timeout', $8, true), \
      set_config('search_path', $9, true), set_config('work_mem', $10, true), \
-     set_config('transaction_read_only', $11, true)";
+     set_config('transaction_read_only', CASE $11 WHEN 'on' THEN 'on' \
+         ELSE current_setting('transaction_read_only') END, true)";
 
 /// Segment B: what a request may have left in the session goes, as with `DISCARD ALL` (which cannot stand
 /// beside other statements and would take what is prepared): settings, held cursors, temporary tables and the
