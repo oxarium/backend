@@ -729,7 +729,7 @@ mod tests {
         let of = |stored: String| Profile { factors: Some(stored_as(&stored)), ..ana() };
         let factor = |id: Uuid, kind: &str, status: &str| {
             let name = "a \"name\"";
-            json!({ "id": id, "factor_type": kind, "status": status, "friendly_name": name, "phone": null })
+            json!({ "id": id, "factor_type": kind, "status": status, "friendly_name": name, "phone": "" })
         };
         let both = of(json!([factor(phone, "totp", "verified"), factor(tablet, "totp", "unverified")]).to_string());
         let named = serde_json::to_value(both.second_step().unwrap()).unwrap();
