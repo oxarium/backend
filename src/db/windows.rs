@@ -31,6 +31,11 @@ pub const OWN_STORAGE: Windows = Windows { pitr_days: 3, download_days: 4 };
 const _: () = assert!(SELF_HOST.pitr_days <= SELF_HOST.download_days);
 const _: () = assert!(OWN_STORAGE.pitr_days < OWN_STORAGE.download_days);
 
+/// The windows of a self-hosted server; `own`: its backups are on its own disk.
+pub const fn self_hosted(own: bool) -> Windows {
+    if own { OWN_STORAGE } else { SELF_HOST }
+}
+
 /// The windows a plan gives.
 pub fn of_plan(plan: &str) -> Windows {
     if selectable(plan) {

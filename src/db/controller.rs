@@ -85,7 +85,7 @@ pub async fn plan_windows(state: &AppState, row: &DatabaseRow) -> AppResult<Opti
 
 /// A self-hosted server's windows: shorter with the backups on its own disk.
 fn self_host_windows(state: &AppState) -> super::windows::Windows {
-    if state.config.databases.storage_root.is_some() { super::windows::OWN_STORAGE } else { super::windows::SELF_HOST }
+    super::windows::self_hosted(state.config.databases.storage_root.is_some())
 }
 
 /// A self-hosted server gives its databases made before the window existed

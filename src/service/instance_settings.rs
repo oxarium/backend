@@ -311,6 +311,9 @@ fn env_value(config: &Config, f: &Field) -> Option<Value> {
 
 fn view(config: &Config, group: Group, stored: Option<&Stored>) -> View {
     let from_env = config.settings_env_groups().contains(&group.name());
+    // Nobody gave a bucket: the backups are on this server, if it was set up like that.
+    let nobodys = !from_env && stored.is_none() && group == Group::Storage;
+    let server = if nobodys { config.server_storage() } else { None };
     let mut values = Map::new();
     let mut secrets = BTreeMap::new();
     for f in group.fields() {
@@ -326,11 +329,17 @@ fn view(config: &Config, group: Group, stored: Option<&Stored>) -> View {
             values.insert(f.name.to_owned(), value.unwrap_or(Value::Null));
         }
     }
+    if let Some((storage, root)) = &server {
+        values.insert("endpoint".to_owned(), storage.endpoint.clone().into());
+        values.insert("bucket".to_owned(), storage.bucket.clone().into());
+        let windows = crate::db::windows::self_hosted(root.is_some());
+        values.insert("pitr_days".to_owned(), windows.pitr_days.into());
+    }
     let applied_at = config.settings_applied.iter().find(|(g, _)| g == group.name()).map(|(_, at)| *at);
     let (source, applied, updated_at, updated_by) = match (from_env, stored) {
         (true, _) => ("environment", true, None, None),
         (false, Some(s)) => ("api", applied_at == Some(s.updated_at), Some(s.updated_at), s.updated_by.clone()),
-        (false, None) => ("unset", applied_at.is_none(), None, None),
+        (false, None) => (if server.is_some() { "server" } else { "unset" }, applied_at.is_none(), None, None),
     };
     View { group: group.name(), source, applied, restart: None, values, secrets, updated_at, updated_by }
 }
