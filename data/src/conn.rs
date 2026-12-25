@@ -187,7 +187,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             stream,
             rbuf: BytesMut::with_capacity(8192),
             wbuf: BytesMut::with_capacity(1024),
-            own: Own::new(BASE64URL_NOPAD.encode(&tag)),
+            own: Own::new(BASE64URL_NOPAD.encode(&tag))?,
             cancel_key: None,
             origin: None,
         };
@@ -325,7 +325,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             left: false,
         };
         let mut rows = Rows { room: room.map(|r| (Patience::of(r), r.max)), ..Rows::default() };
-        let settings_parse = u8::from(!self.own.prepared);
         while !x.done() {
             let (tag, len) = self.head().await?;
             let step = match tag {
@@ -370,11 +369,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             }
         }
         (out.rows, out.charge, out.dropped) = (rows.rows, rows.charge, rows.dropped);
-        // The settings statement is the first Parse when it was sent.
-        if !self.own.prepared && x.parsed > 0 {
-            self.own.prepared = true;
-        }
-        out.parsed = statement.prepare && x.parsed > settings_parse;
+        self.own.prepared = x.own_prepared();
+        out.parsed = x.prepared();
         out.bound = x.bound;
         out.closed = x.closed;
         Ok(out)
