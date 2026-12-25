@@ -253,7 +253,7 @@ impl From<AppError> for Not {
 
 /// A change that was not made, and who asked for it.
 struct Refused {
-    me: Me,
+    me: Box<Me>,
     why: Not,
 }
 
@@ -321,7 +321,7 @@ async fn change<T>(
         Ok(Outcome::Gone) => Refusal::Closed.into(),
         Err(err) => AppError::from(err).into(),
     };
-    Err(Refused { me, why })
+    Err(Refused { me: Box::new(me), why })
 }
 
 /// `POST /account/step` (`name`, recent sign-in): one more authenticator app. The answer has its secret, this once.

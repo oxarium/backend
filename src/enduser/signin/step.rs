@@ -299,7 +299,7 @@ enum Whose<'a> {
     /// The person's, with their sealed ticket.
     Person(&'a str),
     /// That of their account in the project that the flow goes to.
-    Account { flow: &'a Flow, client: &'a Client, session: Session },
+    Account { flow: &'a Flow, client: &'a Client, session: Box<Session> },
     /// The person's, who is signed in with this session: `/account` asks for a recent one.
     Again(Uuid),
 }
@@ -420,7 +420,7 @@ impl<'a> Step<'a> {
             Ok(Some((conn, session, _))) => match session.account {
                 Some(id) => {
                     let asks = Some(session.id);
-                    let whose = Whose::Account { flow, client, session };
+                    let whose = Whose::Account { flow, client, session: Box::new(session) };
                     Ok((of(whose, Owner::Account { project, id }, asks, None), conn))
                 }
                 None => Err(see_other(&format!("/consent?flow={}", c.sealed), &[])),
