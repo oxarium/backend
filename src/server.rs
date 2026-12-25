@@ -7,8 +7,10 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -17,7 +19,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -36,6 +39,47 @@ const LEAVING: Duration = Duration::from_millis(250);
 /// How much longer a connection has that brought no request yet: it was opened a moment ago, and its
 /// first one is on the way.
 const FIRST_REQUEST: Duration = Duration::from_millis(500);
+
+/// What one read of a connection takes at most. hyper doubles a connection's read buffer after each read that fills it
+/// (8 KiB at first), up to [`MAX_BUF_SIZE`] beside what it held before, and keeps it until the connection ends: 120 KiB
+/// after one body of 64 KiB. A read of this size never fills it; the buffer grows only for a head that needs it.
+const READ: u64 = 8 * 1024 - 1;
+
+/// A connection that is read [`READ`] bytes at a time.
+struct Evenly(Take<TcpStream>);
+
+impl AsyncRead for Evenly {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        self.0.set_limit(READ);
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Evenly {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(self.0.get_mut()).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(self.0.get_mut()).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.get_ref().is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(self.0.get_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(self.0.get_mut()).poll_shutdown(cx)
+    }
+}
 
 /// Raises the open-files soft limit to the hard limit (as the Go runtime
 /// does): container and systemd defaults are a soft 1024, which a few hundred
@@ -134,7 +178,7 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                     }
                 });
                 let conn = builder
-                    .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
+                    .serve_connection(TokioIo::new(Evenly(stream.take(READ))), TowerToHyperService::new(service))
                     .with_upgrades();
                 let mut stop = stop_rx.clone();
                 let alive = alive_rx.clone();
