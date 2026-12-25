@@ -8,8 +8,8 @@
 //! the next segment would fail with it. The answer is safe once A's `ReadyForQuery` says idle:
 //! deferred constraints report between the last `CommandComplete` and it.
 //!
-//! **Segment B** (a simple query of its own, written right behind A): `RESET ALL`, the advisory
-//! locks, `UNLISTEN *`, then `LISTEN pgrst` again. It runs after an error in A too, and nothing of
+//! **Segment B** (a simple query of its own, written right behind A): all that a statement can leave in a
+//! session goes ([`CLEAR_SQL`]), then `LISTEN pgrst` again. It runs after an error in A too, and nothing of
 //! the request waits for it. A connection whose B did not end cleanly is closed.
 //!
 //! Every request sets every variable, `role` and the claims included, so nothing that a function
@@ -30,8 +30,14 @@ pub const SETTINGS_SQL: &str = "SELECT set_config('role', $1, true), set_config(
      set_config('search_path', $9, true), set_config('work_mem', $10, true), \
      set_config('transaction_read_only', $11, true)";
 
-/// Segment B: what a request may have left in the session goes.
-pub const CLEAR_SQL: &str = "RESET ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst";
+/// Segment B: what a request may have left in the session goes, as with `DISCARD ALL` (which cannot stand
+/// beside other statements and would take what is prepared): settings, held cursors, locks, channels.
+pub const CLEAR_SQL: &str = "RESET ALL; CLOSE ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst";
+
+/// The same after a request that could write, with its temporary tables and the last numbers it took from
+/// sequences. Postgres refuses both in a read-only transaction.
+pub const CLEAR_WRITTEN_SQL: &str = "RESET ALL; CLOSE ALL; DISCARD TEMP; DISCARD SEQUENCES; \
+    SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst";
 
 const TEXT: u32 = 25;
 
@@ -297,7 +303,9 @@ mod tests {
         while let Some(m) = take(&mut buf).unwrap() {
             tags.push(m.tag);
             if m.tag == b'Q' {
-                assert_eq!(&m.body[..], b"RESET ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst\0");
+                let clear = "RESET ALL; CLOSE ALL; DISCARD TEMP; DISCARD SEQUENCES; SELECT pg_advisory_unlock_all(); \
+                    UNLISTEN *; LISTEN pgrst\0";
+                assert_eq!(&m.body[..], clear.as_bytes());
             }
             let text = String::from_utf8_lossy(&m.body).to_uppercase();
             assert!(!text.contains("BEGIN") && !text.contains("COMMIT"));
@@ -307,6 +315,10 @@ mod tests {
         let mut tags = Vec::new();
         while let Some(m) = take(&mut again).unwrap() {
             tags.push(m.tag);
+            if m.tag == b'Q' {
+                let clear = "RESET ALL; CLOSE ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst\0";
+                assert_eq!(&m.body[..], clear.as_bytes(), "a request that cannot write leaves less");
+            }
         }
         assert_eq!(tags, b"BEBESQ", "what is prepared is not parsed again");
     }
