@@ -1354,12 +1354,12 @@ mod tests {
         let rows = [row(&[None, Some(r#"{"id":1}"#)]), row(&[None, Some(r#"{"id":2}"#)])];
         let mut page = rows_body(rows.to_vec(), 10).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
-        assert_eq!(&page.array().part(usize::MAX)[..], br#"[{"id":1},{"id":2}]"#);
+        assert_eq!(&page.array().part(usize::MAX).0[..], br#"[{"id":1},{"id":2}]"#);
         let page = rows_body(vec![row(&[Some("7"), Some("{}")]), row(&[Some("7"), Some("{}")])], 4).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("4-5/7", 2, Some(7)));
         let mut page = rows_body(vec![row(&[Some("0"), None])], 0).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
-        assert_eq!(&page.array().part(usize::MAX)[..], b"[]");
+        assert_eq!(&page.array().part(usize::MAX).0[..], b"[]");
         let page = rows_body(Vec::new(), 3).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/*", 0, None));
         assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's two columns");

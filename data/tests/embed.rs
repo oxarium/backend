@@ -1,10 +1,11 @@
-//! `auth.data_api_embed_too_large()` costs the planner nothing (`OXA_DATA_TEST_PG`, as `pg18.rs`;
-//! nothing tested without it): on a table of a million rows, the plans of the planner's SQL are the
-//! same with the function and with a plain `NULL` in its place. A copy that is `PARALLEL UNSAFE`
-//! (a function's default) shows what is at stake: it takes the parallel plan away from the whole
-//! statement.
+//! `auth.data_api_embed_too_large()` costs the planner nothing (`OXA_DATA_TEST_PG`, as `common`): on a
+//! table of a million rows, the plans of the planner's SQL are the same with the function and with a plain
+//! `NULL` in its place. A copy that is `PARALLEL UNSAFE` (a function's default) shows what is at stake: it
+//! takes the parallel plan away from the whole statement.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+
+mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -83,10 +84,7 @@ async fn plan_of(admin: &mut Conn<TcpStream>, sql: &str) -> String {
 
 #[tokio::test]
 async fn the_embed_function_leaves_the_plan_alone() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let started = std::time::Instant::now();

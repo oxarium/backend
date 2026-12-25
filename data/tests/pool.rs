@@ -1,8 +1,10 @@
-//! The pool against a real Postgres (`OXA_DATA_TEST_PG`, as `pg18.rs`; nothing tested without it):
-//! reuse, the version on a new connection, `NOTIFY pgrst`, a connection ended while idle (a
-//! router's farewell), the bound, and the idle limit.
+//! The pool against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): reuse, the version on a new
+//! connection, `NOTIFY pgrst`, a connection ended while idle (a router's farewell), the bound, and the idle
+//! limit.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use std::time::{Duration, Instant};
 
@@ -45,10 +47,7 @@ async fn count(admin: &mut Conn<TcpStream>) -> i64 {
 
 #[tokio::test]
 async fn the_pool_reuses_looks_and_closes_idle_ones() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let _alone = ALONE.lock().await;
     let mut a = admin(&addr).await;
     let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \
@@ -115,10 +114,7 @@ async fn the_pool_reuses_looks_and_closes_idle_ones() {
 /// connection; with none idle it waits.
 #[tokio::test]
 async fn two_logins_share_one_cap_and_visitors_keep_the_last_place() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let _alone = ALONE.lock().await;
     let mut a = admin(&addr).await;
     let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \
@@ -169,10 +165,7 @@ async fn two_logins_share_one_cap_and_visitors_keep_the_last_place() {
 
 #[tokio::test]
 async fn a_connection_that_comes_back_goes_to_the_request_that_waited_longest() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let _alone = ALONE.lock().await;
     let mut a = admin(&addr).await;
     let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \

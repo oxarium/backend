@@ -64,11 +64,7 @@ impl Claims {
         fn as_type<T: DeserializeOwned>(claim: Option<&RawValue>) -> Option<T> {
             serde_json::from_str(claim?.get()).ok()
         }
-        // An array would be read as the list of the fields.
-        if !json.trim_start().starts_with('{') {
-            return None;
-        }
-        let read: Read<'_> = serde_json::from_str(&json).ok()?;
+        let read: Read<'_> = object(&json)?;
         let claims = Self {
             json: String::new(),
             iss: as_type(read.iss),
@@ -80,6 +76,11 @@ impl Claims {
         };
         Some(Self { json, ..claims })
     }
+}
+
+/// A JSON object's fields. An array is none: it would be read as the list of them.
+fn object<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
+    json.trim_start().starts_with('{').then(|| serde_json::from_str(json).ok()).flatten()
 }
 
 /// A P-256 public key from a JWK's `x` and `y` (base64url): the uncompressed point.
@@ -104,8 +105,8 @@ pub fn verify<'k>(token: &str, key: impl FnOnce(&str) -> Option<&'k [u8]>) -> Op
     }
     let (signed, signature) = token.rsplit_once('.')?;
     let (header, payload) = signed.split_once('.')?;
-    let header = BASE64URL_NOPAD.decode(header.as_bytes()).ok()?;
-    let header: Header<'_> = serde_json::from_slice(&header).ok()?;
+    let header = String::from_utf8(BASE64URL_NOPAD.decode(header.as_bytes()).ok()?).ok()?;
+    let header: Header<'_> = object(&header)?;
     if header.alg != "ES256" {
         return None;
     }

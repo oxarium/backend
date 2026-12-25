@@ -11,9 +11,9 @@
 //!   holds these charges, so they last as long as it does, also when its client has gone.
 //! - The rows of an answer are charged as they arrive from the database, a large one before it is
 //!   read. The answer is put together from them part by part as the client takes it ([`Payload`],
-//!   [`Charged`]), so a page is never there twice, and a part's charge goes back when it is written
-//!   ([`Ledger`], [`Timed`]). An answer that nobody takes is ended by [`Timed`]: the connection
-//!   closes, the charge goes back.
+//!   [`Charged`]), so a page is never there twice, and a row's charge goes back when what holds it is
+//!   written ([`Ledger`], [`Timed`]). An answer that nobody takes is ended by [`Timed`]: the
+//!   connection closes, the charge goes back.
 //! - What waits for room is charged to nobody yet, so it is counted by what it holds ([`WAITING`]).
 //! - What a connection holds besides is bounded by [`Timed`]: hyper doubles its read buffer after
 //!   every read that fills it, up to the largest head, and a read of [`READ`] never does.
@@ -371,8 +371,9 @@ pub enum Payload {
 #[derive(Debug)]
 pub struct Rows {
     rows: std::vec::IntoIter<Bytes>,
-    /// What is left of the row under way.
+    /// What is left of the row under way, and how long it was.
     row: Bytes,
+    whole: usize,
     brackets: bool,
     begun: bool,
     /// Bytes left in all.
@@ -389,7 +390,8 @@ impl Payload {
     pub fn rows(rows: Vec<Bytes>, brackets: bool) -> Self {
         let commas = rows.len().saturating_sub(1);
         let len = rows.iter().map(Bytes::len).sum::<usize>() + commas + if brackets { 2 } else { 0 };
-        Self::Rows(Box::new(Rows { rows: rows.into_iter(), row: Bytes::new(), brackets, begun: false, len }))
+        let rows = rows.into_iter();
+        Self::Rows(Box::new(Rows { rows, row: Bytes::new(), whole: 0, brackets, begun: false, len }))
     }
 
     /// Bytes left.
@@ -404,33 +406,65 @@ impl Payload {
         self.len() == 0
     }
 
-    /// The next `max` bytes, or what is left. Rows are let go as they are copied.
-    pub fn part(&mut self, max: usize) -> Bytes {
-        let size = self.len().min(max);
-        let r = match self {
-            Self::Whole(b) => return b.split_to(size),
-            Self::Rows(r) => r,
-        };
-        r.len -= size;
-        let mut out = BytesMut::with_capacity(size);
+    /// At most the next `max` bytes, and how many of the rows' bytes are free once these are written. The
+    /// last part has none left to say: with it everything is.
+    pub fn part(&mut self, max: usize) -> (Bytes, usize) {
+        match self {
+            Self::Whole(b) => (b.split_to(b.len().min(max)), 0),
+            Self::Rows(r) => r.part(max),
+        }
+    }
+}
+
+impl Rows {
+    /// Short rows are put together, and each is let go when it is copied. One that is longer than a part is
+    /// not there twice: it goes out in pieces of its own buffer, which is free with the last of them.
+    fn part(&mut self, max: usize) -> (Bytes, usize) {
+        let size = self.len.min(max);
+        let mut out = BytesMut::new();
+        let mut free = 0;
         while out.len() < size {
-            if !r.row.is_empty() {
-                let n = r.row.len().min(size - out.len());
-                out.put(r.row.split_to(n));
-            } else if !r.begun {
-                r.begun = true;
-                if r.brackets {
-                    out.put_u8(b'[');
+            if self.row.is_empty() {
+                let before = self.next();
+                if out.capacity() == 0 {
+                    out.reserve(if self.whole > max { 1 } else { size });
                 }
-                r.row = r.rows.next().unwrap_or_default();
-            } else if let Some(row) = r.rows.next() {
-                out.put_u8(b',');
-                r.row = row;
-            } else {
-                out.put_u8(b']');
+                out.extend(before);
+                continue;
+            }
+            if self.whole > max {
+                if !out.is_empty() {
+                    break;
+                }
+                let piece = self.row.split_to(self.row.len().min(max));
+                self.len -= piece.len();
+                return (piece, if self.row.is_empty() { self.whole } else { 0 });
+            }
+            if out.capacity() == 0 {
+                out.reserve(size);
+            }
+            let n = self.row.len().min(size - out.len());
+            out.put(self.row.split_to(n));
+            if self.row.is_empty() {
+                free += self.whole;
             }
         }
-        out.freeze()
+        self.len -= out.len();
+        (out.freeze(), free)
+    }
+
+    /// Goes on to the next row; what stands before it, or at the end.
+    fn next(&mut self) -> Option<u8> {
+        let first = !std::mem::replace(&mut self.begun, true);
+        let row = self.rows.next();
+        let before = match (first, &row) {
+            (true, _) => self.brackets.then_some(b'['),
+            (false, Some(_)) => Some(b','),
+            (false, None) => Some(b']'),
+        };
+        self.row = row.unwrap_or_default();
+        self.whole = self.row.len();
+        before
     }
 }
 
@@ -469,16 +503,8 @@ impl hyper::body::Body for Charged {
         if self.rest.is_empty() {
             return Poll::Ready(None);
         }
-        let part = self.rest.part(CHUNK);
-        // One piece is free only when its last byte is written; rows go as they are copied.
-        let whole = matches!(self.rest, Payload::Whole(_));
-        let charge = if self.rest.is_empty() {
-            std::mem::take(&mut self.charge)
-        } else if whole {
-            Charge::default()
-        } else {
-            self.charge.split(part.len())
-        };
+        let (part, free) = self.rest.part(CHUNK);
+        let charge = if self.rest.is_empty() { std::mem::take(&mut self.charge) } else { self.charge.split(free) };
         if let Some(ledger) = &self.ledger {
             ledger.take(part.len(), charge);
         }
@@ -643,12 +669,15 @@ mod tests {
                 let mut page = Payload::rows(rows(n), brackets);
                 assert_eq!(page.len(), whole.len());
                 let mut out = Vec::new();
+                let mut let_go = 0;
                 while !page.is_empty() {
-                    let part = page.part(max);
+                    let (part, free) = page.part(max);
                     assert!(!part.is_empty() && part.len() <= max);
                     out.extend_from_slice(&part);
+                    let_go += free;
                 }
                 assert_eq!(String::from_utf8(out).unwrap(), whole, "{max} at a time");
+                assert_eq!(let_go, rows(n).iter().map(Bytes::len).sum::<usize>(), "every row once");
             }
         }
     }
@@ -747,10 +776,37 @@ mod tests {
         let charge = budget.charge(None, len, 0, Instant::now()).await.unwrap();
         let mut body = Charged::new(page, charge, Some(ledger.clone()));
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!((first.len(), ledger.bytes()), (CHUNK, CHUNK));
+        assert_eq!((first.len(), ledger.bytes()), (CHUNK, 63 << 10), "the rows that are whole in it");
         ledger.written(CHUNK);
-        assert_eq!(budget.free(), (1 << 20) - len + CHUNK, "written: given back");
+        assert_eq!(budget.free(), (1 << 20) - len + (63 << 10), "written: given back");
         drop(body);
+        assert_eq!(budget.free(), 1 << 20);
+    }
+
+    /// A row that is longer than a part is one buffer until its last byte is written, and never there twice.
+    #[tokio::test]
+    async fn a_long_row_is_charged_to_its_end() {
+        let budget = Budget::new(1 << 20);
+        let ledger = Arc::new(Ledger::default());
+        let long = Bytes::from(vec![b'1'; 200 << 10]);
+        let at = long.as_ptr();
+        let page = Payload::rows(vec![long, Bytes::from_static(b"2")], true);
+        let len = page.len();
+        let charge = budget.charge(None, len, 0, Instant::now()).await.unwrap();
+        let mut body = Charged::new(page, charge, Some(ledger.clone()));
+        let mut next = async || body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&next().await[..], b"[");
+        let mut sent = 0;
+        while sent < 200 << 10 {
+            assert_eq!(budget.free(), (1 << 20) - len, "{sent} bytes are written, and none is free");
+            let piece = next().await;
+            assert_eq!(piece.as_ptr(), at.wrapping_add(sent), "a piece of the row itself");
+            sent += piece.len();
+            ledger.written(piece.len() + usize::from(sent == piece.len()));
+        }
+        assert_eq!(budget.free(), (1 << 20) - len + (200 << 10));
+        assert_eq!(&next().await[..], b",2]");
+        ledger.written(3);
         assert_eq!(budget.free(), 1 << 20);
     }
 }

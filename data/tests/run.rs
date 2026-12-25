@@ -1,8 +1,10 @@
-//! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `pg18.rs`; nothing
-//! tested without it): a broken connection (a read once more, a write not), statements that went
-//! bad, the deadline's cancel, and the schema cache loaded through the pool.
+//! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): a broken
+//! connection (a read once more, a write not), statements that went bad, the deadline's cancel, and the
+//! schema cache loaded through the pool.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+
+mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -79,10 +81,7 @@ fn columns(ran: &oxa_data::run::Ran) -> usize {
 
 #[tokio::test]
 async fn a_request_is_tried_again_only_where_that_is_safe() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \

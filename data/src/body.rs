@@ -370,11 +370,11 @@ pub fn objects(text: &str, named: bool) -> Result<(Vec<String>, bool), Refused> 
 pub fn arguments(body: &Bytes) -> Result<(Vec<(String, Bytes)>, usize), Refused> {
     let text = std::str::from_utf8(body).map_err(|_| Refused::Invalid)?;
     let Some(read) = read(text, true)? else { return Ok((Vec::new(), 0)) };
-    if read.uneven {
-        return Err(Refused::Uneven);
-    }
     if read.array && read.first.over {
         return Err(Refused::TooManyKeys);
+    }
+    if read.uneven {
+        return Err(Refused::Uneven);
     }
     let values = read.first.values.iter().map(|json| body.slice_ref(json.as_bytes()));
     Ok((read.first.names.list.into_iter().zip(values).collect(), read.objects))
@@ -597,7 +597,7 @@ mod tests {
             assert_eq!(keys(no_object), Err(Refused::Uneven), "{no_object}");
             assert_eq!(objects(no_object, true), Err(Refused::Uneven), "{no_object}");
         }
-        for bad in ["", "nope", "1", "\"x\"", r#"{"a":1"#, r#"{"a":1} x"#, r#"[{"a":1},{"b":}]"#, "[1"] {
+        for bad in ["", "nope", "1", "\"x\"", r#"{"a":1"#, r#"{"a":1} x"#, r#"[{"a":1},{"b":}]"#, "[{}"] {
             assert_eq!(keys(bad), Err(Refused::Invalid), "{bad}");
         }
         let nested = |n: usize| format!(r#"[{{"a":{}1{}}}]"#, "[".repeat(n), "]".repeat(n));

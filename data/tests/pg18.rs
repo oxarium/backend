@@ -1,6 +1,5 @@
 //! The pipeline against a real Postgres (18 in CI): what the design rests on, proved before it is
-//! built around (`OXA_DATA_TEST_PG=host:port`, a server that trusts `postgres` on loopback; the
-//! test does nothing without it).
+//! built around (`OXA_DATA_TEST_PG=host:port`, a server that trusts `postgres` on loopback).
 //!
 //! - the settings of segment A are seen by the next statement, without `BEGIN`;
 //! - a write is refused under `transaction_read_only`, and `statement_timeout` holds;
@@ -10,6 +9,8 @@
 //! - what a prepared statement answers after DDL and after `DEALLOCATE ALL`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+
+mod common;
 
 use std::time::{Duration, Instant};
 
@@ -62,10 +63,7 @@ fn code(o: &Outcome) -> String {
 
 #[tokio::test]
 async fn the_pipeline_on_postgres() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let mut admin = connect(&addr).await;
     let setup = "DROP TABLE IF EXISTS d, t; DROP FUNCTION IF EXISTS boom(), leave(), dealloc(); \
         DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
