@@ -616,3 +616,133 @@ async fn a_project_sees_its_accounts_id_and_times_only() {
     assert_eq!(status, StatusCode::FORBIDDEN, "the session ended");
     stack.teardown().await;
 }
+
+/// Measures (not a check): a refresh at the project's own `/oauth/token` and at the sign-in host's `/token`, in turns
+/// within one run, by 10, 60 and 600 clients that each have a person and a session of their own. The clients and the
+/// control plane share this process, Postgres is another one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement; run with --ignored --nocapture"]
+async fn a_refresh_at_both_hosts_under_load() {
+    const LEVELS: [usize; 3] = [10, 60, 600];
+    let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(or);
+    let (seconds, rounds) = (number("LOAD_SECONDS", 4), number("LOAD_ROUNDS", 3));
+    let (stack, key, _) = site(&[]).await;
+    let project: Uuid = sqlx::query_scalar("SELECT id FROM projects WHERE ref = $1")
+        .bind(&key)
+        .fetch_one(&stack.app.owner_db)
+        .await
+        .unwrap();
+    let people = stack.users(LEVELS[2]).await;
+    stack.join(project, &people).await;
+    let sessions: Vec<Uuid> = people.iter().map(|_| Uuid::now_v7()).collect();
+    let mut tokens: Vec<String> = people.iter().map(|_| new_token().unwrap()).collect();
+    let hashes: Vec<String> = tokens.iter().map(|t| token_hash(t)).collect();
+    let mut admin = stack.admin().await;
+    sqlx::query(
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, expires_at) \
+         SELECT id, person, sha256(convert_to(id::text, 'UTF8')), '{pwd}', now() + interval '30 days' \
+           FROM unnest($1::uuid[], $2::uuid[]) AS t(id, person)",
+    )
+    .bind(&sessions)
+    .bind(&people)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, project_id, \
+                                                  scope, env, expires_at) \
+         SELECT gen_random_uuid(), gen_random_uuid(), decode(hash, 'hex'), person, session, $4, $5, \
+                'openid email profile offline_access', 'production', now() + interval '30 days' \
+           FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS t(session, person, hash)",
+    )
+    .bind(&sessions)
+    .bind(&people)
+    .bind(&hashes)
+    .bind(&key)
+    .bind(project)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let router = oxarium_backend::enduser::runtime::router(stack.app.state.clone());
+    let places = [format!("https://{HOST}/token"), format!("https://{}/auth/v1/oauth/token", api_host(&key))];
+    for clients in LEVELS {
+        let mut took: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let (mut cpu, mut wall) = ([Duration::ZERO; 2], [Duration::ZERO; 2]);
+        // Round 0 opens the connections and fills the caches; each round begins at the other host.
+        for round in 0..=rounds {
+            for turn in 0..2 {
+                let at = usize::try_from((round + turn) % 2).unwrap();
+                let (start, spent) = (Instant::now(), process_cpu());
+                let until = start + Duration::from_secs(if round == 0 { 1 } else { seconds });
+                let mut running = tokio::task::JoinSet::new();
+                for (n, token) in tokens[..clients].iter().enumerate() {
+                    let (router, url, key, mut token) =
+                        (router.clone(), places[at].clone(), key.clone(), token.clone());
+                    running.spawn(async move {
+                        let mut took = Vec::new();
+                        while Instant::now() < until {
+                            let asked = Instant::now();
+                            token = next_refresh_token(&router, &url, &key, n, &token).await;
+                            took.push(u32::try_from(asked.elapsed().as_micros()).unwrap());
+                        }
+                        (n, token, took)
+                    });
+                }
+                while let Some(done) = running.join_next().await {
+                    let (n, token, each) = done.unwrap();
+                    tokens[n] = token;
+                    if round > 0 {
+                        took[at].extend(each);
+                    }
+                }
+                if round > 0 {
+                    cpu[at] += process_cpu() - spent;
+                    wall[at] += start.elapsed();
+                }
+            }
+        }
+        for (at, took) in took.iter_mut().enumerate() {
+            took.sort_unstable();
+            let share = |s: f64| f64::from(took[((took.len() - 1) as f64 * s) as usize]) / 1000.0;
+            println!(
+                "LOAD {clients} clients, {}: {:.0} answers/s, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, {} µs CPU each ({} calls)",
+                ["/token at the sign-in host", "/oauth/token at the API host"][at],
+                took.len() as f64 / wall[at].as_secs_f64(),
+                share(0.5),
+                share(0.95),
+                share(0.99),
+                cpu[at].as_micros() / took.len() as u128,
+                took.len()
+            );
+        }
+    }
+    stack.teardown().await;
+}
+
+/// One refresh by client number `n` (an address of its own); its next refresh token.
+async fn next_refresh_token(router: &axum::Router, url: &str, key: &str, n: usize, token: &str) -> String {
+    let asked = [("grant_type", "refresh_token"), ("client_id", key), ("refresh_token", token)];
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(url)
+        .header("host", url.split('/').nth(2).unwrap())
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(asked).finish()))
+        .unwrap();
+    let address = format!("10.9.{}.{}:40000", n / 250, n % 250 + 1);
+    req.extensions_mut().insert(PeerAddr(address.parse::<SocketAddr>().unwrap()));
+    let response = router.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    answer["refresh_token"].as_str().unwrap().to_owned()
+}
+
+fn process_cpu() -> Duration {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let fields: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+    let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+    Duration::from_millis(ticks * 10)
+}

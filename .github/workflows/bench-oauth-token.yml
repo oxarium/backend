@@ -1,0 +1,63 @@
+# A refresh at the project's own /oauth/token and at the sign-in host's /token, in turns on one runner
+# (never merged; branch bench/oauth-token only). The numbers go into the job summary.
+name: bench-oauth-token
+
+on:
+  push:
+    branches: ["bench/oauth-token"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-oauth-token
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  LOAD_SECONDS: "6"
+  LOAD_ROUNDS: "4"
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Build
+        run: cargo test --release --locked --test auth_cost --no-run
+      - name: Measure, twice
+        run: |
+          ulimit -n 65536
+          for i in 1 2; do
+            echo "== $i" | tee -a runs.txt
+            cargo test --release --locked --test auth_cost -- --ignored --nocapture --exact a_refresh_at_both_hosts_under_load 2>&1 |
+              tee all.txt | grep -E '^LOAD|panicked|test result' | tee -a runs.txt
+            tail -n 30 all.txt | grep -v '^LOAD' || true
+          done
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "## A refresh at both hosts, $(git rev-parse --short HEAD), $(nproc) CPUs"
+            echo '```'; cat runs.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
