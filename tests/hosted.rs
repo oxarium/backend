@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use common::stack::{APPS_DOMAIN, HOST};
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use http::{Method, StatusCode};
+use oxarium_backend::analytics::identity::{Checked, user_of};
+use oxarium_backend::analytics::targets_of_runtimes;
 use oxarium_backend::enduser::flow::SSO_COOKIE;
 use oxarium_backend::enduser::keys::KeyKind;
 use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
@@ -965,6 +967,50 @@ async fn nobody_signs_in_again_when_an_app_moves() {
             assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"));
             let r = post(site, peer, &format!("{before}/token"), key, &[], &refreshing(refresh)).await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        }
+    }
+    hosted.site.stack.teardown().await;
+}
+
+/// insights.md "Identified users": a visitor's access token names the person of an event, with the id that the app
+/// knows, in the environment that issued it. An ID token names nobody, and neither does a token of another
+/// environment, of another project or with the workspace's issuer.
+#[tokio::test]
+async fn analytics_knows_a_person_by_the_apps_access_token() {
+    let hosted = hosted().await;
+    let (site, app) = (&hosted.site, &hosted.site.stack.app);
+    sqlx::query("INSERT INTO analytics_settings (project_id, enabled) VALUES ($1, true)")
+        .bind(site.a_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let mut browser = Browser::new(site, "198.51.100.90:40000");
+    let shop = browser.tokens(&hosted.shop).await;
+    let pr_7 = browser.tokens(&hosted.pr_7).await;
+    let blog = browser.tokens(&hosted.blog).await;
+    let old = browser.old_tokens(&hosted.shop).await;
+    for (environment, own, other) in [("production", &shop, &pr_7), ("pr-7", &pr_7, &shop)] {
+        let runtime: Uuid = sqlx::query_scalar(
+            "SELECT r.id FROM service_runtimes r JOIN environments e ON e.id = r.environment_id \
+              WHERE e.project_id = $1 AND e.name = $2",
+        )
+        .bind(site.a_id)
+        .bind(environment)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+        let target = targets_of_runtimes(&app.state, &[runtime]).await.unwrap().remove(0).expect("analytics is on");
+        let mut checked = Checked::default();
+        let access = text(own, "access_token");
+        let person = text(&claims_of(access), "sub").to_owned();
+        assert_eq!(user_of(&app.state, &mut checked, &target, access).await, Some(person), "{environment}");
+        for (what, token) in [
+            ("an ID token", text(own, "id_token")),
+            ("another environment's", text(other, "access_token")),
+            ("another project's", text(&blog, "access_token")),
+            ("the workspace's", text(&old, "access_token")),
+        ] {
+            assert_eq!(user_of(&app.state, &mut checked, &target, token).await, None, "{environment}: {what}");
         }
     }
     hosted.site.stack.teardown().await;
