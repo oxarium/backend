@@ -14,7 +14,7 @@ use crate::compute::config::{self, ServiceConfig};
 use crate::crypto::{Aad, random_array};
 use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind};
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
-use crate::imports::report::{DomainReport, NewerTokens, Report, VariableReport, VercelReport, clip};
+use crate::imports::report::{DomainReport, Looks, Report, VariableReport, VercelReport, clip};
 use crate::imports::source::{Sealed, Source};
 use crate::imports::vercel::{self, Fetched, Target};
 use crate::imports::{JobError, job};
@@ -162,7 +162,7 @@ async fn show_follows(state: &AppState, rows: &mut [ImportRow]) -> AppResult<()>
         let row = rows.iter_mut().find(|row| row.id == follow.import_id);
         let sessions = row.and_then(|row| row.report.pointer_mut("/cutover/sessions")).and_then(Value::as_object_mut);
         if let Some(sessions) = sessions {
-            sessions.insert("newer_tokens".to_owned(), json!(NewerTokens::new(&follow, None)));
+            sessions.insert("looks".to_owned(), json!(Looks::new(&follow, None)));
         }
     }
     Ok(())
@@ -737,20 +737,15 @@ pub async fn end_follow(state: &AppState, id: Uuid, by: &'static str, audit: &Au
     let mut tx = state.db.begin().await?;
     let Some(row) = repo::imports::lock(&mut tx, id).await? else { return Ok(()) };
     let Some(last) = repo::imports::end_follow(&mut *tx, id).await? else { return Ok(()) };
-    let told = NewerTokens::new(&last, Some((OffsetDateTime::now_utc(), by)));
-    repo::imports::set_newer_tokens(&mut *tx, id, &json!(told)).await?;
+    let told = Looks::new(&last, Some((OffsetDateTime::now_utc(), by)));
+    repo::imports::set_looks(&mut *tx, id, &json!(told)).await?;
     repo::audit::insert(
         &mut *tx,
         &audit
             .event(Some(row.workspace_id), "migration.source_erased")
             .resource(Resource::new("import", row.id, "import"))
             .project(row.project_id)
-            .meta(json!({
-                "ended_by": by,
-                "renewed": last.renewed,
-                "opened": last.opened,
-                "ended": last.ended,
-            })),
+            .meta(json!({ "ended_by": by, "renewed": last.renewed, "ended": last.ended })),
     )
     .await?;
     tx.commit().await?;
@@ -798,8 +793,8 @@ fn cutover_detail(report: &Report, with_sessions: bool) -> String {
             "without their sessions".to_owned()
         };
         parts.push(format!("import {} users {sessions}{less}", auth.importable));
-        if with_sessions && auth.sessions.as_ref().is_some_and(|sessions| sessions.random_tokens > 0) {
-            parts.push("keep the sealed connection to the source for up to 24 hours for newer tokens".to_owned());
+        if with_sessions && auth.sessions.as_ref().is_some_and(|sessions| sessions.importable > 0) {
+            parts.push("keep the sealed connection to the source for up to 24 hours for these sessions".to_owned());
         }
     }
     if let Some(b) = &report.biome {
@@ -1136,10 +1131,9 @@ pub async fn cutover_done(state: &AppState, row: &ImportRow, mut report: Report)
         && let Some(sessions) = cut.sessions.as_mut().and_then(Value::as_object_mut)
         && let Some(source) = followed_source(state, &locked)?
     {
-        let brought = sessions.get("written").and_then(Value::as_i64).unwrap_or(0);
-        let follow = repo::imports::follow(&mut *tx, row.id, &source, after, brought).await?;
+        let follow = repo::imports::follow(&mut *tx, row.id, &source, after).await?;
         // Said from the beginning: a backup of this server holds the report and not the connection.
-        sessions.insert("newer_tokens".to_owned(), json!(NewerTokens::new(&follow, None)));
+        sessions.insert("looks".to_owned(), json!(Looks::new(&follow, None)));
     }
     let value = serde_json::to_value(&report).map_err(|_| AppError::internal("report"))?;
     repo::imports::set_report(&mut *tx, row.id, &value).await?;

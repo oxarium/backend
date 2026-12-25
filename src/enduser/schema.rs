@@ -916,11 +916,10 @@ pub const FACTORS: &str = "auth_0011_factors";
 /// additions. Such a session's first refresh token is that server's:
 /// `token_hash` is the MAC that finds it, `parent_hash` that of the one
 /// before it, and `moved` (null: a token of ours) keeps what else tells
-/// whether it is right.
+/// whether it is right, and which import brought it.
 ///
-/// `moved_accounts` has how many sessions an import brought for an account.
-/// Others may follow for a while: a cutover that runs again brings what the
-/// source has then, and so do the looks at it afterwards. Where one is
+/// `moved_accounts` has how many sessions an import brought for an account:
+/// a cutover that runs again brings what the source has then. Where one is
 /// missing somebody was signed out here, and no session of the source is
 /// opened for them any more.
 pub const MOVED_SQL: &str = r#"
@@ -931,11 +930,12 @@ ALTER TABLE auth_private.refresh_tokens
     ADD COLUMN IF NOT EXISTS moved       jsonb;
 CREATE INDEX IF NOT EXISTS refresh_tokens_parent_idx
     ON auth_private.refresh_tokens (parent_hash) WHERE parent_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS refresh_tokens_moved_idx
+    ON auth_private.refresh_tokens (project_id, user_id) WHERE moved IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS auth_private.moved_accounts (
     user_id    uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
     project_id uuid NOT NULL,
-    import_id  uuid NOT NULL,
     sessions   bigint NOT NULL,
     moved_at   timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, project_id)

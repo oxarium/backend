@@ -9,7 +9,7 @@
 //! leased for 60 s and renewed; one whose lease lapses is taken over by any
 //! replica and run again (the restore is one transaction, the other steps
 //! are idempotent). After a cutover the worker looks at the source once a
-//! minute for newer tokens of its browsers ([`follow`]).
+//! minute, for the sessions that came along and wait here ([`follow`]).
 
 pub mod accounts;
 pub mod biome;

@@ -76,7 +76,8 @@ fn is_signed_by(key: &[u8], text: &[u8], mac: &[u8; MAC_LEN]) -> bool {
     right.verify_truncated_left(mac).is_ok()
 }
 
-/// What stands beside the token that a session came with (`refresh_tokens.moved`).
+/// What stands beside the token that a session came with (`refresh_tokens.moved`). The import that brought it stands
+/// there too (`import`), for [`crate::imports::sessions`].
 #[derive(Serialize, Deserialize)]
 pub struct Kept {
     /// Where its tokens are signed.

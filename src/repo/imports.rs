@@ -338,8 +338,6 @@ pub struct Follow {
     pub seen_id: i64,
     pub after_id: i64,
     pub round_after: Uuid,
-    /// Sessions that came along so far.
-    pub came: i64,
     /// Its day is over.
     pub over: bool,
 }
@@ -351,29 +349,25 @@ pub struct FollowState {
     pub until: OffsetDateTime,
     pub silent_since: Option<OffsetDateTime>,
     pub renewed: i64,
-    pub opened: i64,
     pub ended: i64,
 }
 
 /// Keeps `source`, the connection of an import that ends, sealed for the looks at it. They begin after the token
-/// `after`. The cutover brought `brought` sessions.
+/// `after`.
 pub async fn follow(
     db: impl PgExecutor<'_>,
     id: Uuid,
     source: &Sealed,
     after: i64,
-    brought: i64,
 ) -> Result<FollowState, sqlx::Error> {
     sqlx::query_as(
-        "INSERT INTO import_follows (import_id, source_key_id, source_sealed, seen_id, after_id, round_after, brought) \
-         VALUES ($1, $2, $3, $4, $4, $1, $5) \
-         RETURNING import_id, until, silent_since, renewed, opened, ended",
+        "INSERT INTO import_follows (import_id, source_key_id, source_sealed, seen_id, after_id) \
+         VALUES ($1, $2, $3, $4, $4) RETURNING import_id, until, silent_since, renewed, ended",
     )
     .bind(id)
     .bind(&source.key_id)
     .bind(&source.blob)
     .bind(after)
-    .bind(brought)
     .fetch_one(db)
     .await
 }
@@ -384,21 +378,18 @@ pub async fn due_follow(db: impl PgExecutor<'_>) -> Result<Option<Follow>, sqlx:
         "UPDATE import_follows SET due_at = now() + interval '1 minute' \
           WHERE import_id = (SELECT import_id FROM import_follows WHERE due_at <= now() \
                               ORDER BY due_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
-         RETURNING import_id, source_key_id, source_sealed, seen_id, after_id, round_after, \
-                   brought + opened AS came, until <= now() AS over",
+         RETURNING import_id, source_key_id, source_sealed, seen_id, after_id, round_after, until <= now() AS over",
     )
     .fetch_optional(db)
     .await
 }
 
-/// The source answered. `false`: the looks have ended meanwhile.
-pub async fn follow_answered(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
-    let done =
-        sqlx::query("UPDATE import_follows SET silent_since = NULL WHERE import_id = $1").bind(id).execute(db).await?;
-    Ok(done.rows_affected() == 1)
+/// Whether nobody has ended the looks meanwhile.
+pub async fn follow_goes_on(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM import_follows WHERE import_id = $1)").bind(id).fetch_one(db).await
 }
 
-/// The source did not answer; whether it has not for ten minutes.
+/// The source did not say what became of its sessions; whether it has not for ten minutes.
 pub async fn follow_silent(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
     let silent: Option<bool> = sqlx::query_scalar(
         "UPDATE import_follows SET silent_since = coalesce(silent_since, now()) WHERE import_id = $1 \
@@ -410,42 +401,52 @@ pub async fn follow_silent(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sq
     Ok(silent == Some(true))
 }
 
-/// How far a look came, and what it did.
-pub struct Saw {
-    /// It saw every token up to this one; `None`: every token that there is.
-    pub upto: Option<i64>,
-    /// It went round up to this account.
-    pub round_after: Uuid,
-    pub renewed: u64,
-    pub opened: u64,
-    pub ended: u64,
+/// How far a look came.
+#[derive(Clone, Copy, Debug)]
+pub enum Saw {
+    /// It saw every token up to this one. Those that it saw first are read once more by the next look.
+    Tokens(i64),
+    /// The source said what became of the sessions of every account up to this one.
+    Accounts(Uuid),
 }
 
-/// Notes how far the look `follow` came. The tokens that it saw first are read once more by the next one.
-pub async fn follow_saw(db: impl PgExecutor<'_>, follow: &Follow, saw: &Saw) -> Result<(), sqlx::Error> {
+/// Notes how far the look `follow` came, and how many sessions it renewed and ended on the way. `false`: somebody has
+/// ended the looks meanwhile.
+pub async fn follow_saw(
+    db: impl PgExecutor<'_>,
+    follow: &Follow,
+    saw: Saw,
+    renewed: u64,
+    ended: u64,
+) -> Result<bool, sqlx::Error> {
     let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-    sqlx::query(
-        "UPDATE import_follows SET after_id = least($2, $3), seen_id = greatest(seen_id, $2), round_after = $4, \
-                                   renewed = renewed + $5, opened = opened + $6, ended = ended + $7 \
+    let (upto, round_after) = match saw {
+        Saw::Tokens(upto) => (Some(upto), None),
+        Saw::Accounts(last) => (None, Some(last)),
+    };
+    let done = sqlx::query(
+        "UPDATE import_follows \
+            SET after_id = CASE WHEN $2::bigint IS NULL THEN after_id ELSE least($2, $3) END, \
+                seen_id = greatest(seen_id, $2), round_after = coalesce($4, round_after), \
+                silent_since = CASE WHEN $4::uuid IS NULL THEN silent_since END, \
+                renewed = renewed + $5, ended = ended + $6 \
           WHERE import_id = $1",
     )
     .bind(follow.import_id)
-    .bind(saw.upto)
+    .bind(upto)
     .bind(follow.seen_id)
-    .bind(saw.round_after)
-    .bind(count(saw.renewed))
-    .bind(count(saw.opened))
-    .bind(count(saw.ended))
+    .bind(round_after)
+    .bind(count(renewed))
+    .bind(count(ended))
     .execute(db)
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 /// Those of the imports `ids` whose source is still looked at.
 pub async fn follows(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<FollowState>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT import_id, until, silent_since, renewed, opened, ended FROM import_follows \
-          WHERE import_id = ANY ($1)",
+        "SELECT import_id, until, silent_since, renewed, ended FROM import_follows WHERE import_id = ANY ($1)",
     )
     .bind(ids)
     .fetch_all(db)
@@ -455,8 +456,7 @@ pub async fn follows(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<Follow
 /// Ends the looks and erases the connection to the source; what they came to. `None`: there were none.
 pub async fn end_follow(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<FollowState>, sqlx::Error> {
     sqlx::query_as(
-        "DELETE FROM import_follows WHERE import_id = $1 \
-         RETURNING import_id, until, silent_since, renewed, opened, ended",
+        "DELETE FROM import_follows WHERE import_id = $1 RETURNING import_id, until, silent_since, renewed, ended",
     )
     .bind(id)
     .fetch_optional(db)
@@ -467,11 +467,11 @@ pub async fn end_follow(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Foll
 pub async fn follows_lost(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE imports SET updated_at = now(), \
-                report = jsonb_set(report, '{cutover,sessions,newer_tokens}', \
-                                   report #> '{cutover,sessions,newer_tokens}' || jsonb_build_object( \
+                report = jsonb_set(report, '{cutover,sessions,looks}', \
+                                   report #> '{cutover,sessions,looks}' || jsonb_build_object( \
                                      'source_kept_until', NULL, 'source_erased_at', now(), 'ended_by', 'recovery')) \
-          WHERE report #> '{cutover,sessions,newer_tokens}' IS NOT NULL \
-            AND report #>> '{cutover,sessions,newer_tokens,ended_by}' IS NULL",
+          WHERE report #> '{cutover,sessions,looks}' IS NOT NULL \
+            AND report #>> '{cutover,sessions,looks,ended_by}' IS NULL",
     )
     .execute(db)
     .await
@@ -479,9 +479,9 @@ pub async fn follows_lost(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
 }
 
 /// Writes into the report of an import what its looks came to.
-pub async fn set_newer_tokens(db: impl PgExecutor<'_>, id: Uuid, told: &Value) -> Result<(), sqlx::Error> {
+pub async fn set_looks(db: impl PgExecutor<'_>, id: Uuid, told: &Value) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE imports SET report = jsonb_set(report, '{cutover,sessions,newer_tokens}', $2), updated_at = now() \
+        "UPDATE imports SET report = jsonb_set(report, '{cutover,sessions,looks}', $2), updated_at = now() \
           WHERE id = $1",
     )
     .bind(id)
