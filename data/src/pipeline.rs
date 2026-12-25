@@ -156,10 +156,18 @@ enum Stage {
     Done,
 }
 
+/// The types of the project's own have numbers from this on (Postgres' `FirstNormalObjectId`).
+const OWN_TYPES: u32 = 16384;
+
 /// Reads the messages of one exchange in order.
 #[derive(Debug)]
-pub struct Exchange {
+pub struct Exchange<'a> {
     stage: Stage,
+    /// The `Parse` messages that were sent in A, and the types of the planned statement's parameters.
+    parses: u8,
+    types: &'a [u32],
+    /// The planned statement's `Bind` completed.
+    bound: bool,
     /// `ParseComplete` messages seen in A: the statements that are now prepared.
     pub parsed: u8,
     /// `CloseComplete` seen in A: the statement that made room is gone. After an error the server
@@ -169,15 +177,48 @@ pub struct Exchange {
     b_clean: bool,
 }
 
-impl Default for Exchange {
+impl Default for Exchange<'_> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Exchange {
+impl<'a> Exchange<'a> {
     pub fn new() -> Self {
-        Self { stage: Stage::A(0), parsed: 0, closed: false, error: None, b_clean: true }
+        Self {
+            stage: Stage::A(0),
+            parses: 0,
+            types: &[],
+            bound: false,
+            parsed: 0,
+            closed: false,
+            error: None,
+            b_clean: true,
+        }
+    }
+
+    /// The exchange that sends `statement` ([`write`]).
+    pub fn of(settings_prepared: bool, statement: &Statement<'a>) -> Self {
+        let parses = u8::from(!settings_prepared) + u8::from(statement.prepare);
+        Self { parses, types: statement.types, ..Self::new() }
+    }
+
+    /// Whether an error that comes now came before anything stored was read ([`ServerError::early`]).
+    ///
+    /// - The settings hold what the request brought, and a `Parse` runs nothing of the project's.
+    /// - A `Bind` reads the parameters, each by its type, and then the statement is planned. Planning runs the
+    ///   project's functions where it can (a `STABLE` one, to estimate a condition), and so does reading a
+    ///   value of a type of its own (a domain's check). Only a value that a type of Postgres' own refused is
+    ///   the request's for certain.
+    fn is_early(&self, e: &ServerError) -> bool {
+        match self.stage {
+            Stage::A(0) => true,
+            Stage::A(1) if self.parsed < self.parses => true,
+            Stage::A(1) if !self.bound => {
+                e.parameter().and_then(|n| self.types.get(n)).is_some_and(|t| (1..OWN_TYPES).contains(t))
+            }
+            _ => false,
+        }
     }
 
     /// Whether segment B has ended.
@@ -191,7 +232,8 @@ impl Exchange {
     }
 
     /// An `ErrorResponse`, read.
-    pub fn failed(&mut self, e: ServerError) -> Result<Step, Broken> {
+    pub fn failed(&mut self, mut e: ServerError) -> Result<Step, Broken> {
+        e.early = self.is_early(&e);
         let e = Box::new(e);
         if e.is_fatal() {
             return Err(Broken::Ended(e));
@@ -224,7 +266,10 @@ impl Exchange {
                 self.parsed += 1;
                 Ok(Step::Nothing)
             }
-            (Stage::A(_), b'2') => Ok(Step::Nothing),
+            (Stage::A(n), b'2') => {
+                self.bound = n == 1;
+                Ok(Step::Nothing)
+            }
             (Stage::A(_), b'3') => {
                 self.closed = true;
                 Ok(Step::Nothing)
@@ -375,6 +420,41 @@ mod tests {
         }
         x.on(&msg(b'C', b"RESET\0")).unwrap();
         assert_eq!(x.on(&msg(b'Z', b"I")).unwrap(), Step::Cleared(true));
+    }
+
+    #[test]
+    fn an_error_is_early_until_something_stored_can_be_read() {
+        const PARAMETER: &[u8] = b"VERROR\0C22P02\0Mbad\0Wunnamed portal parameter $2 = '...'\0\0";
+        const PLANNING: &[u8] = b"VERROR\0C22P02\0Mbad\0WPL/pgSQL function most() line 1 at RETURN\0\0";
+        const NESTED: &[u8] =
+            b"VERROR\0C22P02\0Mbad\0WPL/pgSQL function f(text) line 1 at RETURN\nunnamed portal parameter $2 = '...'\0\0";
+        // The settings are prepared already: Bind, row and end of them, then the statement's Parse, Bind and row.
+        let (parsed, bound) = (msg(b'1', b""), msg(b'2', b""));
+        let settings = [msg(b'2', b""), msg(b'D', b"\0\0"), msg(b'C', b"SELECT 1\0")];
+        let of = |settings_prepared, prepare, types: &'static [u32], before: &[Message], error| {
+            let statement = Statement { name: "q", sql: "", types, prepare, close: None };
+            let mut x = Exchange::of(settings_prepared, &statement);
+            before.iter().for_each(|m| assert_eq!(x.on(m).unwrap(), Step::Nothing));
+            x.on(&msg(b'E', error)).unwrap();
+            let Step::Answered(Err(e)) = x.on(&msg(b'Z', b"I")).unwrap() else { panic!("an error") };
+            e.early
+        };
+        let after = |more: &[&Message]| settings.iter().chain(more.iter().copied()).cloned().collect::<Vec<_>>();
+        assert!(of(true, true, &[23, 23], &[], PLANNING), "the settings");
+        assert!(of(true, true, &[23, 23], &after(&[]), PLANNING), "Parse");
+        assert!(of(true, true, &[23, 23], &after(&[&parsed]), PARAMETER), "a parameter of a type of Postgres'");
+        assert!(of(true, false, &[23, 23], &after(&[]), PARAMETER), "the same, prepared before");
+        assert!(!of(true, true, &[23, 16500], &after(&[&parsed]), PARAMETER), "of a type of the project's own");
+        assert!(!of(true, true, &[23, 0], &after(&[&parsed]), PARAMETER), "of a type that Postgres chose");
+        assert!(!of(true, true, &[23], &after(&[&parsed]), PARAMETER), "one that was not sent");
+        assert!(!of(true, true, &[23, 23], &after(&[&parsed]), NESTED), "a function that read it");
+        assert!(!of(true, true, &[23, 23], &after(&[&parsed]), PLANNING), "planning");
+        assert!(!of(true, false, &[23, 23], &after(&[]), PLANNING), "planning, prepared before");
+        assert!(!of(true, true, &[23, 23], &after(&[&parsed, &bound]), PARAMETER), "it runs");
+        // The settings' own Parse comes first, when they are not prepared yet.
+        let first = [&[parsed.clone()][..], &settings].concat();
+        assert!(of(false, true, &[], &first, PLANNING), "Parse, after the settings'");
+        assert!(!of(false, false, &[], &first, PLANNING), "planning, after the settings'");
     }
 
     #[test]

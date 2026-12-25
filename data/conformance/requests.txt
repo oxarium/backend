@@ -188,6 +188,9 @@ GET /authors?select=nothing
 GET /authors?nothing=eq.1
 GET /authors?id=nope.1
 GET /authors?id=eq.abc
+GET /authors?id=eq.99999999999999999999
+GET /authors?select=id&born=eq.someday
+GET /authors?select=id&alive=eq.perhaps
 GET /authors?select=id,
 GET /authors?select=id,books(
 GET /authors?order=nothing
@@ -213,6 +216,9 @@ POST /notes?select=id,body,authors(name) ## Prefer: return=representation ## bod
 POST /notes ## body: [{"id":14,"body":"x"},{"body":"y"}]
 POST /notes?columns=id,body&select=id,body,tag ## Prefer: return=representation ## body: [{"id":15,"body":"fifteen","tag":"no"},{"id":16,"body":"sixteen"}]
 POST /notes ## body: {"id":10,"body":"again"}
+POST /notes ## body: {"id":"ten","body":"no number"}
+POST /notes ## body: {"id":99999999999999999999,"body":"a large number"}
+POST /notes ## body: {"id":40,"author_id":999,"body":"nobody's"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=merge-duplicates ## body: {"id":10,"body":"ten merged"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=ignore-duplicates ## body: {"id":10,"body":"ignored"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=merge-duplicates ## body: [{"id":21,"body":"new by merge"},{"id":2,"body":"second merged"}]
