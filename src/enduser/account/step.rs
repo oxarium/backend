@@ -325,8 +325,8 @@ async fn change<T>(
 }
 
 /// `POST /account/step` (`name`, recent sign-in): one more authenticator app. The answer has its secret, this once.
-/// The first one wants the sign-in by a mailed code, as a new address does: the mailbox is the way back in once somebody
-/// else knows the password, and behind a second step it is none any more.
+/// The first one wants the sign-in by a mailed code, as a new address does: the mailbox is the way back in once
+/// somebody else knows the password, and behind a second step it is none any more.
 pub async fn add(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let (form, pre, mut me) = match post(&state, &ctx, &body).await {
         Ok(p) => p,
