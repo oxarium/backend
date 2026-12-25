@@ -240,7 +240,8 @@ pub async fn objects(state: &AppState, caller: &Caller, project_id: Uuid, query:
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiRead, project.id)?;
     let (db_ref, setting, serving) = environment_db(state, project.id, &query).await?;
-    let objects = crate::db::data_api::objects(state, &db_ref, &setting.schemas, serving, false).await?;
+    let served = if serving { setting.schemas.as_slice() } else { &[] };
+    let objects = crate::db::data_api::objects(state, &db_ref, &setting.schemas, served, false).await?;
     Ok(objects.into_body())
 }
 
@@ -292,7 +293,8 @@ pub async fn advice(
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiRead, project.id)?;
     let (db_ref, setting, serving) = environment_db(state, project.id, &query).await?;
-    let found = crate::db::data_api::objects(state, &db_ref, &setting.schemas, serving, true).await?;
+    let served = if serving { setting.schemas.as_slice() } else { &[] };
+    let found = crate::db::data_api::objects(state, &db_ref, &setting.schemas, served, true).await?;
     // Parsed one row at a time: at most one object's text beside the findings.
     let mut objects = Vec::new();
     let mut data = Vec::new();
