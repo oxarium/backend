@@ -25,9 +25,11 @@
 //! row limit per parent, and a to-many level keeps a running sum of the built JSON's size: past the
 //! cap a platform function raises `54000`.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 
+use crate::body::Text;
 use crate::parse::{Condition, Field, IsValue, Join, JsonKey, JsonStep, Op, Operand, OrderTerm, Query, SelectItem};
 use crate::schema::{Column, ForeignKey, RelationId, Schema, oid};
 
@@ -61,6 +63,9 @@ pub struct PlanLimits {
     pub max_values: usize,
     /// Conditions the statement holds, those inside each `EXISTS` included.
     pub max_conditions: usize,
+    /// Bytes of the statement's text. The other limits bound a read's (names of 63 bytes come to about
+    /// 1 MiB); an insert repeats its columns for each set of keys.
+    pub max_sql: usize,
 }
 
 impl Default for PlanLimits {
@@ -73,6 +78,7 @@ impl Default for PlanLimits {
             max_embeds: 50,
             max_values: 4000,
             max_conditions: 500,
+            max_sql: 512 << 10,
         }
     }
 }
@@ -90,7 +96,7 @@ pub struct Read<'a> {
 /// A parameter, sent as text and read by Postgres as `type_oid` (0: Postgres infers it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
-    pub value: String,
+    pub value: Text,
     pub type_oid: u32,
 }
 
@@ -98,6 +104,20 @@ pub struct Param {
 pub struct Plan {
     pub sql: String,
     pub params: Vec<Param>,
+}
+
+impl Plan {
+    /// What it takes in memory while it runs, without the request's body.
+    pub fn weight(&self) -> usize {
+        // Each parameter, and its places in the lists of types and of values that are sent.
+        let each = size_of::<Param>() + size_of::<u32>() + size_of::<Option<&[u8]>>();
+        self.sql.capacity() + self.params.iter().map(|p| each + p.value.own()).sum::<usize>()
+    }
+
+    /// Whether a parameter is a piece of the request's body, which then stays whole.
+    pub fn holds_body(&self) -> bool {
+        self.params.iter().any(|p| matches!(p.value, Text::Body(_)))
+    }
 }
 
 /// A refusal, as PostgREST answers it. Like [`crate::parse::ParseError`], its message may repeat
@@ -118,6 +138,22 @@ fn refuse(status: u16, code: &'static str, message: String) -> PlanError {
 
 fn too_many(what: &str, limit: usize) -> PlanError {
     refuse(400, "PGRST100", format!("too many {what}: at most {limit}"))
+}
+
+fn too_long(limit: usize) -> PlanError {
+    let message = format!("the statement for this request is longer than {} KiB: ask for fewer columns", limit >> 10);
+    refuse(400, "PGRST100", message)
+}
+
+/// The longest name of a body that a message repeats, in characters: twice what one of Postgres can have.
+const NAME_MAX: usize = 126;
+
+/// A name of a body as a message repeats it. (Those of the address are as short as a request's head.)
+fn short(name: &str) -> Cow<'_, str> {
+    match name.char_indices().nth(NAME_MAX) {
+        Some((end, _)) => Cow::Owned(format!("{}\u{2026}", &name[..end])),
+        None => Cow::Borrowed(name),
+    }
 }
 
 /// The function a level calls when it passes its cap. It lives in `auth`, next to `auth.uid()`,
@@ -160,10 +196,18 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
         source: None,
     };
     let sql = w.statement(&node, read.count)?;
-    if w.params.len() > limits.max_values {
+    finished(sql, w.params, limits)
+}
+
+/// The plan, if its text and its parameters are within the limits.
+fn finished(sql: String, params: Vec<Param>, limits: &PlanLimits) -> Result<Plan, PlanError> {
+    if params.len() > limits.max_values {
         return Err(too_many("parameters", limits.max_values));
     }
-    Ok(Plan { sql, params: w.params })
+    if sql.len() > limits.max_sql {
+        return Err(too_long(limits.max_sql));
+    }
+    Ok(Plan { sql, params })
 }
 
 // The resolved request.
@@ -771,7 +815,7 @@ fn place<'q, T>(value: &'q T, part: Part) -> Place<'q> {
 }
 
 impl<'q> Writer<'_, 'q> {
-    fn param(&mut self, value: impl Into<String>, type_oid: u32) -> String {
+    fn param(&mut self, value: impl Into<Text>, type_oid: u32) -> String {
         self.params.push(Param { value: value.into(), type_oid });
         format!("${}", self.params.len())
     }
@@ -1194,7 +1238,7 @@ impl<'q> Writer<'_, 'q> {
 mod write;
 pub use write::{BODY_MAX, Body, Conflict, Write, WriteKind, plan_write, read_body};
 mod rpc;
-pub use rpc::{ArgValue, Call, Called, Shape, body_args, plan_call};
+pub use rpc::{ArgValue, Call, Called, Shape, body_args, no_function, plan_call};
 
 #[cfg(test)]
 mod tests;

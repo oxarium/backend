@@ -16,7 +16,10 @@
 //! - An `update` or a `delete` without a filter is refused for visitors (`21000`, as the
 //!   `safeupdate` extension answers); `limit` and `order` on them are refused, not ignored.
 
+use bytes::Bytes;
+
 use super::*;
+use crate::body::{self, Group, KEYS_MAX, Refused, SETS_MAX};
 
 /// What a write does.
 pub enum WriteKind<'a> {
@@ -37,7 +40,7 @@ pub enum Conflict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Body {
     /// The body as it came; sent as a parameter.
-    pub json: String,
+    pub json: Bytes,
     /// The keys written, sorted (the statement's text does not follow the order of the body).
     pub keys: Vec<String>,
     /// An array of objects (else one object).
@@ -60,55 +63,35 @@ pub struct Write<'a> {
 /// Bytes of a body at most (the HTTP route's own limit).
 pub const BODY_MAX: usize = 1 << 20;
 
-fn invalid_body(details: Option<String>) -> PlanError {
-    PlanError {
-        status: 400,
-        code: "PGRST102",
-        message: "Empty or invalid json".to_owned(),
-        details: details.map(serde_json::Value::String),
-        hint: None,
-    }
+/// Why a body is refused, in PostgREST's words where it has them.
+pub(super) fn refused(why: Refused) -> PlanError {
+    let message = match why {
+        Refused::Invalid => "Empty or invalid json".to_owned(),
+        Refused::Uneven => "All object keys must match".to_owned(),
+        Refused::TooManyKeys => format!("An object has at most {KEYS_MAX} keys, as a row has columns"),
+        Refused::TooManySets => format!(
+            "The objects have more than {SETS_MAX} different sets of keys: with missing=default send those with the \
+             same keys together"
+        ),
+    };
+    refuse(400, "PGRST102", message)
 }
 
 /// Reads a body: one object, or an array of objects with the same keys (as PostgREST, unless
 /// `columns` names them: then only those are read, and a missing one is null). `array_allowed`:
 /// an update takes one object.
-pub fn read_body(bytes: &[u8], columns: Option<&[String]>, array_allowed: bool) -> Result<Body, PlanError> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid_body(None))?;
-    let keys_of = |o: &serde_json::Map<String, serde_json::Value>| o.keys().cloned().collect::<Vec<String>>();
-    let (keys, array) = match &value {
-        serde_json::Value::Object(o) => (keys_of(o), false),
-        serde_json::Value::Array(items) if array_allowed => {
-            let mut keys: Option<Vec<String>> = None;
-            for item in items {
-                let serde_json::Value::Object(o) = item else { return Err(invalid_body(None)) };
-                match &keys {
-                    None => keys = Some(keys_of(o)),
-                    Some(first)
-                        if columns.is_none()
-                            && (first.len() != o.len() || !first.iter().all(|k| o.contains_key(k))) =>
-                    {
-                        return Err(PlanError {
-                            status: 400,
-                            code: "PGRST102",
-                            message: "All object keys must match".to_owned(),
-                            details: None,
-                            hint: None,
-                        });
-                    }
-                    Some(_) => {}
-                }
-            }
-            (keys.unwrap_or_default(), true)
-        }
-        _ => return Err(invalid_body(None)),
-    };
-    let keys = match columns {
-        Some(names) => names.to_vec(),
-        None => keys,
-    };
-    let json = String::from_utf8(bytes.to_vec()).map_err(|_| invalid_body(None))?;
-    Ok(Body { json, keys, array })
+pub fn read_body(json: &Bytes, columns: Option<&[String]>, array_allowed: bool) -> Result<Body, PlanError> {
+    let text = std::str::from_utf8(json).map_err(|_| refused(Refused::Invalid))?;
+    let (mut keys, array) = body::objects(text, columns.is_some()).map_err(refused)?;
+    if array && !array_allowed {
+        return Err(refused(Refused::Invalid));
+    }
+    if let Some(names) = columns {
+        keys = names.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    Ok(Body { json: json.clone(), keys, array })
 }
 
 pub fn plan_write(schema: &Schema, write: &Write<'_>, limits: &PlanLimits) -> Result<Plan, PlanError> {
@@ -136,10 +119,7 @@ pub fn plan_write(schema: &Schema, write: &Write<'_>, limits: &PlanLimits) -> Re
         source: None,
     };
     let sql = w.write_statement(&node, write)?;
-    if w.params.len() > limits.max_values {
-        return Err(too_many("parameters", limits.max_values));
-    }
-    Ok(Plan { sql, params: w.params })
+    finished(sql, w.params, limits)
 }
 
 impl<'q> Writer<'_, 'q> {
@@ -151,7 +131,7 @@ impl<'q> Writer<'_, 'q> {
             None => Err(refuse(
                 400,
                 "PGRST204",
-                format!("Could not find the '{key}' column of '{}' in the schema cache", r.name),
+                format!("Could not find the '{}' column of '{}' in the schema cache", short(key), r.name),
             )),
         }
     }
@@ -162,15 +142,18 @@ impl<'q> Writer<'_, 'q> {
         let filtered = !node.conditions.is_empty() || node.items.iter().any(|i| matches!(i, Item::Embed(e) if e.inner));
         let actions = match &write.kind {
             WriteKind::Insert { body, conflict } => {
+                let names: Vec<String> =
+                    body.keys.iter().map(|k| self.written(node.rel, k)).collect::<Result<_, _>>()?;
                 let groups = if write.missing_default && write.query.columns.is_some() {
-                    by_keys(body)?
+                    body::by_keys(&body.json, &body.keys).map_err(refused)?
                 } else {
-                    vec![(body.keys.clone(), body.json.clone(), body.array)]
+                    let json = Text::Body(body.json.clone());
+                    vec![Group { columns: (0..names.len()).collect(), json, array: body.array }]
                 };
                 let mut actions = Vec::with_capacity(groups.len());
-                for (keys, json, array) in groups {
-                    let columns: Vec<String> =
-                        keys.iter().map(|k| self.written(node.rel, k)).collect::<Result<_, _>>()?;
+                let mut length = 0;
+                for Group { columns, json, array } in groups {
+                    let columns: Vec<&str> = columns.iter().map(|&i| names[i].as_str()).collect();
                     let p = self.param(json, oid::JSON);
                     let x = self.alias("x");
                     let read = if array { "json_populate_recordset" } else { "json_populate_record" };
@@ -182,6 +165,10 @@ impl<'q> Writer<'_, 'q> {
                     );
                     if let Some(conflict) = conflict {
                         sql.push_str(&self.on_conflict(node.rel, write.query, *conflict, &columns)?);
+                    }
+                    length += sql.len();
+                    if length > self.limits.max_sql {
+                        return Err(too_long(self.limits.max_sql));
                     }
                     actions.push(sql);
                 }
@@ -196,11 +183,11 @@ impl<'q> Writer<'_, 'q> {
                 if columns.is_empty() {
                     // Nothing to set (`{}`): a statement that touches no row.
                     let Some(first) = self.schema.relation(node.rel).columns.first().map(|c| ident(&c.name)) else {
-                        return Err(invalid_body(None));
+                        return Err(refused(Refused::Invalid));
                     };
                     vec![format!("UPDATE {table} AS {t} SET {first} = {t}.{first} WHERE false")]
                 } else {
-                    let p = self.param(body.json.clone(), oid::JSON);
+                    let p = self.param(Text::Body(body.json.clone()), oid::JSON);
                     let x = self.alias("x");
                     let w = self.conditions(node, &t, None)?;
                     let sets: Vec<String> = columns.iter().map(|c| format!("{c} = {x}.{c}")).collect();
@@ -249,6 +236,10 @@ impl<'q> Writer<'_, 'q> {
             returning.push(inserted);
         }
         let returning = if returning.is_empty() { "1 AS one".to_owned() } else { returning.join(", ") };
+        // Each statement repeats it.
+        if returning.len() * actions.len() > self.limits.max_sql {
+            return Err(too_long(self.limits.max_sql));
+        }
         let r = self.alias("t");
         let order = self.order(node, &r)?;
         let head = with_w(&actions, Some(&returning));
@@ -275,44 +266,13 @@ fn with_w(actions: &[String], returning: Option<&str>) -> String {
     }
 }
 
-/// `missing=default`: the objects grouped by the keys (of `columns`) they have, in the order of
-/// their first object; each group a `json` array (or the one object) of its own.
-fn by_keys(body: &Body) -> Result<Vec<(Vec<String>, String, bool)>, PlanError> {
-    let value: serde_json::Value = serde_json::from_str(&body.json).map_err(|_| invalid_body(None))?;
-    let present = |o: &serde_json::Map<String, serde_json::Value>| -> Vec<String> {
-        body.keys.iter().filter(|k| o.contains_key(k.as_str())).cloned().collect()
-    };
-    match value {
-        serde_json::Value::Object(o) => Ok(vec![(present(&o), body.json.clone(), false)]),
-        serde_json::Value::Array(items) => {
-            let mut groups: Vec<(Vec<String>, Vec<serde_json::Value>)> = Vec::new();
-            for item in items {
-                let serde_json::Value::Object(o) = &item else { return Err(invalid_body(None)) };
-                let keys = present(o);
-                match groups.iter_mut().find(|(k, _)| *k == keys) {
-                    Some((_, rows)) => rows.push(item),
-                    None => groups.push((keys, vec![item])),
-                }
-            }
-            if groups.is_empty() {
-                return Ok(vec![(body.keys.clone(), body.json.clone(), true)]);
-            }
-            Ok(groups
-                .into_iter()
-                .map(|(keys, rows)| (keys, serde_json::Value::Array(rows).to_string(), true))
-                .collect())
-        }
-        _ => Err(invalid_body(None)),
-    }
-}
-
 impl Writer<'_, '_> {
     fn on_conflict(
         &mut self,
         rel: RelationId,
         query: &Query,
         conflict: Conflict,
-        columns: &[String],
+        columns: &[&str],
     ) -> Result<String, PlanError> {
         let r = self.schema.relation(rel);
         let target: Vec<String> = match &query.on_conflict {

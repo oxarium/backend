@@ -102,8 +102,9 @@ SELECT pg_catalog.json_build_object(
       'of_table', EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) f.typrelid \
 AND c.relkind OPERATOR(pg_catalog.<>) 'c'),
       'args', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_array(COALESCE(f.names[x.i], ''), \
-x.type::pg_catalog.int8) ORDER BY x.i)
+x.type::pg_catalog.int8, t.typcategory OPERATOR(pg_catalog.=) 'A') ORDER BY x.i)
                           FROM pg_catalog.unnest(f.types) WITH ORDINALITY x(type, i)
+                          JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) x.type
                          WHERE COALESCE(f.modes[x.i], 'i') IN ('i', 'b', 'v')), '[]'::pg_catalog.json),
       'columns', COALESCE(CASE WHEN f.typrelid OPERATOR(pg_catalog.<>) 0 THEN
           (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(a.attname, a.atttypid::pg_catalog.int8, \
@@ -195,8 +196,8 @@ struct LoadedFunction {
     /// Its rows are those of a table or view (not of a composite type).
     #[serde(default)]
     of_table: bool,
-    /// `[name, type oid]` of each input argument.
-    args: Vec<(String, u32)>,
+    /// `[name, type oid, is an array]` of each input argument.
+    args: Vec<(String, u32, bool)>,
     /// The columns of its rows (a composite type's, or the `OUT` / `TABLE` arguments).
     columns: Vec<(Option<String>, u32, u32, bool)>,
 }
@@ -264,7 +265,7 @@ pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
         } else {
             Returns::Scalar { type_oid: f.returns }
         };
-        let args = f.args.into_iter().map(|(name, type_oid)| Arg { name, type_oid }).collect();
+        let args = f.args.into_iter().map(|(name, type_oid, array)| Arg { name, type_oid, array }).collect();
         schema.add_function(Function {
             schema: f.schema,
             name: f.name,
@@ -341,9 +342,9 @@ mod tests {
             {"schema": "api", "name": "ping", "volatile": true, "set": false, "returns": 2278, "relation": 0,
              "defaults": 0, "args": [], "columns": []},
             {"schema": "api", "name": "add", "volatile": false, "set": false, "returns": 23, "relation": 0,
-             "defaults": 1, "args": [["a", 23], ["b", 23]], "columns": []},
+             "defaults": 1, "args": [["a", 23, false], ["b", 1007, true]], "columns": []},
             {"schema": "api", "name": "authors_of", "volatile": false, "set": true, "returns": 99, "relation": 10,
-             "defaults": 0, "args": [["n", 25]], "columns": [["id", 20, 1016, false], ["secret", 25, 1009, true]]},
+             "defaults": 0, "args": [["n", 25, false]], "columns": [["id", 20, 1016, false], ["secret", 25, 1009, true]]},
             {"schema": "api", "name": "pairs", "volatile": false, "set": true, "returns": 2249, "relation": 0,
              "defaults": 0, "args": [], "columns": [["x", 23, 1007, false], [null, 25, 1009, true]]},
             {"schema": "api", "name": "closed_rows", "volatile": false, "set": true, "returns": 98, "relation": 77, "of_table": true,
@@ -352,6 +353,7 @@ mod tests {
         assert_eq!(s.functions("api", "ping").next().unwrap().returns, Returns::Void);
         let add = s.functions("api", "add").next().unwrap();
         assert_eq!((add.returns.clone(), add.args.len(), add.defaults), (Returns::Scalar { type_oid: 23 }, 2, 1));
+        assert_eq!(add.args.iter().map(|a| a.array).collect::<Vec<_>>(), [false, true]);
         let authors = s.find("api", "authors").unwrap();
         assert_eq!(s.functions("api", "authors_of").next().unwrap().returns, Returns::Rows { relation: authors });
         let Returns::Rows { relation } = s.functions("api", "pairs").next().unwrap().returns else { panic!() };

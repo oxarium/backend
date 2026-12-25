@@ -92,6 +92,8 @@ pub struct Function {
 pub struct Arg {
     pub name: String,
     pub type_oid: u32,
+    /// Its type is an array (or a domain over one).
+    pub array: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

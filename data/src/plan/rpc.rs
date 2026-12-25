@@ -5,22 +5,29 @@
 //!   is one of its arguments, and every argument without a default is given. A function with one
 //!   unnamed `json`/`jsonb` argument takes the whole body.
 //! - Each value is a parameter of the argument's own type (Postgres reads the text as that type),
-//!   so no type name and no byte of the request is written into the SQL; a null is `NULL`.
+//!   so no type name and no byte of the request is written into the SQL; a null is `NULL`. A value of a
+//!   JSON body is passed on as it was written there ([`arg_text`]).
 //! - Rows (`SETOF` a table, `TABLE`, `OUT` arguments, a composite type) are read with the read
 //!   planner from the call, with `select`, filters, order and limit; a value or nothing is the
 //!   answer itself.
 
+use bytes::Bytes;
+
+use super::write::refused;
 use super::*;
-use crate::schema::{Function, Returns};
+use crate::body::{self, Refused};
+use crate::schema::{Arg, Function, Returns};
 
 /// The value of a named argument.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgValue {
     Null,
     /// As given in a query string: Postgres reads it as the argument's type.
     Text(String),
-    /// A value of a JSON body.
-    Json(serde_json::Value),
+    /// Given more than once in a query string: the elements of an array.
+    Many(Vec<String>),
+    /// A value of a JSON body, as it was written there.
+    Json(Bytes),
 }
 
 pub struct Call<'a> {
@@ -30,7 +37,7 @@ pub struct Call<'a> {
     pub args: &'a [(String, ArgValue)],
     /// The body as it came, for a function with one unnamed `json`/`jsonb` argument; with
     /// `single_object` (`Prefer: params=single-object`) also for a named one.
-    pub body: Option<&'a str>,
+    pub body: Option<&'a Bytes>,
     /// How many objects of arguments the body has: `args` are those of the first.
     pub objects: usize,
     pub single_object: bool,
@@ -60,28 +67,11 @@ pub struct Called {
     pub volatile: bool,
 }
 
-/// The arguments of a JSON body, and how many objects of them there are: those of its object, or of the
-/// first of a list. `None`: a list whose items are not objects with the same keys.
-pub fn body_args(body: serde_json::Value) -> Option<(Vec<(String, ArgValue)>, usize)> {
-    use serde_json::Value;
-    let named = |o: serde_json::Map<String, Value>| {
-        o.into_iter().map(|(k, v)| (k, if v.is_null() { ArgValue::Null } else { ArgValue::Json(v) })).collect()
-    };
-    match body {
-        Value::Object(o) => Some((named(o), 1)),
-        Value::Array(items) => {
-            let count = items.len();
-            let mut items = items.into_iter();
-            let Some(first) = items.next() else { return Some((Vec::new(), 0)) };
-            let Value::Object(first) = first else { return None };
-            items
-                .all(|i| {
-                    i.as_object().is_some_and(|o| o.len() == first.len() && o.keys().all(|k| first.contains_key(k)))
-                })
-                .then(|| (named(first), count))
-        }
-        _ => Some((Vec::new(), 0)),
-    }
+/// The arguments of a JSON body, and how many objects of them there are ([`body::arguments`]).
+pub fn body_args(json: &Bytes) -> Result<(Vec<(String, ArgValue)>, usize), PlanError> {
+    let (named, objects) = body::arguments(json).map_err(refused)?;
+    let value = |v: Bytes| if v == "null" { ArgValue::Null } else { ArgValue::Json(v) };
+    Ok((named.into_iter().map(|(k, v)| (k, value(v))).collect(), objects))
 }
 
 fn is_json(type_oid: u32) -> bool {
@@ -111,7 +101,8 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
         source: None,
     };
     let args = if single {
-        let p = w.param(call.body.unwrap_or("{}"), f.args.first().map_or(oid::JSON, |a| a.type_oid));
+        let whole = call.body.map_or_else(|| Text::from("{}"), |b| Text::Body(b.clone()));
+        let p = w.param(whole, f.args.first().map_or(oid::JSON, |a| a.type_oid));
         if f.args.first().is_some_and(|a| !a.name.is_empty()) {
             format!("{} := {p}", ident(&f.args[0].name))
         } else {
@@ -124,7 +115,8 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
             let value = match value {
                 ArgValue::Null => "NULL".to_owned(),
                 ArgValue::Text(text) => w.param(text.clone(), arg.type_oid),
-                ArgValue::Json(json) => w.param(arg_text(json, arg.type_oid), arg.type_oid),
+                ArgValue::Many(items) => w.param(array_literal(items), arg.type_oid),
+                ArgValue::Json(json) => w.param(arg_text(json, arg).map_err(refused)?, arg.type_oid),
             };
             parts.push(format!("{} := {value}", ident(&arg.name)));
         }
@@ -162,10 +154,37 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
             (w.statement(&node, call.count)?, if f.set { Shape::Many } else { Shape::One })
         }
     };
-    if w.params.len() > limits.max_values {
-        return Err(too_many("parameters", limits.max_values));
+    Ok(Called { plan: finished(sql, w.params, limits)?, shape, volatile: f.volatile })
+}
+
+/// The most arguments that a message names: no function of Postgres has more.
+const NAMED_MAX: usize = 100;
+
+/// The refusal of a call that no function of the schema cache takes, in PostgREST's words; `keys`: the
+/// arguments given. `None`: no function has the name, so the body that has them was not read.
+pub fn no_function(schema: &str, name: &str, keys: Option<&[&str]>, post: bool) -> PlanError {
+    let qualified = format!("{schema}.{}", short(name));
+    let list = |keys: &[&str]| {
+        let more = if keys.len() > NAMED_MAX { ", \u{2026}" } else { "" };
+        keys.iter().take(NAMED_MAX).map(|k| short(k)).collect::<Vec<_>>().join(", ") + more
+    };
+    let (named, searched) = match keys {
+        None => (String::new(), String::new()),
+        Some([]) => (" without parameters".to_owned(), " without parameters".to_owned()),
+        Some([one]) => (format!("({})", short(one)), format!(" with parameter {}", short(one))),
+        Some(many) => (format!("({})", list(many)), format!(" with parameters {}", list(many))),
+    };
+    let single = if post && keys.is_some() { " or with a single unnamed json/jsonb parameter" } else { "" };
+    let details = format!(
+        "Searched for the function {qualified}{searched}{single}, but no matches were found in the schema cache."
+    );
+    PlanError {
+        status: 404,
+        code: "PGRST202",
+        message: format!("Could not find the function {qualified}{named} in the schema cache"),
+        details: Some(serde_json::Value::String(details)),
+        hint: None,
     }
-    Ok(Called { plan: Plan { sql, params: w.params }, shape, volatile: f.volatile })
 }
 
 /// The function a call names, and whether it takes the whole body.
@@ -194,26 +213,7 @@ fn choose<'s>(schema: &'s Schema, call: &Call<'_>) -> Result<(&'s Function, bool
     }
     match found.as_slice() {
         [one] => Ok(*one),
-        [] => {
-            // PostgREST 14.18's words.
-            let qualified = format!("{}.{}", call.schema, call.name);
-            let (named, searched) = match keys.as_slice() {
-                [] => (" without parameters".to_owned(), " without parameters".to_owned()),
-                [one] => (format!("({one})"), format!(" with parameter {one}")),
-                many => (format!("({})", many.join(", ")), format!(" with parameters {}", many.join(", "))),
-            };
-            let single = if call.post { " or with a single unnamed json/jsonb parameter" } else { "" };
-            Err(PlanError {
-                status: 404,
-                code: "PGRST202",
-                message: format!("Could not find the function {qualified}{named} in the schema cache"),
-                details: Some(serde_json::Value::String(format!(
-                    "Searched for the function {qualified}{searched}{single}, but no matches were found in the schema \
-                     cache."
-                ))),
-                hint: None,
-            })
-        }
+        [] => Err(no_function(call.schema, call.name, Some(&keys), call.post)),
         several => {
             let names: Vec<String> = several
                 .iter()
@@ -237,48 +237,20 @@ fn choose<'s>(schema: &'s Schema, call: &Call<'_>) -> Result<(&'s Function, bool
     }
 }
 
-/// A JSON value as the text Postgres reads for an argument of `type_oid`: JSON itself for a JSON
-/// argument, a string as it is, an array as an array literal.
-fn arg_text(value: &serde_json::Value, type_oid: u32) -> String {
-    if is_json(type_oid) {
-        return value.to_string();
-    }
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(items) => array_literal(items),
-        other => other.to_string(),
-    }
-}
-
-/// `{1,"a b",NULL,{2,3}}`
-fn array_literal(items: &[serde_json::Value]) -> String {
-    let mut out = String::from("{");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+/// A JSON value as the text Postgres reads for an argument: as it was written, but a string is its text,
+/// and a list for an argument that is an array is an array literal. (A list for any other type is its JSON,
+/// as PostgREST passes it on: `[1,2,3]` is also how a `vector` is written.)
+fn arg_text(json: &Bytes, arg: &Arg) -> Result<Text, Refused> {
+    match json.first() {
+        _ if is_json(arg.type_oid) => Ok(Text::Body(json.clone())),
+        Some(b'"') => body::string(json),
+        Some(b'[') if arg.array => {
+            let text = std::str::from_utf8(json).map_err(|_| Refused::Invalid)?;
+            let of_json = arg.type_oid == oid::JSON_ARRAY || arg.type_oid == oid::JSONB_ARRAY;
+            body::array_literal(text, of_json).map(Text::Own)
         }
-        match item {
-            serde_json::Value::Null => out.push_str("NULL"),
-            serde_json::Value::Array(inner) => out.push_str(&array_literal(inner)),
-            serde_json::Value::Number(n) => out.push_str(&n.to_string()),
-            serde_json::Value::Bool(b) => out.push_str(if *b { "t" } else { "f" }),
-            serde_json::Value::String(s) => quote_element(&mut out, s),
-            serde_json::Value::Object(_) => quote_element(&mut out, &item.to_string()),
-        }
+        _ => Ok(Text::Body(json.clone())),
     }
-    out.push('}');
-    out
-}
-
-fn quote_element(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('"');
 }
 
 #[cfg(test)]
@@ -304,7 +276,10 @@ mod tests {
         let f = |name: &str, args: &[(&str, u32)], defaults, set, returns| Function {
             schema: "api".into(),
             name: name.into(),
-            args: args.iter().map(|(n, t)| Arg { name: (*n).into(), type_oid: *t }).collect(),
+            args: args
+                .iter()
+                .map(|(n, t)| Arg { name: (*n).into(), type_oid: *t, array: *t == oid::TEXT_ARRAY })
+                .collect(),
             defaults,
             volatile: false,
             set,
@@ -320,14 +295,19 @@ mod tests {
         s
     }
 
-    fn call(name: &str, args: &[(&str, ArgValue)], body: Option<&str>, q: &str) -> Result<Called, PlanError> {
+    fn json(text: &'static str) -> ArgValue {
+        ArgValue::Json(Bytes::from_static(text.as_bytes()))
+    }
+
+    fn call(name: &str, args: &[(&str, ArgValue)], body: Option<&'static str>, q: &str) -> Result<Called, PlanError> {
         let query = parse_query(q, &Limits::default()).unwrap();
+        let body = body.map(|b| Bytes::from_static(b.as_bytes()));
         let args: Vec<(String, ArgValue)> = args.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect();
         let call = Call {
             schema: "api",
             name,
             args: &args,
-            body,
+            body: body.as_ref(),
             objects: 1,
             single_object: false,
             post: body.is_some(),
@@ -340,14 +320,21 @@ mod tests {
 
     #[test]
     fn arguments_are_parameters_of_their_own_types() {
-        let c = call("add", &[("a", ArgValue::Json(serde_json::json!(2)))], None, "").unwrap();
+        let c = call("add", &[("a", json("2"))], None, "").unwrap();
         assert_eq!(c.shape, Shape::One);
         assert!(c.plan.sql.contains("pg_catalog.to_json(\"api\".\"add\"(\"a\" := $1))"), "{}", c.plan.sql);
         assert_eq!(c.plan.params, [Param { value: "2".into(), type_oid: oid::INT4 }]);
         let c = call("add", &[("a", ArgValue::Text("1".into())), ("b", ArgValue::Null)], None, "").unwrap();
         assert!(c.plan.sql.contains("\"a\" := $1, \"b\" := NULL"), "{}", c.plan.sql);
-        let c = call("tags", &[("t", ArgValue::Json(serde_json::json!(["a\"b", null, 1])))], None, "").unwrap();
-        assert_eq!(c.plan.params[0].value, r#"{"a\"b",NULL,1}"#);
+        let c = call("tags", &[("t", json(r#"["a\"b", null, 1.10]"#))], None, "").unwrap();
+        assert_eq!(c.plan.params[0].value, r#"{"a\"b",NULL,1.10}"#);
+        let c = call("tags", &[("t", ArgValue::Many(vec!["a".into(), "NULL".into()]))], None, "").unwrap();
+        assert_eq!(c.plan.params[0].value, r#"{"a","NULL"}"#);
+        // A list is an array only for an argument that is one.
+        let c = call("authors_named", &[("q", json("[1, 2]"))], None, "").unwrap();
+        assert_eq!(c.plan.params[0].value, "[1, 2]");
+        let c = call("authors_named", &[("q", json(r#""a\nb""#))], None, "").unwrap();
+        assert_eq!(c.plan.params[0].value, "a\nb");
         let c = call("echo", &[], Some(r#"{"k":1}"#), "").unwrap();
         assert!(c.plan.sql.contains("\"api\".\"echo\"($1)"), "{}", c.plan.sql);
         assert_eq!(c.plan.params, [Param { value: r#"{"k":1}"#.into(), type_oid: oid::JSONB }]);
@@ -357,15 +344,15 @@ mod tests {
     #[test]
     fn a_list_of_objects_is_one_argument_or_one_call() {
         let plan = |name: &str, body: &str| {
-            let (args, objects) = body_args(serde_json::from_str(body).unwrap()).unwrap();
+            let body = Bytes::copy_from_slice(body.as_bytes());
+            let (args, objects) = body_args(&body).unwrap();
             let query = parse_query("", &Limits::default()).unwrap();
             let (count, role) = (Count::None, Role::Anon);
-            let body = Some(body);
             let call = Call {
                 schema: "api",
                 name,
                 args: &args,
-                body,
+                body: Some(&body),
                 objects,
                 single_object: false,
                 post: true,
@@ -386,7 +373,8 @@ mod tests {
         let refused = plan("add", two).unwrap_err();
         assert_eq!((refused.status, refused.code), (400, "PGRST102"));
         for uneven in [r#"[1]"#, r#"[{"a":1},{"b":1}]"#, r#"[{"a":1},{"a":1,"b":2}]"#, r#"[{"a":1},2]"#] {
-            assert!(body_args(serde_json::from_str(uneven).unwrap()).is_none(), "{uneven}");
+            let e = body_args(&Bytes::copy_from_slice(uneven.as_bytes())).unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (400, "All object keys must match"), "{uneven}");
         }
     }
 
@@ -419,5 +407,13 @@ mod tests {
         );
         let e = call("twice", &[("x", ArgValue::Text("1".into()))], None, "").unwrap_err();
         assert_eq!((e.status, e.code), (300, "PGRST203"));
+        // Names of any length and number make a short message.
+        let long = "k".repeat(100_000);
+        let e = call("add", &[(&long, ArgValue::Null)], Some("{}"), "").unwrap_err();
+        assert!(e.message.len() < 256 && e.message.contains("kk\u{2026})"), "{}", e.message);
+        let names: Vec<String> = (0..1000).map(|i| format!("k{i:04}")).collect();
+        let many: Vec<(&str, ArgValue)> = names.iter().map(|n| (n.as_str(), ArgValue::Null)).collect();
+        let e = call("add", &many, Some("{}"), "").unwrap_err();
+        assert!(e.message.len() < 1024 && e.message.contains("k0099, \u{2026})"), "{}", e.message);
     }
 }

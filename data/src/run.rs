@@ -44,7 +44,7 @@ pub struct Request<'a> {
     /// The longest it waits for a connection (then `503`).
     pub queue: Instant,
     pub deadline: Instant,
-    /// Where the rows are charged as they arrive (the server's requests; not the loader's).
+    /// Where the rows are charged as they arrive, and how many there may be (none: tests).
     pub rows: Option<crate::budget::Room<'a>>,
 }
 
@@ -157,7 +157,7 @@ where
     };
     let (key, origin) = (pooled.conn.cancel_key.clone(), pooled.conn.origin);
     let result = {
-        let fut = pooled.conn.exchange_charged(&req.settings, &statement, req.params.iter().copied(), req.rows);
+        let fut = pooled.conn.exchange_charged(&req.settings, &statement, req.params, req.rows);
         tokio::pin!(fut);
         tokio::select! {
             r = &mut fut => Some(r),

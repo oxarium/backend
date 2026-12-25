@@ -7,7 +7,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+use oxa_data::budget::{BYTES, Budget, Room};
+use oxa_data::cache::ANSWER_MAX;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::pipeline::Settings;
 use oxa_data::pool::{Dial, Pool};
@@ -43,8 +45,7 @@ struct DirectCancel {
 impl Cancel for DirectCancel {
     async fn cancel(&self, key: Bytes, _origin: Option<std::net::SocketAddr>) {
         self.sent.fetch_add(1, Ordering::Relaxed);
-        let mut buf = BytesMut::new();
-        frontend::cancel_request(&mut buf, &key).unwrap();
+        let buf = frontend::cancel_request(&key).unwrap();
         let mut s = TcpStream::connect(&self.addr).await.unwrap();
         s.write_all(&buf).await.unwrap();
         s.flush().await.unwrap();
@@ -157,7 +158,11 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
         ALTER ROLE anon SET statement_timeout = '5s'";
     assert!(admin.simple(roles).await.unwrap().is_none(), "roles");
     let schemas = ["run_test".to_owned(), "auth".to_owned()];
-    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, Instant::now() + second).await.unwrap();
+    let budget = Budget::new(BYTES);
+    let project = budget.project();
+    let room = Room { budget: &budget, project: &project, wait: second, by: Instant::now() + second, max: ANSWER_MAX };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
+    assert_eq!(budget.free(), BYTES, "what the catalogue answered is let go");
     assert_eq!(cache.version.as_deref(), Some(&b"e:1"[..]));
     assert!(cache.anon.find("run_test", "open_t").is_some());
     assert!(cache.anon.find("run_test", "t").is_none(), "no RLS: closed to anon");

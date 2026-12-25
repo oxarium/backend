@@ -20,16 +20,19 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::budget::{BodyError, Budget, Charge, Charged, Ledger, Payload, SMALL};
+use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Payload, SMALL};
 use crate::cache::{self, Cache};
+use crate::conn::Dropped;
 use crate::parse::{Limits, parse_query};
 use crate::plan::{
-    ArgValue, Call, Conflict, Count, PlanLimits, Read, Role, Shape, Write, WriteKind, plan_call, plan_read, plan_write,
+    ArgValue, Call, Conflict, Count, Plan, PlanError, PlanLimits, Read, Role, Shape, Write, WriteKind, plan_call,
+    plan_read, plan_write,
 };
 use crate::pool::{Dial, Pool, Room};
 use crate::report::Report;
 use crate::revocations::Revocations;
 use crate::run::{Cancel, Failure, Request as RunRequest, run};
+use crate::schema::Schema;
 use crate::snapshot::{Routes, Served};
 use crate::token::{Caller, Presented, Refused, resolve};
 use crate::wire::{ServerError, data_row};
@@ -57,8 +60,15 @@ const PLACES: usize = 640;
 const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 /// A database found not set up for the API is looked at again after this long.
 const SETUP_AGAIN: Duration = Duration::from_secs(5);
+/// One whose schemas are too large after this long: looking costs it the whole answer.
+const TOO_LARGE_AGAIN: Duration = Duration::from_secs(30);
+/// What a request takes for its statement, parameters and settings without being charged for it: more than an
+/// ordinary one has.
+const PLANNED_FREE: usize = 8 << 10;
 /// Connections per database, both logins together, when the snapshot carries no `pool_data`.
 pub const POOL_DATA: usize = 6;
+/// The largest answer.
+pub const ANSWER_MAX: usize = 8 << 20;
 
 /// Which of the two logins a pool uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,8 +110,8 @@ struct Db<D: Dial> {
     loading: tokio::sync::Mutex<()>,
     /// A new connection read another version, or `NOTIFY pgrst` came.
     stale: AtomicBool,
-    /// The database is not set up for the API (`LoadError::Setup`): when it was seen, and why.
-    /// Requests answer `503` until [`SETUP_AGAIN`] has passed, without a catalogue read each.
+    /// The database cannot be served (`LoadError::Setup`): when it was seen, and why. Requests answer
+    /// `503` for a while ([`look_again`]), without a catalogue read each.
     unset: Mutex<Option<(Instant, &'static str)>>,
 }
 
@@ -121,6 +131,10 @@ pub struct Service<C: Connect> {
 /// What an answer leaves behind for the one who sends it.
 #[derive(Default)]
 struct Kept {
+    /// What the request's head takes beside its connection's first buffer ([`budget::head`]), and the
+    /// charge for it.
+    head: usize,
+    head_charge: Charge,
     /// The database it was for (counted in the report).
     db_ref: Option<String>,
     /// Its place among its project's requests, until the answer is taken.
@@ -133,6 +147,51 @@ struct Kept {
     secret_from_browser: bool,
     /// Its body was read to the end, or cannot be read further.
     body_done: bool,
+}
+
+/// What a request asks for, once its address, method and caller are known.
+struct Asked<'a> {
+    method: &'a Method,
+    uri: &'a hyper::Uri,
+    headers: &'a HeaderMap,
+    /// `/rpc/<function>`, else `relation`.
+    function: Option<&'a str>,
+    relation: &'a str,
+    schema: &'a str,
+    role: Role,
+    settings: &'a crate::snapshot::Settings,
+}
+
+/// What is kept of a request while its statement waits and runs.
+struct Planned {
+    plan: Plan,
+    /// It may write.
+    write: bool,
+    /// A call's answer.
+    shape: Option<Shape>,
+    /// The first row of a read's page.
+    offset: u64,
+    representation: bool,
+}
+
+/// The settings of a request that are made from it.
+struct Texts {
+    claims: String,
+    sub: String,
+    method: String,
+    path: String,
+    headers: String,
+    cookies: String,
+    search_path: String,
+}
+
+impl Texts {
+    fn weight(&self) -> usize {
+        [&self.claims, &self.sub, &self.method, &self.path, &self.headers, &self.cookies, &self.search_path]
+            .iter()
+            .map(|t| t.capacity())
+            .sum()
+    }
 }
 
 /// An answer as it is built.
@@ -154,7 +213,7 @@ impl<C: Connect> Service<C> {
             parse_limits: Limits::default(),
             pool_data: POOL_DATA,
             report: Report::new(),
-            budget: Arc::new(Budget::new(crate::budget::BYTES)),
+            budget: Arc::new(Budget::new(budget::BYTES)),
         }
     }
 
@@ -254,10 +313,10 @@ impl<C: Connect> Service<C> {
     async fn cache(&self, db: &Db<C::D>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
         let unset = *db.unset.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, code)) = unset
-            && at.elapsed() < SETUP_AGAIN
+            && at.elapsed() < look_again(code)
         {
             self.report.error(db_ref, code);
-            return Err(not_set_up());
+            return Err(not_set_up(code));
         }
         let stale = db.stale.load(Ordering::Acquire) || db.user.take_stale() || db.service.take_stale();
         if stale {
@@ -275,19 +334,24 @@ impl<C: Connect> Service<C> {
             return Ok(c);
         }
         db.stale.store(false, Ordering::Release);
-        let loaded = cache::load(&db.user, &*self.connect.canceller(), schemas, Instant::now() + LOAD_WITHIN)
-            .await
-            .map_err(|e| {
-                db.stale.store(true, Ordering::Release);
-                if let cache::LoadError::Setup(code) = e {
-                    tracing::warn!(db = db_ref, error = code, "the database is not set up for the Data API");
-                    self.report.error(db_ref, code);
-                    *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
-                    return not_set_up();
-                }
-                tracing::warn!(error = ?e, "the schema cache could not be loaded");
-                unavailable(2)
-            })?;
+        let room = budget::Room {
+            budget: &self.budget,
+            project: &db.bytes,
+            wait: QUEUE_WAIT,
+            by: Instant::now() + LOAD_WITHIN,
+            max: cache::ANSWER_MAX,
+        };
+        let loaded = cache::load(&db.user, &*self.connect.canceller(), schemas, room).await.map_err(|e| {
+            db.stale.store(true, Ordering::Release);
+            if let cache::LoadError::Setup(code) = e {
+                tracing::warn!(db = db_ref, error = code, "the database cannot be served by the Data API");
+                self.report.error(db_ref, code);
+                *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
+                return not_set_up(code);
+            }
+            tracing::warn!(error = ?e, "the schema cache could not be loaded");
+            if matches!(e, cache::LoadError::NoRoom) { busy() } else { unavailable(2) }
+        })?;
         *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.report.cleared(db_ref);
         let loaded = Arc::new(loaded);
@@ -304,20 +368,22 @@ impl<C: Connect> Service<C> {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (parts, body) = req.into_parts();
+        let head = budget::head(&parts);
         let cors = below_rest(parts.uri.path());
         if cors && parts.method == Method::OPTIONS && parts.headers.contains_key("access-control-request-method") {
-            return Ok(preflight());
+            return Ok(last_of(head, preflight()));
         }
         let started = Instant::now();
         let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
-        let mut kept = Kept::default();
+        let mut kept = Kept { head, ..Kept::default() };
         // Only a write has a body; it is read once the request is known to be planned (`answer`).
         let mut body = std::pin::pin!(body);
         let written = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body.as_mut());
         let answer =
             self.answer(&parts.method, &parts.uri, &parts.headers, written, &mut kept).await.unwrap_or_else(|a| a);
-        let mut sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
-        sent.body_mut().keep(kept.place);
+        let mut sent = last_of(head, self.charged(answer, kept.project.as_ref(), kept.held, ledger).await);
+        let uncharged = head - kept.head_charge.bytes().min(head);
+        sent.body_mut().keep(kept.place, kept.head_charge);
         if cors && !kept.secret_from_browser {
             allow_any_origin(sent.headers_mut());
         }
@@ -326,7 +392,7 @@ impl<C: Connect> Service<C> {
             self.report.answered(&db_ref, status, started.elapsed(), status == 503);
         }
         if !kept.body_done && !body.is_end_stream() {
-            crate::budget::drain(&self.budget, body, crate::plan::BODY_MAX, DRAIN_WITHIN).await;
+            budget::drain(&self.budget, body, crate::plan::BODY_MAX, uncharged, DRAIN_WITHIN).await;
         }
         Ok(sent)
     }
@@ -347,7 +413,7 @@ impl<C: Connect> Service<C> {
         held.give_back(held.bytes().saturating_sub(body.len()));
         let more = body.len() - held.bytes();
         if more > 0 {
-            match self.budget.charge(project, more, Instant::now() + QUEUE_WAIT).await {
+            match self.budget.charge(project, more, more, Instant::now() + QUEUE_WAIT).await {
                 Some(rest) => held.merge(rest),
                 None => return busy().map(Charged::plain),
             }
@@ -425,6 +491,10 @@ impl<C: Connect> Service<C> {
         let db = self.db(&served.db.db_ref, served.db.pool_data);
         kept.place = Some(db.places.clone().try_acquire_owned().map_err(|_| busy())?);
         kept.project = Some(db.bytes.clone());
+        if kept.head > 0 {
+            let charge = self.budget.charge(Some(&db.bytes), kept.head, kept.head, Instant::now() + QUEUE_WAIT).await;
+            kept.head_charge = charge.ok_or_else(busy)?;
+        }
         let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
         let (schema_cache, own_timeout, default_timeout) = match role {
             Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),
@@ -433,10 +503,14 @@ impl<C: Connect> Service<C> {
         };
 
         // The body last, and only for a request that will be planned: host, path, method, media
-        // type, key, token and schema are known, and so is the table. What arrives is charged to
-        // the project's share of the budget; the charge is held until the answer is built.
-        let (body, _body_charge) = match body {
+        // type, key, token and schema are known, and so is the table or the function's name. What
+        // arrives is charged to the project's share of the budget, for as long as it is held.
+        let (body, body_charge) = match body {
             None => (None, Charge::default()),
+            Some(_) if function.as_ref().is_some_and(|f| schema_cache.functions(&schema, f).next().is_none()) => {
+                let name = function.as_deref().unwrap_or_default();
+                return Err(refused(crate::plan::no_function(&schema, name, None, true)));
+            }
             Some(_) if function.is_none() && schema_cache.find(&schema, &relation).is_none() => {
                 return Err(error_with(
                     StatusCode::NOT_FOUND,
@@ -447,9 +521,7 @@ impl<C: Connect> Service<C> {
             }
             Some(body) => {
                 let until = Instant::now() + BODY_WITHIN;
-                match crate::budget::read_body(&self.budget, &db.bytes, body, crate::plan::BODY_MAX, until, QUEUE_WAIT)
-                    .await
-                {
+                match budget::read_body(&self.budget, &db.bytes, body, crate::plan::BODY_MAX, until, QUEUE_WAIT).await {
                     Ok((bytes, charge)) => {
                         kept.body_done = true;
                         (Some(bytes), charge)
@@ -482,185 +554,66 @@ impl<C: Connect> Service<C> {
             }
         };
 
-        // A call by GET: the parameters named like an argument of the function are its arguments.
-        let mut get_args: Vec<(String, ArgValue)> = Vec::new();
-        let query_text = match &function {
-            Some(name) if !writes => {
-                let names: Vec<&str> = schema_cache
-                    .functions(&schema, name)
-                    .flat_map(|f| f.args.iter().map(|a| a.name.as_str()))
-                    .collect();
-                let mut rest = Vec::new();
-                for pair in uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
-                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                    let key = crate::parse::decode(k)
-                        .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
-                    if !key.is_empty() && names.contains(&key.as_str()) {
-                        let value = crate::parse::decode(v)
-                            .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
-                        // A repeated one is an array.
-                        match get_args.iter_mut().find(|(k, _)| *k == key) {
-                            Some((_, ArgValue::Json(Value::Array(items)))) => items.push(Value::String(value)),
-                            Some((_, first)) => {
-                                let ArgValue::Text(text) = std::mem::replace(first, ArgValue::Null) else { continue };
-                                *first = ArgValue::Json(Value::Array(vec![Value::String(text), Value::String(value)]));
-                            }
-                            None => get_args.push((key, ArgValue::Text(value))),
-                        }
-                    } else {
-                        rest.push(pair);
-                    }
-                }
-                rest.join("&")
-            }
-            _ => uri.query().unwrap_or("").to_owned(),
+        let asked = Asked {
+            method,
+            uri,
+            headers,
+            function: function.as_deref(),
+            relation: &relation,
+            schema: &schema,
+            role,
+            settings: &served.db.settings,
         };
-        let mut query = parse_query(&query_text, &self.parse_limits).map_err(|e| {
-            let status = if e.code == RANGE_CODE { StatusCode::RANGE_NOT_SATISFIABLE } else { StatusCode::BAD_REQUEST };
-            error_with(status, e.code, e.message, e.details)
-        })?;
-        match range_header(headers) {
-            Some(Ok(range)) => apply_range(&mut query, range),
-            Some(Err(())) => {
-                return Err(error_with(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    RANGE_CODE,
-                    "Requested range not satisfiable".to_owned(),
-                    Some(
-                        "The lower boundary must be lower than or equal to the upper boundary in the Range header."
-                            .into(),
-                    ),
-                ));
-            }
-            None => {}
-        }
-        let wants_count = prefer(headers, "count=exact");
-        let count = if wants_count && (role != Role::Anon || served.db.settings.anon_exact_count) {
-            Count::Exact
-        } else {
-            Count::None
+        let Planned { plan, write, shape, offset, representation } =
+            self.planned(&asked, schema_cache, body.as_ref())?;
+        let role_name = caller.role();
+        let (claims, sub) = match caller {
+            Caller::User { claims } => (claims.json, claims.sub.unwrap_or_default()),
+            Caller::Anon => (r#"{"role":"anon"}"#.to_owned(), String::new()),
+            Caller::Service => (r#"{"role":"service_role"}"#.to_owned(), String::new()),
         };
-        let limits = PlanLimits { max_rows: served.db.settings.max_rows, ..PlanLimits::default() };
-        let refused = |e: crate::plan::PlanError| {
-            let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
-            error_full(status, e.code, e.message, e.details, e.hint)
+        let texts = Texts {
+            claims,
+            sub,
+            method: method.as_str().to_owned(),
+            path: path.to_owned(),
+            headers: request_headers(headers),
+            cookies: request_cookies(headers),
+            search_path: search_path(&schema),
         };
-        let representation = prefer(headers, "return=representation");
-        let mut called = None;
-        let plan = if let Some(name) = &function {
-            let raw = body.as_deref().filter(|b| !b.iter().all(u8::is_ascii_whitespace));
-            let mut args = get_args;
-            let mut objects = 1;
-            let text = match raw {
-                Some(bytes) => {
-                    let value: Value = serde_json::from_slice(bytes)
-                        .map_err(|_| error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned()))?;
-                    let (named, count) = crate::plan::body_args(value).ok_or_else(|| {
-                        error(StatusCode::BAD_REQUEST, "PGRST102", "All object keys must match".to_owned())
-                    })?;
-                    args.extend(named);
-                    objects = count;
-                    Some(
-                        std::str::from_utf8(bytes).map_err(|_| {
-                            error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned())
-                        })?,
-                    )
-                }
-                None if writes => Some("{}"),
-                None => None,
-            };
-            let call = Call {
-                schema: &schema,
-                name,
-                args: &args,
-                body: text,
-                objects,
-                single_object: prefer(headers, "params=single-object"),
-                post: writes,
-                query: &query,
-                count,
-                role,
-            };
-            let crate::plan::Called { plan, shape, volatile } =
-                plan_call(schema_cache, &call, &limits).map_err(refused)?;
-            called = Some((shape, volatile));
-            plan
-        } else if writes {
-            let columns = query.columns.as_deref();
-            let read = |array| crate::plan::read_body(body.as_deref().unwrap_or_default(), columns, array);
-            let insert_body;
-            let update_body;
-            let kind = if method == Method::POST {
-                insert_body = read(true).map_err(refused)?;
-                let conflict = if prefer(headers, "resolution=merge-duplicates") {
-                    Some(Conflict::Merge)
-                } else if prefer(headers, "resolution=ignore-duplicates") {
-                    Some(Conflict::Ignore)
-                } else {
-                    None
-                };
-                WriteKind::Insert { body: &insert_body, conflict }
-            } else if method == Method::PATCH {
-                update_body = read(false).map_err(refused)?;
-                WriteKind::Update { body: &update_body }
-            } else {
-                WriteKind::Delete
-            };
-            let missing_default = prefer(headers, "missing=default");
-            let spec = Write {
-                schema: &schema,
-                relation: &relation,
-                query: &query,
-                role,
-                kind,
-                representation,
-                missing_default,
-            };
-            plan_write(schema_cache, &spec, &limits).map_err(refused)?
-        } else {
-            let read_spec = Read { schema: &schema, relation: &relation, query: &query, count, role };
-            plan_read(schema_cache, &read_spec, &limits).map_err(refused)?
-        };
+        // From here on the request is its statement, parameters and settings. They are charged when they are more
+        // than an ordinary one's; the body is let go when no parameter is a piece of it.
+        let body_held = if plan.holds_body() { body_charge.bytes() } else { 0 };
+        drop(body);
+        let weight = plan.weight() + texts.weight();
+        let charge = self.recharged(&db.bytes, body_charge, body_held, weight).await.ok_or_else(busy)?;
 
         let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
-        let claims = match &caller {
-            Caller::User { claims } => claims.clone(),
-            Caller::Anon => json!({ "role": "anon" }),
-            Caller::Service => json!({ "role": "service_role" }),
-        };
-        let claims_text = claims.to_string();
-        let sub = claims.get("sub").and_then(Value::as_str).unwrap_or("");
-        let headers_text = request_headers(headers);
-        let cookies_text = request_cookies(headers);
-        let search_path = search_path(&schema);
-        // A call runs read-only unless it is a POST of a volatile function.
-        let read_only = called.map_or(!writes, |(_, volatile)| !(writes && volatile));
-        let write = called.map_or(writes, |(_, volatile)| writes && volatile);
-        let role_name = caller.role();
-        let (sub, method_name, path) = (sub.to_owned(), method.as_str().to_owned(), path.to_owned());
         let started = Instant::now();
         let (queue, deadline) = (started + QUEUE_WAIT, started + Duration::from_millis(timeout_ms) + CANCEL_AFTER);
         let pool = if role == Role::Service { db.service.clone() } else { db.user.clone() };
         let cancel = self.connect.canceller();
         let (db_run, cache_version) = (db.clone(), cache.version.clone());
         let (budget, bytes) = (self.budget.clone(), db.bytes.clone());
+        let place = kept.place.take();
         // Once taken, a connection finishes its request in a task of its own, even when the client
         // goes away meanwhile (hyper then drops this future): it goes back to the pool clean instead
         // of being closed mid-exchange, and a write that was sent runs to its end. The deadline still
-        // bounds it.
+        // bounds it. The task has the request's place and charges, so what it holds counts until it ends.
         let task = tokio::spawn(async move {
+            let _charge = charge;
             let settings = crate::pipeline::Settings {
                 role: role_name,
-                claims: &claims_text,
-                sub: &sub,
-                method: &method_name,
-                path: &path,
-                headers: &headers_text,
-                cookies: &cookies_text,
+                claims: &texts.claims,
+                sub: &texts.sub,
+                method: &texts.method,
+                path: &texts.path,
+                headers: &texts.headers,
+                cookies: &texts.cookies,
                 statement_timeout_ms: timeout_ms,
-                search_path: &search_path,
+                search_path: &texts.search_path,
                 work_mem: "4MB",
-                read_only,
+                read_only: !write,
             };
             let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
             let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
@@ -672,11 +625,12 @@ impl<C: Connect> Service<C> {
                 write,
                 queue,
                 deadline,
-                rows: Some(crate::budget::Room {
+                rows: Some(budget::Room {
                     budget: &budget,
                     project: &bytes,
                     wait: QUEUE_WAIT,
                     by: deadline - ROOM_BEFORE_DEADLINE,
+                    max: ANSWER_MAX,
                 }),
             };
             let ran = run(&pool, &*cancel, &request).await;
@@ -686,11 +640,12 @@ impl<C: Connect> Service<C> {
             {
                 db_run.stale.store(true, Ordering::Release);
             }
-            ran
+            (ran, place)
         });
-        let Ok(ran) = task.await else {
+        let Ok((ran, place)) = task.await else {
             return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "PGRST000", "the request's task failed".into()));
         };
+        kept.place = place;
         let mut ran = match ran {
             Ok(ran) => ran,
             // No connection within the queue's wait, or none could be opened.
@@ -704,19 +659,14 @@ impl<C: Connect> Service<C> {
                 ));
             }
         };
-        if ran.outcome.over_budget {
-            return Err(busy());
-        }
         if let Err(e) = &ran.outcome.answered {
             return Err(server_error(e, role));
         }
+        if let Some(why) = ran.outcome.dropped {
+            return Err(without_rows(why, write));
+        }
         // The rows' charge goes on with the answer built from them.
         kept.held = std::mem::take(&mut ran.outcome.charge);
-        let offset = if writes && called.is_none() {
-            0
-        } else {
-            query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value)
-        };
         let mut page = rows_body(std::mem::take(&mut ran.outcome.rows), offset).ok_or_else(|| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -724,7 +674,7 @@ impl<C: Connect> Service<C> {
                 "the database answered what the plan did not ask".into(),
             )
         })?;
-        if let Some((shape, _)) = called {
+        if let Some(shape) = shape {
             return call_answer(method, shape, page, media);
         }
         if writes {
@@ -777,6 +727,147 @@ impl<C: Connect> Service<C> {
         Ok(answer)
     }
 
+    /// The plan of a request, from all that it says: what is built on the way is gone when this returns, so
+    /// only as many requests as there are threads have it at a time.
+    fn planned(&self, asked: &Asked<'_>, schema_cache: &Schema, body: Option<&Bytes>) -> Result<Planned, Answer> {
+        let &Asked { method, uri, headers, function, relation, schema, role, settings } = asked;
+        let writes = method != Method::GET && method != Method::HEAD;
+        // A call by GET: the parameters named like an argument of the function are its arguments.
+        let mut args: Vec<(String, ArgValue)> = Vec::new();
+        let query_text = match function {
+            Some(name) if !writes => {
+                let names: Vec<&str> =
+                    schema_cache.functions(schema, name).flat_map(|f| f.args.iter().map(|a| a.name.as_str())).collect();
+                let mut rest = Vec::new();
+                for pair in uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    let key = crate::parse::decode(k)
+                        .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+                    if !key.is_empty() && names.contains(&key.as_str()) {
+                        let value = crate::parse::decode(v)
+                            .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+                        // A repeated one is an array.
+                        match args.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, ArgValue::Many(items))) => items.push(value),
+                            Some((_, first)) => {
+                                let ArgValue::Text(text) = std::mem::replace(first, ArgValue::Null) else { continue };
+                                *first = ArgValue::Many(vec![text, value]);
+                            }
+                            None => args.push((key, ArgValue::Text(value))),
+                        }
+                    } else {
+                        rest.push(pair);
+                    }
+                }
+                rest.join("&")
+            }
+            _ => uri.query().unwrap_or("").to_owned(),
+        };
+        let mut query = parse_query(&query_text, &self.parse_limits).map_err(|e| {
+            let status = if e.code == RANGE_CODE { StatusCode::RANGE_NOT_SATISFIABLE } else { StatusCode::BAD_REQUEST };
+            error_with(status, e.code, e.message, e.details)
+        })?;
+        match range_header(headers) {
+            Some(Ok(range)) => apply_range(&mut query, range),
+            Some(Err(())) => {
+                return Err(error_with(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    RANGE_CODE,
+                    "Requested range not satisfiable".to_owned(),
+                    Some(
+                        "The lower boundary must be lower than or equal to the upper boundary in the Range header."
+                            .into(),
+                    ),
+                ));
+            }
+            None => {}
+        }
+        let wants_count = prefer(headers, "count=exact");
+        let count =
+            if wants_count && (role != Role::Anon || settings.anon_exact_count) { Count::Exact } else { Count::None };
+        let limits =
+            PlanLimits { max_rows: settings.max_rows, answer_bytes: ANSWER_MAX as u64, ..PlanLimits::default() };
+        let representation = prefer(headers, "return=representation");
+        let offset = || query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value);
+        if let Some(name) = function {
+            let json = body.filter(|b| !b.iter().all(u8::is_ascii_whitespace));
+            let mut objects = 1;
+            if let Some(json) = json {
+                let (named, count) = crate::plan::body_args(json).map_err(refused)?;
+                args.extend(named);
+                objects = count;
+            }
+            let empty = Bytes::from_static(b"{}");
+            let call = Call {
+                schema,
+                name,
+                args: &args,
+                body: json.or(writes.then_some(&empty)),
+                objects,
+                single_object: prefer(headers, "params=single-object"),
+                post: writes,
+                query: &query,
+                count,
+                role,
+            };
+            let called = plan_call(schema_cache, &call, &limits).map_err(refused)?;
+            return Ok(Planned {
+                plan: called.plan,
+                // A call runs read-only unless it is a POST of a volatile function.
+                write: writes && called.volatile,
+                shape: Some(called.shape),
+                offset: offset(),
+                representation,
+            });
+        }
+        if !writes {
+            let read = Read { schema, relation, query: &query, count, role };
+            let plan = plan_read(schema_cache, &read, &limits).map_err(refused)?;
+            return Ok(Planned { plan, write: false, shape: None, offset: offset(), representation });
+        }
+        let nothing = Bytes::new();
+        let read = |array| crate::plan::read_body(body.unwrap_or(&nothing), query.columns.as_deref(), array);
+        let written;
+        let kind = if method == Method::POST {
+            written = read(true).map_err(refused)?;
+            let conflict = if prefer(headers, "resolution=merge-duplicates") {
+                Some(Conflict::Merge)
+            } else if prefer(headers, "resolution=ignore-duplicates") {
+                Some(Conflict::Ignore)
+            } else {
+                None
+            };
+            WriteKind::Insert { body: &written, conflict }
+        } else if method == Method::PATCH {
+            written = read(false).map_err(refused)?;
+            WriteKind::Update { body: &written }
+        } else {
+            WriteKind::Delete
+        };
+        let missing_default = prefer(headers, "missing=default");
+        let spec = Write { schema, relation, query: &query, role, kind, representation, missing_default };
+        let plan = plan_write(schema_cache, &spec, &limits).map_err(refused)?;
+        Ok(Planned { plan, write: true, shape: None, offset: 0, representation })
+    }
+
+    /// The charge of a planned request: `body` bytes of its body's charge stay, and `weight` is added when it is
+    /// more than [`PLANNED_FREE`]; `None` when there is no room for it within the queue's wait.
+    async fn recharged(
+        &self,
+        project: &Arc<tokio::sync::Semaphore>,
+        mut held: Charge,
+        body: usize,
+        weight: usize,
+    ) -> Option<Charge> {
+        let needs = body + if weight > PLANNED_FREE { weight } else { 0 };
+        held.give_back(held.bytes().saturating_sub(needs));
+        let more = needs - held.bytes();
+        if more > 0 {
+            held.merge(self.budget.charge(Some(project), more, more, Instant::now() + QUEUE_WAIT).await?);
+        }
+        Some(held)
+    }
+
     /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
     /// answer.
     fn caller(&self, served: &Served, headers: &HeaderMap, secret_from_browser: &mut bool) -> Result<Caller, Answer> {
@@ -807,6 +898,15 @@ impl<C: Connect> Service<C> {
             },
         )
     }
+}
+
+/// The answer to a request whose head took more than its connection's first buffer (`head`) is the last on it:
+/// the connection would keep that buffer while it waits for another request.
+fn last_of(head: usize, mut answer: Sent) -> Sent {
+    if head > 0 {
+        answer.headers_mut().insert("connection", HeaderValue::from_static("close"));
+    }
+    answer
 }
 
 /// `/rest/v1…` or `/preview/<name>/rest/v1…`, served here or not.
@@ -1147,16 +1247,44 @@ fn not_found() -> Answer {
     error(StatusCode::NOT_FOUND, "PGRST125", "Invalid path specified in request URL".to_owned())
 }
 
+fn refused(e: PlanError) -> Answer {
+    error_full(StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), e.code, e.message, e.details, e.hint)
+}
+
+/// When a database that could not be served is looked at again.
+fn look_again(code: &str) -> Duration {
+    if code == cache::SCHEMA_TOO_LARGE { TOO_LARGE_AGAIN } else { SETUP_AGAIN }
+}
+
 /// The database lacks what the platform sets up with the API (the project's state shows it, and
-/// the node puts it back at its next start or update).
-fn not_set_up() -> Answer {
-    let mut a = error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "PGRST002",
-        "The Data API is not set up on this database yet. Retrying.".to_owned(),
-    );
-    a.headers_mut().insert("retry-after", HeaderValue::from(SETUP_AGAIN.as_secs()));
+/// the node puts it back at its next start or update), or its schemas are too large.
+fn not_set_up(code: &str) -> Answer {
+    let message = if code == cache::SCHEMA_TOO_LARGE {
+        "The schemas that this Data API exposes are too large for it"
+    } else {
+        "The Data API is not set up on this database yet. Retrying."
+    };
+    let mut a = error(StatusCode::SERVICE_UNAVAILABLE, "PGRST002", message.to_owned());
+    a.headers_mut().insert("retry-after", HeaderValue::from(look_again(code).as_secs()));
     a
+}
+
+/// The statement ran, but its rows are not here. What it wrote is written, so the answer says that, and never
+/// asks for the same again.
+fn without_rows(why: Dropped, wrote: bool) -> Answer {
+    let what = match why {
+        Dropped::NoRoom if !wrote => return busy(),
+        Dropped::NoRoom => "too much is being answered at once".to_owned(),
+        Dropped::TooLarge => {
+            format!("the answer is larger than {} MiB: ask for fewer rows or columns", ANSWER_MAX >> 20)
+        }
+    };
+    let message = if wrote { format!("The change was made, but its rows cannot be returned: {what}") } else { what };
+    let (status, code) = match why {
+        Dropped::NoRoom => (StatusCode::SERVICE_UNAVAILABLE, "PGRST001"),
+        Dropped::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "54000"),
+    };
+    error(status, code, message)
 }
 
 /// No room in the budget of bytes within the queue's wait.
@@ -1185,6 +1313,8 @@ fn server_error(e: &ServerError, role: Role) -> Answer {
         "25006" => StatusCode::METHOD_NOT_ALLOWED,
         "42P01" | "42883" => StatusCode::NOT_FOUND,
         "53300" | "53400" | "57P01" | "57P02" | "57P03" => StatusCode::SERVICE_UNAVAILABLE,
+        // A program limit: an embed past its cap, for one.
+        c if c.starts_with("54") => StatusCode::PAYLOAD_TOO_LARGE,
         c if c.starts_with("22") || c.starts_with("23") => StatusCode::BAD_REQUEST,
         c if c.starts_with("P0") => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
