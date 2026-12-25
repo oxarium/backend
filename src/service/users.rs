@@ -266,7 +266,7 @@ pub(crate) async fn end_second_step(
 ) -> AppResult<Reset> {
     let keep_password = req.keep_password.unwrap_or(false);
     let mut conn = open(state, workspace_id).await?;
-    let outcome = factors::settle(&mut conn, &Ask::of_an_admin(owner), |look| {
+    let outcome = factors::settle(state, workspace_id, &mut conn, &Ask::of_an_admin(owner), |look| {
         if !look.guarded() {
             return Err(AppError::conflict(ErrorCode::Conflict, "There is no second step to reset."));
         }

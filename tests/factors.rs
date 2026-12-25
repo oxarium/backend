@@ -17,6 +17,7 @@ use oxarium_backend::enduser::factors::{self, Answers, Ask, Check, Enrolment, Ki
 use oxarium_backend::enduser::flow::token_hash;
 use oxarium_backend::enduser::relay::relay_workspace;
 use oxarium_backend::enduser::{connect, store};
+use oxarium_backend::password::PasswordService;
 use oxarium_backend::totp;
 use oxarium_backend::wsdb::{Conn, rows};
 use serde_json::{Value, json};
@@ -77,7 +78,7 @@ async fn typed(stack: &Stack, conn: &mut Conn, ask: &Ask, device: &Device, code:
         Check::Wrong => {
             factors::wrong(conn, ask, Kind::Totp).await.unwrap();
         }
-        Check::Used | Check::Locked { .. } => conn.rollback().await.unwrap(),
+        Check::Used | Check::Slow(_) | Check::Locked { .. } => conn.rollback().await.unwrap(),
     }
     (check, ended)
 }
@@ -580,7 +581,7 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
             Check::Wrong => {
                 assert!(!factors::wrong(conn, ask, Kind::RecoveryCode).await.unwrap(), "that is no password known");
             }
-            Check::Used | Check::Locked { .. } => conn.rollback().await.unwrap(),
+            Check::Used | Check::Slow(_) | Check::Locked { .. } => conn.rollback().await.unwrap(),
         }
         (check, look.codes_left())
     };
@@ -1272,6 +1273,102 @@ async fn recovery_codes_pass_once_and_never_stand_alone() {
     let r = lost.call(Method::DELETE, CODES, None).await;
     assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({ "id": id_of(&made) })), "{}", r.text);
     assert_eq!(lost.user().await["factors"].as_array().unwrap().len(), 1);
+    site.stack.teardown().await;
+}
+
+/// Recovery codes that an import brought are kept as their source hashed them. They pass as ours do, at the API, on the
+/// pages and in the forms of `/account`. Whoever tries them has five tries for the account, whatever the session, and
+/// waits for their turn among the passwords with no connection held.
+#[tokio::test]
+async fn recovery_codes_of_an_import_pass_here_too() {
+    const THEIRS: [&str; 5] =
+        ["abil2345opqrstuv", "bbil2345opqrstuv", "cbil2345opqrstuv", "dbil2345opqrstuv", "ebil2345opqrstuv"];
+    const WRONG: &str = "zzzz-2345-zzzz-2345";
+    let site = site().await;
+    let passwords = &site.stack.app.state.passwords;
+    let mut ana = Session::new(&site).await;
+    let phone = ana.enroll("phone").await;
+    ana.pass(&phone).await;
+    ana.codes().await;
+    let source = PasswordService::with_params(1, 64, 1, 1).await.unwrap();
+    let mut hashes = Vec::new();
+    for code in THEIRS {
+        hashes.push(source.hash(code.to_owned()).await.unwrap());
+    }
+    site.sql(&format!(
+        "WITH ours AS (DELETE FROM auth_private.recovery_codes RETURNING factor_id) \
+         INSERT INTO auth_private.recovery_codes (factor_id, hash) \
+         SELECT DISTINCT factor_id, unnest(ARRAY['{}']) FROM ours",
+        hashes.join("', '")
+    ))
+    .await;
+    let path = format!("{CODES}/verify");
+    let enter = async |session: &Session<'_>, code: &str| session.post(&path, json!({ "code": code })).await;
+    let left = async || ana.call(Method::GET, CODES, None).await.body["remaining"].clone();
+    assert_eq!(left().await, json!(5));
+
+    // Twelve at once, more than the workspace has connections: five are looked at, and nobody waits for them.
+    let (one, two) = (Session::new(&site).await, Session::new(&site).await);
+    let mut slots = Vec::new();
+    for _ in 0..4 {
+        slots.push(passwords.hold_slot().await.unwrap());
+    }
+    let before = passwords.hashes();
+    let tries = join_all((0..12).map(|n| enter(if n % 2 == 0 { &one } else { &two }, WRONG)));
+    let meanwhile = async {
+        while passwords.queued() < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(ana.user().await["email"], EMAIL);
+        drop(slots);
+    };
+    let (answers, ()) = tokio::join!(tries, meanwhile);
+    let expected = [["422 mfa_verification_failed"; 5].as_slice(), &["429 mfa_recovery_codes_locked"; 7]].concat();
+    assert_eq!(sorted(answers.iter().map(refused)), expected);
+    assert_eq!(passwords.hashes() - before, 5 * THEIRS.len());
+    let r = enter(&two, THEIRS[0]).await;
+    assert_eq!(refused(&r), "429 mfa_recovery_codes_locked", "a right one too");
+    let wait: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((880..=900).contains(&wait), "{wait}");
+    assert_eq!(passwords.hashes() - before, 5 * THEIRS.len(), "and it is not looked at");
+
+    let tries_forgotten = "DELETE FROM auth_private.attempts";
+    site.sql(tries_forgotten).await;
+    let one = Session::of(&site, "", &enter(&one, "ABIL-2345-OPQR-STUV").await);
+    assert_eq!(one.level(), "aal2 mfa/recovery_code password");
+    assert_eq!(refused(&enter(&one, THEIRS[0]).await), "422 mfa_verification_failed", "used up");
+    assert_eq!(left().await, json!(4));
+    let sent = join_all((0..3).map(|_| enter(&one, THEIRS[1]))).await;
+    assert_eq!(sorted(sent.iter().map(|r| r.status.as_u16())), [200, 422, 422], "one of those at once");
+
+    site.sql(tries_forgotten).await;
+    let mut browser = Browser::at(&site, &site.a).await;
+    assert_eq!(browser.password().await.onward().await, None, "{}", browser.page.text);
+    browser.follow("recovery=1").await.step(WRONG).await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+    assert!(browser.page.text.contains("This recovery code is not right"), "{}", browser.page.text);
+    assert!(browser.step(THEIRS[2]).await.onward().await.is_some(), "{}", browser.page.text);
+    let r = browser.redeem(&site.a, &site.a_secret).await;
+    assert_eq!(level(r.body["access_token"].as_str().unwrap()), "aal2 mfa/recovery_code password");
+
+    let at_a = format!("code_{}", site.a_id.simple());
+    let mut browser = Browser::new(&site);
+    browser.open("/account").await.mailed().await.open("/account").await;
+    browser.send("/account/export", &[(&at_a, WRONG)]).await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+    assert!(browser.page.text.contains("The code for Shop is not right"), "{}", browser.page.text);
+    browser.open("/account").await.send("/account/export", &[(&at_a, THEIRS[3])]).await;
+    let in_file = browser.page.body["consents"].as_array().unwrap().iter().any(|c| c["project_id"] == json!(site.a_id));
+    assert!(in_file, "{}", browser.page.text);
+    assert_eq!(left().await, json!(1));
+
+    // The fifth try. New codes of ours in their place count for each session again.
+    assert_eq!(refused(&enter(&ana, WRONG).await), "422 mfa_verification_failed");
+    assert_eq!(refused(&enter(&ana, THEIRS[4]).await), "429 mfa_recovery_codes_locked");
+    let ours = codes_of(&ana.call(Method::POST, &format!("{CODES}/regenerate"), None).await);
+    let other = Session::new(&site).await;
+    let other = Session::of(&site, "", &enter(&other, &ours[0]).await);
+    assert_eq!(other.level(), "aal2 mfa/recovery_code password");
     site.stack.teardown().await;
 }
 

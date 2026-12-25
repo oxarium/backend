@@ -140,7 +140,7 @@ impl<'a> Call<'a> {
     async fn settle<T>(&self, decide: impl Fn(&Look) -> Result<Verdict<T>, Error>) -> Result<(T, Written), Error> {
         let mut conn = self.connect().await?;
         let decide = |look: &Look| admitted(look).and_then(|()| decide(look));
-        let outcome = factors::settle(&mut conn, &self.ask, decide).await?;
+        let outcome = factors::settle(self.state, self.workspace(), &mut conn, &self.ask, decide).await?;
         drop(conn);
         let (tenant, lang, app) = (&self.ctx.tenant, self.ctx.lang(None), &self.client.branding.app_name);
         match outcome {
@@ -179,6 +179,7 @@ impl<'a> Call<'a> {
                 Check::Right(proof) => proof,
                 Check::Wrong => return Ok(Verdict::Wrong(kind)),
                 Check::Used => return Err(wrong_code(kind)),
+                Check::Slow(slow) => return Ok(Verdict::Slow(slow)),
                 Check::Locked { limit, wait } => {
                     limit_tripped(self.state, self.workspace(), limit);
                     return Err(locked(kind, wait));

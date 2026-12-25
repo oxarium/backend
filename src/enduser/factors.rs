@@ -6,7 +6,7 @@
 //! requests with the same code one is the first, and no burst of guesses gets past the limit.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::LazyLock;
 
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::connect;
 use super::ended::{Ended, ended_row, held_sql, sessions_sql};
 use super::limits::{
     self, ADDRESS_FAILURES, CODE_ATTEMPTS, FAILURE_WINDOW_MIN, STEP_FAILURES, STEP_FAILURES_DAY, USER_FAILURES,
@@ -27,6 +28,7 @@ use crate::db::pgwire::{DEADLOCK_DETECTED, StatementResult};
 use crate::domain::EnvironmentKind;
 use crate::error::{AppError, AppResult};
 use crate::params;
+use crate::state::AppState;
 use crate::totp::{self, SECRET_LEN};
 use crate::wsdb::{Conn, DbError, DbResult, affected, epoch, rows, statement};
 
@@ -329,6 +331,10 @@ pub struct Look {
     owner_wait: i64,
     address_wait: i64,
     codes_wait: i64,
+    /// The same for the owner's tries at the codes of an import ([`Slow`]), and what became of the one that is made.
+    slow_wait: i64,
+    #[serde(skip)]
+    tried: Option<Tried>,
     pub challenge: Option<Challenge>,
 }
 
@@ -579,6 +585,7 @@ fn look_sql(person: bool) -> String {
                             FROM auth_private.recovery_codes rc JOIN auth_private.factors f ON f.id = rc.factor_id \
                            WHERE {own}), \
            'owner_wait', {owner_wait}, 'address_wait', {address_wait}, 'codes_wait', {codes_wait}, \
+           'slow_wait', {slow_wait}, \
            'challenge', (SELECT jsonb_build_object('expired', ch.expires_at <= now(), 'attempts', ch.attempts, \
                                                    'data', ch.data) \
                            FROM auth_private.challenges ch WHERE ch.id = $7 AND {answers})) \
@@ -586,6 +593,7 @@ fn look_sql(person: bool) -> String {
         owner_wait = owner_wait_sql("decode($5, 'hex')"),
         address_wait = wait_sql("mfa_address", "decode($6, 'hex')", &[(ADDRESS_FAILURES, &minutes)]),
         codes_wait = wait_sql("mfa_recovery", "uuid_send($3)", &[(USER_FAILURES, &minutes)]),
+        slow_wait = wait_sql("mfa_recovery", "decode($5, 'hex')", &[(USER_FAILURES, &minutes)]),
     )
 }
 
@@ -612,6 +620,8 @@ pub enum Verdict<T> {
     Write(T, Writes),
     /// A wrong code of this kind: it is counted.
     Wrong(Kind),
+    /// One that is looked at now, and then `decide` is asked again.
+    Slow(Slow),
 }
 
 /// How a change ended.
@@ -629,36 +639,49 @@ pub enum Outcome<T, E> {
 /// written. Once more from the start when Postgres ended the transaction because it and another waited for each other,
 /// as the purge may: that one takes the factors first and then their accounts.
 pub async fn settle<T, E>(
+    state: &AppState,
+    workspace_id: Uuid,
     conn: &mut Conn,
     ask: &Ask,
     decide: impl Fn(&Look) -> Result<Verdict<T>, E>,
-) -> DbResult<Outcome<T, E>> {
-    match settle_once(conn, ask, &decide).await {
-        Err(err) if err.sqlstate() == Some(DEADLOCK_DETECTED) => {
-            conn.rollback().await?;
-            settle_once(conn, ask, &decide).await
+) -> AppResult<Outcome<T, E>> {
+    let mut tried = None;
+    loop {
+        let settled = match settle_once(conn, ask, tried.as_ref(), &decide).await {
+            Err(err) if err.sqlstate() == Some(DEADLOCK_DETECTED) => {
+                conn.rollback().await?;
+                settle_once(conn, ask, tried.as_ref(), &decide).await?
+            }
+            settled => settled?,
+        };
+        match settled {
+            Ok(done) => return Ok(done),
+            Err(slow) => tried = Some(slow.find(state, workspace_id, conn, ask).await?),
         }
-        done => done,
     }
 }
 
+/// `Err`: a code of an import has to be looked at first. That happens once, for the next look knows of it.
 async fn settle_once<T, E>(
     conn: &mut Conn,
     ask: &Ask,
+    tried: Option<&Tried>,
     decide: &impl Fn(&Look) -> Result<Verdict<T>, E>,
-) -> DbResult<Outcome<T, E>> {
-    let Some(look) = look(conn, ask).await? else { return Ok(Outcome::Gone) };
-    match decide(&look) {
-        Ok(Verdict::Write(done, writes)) => Ok(Outcome::Written(done, writes.commit(conn).await?)),
+) -> DbResult<Result<Outcome<T, E>, Slow>> {
+    let Some(mut look) = look(conn, ask).await? else { return Ok(Ok(Outcome::Gone)) };
+    look.tried = tried.cloned();
+    Ok(Ok(match decide(&look) {
+        Ok(Verdict::Write(done, writes)) => Outcome::Written(done, writes.commit(conn).await?),
         Ok(Verdict::Wrong(kind)) => {
             let locked = wrong(conn, ask, kind).await?;
-            Ok(Outcome::Wrong(kind, look.email.filter(|_| locked)))
+            Outcome::Wrong(kind, look.email.filter(|_| locked))
         }
+        Ok(Verdict::Slow(slow)) => return Ok(Err(slow)),
         Err(refused) => {
             conn.rollback().await?;
-            Ok(Outcome::Refused(refused))
+            Outcome::Refused(refused)
         }
-    }
+    }))
 }
 
 /// [`look`] for an answer that changes nothing: no transaction and no lock.
@@ -682,13 +705,14 @@ fn read_part(ask: &Ask) -> Part {
 }
 
 /// The accounts of the person `user` that have a second step of their own, each as the forms on `/account` ask for its
-/// code ([`Answers::Form`]) and with its [`Look`]. Opens a transaction that holds the person and these accounts; the
-/// caller ends it.
+/// code ([`Answers::Form`]) and with its [`Look`], which knows what was `tried` for the project. Opens a transaction
+/// that holds the person and these accounts; the caller ends it.
 pub async fn look_at_accounts(
     conn: &mut Conn,
     user: Uuid,
     session: Uuid,
     address: IpAddr,
+    tried: &HashMap<Uuid, Tried>,
 ) -> DbResult<Vec<(Ask, Look)>> {
     #[derive(Deserialize)]
     struct Guarded {
@@ -717,7 +741,11 @@ pub async fn look_at_accounts(
     let looks = run(conn, asks.iter().map(read_part).collect()).await?;
     let look = |look| rows::<Look>(look)?.pop().ok_or_else(|| DbError::Decode("a held account has no look".into()));
     let looks = looks.iter().map(look).collect::<DbResult<Vec<_>>>()?;
-    Ok(asks.into_iter().zip(looks).collect())
+    let knows = |(ask, look): (Ask, Look)| {
+        let tried = ask.owner.ids().0.and_then(|project| tried.get(&project).cloned());
+        (ask, Look { tried, ..look })
+    };
+    Ok(asks.into_iter().zip(looks).map(knows).collect())
 }
 
 // ------------------------------------------------------------------ codes
@@ -729,8 +757,11 @@ pub enum Check {
     Right(Proof),
     /// It does not, and is counted: [`wrong`].
     Wrong,
-    /// It was right and somebody has used it. Refused like a wrong one but not counted: that is no guess.
+    /// It was right and somebody has used it. Refused like a wrong one but not counted: that is no guess, or it was
+    /// counted before it was looked at ([`Slow`]).
     Used,
+    /// It may be a code of an import, and [`Slow::find`] tells.
+    Slow(Slow),
     /// There were too many wrong ones, as `limit` counts them (auth.md "Limits"). None is looked at for `wait` seconds.
     Locked { limit: &'static str, wait: i64 },
 }
@@ -783,16 +814,24 @@ impl Look {
     /// Whether `code` is one of the recovery codes that are left. The owner's wrong codes of an authenticator do not
     /// stand in its way: whoever has the password may cause those, and nobody guesses one of these.
     pub fn check_recovery(&self, code: &str) -> Check {
+        let right = |hash: String| {
+            let factor = self.recovery().filter(|_| self.codes.contains(&hash))?;
+            Some(Check::Right(Proof { factor: factor.id, kind: factor.kind, spent: Spent::Code(hash) }))
+        };
+        if let Some(Tried(found)) = &self.tried {
+            return found.clone().and_then(right).unwrap_or(Check::Used);
+        }
         if let Some(locked) = self.locked(self.codes_wait) {
             return locked;
         }
-        self.recovery()
-            .and_then(|factor| {
-                let hash = recovery_hash(factor.id, code)?;
-                let spent = self.codes.contains(&hash).then_some(Spent::Code(hash))?;
-                Some(Check::Right(Proof { factor: factor.id, kind: factor.kind, spent }))
-            })
-            .unwrap_or(Check::Wrong)
+        if let Some(right) = self.recovery().and_then(|factor| recovery_hash(factor.id, code)).and_then(right) {
+            return right;
+        }
+        let hashes: Vec<String> = self.codes.iter().filter(|hash| hash.starts_with('$')).cloned().collect();
+        match imported_code(code).filter(|_| !hashes.is_empty()) {
+            Some(code) => self.locked(self.slow_wait).unwrap_or(Check::Slow(Slow { code, hashes })),
+            None => Check::Wrong,
+        }
     }
 }
 
@@ -802,6 +841,58 @@ fn recovery_hash(factor: Uuid, code: &str) -> Option<String> {
     let code = crypto::normalize_recovery_code(code)?;
     Some(HEXLOWER.encode(&crypto::sha256(&[factor.as_bytes(), code.as_bytes()].concat())))
 }
+
+/// A recovery code of GoTrue as it hashes one: 13 to 32 characters of base32 in lowercase. None when it cannot be one.
+fn imported_code(typed: &str) -> Option<String> {
+    let code: String = typed.chars().filter(|c| *c != '-' && !c.is_whitespace()).collect();
+    let code = code.to_ascii_lowercase();
+    ((13..=32).contains(&code.len()) && code.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))).then_some(code)
+}
+
+/// What somebody typed looks like a recovery code, not like what a device shows.
+pub fn like_recovery(typed: &str) -> bool {
+    crypto::normalize_recovery_code(typed).or_else(|| imported_code(typed)).is_some()
+}
+
+/// A code that may be one of an import. Those are kept as their source hashed them, with Argon2id, so to compare it
+/// with one takes as long as a password does. Hence it is counted before that, and for its owner instead of the
+/// session: whoever knows the password may open sessions without end.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Slow {
+    code: String,
+    hashes: Vec<String>,
+}
+
+/// The hash of a [`Slow`] code; none: it was a wrong one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tried(Option<String>);
+
+impl Slow {
+    /// Counts it and commits, so that nobody is held, and looks at it among the passwords that are checked, with no
+    /// connection held. The owner is looked at again afterwards, on the one that is in `conn` then: somebody else may
+    /// have used the code.
+    pub async fn find(self, state: &AppState, workspace_id: Uuid, conn: &mut Conn, ask: &Ask) -> AppResult<Tried> {
+        let counted = params!["mfa_recovery", ask.owner_key(), ask.address_key()];
+        run(conn, vec![part(COUNTED, counted), part("COMMIT", Vec::new())]).await?;
+        conn.give_back();
+        let (project, _) = ask.owner.ids();
+        let mut found = None;
+        for hash in self.hashes {
+            if state.passwords.verify_in(project, self.code.clone(), Some(hash.clone())).await?.valid {
+                found = Some(hash);
+                break;
+            }
+        }
+        *conn = connect(state, workspace_id).await?;
+        Ok(Tried(found))
+    }
+}
+
+/// Counts a code that did not pass: under `$2`, of the kind `$1`, and for the address `$3`.
+const COUNTED: &str = "INSERT INTO auth_private.attempts (kind, key) \
+    SELECT v.kind, decode(v.key, 'hex') \
+      FROM (VALUES ($1::text, $2::text), ('mfa_address', $3::text)) v (kind, key) \
+     WHERE v.key IS NOT NULL";
 
 /// Writes a wrong code down and commits: one of an authenticator for the owner, a recovery code for the session, both
 /// for the address and at what they answer. `true` when no further code of the owner is looked at from now on and they
@@ -817,13 +908,7 @@ pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
     let results = run(
         conn,
         vec![
-            part(
-                "INSERT INTO auth_private.attempts (kind, key) \
-                 SELECT v.kind, decode(v.key, 'hex') \
-                   FROM (VALUES ($1::text, $2::text), ('mfa_address', $3::text)) v (kind, key) \
-                  WHERE v.key IS NOT NULL",
-                params![counted, key, ask.address_key()],
-            ),
+            part(COUNTED, params![counted, key, ask.address_key()]),
             part(
                 "UPDATE auth_private.challenges SET attempts = attempts + 1 \
                   WHERE id = $1 AND kind IN ('factor', 'second_step') AND data = coalesce($2::jsonb, data)",
@@ -1510,6 +1595,8 @@ mod tests {
             owner_wait: 0,
             address_wait: 0,
             codes_wait: 0,
+            slow_wait: 0,
+            tried: None,
             challenge: None,
         }
     }
@@ -1562,6 +1649,41 @@ mod tests {
         assert_eq!(look.check_recovery(code), Check::Locked { limit: "mfa_user", wait: 7 });
         let look = Look { address_wait: 9, ..look };
         assert_eq!(look.check_recovery(code), Check::Locked { limit: "mfa_address", wait: 9 });
+    }
+
+    #[test]
+    fn a_code_of_an_import_is_counted_before_it_is_looked_at() {
+        let (ours, theirs) = ("abcd-efgh-jkmn-pqrs", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaA");
+        let Some(hash) = recovery_hash(Uuid::from_u128(4), ours) else { panic!("a code") };
+        let of = |codes: &[&str]| Look {
+            codes: codes.iter().map(|&hash| hash.to_owned()).collect(),
+            ..look(vec![factor(4, Kind::RecoveryCode, true)])
+        };
+        let look = of(&[theirs]);
+        // It may have an `l`, an `o` and an `i`, unlike ours.
+        let slow = || Check::Slow(Slow { code: "abil2345opqrstuv".to_owned(), hashes: vec![theirs.to_owned()] });
+        for typed in ["abil2345opqrstuv", " ABIL-2345-OPQR-STUV\n"] {
+            assert_eq!(look.check_recovery(typed), slow(), "{typed}");
+            assert!(like_recovery(typed));
+        }
+        for typed in ["", "123456", "abil2345opqr", "abil2345opqrstu8", "abil2345opqrstu\u{e9}", &"a".repeat(33)] {
+            assert_eq!(look.check_recovery(typed), Check::Wrong, "{typed}");
+            assert!(!like_recovery(typed));
+        }
+        assert_eq!(of(&[&hash]).check_recovery("abil2345opqrstuv"), Check::Wrong, "none of theirs is there");
+        // One's own tries at them count together, whatever the session, and do not lock a code of ours.
+        let mut look = Look { slow_wait: 7, ..of(&[theirs, &hash]) };
+        assert_eq!(look.check_recovery("abil2345opqrstuv"), Check::Locked { limit: "mfa_user", wait: 7 });
+        assert!(matches!(look.check_recovery(ours), Check::Right(_)));
+        // The one that was the last to be looked at is not locked by itself.
+        look.tried = Some(Tried(Some(theirs.to_owned())));
+        let spent = Spent::Code(theirs.to_owned());
+        let right = Proof { factor: Uuid::from_u128(4), kind: Kind::RecoveryCode, spent };
+        assert_eq!(look.check_recovery("abil2345opqrstuv"), Check::Right(right));
+        look.tried = Some(Tried(None));
+        assert_eq!(look.check_recovery("abil2345opqrstuv"), Check::Used, "counted already");
+        let used = Look { tried: Some(Tried(Some(theirs.to_owned()))), ..of(&[&hash]) };
+        assert_eq!(used.check_recovery("abil2345opqrstuv"), Check::Used, "somebody was faster");
     }
 
     #[test]

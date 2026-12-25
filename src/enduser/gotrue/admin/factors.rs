@@ -82,7 +82,7 @@ pub(super) async fn delete(
         };
         let workspace = ctx.tenant.workspace_id;
         let mut conn = connect(&state, workspace).await?;
-        let outcome = factors::settle(&mut conn, &Ask::of_an_admin(owner), decide).await?;
+        let outcome = factors::settle(&state, workspace, &mut conn, &Ask::of_an_admin(owner), decide).await?;
         drop(conn);
         let (shown, written) = match outcome {
             Outcome::Written(shown, written) => (shown, written),

@@ -687,6 +687,13 @@ impl Conn {
         &self.pool.db_ref
     }
 
+    /// Gives the connection back, as its drop does, while something else takes its time. Whoever goes on afterwards
+    /// puts another one in its place.
+    pub fn give_back(&mut self) {
+        let gone = Self { wire: None, via: self.via.clone(), slot: None, pool: self.pool.clone(), permit: None };
+        drop(std::mem::replace(self, gone));
+    }
+
     /// Runs the statements in one round trip (see the module text).
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> DbResult<Vec<StatementResult>> {
         self.run_into(statements, None).await

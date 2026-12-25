@@ -19,7 +19,9 @@ use super::provider::connect_login;
 use super::{Context, Post, context, post};
 use crate::enduser::authorize::{self, continue_flow};
 use crate::enduser::clients::Client;
-use crate::enduser::factors::{self, Answers, Ask, Check, Kind, Look, Outcome, Owner, Proof, Verdict, Writes, Written};
+use crate::enduser::factors::{
+    self, Answers, Ask, Check, Kind, Look, Outcome, Owner, Proof, Slow, Verdict, Writes, Written,
+};
 use crate::enduser::flow::{self, Flow, token_hash};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::Person;
@@ -323,6 +325,8 @@ pub(crate) enum Refusal {
     Wrong(Kind),
     /// It was right, and somebody has used it.
     Used(Kind),
+    /// It is looked at first.
+    Slow(Slow),
     /// None is looked at for so many seconds.
     Locked(i64),
     /// There is nothing to answer any more ([`Step::open`]).
@@ -373,6 +377,7 @@ pub(crate) fn proof_of(state: &AppState, workspace: Uuid, kind: Kind, checked: C
         Check::Right(proof) => Ok(proof),
         Check::Wrong => Err(Refusal::Wrong(kind)),
         Check::Used => Err(Refusal::Used(kind)),
+        Check::Slow(slow) => Err(Refusal::Slow(slow)),
         Check::Locked { limit, wait } => {
             limit_tripped(state, workspace, limit);
             Err(Refusal::Locked(wait))
@@ -560,13 +565,14 @@ impl<'a> Step<'a> {
             let proof = match typed.check(self.state, tenant.workspace_id, look) {
                 Ok(proof) => proof,
                 Err(Refusal::Wrong(kind)) => return Ok(Verdict::Wrong(kind)),
+                Err(Refusal::Slow(slow)) => return Ok(Verdict::Slow(slow)),
                 Err(refusal) => return Err(refusal),
             };
             let mut writes = factors::passed(&self.ask, look, &proof);
             let done = enter(look, &proof, &mut writes)?;
             Ok(Verdict::Write(done, writes))
         };
-        match factors::settle(conn, &self.ask, decide).await.map_err(AppError::from)? {
+        match factors::settle(self.state, tenant.workspace_id, conn, &self.ask, decide).await? {
             Outcome::Written(done, written) => {
                 if let Some((to, change)) = &written.notice {
                     notices::second_step(self.state, tenant, lang, to, self.app(), *change);
@@ -648,7 +654,7 @@ impl<'a> Step<'a> {
         };
         let (wrong, wait) = match refusal {
             Refusal::Failed(err) => return failure_page(ctx, c.lang, err),
-            Refusal::Nothing | Refusal::Closed => (None, None),
+            Refusal::Nothing | Refusal::Closed | Refusal::Slow(_) => (None, None),
             Refusal::Wrong(kind) | Refusal::Used(kind) => {
                 let text = if kind == Kind::RecoveryCode { T::StepWrongRecovery } else { T::StepWrong };
                 (Some((text, StatusCode::UNAUTHORIZED)), None)

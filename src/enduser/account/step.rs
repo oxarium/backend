@@ -13,10 +13,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{A, Me, Overview, a, again, back, mail_first, optional_input, post, when};
-use crate::crypto::normalize_recovery_code;
 use crate::enduser::ended::{Ended, sessions_sql};
 use crate::enduser::factors::{
-    self, Ask, Enrolment, Kind, Look, MAX_NAME, Outcome, Owner, Proof, RecoveryCodes, Verdict, Written,
+    self, Ask, Enrolment, Kind, Look, MAX_NAME, Outcome, Owner, Proof, RecoveryCodes, Tried, Verdict, Written,
 };
 use crate::enduser::notices;
 use crate::enduser::pages::{Lang, Page, T, esc, html, t};
@@ -301,7 +300,7 @@ async fn change<T>(
         let recent = look.signed_in_recently() && (!look.guarded() || look.passed_recently());
         if recent && !look.banned { decide(&ask, look) } else { Err(Not::Recent) }
     };
-    let why: Not = match factors::settle(&mut me.conn, &ask, decide).await {
+    let why: Not = match factors::settle(state, tenant.workspace_id, &mut me.conn, &ask, decide).await {
         Ok(Outcome::Written(done, written)) => {
             // The Data API is told without a connection of the Workspace DB.
             drop(me);
@@ -319,7 +318,7 @@ async fn change<T>(
         }
         Ok(Outcome::Refused(why)) => why,
         Ok(Outcome::Gone) => Refusal::Closed.into(),
-        Err(err) => AppError::from(err).into(),
+        Err(err) => err.into(),
     };
     Err(Refused { me: Box::new(me), why })
 }
@@ -607,8 +606,28 @@ pub(super) async fn passed(
     accounts: &[Guarded],
     needed: bool,
 ) -> AppResult<Codes> {
+    let mut tried = HashMap::new();
+    loop {
+        match passed_once(state, ctx, me, form, accounts, needed, &tried).await? {
+            Ok(codes) => return Ok(codes),
+            Err((project, found)) => tried.insert(project, found),
+        };
+    }
+}
+
+/// `Err`: what became of a code that had to be looked at with nobody held. Then all of it is done again, with that
+/// among what was `tried`.
+async fn passed_once(
+    state: &AppState,
+    ctx: &Ctx,
+    me: &mut Me,
+    form: &HashMap<String, String>,
+    accounts: &[Guarded],
+    needed: bool,
+    tried: &HashMap<Uuid, Tried>,
+) -> AppResult<Result<Codes, (Uuid, Tried)>> {
     let (tenant, lang, user) = (&ctx.tenant, me.lang, me.session.user.id);
-    let looks = factors::look_at_accounts(&mut me.conn, user, me.session.id, ctx.ip).await?;
+    let looks = factors::look_at_accounts(&mut me.conn, user, me.session.id, ctx.ip, tried).await?;
     let mut right: Vec<(&Ask, &Look, &str, Proof)> = Vec::new();
     let mut passed = Passed::default();
     for (ask, look) in &looks {
@@ -624,7 +643,7 @@ pub(super) async fn passed(
             // It has its second step since the form was asked for.
             None => {
                 me.conn.rollback().await?;
-                return Ok(refused(a(lang, A::NeedsConfirm).to_owned(), StatusCode::CONFLICT, None));
+                return Ok(Ok(refused(a(lang, A::NeedsConfirm).to_owned(), StatusCode::CONFLICT, None)));
             }
         };
         let typed = typed(form, project, look);
@@ -636,6 +655,10 @@ pub(super) async fn passed(
             Ok(proof) => {
                 right.push((ask, look, name, proof));
                 continue;
+            }
+            Err(Refusal::Slow(slow)) => {
+                let found = slow.find(state, tenant.workspace_id, &mut me.conn, ask).await?;
+                return Ok(Err((project, found)));
             }
             Err(refusal) => refusal,
         };
@@ -651,15 +674,15 @@ pub(super) async fn passed(
             Refusal::Failed(err) => return Err(err),
             Refusal::Locked(wait) => (S::AccountLocked, StatusCode::TOO_MANY_REQUESTS, Some(wait)),
             Refusal::Wrong(_) | Refusal::Used(_) => (S::AccountWrong, StatusCode::UNAUTHORIZED, None),
-            Refusal::Nothing | Refusal::Closed => (S::AccountMissing, StatusCode::BAD_REQUEST, None),
+            Refusal::Nothing | Refusal::Closed | Refusal::Slow(_) => (S::AccountMissing, StatusCode::BAD_REQUEST, None),
         };
-        return Ok(refused(s(lang, text).replace("{name}", name), status, wait));
+        return Ok(Ok(refused(s(lang, text).replace("{name}", name), status, wait)));
     }
     for (ask, look, name, proof) in right {
         let written = factors::passed(ask, look, &proof).run(&mut me.conn).await?;
         passed.written.push((name.to_owned(), written));
     }
-    Ok(Codes::Right(passed))
+    Ok(Ok(Codes::Right(passed)))
 }
 
 fn refused(text: String, status: StatusCode, wait: Option<i64>) -> Codes {
@@ -673,5 +696,5 @@ fn typed(form: &HashMap<String, String>, project: Uuid, look: &Look) -> Typed {
     let mut devices = look.devices();
     let only = devices.next().filter(|_| devices.next().is_none()).map(|device| device.id);
     let factor = given("factor").and_then(|id| Uuid::try_parse(id).ok()).or(only);
-    Typed { recovery: normalize_recovery_code(&code).is_some(), code, factor }
+    Typed { recovery: factors::like_recovery(&code), code, factor }
 }
