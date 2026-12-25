@@ -1305,6 +1305,65 @@ async fn restore_into_a_new_database_leaves_the_source_alone() {
     c.drop_test_databases().await;
 }
 
+/// Backups on the server itself: a database's key id reaches its own backups only. One made from
+/// another's backups reads those too, until it has one of its own; its node hears of that at once.
+#[tokio::test]
+async fn on_the_servers_own_storage_a_key_id_reaches_one_database() {
+    let c = Cluster::start_with(|env| {
+        let endpoint = env["BACKUP_S3_ENDPOINT"].clone();
+        env.retain(|name, _| !name.starts_with("BACKUP_S3_"));
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), endpoint);
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    let source = uuid_at(&c.admin_db(id).await, "/instance_id");
+    let backup_of = |desired: &Value, instance: Uuid| {
+        let all = postgres_instances(desired);
+        let found = all.iter().find(|i| i["id"] == instance.to_string());
+        found.unwrap_or_else(|| panic!("{instance} not in {desired}"))["spec"]["backup"].clone()
+    };
+    let root = app.state.config.databases.storage_root.as_ref().unwrap();
+    let is_key = |storage: &Value, key_id: String| {
+        assert_eq!(storage["access_key_id"], json!(key_id));
+        assert_eq!(storage["secret_access_key"], json!(root.secret_for(&key_id)));
+    };
+    let base = |name: &str| json!([{ "name": name, "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 }]);
+
+    c.pg_block.lock().unwrap()["backups"] = base("base_A");
+    let desired = c.converge(&c.db_node).await;
+    let backup = backup_of(&desired, source);
+    assert_eq!((&backup["retain_full"], &backup["storage"]["prefix"]), (&json!(4), &json!(format!("databases/{id}/"))));
+    is_key(&backup["storage"], format!("db-{id}"));
+
+    let made =
+        app.post(&format!("/v1/databases/{id}/restore"), auth, json!({ "target": { "backup": "base_A" } })).await;
+    made.assert(StatusCode::CREATED, "");
+    let fork = uuid_at(&made.body, "/id");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let instance = postgres_instances(&desired).iter().map(|i| uuid_at(i, "/id")).find(|i| *i != source).unwrap();
+    c.pg_block.lock().unwrap()["backups"] = json!([]);
+    c.report_one(&c.db_node, instance, "running").await;
+    c.pass().await;
+    assert_eq!(c.get_db(fork).await["status"], "ready");
+    let desired = c.db_node.desired(0, 0).await.body;
+    is_key(&backup_of(&desired, instance)["storage"], format!("db-{fork}.from-{id}"));
+
+    c.pg_block.lock().unwrap()["backups"] = base("base_B");
+    c.report_one(&c.db_node, instance, "running").await;
+    let next = c.db_node.desired(0, 0).await.body;
+    assert!(next["generation"].as_i64() > desired["generation"].as_i64(), "its node hears of it");
+    is_key(&backup_of(&next, instance)["storage"], format!("db-{fork}"));
+    c.report_one(&c.db_node, instance, "running").await;
+    assert_eq!(c.db_node.desired(0, 0).await.body["generation"], next["generation"], "once");
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn restore_is_make_before_break_and_volumes_are_collected() {
     let c = Cluster::start().await;

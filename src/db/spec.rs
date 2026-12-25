@@ -306,14 +306,15 @@ pub fn stored_init(spec: &Value) -> Value {
     spec.get("init").cloned().unwrap_or_else(init_new)
 }
 
-/// Who a database is to the server's own storage: itself, and while its `init` names another
-/// database's backups, a reader of those too (a restore into a new database).
-pub fn storage_principal(spec: &Value, id: Uuid) -> Principal {
+/// Who a database is to the server's own storage: itself. One made from another database's backups
+/// (its `init` names them) reads those too, until it is `backed_up` on its own: lost before that,
+/// it is made from them again.
+pub fn storage_principal(spec: &Value, id: Uuid, backed_up: bool) -> Principal {
     let from = spec["init"]["from_prefix"]
         .as_str()
         .and_then(|p| p.strip_prefix("databases/")?.strip_suffix('/'))
         .and_then(|p| Uuid::parse_str(p).ok())
-        .filter(|from| *from != id);
+        .filter(|from| *from != id && !backed_up);
     match from {
         Some(from) => Principal::Restored { id, from },
         None => Principal::Database(id),
@@ -369,12 +370,14 @@ mod tests {
     #[test]
     fn a_database_is_itself_to_the_storage_and_reads_what_it_is_made_from() {
         let (id, from) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert_eq!(storage_principal(&json!({ "init": init_new() }), id), Principal::Database(id));
-        assert_eq!(storage_principal(&json!({}), id), Principal::Database(id));
+        assert_eq!(storage_principal(&json!({ "init": init_new() }), id, false), Principal::Database(id));
+        assert_eq!(storage_principal(&json!({}), id, false), Principal::Database(id));
         let own = json!({ "init": init_restore("", id, json!("latest")) });
-        assert_eq!(storage_principal(&own, id), Principal::Database(id));
+        assert_eq!(storage_principal(&own, id, false), Principal::Database(id));
         for init in [init_restore("", from, json!("latest")), init_verify("", from)] {
-            assert_eq!(storage_principal(&json!({ "init": init }), id), Principal::Restored { id, from });
+            let spec = json!({ "init": init });
+            assert_eq!(storage_principal(&spec, id, false), Principal::Restored { id, from });
+            assert_eq!(storage_principal(&spec, id, true), Principal::Database(id), "backed up on its own");
         }
         let mut spec = json!({ "backup": { "storage": { "access_key_id": "oxarium-control" } } });
         set_access_key(&mut spec, "db-x");
