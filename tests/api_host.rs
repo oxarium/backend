@@ -4585,8 +4585,8 @@ async fn every_way_out_tells_the_data_api_what_ended() {
     site.stack.teardown().await;
 }
 
-/// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
-/// for good, nothing of it stays. A person's account in B is not touched.
+/// A5 `deleteUser`: soft, the id stays and the account has no way in and no second step, its address free for a new
+/// one; for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]
 async fn delete_user_soft_keeps_the_id_and_no_way_in() {
     let site = site().await;
@@ -4602,9 +4602,22 @@ async fn delete_user_soft_keeps_the_id_and_no_way_in() {
     let access = at_a.body["access_token"].as_str().unwrap().to_owned();
     let refresh = at_a.body["refresh_token"].as_str().unwrap().to_owned();
     let path = format!("/auth/v1/admin/users/{id}");
+    let mut db = site.stack.admin().await;
+    let made = sqlx::query(
+        "INSERT INTO auth_private.factors (id, user_id, project_id, kind, verified_at, key_id, sealed) \
+         SELECT gen_random_uuid(), user_id, project_id, 'totp', now(), 'k', '\\x00' FROM auth.consents \
+          WHERE coalesce(subject, user_id) = $1::uuid",
+    )
+    .bind(&id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(made.rows_affected(), 1);
+    db.close().await.ok();
 
     let r = admin(Method::DELETE, path.clone(), Some(json!({ "should_soft_delete": true }))).await;
     assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({})), "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.factors").await, 0);
     // Visible where the id is the point.
     let r = admin(Method::GET, path.clone(), None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);

@@ -2627,8 +2627,8 @@ fn waited_out_sql() -> String {
 }
 
 /// Deletes what expired (codes, authorization codes, sessions with their
-/// tokens, failure rows, kept bans that are over), a bounded number per
-/// table and call.
+/// tokens, failure rows, kept bans that are over, factors that nobody
+/// verified within a day), a bounded number per table and call.
 pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let purge = |table: &str, column: &str, condition: &str| {
@@ -2644,6 +2644,7 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let sessions = purge("sessions", "expires_at", "< now()");
     // A kept ban that is over gives nothing back any more.
     let kept_bans = purge("kept_bans", "banned_until", "<= now()");
+    let factors = purge("factors", "created_at", "< now() - interval '1 day' AND verified_at IS NULL");
     // A lockout notice's row (one email per user per day) stays its day.
     let attempts = purge(
         "attempts",
@@ -2661,6 +2662,7 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         statement(&attempts, Vec::new()),
         statement(&challenges, Vec::new()),
         statement(&kept_bans, Vec::new()),
+        statement(&factors, Vec::new()),
     ])
     .await
     .map(|_| ())

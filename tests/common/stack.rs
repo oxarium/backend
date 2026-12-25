@@ -366,8 +366,29 @@ impl Stack {
         value
     }
 
-    /// Drops the Workspace DB and its roles in the shared test Postgres.
+    /// Drops the Workspace DB and its roles in the shared test Postgres. Before that, whatever the
+    /// test did: `consents.factors`, which the user object shows, says what the table says.
     pub async fn teardown(&self) {
+        if let Ok(mut admin) = PgConnection::connect(&self.router.pg.url_for(&pg_database(&self.db_ref))).await {
+            let apart: Vec<String> = sqlx::query_scalar(
+                "SELECT format('%s in %s: %s', c.user_id, c.project_id, c.factors) FROM auth.consents c \
+                  WHERE coalesce((SELECT jsonb_agg(jsonb_build_array(x.f ->> 'id', x.f ->> 'status', \
+                                                                     x.f ->> 'friendly_name') ORDER BY x.n) \
+                                    FROM jsonb_array_elements(c.factors) WITH ORDINALITY AS x (f, n)), '[]') \
+                        <> coalesce((SELECT jsonb_agg(jsonb_build_array(f.id, \
+                                                        CASE WHEN f.verified_at IS NULL THEN 'unverified' \
+                                                             ELSE 'verified' END, nullif(f.name, '')) \
+                                                      ORDER BY f.created_at, f.id) \
+                                       FROM auth_private.factors f \
+                                      WHERE f.user_id = c.user_id AND f.project_id = c.project_id \
+                                        AND f.kind <> 'passkey'), '[]')",
+            )
+            .fetch_all(&mut admin)
+            .await
+            .unwrap();
+            assert!(apart.is_empty(), "accounts that show other factors than they have: {apart:?}");
+            admin.close().await.ok();
+        }
         let mut conn = PgConnection::connect(&self.router.pg.admin_url).await.unwrap();
         let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pg_database(&self.db_ref));
         sqlx::raw_sql(sqlx::AssertSqlSafe(drop)).execute(&mut conn).await.ok();

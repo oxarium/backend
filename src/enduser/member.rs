@@ -20,6 +20,7 @@ use crate::wsdb::{Conn, DbResult, statement};
 pub const PROJECT_TABLES: &[&str] = &[
     "auth.identities",
     "auth_private.project_passwords",
+    "auth_private.factors",
     "auth_private.refresh_tokens",
     "auth_private.grants",
     "auth_private.challenges",
@@ -51,7 +52,9 @@ pub const SENT_TABLES: &[&str] = &["auth_private.outbox", "billing.outbox"];
 /// `user_id` (docs/auth-parity.md rule 3): ended when an account nobody
 /// vouched for joins, and when a person's address is proven the first time
 /// (`store::user_by_verified_email`). One list, so that a table added later
-/// (factors) is ended in both.
+/// is ended in both. Not factors: a second step stays when an account joins
+/// ([`move_statements`]), and a person has none before their address is
+/// proven, because only a session on the pages adds one.
 pub const STRANGER_TABLES: &[&str] = &[
     "auth.identities",
     "auth_private.project_passwords",
@@ -95,6 +98,17 @@ pub fn move_statements(
         for table in STRANGER_TABLES {
             out.push((format!("DELETE FROM {table} WHERE user_id = $1"), params![from]));
         }
+        // A second step is a lock and no way in: a stranger's opens nothing
+        // now, while ending the owner's here would rid whoever reads the
+        // mailbox of it. It is marked until somebody passes it. A passkey is
+        // a way in, and what was never verified guards nothing: both go.
+        out.push((
+            "DELETE FROM auth_private.factors \
+              WHERE user_id = $1 AND (verified_at IS NULL OR kind NOT IN ('totp', 'recovery_code'))"
+                .to_owned(),
+            params![from],
+        ));
+        out.push(("UPDATE auth_private.factors SET before_proof = true WHERE user_id = $1".to_owned(), params![from]));
     }
     out.push((
         "UPDATE auth.consents SET subject = coalesce(subject, user_id), user_id = $3, updated_at = now() \
@@ -173,9 +187,17 @@ async fn run(conn: &mut Conn, statements: &[(String, Vec<Option<String>>)]) -> D
 /// Joins the account of `project` held by `holder` to `person`, with its
 /// balances ([`move_balances`]: all of the holder's; a debt only when
 /// `vouched`, else written off), and deletes the holder once it holds no
-/// account. One transaction.
+/// account. The person's address is proven, so the account's is from now on,
+/// where nobody had confirmed it. One transaction.
 pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vouched: bool) -> DbResult<()> {
     let mut statements = move_statements(project, holder, person, Direction::Join { vouched });
+    // Outside: a mailed code tells who reads the mail, not who signed up.
+    statements.push((
+        "UPDATE auth.consents SET email_confirmed_at = now(), confirmed_by = coalesce(confirmed_by, 'outside') \
+          WHERE project_id = $1 AND user_id = $2 AND email_confirmed_at IS NULL"
+            .to_owned(),
+        params![project, person],
+    ));
     statements.extend(move_balances(project, holder, Some(person), BalanceMove::Join { vouched }));
     statements.push((
         "DELETE FROM auth.users u WHERE u.id = $1 AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1)"
@@ -245,8 +267,8 @@ pub async fn join_waiting(conn: &mut Conn, project: Uuid, person: Uuid, email: &
 }
 
 /// "Nothing but this account" (docs/auth-parity.md "How leaving is stored"):
-/// no other project, no password, identity or shared attribute of the
-/// workspace, no balance in a ledger that the workspace shares, and no ban of
+/// no other project, no password, identity, second step or shared attribute of
+/// the workspace, no balance in a ledger that the workspace shares, and no ban of
 /// the person that still lasts (the address would be free of it). SQL with
 /// `$1` the person and `$2` the project.
 pub fn nothing_but_this_account() -> String {
@@ -261,6 +283,7 @@ const NOTHING_ELSE: &str = "\
     NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1 AND c.project_id <> $2) \
     AND NOT EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = $1) \
     AND NOT EXISTS (SELECT 1 FROM auth.identities i WHERE i.user_id = $1 AND i.project_id IS NULL) \
+    AND NOT EXISTS (SELECT 1 FROM auth_private.factors f WHERE f.user_id = $1 AND f.project_id IS NULL) \
     AND NOT EXISTS (SELECT 1 FROM auth.user_attributes a WHERE a.user_id = $1 AND a.project_id IS NULL) \
     AND NOT EXISTS (SELECT 1 FROM ledger.accounts la JOIN ledger.definitions d ON d.name = la.ledger \
                      WHERE la.user_id = $1 AND d.project_id IS NULL AND la.balance <> 0)";
