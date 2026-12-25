@@ -317,7 +317,7 @@ impl<D: Dial> Pool<D> {
     async fn open(&self, place: Place) -> Result<Lease<D::Stream>, ConnError> {
         let mut conn = self.dial.dial().await?;
         let version = conn.query_value(SETUP_SQL).await?.map_err(ConnError::Server)?;
-        let pooled = Pooled { conn, prepared: Prepared::default(), idle_since: Instant::now() };
+        let pooled = Pooled { prepared: Prepared::new(&conn.own.tag), conn, idle_since: Instant::now() };
         Ok(Lease { pooled, version, place })
     }
 
