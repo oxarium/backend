@@ -4151,6 +4151,46 @@ async fn build_output_is_stored_with_the_deployment() {
     ask(&c.edge, router, 100).await.assert(404, "not_found");
 }
 
+/// A server that keeps its backups itself builds nothing, with a builder image and a builder node
+/// neither: `oxa deploy` builds on the laptop then. The same server with a bucket does.
+#[tokio::test]
+async fn builds_want_a_bucket_elsewhere() {
+    let bucket = [
+        ("BACKUP_S3_REGION", "garage"),
+        ("BACKUP_S3_BUCKET", "oxarium-backups"),
+        ("BACKUP_S3_ACCESS_KEY_ID", "GK1"),
+        ("BACKUP_S3_SECRET_ACCESS_KEY", "garage-secret"),
+    ];
+    let garage = [&[("BACKUP_S3_ENDPOINT", "http://10.96.0.1:3900")], &bucket[..]].concat();
+    let elsewhere = [&[("BACKUP_S3_ENDPOINT", "https://s3.example.net")], &bucket[..]].concat();
+    let root = "5a".repeat(32);
+    let own = vec![("STORAGE_LOCAL_ENDPOINT", "http://10.96.0.1:3900"), ("STORAGE_ROOT_SECRET", root.as_str())];
+    for (storage, builds) in [(own, false), (garage, false), (elsewhere, true)] {
+        let c = Cluster::start_with(|env| {
+            let image = ("BUILDER_IMAGE", "registry.example/oxarium-builder:1");
+            for (name, value) in [("REGISTRY_HOST", REGISTRY_HOST), image].into_iter().chain(storage.iter().copied()) {
+                env.insert(name.to_owned(), value.to_owned());
+            }
+        })
+        .await;
+        let (app, owner) = (&c.app, &c.owner.auth);
+        app.ready_node(&c.fleet, owner, "builder", "builder-1").await;
+        assert!(app.state.config.databases.backup.is_some());
+        let meta = app.get("/v1/meta", &Auth::None).await;
+        let features = meta.body["features"].as_array().unwrap();
+        assert_eq!(features.contains(&json!("builds")), builds, "{storage:?}: {}", meta.text);
+        assert!(features.contains(&json!("logs")), "{storage:?}: {}", meta.text);
+        let (_, prod) = app.create_project(owner, c.owner.workspace_id, "shop").await;
+        let source = json!({ "source": { "type": "upload", "sha256": "c0".repeat(32), "size_bytes": 1000 } });
+        let r = app.post(&format!("/v1/environments/{prod}/deployments"), owner, source).await;
+        if builds {
+            r.assert(StatusCode::CREATED, "");
+        } else {
+            r.assert(StatusCode::CONFLICT, "builds_unavailable");
+        }
+    }
+}
+
 /// Builds: an uploaded source is built by a simulated builder on a
 /// `builder` node, its images are released; failures, the token rate limit
 /// and cancellation; no secret is stored with the build instance.

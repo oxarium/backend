@@ -85,10 +85,14 @@ fn limits(state: &AppState, location: &str) -> Limits {
     }
 }
 
-/// The builder image, the registry and object storage are configured.
+/// The builder image, the registry and a bucket are configured. The storage on the server itself is
+/// none for builds: they run other people's code and get no way to it (self-host.md).
 pub fn configured(state: &AppState) -> bool {
     let c = &state.config.compute;
-    c.builder_image.is_some() && c.registry_host.is_some() && logs::storage(state).is_some()
+    c.builder_image.is_some()
+        && c.registry_host.is_some()
+        && logs::storage(state).is_some()
+        && !state.config.storage_is_here()
 }
 
 /// Builds can run: configured, and a `builder` node exists or the system

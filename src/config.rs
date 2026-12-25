@@ -781,6 +781,11 @@ impl Config {
         self.server_storage().map(|(here, _)| here).filter(|here| here.endpoint != now.endpoint)
     }
 
+    /// Whether the storage in use is the one on this server: only its own machines reach it.
+    pub fn storage_is_here(&self) -> bool {
+        self.databases.backup.is_some() && self.server_storage().is_some() && self.storage_left().is_none()
+    }
+
     /// Whether `BACKUP_S3_*` name the Garage that `oxarium-install --local-s3` set up on this
     /// server: its region and its bucket, on the instances' gateway.
     fn garage_here(&self) -> bool {
@@ -2234,10 +2239,12 @@ mod tests {
             assert_eq!(cfg.server_storage().map(|(_, root)| root.is_some()), server, "{what}");
             assert_eq!(cfg.settings_env_groups().contains(&"storage"), server.is_none(), "{what}");
             assert!(cfg.storage_left().is_none(), "{what}: in use");
+            assert_eq!(cfg.storage_is_here(), server.is_some(), "{what}");
             let Some(now) = cfg.databases.backup.as_mut() else { panic!("{what}: no storage") };
             now.endpoint = "https://s3.example.net".to_owned();
             let left = cfg.storage_left().map(|here| here.endpoint);
             assert_eq!(left.as_deref(), server.map(|_| GATEWAY), "{what}: a stored bucket took over");
+            assert!(!cfg.storage_is_here(), "{what}: a stored bucket took over");
         };
         let root = "07".repeat(32);
         check(with(&[("STORAGE_LOCAL_ENDPOINT", GATEWAY), ("STORAGE_ROOT_SECRET", &root)]), Some(true), "own");
