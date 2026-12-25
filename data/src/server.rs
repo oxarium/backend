@@ -757,7 +757,7 @@ impl<C: Connect> Service<C> {
             return Err(refused(e));
         }
         if let Some(shape) = shape {
-            return Ok(call_answer(method, shape, page, media));
+            return call_answer(method, shape, page, offset, media);
         }
         if writes {
             // An upsert that merges and inserted nothing: 200.
@@ -768,24 +768,7 @@ impl<C: Connect> Service<C> {
             page.range = written_range(method, written, preferences.count);
             return Ok(write_answer(method, preferences.representation, merged, page, media));
         }
-        // As PostgREST: with a known total, a page that does not hold every row is partial, and one
-        // that starts past the end cannot be given.
-        let status = match page.total {
-            Some(total) if offset > total => {
-                let mut a = error_with(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    RANGE_CODE,
-                    "Requested range not satisfiable".to_owned(),
-                    Some(format!("An offset of {offset} was requested, but there are only {total} rows.")),
-                );
-                if let Ok(v) = HeaderValue::from_str(&format!("*/{total}")) {
-                    a.headers_mut().insert("content-range", v);
-                }
-                return Err(a);
-            }
-            Some(total) if page.rows < total => StatusCode::PARTIAL_CONTENT,
-            _ => StatusCode::OK,
-        };
+        let status = page.status(offset)?;
         let body = page.body(media);
         let mut answer = Response::new(if method == Method::HEAD { Bytes::new().into() } else { body });
         *answer.status_mut() = status;
@@ -1157,13 +1140,15 @@ fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>
 }
 
 /// The answer of a call: nothing (`204`), the one value or row itself, or the rows.
-fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> Answer {
+fn call_answer(method: &Method, shape: Shape, mut page: Page, offset: u64, media: Media) -> Result<Answer, Answer> {
+    let status = if shape == Shape::Void { StatusCode::NO_CONTENT } else { page.status(offset)? };
     let body = match shape {
         Shape::Void => {
             let mut answer = Response::new(Bytes::new().into());
-            *answer.status_mut() = StatusCode::NO_CONTENT;
-            answer.headers_mut().insert("content-range", HeaderValue::from_static("0-0/*"));
-            return answer;
+            *answer.status_mut() = status;
+            let range = if page.total.is_some() { "0-0/1" } else { "0-0/*" };
+            answer.headers_mut().insert("content-range", HeaderValue::from_static(range));
+            return Ok(answer);
         }
         // The array of one without its brackets; `null` when there was no row.
         Shape::One if page.rows == 1 => page.body(Media::Object),
@@ -1171,12 +1156,13 @@ fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> A
         Shape::Many => page.body(media),
     };
     let mut answer = Response::new(if *method == Method::HEAD { Bytes::new().into() } else { body });
+    *answer.status_mut() = status;
     let h = answer.headers_mut();
     h.insert("content-type", media.header());
     if let Ok(v) = HeaderValue::from_str(&page.range) {
         h.insert("content-range", v);
     }
-    answer
+    Ok(answer)
 }
 
 /// How many rows a write had: those it gives back, else what its statement counted, else the last word of its
@@ -1226,7 +1212,7 @@ fn write_answer(method: &Method, representation: bool, merged: bool, mut page: P
     answer
 }
 
-/// One page of a read.
+/// One page of a read or a call.
 struct Page {
     /// The rows, each a JSON object.
     json: Vec<Bytes>,
@@ -1236,6 +1222,27 @@ struct Page {
 }
 
 impl Page {
+    /// As PostgREST: with a known total, a page that does not hold every row is partial, and one
+    /// that starts past the end cannot be given.
+    fn status(&self, offset: u64) -> Result<StatusCode, Answer> {
+        match self.total {
+            Some(total) if offset > total => {
+                let mut a = error_with(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    RANGE_CODE,
+                    "Requested range not satisfiable".to_owned(),
+                    Some(format!("An offset of {offset} was requested, but there are only {total} rows.")),
+                );
+                if let Ok(v) = HeaderValue::from_str(&format!("*/{total}")) {
+                    a.headers_mut().insert("content-range", v);
+                }
+                Err(a)
+            }
+            Some(total) if self.rows < total => Ok(StatusCode::PARTIAL_CONTENT),
+            _ => Ok(StatusCode::OK),
+        }
+    }
+
     /// The rows as an array, or the one row by itself.
     fn body(&mut self, media: Media) -> Payload {
         Payload::rows(std::mem::take(&mut self.json), media == Media::Json)

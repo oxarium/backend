@@ -221,3 +221,30 @@ async fn a_write_says_how_many_rows_it_had() {
     let left = state(&mut admin, schema).await;
     assert!(left.starts_with("(6,2,x) (7,2,) (8,2,) (9,7,x) (10,7,x) (11,2,) (12,2,)"), "{left}");
 }
+
+#[tokio::test]
+async fn a_counted_call_runs_its_function_once() {
+    let schema = "row_once";
+    let Some((mut admin, service)) = project(schema, &tables(schema), 2).await else { return };
+    for (method, path, prefer, body, status, range, said) in [
+        ("POST", "add?select=id", "count=exact", r#"{"n":2}"#, 200, "0-1/2", json!([{"id":5},{"id":6}])),
+        ("POST", "add?select=id&limit=1", "count=exact", r#"{"n":2}"#, 206, "0-0/2", json!([{"id":7}])),
+        ("POST", "add?select=id&id=gt.9", "count=exact", r#"{"n":2}"#, 200, "0-0/1", json!([{"id":10}])),
+        ("POST", "add", "count=exact", r#"{"n":0}"#, 200, "*/0", json!([])),
+        ("POST", "add_one?select=id", "count=exact", "{}", 200, "0-0/1", json!({"id":11})),
+        ("GET", "of_team?n=7&select=id&limit=2", "count=exact", "", 206, "0-1/3", json!([{"id":1},{"id":2}])),
+        ("GET", "of_team?n=7&select=id&offset=2", "count=exact", "", 206, "2-2/3", json!([{"id":3}])),
+        ("GET", "of_team?n=7&select=id&limit=2", "", "", 200, "0-1/*", json!([{"id":1},{"id":2}])),
+    ] {
+        let headers = [("prefer", prefer)];
+        let (code, head, answer) = ask(&service, "a", method, &format!("/rest/v1/rpc/{path}"), &headers, body).await;
+        let what = format!("{method} {path} {prefer}");
+        assert_eq!((code, value(&answer)), (status, said), "{what}");
+        assert_eq!(head["content-range"].to_str().unwrap(), range, "{what}");
+    }
+    let counted = [("prefer", "count=exact")];
+    let (status, head, _) = ask(&service, "a", "GET", "/rest/v1/rpc/of_team?n=7&offset=9", &counted, "").await;
+    assert_eq!((status, head["content-range"].to_str().unwrap()), (416, "*/3"));
+    let added = "(5,2,) (6,2,) (7,2,) (8,2,) (9,2,) (10,2,) (11,2,) noted: 5";
+    assert_eq!(state(&mut admin, schema).await, format!("(1,7,a) (2,7,b) (3,7,c) (4,1,d) {added}"));
+}
