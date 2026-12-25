@@ -231,37 +231,67 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
 #[derive(Debug, Default, Deserialize)]
 pub struct ObjectsQuery {
     pub environment_id: Option<String>,
+    /// Names with commas between them: these schemas and not the exposed ones.
+    pub schemas: Option<String>,
 }
 
-/// What the Data API opens in one environment's database, read from its catalogue (while it is
-/// off: what switching on would open), as `DataApiObjectList` JSON: the rows are passed on as the
-/// text the database made, never parsed here.
+/// What the Data API opens in one environment's database, read from its catalogue (in a schema that it
+/// does not serve: what opening it would give), as `DataApiObjectList` JSON: the rows are passed on as
+/// the text the database made, never parsed here.
 pub async fn objects(state: &AppState, caller: &Caller, project_id: Uuid, query: ObjectsQuery) -> AppResult<String> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiRead, project.id)?;
-    let (db_ref, setting, serving) = environment_db(state, project.id, &query).await?;
-    let served = if serving { setting.schemas.as_slice() } else { &[] };
-    let objects = crate::db::data_api::objects(state, &db_ref, &setting.schemas, served, false).await?;
+    let (objects, _) = listed(state, project.id, &query, false).await?;
     Ok(objects.into_body())
 }
 
-/// The database of one of the project's environments (`environment_id` of the query), the
-/// project's setting, and whether the API serves in that database now.
-async fn environment_db(
+/// The objects of one of the project's databases (`environment_id` of the query) in the exposed
+/// schemas, or in those that the query names, and the project's setting.
+async fn listed(
     state: &AppState,
     project_id: Uuid,
     query: &ObjectsQuery,
-) -> AppResult<(String, DataApiRow, bool)> {
+    advisor: bool,
+) -> AppResult<(crate::db::data_api::Objects, DataApiRow)> {
     let environment_id = match query.environment_id.as_deref() {
         None | Some("") => return Err(AppError::field("environment_id", "required")),
         Some(raw) => raw.parse::<Uuid>().map_err(|_| AppError::field("environment_id", "invalid_format"))?,
     };
+    let named = query.schemas.as_deref().map(|list| schema_list(list.split(','))).transpose();
+    let named = named.map_err(AppError::validation)?;
     let environments = repo::data_api::environments(&state.db, project_id).await?;
     let env = environments.iter().find(|e| e.environment_id == environment_id).ok_or_else(AppError::not_found)?;
-    let db_ref = env.db_ref.clone().ok_or_else(|| AppError::database_not_ready("This environment has no database."))?;
+    let db_ref = env.db_ref.as_deref();
+    let db_ref = db_ref.ok_or_else(|| AppError::database_not_ready("This environment has no database."))?;
     let setting = repo::data_api::get_or_default(&state.db, project_id).await?;
     let serving = setting.enabled && env.state.as_deref() == Some("on");
-    Ok((db_ref, setting, serving))
+    let served = if serving { setting.schemas.as_slice() } else { &[] };
+    let schemas = named.as_deref().unwrap_or(&setting.schemas);
+    let objects = crate::db::data_api::objects(state, db_ref, schemas, served, advisor).await?;
+    Ok((objects, setting))
+}
+
+/// Schemas that may be exposed, each once, or the field errors.
+fn schema_list<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<String>, Vec<FieldError>> {
+    let mut errors = Vec::new();
+    let mut list: Vec<String> = Vec::new();
+    for (i, name) in names.enumerate() {
+        if i == SCHEMAS_MAX {
+            errors.push(FieldError::new("schemas", "too_many"));
+            break;
+        }
+        if !exposable_schema(name) {
+            errors.push(FieldError::new(format!("schemas[{i}]"), "not_allowed"));
+        } else if list.iter().any(|n| n == name) {
+            errors.push(FieldError::new(format!("schemas[{i}]"), "duplicate"));
+        } else {
+            list.push(name.to_owned());
+        }
+    }
+    if list.is_empty() && errors.is_empty() {
+        errors.push(FieldError::new("schemas", "required"));
+    }
+    if errors.is_empty() { Ok(list) } else { Err(errors) }
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -292,9 +322,7 @@ pub async fn advice(
 ) -> AppResult<DataApiAdviceList> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiRead, project.id)?;
-    let (db_ref, setting, serving) = environment_db(state, project.id, &query).await?;
-    let served = if serving { setting.schemas.as_slice() } else { &[] };
-    let found = crate::db::data_api::objects(state, &db_ref, &setting.schemas, served, true).await?;
+    let (found, setting) = listed(state, project.id, &query, true).await?;
     // Parsed one row at a time: at most one object's text beside the findings.
     let mut objects = Vec::new();
     let mut data = Vec::new();
@@ -455,22 +483,10 @@ fn apply(before: &DataApiRow, req: &DataApiUpdate) -> Result<DataApiRow, Vec<Fie
         after.enabled = enabled;
     }
     if let Some(schemas) = &req.schemas {
-        if schemas.is_empty() {
-            errors.push(FieldError::new("schemas", "required"));
-        } else if schemas.len() > SCHEMAS_MAX {
-            errors.push(FieldError::new("schemas", "too_many"));
+        match schema_list(schemas.iter().map(String::as_str)) {
+            Ok(list) => after.schemas = list,
+            Err(bad) => errors.extend(bad),
         }
-        let mut list: Vec<String> = Vec::with_capacity(schemas.len());
-        for (i, name) in schemas.iter().enumerate() {
-            if !exposable_schema(name) {
-                errors.push(FieldError::new(format!("schemas[{i}]"), "not_allowed"));
-            } else if list.contains(name) {
-                errors.push(FieldError::new(format!("schemas[{i}]"), "duplicate"));
-            } else {
-                list.push(name.clone());
-            }
-        }
-        after.schemas = list;
     }
     if let Some(auto_rls) = req.auto_rls {
         after.auto_rls = auto_rls;
@@ -736,6 +752,12 @@ mod tests {
         let errors = apply(&base, &bad).unwrap_err();
         let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
         assert_eq!(fields, ["schemas[1]", "schemas[2]", "max_rows"]);
+        let codes = |names: &[&str]| -> Vec<&'static str> {
+            schema_list(names.iter().copied()).unwrap_err().iter().map(|e| e.code).collect()
+        };
+        assert_eq!((codes(&[]), codes(&[""])), (vec!["required"], vec!["not_allowed"]));
+        assert_eq!(codes(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), ["too_many"]);
+        assert_eq!(schema_list("public,api".split(',')).unwrap(), ["public", "api"]);
         let good = DataApiUpdate { enabled: Some(true), max_rows: Some(50), ..DataApiUpdate::default() };
         let after = apply(&base, &good).unwrap();
         assert!(after.enabled && after.max_rows == 50 && after.schemas == ["public"]);

@@ -6522,6 +6522,9 @@ async fn the_data_apis_list_says_what_switching_on_opens() {
     assert_eq!(listed("by_column"), json!(["no_policy", null, ["select"], []]));
     assert_eq!(listed("narrowed"), json!(["no_policy", null, [], ["select"]]));
     assert_eq!(listed("no_rls"), json!(["closed", "rls_off", [], []]));
+    app.get(&format!("/v1/projects/{project}/data-api/objects?environment_id={prod}&schemas=public,pg_catalog"), auth)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     c.drop_test_databases().await;
 }
 
@@ -6691,7 +6694,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
     let sql = format!(
         "{DATA_API_ROLES} GRANT SELECT ON open_items TO anon; \
-         CREATE VIEW short_invoker WITH (security_invoker = t) AS SELECT 1 AS one;"
+         CREATE VIEW short_invoker WITH (security_invoker = t) AS SELECT 1 AS one; \
+         CREATE SCHEMA later; CREATE TABLE later.items (id int); ALTER TABLE later.items ENABLE ROW LEVEL SECURITY;"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
     admin.close().await.ok();
@@ -6838,6 +6842,18 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(object("open_items")["reason"], "rls_off");
     assert_eq!(object("open_items")["anon"], json!(["select"]));
     assert_ne!(object("short_invoker")["reason"], "not_security_invoker", "{}", listed.text);
+    // What exposing one more schema would open, beside what the API serves now.
+    assert!(!listed.text.contains("later"), "{}", listed.text);
+    let asked = app.get(&format!("{objects}&schemas=public,later"), auth).await;
+    asked.assert(StatusCode::OK, "");
+    let state = |name: &str| {
+        let rows = asked.body["data"].as_array().unwrap();
+        let o = rows.iter().find(|o| o["name"] == name).unwrap_or_else(|| panic!("{name}: {}", asked.text));
+        (o["schema"].clone(), o["state"].clone(), o["anon"].clone())
+    };
+    assert_eq!(state("open_items"), (json!("public"), json!("open"), json!(["select"])));
+    let all = json!(["delete", "insert", "select", "update"]);
+    assert_eq!(state("items"), (json!("later"), json!("no_policy"), all));
     let advice = app.get(&format!("{path}/advice?environment_id={prod}"), auth).await;
     advice.assert(StatusCode::OK, "");
     let error = advice.body["data"]
