@@ -115,7 +115,7 @@ pub fn plan_write(schema: &Schema, write: &Write<'_>, limits: &PlanLimits) -> Re
         params: Vec::new(),
         aliases: 0,
         conditions: 0,
-        placed: Vec::new(),
+        placed: HashMap::new(),
         source: None,
     };
     let sql = w.write_statement(&node, write)?;
