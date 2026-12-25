@@ -1543,6 +1543,16 @@ async fn two_runs_at_once_leave_every_user_once() {
     assert_eq!((&again["inserted"], &again["existing"]), (&json!(1206), &json!(0)), "{again}");
     assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (1206, 0));
 
+    // A cutover that is given up takes them all back, but for whoever is here already.
+    let used = w.api_signin("old@example.com", OLD_PASSWORD).await.unwrap();
+    let state = &w.stack.app.state;
+    let row = oxarium_backend::repo::imports::get(&state.db, id).await.unwrap().unwrap();
+    for gone in [1205, 0] {
+        assert_eq!(oxarium_backend::imports::accounts::take_back(state, &row).await.unwrap(), gone);
+        assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (1, 0));
+    }
+    assert_eq!(w.api_signin("old@example.com", OLD_PASSWORD).await.unwrap()["id"], used["id"]);
+
     drop_source(&source).await;
     w.cleanup().await;
 }

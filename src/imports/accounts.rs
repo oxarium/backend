@@ -362,6 +362,16 @@ pub async fn take_api_host(state: &AppState, row: &ImportRow, source: &Source) -
     Ok(host)
 }
 
+/// Takes back the accounts that this import wrote and nobody has used or changed here since, and says how many these
+/// were: for a cutover that is given up before the project's database holds the rows that name them.
+pub async fn take_back(state: &AppState, row: &ImportRow) -> Result<u64, JobError> {
+    let target = Target { state, row };
+    if target.database().await?.is_none() {
+        return Ok(0);
+    }
+    target.take_back().await
+}
+
 /// Reads the source's users once, for the report before the cutover, and looks what the project has of them. Nothing is
 /// written, and no hash or secret is kept.
 pub async fn survey(
