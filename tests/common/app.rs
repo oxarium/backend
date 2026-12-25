@@ -4,6 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use http::{Method, StatusCode};
+use oxarium_backend::enduser::relay::relay_workspace;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -57,6 +58,43 @@ impl Site {
         let path = format!("/v1/projects/{}/auth", site.a_id);
         site.stack.app.patch(&path, &site.stack.owner.auth, on).await.assert(StatusCode::OK, "");
         site
+    }
+
+    /// A call of Shop's server about the account in `path`.
+    pub async fn by_key(&self, method: Method, path: &str) -> Answer {
+        let (path, key) = (format!("/auth/v1/admin/users/{path}"), [("apikey", self.a_secret.as_str())]);
+        self.call(&api_host(&self.a), method, &path, &key, None).await
+    }
+
+    /// The events of all accounts whose kind is like `kind`, each with its way and who did it, sorted.
+    pub async fn events(&self, kind: &str) -> String {
+        let sql = "SELECT coalesce(string_agg(e, ', ' ORDER BY e), '') \
+                     FROM (SELECT concat_ws(' ', kind, data ->> 'way', data ->> 'by') AS e \
+                             FROM auth_private.account_events WHERE kind LIKE '{kind}') events";
+        self.stack.text(sql.replace("{kind}", kind)).await
+    }
+
+    /// The audit log of `action`: whose account it was and what it says, oldest first.
+    pub async fn audit(&self, action: &str) -> Vec<(String, Value)> {
+        sqlx::query_as("SELECT resource_id, metadata FROM audit_events WHERE action = $1 ORDER BY occurred_at, id")
+            .bind(action)
+            .fetch_all(&self.stack.app.state.db)
+            .await
+            .unwrap()
+    }
+
+    /// The same, once `count` rows have come there from the workspace.
+    pub async fn relayed(&self, action: &str, count: usize) -> Vec<(String, Value)> {
+        for _ in 0..50 {
+            // The relay that the call began may have the rows for a moment.
+            relay_workspace(&self.stack.app.state, self.stack.owner.workspace_id).await.unwrap();
+            let audit = self.audit(action).await;
+            if audit.len() == count {
+                return audit;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        self.audit(action).await
     }
 }
 

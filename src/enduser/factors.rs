@@ -497,6 +497,21 @@ const PASSKEY: &str = "jsonb_build_object( \
     'id', f.id, 'name', f.name, 'rp_id', f.rp_id, 'credential_id', encode(f.credential_id, 'hex'), \
     'transports', f.transports, 'created_at', f.created_at, 'last_used_at', f.last_used_at)";
 
+/// SQL: how many of the passkeys `f` that are `own` (SQL of a boolean) are for the name `rp_id` (SQL). A new password
+/// ends none of them.
+pub(crate) fn count_passkeys_sql(own: &str, rp_id: &str) -> String {
+    format!(
+        "SELECT to_jsonb(count(*)) FROM auth_private.factors f \
+          WHERE {own} AND f.kind = 'passkey' AND f.rp_id = {rp_id}"
+    )
+}
+
+/// What [`count_passkeys_sql`] has counted, or none where nobody asked.
+pub(crate) fn counted(result: Option<&StatementResult>) -> DbResult<i64> {
+    let count = result.map(rows::<i64>).transpose()?;
+    Ok(count.and_then(|count| count.first().copied()).unwrap_or_default())
+}
+
 /// SQL: the passkeys `f` that are `own` (SQL of a boolean), the oldest first.
 pub(crate) fn passkeys_sql(own: &str) -> String {
     format!(
@@ -1056,16 +1071,13 @@ impl Writes {
         }
         let claimed = |at: usize| results.get(at).is_some_and(|claim| affected(claim) == 1);
         let notice = self.notice.filter(|(at, ..)| claimed(*at)).map(|(_, to, change)| (to, change));
-        let counted = self.passkeys.and_then(|at| results.get(at)).map(rows::<i64>).transpose()?;
-        let passkeys = counted.and_then(|count| count.first().copied()).unwrap_or_default();
+        let passkeys = counted(self.passkeys.and_then(|at| results.get(at)))?;
         Ok(Written { results, ended, notice, passkeys })
     }
 
-    /// Counts the passkeys with which the person `user` signs in to the pages of that `name`: a new password ends none
-    /// of them.
+    /// Counts the passkeys with which the person `user` signs in to the pages of that `name`.
     pub fn count_passkeys(&mut self, user: Uuid, name: &str) {
-        let count = "SELECT to_jsonb(count(*)) FROM auth_private.factors \
-                      WHERE user_id = $1 AND project_id IS NULL AND kind = 'passkey' AND rp_id = $2";
+        let count = count_passkeys_sql("f.user_id = $1 AND f.project_id IS NULL", "$2");
         self.passkeys = Some(self.add(count, params![user, name]));
     }
 

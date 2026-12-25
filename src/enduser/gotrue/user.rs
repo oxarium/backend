@@ -15,11 +15,12 @@ use crate::crypto::random_array;
 use crate::enduser::clients::Client;
 use crate::enduser::limits::Guess;
 use crate::enduser::pages::Lang;
+use crate::enduser::passkeys::Site;
 use crate::enduser::signin::{self, PasswordOutcome, Recheck};
 use crate::enduser::store;
 use crate::enduser::token::user_metadata_may_become;
 use crate::enduser::web::Ctx;
-use crate::enduser::{connect, mail};
+use crate::enduser::{connect, mail, notices};
 use crate::error::AppError;
 use crate::mailer::Priority;
 use crate::state::AppState;
@@ -126,6 +127,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     let column = store::metadata_column(preview);
     let guard = store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", ("$6::jsonb", column), changing);
     let (held, sign_out) = (super::sign_out_held_sql(), super::sign_out_sql_if(&guard));
+    let passkeys = hash.as_ref().and_then(|_| Site::project(&state.config, &client));
     // Another call may change the metadata between the read and the write:
     // then it is read and merged once more.
     for _ in 0..2 {
@@ -149,6 +151,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
             email: look.email.as_deref().unwrap_or_default(),
             client: client.id(),
             hash: hash.as_deref(),
+            passkeys: passkeys.as_ref().map(|site| site.name.as_str()),
             read: read.as_ref(),
             metadata: merged.as_ref(),
             preview,
@@ -157,13 +160,14 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
-            store::Updated::Done(found, ended) => {
+            store::Updated::Done(found, ended, passkeys) => {
                 drop(conn);
                 ended.tell(state, ctx.tenant.workspace_id).await;
                 if hash.is_some()
                     && let Some(email) = &look.email
                 {
-                    crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), email, 0);
+                    let app = Some(client.branding.app_name.as_str());
+                    notices::password_changed(state, &ctx.tenant, ctx.lang(None), email, passkeys, app);
                 }
                 let mut user = found.user();
                 if let Some(new) = &asked_change {

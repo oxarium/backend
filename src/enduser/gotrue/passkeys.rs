@@ -75,7 +75,7 @@ pub(super) const fn taken() -> Error {
 }
 
 /// An id of nobody's passkey, or of somebody else's.
-const fn unknown() -> Error {
+pub(super) const fn unknown() -> Error {
     Error::new(StatusCode::NOT_FOUND, "validation_failed", "Passkey not found")
 }
 
@@ -205,7 +205,7 @@ async fn sign_in(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Value, Error
 
 // ------------------------------------------------------------------ the account's own
 
-/// A passkey as its owner's app sees it.
+/// A passkey as its owner's app sees it, and its project's server.
 fn shown(passkey: &Passkey) -> Result<Value, AppError> {
     #[derive(serde::Serialize)]
     struct Shown<'a> {
@@ -219,6 +219,11 @@ fn shown(passkey: &Passkey) -> Result<Value, AppError> {
     let Passkey { id, name, created_at, last_used_at, .. } = passkey;
     let shown = Shown { id: *id, friendly_name: name, created_at: *created_at, last_used_at: *last_used_at };
     serde_json::to_value(shown).map_err(AppError::internal)
+}
+
+/// All of an account.
+pub(super) fn shown_all(passkeys: &[Passkey]) -> Result<Value, AppError> {
+    Ok(Value::Array(passkeys.iter().map(shown).collect::<Result<_, _>>()?))
 }
 
 /// Only the session that asked may answer.
@@ -298,7 +303,7 @@ async fn list(State(state): State<AppState>, ctx: Ctx) -> Response {
         let mut conn = call.connect().await?;
         let look = factors::read(&mut conn, &call.ask).await?.ok_or(Error::session_not_found())?;
         admitted(&look)?;
-        Ok(Value::Array(look.passkeys.iter().map(shown).collect::<Result<_, _>>()?))
+        Ok(shown_all(&look.passkeys)?)
     };
     reply(result.await)
 }

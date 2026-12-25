@@ -672,29 +672,6 @@ impl Site {
         app.patch(&path, &owner.auth, json!({ "api_auth": api_auth })).await.assert(StatusCode::OK, "");
     }
 
-    /// A call of A's server for the account in `path`.
-    async fn by_key(&self, method: Method, path: &str) -> Answer {
-        let (path, key) = (format!("/auth/v1/admin/users/{path}"), [("apikey", self.a_secret.as_str())]);
-        self.call(&api_host(&self.a), method, &path, &key, None).await
-    }
-
-    /// The events of all accounts whose kind is like `kind`, each with its way and who did it, sorted.
-    async fn events(&self, kind: &str) -> String {
-        let sql = "SELECT coalesce(string_agg(e, ', ' ORDER BY e), '') \
-                     FROM (SELECT concat_ws(' ', kind, data ->> 'way', data ->> 'by') AS e \
-                             FROM auth_private.account_events WHERE kind LIKE '{kind}') events";
-        self.stack.text(sql.replace("{kind}", kind)).await
-    }
-
-    /// The audit log of `action`: whose account it was and what it says, oldest first.
-    async fn audit(&self, action: &str) -> Vec<(String, Value)> {
-        sqlx::query_as("SELECT resource_id, metadata FROM audit_events WHERE action = $1 ORDER BY occurred_at, id")
-            .bind(action)
-            .fetch_all(&self.stack.app.state.db)
-            .await
-            .unwrap()
-    }
-
     /// The mails about the second step that the person got: their subjects, the newest last.
     fn told(&self) -> Vec<String> {
         let ours = ["authenticator app", "ecovery code", "Wrong codes"];
@@ -1641,16 +1618,7 @@ async fn a_key_sees_the_factors_of_its_accounts_and_takes_them_away() {
     let removed = "An authenticator app was removed from your Shop account".to_owned();
     assert_eq!(site.told(), [told, vec![removed]].concat());
     assert_eq!(site.events("way_removed").await, "way_removed recovery_code key, way_removed totp key");
-    let mut audit = Vec::new();
-    for _ in 0..50 {
-        // The relay that the call began may have the rows for a moment.
-        relay_workspace(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
-        audit = site.audit("auth.factor_deleted").await;
-        if audit.len() == 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let audit = site.relayed("auth.factor_deleted", 2).await;
     let of = |kinds: Value| (account.clone(), json!({ "fields": [], "kinds": kinds }));
     assert_eq!(audit, [of(json!(["totp"])), of(json!(["recovery_code", "totp"]))]);
     site.stack.teardown().await;

@@ -110,7 +110,7 @@ impl<'a> Proven<'a> {
         written: Written,
     ) -> Response {
         if let Then::Password { reset: true, .. } = self.then {
-            notices::password_changed(state, &ctx.tenant, c.lang, self.email, written.passkeys);
+            notices::password_changed(state, &ctx.tenant, c.lang, self.email, written.passkeys, None);
         }
         let device = notices::device_seen(state, ctx, &mut conn, self.user, self.email, c.lang).await;
         let cookies = [flow::sso_cookie(token), device];

@@ -34,34 +34,44 @@ fn queue(state: &AppState, tenant: &Tenant, to: &str, subject: String, paragraph
 }
 
 /// "Your password was changed", after a reset or a change on the account
-/// page. So many `passkeys` open the account all the same.
-pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, passkeys: i64) {
-    let url = account_url(tenant);
-    let (subject, body, help) = match lang {
+/// page, or of an account at `app`, whose owner looks after it there. So
+/// many `passkeys` open the account all the same.
+pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, passkeys: i64, app: Option<&str>) {
+    let whose = app.unwrap_or(&tenant.workspace_name);
+    let page = || account_url(tenant);
+    let (subject, body, help, place) = match lang {
         Lang::En => (
-            format!("Your password for {} was changed", tenant.workspace_name),
-            "The password of your account was just changed, and your other sessions were signed out.".to_owned(),
-            format!("If you did not do this, reset your password now and review your account: {url}"),
+            format!("Your password for {whose} was changed"),
+            "The password of your account was just changed, and your other sessions were signed out.",
+            app.map_or_else(
+                || format!("If you did not do this, reset your password now and review your account: {}", page()),
+                |app| format!("If you did not do this, reset your password in {app} now and tell its support."),
+            ),
+            app.map_or("there".to_owned(), |app| format!("in {app} or ask its support")),
         ),
         Lang::Id => (
-            format!("Kata sandi Anda untuk {} telah diganti", tenant.workspace_name),
-            "Kata sandi akun Anda baru saja diganti, dan sesi Anda yang lain telah dikeluarkan.".to_owned(),
-            format!("Jika bukan Anda, atur ulang kata sandi sekarang dan periksa akun Anda: {url}"),
+            format!("Kata sandi Anda untuk {whose} telah diganti"),
+            "Kata sandi akun Anda baru saja diganti, dan sesi Anda yang lain telah dikeluarkan.",
+            app.map_or_else(
+                || format!("Jika bukan Anda, atur ulang kata sandi sekarang dan periksa akun Anda: {}", page()),
+                |app| format!("Jika bukan Anda, segera atur ulang kata sandi di {app} dan hubungi dukungannya."),
+            ),
+            app.map_or("di sana".to_owned(), |app| format!("di {app} atau hubungi dukungannya")),
         ),
     };
     let still = match (lang, passkeys) {
         (_, ..=0) => None,
         (Lang::En, 1) => {
-            Some("A passkey still signs in to your account. If it is not yours, remove it there.".to_owned())
+            Some(format!("A passkey still signs in to your account. If it is not yours, remove it {place}."))
         }
         (Lang::En, n) => {
-            Some(format!("{n} passkeys still sign in to your account. If one of them is not yours, remove it there."))
+            Some(format!("{n} passkeys still sign in to your account. If one of them is not yours, remove it {place}."))
         }
         (Lang::Id, n) => Some(format!(
-            "{n} passkey masih bisa dipakai untuk masuk ke akun Anda. Jika ada yang bukan milik Anda, hapus di sana."
+            "{n} passkey masih bisa dipakai untuk masuk ke akun Anda. Jika ada yang bukan milik Anda, hapus {place}."
         )),
     };
-    let paragraphs: Vec<&str> = [Some(body.as_str()), Some(&help), still.as_deref()].into_iter().flatten().collect();
+    let paragraphs: Vec<&str> = [Some(body), Some(&help), still.as_deref()].into_iter().flatten().collect();
     queue(state, tenant, to, subject, &paragraphs, "password_changed");
 }
 

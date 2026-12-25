@@ -48,11 +48,13 @@ pub const ROUTES: &[(&str, &[Method])] = &[
     ("/auth/v1/admin/users/{id}", &[Method::GET, Method::PUT, Method::DELETE]),
     ("/auth/v1/admin/users/{id}/factors", &[Method::GET]),
     ("/auth/v1/admin/users/{id}/factors/{factor_id}", &[Method::DELETE]),
+    ("/auth/v1/admin/users/{id}/passkeys", &[Method::GET]),
+    ("/auth/v1/admin/users/{id}/passkeys/{passkey_id}", &[Method::DELETE]),
     ("/auth/v1/invite", &[Method::POST]),
     ("/auth/v1/admin/generate_link", &[Method::POST]),
     // The providers are the workspace's (docs/auth-parity.md section 5).
     ("/auth/v1/admin/custom-providers", &[Method::GET, Method::POST]),
-    // Passkeys, OAuth clients, SSO and the audit come later.
+    // OAuth clients, SSO and the audit come later.
     ("/auth/v1/admin/{*rest}", &[Method::GET, Method::POST, Method::PUT, Method::DELETE]),
 ];
 
@@ -79,6 +81,8 @@ fn handlers(path: &str) -> MethodRouter<AppState> {
         "/auth/v1/admin/users/{id}" => get(get_user_by_id).put(write::update_user).delete(write::delete_user),
         "/auth/v1/admin/users/{id}/factors" => get(factors::list),
         "/auth/v1/admin/users/{id}/factors/{factor_id}" => axum::routing::delete(factors::delete),
+        "/auth/v1/admin/users/{id}/passkeys" => get(factors::passkeys),
+        "/auth/v1/admin/users/{id}/passkeys/{passkey_id}" => axum::routing::delete(factors::delete_passkey),
         "/auth/v1/invite" => axum::routing::post(write::invite_user),
         "/auth/v1/admin/generate_link" => axum::routing::post(write::generate_link),
         "/auth/v1/admin/custom-providers" => any(|| async { not_admin().into_response() }),

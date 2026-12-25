@@ -3296,7 +3296,11 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
 
     let nil = Uuid::nil().to_string();
     for (route, methods) in ROUTES {
-        let path = route.replace("{id}", &nil).replace("{factor_id}", &nil).replace("{*rest}", "audit");
+        let path = route
+            .replace("{id}", &nil)
+            .replace("{factor_id}", &nil)
+            .replace("{passkey_id}", &nil)
+            .replace("{*rest}", "audit");
         for method in methods.iter() {
             let body =
                 (*method == Method::POST || *method == Method::PUT).then(|| json!({ "email": "x@example.test" }));

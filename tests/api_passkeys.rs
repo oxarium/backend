@@ -14,7 +14,7 @@ mod two_projects;
 
 use app::{NAME, OF_PR_7, PAGE, REDIRECTS, SHOP, Session, WAITING, WWW, id_of, refused};
 use common::authenticator::{BACKUP_ELIGIBLE, PRESENT, Passkey, Says, VERIFIED, decode, encode};
-use common::stack::{APPS_DOMAIN, api_host};
+use common::stack::{APPS_DOMAIN, HOST, api_host};
 use common::{Auth, Resp};
 use data_encoding::HEXLOWER;
 use devices::PAGES;
@@ -24,6 +24,7 @@ use oxarium_backend::enduser::factors::MAX_PASSKEYS;
 use oxarium_backend::enduser::flow::{Macs, runtime_key};
 use oxarium_backend::enduser::passkeys::{Purpose, Question, Site as Bound};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use time::{Duration, OffsetDateTime};
 use two_projects::{Answer, EMAIL, Site, claims_of, site};
 use uuid::Uuid;
@@ -692,7 +693,7 @@ async fn nobody_elses_passkey_is_there() {
     let ids = site.stack.text(ids.to_owned()).await;
     assert_eq!(session.listed().await, Vec::<Value>::new());
     let nobody = Uuid::now_v7().to_string();
-    let mut answers = std::collections::BTreeSet::new();
+    let mut answers = BTreeSet::new();
     for id in ids.split(' ').chain([nobody.as_str(), "mine"]) {
         let path = format!("/passkeys/{id}");
         for (method, body) in [(Method::PATCH, Some(json!({ "friendly_name": "mine" }))), (Method::DELETE, None)] {
@@ -742,6 +743,126 @@ async fn nobody_elses_passkey_is_there() {
         let r = site.call(&api_host(project), Method::GET, "/auth/v1/passkeys", &key, None).await;
         assert_eq!(refused(&r), refusal);
     }
+    site.stack.teardown().await;
+}
+
+/// `admin.passkey.listPasskeys` and `admin.passkey.deletePasskey`: a project's server sees the passkeys of its own
+/// accounts as their owners do and takes one away, also while the project has them off. Every session of the account in
+/// this project ends with it, and its owner hears of it.
+#[tokio::test]
+async fn a_key_sees_the_passkeys_of_its_accounts_and_takes_them_away() {
+    let site = Site::with_passkeys().await;
+    let (mut owner, says) = (Session::new(&site).await, Says::at(PAGE));
+    let account = claims_of(&owner.access)["sub"].as_str().unwrap().to_owned();
+    let list = async || {
+        let r = site.by_key(Method::GET, &format!("{account}/passkeys")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body.as_array().unwrap().clone()
+    };
+    let remove = async |id: &str| site.by_key(Method::DELETE, &format!("{account}/passkeys/{id}")).await;
+    assert_eq!(list().await, Vec::<Value>::new());
+    let (mut phone, id) = owner.new_passkey().await;
+    let (_, tablet) = owner.new_passkey().await;
+    let mut waiting = site.entered(&mut phone, &says).await;
+    let listed = list().await;
+    assert_eq!(listed, owner.listed().await);
+    assert_eq!((listed.len(), listed[0]["last_used_at"].is_string()), (2, true), "{listed:?}");
+
+    // Somebody else's, the account's in another project, the person's, and what is none. Then whom this project does
+    // not have.
+    let (ana, bo) = (site.person().await, site.stack.account(site.a_id, "bo@example.test").await);
+    for (whose, project) in [(bo, Some(site.a_id)), (ana, Some(site.b_id)), (ana, None)] {
+        site.passkey(whose, project, &says).await;
+    }
+    let ids = "SELECT string_agg(id::text, ' ') FROM auth_private.factors WHERE name = 'Phone'";
+    let (ids, nobody) = (site.stack.text(ids.to_owned()).await, Uuid::now_v7().to_string());
+    let mut answers = BTreeSet::new();
+    for id in ids.split(' ').chain([nobody.as_str(), "mine"]) {
+        let r = remove(id).await;
+        assert_eq!(refused(&r), "404 validation_failed", "{id}");
+        answers.insert(r.text);
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let blogs = site.stack.account(site.b_id, "cy@example.test").await.to_string();
+    for (whose, refusal) in [(blogs.as_str(), "404 user_not_found"), ("me", "404 validation_failed")] {
+        for (method, path) in [(Method::GET, String::new()), (Method::DELETE, format!("/{id}"))] {
+            let r = site.by_key(method.clone(), &format!("{whose}/passkeys{path}")).await;
+            assert_eq!(refused(&r), refusal, "{method} {whose}");
+        }
+    }
+    assert_eq!((list().await, site.kept().await.0), (listed, 5));
+
+    site.set(&site.stack.owner.auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+    assert_eq!(refused(&owner.call(Method::GET, "/passkeys", None).await), "404 passkey_disabled");
+    let elsewhere = site.sign_in(&site.b, "").await;
+    let r = remove(&id.to_string()).await;
+    assert_eq!((r.status, r.text.as_str()), (StatusCode::NO_CONTENT, ""));
+    assert_eq!(refused(&remove(&id.to_string()).await), "404 validation_failed", "it is gone");
+    let left: Vec<Value> = list().await.into_iter().map(|passkey| passkey["id"].clone()).collect();
+    assert_eq!(left, [json!(tablet)]);
+    for session in [&mut owner, &mut waiting] {
+        assert_eq!(refused(&site.get_user(&site.a, "", &session.access).await), "403 session_not_found");
+        assert_eq!(refused(&session.refresh().await), "400 refresh_token_not_found");
+    }
+    let r = site.refresh(&site.b, "", elsewhere.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "another project's go on: {}", r.text);
+    let added = "A passkey was added to your Shop account";
+    assert_eq!(site.told(), [added, added, "A passkey was removed from your Shop account"]);
+    assert_eq!(site.events("way_removed").await, "way_removed passkey key");
+    let removed = (account.clone(), json!({ "fields": [], "kinds": ["passkey"] }));
+    assert_eq!(site.relayed("auth.factor_deleted", 1).await, [removed]);
+
+    site.set(&site.stack.owner.auth, json!({ "enabled": true })).await.assert(StatusCode::OK, "");
+    let r = site.use_passkey(&mut phone, &says).await;
+    assert_eq!(refused(&r), "400 webauthn_verification_failed", "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A new password ends no passkey, whether the account's owner has set it or a key: the mail about it says how many
+/// still sign in, and where they can be removed.
+#[tokio::test]
+async fn the_mail_about_a_new_password_counts_the_accounts_passkeys() {
+    const NEW: &str = "violet lantern orbit";
+    let site = Site::with_passkeys().await;
+    let ana = site.person().await;
+    let passkey = async |project, name: &str| site.passkey(ana, project, &Says::at(PAGE).name(name)).await;
+    // What opens another project, the sign-in pages, or nothing since the name is another one.
+    for (project, name) in [(Some(site.b_id), NAME), (None, HOST), (Some(site.a_id), "old.test")] {
+        passkey(project, name).await;
+    }
+    let mailed = || {
+        let mails = site.stack.app.state.mailer.captured().into_iter();
+        let texts = mails.filter(|mail| mail.subject == "Your password for Shop was changed").map(|mail| mail.text);
+        texts.collect::<Vec<_>>()
+    };
+    let session = Session::new(&site).await;
+    let change = async |n: usize| {
+        let r = session.call(Method::PUT, "/user", Some(json!({ "password": format!("{NEW} {n}") }))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let mails = mailed();
+        assert_eq!(mails.len(), n, "{mails:?}");
+        mails[n - 1].clone()
+    };
+    let told = change(1).await;
+    assert!(!told.contains("passkey") && !told.contains("/account"), "{told}");
+    assert!(told.contains("reset your password in Shop now and tell its support"), "{told}");
+    passkey(Some(site.a_id), NAME).await;
+    let one = "A passkey still signs in to your account. If it is not yours, remove it in Shop or ask its support.";
+    let told = change(2).await;
+    assert!(told.contains(one), "{told}");
+    site.set(&site.stack.owner.auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+    let told = change(3).await;
+    assert!(!told.contains("passkey"), "switched off they open nothing: {told}");
+    site.set(&site.stack.owner.auth, json!({ "enabled": true })).await.assert(StatusCode::OK, "");
+
+    passkey(Some(site.a_id), NAME).await;
+    let (path, key) = (format!("/auth/v1/admin/users/{ana}"), [("apikey", site.a_secret.as_str())]);
+    let body = Some(json!({ "password": format!("{NEW} 4") }));
+    let r = site.call(&api_host(&site.a), Method::PUT, &path, &key, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let two = "2 passkeys still sign in to your account. If one of them is not yours, remove it in Shop or ask its";
+    let mails = mailed();
+    assert!(mails.len() == 4 && mails[3].contains(two), "{mails:?}");
     site.stack.teardown().await;
 }
 

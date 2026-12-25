@@ -2169,6 +2169,8 @@ pub struct AccountUpdate<'a> {
     pub client: &'a str,
     /// The new password's hash, if any.
     pub hash: Option<&'a str>,
+    /// The name that the project's passkeys are bound to: those of the account are counted after a new password.
+    pub passkeys: Option<&'a str>,
     /// The metadata as it was read, and as it is to be written.
     pub read: Option<&'a Value>,
     pub metadata: Option<&'a Value>,
@@ -2183,8 +2185,9 @@ pub struct AccountUpdate<'a> {
 
 /// What [`update_account`] did.
 pub enum Updated {
-    /// Written; the user as it is now, and the sessions the sign-out ended.
-    Done(Box<BearerUser>, crate::enduser::ended::Ended),
+    /// Written; the user as it is now, the sessions the sign-out ended, and
+    /// how many passkeys sign in all the same.
+    Done(Box<BearerUser>, crate::enduser::ended::Ended, i64),
     /// The session is gone: nothing was written.
     Gone,
     /// The metadata changed since it was read: nothing was written.
@@ -2201,7 +2204,8 @@ pub enum Updated {
 /// own password (`set_by: user`), `sign_out` (the API's `signOut({ scope:
 /// "others" })` with the guard, `$6` the metadata read), a waiting address
 /// change and re-authentication, and this client's waiting recovery codes
-/// of the address. With metadata: `user_metadata`, last. Then the user.
+/// of the address; and its passkeys are counted. With metadata:
+/// `user_metadata`, last. Then the user.
 pub async fn update_account(
     conn: &mut Conn,
     u: &AccountUpdate<'_>,
@@ -2237,9 +2241,10 @@ pub async fn update_account(
     let answer = gotrue_user_sql();
     let allowed = allowed_sql(&guard);
     let forgive = super::factors::forgive_account_sql("$1::uuid", "$2::uuid", &guard);
+    let count = super::factors::count_passkeys_sql(&format!("f.project_id = $1::uuid AND f.user_id = {row}"), "$3");
     // [`USER_HELD`], by the account.
     let held = format!("SELECT 1 FROM auth.users WHERE id = {row} FOR NO KEY UPDATE");
-    let mut statements = Vec::with_capacity(10);
+    let mut statements = Vec::with_capacity(11);
     if u.hash.is_some() {
         statements.push(statement(&held, params![u.project, u.sub]));
     }
@@ -2249,7 +2254,7 @@ pub async fn update_account(
     if gated {
         statements.push(statement(&allowed, params![u.project, u.sub, u.session, read]));
     }
-    let mut sign_out_at = None;
+    let (mut sign_out_at, mut count_at) = (None, None);
     if let Some(hash) = u.hash {
         statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
         // Its own lock, then what it ends.
@@ -2259,6 +2264,10 @@ pub async fn update_account(
         statements.push(statement(&waiting, params![u.project, u.sub, u.session, read, keep]));
         statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));
         statements.push(statement(&forgive, params![u.project, u.sub, u.session, read]));
+        if let Some(name) = u.passkeys {
+            count_at = Some(statements.len());
+            statements.push(statement(&count, params![u.project, u.sub, name]));
+        }
     }
     if let Some(new) = u.metadata {
         statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
@@ -2274,7 +2283,8 @@ pub async fn update_account(
         return Ok(Updated::NeedsStep);
     }
     let ended = crate::enduser::ended::Ended::of(sign_out_at.and_then(|i| results.get(i)))?;
-    Ok(first(results.pop())?.map_or(Updated::Gone, |user| Updated::Done(Box::new(user), ended)))
+    let passkeys = super::factors::counted(count_at.and_then(|i| results.get(i)))?;
+    Ok(first(results.pop())?.map_or(Updated::Gone, |user| Updated::Done(Box::new(user), ended, passkeys)))
 }
 
 /// The two challenges of `updateUser({ email })` (auth.md "`updateUser`"):

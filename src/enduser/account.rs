@@ -1017,7 +1017,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     match result {
         Ok(Some(written)) => {
             written.ended.tell(&state, ctx.tenant.workspace_id).await;
-            crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email, written.passkeys);
+            crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email, written.passkeys, None);
             back("password")
         }
         Ok(None) => see_other("/signin", &[flow::clear_sso_cookie()]),

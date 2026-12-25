@@ -28,6 +28,7 @@ use crate::db::pgwire::{Statement, StatementResult};
 use crate::enduser::ended::Ended;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
+use crate::enduser::passkeys::Site;
 use crate::enduser::signin::{CodeError, CodeRequest};
 use crate::enduser::store::{self, KeyAccount, NewAccount, USER_HELD};
 use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
@@ -441,6 +442,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
             Some(hash)
         }
     };
+    let passkeys = hash.as_ref().and_then(|_| Site::project(&state.config, &client));
     let client_id = client.id();
     let take = "UPDATE auth.consents SET email = $3, is_anonymous = false, updated_at = now(), \
                        confirmed_by = CASE WHEN $4::boolean THEN 'key' END, \
@@ -484,6 +486,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
                     WHERE project_id = $1 AND user_id = $2";
     let (held, sign_out) = (sign_out_held_sql(), project_sign_out_sql());
     let (forgive, wrong_codes) = factors::forgive(factors::Owner::Account { project, id });
+    let count = factors::count_passkeys_sql("f.project_id = $1 AND f.user_id = $2", "$3");
     let event = events_sql("user.updated", "c.project_id = $1 AND c.user_id = $2 AND c.updated_at = now()", false);
     let answer = format!(
         "SELECT {account} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -498,7 +501,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     // account is read again and the writes go once more.
     let mut current = current;
     let mut again = true;
-    let (account, old, ended) = loop {
+    let (account, old, ended, passkeys) = loop {
         // A new address: the account leaves its person first (rule 1), in
         // the transaction of the change: an error after it writes nothing,
         // and the account keeps its person.
@@ -513,7 +516,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
         let old = current.email.clone();
         let address = new_email.as_deref().or(old.as_deref()).unwrap_or("");
         let mut statements: Vec<Statement<'_>> = Vec::new();
-        let mut sign_out_at = None;
+        let (mut sign_out_at, mut count_at) = (None, None);
         if hash.is_some() {
             statements.push(statement(USER_HELD, params![holder]));
         }
@@ -533,6 +536,10 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
             statements.push(statement(END_WAITING, params![project, holder]));
             statements.push(statement(END_CODES, params![project, holder, address, client_id]));
             statements.push(statement(&forgive, wrong_codes.clone()));
+            if let Some(site) = &passkeys {
+                count_at = Some(statements.len());
+                statements.push(statement(&count, params![project, holder, site.name.as_str()]));
+            }
         }
         if b.user_metadata.is_some() || b.app_metadata.is_some() {
             let (user, user_gone) = patch(b.user_metadata.as_ref(), &[]);
@@ -566,7 +573,8 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
             if open {
                 conn.commit().await?;
             }
-            break (account, old, Ended::of(sign_out_at.and_then(|i| results.get(i)))?);
+            let ended = Ended::of(sign_out_at.and_then(|i| results.get(i)))?;
+            break (account, old, ended, factors::counted(count_at.and_then(|i| results.get(i)))?);
         }
         if open {
             conn.rollback().await?;
@@ -587,11 +595,11 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
     let old = old.as_deref();
     // Told at the address the account had: a new address, a new password.
-    let app = &client.branding.app_name;
+    let app = client.branding.app_name.as_str();
     if let Some(old) = old.filter(|_| new_email.is_some()).filter(|old| first_today(old)) {
         notices::address_changed(state, &ctx.tenant, ctx.lang(None), old, app);
     } else if let Some(to) = old.filter(|_| hash.is_some()).filter(|to| first_today(to)) {
-        notices::password_changed(state, &ctx.tenant, ctx.lang(None), to, 0);
+        notices::password_changed(state, &ctx.tenant, ctx.lang(None), to, passkeys, Some(app));
     }
     Ok(account)
 }
