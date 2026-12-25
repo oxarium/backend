@@ -6814,6 +6814,7 @@ async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
         release: "0.1.0-test".to_owned(),
         drop_older: false,
         disk_reserve: Some(0),
+        turn_within: run::TURN_WITHIN,
     };
     let stopped = run::run(&c.app.state.config, &c.app.db, &options()).await.unwrap_err();
     assert!(stopped.contains("recovered on another server"), "{stopped}");
