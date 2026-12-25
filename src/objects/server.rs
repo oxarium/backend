@@ -44,6 +44,7 @@ use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use rustix::net::sockopt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
@@ -491,6 +492,7 @@ async fn accept_now(listeners: &[TcpListener]) -> Option<Accepted> {
 async fn connection(shared: Arc<Shared>, stream: TcpStream, place: Place<IpAddr>, mut stopping: watch::Receiver<()>) {
     let peer = place.key;
     let _ = stream.set_nodelay(true);
+    hold_little(&stream);
     let io = TokioIo::new(Taken::new(stream, shared.stalled));
     let asked = Arc::new(Notify::new());
     let service = hyper::service::service_fn({
@@ -521,6 +523,19 @@ async fn connection(shared: Arc<Shared>, stream: TcpStream, place: Place<IpAddr>
     }
     conn.as_mut().graceful_shutdown();
     let _ = conn.await;
+}
+
+/// Only for the bench: the kernel's buffers of a connection as `BENCH_IN_KERNEL` says, 0 for its own.
+fn hold_little(stream: &TcpStream) {
+    static SIZE: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| std::env::var("BENCH_IN_KERNEL").ok().and_then(|n| n.parse().ok()).unwrap_or(0));
+    if *SIZE > 0 {
+        let bounded = sockopt::set_socket_send_buffer_size(stream, *SIZE)
+            .and_then(|()| sockopt::set_socket_recv_buffer_size(stream, *SIZE));
+        if let Err(e) = bounded {
+            tracing::warn!(error = %e, "no bound");
+        }
+    }
 }
 
 /// A connection whose answers must be taken: a write that waits longer than `limit` for the client

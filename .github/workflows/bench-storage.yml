@@ -1,0 +1,55 @@
+# A side branch, not for main: what the size of the kernel's buffers of a connection costs and saves in the
+# storage (tests/storage/buffers.py says what is measured). Two runners, each with its own build.
+name: bench-storage
+
+on:
+  push:
+    branches: ["bench/storage*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  buffers:
+    name: buffers, runner ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      # The sizes are compared within one build: without the release's link time, which changes nothing between them.
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --locked --release --bin oxarium-backend
+      - name: Measure
+        run: |
+          set -euo pipefail
+          nproc; grep -m1 'model name' /proc/cpuinfo; uname -r; df -h /var/tmp | tail -n 1
+          sysctl net.ipv4.tcp_wmem net.ipv4.tcp_rmem net.ipv4.tcp_mem
+          sudo python3 -I -B tests/storage/buffers.py run target/release/oxarium-backend "$RUNNER_TEMP/buffers.jsonl"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 -I -B tests/storage/buffers.py report "$RUNNER_TEMP/buffers.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What the kernel said
+        if: ${{ !cancelled() }}
+        run: sudo dmesg | grep -i -E 'oom|killed process' | tail -n 20 || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: buffers-${{ matrix.runner }}
+          path: ${{ runner.temp }}/buffers.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
