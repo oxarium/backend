@@ -14,6 +14,7 @@ mod two_projects;
 
 use app::{NAME, OF_PR_7, PAGE, REDIRECTS, SHOP, Session, WAITING, WWW, id_of, refused};
 use common::authenticator::{BACKUP_ELIGIBLE, PRESENT, Passkey, Says, VERIFIED, decode, encode};
+use common::sign_in_host::{node, serve};
 use common::stack::{APPS_DOMAIN, HOST, api_host};
 use common::{Auth, Resp};
 use data_encoding::HEXLOWER;
@@ -25,8 +26,9 @@ use oxarium_backend::enduser::flow::{Macs, runtime_key};
 use oxarium_backend::enduser::passkeys::{Purpose, Question, Site as Bound};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::path::Path;
 use time::{Duration, OffsetDateTime};
-use two_projects::{Answer, EMAIL, Site, claims_of, site};
+use two_projects::{Answer, EMAIL, PASSWORD, Site, claims_of, site};
 use uuid::Uuid;
 
 /// The two halves of `registerPasskey`.
@@ -1157,5 +1159,35 @@ async fn a_passkey_does_not_get_past_what_holds_for_everybody() {
         site.sql(&back).await;
     }
     assert_eq!(site.use_passkey(&mut phone, &says).await.status, StatusCode::OK);
+    site.stack.teardown().await;
+}
+
+/// Chrome with its own device in software runs the script of the sign-in pages, and supabase-js in a page of the app.
+/// The tests above write what a browser would send.
+#[tokio::test]
+#[ignore = "needs node, Chrome and npm ci in tests/conformance; CI runs it in its own job"]
+async fn a_browser_uses_passkeys_on_the_pages_and_in_an_app() {
+    let site = Site::with_passkeys().await;
+    site.allow_passkeys(true).await;
+    let back = url::form_urlencoded::byte_serialize(format!("{PAGE}/auth/callback").as_bytes()).collect::<String>();
+    let sign_in = format!(
+        "{PAGES}/authorize?response_type=code&client_id={}&redirect_uri={back}&scope=openid%20email&state=st-1\
+         &nonce=n-1&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256",
+        site.a
+    );
+    let envs = vec![
+        ("SERVER", serve(site.stack.app.state.clone(), None).await),
+        ("SIGN_IN", sign_in),
+        ("PAGE", PAGE.to_owned()),
+        ("API", format!("https://{}", api_host(&site.a))),
+        ("KEY", site.a.clone()),
+        ("EMAIL", EMAIL.to_owned()),
+        ("PASSWORD", PASSWORD.to_owned()),
+    ];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance");
+    let out = node(&dir, &["passkeys.mjs"], envs).await;
+    let said = [&out.stdout, &out.stderr].map(|text| String::from_utf8_lossy(text));
+    assert!(out.status.success(), "{}\n{}", said[0], said[1]);
+    assert_eq!(site.kept().await.0, 0, "both were taken away again");
     site.stack.teardown().await;
 }

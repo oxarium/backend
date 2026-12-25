@@ -65,7 +65,7 @@ async fn supabase_js_signs_in_refreshes_and_signs_out() {
         .await
         .unwrap();
 
-    let url = serve(stack.app.state.clone(), &common::stack::api_host(&key)).await;
+    let url = serve(stack.app.state.clone(), Some(&common::stack::api_host(&key))).await;
     // node runs on a blocking thread, so the server keeps answering it.
     let mut command = std::process::Command::new("node");
     command

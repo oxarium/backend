@@ -2,8 +2,9 @@
   "name": "oxarium-auth-conformance",
   "private": true,
   "type": "module",
-  "description": "One supabase-js script run against GoTrue and the sign-in host; compares status, error code and JSON shape per call (tests/conformance.rs).",
+  "description": "supabase-js against GoTrue and the sign-in host (tests/conformance.rs); passkeys in a browser.",
   "dependencies": {
-    "@supabase/supabase-js": "2.121.0"
+    "@supabase/supabase-js": "2.121.0",
+    "playwright-core": "1.66.0"
   }
 }

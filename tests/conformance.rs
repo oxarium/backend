@@ -14,10 +14,8 @@
 mod common;
 
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
 
-use common::sign_in_host::serve;
+use common::sign_in_host::{node, serve};
 use common::stack::Stack;
 use http::StatusCode;
 use serde_json::json;
@@ -26,18 +24,6 @@ const CALLBACK: &str = "https://app.example.test/auth/callback";
 const PASSWORD: &str = "a long and unusual pass";
 const EMAIL_PW: &str = "ana@example.test";
 const EMAIL_CODE: &str = "citra@example.test";
-
-/// Runs node in `dir` on a blocking thread, so the server keeps answering it.
-async fn node(dir: &Path, args: &[&str], envs: Vec<(&'static str, String)>) -> std::process::Output {
-    let mut command = Command::new("node");
-    command.args(args).current_dir(dir).envs(envs);
-    let run = tokio::task::spawn_blocking(move || command.output());
-    tokio::time::timeout(Duration::from_secs(240), run)
-        .await
-        .expect("node finished")
-        .expect("joined")
-        .expect("node ran")
-}
 
 #[tokio::test]
 #[ignore = "needs node and npm ci in tests/conformance; CI runs it in its own job"]
@@ -88,7 +74,7 @@ async fn supabase_js_calls_answer_as_gotrue_does() {
     // The confirmed user without a password, for the email code.
     stack.user(EMAIL_CODE).await;
 
-    let url = serve(stack.app.state.clone(), &common::stack::api_host(&client_id)).await;
+    let url = serve(stack.app.state.clone(), Some(&common::stack::api_host(&client_id))).await;
     let ours = std::env::temp_dir().join(format!("oxarium-conformance-{}.json", std::process::id()));
     let out = node(
         &dir,

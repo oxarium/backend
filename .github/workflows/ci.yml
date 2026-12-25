@@ -180,6 +180,9 @@ jobs:
         run: |
           CONFORMANCE_BASELINE="$RUNNER_TEMP/gotrue.json" CONFORMANCE_OUT="$RUNNER_TEMP/ours.json" \
             cargo test --locked --test conformance -- --ignored
+      # The script of the sign-in pages and supabase-js in the runner's Chrome, with its own device in software.
+      - name: Passkeys in a browser
+        run: PICTURES="$RUNNER_TEMP/pages" cargo test --locked --test api_passkeys -- --ignored
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -187,6 +190,7 @@ jobs:
           path: |
             ${{ runner.temp }}/gotrue.json
             ${{ runner.temp }}/ours.json
+            ${{ runner.temp }}/pages
           retention-days: 14
           if-no-files-found: ignore
 
