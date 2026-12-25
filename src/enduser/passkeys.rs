@@ -237,7 +237,6 @@ impl Challenge {
             "challenge": self.text(),
             "timeout": ANSWER_S * 1000,
             "rpId": site.name,
-            "allowCredentials": [],
             "userVerification": site.verification(),
         })
     }
@@ -249,7 +248,7 @@ impl Challenge {
             let id = HEXLOWER.decode(passkey.credential_id.as_bytes()).ok()?;
             Some(json!({ "type": "public-key", "id": BASE64URL_NOPAD.encode(&id), "transports": passkey.transports }))
         });
-        json!({
+        let mut options = json!({
             "challenge": self.text(),
             "timeout": ANSWER_S * 1000,
             "rp": { "id": site.name, "name": holder.at },
@@ -259,14 +258,18 @@ impl Challenge {
                 "displayName": holder.shown,
             },
             "pubKeyCredParams": ALGORITHMS.map(|alg| json!({ "type": "public-key", "alg": alg })),
-            "excludeCredentials": known.collect::<Vec<_>>(),
             "authenticatorSelection": {
                 "residentKey": "required",
                 "requireResidentKey": true,
                 "userVerification": site.verification(),
             },
             "attestation": "none",
-        })
+        });
+        let known: Vec<Value> = known.collect();
+        if !known.is_empty() {
+            options["excludeCredentials"] = known.into();
+        }
+        options
     }
 }
 

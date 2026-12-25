@@ -11,6 +11,11 @@
    "reason": "By design (auth.md, second step): when a key takes a factor away, every session of the account ends. At GoTrue they go on at aal1."
   },
   {
+   "step": "passkey.startRegistration: there is one",
+   "field": "*excludeCredentials[].transports*",
+   "reason": "An extra field of the standard: the ways to reach a device that has a passkey already, so that the browser asks it."
+  },
+  {
    "step": "mfa level: passkey",
    "reason": "By design (auth.md, passkeys): a passkey whose device checked who holds it is both steps at once, so the session is aal2. At GoTrue it is always aal1."
   },

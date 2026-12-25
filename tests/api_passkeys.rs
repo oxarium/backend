@@ -393,7 +393,7 @@ async fn an_app_adds_names_and_removes_passkeys() {
     let account = claims_of(&session.access)["sub"].as_str().unwrap().to_owned();
     assert_eq!(decode(&options["user"]["id"]), account.into_bytes());
     assert_eq!((&options["user"]["name"], &options["user"]["displayName"]), (&json!(EMAIL), &json!(EMAIL)));
-    assert_eq!((&options["excludeCredentials"], &options["attestation"]), (&json!([]), &json!("none")));
+    assert_eq!((options.get("excludeCredentials"), &options["attestation"]), (None, &json!("none")));
     assert_eq!(options["authenticatorSelection"]["userVerification"], "preferred");
     assert_eq!(site.kept().await, (0, 0), "asking writes nothing");
 
@@ -889,7 +889,7 @@ async fn an_app_signs_in_with_a_passkey() {
     let left = asked["expires_at"].as_i64().unwrap() - OffsetDateTime::now_utc().unix_timestamp();
     assert!((290..=300).contains(&left), "{asked}");
     let options = json!({
-        "challenge": asked["options"]["challenge"], "timeout": 300_000, "rpId": NAME, "allowCredentials": [],
+        "challenge": asked["options"]["challenge"], "timeout": 300_000, "rpId": NAME,
         "userVerification": "preferred",
     });
     assert_eq!(asked["options"], options);

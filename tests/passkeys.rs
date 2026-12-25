@@ -163,7 +163,7 @@ async fn a_passkey_is_both_steps_on_the_pages() {
     assert!(browser.policy().starts_with("default-src 'none'; script-src 'self'; style-src"), "{}", browser.policy());
     let options = browser.options(PATH);
     assert_eq!((&options["rpId"], &options["userVerification"]), (&json!(HOST), &json!("required")));
-    assert_eq!(options["allowCredentials"], json!([]), "it names nobody's");
+    assert_eq!(options.get("allowCredentials"), None, "it names nobody's");
     let script = browser.page.text.split_once("<script src=\"").unwrap().1.split('"').next().unwrap().to_owned();
     let mut loaded = Browser::new(&site);
     loaded.open(&script).await;
@@ -546,7 +546,7 @@ async fn a_person_manages_their_own_passkeys() {
     let options = browser.options(ADD);
     assert_eq!((&options["rp"]["id"], &options["user"]["name"]), (&json!(HOST), &json!(EMAIL)), "{options}");
     assert_eq!(decode(&options["user"]["id"]), person.to_string().into_bytes());
-    assert_eq!((&options["excludeCredentials"], &options["attestation"]), (&json!([]), &json!("none")));
+    assert_eq!((options.get("excludeCredentials"), &options["attestation"]), (None, &json!("none")));
     let selection = &options["authenticatorSelection"];
     assert_eq!((&selection["residentKey"], &selection["userVerification"]), (&json!("required"), &json!("required")));
     assert!(browser.policy().contains("script-src 'self';") && browser.page.text.contains(" data-known=\""));
