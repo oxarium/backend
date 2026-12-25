@@ -52,6 +52,11 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /v1/instance/sign-in`: where end users cannot sign in, and since when (insights.md).
+pub async fn sign_in(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::reach::sign_ins(&state).await?))
+}
+
 /// `GET /v1/instance/backups`: the platform's own backup (self-host.md).
 pub async fn backups(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
     Ok(Json(crate::platform_backup::console::view(&state).await?))

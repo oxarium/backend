@@ -206,6 +206,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/instance/settings/{group}", get(instance::get).put(instance::put).delete(instance::delete))
         .route("/v1/instance/settings/{group}/test", post(instance::test))
         .route("/v1/instance/backups", get(instance::backups))
+        .route("/v1/instance/sign-in", get(instance::sign_in))
         .route("/v1/instance/backups/recovery-key/confirm", post(instance::confirm_recovery_key))
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))

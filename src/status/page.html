@@ -42,7 +42,7 @@
       operational: "All systems operational", degraded: "Some systems are degraded", outage: "Some systems are down",
       stale: "No update since {t}: the status below may be out of date.",
       unreachable: "The status could not be read.", updated: "Updated {t}",
-      s_operational: "Operational", s_degraded: "Degraded", s_outage: "Outage",
+      s_operational: "Operational", s_degraded: "Degraded", s_outage: "Outage", since: "since {t}",
       api: "API and dashboard", database_routing: "Database routing", app_routing: "App routing",
       builds: "Builds and deploys", auth: "Sign-in", payments: "Payments and webhooks",
       investigating: "Investigating", identified: "Identified", monitoring: "Monitoring", resolved: "Resolved",
@@ -53,7 +53,7 @@
       operational: "Semua sistem berjalan normal", degraded: "Sebagian sistem terganggu", outage: "Sebagian sistem mati",
       stale: "Tidak ada pembaruan sejak {t}: status di bawah mungkin sudah usang.",
       unreachable: "Status tidak dapat dibaca.", updated: "Diperbarui {t}",
-      s_operational: "Normal", s_degraded: "Terganggu", s_outage: "Mati",
+      s_operational: "Normal", s_degraded: "Terganggu", s_outage: "Mati", since: "sejak {t}",
       api: "API dan dasbor", database_routing: "Routing database", app_routing: "Routing aplikasi",
       builds: "Build dan deploy", auth: "Masuk (sign-in)", payments: "Pembayaran dan webhook",
       investigating: "Diselidiki", identified: "Penyebab ditemukan", monitoring: "Dipantau", resolved: "Selesai",
@@ -94,7 +94,7 @@
     doc.components.forEach(function (c) {
       var box = el("div", "component"), row = el("div", "row");
       row.appendChild(el("strong", null, t(c.name) + (c.region ? " (" + c.region + ")" : "")));
-      row.appendChild(el("span", null, t("s_" + c.status)));
+      row.appendChild(el("span", null, t("s_" + c.status) + (c.since ? " " + t("since", when(c.since)) : "")));
       box.appendChild(row);
       var bars = el("div", "bars");
       c.history.forEach(function (d) { var b = el("span", d.status); b.title = d.day + ": " + (d.status === "unknown" ? "-" : t("s_" + d.status)); bars.appendChild(b); });

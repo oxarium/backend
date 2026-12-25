@@ -18,6 +18,7 @@ use crate::enduser::{self, Method};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
+use crate::reach::Unavailable;
 use crate::repo::enduser::{Addressed, ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
@@ -114,6 +115,8 @@ pub struct WorkspaceAuth {
     /// auth.md "Readiness": `preparing`, `ready` or `failed`; `None` while off.
     pub state: Option<&'static str>,
     pub state_reason: Option<&'static str>,
+    /// Ready, and nobody can sign in all the same: the Workspace DB does not answer.
+    pub unavailable: Option<Unavailable>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -165,29 +168,34 @@ fn ensure_ready(state: &AppState) -> AppResult<()> {
 /// room for custom providers.
 const LIST_MAX: usize = 32;
 
-/// auth.md "Readiness": (`state`, `state_reason`) of sign-in on this workspace.
-async fn readiness(
-    state: &AppState,
-    workspace_id: Uuid,
-    enabled: bool,
-) -> AppResult<(Option<&'static str>, Option<&'static str>)> {
+/// auth.md "Readiness" of sign-in on a workspace: nothing while it is off.
+#[derive(Default)]
+struct Readiness {
+    state: Option<&'static str>,
+    reason: Option<&'static str>,
+    unavailable: Option<Unavailable>,
+}
+
+async fn readiness(state: &AppState, workspace_id: Uuid, enabled: bool) -> AppResult<Readiness> {
     if !enabled {
-        return Ok((None, None));
+        return Ok(Readiness::default());
     }
     let row = repo::enduser::sign_in_readiness(&state.db, workspace_id, enduser::schema::LATEST).await?;
-    Ok(match row {
-        None => (Some("preparing"), Some("creating_database")),
+    let (name, reason) = match row {
+        None => ("preparing", Some("creating_database")),
         Some((status, message, schema, last_failed)) => match status.as_str() {
-            "ready" if schema => (Some("ready"), None),
-            "ready" if last_failed => (Some("failed"), Some("schema_failed")),
-            "ready" => (Some("preparing"), Some("applying_schema")),
-            "failed" => (Some("failed"), Some("database_failed")),
-            "restoring" | "moving" => (Some("preparing"), Some("database_busy")),
+            "ready" if schema => ("ready", None),
+            "ready" if last_failed => ("failed", Some("schema_failed")),
+            "ready" => ("preparing", Some("applying_schema")),
+            "failed" => ("failed", Some("database_failed")),
+            "restoring" | "moving" => ("preparing", Some("database_busy")),
             // No database node has room: it waits for one (database.md).
-            "provisioning" if message.as_deref() == Some("unschedulable") => (Some("preparing"), Some("unschedulable")),
-            _ => (Some("preparing"), Some("creating_database")),
+            "provisioning" if message.as_deref() == Some("unschedulable") => ("preparing", Some("unschedulable")),
+            _ => ("preparing", Some("creating_database")),
         },
-    })
+    };
+    let unavailable = if name == "ready" { crate::reach::unavailable(state, workspace_id).await? } else { None };
+    Ok(Readiness { state: Some(name), reason, unavailable })
 }
 
 fn workspace_view(
@@ -195,7 +203,7 @@ fn workspace_view(
     slug: &str,
     row: &WorkspaceAuthRow,
     providers: (&[ProviderRow], &[ProviderAppRow]),
-    readiness: (Option<&'static str>, Option<&'static str>),
+    readiness: Readiness,
 ) -> WorkspaceAuth {
     let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
     let own_sender = row.smtp_host.is_some();
@@ -239,8 +247,9 @@ fn workspace_view(
             active_7d: row.users_active_7d,
             banned: row.users_banned,
         },
-        state: readiness.0,
-        state_reason: readiness.1,
+        state: readiness.state,
+        state_reason: readiness.reason,
+        unavailable: readiness.unavailable,
     }
 }
 
@@ -957,6 +966,8 @@ pub struct ProjectAuth {
     /// dashboard can skip the project's users and billing while preparing.
     pub state: Option<&'static str>,
     pub state_reason: Option<&'static str>,
+    /// `WorkspaceAuth.unavailable`.
+    pub unavailable: Option<Unavailable>,
     pub api_auth: ProjectApiAuth,
 }
 
@@ -1074,7 +1085,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
     let workspace = repo::workspaces::get(&state.db, row.workspace_id).await?.ok_or_else(AppError::not_found)?;
     let sign_in = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
     let automatic = enduser::clients::automatic_uris(state, row).await?;
-    let (ready, reason) = readiness(state, row.workspace_id, settings.enabled).await?;
+    let ready = readiness(state, row.workspace_id, settings.enabled).await?;
     let api_label = repo::data_api::api_label(&state.db, row.project_id).await?;
     Ok(ProjectAuth {
         project_id: row.project_id,
@@ -1100,8 +1111,9 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
             active_7d: row.users_active_7d,
             banned: row.users_banned,
         },
-        state: ready,
-        state_reason: reason,
+        state: ready.state,
+        state_reason: ready.reason,
+        unavailable: ready.unavailable,
         api_auth: ProjectApiAuth::of(row),
     })
 }
