@@ -107,8 +107,8 @@ const DATABASE_ROUTES: u8 = 2;
 const HTTP_ROUTES: u8 = 4;
 /// Whether the DB routers our own connections go through are still there.
 const ROUTERS: u8 = 8;
-/// Which projects have the Data API on: only on a NOTIFY and after a lost connection, never on the
-/// timer (no query while nothing changes).
+/// Which projects have the Data API on, and what `oxa-data`'s held long-polls wait for: only on a NOTIFY
+/// and after a lost connection, never on the timer (no query while nothing changes).
 const DATA_PROJECTS: u8 = 16;
 const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES | ROUTERS;
 
@@ -152,6 +152,7 @@ impl Rereads {
             }
             if what & DATA_PROJECTS != 0 {
                 crate::service::data_revocations::refresh(state).await;
+                crate::service::data_revocations::catch_up(state).await;
             }
         }
     }
