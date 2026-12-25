@@ -157,6 +157,8 @@ async fn a_passkey_is_both_steps_on_the_pages() {
     site.allow_passkeys(true).await;
     let mut browser = Browser::at(&site, &site.a).await;
     assert!(browser.asks(PATH) && browser.asks("/signin/password"), "{}", browser.page.text);
+    let button = ">Sign in with a passkey</button><p class=\"or\">or</p></form>";
+    assert!(browser.page.text.contains(button), "the line between them comes with it: {}", browser.page.text);
     assert!(browser.policy().starts_with("default-src 'none'; script-src 'self'; style-src"), "{}", browser.policy());
     let options = browser.options(PATH);
     assert_eq!((&options["rpId"], &options["userVerification"]), (&json!(HOST), &json!("required")));
@@ -449,7 +451,7 @@ async fn a_person_manages_their_own_passkeys() {
     assert!(browser.policy().contains("script-src 'self';") && browser.page.text.contains(" data-known=\""));
     let google = Says { aaguid: Uuid::from_u128(0xea9b8d66_4d01_1d21_3ce4_b6b48cb575d4), ..says.clone() };
     let (mut phone, made) = Passkey::create(&options, &google);
-    browser.add(&made).await.says(StatusCode::OK, "Google Password Manager, added 20", "the first");
+    browser.add(&made).await.says(StatusCode::OK, "Google Password Manager</strong><span>added 20", "the first");
     assert_eq!(browser.at, DONE);
     let known = json!([{ "type": "public-key", "id": encode(&phone.id), "transports": ["internal", "hybrid"] }]);
     assert_eq!(browser.options(ADD)["excludeCredentials"], known);
@@ -460,13 +462,13 @@ async fn a_person_manages_their_own_passkeys() {
     second.says(StatusCode::OK, "last used 20", "used");
     assert!(!second.asks("/account/step") && !second.asks("/account/email"), "{}", second.page.text);
     let (mut key, made) = Passkey::create(&second.options(ADD), &says);
-    second.add(&made).await.says(StatusCode::OK, "Passkey, added 20", "the second");
+    second.add(&made).await.says(StatusCode::OK, "Passkey</strong><span>added 20", "the second");
     let ids = site.ids().await;
     second.send(RENAME, &[("passkey", &ids[1]), ("name", " Blue <key> ")]).await;
-    second.says(StatusCode::OK, "Blue &lt;key&gt;, added 20", "renamed");
+    second.says(StatusCode::OK, "Blue &lt;key&gt;</strong><span>added 20", "renamed");
     for name in [" ", "a\u{7}", &"a".repeat(121)] {
         second.send(RENAME, &[("passkey", &ids[1]), ("name", name)]).await;
-        second.says(StatusCode::BAD_REQUEST, "Blue &lt;key&gt;, added 20", "no name");
+        second.says(StatusCode::BAD_REQUEST, "Blue &lt;key&gt;</strong><span>added 20", "no name");
     }
 
     // Somebody else's is not theirs to change.
@@ -571,7 +573,11 @@ async fn a_passkey_is_added_once_and_for_whom_it_was_asked() {
     assert!(!another.asks(ADD), "{}", another.page.text);
     let old = &site.ids().await[0];
     site.sql(&format!("UPDATE auth_private.factors SET rp_id = 'old.example.test' WHERE id = '{old}'")).await;
-    another.open("/account").await.says(StatusCode::OK, "(made for old.example.test, signs nobody in here)", "old");
+    another.open("/account").await.says(
+        StatusCode::OK,
+        "<span>made for old.example.test, signs nobody in here</span>",
+        "old",
+    );
     assert!(another.asks(ADD), "{}", another.page.text);
     // Somebody has switched them off since the page was open.
     site.silently(false).await;

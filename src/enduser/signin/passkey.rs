@@ -29,7 +29,8 @@ fn question<'a>(site: &'a Site, pre: &'a str) -> Question<'a> {
     Question { site, purpose: Purpose::SignIn, whom: pre.as_bytes() }
 }
 
-/// The button, for whoever's browser knows passkeys.
+/// The button, for whoever's browser knows passkeys. It stands with the providers', and so above the line between them
+/// and the form: without any of them that line comes and goes with the button.
 pub(super) fn button(page: &mut Page, ctx: &Ctx, c: &Context, pre: &str) -> AppResult<()> {
     let Some(site) = Site::pages(&ctx.tenant.issuer) else { return Ok(()) };
     let options = question(&site, pre).ask(&ctx.macs, OffsetDateTime::now_utc())?.to_sign_in(&site);
@@ -40,7 +41,11 @@ pub(super) fn button(page: &mut Page, ctx: &Ctx, c: &Context, pre: &str) -> AppR
         Purpose::SignIn,
         &options,
     );
-    page.button(page.t(T::PasskeySignIn), None, c.methods.password || c.methods.email_code);
+    let others = c.methods.password || c.methods.email_code;
+    page.button(page.t(T::PasskeySignIn), None, others);
+    if others && c.providers.is_empty() {
+        page.or();
+    }
     page.end_form();
     Ok(())
 }

@@ -13,6 +13,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use common::TestApp;
 use common::s3::{BUCKET, FakeS3};
@@ -58,6 +59,7 @@ impl Scratch {
             release: "0.1.0-test".to_owned(),
             drop_older: false,
             disk_reserve: None,
+            turn_within: Duration::from_secs(20),
         }
     }
 }
@@ -826,6 +828,34 @@ async fn restore_takes_the_newest_backup_or_the_one_at_a_time_and_checks_its_nam
     // An object under another time's name (moved by somebody who can write to the bucket).
     assert!(open::check(&target, &key, Some(&written[1])).unwrap_err().contains("does not fit"));
     assert!(open::fetch(&client, &written[0], &target).await.is_err(), "never over a file");
+}
+
+#[tokio::test]
+async fn a_backup_that_was_asked_for_waits_for_the_one_under_way() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let mut under_way = app.owner_db.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)").bind(run::LOCK).execute(&mut *under_way).await.unwrap();
+
+    let timer = scratch.options(&pg_dump, &key, Trigger::Timer);
+    assert_eq!(run::run(&app.state.config, &app.db, &timer).await.unwrap(), Outcome::Busy);
+    let late = Options { turn_within: Duration::ZERO, ..scratch.options(&pg_dump, &key, Trigger::Now) };
+    let refused = run::run(&app.state.config, &app.db, &late).await.unwrap_err();
+    assert!(refused.contains("none was made"), "{refused}");
+    assert!(s3.keys().iter().all(|k| retention::time_of(k).is_none()));
+
+    let file = scratch.0.join("asked.oxp");
+    let asked = scratch.options(&pg_dump, &key, Trigger::File(file.clone()));
+    let (done, ()) = tokio::join!(run::run(&app.state.config, &app.db, &asked), async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!file.exists(), "beside the one under way");
+        sqlx::query("SELECT pg_advisory_unlock($1)").bind(run::LOCK).execute(&mut *under_way).await.unwrap();
+    });
+    assert!(matches!(done.unwrap(), Outcome::Written { .. }));
+    assert!(file.is_file());
 }
 
 #[tokio::test]

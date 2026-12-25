@@ -155,16 +155,23 @@ impl<'a> Browser<'a> {
         self.form(path).is_some()
     }
 
-    fn form(&self, path: &str) -> Option<&str> {
-        let html = &self.page.text;
-        let from = html.find(&format!("<form method=\"post\" action=\"{path}\""))?;
-        Some(&html[from..from + html[from..].find("</form>").unwrap()])
-    }
-
     /// What the form for `path` asks a passkey for, as the browser's call takes it.
     pub fn options(&self, path: &str) -> serde_json::Value {
         let form = self.form(path).unwrap_or_else(|| panic!("no form for {path} at {}: {}", self.at, self.page.text));
-        serde_json::from_str(&attribute(form, "data-options").unwrap()).unwrap()
+        serde_json::from_str(&attribute(&form, "data-options").unwrap()).unwrap()
+    }
+
+    /// The form for `path`, or the one with a button that sends it there: that button is its first tag then.
+    fn form(&self, path: &str) -> Option<String> {
+        let forms = || self.page.text.split("<form ").skip(1).map(|rest| &rest[..rest.find("</form>").unwrap()]);
+        let own = forms().find(|form| attribute(form, "action").as_deref() == Some(path)).map(str::to_owned);
+        own.or_else(|| {
+            forms().find_map(|form| {
+                let mut buttons = form.split("<button").skip(1);
+                let there = buttons.find(|button| attribute(button, "formaction").as_deref() == Some(path))?;
+                Some(format!("<input{}{form}", &there[..=there.find('>').unwrap()]))
+            })
+        })
     }
 
     /// The hidden and prefilled fields of the form for `path`, and of a list what it stands at.

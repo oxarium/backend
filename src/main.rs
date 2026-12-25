@@ -130,8 +130,17 @@ fn platform_backup() -> ExitCode {
         if drop_older && trigger != Trigger::Now {
             return usage(USAGE);
         }
-        let opts =
-            Options { trigger, key, backend_env: env_path, work_dir, pg_dump, release, drop_older, disk_reserve: None };
+        let opts = Options {
+            trigger,
+            key,
+            backend_env: env_path,
+            work_dir,
+            pg_dump,
+            release,
+            drop_older,
+            disk_reserve: None,
+            turn_within: run::TURN_WITHIN,
+        };
         match run::run(&config, &db, &opts).await {
             Ok(Outcome::Busy) => {
                 println!("another platform backup is under way");

@@ -12,10 +12,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::step::{Not, Refused, S, change, s};
-use super::{A, Me, Overview, a, back, mail_first, post};
+use super::{A, Me, Overview, a, back, code_button, post};
 use crate::enduser::device;
-use crate::enduser::factors::{self, Answers, NewPasskey, Unfit, Verdict, Writes};
-use crate::enduser::pages::{Lang, Page, T, esc, t};
+use crate::enduser::factors::{self, Answers, NewPasskey, Passkey, Unfit, Verdict, Writes};
+use crate::enduser::pages::{Lang, Page, T, t};
 use crate::enduser::passkeys::{self, Holder, Purpose, Question, Site, Unasked};
 use crate::enduser::web::Ctx;
 use crate::enduser::webauthn::{Added, Answer, first_name};
@@ -29,6 +29,7 @@ enum P {
     Title,
     Help,
     Off,
+    NoneYet,
     MailFirst,
     Name,
     Rename,
@@ -52,6 +53,8 @@ fn p(lang: Lang, key: P) -> &'static str {
         }
         (Lang::En, Off) => "Passkeys are switched off here, so these sign nobody in.",
         (Lang::Id, Off) => "Passkey sedang dinonaktifkan di sini, jadi tidak bisa dipakai untuk masuk.",
+        (Lang::En, NoneYet) => "You have none yet.",
+        (Lang::Id, NoneYet) => "Anda belum punya passkey.",
         (Lang::En, MailFirst) => {
             "Before you add one, enter a code that we send to your email address. So nobody who only knows your \
              password can add a passkey of their own."
@@ -94,35 +97,54 @@ pub(super) fn section(
     if site.is_none() && own.is_empty() {
         return Ok(());
     }
-    page.raw(&format!("<h2>{}</h2>", esc(p(lang, P::Title))));
-    page.p(p(lang, if site.is_some() { P::Help } else { P::Off }));
-    for passkey in own {
-        let mut line = passkey.name.clone();
-        let mut time =
-            |key, at| line.push_str(&format!(", {}", s(lang, key).replace("{when}", &device::utc_minute(at))));
-        time(S::Added, passkey.created_at);
-        if let Some(at) = passkey.last_used_at {
-            time(S::LastUsed, at);
+    page.section(p(lang, P::Title), Some(p(lang, if site.is_some() { P::Help } else { P::Off })));
+    if own.is_empty() {
+        page.p(p(lang, P::NoneYet));
+    } else {
+        page.rows();
+        for passkey in own {
+            row(page, me, csrf, passkey, site.as_ref());
         }
-        if site.as_ref().is_some_and(|site| site.name != passkey.rp_id) {
-            line.push_str(&format!(" ({})", p(lang, P::Elsewhere).replace("{name}", &passkey.rp_id)));
-        }
-        page.p(&line);
-        if me.recent() {
-            let id = passkey.id.to_string();
-            page.form("/account/passkey/rename", csrf, &[("passkey", &id)]);
-            page.input(p(lang, P::Name), "name", "text", &passkey.name, "autocomplete=\"off\" maxlength=\"120\"");
-            page.button(p(lang, P::Rename), None, true);
-            page.end_form();
-            page.form("/account/passkey/remove", csrf, &[("passkey", &id)]);
-            page.button(s(lang, S::Remove), None, true);
-            page.end_form();
-        }
+        page.end_rows();
     }
-    let Some(site) = site else { return Ok(()) };
+    if let Some(site) = site {
+        one_more(page, ctx, me, csrf, overview, &site)?;
+    }
+    page.end_section();
+    Ok(())
+}
+
+/// One that they have. What it is called says nothing to anybody but them, so its form stays folded.
+fn row(page: &mut Page, me: &Me, csrf: &str, passkey: &Passkey, site: Option<&Site>) {
+    let lang = me.lang;
+    let time = |key, at| s(lang, key).replace("{when}", &device::utc_minute(at));
+    let mut known = vec![time(S::Added, passkey.created_at)];
+    known.extend(passkey.last_used_at.map(|used| time(S::LastUsed, used)));
+    if site.is_some_and(|site| site.name != passkey.rp_id) {
+        known.push(p(lang, P::Elsewhere).replace("{name}", &passkey.rp_id));
+    }
+    page.open_row(&passkey.name, &known);
+    if !me.recent() {
+        page.end_known().end_row();
+        return;
+    }
+    let id = passkey.id.to_string();
+    page.fold(p(lang, P::Rename));
+    page.form("/account/passkey/rename", csrf, &[("passkey", &id)]);
+    page.input(p(lang, P::Name), "name", "text", &passkey.name, "autocomplete=\"off\" maxlength=\"120\"");
+    page.button(a(lang, A::Save), None, true);
+    page.end_form().end_fold().end_known();
+    page.form("/account/passkey/remove", csrf, &[("passkey", &id)]);
+    page.button(s(lang, S::Remove), None, true);
+    page.end_form().end_row();
+}
+
+/// The button that adds one, or what has to come before.
+fn one_more(page: &mut Page, ctx: &Ctx, me: &Me, csrf: &str, overview: &Overview, site: &Site) -> AppResult<()> {
+    let (lang, own) = (me.lang, &overview.passkeys);
     let guarded = !overview.factors.is_empty();
     if factors::enough(own, &site.name) {
-        page.p(p(lang, P::Full));
+        page.small(p(lang, P::Full));
     } else if me.recent() && (guarded || me.by_more_than_a_password()) {
         let user = &me.session.user;
         let holder = Holder {
@@ -131,14 +153,15 @@ pub(super) fn section(
             shown: user.name.as_deref().unwrap_or(&user.email),
             at: &ctx.tenant.workspace_name,
         };
-        let options = question(&site, me).ask(&ctx.macs, OffsetDateTime::now_utc())?.to_add(&site, &holder, own);
+        let options = question(site, me).ask(&ctx.macs, OffsetDateTime::now_utc())?.to_add(site, &holder, own);
         page.passkey_form("/account/passkey", csrf, &[], Purpose::Add, &options);
         page.button(p(lang, P::Add), None, !own.is_empty());
         page.end_form();
     } else if !guarded && (me.recent() || overview.has_password) {
-        mail_first(page, csrf, p(lang, P::MailFirst));
+        page.p(p(lang, P::MailFirst));
+        code_button(page, csrf, true);
     } else {
-        page.p(a(lang, A::NeedsConfirm));
+        page.small(a(lang, A::NeedsConfirm));
     }
     Ok(())
 }

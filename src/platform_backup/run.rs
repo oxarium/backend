@@ -1,7 +1,8 @@
 //! `oxarium-backend platform-backup` (self-host.md "The platform's own backup, and a lost
 //! server"): one run of the timer, `--now`, or `--to <file>`.
 //!
-//! 1. One run at a time (an advisory lock on a connection of its own).
+//! 1. One run at a time (an advisory lock on a connection of its own). One that was asked for
+//!    waits until the one under way has ended; the timer's ends at once.
 //! 2. The bucket's `platform/owner.json` first: another installation, or this one at a higher
 //!    epoch (it was recovered elsewhere), stops the run.
 //! 3. The timer ends at once when nothing worth saving changed and the last good backup is
@@ -12,6 +13,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,10 @@ use crate::pool::Db;
 
 /// The advisory lock of a run.
 pub const LOCK: i64 = 0x7061_6173_0108;
+/// How long `--now` and `--to` wait for a run that is under way.
+pub const TURN_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// How often they look whether it has ended.
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
 /// The owner record under `BACKUP_S3_PREFIX`.
 pub const OWNER: &str = "platform/owner.json";
 /// At most this many pages of 1 000 keys are listed for the retention.
@@ -67,11 +73,13 @@ pub struct Options {
     /// Bytes kept free on the disk of `work_dir` besides the dump; `None`: the disk guard's
     /// reserve (5 % of the disk, at least 1 GiB, at most 10 GiB).
     pub disk_reserve: Option<u64>,
+    /// How long a run that was asked for waits for its turn (`TURN_WITHIN`).
+    pub turn_within: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Another run holds the lock.
+    /// The timer, and another run is under way.
     Busy,
     /// Nothing changed since the last good backup, which is younger than 24 hours.
     Unchanged,
@@ -166,13 +174,24 @@ pub async fn run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome, St
     let mut lock = db.acquire().await.map_err(|e| format!("database: {e}"))?;
     // The session lock goes with the connection, whatever happens.
     lock.close_on_drop();
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(LOCK)
-        .fetch_one(&mut *lock)
-        .await
-        .map_err(|e| format!("database: {e}"))?;
-    if !locked {
-        return Ok(Outcome::Busy);
+    let asked = Instant::now();
+    loop {
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(LOCK)
+            .fetch_one(&mut *lock)
+            .await
+            .map_err(|e| format!("database: {e}"))?;
+        if locked {
+            break;
+        }
+        // The timer comes again. Who asked for a backup gets one, or hears that there is none.
+        if opts.trigger == Trigger::Timer {
+            return Ok(Outcome::Busy);
+        }
+        if asked.elapsed() >= opts.turn_within {
+            return Err("another platform backup is still under way: none was made".to_owned());
+        }
+        tokio::time::sleep(LOOK_AGAIN).await;
     }
     let outcome = locked_run(config, db, opts).await;
     let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(LOCK).execute(&mut *lock).await;

@@ -26,7 +26,7 @@ use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, Ticket, token_hash};
 use crate::enduser::limits::{ADDRESS_FAILURES, Guess, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::mail::{self, Purpose};
-use crate::enduser::pages::{Lang, Page, T, form_target, html_to};
+use crate::enduser::pages::{Lang, MAILED_CODE, Page, T, form_target, html_to};
 use crate::enduser::store;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::enduser::{clients, connect, factors, notices};
@@ -275,19 +275,28 @@ fn render_signin(
     let mut page = Page::new(c.lang);
     let csrf = ctx.macs.csrf(pre);
     let hidden = [("flow", c.sealed.as_str())];
+    let (app, workspace) = (c.app_name(ctx), ctx.tenant.workspace_name.as_str());
     let title = match view {
-        View::SignIn => page.t(T::SignIn),
-        View::SignUp => page.t(T::SignUpTitle),
-        View::Forgot => page.t(T::ResetTitle),
+        View::SignIn => page.t(T::SignInTo).replace("{name}", app),
+        View::SignUp => page.t(T::SignUpTitle).to_owned(),
+        View::Forgot => page.t(T::ResetTitle).to_owned(),
     };
-    page.h1(title);
+    page.h1(&title);
+    if view == View::SignIn {
+        page.named();
+        if app != workspace {
+            page.under(&page.t(T::WithAccount).replace("{name}", workspace));
+        }
+    }
     page.error(error.map(|e| page.t(e)));
+    let email_field = "autocomplete=\"username\" maxlength=\"254\"";
     match view {
         View::SignIn => {
+            let (password, code) = (c.methods.password, c.methods.email_code);
             for provider in &c.providers {
                 page.form(&format!("/signin/{}", provider.record.key), &csrf, &hidden);
                 let label = page.t(T::ContinueWith).replace("{name}", &provider.record.name);
-                page.button(&label, None, c.methods.password || c.methods.email_code);
+                page.button(&label, None, password || code);
                 page.end_form();
             }
             if c.methods.passkey
@@ -295,45 +304,40 @@ fn render_signin(
             {
                 return failure_page(ctx, c.lang, err);
             }
-            if c.methods.password {
+            if !c.providers.is_empty() && (password || code) {
+                page.or();
+            }
+            if password {
                 page.form("/signin/password", &csrf, &hidden);
-                page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");
-                page.input(
-                    page.t(T::Password),
-                    "password",
-                    "password",
-                    "",
-                    "autocomplete=\"current-password\" maxlength=\"128\"",
-                );
+                page.input(page.t(T::Email), "email", "email", email, email_field);
+                let field = "autocomplete=\"current-password\" maxlength=\"128\"";
+                let forgot = (c.href("forgot"), page.t(T::Forgot));
+                page.input_beside(page.t(T::Password), "password", "password", field, (&forgot.0, forgot.1));
                 page.button(page.t(T::SignIn), None, false);
-                page.end_form();
-            }
-            if c.methods.email_code {
-                if c.methods.password {
-                    page.p(page.t(T::OrCode));
+                if code {
+                    page.button_to("/signin/email", page.t(T::SendCode), ("intent", "signin"));
                 }
-                page.form("/signin/email", &csrf, &[("flow", c.sealed.as_str()), ("intent", "signin")]);
-                page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");
-                page.button(page.t(T::SendCode), None, c.methods.password);
                 page.end_form();
-            }
-            if c.methods.password {
-                page.link(&c.href("forgot"), page.t(T::Forgot));
                 if c.signup_open(ctx) {
-                    page.link(&c.href("signup"), page.t(T::CreateAccount));
+                    page.link_after(page.t(T::NoAccount), &c.href("signup"), page.t(T::CreateAccount));
                 }
+            } else if code {
+                page.form("/signin/email", &csrf, &[("flow", c.sealed.as_str()), ("intent", "signin")]);
+                page.input(page.t(T::Email), "email", "email", email, email_field);
+                page.button(page.t(T::SendCode), None, false);
+                page.end_form();
             }
         }
         View::SignUp | View::Forgot => {
             let intent = if view == View::SignUp { "signup" } else { "reset" };
             page.form("/signin/email", &csrf, &[("flow", c.sealed.as_str()), ("intent", intent)]);
-            page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");
+            page.input(page.t(T::Email), "email", "email", email, email_field);
             page.button(page.t(T::Continue), None, false);
             page.end_form();
             page.link(&c.href("signin"), page.t(T::SignIn));
         }
     }
-    let answer = page.answer(status, title, &ctx.brand(c.client.as_deref()), &c.form_targets());
+    let answer = page.answer(status, &title, &ctx.brand(c.client.as_deref()), &c.form_targets());
     web::with_cookies(answer, cookies)
 }
 
@@ -598,13 +602,7 @@ fn render_code(ctx: &Ctx, c: &Context, pre: &str, code_id: Uuid, error: Option<T
     page.p(page.t(T::CodeSent));
     let id = code_id.to_string();
     page.form("/signin/code", &ctx.macs.csrf(pre), &[("flow", c.sealed.as_str()), ("code_id", &id)]);
-    page.input(
-        page.t(T::Code),
-        "code",
-        "text",
-        "",
-        "inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\"",
-    );
+    page.input(page.t(T::Code), "code", "text", "", MAILED_CODE);
     page.button(page.t(T::Verify), None, false);
     page.end_form();
     page.link(&c.href("signin"), page.t(T::StartOver));
