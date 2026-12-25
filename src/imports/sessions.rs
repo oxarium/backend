@@ -540,7 +540,7 @@ pub async fn import(
         let sql = "SELECT to_jsonb(EXISTS (SELECT 1 FROM auth_private.moved_accounts WHERE project_id = $1::uuid))";
         let again: Vec<bool> = decoded(&target.run(&[statement(sql, params![row.project_id])]).await?)?;
         let mut src = source::connect(state, source).await?;
-        source::newest(&mut src).await?;
+        source::newest(&mut src).await.map_err(|e| source::query_error(&e))?;
         let columns = Columns::read(&mut src).await?;
         let mut reader = Reader::open(&mut src, &columns, limits).await?;
         // Every id that this import made is later than its own.
