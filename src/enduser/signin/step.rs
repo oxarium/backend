@@ -1,5 +1,6 @@
 //! The second step on the pages (auth.md "Pages"): asked for after the first proof of a person who has one, before
-//! there is a cookie, and before a code for a project in which their account has one of its own.
+//! there is a cookie, and before a code for a project in which their account has one of its own. Once more when they
+//! change something on `/account` and passed it more than ten minutes ago.
 //!
 //! Every way in ends in [`sign_in`]. What it writes signs nobody in whose second step has not been passed
 //! ([`store::enter`]), so no way can forget to ask.
@@ -255,8 +256,11 @@ fn href(c: &Context, ticket: &str) -> String {
     format!("/signin/step?{}", given.map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("&"))
 }
 
+/// The page for somebody who is signed in and comes from `/account`.
+pub(crate) const AGAIN: &str = "/signin/step?for=account";
+
 /// `GET /signin/step?flow=…&ticket=…` (`recovery=1`: for a recovery code). Without a ticket the browser is signed in,
-/// and the account of the flow's project has a second step of its own.
+/// and the account of the flow's project has a second step of its own; with `for=account` it is the person's.
 pub async fn page(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
     if let Err(limited) = ctx.page_limit(&state) {
         return limited;
@@ -270,23 +274,21 @@ pub async fn page(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQ
         Ok(found) => found,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    let ticket = q.get("ticket").map(String::as_str).unwrap_or("");
-    let page = match Step::of(&state, &ctx, (&c, pre.as_str()), ticket, false).await {
+    let page = match Step::of(&state, &ctx, (&c, pre.as_str()), &q, false).await {
         Ok((step, conn)) => step.show(conn, &Typed::of(&q), None).await,
         Err(page) => page,
     };
     web::with_cookies(page, &[cookie])
 }
 
-/// `POST /signin/step` (`flow`, `ticket`, `code`, `factor` or `recovery`): a right code signs the person in, or sends
-/// them on to the app.
+/// `POST /signin/step` (`flow`, `ticket` or `for`, `code`, `factor` or `recovery`): a right code signs the person in,
+/// or sends them on to the app or back to `/account`.
 pub async fn answer(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let Post { form, c, pre } = match post(&state, &ctx, &body).await {
         Ok(post) => post,
         Err(page) => return page,
     };
-    let ticket = form.get("ticket").map(String::as_str).unwrap_or("");
-    match Step::of(&state, &ctx, (&c, pre.as_str()), ticket, true).await {
+    match Step::of(&state, &ctx, (&c, pre.as_str()), &form, true).await {
         Ok((step, conn)) => step.answer(conn, &Typed::of(&form)).await,
         Err(page) => page,
     }
@@ -297,7 +299,9 @@ enum Whose<'a> {
     /// The person's, with their sealed ticket.
     Person(&'a str),
     /// That of their account in the project that the flow goes to.
-    Account { flow: &'a Flow, client: &'a Client, session: Session },
+    Account { flow: &'a Flow, client: &'a Client, session: Box<Session> },
+    /// The person's, who is signed in with this session: `/account` asks for a recent one.
+    Again(Uuid),
 }
 
 /// One request to the page.
@@ -313,7 +317,7 @@ struct Step<'a> {
 }
 
 /// Why a code opens nothing.
-enum Refusal {
+pub(crate) enum Refusal {
     /// None was typed, or for no device of theirs.
     Nothing,
     Wrong(Kind),
@@ -332,12 +336,12 @@ impl From<AppError> for Refusal {
     }
 }
 
-/// What the form brings, or the address of the page.
-struct Typed {
-    code: String,
-    recovery: bool,
+/// What a form brings, or the address of the page.
+pub(crate) struct Typed {
+    pub code: String,
+    pub recovery: bool,
     /// The device that shows the code.
-    factor: Option<Uuid>,
+    pub factor: Option<Uuid>,
 }
 
 impl Typed {
@@ -349,7 +353,7 @@ impl Typed {
         }
     }
 
-    fn check(&self, state: &AppState, workspace: Uuid, look: &Look) -> Result<Proof, Refusal> {
+    pub fn check(&self, state: &AppState, workspace: Uuid, look: &Look) -> Result<Proof, Refusal> {
         if self.code.is_empty() {
             return Err(Refusal::Nothing);
         }
@@ -359,14 +363,19 @@ impl Typed {
             let device = look.devices().find(|device| Some(device.id) == self.factor).ok_or(Refusal::Nothing)?;
             (device.kind, look.check(&state.keyring, workspace, device, &self.code)?)
         };
-        match checked {
-            Check::Right(proof) => Ok(proof),
-            Check::Wrong => Err(Refusal::Wrong(kind)),
-            Check::Used => Err(Refusal::Used(kind)),
-            Check::Locked { limit, wait } => {
-                limit_tripped(state, workspace, limit);
-                Err(Refusal::Locked(wait))
-            }
+        proof_of(state, workspace, kind, checked)
+    }
+}
+
+/// What a code that was looked at proves, or why it does not.
+pub(crate) fn proof_of(state: &AppState, workspace: Uuid, kind: Kind, checked: Check) -> Result<Proof, Refusal> {
+    match checked {
+        Check::Right(proof) => Ok(proof),
+        Check::Wrong => Err(Refusal::Wrong(kind)),
+        Check::Used => Err(Refusal::Used(kind)),
+        Check::Locked { limit, wait } => {
+            limit_tripped(state, workspace, limit);
+            Err(Refusal::Locked(wait))
         }
     }
 }
@@ -376,7 +385,7 @@ impl<'a> Step<'a> {
         state: &'a AppState,
         ctx: &'a Ctx,
         (c, pre): (&'a Context, &'a str),
-        ticket: &'a str,
+        given: &'a HashMap<String, String>,
         posted: bool,
     ) -> Result<(Self, Conn), Response> {
         let failed = |err| failure_page(ctx, c.lang, err);
@@ -384,11 +393,20 @@ impl<'a> Step<'a> {
             let ask = Ask { owner, session, preview: None, address: ctx.ip, answers };
             Self { state, ctx, c, pre, whose, ask, posted }
         };
-        if !ticket.is_empty() {
+        if let Some(ticket) = given.get("ticket") {
             let opened: Option<Ticket> = ctx.macs.open_json(TICKET, pre, ticket);
             let Some(Ticket { id, user }) = opened else { return Err(start_over(ctx, c, T::Expired)) };
             let conn = connect(state, ctx.tenant.workspace_id).await.map_err(failed)?;
             return Ok((of(Whose::Person(ticket), Owner::Person(user), None, Some(Answers::Ticket(id))), conn));
+        }
+        if given.contains_key("for") {
+            return match authorize::current_session(state, ctx, None).await {
+                Ok(Some((conn, session, _))) => {
+                    Ok((of(Whose::Again(session.id), Owner::Person(session.user.id), Some(session.id), None), conn))
+                }
+                Ok(None) => Err(see_other("/signin", &[])),
+                Err(err) => Err(failed(err)),
+            };
         }
         let (Some(flow), Some(client)) = (&c.flow, c.client.as_deref()) else {
             return Err(start_over(ctx, c, T::Expired));
@@ -397,12 +415,12 @@ impl<'a> Step<'a> {
             return Err(message_page(ctx, None, c.lang, StatusCode::BAD_REQUEST, T::BadClient));
         }
         let project = client.row.project_id;
-        match authorize::current_session(state, ctx, project).await {
+        match authorize::current_session(state, ctx, Some(project)).await {
             Ok(Some((_, session, _))) if session.project_banned => Err(authorize::banned(ctx, client, c.lang, flow)),
             Ok(Some((conn, session, _))) => match session.account {
                 Some(id) => {
                     let asks = Some(session.id);
-                    let whose = Whose::Account { flow, client, session };
+                    let whose = Whose::Account { flow, client, session: Box::new(session) };
                     Ok((of(whose, Owner::Account { project, id }, asks, None), conn))
                 }
                 None => Err(see_other(&format!("/consent?flow={}", c.sealed), &[])),
@@ -412,11 +430,11 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// The name of what it guards: the app, or the workspace whose pages these are.
-    fn place(&self) -> &str {
+    /// The app that it guards; none: these pages, and with them every app of the workspace.
+    fn app(&self) -> Option<&str> {
         match &self.whose {
-            Whose::Person(_) => &self.ctx.tenant.workspace_name,
-            Whose::Account { client, .. } => &client.branding.app_name,
+            Whose::Person(_) | Whose::Again(_) => None,
+            Whose::Account { client, .. } => Some(&client.branding.app_name),
         }
     }
 
@@ -427,7 +445,7 @@ impl<'a> Step<'a> {
             Whose::Person(_) => {
                 look.guarded() && look.challenge.as_ref().is_some_and(|ticket| !ticket.expired && !ticket.over())
             }
-            Whose::Account { .. } => look.session.is_some(),
+            Whose::Account { .. } | Whose::Again(_) => look.session.is_some(),
         };
         lasts && !look.banned
     }
@@ -437,7 +455,7 @@ impl<'a> Step<'a> {
         let (ctx, c) = (self.ctx, self.c);
         match &self.whose {
             Whose::Account { flow, client, .. } if look.banned => authorize::banned(ctx, client, c.lang, flow),
-            Whose::Person(_) if look.banned => {
+            Whose::Person(_) | Whose::Again(_) if look.banned => {
                 message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn)
             }
             _ => start_over(ctx, c, if look.wait() > 0 { T::TooMany } else { T::Expired }),
@@ -460,6 +478,7 @@ impl<'a> Step<'a> {
             Whose::Account { flow, client, session } if !look.guarded() => {
                 authorize::finish(ctx, &mut conn, flow, client, session, &[], self.posted).await
             }
+            Whose::Again(_) if !look.guarded() => see_other("/account", &[]),
             _ => self.render(&look, typed, wrong),
         }
     }
@@ -467,13 +486,18 @@ impl<'a> Step<'a> {
     fn render(&self, look: &Look, typed: &Typed, wrong: Option<(T, StatusCode)>) -> Response {
         let (ctx, c) = (self.ctx, self.c);
         let recovery = typed.recovery && look.codes_left() > 0;
-        let ticket = if let Whose::Person(ticket) = self.whose { ticket } else { "" };
+        // What says whose it is, in the form and in the address.
+        let (hidden, here) = match &self.whose {
+            Whose::Person(ticket) => (Some(("ticket", *ticket)), href(c, ticket)),
+            Whose::Account { .. } => (None, href(c, "")),
+            Whose::Again(_) => (Some(("for", "account")), AGAIN.to_owned()),
+        };
         let mut page = Page::new(c.lang);
         let title = page.t(T::StepTitle);
         page.h1(title);
         page.error(wrong.map(|(text, _)| page.t(text)));
         let ask = page.t(if recovery { T::StepAskRecovery } else { T::StepAsk });
-        page.p(&ask.replace("{name}", self.place()));
+        page.p(&ask.replace("{name}", self.app().unwrap_or(&ctx.tenant.workspace_name)));
         let devices: Vec<(String, String)> = look
             .devices()
             .zip(1..)
@@ -482,7 +506,7 @@ impl<'a> Step<'a> {
                 (device.id.to_string(), if device.name.is_empty() { unnamed() } else { device.name.clone() })
             })
             .collect();
-        let mut hidden = vec![("flow", c.sealed.as_str()), ("ticket", ticket)];
+        let mut hidden: Vec<(&str, &str)> = hidden.into_iter().chain([("flow", c.sealed.as_str())]).collect();
         match devices.as_slice() {
             _ if recovery => hidden.push(("recovery", "1")),
             [(only, _)] => hidden.push(("factor", only.as_str())),
@@ -504,11 +528,12 @@ impl<'a> Step<'a> {
         page.end_form();
         if look.codes_left() > 0 {
             let (text, more) = if recovery { (T::StepUseDevice, "") } else { (T::StepUseRecovery, "&recovery=1") };
-            page.link(&format!("{}{more}", href(c, ticket)), page.t(text));
+            page.link(&format!("{here}{more}"), page.t(text));
         }
         page.p(page.t(T::StepLost));
         match &self.whose {
             Whose::Person(_) => page.link(&c.href("signin"), page.t(T::StartOver)),
+            Whose::Again(_) => page.link("/account", page.t(T::StepBack)),
             Whose::Account { flow, .. } => {
                 page.p(page.t(T::StepForeign));
                 let fresh = Flow { fresh: true, ..Flow::clone(flow) };
@@ -544,13 +569,13 @@ impl<'a> Step<'a> {
         match factors::settle(conn, &self.ask, decide).await.map_err(AppError::from)? {
             Outcome::Written(done, written) => {
                 if let Some((to, change)) = &written.notice {
-                    notices::second_step(self.state, tenant, lang, to, self.place(), *change);
+                    notices::second_step(self.state, tenant, lang, to, self.app(), *change);
                 }
                 Ok((done, written))
             }
             Outcome::Wrong(kind, locked) => {
                 if let Some(to) = locked {
-                    notices::codes_locked(self.state, tenant, lang, &to, self.place());
+                    notices::codes_locked(self.state, tenant, lang, &to, self.app());
                 }
                 Err(Refusal::Wrong(kind))
             }
@@ -607,6 +632,16 @@ impl<'a> Step<'a> {
                         written.ended.tell_later(state, ctx.tenant.workspace_id);
                         Refusal::Closed
                     }
+                    Err(refusal) => refusal,
+                }
+            }
+            Whose::Again(session) => {
+                let stepped = self.settle(&mut conn, typed, |_, proof, writes| {
+                    factors::stepped(writes, *session, proof);
+                    Ok(())
+                });
+                match stepped.await {
+                    Ok(_) => return see_other("/account", &[]),
                     Err(refusal) => refusal,
                 }
             }

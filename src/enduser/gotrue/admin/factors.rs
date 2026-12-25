@@ -91,7 +91,8 @@ pub(super) async fn delete(
         };
         written.ended.tell(&state, workspace).await;
         if let Some((to, change)) = written.notice {
-            notices::second_step(&state, &ctx.tenant, ctx.lang(None), &to, &client.branding.app_name, change);
+            let app = Some(client.branding.app_name.as_str());
+            notices::second_step(&state, &ctx.tenant, ctx.lang(None), &to, app, change);
         }
         relay::relay_soon(&state, workspace);
         let shown: Option<Json<Value>> = first(written.results.into_iter().nth(shown))?;

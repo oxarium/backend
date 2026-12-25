@@ -198,8 +198,11 @@ pub fn password_elsewhere(state: &AppState, tenant: &Tenant, lang: Lang, to: &st
 }
 
 /// What happened to the second step of an account of `app` (auth.md
-/// "Phase B: the second step"), to its address.
-pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str, change: Change) {
+/// "Phase B: the second step"), to its address; without one to the person's
+/// own, which guards the workspace's pages and is set on `/account`.
+pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: Option<&str>, change: Change) {
+    let own = app.is_none();
+    let app = app.unwrap_or(&tenant.workspace_name);
     let device = |kind| match (lang, kind) {
         (Lang::En, Kind::Passkey) => "A passkey",
         (Lang::En, Kind::Phone) => "A phone number",
@@ -349,12 +352,19 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
         (Lang::En, _) => "If you did not do this, change your password and contact the app's support now.",
         (Lang::Id, _) => "Jika bukan Anda, segera ganti kata sandi Anda dan hubungi dukungan aplikasi tersebut.",
     };
-    queue(state, tenant, to, subject, &[&body, help], "second_step");
+    let page = match lang {
+        Lang::En => format!("Your second step is on your account page: {}", account_url(tenant)),
+        Lang::Id => format!("Langkah kedua Anda ada di halaman akun Anda: {}", account_url(tenant)),
+    };
+    let lines = [body.as_str(), help, page.as_str()];
+    queue(state, tenant, to, subject, &lines[..if own { 3 } else { 2 }], "second_step");
 }
 
-/// The wrong codes that just locked an account's second step, at most once
-/// a day: whoever types them has got past everything else.
-pub fn codes_locked(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+/// The wrong codes that just locked an account's second step, or without an
+/// `app` the person's own, at most once a day: whoever types them has got
+/// past everything else.
+pub fn codes_locked(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: Option<&str>) {
+    let app = app.unwrap_or(&tenant.workspace_name);
     let (subject, body, help) = match lang {
         Lang::En => (
             format!("Was this you? Wrong codes for your {app} account"),
