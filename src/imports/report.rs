@@ -190,7 +190,9 @@ pub struct AuthReport {
     pub factors_left: u64,
     /// The source dates their address without a proof: password and login come, and end when somebody proves it here.
     pub confirmed_without_proof: u64,
+    /// Who comes with a passkey, and how many of these stay behind.
     pub with_passkey: u64,
+    pub passkeys_left: u64,
     /// The import's role may not read who has a passkey.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub passkeys_unread: bool,
@@ -295,7 +297,16 @@ impl AuthReport {
             "second steps stay behind, of users whose authenticator comes along (phone numbers, security keys, \
              recovery codes)",
         );
-        say(self.with_passkey, "have passkeys, which are bound to the source's domain and do not come along");
+        say(
+            self.with_passkey,
+            "come with passkeys. These open the app once the project has passkeys on, for the name that they had at \
+             the source: its settings say it (the relying party's id), its database does not",
+        );
+        say(
+            self.passkeys_left,
+            "passkeys stay behind: of users who come without password and login, more than ten of a user, or with a \
+             key that cannot be read",
+        );
         say(
             self.unconfirmed,
             "never confirmed their address or number: they come without password and login, and a mailed code opens \

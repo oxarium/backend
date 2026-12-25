@@ -16,6 +16,7 @@ pub mod biome;
 pub mod catalog;
 pub mod follow;
 pub mod job;
+pub mod passkeys;
 pub mod report;
 pub mod restore;
 pub mod sessions;

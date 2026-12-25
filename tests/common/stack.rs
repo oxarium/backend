@@ -429,6 +429,29 @@ impl Stack {
             .unwrap()
     }
 
+    /// The project gets a web service in each of its environments, with `domains`: the kind of the environment, the
+    /// hostname, its status, and where one leads that only redirects.
+    pub async fn on_the_web(&self, project: Uuid, domains: &[(&str, &str, &str, Option<&str>)]) {
+        let (db, service) = (&self.app.owner_db, Uuid::now_v7());
+        let add = "INSERT INTO services (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, 'web', 'web')";
+        let add = sqlx::query(add).bind(service).bind(project).bind(self.owner.workspace_id);
+        add.execute(db).await.unwrap();
+        let run = "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, \
+                                                 public) \
+                   SELECT gen_random_uuid(), $1, id, project_id, 250, 268435456, true FROM environments \
+                    WHERE project_id = $2";
+        sqlx::query(run).bind(service).bind(project).execute(db).await.unwrap();
+        for (kind, hostname, status, target) in domains {
+            let name = "INSERT INTO domains (id, workspace_id, project_id, environment_id, service_id, hostname, \
+                                             status, redirect_to, verification_token) \
+                        SELECT gen_random_uuid(), workspace_id, project_id, id, $1, $4, $5, $6, 'x' \
+                          FROM environments WHERE project_id = $2 AND kind = $3";
+            let name = sqlx::query(name).bind(service).bind(project).bind(kind).bind(hostname).bind(status);
+            assert_eq!(name.bind(target).execute(db).await.unwrap().rows_affected(), 1, "{hostname}");
+        }
+        self.app.state.enduser.forget_workspace(self.owner.workspace_id);
+    }
+
     /// One value from the Workspace DB, as superuser.
     pub async fn scalar(&self, sql: &str) -> i64 {
         let mut admin = self.admin().await;

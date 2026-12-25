@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::JobError;
 use super::accounts::Found;
 use super::catalog;
+use super::passkeys::{self, NewPasskey, SourcePasskey};
 use super::report::AuthReport;
 use super::source::SourceConn;
 use crate::crypto::{Aad, Keyring};
@@ -27,7 +28,7 @@ use crate::totp;
 const BATCH: usize = 500;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// What a user gets before they are written (a holder, the key of a kept ban), at most, and what each of their second
-/// steps does (another id, the sealed secret).
+/// steps and passkeys does (another id, the sealed secret).
 const ADDED_BYTES: usize = 256;
 const ADDED_TO_FACTOR: usize = 512;
 /// `user_metadata` comes whole up to this many bytes of text. That is more than a user may write here
@@ -36,8 +37,8 @@ const USER_METADATA_MAX: usize = 256 * 1024;
 /// `app_metadata` is read up to this many bytes of text. One that an account may have is shorter: the spaces in the
 /// source's text make it at most half as long again.
 const APP_METADATA_READ: usize = 2 * 1024;
-/// Logins read of one user, and second steps: far more than anybody has.
-const EACH_MAX: usize = 100;
+/// Logins read of one user, second steps, and passkeys: far more than anybody has.
+pub(super) const EACH_MAX: usize = 100;
 /// Recovery codes of one user, as many as the source makes at most.
 const CODES_MAX: usize = 16;
 /// Names of providers that the report counts apart; further ones count as `other`.
@@ -192,11 +193,6 @@ fn users_sql(columns: &Columns) -> String {
     let date = |column: &str| columns.user(column, "timestamptz");
     let known: Vec<String> = providers::gotrue_presets().map(catalog::literal).collect();
     let (own, app) = (u("raw_user_meta_data", "jsonb"), u("raw_app_meta_data", "jsonb"));
-    let passkey = if columns.has("webauthn_credentials", "user_id") {
-        "EXISTS (SELECT 1 FROM auth.webauthn_credentials w WHERE w.user_id = u.id)"
-    } else {
-        "false"
-    };
     format!(
         "WITH page AS MATERIALIZED ( \
            SELECT u.id, jsonb_build_object( \
@@ -212,7 +208,7 @@ fn users_sql(columns: &Columns) -> String {
                     'last_sign_in_at', {last_sign_in_at}, \
                     'banned_until', CASE WHEN {banned_until} > now() THEN {banned_until} END, \
                     'deleted', {deleted_at} IS NOT NULL, 'anonymous', coalesce({anonymous}, false), 'sso', {sso}, \
-                    'factors', {factors}, 'passkey', {passkey}, {user_metadata}, {app_metadata}, \
+                    'factors', {factors}, 'passkeys', {passkeys}, {user_metadata}, {app_metadata}, \
                     'logins', (SELECT coalesce(jsonb_agg(jsonb_build_object( \
                                    'provider', left(l.provider, 60), 'subject', left(l.subject, 256), \
                                    'email', left(l.email, 255), 'created_at', l.created_at, \
@@ -226,7 +222,8 @@ fn users_sql(columns: &Columns) -> String {
              CROSS JOIN LATERAL (SELECT {own_object} AS own, \
                                         {app_object} - '{{provider,providers}}'::text[] AS app OFFSET 0) m \
             WHERE u.id > $1::uuid ORDER BY u.id LIMIT $2::bigint), \
-         lines AS (SELECT id, j::text AS line, jsonb_array_length(j->'factors') AS factors FROM page) \
+         lines AS (SELECT id, j::text AS line, \
+                          jsonb_array_length(j->'factors') + jsonb_array_length(j->'passkeys') AS factors FROM page) \
          SELECT line FROM (SELECT id, line, sum(octet_length(line) + {ADDED_BYTES} + {ADDED_TO_FACTOR} * factors) \
                                               OVER (ORDER BY id) AS bytes FROM lines) x \
           WHERE bytes <= {BATCH_BYTES} ORDER BY id",
@@ -245,6 +242,7 @@ fn users_sql(columns: &Columns) -> String {
         anonymous = u("is_anonymous", "boolean"),
         sso = columns.sso(),
         factors = columns.factors(),
+        passkeys = passkeys::of_user_sql(columns),
         known = known.join(", "),
         user_metadata = bounded("user_metadata", "m.own", &own, USER_METADATA_MAX),
         app_metadata = bounded("app_metadata", "m.app", &app, APP_METADATA_READ),
@@ -300,7 +298,7 @@ struct SourceUser {
     sso: bool,
     /// They guard the account at the source.
     factors: Vec<SourceFactor>,
-    passkey: bool,
+    passkeys: Vec<SourcePasskey>,
     user_metadata: Option<Box<RawValue>>,
     /// It is longer than [`USER_METADATA_MAX`].
     user_metadata_left: bool,
@@ -343,10 +341,15 @@ struct NewFactor {
     codes: Vec<String>,
 }
 
+/// The name of a second step or a passkey, as one may be here.
+pub(super) fn name_of(there: Option<String>) -> String {
+    there.unwrap_or_default().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
+}
+
 impl NewFactor {
     /// `factor` with what of it comes along: a secret, or codes. `names`: those of the user's other factors.
     fn new(factor: SourceFactor, secret: Option<[u8; totp::SECRET_LEN]>, names: &mut HashSet<String>) -> Self {
-        let name: String = factor.name.unwrap_or_default().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+        let name = name_of(factor.name);
         Self {
             id: factor.id,
             other_id: Uuid::now_v7(),
@@ -415,7 +418,7 @@ struct Less {
     /// None of their second steps comes along, or so many beside one that does.
     second_step_left: bool,
     factors_left: u64,
-    passkey: bool,
+    passkeys_left: u64,
     sso: bool,
     invited: bool,
     hash: bool,
@@ -452,6 +455,7 @@ pub struct NewUser {
     hash: Option<String>,
     pub logins: Vec<NewLogin>,
     factors: Vec<NewFactor>,
+    passkeys: Vec<NewPasskey>,
     /// The key of a ban that the project may have kept for the address, in hex.
     pub kept: Option<String>,
     #[serde(skip)]
@@ -604,6 +608,8 @@ fn check(user: SourceUser, shared: bool, seen: &mut HashSet<String>, report: &mu
         (None, None) => true,
     };
     let whole = confirmed && !user.sso && (!guarded || !factors.is_empty());
+    let there = user.passkeys.len();
+    let passkeys = if whole { passkeys::along(user.passkeys) } else { Vec::new() };
     let long = |metadata: &RawValue| {
         metadata.get().len() > token::USER_METADATA_MAX_BYTES
             && !serde_json::from_str::<Value>(metadata.get()).is_ok_and(|value| token::user_metadata_fits(&value))
@@ -614,7 +620,7 @@ fn check(user: SourceUser, shared: bool, seen: &mut HashSet<String>, report: &mu
         second_step: guarded,
         second_step_left: guarded && factors.is_empty(),
         factors_left: if factors.is_empty() { 0 } else { factors_left },
-        passkey: user.passkey,
+        passkeys_left: (there - passkeys.len()) as u64,
         sso: user.sso,
         invited: !confirmed && user.invited_at.is_some(),
         phone: number.is_some() && phone.is_none(),
@@ -667,6 +673,7 @@ fn check(user: SourceUser, shared: bool, seen: &mut HashSet<String>, report: &mu
         hash: hash.filter(|_| !less.hash),
         logins,
         factors,
+        passkeys,
         kept: None,
         less,
     })
@@ -706,7 +713,7 @@ impl AuthReport {
             (&mut self.confirmed_without_proof, less.no_proof),
             (&mut self.with_second_step, less.second_step),
             (&mut self.second_step_left, less.second_step_left),
-            (&mut self.with_passkey, less.passkey),
+            (&mut self.with_passkey, !user.passkeys.is_empty()),
             (&mut self.sso, less.sso),
             (&mut self.anonymous, user.anonymous),
             (&mut self.open_invitations, less.invited),
@@ -720,6 +727,7 @@ impl AuthReport {
             *counter += u64::from(counts);
         }
         self.factors_left += less.factors_left;
+        self.passkeys_left += less.passkeys_left;
         for name in &less.logins {
             bump(&mut self.unsupported_providers, name);
         }
@@ -746,7 +754,7 @@ mod tests {
             "id": Uuid::now_v7(), "email": "Ann@Example.com", "phone": null, "hash": BCRYPT,
             "confirmed_at": "2025-01-02T03:04:05+00:00", "phone_confirmed_at": null, "proven": true, "invited_at": null,
             "created_at": "2025-01-01T00:00:00+00:00", "updated_at": null, "last_sign_in_at": null,
-            "banned_until": null, "deleted": false, "anonymous": false, "sso": false, "factors": [], "passkey": false,
+            "banned_until": null, "deleted": false, "anonymous": false, "sso": false, "factors": [], "passkeys": [],
             "user_metadata": { "full_name": "Ann" }, "user_metadata_left": false,
             "app_metadata": { "role": "admin" }, "app_metadata_left": false,
             "logins": [login("email", "1"), login("github", "77")],

@@ -26,7 +26,7 @@ const EDDSA: i64 = -8;
 const RS256: i64 = -257;
 
 /// Bytes of a passkey's id at most (section 7.1).
-const ID_MAX: usize = 1023;
+pub const ID_MAX: usize = 1023;
 /// Bits of an RSA key. A longer one would only cost time.
 const RSA_BITS: RangeInclusive<usize> = 2048..=4096;
 /// 65537, the exponent of every device.
@@ -340,7 +340,7 @@ fn part(base64url: Option<&str>, name: &'static str) -> Result<Vec<u8>, Refused>
 }
 
 /// The ways to reach the device, a hint for later calls: what is no word of the standard's kind is left out.
-fn transports(said: &[String]) -> Vec<String> {
+pub fn transports(said: &[String]) -> Vec<String> {
     let word = |s: &&String| (2..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
     said.iter().filter(word).take(TRANSPORTS_MAX).cloned().collect()
 }

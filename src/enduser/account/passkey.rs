@@ -120,9 +120,8 @@ fn row(page: &mut Page, me: &Me, csrf: &str, passkey: &Passkey, site: Option<&Si
     let time = |key, at| s(lang, key).replace("{when}", &device::utc_minute(at));
     let mut known = vec![time(S::Added, passkey.created_at)];
     known.extend(passkey.last_used_at.map(|used| time(S::LastUsed, used)));
-    if site.is_some_and(|site| site.name != passkey.rp_id) {
-        known.push(p(lang, P::Elsewhere).replace("{name}", &passkey.rp_id));
-    }
+    let elsewhere = passkey.rp_id.as_ref().filter(|name| site.is_some_and(|site| site.name != **name));
+    known.extend(elsewhere.map(|name| p(lang, P::Elsewhere).replace("{name}", name)));
     page.open_row(&passkey.name, &known);
     if !me.recent() {
         page.end_known().end_row();

@@ -20,6 +20,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::routing::get;
 use axum::{Json, Router};
+use common::authenticator::{Passkey, Says, encode};
 use common::router::{pg_database, pg_role};
 use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
@@ -1670,6 +1671,18 @@ fn kind(name: &str) -> Uuid {
     format!("00000000-0000-4000-8000-{n:012}").parse().unwrap()
 }
 
+/// The table of passkeys of a source of today.
+const PASSKEYS_SQL: &str = r#"
+    CREATE TABLE auth.webauthn_credentials (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL REFERENCES auth.users, credential_id bytea NOT NULL UNIQUE, public_key bytea NOT NULL,
+        attestation_type text NOT NULL DEFAULT '', aaguid uuid, sign_count bigint NOT NULL DEFAULT 0,
+        transports jsonb NOT NULL DEFAULT '[]', backup_eligible boolean NOT NULL DEFAULT false,
+        backed_up boolean NOT NULL DEFAULT false, friendly_name text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+        last_used_at timestamptz);
+    GRANT SELECT ON auth.webauthn_credentials TO {owner};
+"#;
+
 /// Everybody was made on 1 January 2025, confirmed their address by a mail and has the old password, but for what the
 /// statements below say. The columns are those of a source of today.
 const KINDS_SQL: &str = r#"
@@ -1678,7 +1691,6 @@ const KINDS_SQL: &str = r#"
         ADD COLUMN is_sso_user boolean NOT NULL DEFAULT false;
     ALTER TABLE auth.identities ADD COLUMN provider_id text, ADD COLUMN created_at timestamptz,
         ADD COLUMN last_sign_in_at timestamptz;
-    CREATE TABLE auth.webauthn_credentials (user_id uuid REFERENCES auth.users);
     INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, confirmation_sent_at, created_at)
         SELECT k.id, k.name || '@example.com', o.encrypted_password, '2025-01-02 00:00+00', '2025-01-01 12:00+00',
                '2025-01-01 00:00+00'
@@ -1688,7 +1700,10 @@ const KINDS_SQL: &str = r#"
             banned_until = '2025-01-05', raw_user_meta_data = '{"plan": "pro"}',
             raw_app_meta_data = '{"provider": "github", "providers": ["github", "email"], "role": "editor"}'
       WHERE id = pg_temp.k('eve');
-    INSERT INTO auth.webauthn_credentials VALUES (pg_temp.k('eve'));
+    INSERT INTO auth.webauthn_credentials (user_id, credential_id, public_key)
+        SELECT pg_temp.k(n), n::bytea,
+               decode('a5010203262001215820' || repeat('61', 32) || '225820' || repeat('62', 32), 'hex')
+          FROM unnest(ARRAY['eve', 'sue']) n;
     INSERT INTO auth.identities (user_id, provider, provider_id, identity_data, created_at) VALUES
         (pg_temp.k('eve'), 'github', 'gh-1', '{"sub": "not this one"}', '2025-01-01 00:00+00'),
         (pg_temp.k('eve'), 'custom:acme', 'a-1', '{}', now()), (pg_temp.k('eve'), 'slack', 's-1', '{}', now()),
@@ -1741,7 +1756,7 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
     admin.close().await.ok();
     let kinds: Vec<String> = KINDS.iter().map(|name| format!("('{}'::uuid, '{name}')", kind(name))).collect();
     let kinds = format!("CREATE TABLE kinds AS SELECT * FROM (VALUES {}) k(id, name);", kinds.join(", "));
-    let source = seed_source_with(&format!("{kinds}{KINDS_SQL}")).await;
+    let source = seed_source_with(&format!("{kinds}{PASSKEYS_SQL}{KINDS_SQL}")).await;
 
     let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, true)).await;
     r.assert(StatusCode::CREATED, "");
@@ -1757,8 +1772,8 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
         "logins": { "github": 1, "google": 2 },
         "unsupported_providers": { "custom:acme": 1, "keycloak": 1, "slack": 1 },
         "unconfirmed": 2, "open_invitations": 1, "confirmed_without_proof": 2, "with_second_step": 1,
-        "second_step_left": 1, "factors_left": 0, "with_passkey": 1, "sso": 1, "anonymous": 1, "phones": 1,
-        "only_phone": 1, "phone_left": 0,
+        "second_step_left": 1, "factors_left": 0, "with_passkey": 1, "passkeys_left": 1, "sso": 1,
+        "anonymous": 1, "phones": 1, "only_phone": 1, "phone_left": 0,
         "user_metadata_long": 1, "user_metadata_left": 1,
         "app_metadata_left": 2, "closed_users": [kind("big"), kind("huge")],
     });
@@ -2022,6 +2037,119 @@ async fn second_steps_come_along_or_their_users_come_bare() {
     assert!(matches!(checked, Check::Right(_)), "{checked:?}");
     conn.rollback().await.unwrap();
     drop(conn);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// A passkey that somebody added at the source opens the app here, once the project has passkeys on for the name that
+/// it is bound to. The source's database does not say that name: the device does, and from then on it is no other.
+#[tokio::test]
+async fn a_passkey_of_the_source_opens_the_app_under_its_name() {
+    let w = World::start().await;
+    let (app, owner) = (&w.stack.app, &w.stack.owner.auth);
+    let source = seed_source_with(PASSKEYS_SQL).await;
+    let [ada, _, linus, ..] = source.users;
+    let says = Says::at("https://app.shop.test");
+    let there = |user: Uuid| {
+        let options = json!({
+            "challenge": encode(b"asked there"),
+            "rp": { "id": "shop.test" },
+            "user": { "id": encode(user.to_string().as_bytes()) },
+        });
+        Passkey::create(&options, &says).0
+    };
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let row = |id: u8, user: Uuid, passkey: &Passkey, key: &[u8]| {
+        format!(
+            "INSERT INTO auth.webauthn_credentials (id, user_id, credential_id, public_key, sign_count, transports, \
+                                                    backup_eligible, friendly_name, created_at, last_used_at) \
+             VALUES ('00000000-0000-4000-8000-0000000000{id:02}', '{user}', '\\x{}', '\\x{}', 7, \
+                     '[\"internal\"]', true, 'Phone', '2026-04-01 00:00+00', '2026-04-02 00:00+00');",
+            hex(&passkey.id),
+            hex(key)
+        )
+    };
+    // One that she uses, one with a key that nobody can read, and one of somebody who never confirmed his address.
+    let (mut phone, broken, his) = (there(ada), there(ada), there(linus));
+    phone.count = 7;
+    let rows = [
+        row(1, ada, &phone, &phone.public_key()),
+        row(2, ada, &broken, b"no key"),
+        row(3, linus, &his, &his.public_key()),
+    ];
+    at_source(&source, &rows.concat()).await;
+
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    let auth = &imp["report"]["auth"];
+    assert_eq!((&auth["with_passkey"], &auth["passkeys_left"]), (&json!(1), &json!(2)), "{auth:#}");
+    let told = entry(&imp["report"]["verification"]["checks"], "name", "users")["detail"].as_str().unwrap();
+    for text in ["1 come with passkeys", "for the name that they had at the source", "2 passkeys stay behind"] {
+        assert!(told.contains(text), "{text}: {told}");
+    }
+    let kept = async || {
+        let sql = "SELECT string_agg((to_jsonb(f) - ARRAY['user_id', 'project_id'])::text, ' ') \
+                     FROM auth_private.factors f WHERE kind = 'passkey'";
+        serde_json::from_str::<Value>(&w.stack.text(sql.to_owned()).await).unwrap()
+    };
+    // What nobody used is taken back, and written anew.
+    for _ in 0..2 {
+        assert_eq!(w.import_users(id, &source).await["inserted"], 6);
+        let passkey = kept().await;
+        for (name, value) in json!({
+            "id": "00000000-0000-4000-8000-000000000001", "name": "Phone", "set_by": "import", "rp_id": null,
+            "credential_id": format!("\\x{}", hex(&phone.id)), "sign_count": 7, "transports": ["internal"],
+            "holder_checked": false, "created_at": "2026-04-01T00:00:00+00:00",
+            "last_used_at": "2026-04-02T00:00:00+00:00",
+        })
+        .as_object()
+        .unwrap()
+        {
+            assert_eq!(&passkey[name], value, "{name}: {passkey:#}");
+        }
+    }
+
+    w.stack.on_the_web(w.project, &[("production", "app.shop.test", "active", None)]).await;
+    // How many passkeys stop as the project takes this name for them.
+    let bind = async |name: &str| {
+        let settings = json!({ "api_auth": { "passkeys": { "enabled": true, "rp_id": name } } });
+        let r = app.patch(&format!("/v1/projects/{}/auth", w.project), owner, settings).await;
+        r.assert(StatusCode::OK, "");
+        r.body["api_auth"]["passkeys"]["stopped"].clone()
+    };
+    let enter = async |phone: &mut Passkey, says: &Says| {
+        let path = |half: &str| format!("/auth/v1/passkeys/authentication/{half}");
+        let (status, asked) = w.api(Method::POST, &path("options"), &w.client_id, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        let credential = phone.sign(&asked["options"], says);
+        let answer = json!({ "challenge_id": asked["challenge_id"], "credential": credential });
+        w.api(Method::POST, &path("verify"), &w.client_id, answer).await
+    };
+    let refused = |(status, body): (StatusCode, Value), why: &str| {
+        let code = json!("webauthn_verification_failed");
+        assert_eq!((status, &body["code"]), (StatusCode::BAD_REQUEST, &code), "{why}: {body}");
+    };
+    // For another name it opens nothing, and it is still not known which one it is for.
+    assert_eq!(bind("app.shop.test").await, Value::Null);
+    refused(enter(&mut phone, &says).await, "for another name");
+    assert_eq!(kept().await["rp_id"], Value::Null);
+    assert_eq!(bind("shop.test").await, 0, "nobody knows of one that it was for the name before");
+    for count in [9, 10] {
+        let (status, session) = enter(&mut phone, &says).await;
+        assert_eq!((status, &session["user"]["id"]), (StatusCode::OK, &json!(ada)), "{session}");
+        // The device has looked at her. Whether it had when she added the passkey, the source does not say.
+        assert_eq!(claims(&session)["aal"], "aal1");
+        let passkey = kept().await;
+        assert_eq!((&passkey["rp_id"], &passkey["sign_count"]), (&json!("shop.test"), &json!(count)));
+    }
+    // Now it has a name, and is counted and refused like any other.
+    assert_eq!(bind("app.shop.test").await, 1);
+    refused(enter(&mut phone, &says.clone().name("app.shop.test")).await, "it is for the name before");
 
     drop_source(&source).await;
     w.cleanup().await;

@@ -24,29 +24,14 @@ pub const NAME: &str = "shop.test";
 impl Site {
     /// Shop gets a web service in each of its environments, with the domains above. Its default hostname is the answer.
     pub async fn on_the_web(&self) -> String {
-        let (app, service) = (&self.stack.app, Uuid::now_v7());
-        let add = "INSERT INTO services (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, 'web', 'web')";
-        let add = sqlx::query(add).bind(service).bind(self.a_id).bind(self.stack.owner.workspace_id);
-        add.execute(&app.owner_db).await.unwrap();
-        let run = "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, \
-                                                 public) \
-                   SELECT gen_random_uuid(), $1, id, project_id, 250, 268435456, true FROM environments \
-                    WHERE project_id = $2";
-        sqlx::query(run).bind(service).bind(self.a_id).execute(&app.owner_db).await.unwrap();
-        let name = "INSERT INTO domains (id, workspace_id, project_id, environment_id, service_id, hostname, status, \
-                                         redirect_to, verification_token) \
-                    SELECT gen_random_uuid(), e.workspace_id, e.project_id, e.id, $1, d.hostname, d.status, \
-                           d.target, 'x' \
-                      FROM environments e JOIN unnest($3::text[], $4::text[], $5::text[], $6::text[]) \
-                                               AS d (kind, hostname, status, target) ON d.kind = e.kind \
-                     WHERE e.project_id = $2";
-        let kinds = ["production", "production", "production", "production", "preview"];
-        let states = ["active", "active", "issuing", "active", "active"];
-        let targets = [None, None, None, Some(SHOP), None];
-        let name = sqlx::query(name).bind(service).bind(self.a_id).bind(kinds);
-        let name = name.bind([SHOP, WWW, WAITING, REDIRECTS, OF_PR_7]).bind(states).bind(targets);
-        assert_eq!(name.execute(&app.owner_db).await.unwrap().rows_affected(), 5);
-        app.state.enduser.forget_workspace(self.stack.owner.workspace_id);
+        let domains = [
+            ("production", SHOP, "active", None),
+            ("production", WWW, "active", None),
+            ("production", WAITING, "issuing", None),
+            ("production", REDIRECTS, "active", Some(SHOP)),
+            ("preview", OF_PR_7, "active", None),
+        ];
+        self.stack.on_the_web(self.a_id, &domains).await;
         format!("web-{}.{APPS_DOMAIN}", self.a)
     }
 

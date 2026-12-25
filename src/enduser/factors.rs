@@ -282,8 +282,9 @@ pub struct Factor {
 pub struct Passkey {
     pub id: Uuid,
     pub name: String,
-    /// The name of the site that it was added under.
-    pub rp_id: String,
+    /// The name of the site that it was added under. None for one that came with an import, until its device has said
+    /// it at a sign-in.
+    pub rp_id: Option<String>,
     /// The id that its device gave it, in hex.
     pub credential_id: String,
     pub transports: Vec<String>,
@@ -291,6 +292,13 @@ pub struct Passkey {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_used_at: Option<OffsetDateTime>,
+}
+
+impl Passkey {
+    /// Whether it may be one for `name`.
+    pub fn may_be_for(&self, name: &str) -> bool {
+        self.rp_id.as_deref().is_none_or(|own| own == name)
+    }
 }
 
 /// The session that asks.
@@ -502,7 +510,7 @@ const PASSKEY: &str = "jsonb_build_object( \
 pub(crate) fn count_passkeys_sql(own: &str, rp_id: &str) -> String {
     format!(
         "SELECT to_jsonb(count(*)) FROM auth_private.factors f \
-          WHERE {own} AND f.kind = 'passkey' AND f.rp_id = {rp_id}"
+          WHERE {own} AND f.kind = 'passkey' AND (f.rp_id = {rp_id} OR f.rp_id IS NULL)"
     )
 }
 
@@ -1751,7 +1759,7 @@ pub enum Unfit {
 
 /// `passkeys` are as many as one account or person may have for `rp_id`. Those of a name from before do not count.
 pub fn enough(passkeys: &[Passkey], rp_id: &str) -> bool {
-    passkeys.iter().filter(|passkey| passkey.rp_id == rp_id).count() >= MAX_PASSKEYS
+    passkeys.iter().filter(|passkey| passkey.may_be_for(rp_id)).count() >= MAX_PASSKEYS
 }
 
 /// Adds a passkey for `owner`, whose [`look`] this is and says of [`Answers::Question`] whether it was answered

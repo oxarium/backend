@@ -957,9 +957,10 @@ pub const MOVED: &str = "auth_0012_moved_sessions";
 /// project, and once on the pages of the workspace. It is called after the
 /// app or device that keeps it, so two may have the same name.
 ///
-/// `rp_id` is the name of the site that it was added under, and
-/// `holder_checked` says that the device had checked who holds it by then:
-/// only so is its check at a sign-in the second step.
+/// `rp_id` is the name of the site that it was added under (null for one that
+/// came with an import, until its device has said it), and `holder_checked`
+/// says that the device had checked who holds it by then: only so is its
+/// check at a sign-in the second step.
 pub const PASSKEYS_SQL: &str = r#"
 SET LOCAL ROLE oxarium_system;
 
@@ -976,10 +977,10 @@ ALTER TABLE auth_private.factors
 ALTER TABLE auth_private.factors DROP CONSTRAINT IF EXISTS factors_passkey_check;
 ALTER TABLE auth_private.factors ADD CONSTRAINT factors_passkey_check CHECK (
     kind <> 'passkey'
-    OR (num_nulls(credential_id, public_key, rp_id, sign_count, transports, backup_eligible, backed_up,
-                  holder_checked, verified_at) = 0
+    OR (num_nulls(credential_id, public_key, sign_count, transports, backup_eligible, backed_up, holder_checked,
+                  verified_at) = 0
         AND octet_length(credential_id) BETWEEN 1 AND 1023
-        AND char_length(rp_id) <= 253
+        AND coalesce(char_length(rp_id) <= 253, set_by = 'import')
         AND jsonb_typeof(transports) = 'array'));
 CREATE UNIQUE INDEX IF NOT EXISTS factors_credential_key
     ON auth_private.factors (credential_id, coalesce(project_id, '00000000-0000-0000-0000-000000000000'))

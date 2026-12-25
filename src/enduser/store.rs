@@ -699,10 +699,12 @@ static PASSKEY_SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH asked AS ({answered} ON CONFLICT DO NOTHING RETURNING id), \
               used AS (UPDATE auth_private.factors f \
-                          SET sign_count = $11::bigint, backed_up = $12::boolean, last_used_at = now() \
+                          SET sign_count = $11::bigint, backed_up = $12::boolean, last_used_at = now(), \
+                              rp_id = $10::text \
                          FROM asked \
                         WHERE f.id = $9::uuid AND f.user_id = $2::uuid AND f.kind = 'passkey' \
-                          AND f.project_id IS NOT DISTINCT FROM $7::uuid AND f.rp_id = $10::text \
+                          AND f.project_id IS NOT DISTINCT FROM $7::uuid \
+                          AND (f.rp_id = $10::text OR f.rp_id IS NULL) \
                           AND (f.sign_count < $11::bigint OR (f.sign_count = 0 AND $11::bigint = 0)) \
                        RETURNING f.id) \
          {insert}",

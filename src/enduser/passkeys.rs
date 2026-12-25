@@ -245,7 +245,7 @@ impl Challenge {
     /// What the browser's `create` takes: a passkey that the device finds by itself. A device that has one of `known`
     /// makes no other.
     pub fn to_add(&self, site: &Site, holder: &Holder<'_>, known: &[Passkey]) -> Value {
-        let known = known.iter().filter(|passkey| passkey.rp_id == site.name).filter_map(|passkey| {
+        let known = known.iter().filter(|passkey| passkey.may_be_for(&site.name)).filter_map(|passkey| {
             let id = HEXLOWER.decode(passkey.credential_id.as_bytes()).ok()?;
             Some(json!({ "type": "public-key", "id": BASE64URL_NOPAD.encode(&id), "transports": passkey.transports }))
         });
@@ -327,13 +327,14 @@ static OF_A_PERSON: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The account of the project `$3` with such a passkey. Also one whose person has withdrawn their consent: they give
-/// it again as they sign in to the app.
+/// it again as they sign in to the app. A passkey without a name came with an import: what its device has signed is
+/// for `$2`, so that is its name ([`store::enter`](super::store::enter) writes it down).
 static OF_AN_ACCOUNT: LazyLock<String> = LazyLock::new(|| {
     let unconfirmed = "c.email IS NOT NULL AND c.email_confirmed_at IS NULL";
     format!(
         "SELECT {held} FROM auth_private.factors f JOIN auth.users u ON u.id = f.user_id \
            JOIN auth.consents c ON c.user_id = f.user_id AND c.project_id = f.project_id \
-          WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND f.rp_id = $2 \
+          WHERE f.kind = 'passkey' AND f.credential_id = decode($1, 'hex') AND (f.rp_id = $2 OR f.rp_id IS NULL) \
             AND f.project_id = $3::uuid AND c.deleted_at IS NULL AND {PERSON_STATUS} <> 'deleted'",
         held = Held::select(&user_json_in("$3::uuid"), ACCOUNT_ID, unconfirmed),
     )
@@ -455,17 +456,22 @@ mod tests {
         let site = Site::pages("https://kopi.auth.example.com").unwrap();
         let question = Question { site: &site, purpose: Purpose::Add, whom: b"a session" };
         let asked = question.ask(&Macs::new([7; 32], Uuid::nil()), OffsetDateTime::now_utc()).unwrap();
-        let known = |rp_id: &str| Passkey {
+        let known = |credential_id: &str, rp_id: Option<&str>| Passkey {
             id: Uuid::nil(),
             name: String::new(),
-            rp_id: rp_id.to_owned(),
-            credential_id: "00ff".to_owned(),
+            rp_id: rp_id.map(str::to_owned),
+            credential_id: credential_id.to_owned(),
             transports: vec!["usb".to_owned()],
             created_at: OffsetDateTime::UNIX_EPOCH,
             last_used_at: None,
         };
         let holder = Holder { id: Uuid::nil(), name: "ana@example.com", shown: "Ana", at: "Kopi" };
-        let options = asked.to_add(&site, &holder, &[known("kopi.auth.example.com"), known("auth.example.com")]);
+        let here = [
+            known("00ff", Some("kopi.auth.example.com")),
+            known("01ff", Some("auth.example.com")),
+            known("02ff", None),
+        ];
+        let options = asked.to_add(&site, &holder, &here);
         assert_eq!(
             options,
             json!({
@@ -482,7 +488,10 @@ mod tests {
                     { "type": "public-key", "alg": -8 },
                     { "type": "public-key", "alg": -257 },
                 ],
-                "excludeCredentials": [{ "type": "public-key", "id": "AP8", "transports": ["usb"] }],
+                "excludeCredentials": [
+                    { "type": "public-key", "id": "AP8", "transports": ["usb"] },
+                    { "type": "public-key", "id": "Av8", "transports": ["usb"] },
+                ],
                 "authenticatorSelection": {
                     "residentKey": "required",
                     "requireResidentKey": true,

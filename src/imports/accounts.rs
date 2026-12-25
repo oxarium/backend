@@ -206,6 +206,7 @@ pub(super) const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended('im
 /// - An account that comes without its `app_metadata` is closed, and so is one with a ban that the project kept for the
 ///   address.
 /// - A code that an authenticator showed before now passes no more: it may have been used at the source.
+/// - A passkey comes without the name that it is bound to ([`super::passkeys`]).
 fn write_sql() -> String {
     let date = |sql: &str| {
         format!(
@@ -216,6 +217,7 @@ fn write_sql() -> String {
     let made = format!("coalesce({}, uuid_extract_timestamp(n.holder) - interval '1 second')", date("n.created_at"));
     let seen = date("n.last_sign_in_at");
     let factor_made = format!("coalesce({}, {made})", date("f.created_at"));
+    let passkey_made = format!("coalesce({}, {made})", date("p.created_at"));
     format!(
         "WITH looked AS MATERIALIZED ( \
            SELECT n.*, {looked} \
@@ -224,7 +226,7 @@ fn write_sql() -> String {
                     phone_confirmed_at timestamptz, anonymous boolean, invited_at timestamptz, \
                     created_at timestamptz, updated_at timestamptz, last_sign_in_at timestamptz, \
                     banned_until timestamptz, closed boolean, user_metadata jsonb, app_metadata jsonb, hash text, \
-                    logins jsonb, factors jsonb, kept text)), \
+                    logins jsonb, factors jsonb, passkeys jsonb, kept text)), \
          new AS MATERIALIZED (SELECT * FROM looked WHERE NOT there AND NOT taken), \
          holders AS (INSERT INTO auth.users (id, email, email_verified, created_at, last_seen_at) \
                      SELECT n.holder, NULL, false, {made}, {seen} FROM new n), \
@@ -273,7 +275,22 @@ fn write_sql() -> String {
                        FROM steps s), \
          codes AS (INSERT INTO auth_private.recovery_codes (factor_id, hash) \
                    SELECT s.id, c.hash FROM steps s CROSS JOIN LATERAL jsonb_array_elements_text(s.codes) c(hash) \
-                   ON CONFLICT DO NOTHING) \
+                   ON CONFLICT DO NOTHING), \
+         passkeys AS (INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, set_by, created_at, \
+                                                        updated_at, verified_at, last_used_at, credential_id, \
+                                                        public_key, sign_count, transports, aaguid, \
+                                                        backup_eligible, backed_up, holder_checked) \
+                      SELECT CASE WHEN o.there THEN p.other_id ELSE p.id END, n.holder, $1::uuid, 'passkey', p.name, \
+                             '{BY}', {passkey_made}, {passkey_made}, {passkey_made}, {passkey_used}, \
+                             decode(p.credential_id, 'hex'), decode(p.public_key, 'hex'), p.sign_count, \
+                             p.transports, p.aaguid, p.backup_eligible, p.backed_up, false \
+                        FROM new n CROSS JOIN LATERAL jsonb_to_recordset(n.passkeys) \
+                             AS p(id uuid, other_id uuid, name text, credential_id text, public_key text, \
+                                  aaguid uuid, sign_count bigint, transports jsonb, backup_eligible boolean, \
+                                  backed_up boolean, created_at timestamptz, last_used_at timestamptz) \
+                       CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM auth_private.factors x \
+                                                           WHERE x.id = p.id) AS there) o \
+                      ON CONFLICT DO NOTHING) \
          SELECT {FOUND} FROM looked n",
         looked = there_and_taken(),
         confirmed_at = date("n.email_confirmed_at"),
@@ -284,6 +301,7 @@ fn write_sql() -> String {
         login_used = date("l.last_sign_in_at"),
         factor_changed = date("f.updated_at"),
         challenged = date("f.challenged_at"),
+        passkey_used = date("p.last_used_at"),
     )
 }
 
