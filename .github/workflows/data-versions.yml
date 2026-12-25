@@ -26,8 +26,8 @@ jobs:
     timeout-minutes: 75
     env:
       BEFORE: ${{ inputs.before }}
-      ROUNDS: ${{ inputs.rounds || '2' }}
-      ONLY: one page embed rpc_value insert_one
+      ROUNDS: ${{ inputs.rounds || '6' }}
+      ONLY: one embed
     services:
       postgres:
         image: postgres:18
