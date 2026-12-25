@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 /// Entries kept per list (tables, failures, policies, variables …).
 pub const LIST_MAX: usize = 1_000;
@@ -147,23 +148,160 @@ pub struct Failed {
     pub error: String,
 }
 
+/// The source's users, counted ([`super::users`]). Providers have the names of the source.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AuthReport {
     pub users: u64,
+    /// Who comes.
     pub importable: u64,
     pub with_password: u64,
+    /// Users with a login of each provider, whether it comes or not.
     pub providers: BTreeMap<String, u64>,
+    /// Logins that come, and those that do not because the provider is not one of ours.
+    pub logins: BTreeMap<String, u64>,
     pub unsupported_providers: BTreeMap<String, u64>,
     pub skipped: BTreeMap<String, u64>,
     pub unsupported_hash: u64,
-    /// Imported without password and identity: nothing at the source
-    /// proved the address (docs/auth-parity.md section 7).
-    #[serde(default)]
+    /// Who does not come, without those whom the source had deleted: the rows that name them belong to nobody here.
+    pub not_imported: u64,
+    /// Who has an account in the project already: it stays as it is.
+    pub existing: u64,
+    /// Whose address or number an account of somebody else in the project has: they do not come.
+    pub address_taken: u64,
+    /// Some of these addresses, for who may read the project's users, until the import ends.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub taken_addresses: Vec<String>,
+    /// Logins that belong to an account of the project already, and stay there.
+    pub login_taken: u64,
+    /// The Workspace DB did not answer: what the project has already is not in this report.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_compared: bool,
+    /// Come without password and login: who confirmed nothing at the source, whose second step stays behind, and who
+    /// signed in there with a SAML provider.
     pub unconfirmed: u64,
-    /// Imported without password and identity: a second step guards the
-    /// account at the source, and that does not come along.
-    #[serde(default)]
     pub with_second_step: u64,
+    pub sso: u64,
+    /// The source dates their address without a proof: password and login come, and end when somebody proves it here.
+    pub confirmed_without_proof: u64,
+    pub with_passkey: u64,
+    pub anonymous: u64,
+    pub open_invitations: u64,
+    /// Who comes with a phone number, who has nothing but that, and whose number is not one.
+    pub phones: u64,
+    pub only_phone: u64,
+    pub phone_left: u64,
+    /// Without their `user_metadata` (over 256 KiB), and with more of it than a user may write here (16 KiB).
+    pub user_metadata_left: u64,
+    pub user_metadata_long: u64,
+    /// Without their `app_metadata` (over 1 KiB): closed, because something may be missing now that kept them out.
+    pub app_metadata_left: u64,
+    /// Some of these accounts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed_users: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub providers_to_set_up: Vec<ProviderToSetUp>,
+}
+
+/// A provider of the source's users that the workspace has not switched on.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderToSetUp {
+    pub provider: String,
+    /// The callback to add at the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<String>,
+}
+
+/// `a 3, b 1`.
+fn listed<'a>(counts: impl IntoIterator<Item = (&'a String, &'a u64)>) -> String {
+    counts.into_iter().map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ")
+}
+
+impl AuthReport {
+    /// What does not come, or comes with less, one sentence each: the check `users` before the cutover, and nobody
+    /// hears it only afterwards.
+    pub fn told(&self) -> Vec<String> {
+        let mut told = Vec::new();
+        let reasons = listed(self.skipped.iter().filter(|(why, _)| *why != "deleted"));
+        if !reasons.is_empty() {
+            told.push(format!("skipped: {reasons}"));
+        }
+        let mut say = |n: u64, text: &str| {
+            if n > 0 {
+                told.push(format!("{n} {text}"));
+            }
+        };
+        say(
+            self.not_imported,
+            "do not come: rows of the project that name them belong to nobody afterwards (auth.uid())",
+        );
+        say(
+            self.address_taken,
+            "of these because an account of the project has their address or number already: delete that account \
+             before the cutover, which looks again, and they come",
+        );
+        say(self.existing, "have an account in the project already, which stays as it is");
+        say(self.login_taken, "logins belong to another account of the project and stay there");
+        say(self.unsupported_hash, "come without their password: its hash is not bcrypt or Argon2id of a usual cost");
+        say(
+            self.with_second_step,
+            "have a second step, which does not come along: they come without password and login, and sign in with a \
+             mailed code or set a password by mail",
+        );
+        say(self.with_passkey, "have passkeys, which are bound to the source's domain and do not come along");
+        say(
+            self.unconfirmed,
+            "never confirmed their address or number: they come without password and login, and a mailed code opens \
+             the account",
+        );
+        say(self.sso, "signed in with a SAML provider of the source: they come without password and login");
+        say(
+            self.confirmed_without_proof,
+            "have a confirmed address and no mail or provider that proved it: they keep password and logins until \
+             somebody proves the address here",
+        );
+        say(self.open_invitations, "are invited and have not answered: the link in their mail opens nothing here");
+        say(self.anonymous, "are anonymous: their rows keep an owner, and nothing opens the account");
+        say(self.only_phone, "have only a phone number, which opens nothing here");
+        say(self.phone_left, "come without their phone number, which is not one of 6 to 15 digits");
+        say(self.user_metadata_left, "come without their user_metadata, which is over 256 KiB");
+        say(
+            self.user_metadata_long,
+            "have more than 16 KiB of user_metadata: it comes whole, and can only get smaller",
+        );
+        if !self.unsupported_providers.is_empty() {
+            told.push(format!("logins that do not come: {}", listed(&self.unsupported_providers)));
+        }
+        if !self.providers_to_set_up.is_empty() {
+            let names: Vec<&str> = self.providers_to_set_up.iter().map(|p| p.provider.as_str()).collect();
+            told.push(format!(
+                "to switch on before the cutover, with the client id that the source has: {}",
+                names.join(", ")
+            ));
+        }
+        if self.not_compared {
+            told.push("the project's own users could not be looked at: import again when sign-in is ready".to_owned());
+        }
+        told
+    }
+
+    /// What it means that accounts come without their `app_metadata`, and the ways out.
+    pub fn closed(&self) -> Option<String> {
+        if self.app_metadata_left == 0 {
+            return None;
+        }
+        let ids: Vec<String> = self.closed_users.iter().map(Uuid::to_string).collect();
+        let more = self.app_metadata_left.saturating_sub(ids.len() as u64);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        Some(format!(
+            "{} have more than 1 KiB of app_metadata. A policy may ask for something that has to be missing there, so \
+             without it an account could do more than before: they come closed, and nobody signs in to them. Make it \
+             smaller at the source before the cutover, or open each account afterwards with updateUserById, a new \
+             app_metadata and ban_duration 'none': {}{more}",
+            self.app_metadata_left,
+            ids.join(", "),
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -224,4 +362,40 @@ pub struct CutoverReport {
     pub entitlements: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Nothing is dropped without a word before the cutover: a count that is added later has to have its sentence too.
+    #[test]
+    fn whatever_comes_with_less_is_told() {
+        let clean = AuthReport::default();
+        assert!(clean.told().is_empty() && clean.closed().is_none());
+        let whole = ["users", "importable", "with_password", "providers", "logins", "phones"];
+        let fields = serde_json::to_value(&clean).unwrap();
+        let mut told = 0;
+        for (name, value) in fields.as_object().unwrap().iter().filter(|(name, _)| !whole.contains(&name.as_str())) {
+            let one = if value.is_object() { json!({ "some": 1 }) } else { json!(1) };
+            let report: AuthReport = serde_json::from_value(json!({ name: one })).unwrap();
+            assert!(!report.told().is_empty() || report.closed().is_some(), "{name} has no sentence");
+            told += 1;
+        }
+        assert!(told >= 19, "{told}");
+        let deleted: AuthReport = serde_json::from_value(json!({ "skipped": { "deleted": 3 } })).unwrap();
+        assert!(deleted.told().is_empty(), "who was deleted there is missed by nobody");
+        assert_eq!(AuthReport { not_compared: true, ..clean }.told().len(), 1);
+    }
+
+    #[test]
+    fn closed_accounts_are_named_up_to_the_limit() {
+        let ids: Vec<Uuid> = (0..20).map(Uuid::from_u128).collect();
+        let report = AuthReport { app_metadata_left: 21, closed_users: ids, ..AuthReport::default() };
+        let told = report.closed().unwrap();
+        assert!(told.contains("00000000-0000-0000-0000-000000000013 and 1 more"), "{told}");
+        assert!(told.contains("updateUserById") && told.contains("ban_duration 'none'"), "{told}");
+    }
 }

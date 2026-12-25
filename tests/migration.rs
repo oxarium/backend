@@ -19,7 +19,7 @@ use axum::http::HeaderMap;
 use axum::routing::get;
 use axum::{Json, Router};
 use common::router::{pg_database, pg_role};
-use common::stack::{HOST, Stack};
+use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
@@ -459,7 +459,76 @@ impl World {
     async fn ws_scalar(&self, sql: &str) -> i64 {
         self.stack.scalar(sql).await
     }
+
+    /// One request to the project's API with `key`, as an app sends it.
+    async fn api(&self, method: Method, path: &str, key: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", api_host(&self.client_id))
+            .header("apikey", key)
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .header("x-supabase-api-version", "2024-01-01")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(PeerAddr("203.0.113.8:4000".parse().unwrap()));
+        let router = oxarium_backend::enduser::runtime::router(self.stack.app.state.clone());
+        let response = router.oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// A password sign-in at the project's API: the user, or the error's code.
+    async fn api_signin(&self, email: &str, password: &str) -> Result<Value, String> {
+        let body = json!({ "email": email, "password": password });
+        let path = "/auth/v1/token?grant_type=password";
+        let (status, body) = self.api(Method::POST, path, &self.client_id, body).await;
+        if status == StatusCode::OK { Ok(body["user"].clone()) } else { Err(body["code"].to_string()) }
+    }
+
+    /// A sign-in at the project's API with a mailed code: the user.
+    async fn api_code(&self, email: &str) -> Value {
+        let (status, body) = self.api(Method::POST, "/auth/v1/otp", &self.client_id, json!({ "email": email })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mails = self.stack.app.state.mailer.captured();
+        let mail = mails.iter().rev().find(|mail| mail.to == email).expect("a mail");
+        let is_code = |line: &&str| line.len() == 6 && line.bytes().all(|b| b.is_ascii_digit());
+        let code = mail.text.lines().map(str::trim).find(is_code).expect("a code");
+        let verify = json!({ "email": email, "token": code, "type": "email" });
+        let (status, body) = self.api(Method::POST, "/auth/v1/verify", &self.client_id, verify).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["user"].clone()
+    }
+
+    /// The users' step of a cutover alone, as the job of the import `id` runs it.
+    async fn import_users(&self, id: Uuid, source: &Source) -> Value {
+        let state = &self.stack.app.state;
+        let row = oxarium_backend::repo::imports::get(&state.db, id).await.unwrap().unwrap();
+        let from = oxarium_backend::imports::source::Source::parse(&source.url, None).unwrap();
+        let mut src = oxarium_backend::imports::source::connect(state, &from).await.unwrap();
+        oxarium_backend::imports::accounts::import(state, &row, &mut src, &|| Ok(())).await.unwrap()
+    }
+
+    /// The account that the user `id` of the source became, with its holder's rows.
+    async fn account(&self, id: Uuid) -> Value {
+        let sql = format!(
+            "SELECT coalesce((SELECT to_jsonb(c) - ARRAY['user_id', 'project_id', 'scopes'] || jsonb_build_object( \
+                       'holder_address', u.email, \
+                       'password', (SELECT p.set_by FROM auth_private.project_passwords p WHERE p.user_id = u.id), \
+                       'logins', (SELECT coalesce(jsonb_agg(i.provider || ' ' || i.subject ORDER BY i.provider), '[]') \
+                                    FROM auth.identities i WHERE i.user_id = u.id AND i.project_id = c.project_id)) \
+                      FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+                     WHERE c.project_id = '{}' AND c.subject = '{id}'), 'null'::jsonb)::text",
+            self.project
+        );
+        serde_json::from_str(&self.stack.text(sql).await).unwrap()
+    }
 }
+
+/// How many accounts of the import there are.
+const IMPORTED: &str = "SELECT count(*) FROM auth.consents WHERE made_by = 'import'";
 
 fn request(source: &Source, request_cutover: bool) -> Value {
     json!({
@@ -561,17 +630,20 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert!(db["failed"].as_array().unwrap().is_empty(), "{:#}", db["failed"]);
     let auth = &report["auth"];
     assert_eq!(auth["users"], 6, "{auth:#}");
-    assert_eq!(auth["importable"], 5);
-    assert_eq!(auth["with_password"], 1, "ada's; rosa's stays behind with her second step: {auth:#}");
+    assert_eq!(auth["importable"], 6, "also who has no address");
+    assert_eq!(auth["with_password"], 2, "ada's and old's; rosa's stays behind with her second step: {auth:#}");
     assert_eq!(auth["with_second_step"], 1, "{auth:#}");
     assert_eq!(auth["unsupported_hash"], 0);
-    assert_eq!(auth["unconfirmed"], 2, "linus (no date) and old (a date, no mail): {auth:#}");
-    assert_eq!(auth["skipped"], json!({ "no_email": 1 }));
-    assert_eq!(auth["unsupported_providers"], json!({ "github": 1 }));
-    assert_eq!(auth["providers"]["google"], 3);
+    assert_eq!(auth["unconfirmed"], 1, "linus: {auth:#}");
+    assert_eq!(auth["confirmed_without_proof"], 1, "old, with a date and no mail: {auth:#}");
+    assert_eq!((&auth["skipped"], &auth["not_imported"]), (&json!({}), &json!(0)));
+    assert_eq!(auth["unsupported_providers"], json!({}));
+    assert_eq!((&auth["providers"]["google"], &auth["logins"]), (&json!(3), &json!({ "google": 2 })));
+    let google = "https://kopi.auth.example.test/signin/google/callback";
+    assert_eq!(auth["providers_to_set_up"], json!([{ "provider": "google", "callback": google }]));
     let told = entry(&report["verification"]["checks"], "name", "users");
     assert_eq!(told["status"], "warning");
-    assert!(told["detail"].as_str().unwrap().contains("1 with a second step"), "{told}");
+    assert!(told["detail"].as_str().unwrap().contains("1 have a second step"), "{told}");
     let vercel = &report["vercel"];
     assert_eq!(entry(&vercel["variables"], "key", "API_KEY")["status"], json!(["preview", "staged"]), "{vercel:#}");
     assert_eq!(entry(&vercel["variables"], "key", "PREVIEW_ONLY")["status"], json!(["preview"]));
@@ -637,10 +709,10 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
             .await
             .unwrap();
         assert_eq!(domains, 0);
-        assert_eq!(w.ws_scalar(&format!("SELECT count(*) FROM auth.users WHERE id = '{}'", source.users[0])).await, 0);
+        assert_eq!(w.ws_scalar(IMPORTED).await, 0);
     };
     untouched(&w).await;
-    assert_eq!(w.password_signin("ada@example.com", OLD_PASSWORD).await, StatusCode::UNAUTHORIZED, "no such user yet");
+    assert!(w.api_signin("ada@example.com", OLD_PASSWORD).await.is_err(), "no such user yet");
 
     // Cutover refused without an approval: asking again while one is
     // pending is refused, rejecting puts the import back to ready, and
@@ -681,7 +753,7 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert_eq!(imp["state"], "completed", "{imp:#}");
     let cut = &imp["report"]["cutover"];
     assert_eq!(cut["database"]["rows"], 6, "{cut:#}");
-    assert_eq!(cut["users"]["inserted"], 5, "{cut:#}");
+    assert_eq!((&cut["users"]["inserted"], &cut["users"]["with_password"]), (&json!(6), &json!(2)), "{cut:#}");
     assert_eq!(cut["variables"]["written"], json!(["API_KEY"]));
     assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]));
     let prod_ref = w.db_ref_of(w.prod).await.unwrap();
@@ -697,42 +769,40 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert_eq!(redirect.as_deref(), Some("app.example.com"));
     let vars = app.get(&format!("/v1/environments/{}/variables", w.prod), owner).await;
     assert!(vars.text.contains("API_KEY"), "{}", vars.text);
-    // Users: the old bcrypt password signs in, then is upgraded to Argon2id.
-    assert_eq!(w.ws_scalar(&format!("SELECT count(*) FROM auth.users WHERE id = '{}'", source.users[0])).await, 1);
-    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth.users WHERE email = 'linus@example.com'").await, 1);
-    assert_eq!(
-        w.ws_scalar("SELECT count(*) FROM auth.identities WHERE provider = 'google' AND subject = 'google-sub-42'")
-            .await,
-        1
-    );
-    // A date of confirmation alone proves nothing: neither password nor identity came.
-    let old = source.users[4];
-    let bare = format!(
-        "SELECT (SELECT count(*) FROM auth_private.passwords WHERE user_id = '{old}') \
-              + (SELECT count(*) FROM auth.identities WHERE user_id = '{old}') \
-              + (SELECT count(*) FROM auth.users WHERE id = '{old}' AND email_verified)"
-    );
-    assert_eq!(w.ws_scalar(&bare).await, 0);
-    // Nor does what a second step guarded at the source: the address is proven, a mailed code lets rosa in.
-    let rosa = source.users[5];
-    let guarded = format!(
-        "SELECT (SELECT count(*) FROM auth_private.passwords WHERE user_id = '{rosa}') \
-              + (SELECT count(*) FROM auth.identities WHERE user_id = '{rosa}')"
-    );
-    assert_eq!(w.ws_scalar(&guarded).await, 0);
-    let proven =
-        format!("SELECT count(*) FROM auth.users WHERE id = '{rosa}' AND email_verified AND status = 'active'");
-    assert_eq!(w.ws_scalar(&proven).await, 1);
-    assert_eq!(w.password_signin("rosa@example.com", OLD_PASSWORD).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(w.password_signin("ada@example.com", "wrong password").await, StatusCode::UNAUTHORIZED);
-    assert_eq!(w.password_signin("ada@example.com", OLD_PASSWORD).await, StatusCode::SEE_OTHER);
-    let upgraded = w
-        .ws_scalar(&format!(
-            "SELECT count(*) FROM auth_private.passwords WHERE user_id = '{}' AND hash LIKE '$argon2id$%'",
-            source.users[0]
-        ))
-        .await;
-    assert_eq!(upgraded, 1);
+    // Users are accounts of the project: no person was made, and the source's word opens nothing else.
+    let [ada, grace, linus, nameless, old, rosa] = source.users;
+    let persons = "SELECT count(*) FROM auth.users WHERE email IS NOT NULL OR email_verified";
+    let theirs = "SELECT (SELECT count(*) FROM auth_private.passwords) \
+                       + (SELECT count(*) FROM auth.identities WHERE project_id IS NULL)";
+    assert_eq!((w.ws_scalar(persons).await, w.ws_scalar(theirs).await), (0, 0));
+    let came = |account: &Value| {
+        let proven = (account["email_confirmed_at"].is_string(), account["confirmed_by"].clone());
+        (account["email"].clone(), proven, account["password"].clone(), account["logins"].clone())
+    };
+    let proven = (true, json!("source"));
+    let (yes, none) = (json!("import"), Value::Null);
+    let accounts = [
+        (ada, "ada@example.com", proven.clone(), yes.clone(), json!([])),
+        (grace, "grace@example.com", proven.clone(), none.clone(), json!(["google google-sub-42"])),
+        (linus, "linus@example.com", (false, none.clone()), none.clone(), json!([])),
+        // A date of confirmation alone proves nothing: everything comes, and nobody vouches for the address.
+        (old, "old@example.com", (true, none.clone()), yes.clone(), json!(["google google-sub-55"])),
+        // What a second step guarded at the source does not come: a mailed code lets rosa in.
+        (rosa, "rosa@example.com", proven, none.clone(), json!([])),
+    ];
+    for (id, email, proven, password, logins) in accounts {
+        assert_eq!(came(&w.account(id).await), (json!(email), proven, password, logins), "{email}");
+    }
+    assert_eq!(came(&w.account(nameless).await), (none.clone(), (false, none.clone()), none, json!([])));
+    // The old bcrypt password signs in at the project's API and is upgraded to Argon2id. On the sign-in pages, which
+    // open every project of the workspace, it does not.
+    assert_eq!(w.password_signin("ada@example.com", OLD_PASSWORD).await, StatusCode::UNAUTHORIZED);
+    assert!(w.api_signin("rosa@example.com", OLD_PASSWORD).await.is_err());
+    assert!(w.api_signin("ada@example.com", "wrong password").await.is_err());
+    let user = w.api_signin("ada@example.com", OLD_PASSWORD).await.unwrap();
+    assert_eq!((&user["id"], &user["user_metadata"]["full_name"]), (&json!(ada), &json!("Ada Lovelace")));
+    let upgraded = "SELECT count(*) FROM auth_private.project_passwords WHERE hash LIKE '$argon2id$%'";
+    assert_eq!(w.ws_scalar(upgraded).await, 1);
     // Secrets erased once the import ended.
     let (sealed, staged): (bool, i64) = sqlx::query_as(
         "SELECT source_sealed IS NOT NULL, (SELECT count(*) FROM import_variables WHERE import_id = $1) FROM imports WHERE id = $1",
@@ -1004,7 +1074,7 @@ async fn a_lost_lease_is_taken_over_and_three_stops_are_interrupted() {
     assert!(db.get("committing").is_none(), "{db:#}");
     assert!(db["failed"].as_array().unwrap().is_empty(), "nothing restored twice: {:#}", db["failed"]);
     assert_eq!(entry(&db["tables"], "name", "notes")["rows_written"], 3);
-    assert_eq!(imp["report"]["auth"]["importable"], 5);
+    assert_eq!(imp["report"]["auth"]["importable"], 6);
     assert_eq!(imp["report"]["verification"]["passed"], true);
     assert_eq!(w.rows(&preview_ref, "SELECT count(*) FROM public.notes").await, 3);
     assert_ne!(imp["approval_id"].as_str().unwrap(), approval, "a new approval was filed");
@@ -1169,7 +1239,7 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     let imp = w.import(id).await;
     assert_eq!(imp["state"], "ready", "{imp:#}");
     let auth = &imp["report"]["auth"];
-    assert_eq!((&auth["with_password"], &auth["with_second_step"]), (&json!(2), &json!(0)), "{auth:#}");
+    assert_eq!((&auth["with_password"], &auth["with_second_step"]), (&json!(3), &json!(0)), "{auth:#}");
 
     // The staged production value is damaged: the variables step fails.
     let original: Vec<u8> = sqlx::query_scalar("SELECT value_sealed FROM import_variables WHERE import_id = $1")
@@ -1195,13 +1265,11 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert_eq!(imp["error"]["code"], "internal");
     let cut = &imp["report"]["cutover"];
     assert_eq!(cut["database"]["rows"], 6, "{cut:#}");
-    assert_eq!(cut["users"]["inserted"], 5, "{cut:#}");
+    assert_eq!(cut["users"]["inserted"], 6, "{cut:#}");
     assert!(cut.get("variables").is_none() && cut.get("domains").is_none(), "{cut:#}");
     let prod_ref = w.db_ref_of(w.prod).await.unwrap();
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
-    let users = "SELECT count(*) FROM auth.users WHERE email IN \
-                 ('ada@example.com', 'grace@example.com', 'linus@example.com', 'old@example.com', 'rosa@example.com')";
-    assert_eq!(w.ws_scalar(users).await, 5);
+    assert_eq!(w.ws_scalar(IMPORTED).await, 6);
     let hook = w.text("SELECT body FROM webhook_events WHERE type = 'migration.failed' LIMIT 1").await.unwrap();
     assert!(hook.contains("\"stage\":\"cutover\""), "{hook}");
 
@@ -1213,7 +1281,7 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     let imp = w.import(id).await;
     assert_eq!(imp["state"], "ready", "{imp:#}");
     assert_eq!(imp["error"]["code"], "interrupted");
-    assert_eq!(imp["report"]["cutover"]["users"]["inserted"], 5);
+    assert_eq!(imp["report"]["cutover"]["users"]["inserted"], 6);
 
     // An earlier attempt already put one domain on production.
     let service: Uuid = imp["report"]["vercel"]["service"]["id"].as_str().unwrap().parse().unwrap();
@@ -1241,12 +1309,12 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert_eq!(imp["state"], "completed", "{imp:#}");
     assert_eq!(imp["error"], Value::Null);
     let cut = &imp["report"]["cutover"];
-    assert_eq!(cut["users"]["inserted"], 5, "the users step was not run again: {cut:#}");
+    assert_eq!(cut["users"]["inserted"], 6, "the users step was not run again: {cut:#}");
     assert_eq!(cut["variables"]["written"], json!(["API_KEY"]));
     assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]), "{cut:#}");
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.notes").await, 3);
-    assert_eq!(w.ws_scalar(users).await, 5);
+    assert_eq!(w.ws_scalar(IMPORTED).await, 6);
     let domains = format!("SELECT count(*) FROM domains WHERE environment_id = '{}'", w.prod);
     assert_eq!(w.i64(&domains).await, 2);
     let vars = app.get(&format!("/v1/environments/{}/variables", w.prod), owner).await;
@@ -1260,6 +1328,371 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     .await
     .unwrap();
     assert_eq!((sealed, staged), (false, 0));
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// The source goes on between two runs of a cutover, and the second one writes what holds then: an account that nobody
+/// used here comes anew, also where an address went to another user, and goes when its user is gone there. One that
+/// somebody used or changed here, or that something hangs on, stays as it is.
+#[tokio::test]
+async fn a_second_run_writes_what_the_source_says_now() {
+    let w = World::start().await;
+    let source = seed_source_with("DROP TABLE auth.mfa_factors;").await;
+    let [ada, grace, linus, nameless, old, rosa] = source.users;
+    let app = &w.stack.app;
+    let r =
+        app.post(&format!("/v1/projects/{}/imports", w.project), &w.stack.owner.auth, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    // A staged value that does not open stops the cutover after the users; the same statement repairs it.
+    let damage = format!(
+        "UPDATE import_variables SET value_sealed = set_byte(value_sealed, octet_length(value_sealed) - 1, \
+                                         get_byte(value_sealed, octet_length(value_sealed) - 1) # 255) \
+          WHERE import_id = '{id}'"
+    );
+    w.exec(&damage).await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["report"]["cutover"]["users"]["inserted"], 6, "{imp:#}");
+    let holder = async |id: Uuid| {
+        let sql = format!("SELECT user_id::text FROM auth.consents WHERE subject = '{id}'");
+        w.stack.text(sql).await
+    };
+    let (first, stays) = (holder(ada).await, [holder(grace).await, holder(linus).await, holder(old).await]);
+
+    // Here: old signs in, somebody gives grace a role, and linus has a line in his history.
+    w.api_signin("old@example.com", OLD_PASSWORD).await.unwrap();
+    let mut admin = w.stack.admin().await;
+    let here = format!(
+        "UPDATE auth.consents SET app_metadata = '{{\"role\": \"vip\"}}', updated_at = now() \
+          WHERE subject = '{grace}'; \
+         INSERT INTO auth_private.account_events (id, project_id, user_id, kind) \
+         SELECT uuidv7(), project_id, user_id, 'unbanned' FROM auth.consents WHERE subject = '{linus}'"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(here)).execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
+    // There: ada takes a new password and another address, the nameless one takes hers, rosa leaves.
+    let new_password = "a new password at the source";
+    let hash = bcrypt::hash(new_password, 4).unwrap();
+    let there = format!(
+        "UPDATE auth.users SET encrypted_password = '{hash}'; \
+         UPDATE auth.users SET email = 'ada.l@example.com' WHERE id = '{ada}'; \
+         UPDATE auth.users SET email = 'ada@example.com', email_confirmed_at = now(), \
+                               confirmation_sent_at = now() - interval '1 minute' WHERE id = '{nameless}'; \
+         DELETE FROM auth.identities WHERE user_id = '{rosa}'; DELETE FROM auth.users WHERE id = '{rosa}'"
+    );
+    let mut src = PgConnection::connect(&common::router::PgTarget::from_env().url_for(&source.name)).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(there)).execute(&mut src).await.unwrap();
+    src.close().await.ok();
+
+    w.exec(&format!("UPDATE imports SET report = report #- '{{cutover,users}}' WHERE id = '{id}'")).await;
+    w.exec(&damage).await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    let users = &imp["report"]["cutover"]["users"];
+    assert_eq!((&users["inserted"], &users["existing"], &users["users"]), (&json!(2), &json!(3), &json!(5)), "{users}");
+    assert_eq!(w.ws_scalar(IMPORTED).await, 5);
+    assert_eq!(w.account(rosa).await, Value::Null, "she is gone at the source");
+    assert_ne!(holder(ada).await, first, "written anew");
+    assert_eq!([holder(grace).await, holder(linus).await, holder(old).await], stays);
+    assert_eq!(w.account(grace).await["app_metadata"], json!({ "role": "vip" }));
+    assert_eq!(w.ws_scalar(WITHOUT_ACCOUNT).await, 0);
+    let signed_in = async |email: &str, password: &str| w.api_signin(email, password).await.map(|u| u["id"].clone());
+    assert_eq!(signed_in("ada.l@example.com", new_password).await, Ok(json!(ada)));
+    assert_eq!(signed_in("ada@example.com", new_password).await, Ok(json!(nameless)));
+    assert_eq!(signed_in("old@example.com", OLD_PASSWORD).await, Ok(json!(old)), "used here: as it was");
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// Users of the workspace whom no account names.
+const WITHOUT_ACCOUNT: &str =
+    "SELECT count(*) FROM auth.users u WHERE NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id)";
+
+/// Two runs at the same time (a worker that lost its lease does not know it yet) leave every user once, in batches too,
+/// and nobody without an account. A run after them takes everything back and writes it again.
+#[tokio::test]
+async fn two_runs_at_once_leave_every_user_once() {
+    let w = World::start().await;
+    let source = seed_source_with(
+        "INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at) \
+         SELECT gen_random_uuid(), 'user' || n || '@example.com', repeat('x', 60), now() \
+           FROM generate_series(1, 1200) n;",
+    )
+    .await;
+    let r = w
+        .stack
+        .app
+        .post(&format!("/v1/projects/{}/imports", w.project), &w.stack.owner.auth, request(&source, false))
+        .await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    let (one, other) = tokio::join!(w.import_users(id, &source), w.import_users(id, &source));
+    for done in [one, other] {
+        assert_eq!((&done["users"], &done["not_imported"]), (&json!(1206), &json!(0)), "{done}");
+    }
+    assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (1206, 0));
+    let again = w.import_users(id, &source).await;
+    assert_eq!((&again["inserted"], &again["existing"]), (&json!(1206), &json!(0)), "{again}");
+    assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (1206, 0));
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// People of the workspace whose address the source has too: the account that comes waits for them. Their own password
+/// does not open it. A mailed code does, and joins it: it keeps its id. What the source proved stays with it; without a
+/// proof its password and its logins end then.
+#[tokio::test]
+async fn an_imported_account_waits_for_the_person_of_its_address() {
+    let w = World::start().await;
+    let (app, owner, ws) = (&w.stack.app, &w.stack.owner.auth, w.stack.owner.workspace_id);
+    let own_password = "their own password here";
+    let (blog, _) = app.create_project(owner, ws, "blog").await;
+    let people = [w.stack.account(blog, "ada@example.com").await, w.stack.account(blog, "old@example.com").await];
+    let hash = app.state.passwords.hash(own_password.to_owned()).await.unwrap();
+    let mut admin = w.stack.admin().await;
+    sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) SELECT unnest($1::uuid[]), $2")
+        .bind(people.to_vec())
+        .bind(hash)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.ok();
+    let source = seed_source().await;
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    assert_eq!(w.import_users(id, &source).await["inserted"], 6, "a person of the workspace is no user of the project");
+
+    let [ada, _, _, _, old, _] = source.users;
+    for (user, email) in [(ada, "ada@example.com"), (old, "old@example.com")] {
+        assert!(w.api_signin(email, own_password).await.is_err(), "{email}: the person's password");
+        assert_eq!(w.api_signin(email, OLD_PASSWORD).await.unwrap()["id"], json!(user), "{email}");
+        assert_eq!(w.account(user).await["holder_address"], Value::Null, "{email}: still apart");
+        assert_eq!(w.api_code(email).await["id"], json!(user), "{email}");
+        let joined = w.account(user).await;
+        assert_eq!((&joined["holder_address"], &joined["logins"]), (&json!(email), &json!([])), "{joined:#}");
+    }
+    assert_eq!(w.api_signin("ada@example.com", OLD_PASSWORD).await.unwrap()["id"], json!(ada));
+    assert!(w.api_signin("old@example.com", OLD_PASSWORD).await.is_err(), "whoever chose it proved nothing");
+    // A later run leaves them alone.
+    let again = w.import_users(id, &source).await;
+    assert_eq!((&again["inserted"], &again["existing"]), (&json!(4), &json!(2)), "{again}");
+    assert_eq!(w.account(ada).await["holder_address"], "ada@example.com");
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// The users that [`KINDS_SQL`] adds to a source, by their address.
+const KINDS: [&str; 18] = [
+    "eve", "tom", "far", "nora", "anon", "big", "huge", "long", "pics", "sam", "sue", "taken", "gil", "kept", "ivy",
+    "kim", "gone", "bad",
+];
+
+fn kind(name: &str) -> Uuid {
+    let n = KINDS.iter().position(|kind| *kind == name).unwrap();
+    format!("00000000-0000-4000-8000-{n:012}").parse().unwrap()
+}
+
+/// Everybody was made on 1 January 2025, confirmed their address by a mail and has the old password, but for what the
+/// statements below say. The columns are those of a source of today.
+const KINDS_SQL: &str = r#"
+    ALTER TABLE auth.users ADD COLUMN phone text, ADD COLUMN phone_confirmed_at timestamptz,
+        ADD COLUMN last_sign_in_at timestamptz, ADD COLUMN updated_at timestamptz, ADD COLUMN raw_app_meta_data jsonb,
+        ADD COLUMN is_sso_user boolean NOT NULL DEFAULT false;
+    ALTER TABLE auth.identities ADD COLUMN provider_id text, ADD COLUMN created_at timestamptz,
+        ADD COLUMN last_sign_in_at timestamptz;
+    CREATE TABLE auth.webauthn_credentials (user_id uuid REFERENCES auth.users);
+    INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, confirmation_sent_at, created_at)
+        SELECT k.id, k.name || '@example.com', o.encrypted_password, '2025-01-02 00:00+00', '2025-01-01 12:00+00',
+               '2025-01-01 00:00+00'
+          FROM kinds k CROSS JOIN (SELECT encrypted_password FROM auth.users WHERE email = 'old@example.com') o;
+    CREATE FUNCTION pg_temp.k(text) RETURNS uuid LANGUAGE sql AS 'SELECT id FROM kinds WHERE name = $1';
+    UPDATE auth.users SET last_sign_in_at = '2025-02-03 00:00+00', updated_at = '2025-02-04 00:00+00',
+            banned_until = '2025-01-05', raw_user_meta_data = '{"plan": "pro"}',
+            raw_app_meta_data = '{"provider": "github", "providers": ["github", "email"], "role": "editor"}'
+      WHERE id = pg_temp.k('eve');
+    INSERT INTO auth.webauthn_credentials VALUES (pg_temp.k('eve'));
+    INSERT INTO auth.identities (user_id, provider, provider_id, identity_data, created_at) VALUES
+        (pg_temp.k('eve'), 'github', 'gh-1', '{"sub": "not this one"}', '2025-01-01 00:00+00'),
+        (pg_temp.k('eve'), 'custom:acme', 'a-1', '{}', now()), (pg_temp.k('eve'), 'slack', 's-1', '{}', now()),
+        (pg_temp.k('gil'), 'github', 'gh-9', '{}', now()),
+        (pg_temp.k('kim'), 'keycloak', 'k-1', '{"email": "kim@example.com", "email_verified": true}', now()),
+        (pg_temp.k('sue'), 'sso:0f1e', 'u-1', '{"email": "sue@example.com", "email_verified": true}', now());
+    UPDATE auth.users SET banned_until = now() + interval '1 day' WHERE id = pg_temp.k('tom');
+    UPDATE auth.users SET banned_until = '9999-12-31' WHERE id = pg_temp.k('far');
+    UPDATE auth.users SET email = NULL, email_confirmed_at = NULL, phone = '4915112345678',
+            phone_confirmed_at = '2025-01-02' WHERE id = pg_temp.k('nora');
+    UPDATE auth.users SET email = NULL, email_confirmed_at = NULL, encrypted_password = NULL, is_anonymous = true
+      WHERE id = pg_temp.k('anon');
+    UPDATE auth.users SET raw_app_meta_data = jsonb_build_object('banned', true, 'x', repeat('x', 1500))
+      WHERE id = pg_temp.k('big');
+    UPDATE auth.users SET raw_app_meta_data = jsonb_build_object('x', repeat('x', 5000)) WHERE id = pg_temp.k('huge');
+    UPDATE auth.users SET raw_user_meta_data = jsonb_build_object('x', repeat('x', 20000)) WHERE id = pg_temp.k('long');
+    UPDATE auth.users SET raw_user_meta_data = jsonb_build_object('x', repeat('x', 300000))
+      WHERE id = pg_temp.k('pics');
+    UPDATE auth.users SET is_sso_user = true, email = 'Eve@example.com' WHERE id = pg_temp.k('sam');
+    UPDATE auth.users SET is_sso_user = true WHERE id = pg_temp.k('sue');
+    UPDATE auth.users SET email_confirmed_at = NULL, confirmation_sent_at = NULL, invited_at = created_at
+      WHERE id = pg_temp.k('ivy');
+    UPDATE auth.users SET confirmation_sent_at = NULL WHERE id = pg_temp.k('kim');
+    UPDATE auth.users SET deleted_at = now() WHERE id = pg_temp.k('gone');
+    UPDATE auth.users SET email = 'no address' WHERE id = pg_temp.k('bad');
+    DROP TABLE kinds;
+    GRANT SELECT ON ALL TABLES IN SCHEMA auth TO {owner};
+"#;
+
+/// Every kind of user that a source can have: what comes with them, what stays behind and is said before the cutover,
+/// and who does not come.
+#[tokio::test]
+async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
+    let w = World::start().await;
+    let (app, owner, ws) = (&w.stack.app, &w.stack.owner.auth, w.stack.owner.workspace_id);
+    // The project has an account already, with an address and a login that the source has too, and it once banned
+    // somebody who left.
+    let there = w.stack.account(w.project, "taken@example.com").await;
+    let key = oxarium_backend::enduser::flow::runtime_key(&app.state).await.unwrap();
+    let kept = oxarium_backend::enduser::flow::Macs::new(key, ws).kept_ban(Some(w.project), "kept@example.com");
+    let mut admin = w.stack.admin().await;
+    let already = format!(
+        "INSERT INTO auth.identities (user_id, provider, subject, project_id) \
+         VALUES ('{there}', 'github', 'gh-9', '{project}'); \
+         INSERT INTO auth_private.kept_bans (project_id, address_hash, banned_until) \
+         VALUES ('{project}', decode('{kept}', 'hex'), now() + interval '1 day')",
+        project = w.project
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(already)).execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
+    let kinds: Vec<String> = KINDS.iter().map(|name| format!("('{}'::uuid, '{name}')", kind(name))).collect();
+    let kinds = format!("CREATE TABLE kinds AS SELECT * FROM (VALUES {}) k(id, name);", kinds.join(", "));
+    let source = seed_source_with(&format!("{kinds}{KINDS_SQL}")).await;
+
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, true)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    let (auth, verification) = (&imp["report"]["auth"], &imp["report"]["verification"]);
+    let counts = json!({
+        "users": 24, "importable": 20, "with_password": 13, "unsupported_hash": 0, "not_imported": 3, "existing": 0,
+        "skipped": { "deleted": 1, "duplicate_email": 1, "invalid_email": 1 },
+        "address_taken": 1, "taken_addresses": ["taken@example.com"], "login_taken": 1,
+        "logins": { "github": 1, "google": 2 },
+        "unsupported_providers": { "custom:acme": 1, "keycloak": 1, "slack": 1 },
+        "unconfirmed": 2, "open_invitations": 1, "confirmed_without_proof": 2, "with_second_step": 1, "with_passkey": 1,
+        "sso": 1, "anonymous": 1, "phones": 1, "only_phone": 1, "phone_left": 0,
+        "user_metadata_long": 1, "user_metadata_left": 1,
+        "app_metadata_left": 2, "closed_users": [kind("big"), kind("huge")],
+    });
+    for (name, count) in counts.as_object().unwrap() {
+        assert_eq!(&auth[name], count, "{name}: {auth:#}");
+    }
+    let set_up: Vec<&Value> = auth["providers_to_set_up"].as_array().unwrap().iter().map(|p| &p["provider"]).collect();
+    assert_eq!(set_up, ["github", "google"]);
+    let told = entry(&verification["checks"], "name", "users")["detail"].as_str().unwrap();
+    for text in ["3 do not come", "Taken already: taken@example.com.", "custom:acme 1", "2 have a confirmed address"] {
+        assert!(told.contains(text), "{text}: {told}");
+    }
+    // Who may not read the project's users does not read their addresses here.
+    let (_, token) = app.create_token(owner, ws, &["projects:read"], None).await;
+    let r = app.get(&format!("/v1/imports/{id}"), &token).await;
+    r.assert(StatusCode::OK, "");
+    assert!(!r.text.contains("taken@example.com") && r.body["report"]["auth"]["address_taken"] == 1, "{}", r.text);
+    // Accounts that come closed: a person decides, nobody else.
+    let closed = entry(&verification["checks"], "name", "app_metadata");
+    assert!(closed["detail"].as_str().unwrap().contains(&kind("huge").to_string()), "{closed}");
+    assert_eq!((&closed["status"], &verification["passed"]), (&json!("failed"), &json!(false)));
+    assert_eq!((&imp["state"], &imp["approval_id"]), (&json!("ready"), &Value::Null));
+
+    let approval = w.approve_cutover(id).await;
+    let approval = app.get(&format!("/v1/approvals/{approval}"), owner).await;
+    assert!(approval.text.contains("import 20 users (3 do not come, 2 come closed"), "{}", approval.text);
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    let users = json!({
+        "users": 20, "inserted": 20, "existing": 0, "with_password": 13, "not_imported": 3, "address_taken": 1,
+        "login_taken": 1, "app_metadata_left": 2,
+    });
+    assert_eq!(imp["report"]["cutover"]["users"], users);
+    let stored = w.text(&format!("SELECT row_to_json(i)::text FROM imports i WHERE id = '{id}'")).await.unwrap();
+    assert!(!stored.contains("taken@example.com"), "the address went when the import ended");
+
+    // With everything: the source's id and dates, the metadata without what is ours to say, the login by its id there.
+    let eve = w.account(kind("eve")).await;
+    for (name, value) in json!({
+        "email": "eve@example.com", "confirmed_by": "source", "made_by": "import", "holder_address": null,
+        "password": "import", "logins": ["github gh-1"], "banned_until": null, "is_anonymous": false,
+        "user_metadata": { "plan": "pro" }, "app_metadata": { "role": "editor" },
+    })
+    .as_object()
+    .unwrap()
+    {
+        assert_eq!(&eve[name], value, "{name}: {eve:#}");
+    }
+    let user = w.api_signin("eve@example.com", OLD_PASSWORD).await.unwrap();
+    assert_eq!((&user["id"], &user["created_at"]), (&json!(kind("eve")), &json!("2025-01-01T00:00:00Z")));
+    assert_eq!((&user["user_metadata"]["plan"], &user["app_metadata"]["role"]), (&json!("pro"), &json!("editor")));
+    // A ban comes with its time, and one that the project kept for the address joins it.
+    let banned = Err("\"user_banned\"".to_owned());
+    for name in ["tom", "far", "kept", "big", "huge"] {
+        assert_eq!(w.api_signin(&format!("{name}@example.com"), OLD_PASSWORD).await, banned, "{name}");
+    }
+    let until = async |name: &str| w.account(kind(name)).await["banned_until"].clone();
+    assert_eq!((until("far").await, until("huge").await), (json!("infinity"), json!("infinity")));
+    assert!(until("tom").await != json!("infinity") && until("kept").await != json!("infinity"));
+    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.kept_bans").await, 0);
+    // The way out for one that came closed.
+    let r = app.post_empty(&format!("/v1/environments/{}/auth/secret-key/rotate", w.prod), owner).await;
+    let secret = r.body["secret_key"].as_str().unwrap().to_owned();
+    let path = |name: &str| format!("/auth/v1/admin/users/{}", kind(name));
+    let open = json!({ "app_metadata": { "banned": false }, "ban_duration": "none" });
+    let (status, body) = w.api(Method::PUT, &path("big"), &secret, open).await;
+    assert_eq!(status, StatusCode::OK, "{body:#}");
+    let user = w.api_signin("big@example.com", OLD_PASSWORD).await.unwrap();
+    assert_eq!(user["app_metadata"]["banned"], json!(false));
+    // Who has only a number, or nothing, owns their rows still.
+    let (_, nora) = w.api(Method::GET, &path("nora"), &secret, Value::Null).await;
+    assert_eq!((&nora["phone"], &nora["is_anonymous"]), (&json!("4915112345678"), &json!(false)), "{nora:#}");
+    assert_eq!(nora.get("last_sign_in_at"), None, "she never came");
+    assert_eq!(w.account(kind("anon")).await["is_anonymous"], true);
+    // What was too long, or not ours to take.
+    let long = w.account(kind("long")).await;
+    assert_eq!(long["user_metadata"]["x"].as_str().unwrap().len(), 20_000);
+    assert_eq!(w.account(kind("pics")).await["user_metadata"], json!({}));
+    let gil = w.account(kind("gil")).await;
+    assert_eq!((&gil["logins"], &gil["password"]), (&json!([]), &json!("import")));
+    let kim = w.account(kind("kim")).await;
+    assert_eq!((&kim["confirmed_by"], &kim["password"]), (&Value::Null, &json!("import")), "a provider nobody knows");
+    for name in ["sue", "ivy"] {
+        let bare = w.account(kind(name)).await;
+        assert_eq!((&bare["logins"], &bare["password"]), (&json!([]), &Value::Null), "{name}: {bare:#}");
+        assert_eq!((&bare["confirmed_by"], &bare["invited_at"]), (&Value::Null, &Value::Null), "{name}");
+    }
+    for name in ["sam", "taken", "gone", "bad"] {
+        assert_eq!(w.account(kind(name)).await, Value::Null, "{name}");
+    }
+    let same = format!(
+        "SELECT count(*) FROM auth.consents c JOIN auth.identities i USING (user_id, project_id) \
+          WHERE c.user_id = '{there}' AND c.email = 'taken@example.com' AND i.subject = 'gh-9' AND c.made_by IS NULL"
+    );
+    assert_eq!(w.ws_scalar(&same).await, 1, "the project's own account is as it was");
+    // A bare account that nobody opened within a week is no sign-up that ran out: rows name its id.
+    let mut conn = oxarium_backend::enduser::connect(&app.state, ws).await.unwrap();
+    oxarium_backend::enduser::store::purge_expired(&mut conn).await.unwrap();
+    drop(conn);
+    assert_ne!(w.account(kind("ivy")).await, Value::Null);
 
     drop_source(&source).await;
     w.cleanup().await;

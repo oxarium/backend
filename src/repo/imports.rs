@@ -243,12 +243,15 @@ pub async fn requeue(db: impl PgExecutor<'_>, id: Uuid, state: &str) -> Result<(
         .map(|_| ())
 }
 
-/// Erases every secret the import holds.
+/// Erases every secret the import holds, and the addresses of the project's users in its report.
 pub async fn erase_secrets(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE imports SET source_key_id = NULL, source_sealed = NULL WHERE id = $1")
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE imports SET source_key_id = NULL, source_sealed = NULL, report = report #- '{auth,taken_addresses}' \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("DELETE FROM import_variables WHERE import_id = $1").bind(id).execute(&mut *conn).await?;
     Ok(())
 }

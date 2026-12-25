@@ -16,8 +16,7 @@ use super::catalog::{self, Catalog};
 use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, Verification};
 use super::restore::{self, Restorer};
 use super::source::{self, Sealed, Source, SourceConn};
-use super::users::{self, Reader};
-use super::{JobError, MAX_ATTEMPTS};
+use super::{JobError, MAX_ATTEMPTS, accounts};
 use crate::crypto::{Aad, new_opaque_token};
 use crate::domain::Extension;
 use crate::effects::Effects;
@@ -193,7 +192,7 @@ async fn import(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), 
                 save(state, row, lease, &report).await?;
             }
             if report.auth.is_none() {
-                report.auth = Some(Reader::new(&mut src).await?.count(&mut src).await?);
+                report.auth = Some(accounts::survey(state, row, &mut src).await?);
                 save(state, row, lease, &report).await?;
             }
             catalog::finish(&mut src).await;
@@ -399,21 +398,16 @@ pub fn verify(report: &Report) -> Verification {
         });
     }
     if let Some(auth) = &report.auth {
-        let skipped: u64 = auth.skipped.values().sum();
-        let mut detail = format!("{} users, {} with a password", auth.importable, auth.with_password);
-        if auth.with_second_step > 0 {
-            detail.push_str(&format!(
-                "; {} with a second step at the source, which does not come along: they come without their password \
-                 and sign in with a mailed code or set a new one by mail",
-                auth.with_second_step
-            ));
-        }
-        let complete = auth.unsupported_providers.is_empty() && auth.unsupported_hash == 0;
-        checks.push(if skipped == 0 && complete && auth.with_second_step == 0 {
+        let told = auth.told();
+        let detail = format!("{} of {} users, {} with a password", auth.importable, auth.users, auth.with_password);
+        checks.push(if told.is_empty() {
             check("users", "passed", detail)
         } else {
-            check("users", "warning", format!("{detail}; {skipped} skipped, see the report"))
+            check("users", "warning", format!("{detail}. {}.", told.join(". ")))
         });
+        if let Some(closed) = auth.closed() {
+            checks.push(check("app_metadata", "failed", closed));
+        }
     }
     if let Some(b) = &report.biome {
         let skipped: u64 = b.users.skipped.values().sum();
@@ -515,7 +509,7 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
             save(state, row, lease, &report).await?;
         }
         if cut.users.is_none() {
-            cut.users = Some(import_users(state, row, lease, &mut src).await?);
+            cut.users = Some(accounts::import(state, row, &mut src, &|| lease.check()).await?);
             report.cutover = Some(cut.clone());
             save(state, row, lease, &report).await?;
         }
@@ -558,42 +552,6 @@ async fn ensure_database(
         .ok_or_else(|| JobError::internal("the production database was not created"))?;
     effects.commit(state, tx).await?;
     Ok(db.id)
-}
-
-async fn import_users(
-    state: &AppState,
-    row: &ImportRow,
-    lease: &Lease,
-    src: &mut SourceConn,
-) -> Result<Value, JobError> {
-    let mut reader = Reader::new(src).await?;
-    let mut ws = None;
-    let (mut inserted, mut passwords) = (0u64, 0u64);
-    while let Some(batch) = reader.next(src).await? {
-        lease.check()?;
-        if batch.is_empty() {
-            continue;
-        }
-        let conn = match &mut ws {
-            Some(conn) => conn,
-            None => {
-                let conn = crate::enduser::connect(state, row.workspace_id).await.map_err(|_| {
-                    JobError::new(
-                        "auth_disabled",
-                        "End-user sign-in is not enabled for the workspace (no Workspace DB).",
-                    )
-                })?;
-                ws.insert(conn)
-            }
-        };
-        let (n, p) = users::insert(conn, &batch).await.map_err(|e| {
-            tracing::warn!(error = ?e, import = %row.id, "importing users failed");
-            JobError::new("internal", "Writing users to the Workspace DB failed.")
-        })?;
-        inserted += n;
-        passwords += p;
-    }
-    Ok(users::cutover_summary(&reader.report, inserted, passwords))
 }
 
 async fn write_variables(

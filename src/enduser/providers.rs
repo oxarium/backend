@@ -110,6 +110,11 @@ pub fn gotrue_name(key: &str) -> Cow<'_, str> {
     GOTRUE_NAMES.iter().find(|(k, _)| *k == key).map_or(Cow::Borrowed(key), |(_, names)| Cow::Borrowed(names[0]))
 }
 
+/// Every name GoTrue has for a preset.
+pub fn gotrue_presets() -> impl Iterator<Item = &'static str> {
+    GOTRUE_NAMES.iter().flat_map(|(_, names)| names.iter().copied())
+}
+
 /// Our key of a name an app sends; `None` for a name we do not know.
 pub fn from_gotrue(name: &str) -> Option<String> {
     if let Some(slug) = name.strip_prefix("custom:") {

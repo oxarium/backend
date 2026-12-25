@@ -20,7 +20,7 @@ use crate::imports::vercel::{self, Fetched, Target};
 use crate::imports::{JobError, job};
 use crate::models::Approval;
 use crate::outbound::{self, FetchError};
-use crate::policy::Action;
+use crate::policy::{Access, Action};
 use crate::principal::Caller;
 use crate::repo::{self, audit::Resource, environments::EnvironmentRef, imports::ImportRow};
 use crate::service::AuditCtx;
@@ -94,7 +94,9 @@ pub struct Import {
     pub expires_at: Option<OffsetDateTime>,
 }
 
-fn view(row: ImportRow) -> Import {
+/// `users`: the reader may read the project's users.
+fn view(mut row: ImportRow, users: bool) -> Import {
+    show_taken(&mut row.report, users);
     let expires_at = match row.state.as_str() {
         "ready" | "awaiting_approval" => row.ready_at.map(|t| t + time::Duration::days(EXPIRES_DAYS)),
         _ => None,
@@ -118,6 +120,26 @@ fn view(row: ImportRow) -> Import {
         updated_at: row.updated_at,
         finished_at: row.finished_at,
         expires_at,
+    }
+}
+
+/// The addresses for which users of the source do not come belong to users of the project: who may read those gets
+/// them, in the check `users` too, and nobody else.
+fn show_taken(report: &mut Value, users: bool) {
+    let Some(auth) = report.get_mut("auth").and_then(Value::as_object_mut) else { return };
+    let Some(Value::Array(taken)) = auth.get("taken_addresses").cloned() else { return };
+    if !users {
+        auth.remove("taken_addresses");
+        return;
+    }
+    let all = auth.get("address_taken").and_then(Value::as_u64).unwrap_or(0);
+    let names: Vec<&str> = taken.iter().filter_map(Value::as_str).collect();
+    let more = all.saturating_sub(names.len() as u64);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    let checks = report.pointer_mut("/verification/checks").and_then(Value::as_array_mut);
+    for check in checks.into_iter().flatten().filter(|check| check["name"] == "users") {
+        let detail = format!("{} Taken already: {}{more}.", check["detail"].as_str().unwrap_or(""), names.join(", "));
+        check["detail"] = Value::String(detail);
     }
 }
 
@@ -306,7 +328,7 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
         started_audit(&mut tx, &audit, &row, None).await?;
         failed_effects(&mut tx, &AuditCtx::system(), &row, prod_id, err, "migration.import_failed").await?;
         tx.commit().await?;
-        return Ok(view(row));
+        return Ok(view(row, false));
     }
 
     crate::service::previews::ensure_room(&mut tx, state, project.id).await?;
@@ -374,7 +396,7 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
     started_audit(&mut tx, &audit, &row, Some(&env_ref)).await?;
     effects.commit(state, tx).await?;
     state.imports.kick();
-    Ok(view(row))
+    Ok(view(row, false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -617,11 +639,15 @@ async fn web_service(
     Ok(json!({ "status": "created", "id": id, "root": root, "config": stored, "left_out": left_out }))
 }
 
-async fn import_access(state: &AppState, caller: &Caller, id: Uuid, action: Action) -> AppResult<ImportRow> {
+async fn import_access(state: &AppState, caller: &Caller, id: Uuid, action: Action) -> AppResult<(ImportRow, Access)> {
     let row = repo::imports::get(&state.db, id).await?.ok_or_else(AppError::not_found)?;
     let (_, access) = project_access(state, caller, row.project_id).await?;
     access.require_in_project(action, row.project_id)?;
-    Ok(row)
+    Ok((row, access))
+}
+
+fn reads_users(access: &Access, project_id: Uuid) -> bool {
+    access.require_in_project(Action::EndUserRead, project_id).is_ok()
 }
 
 pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid, page: PageRequest) -> AppResult<Page<Import>> {
@@ -629,11 +655,15 @@ pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid, page: Pag
     access.require_in_project(Action::ImportRead, project.id)?;
     let rows = repo::imports::list(&state.db, project.id, page.before, page.fetch_limit()).await?;
     let page = Page::from_rows(rows, page, |r| r.id);
-    Ok(Page { data: page.data.into_iter().map(view).collect(), next_cursor: page.next_cursor })
+    let users = reads_users(&access, project.id);
+    let data = page.data.into_iter().map(|row| view(row, users)).collect();
+    Ok(Page { data, next_cursor: page.next_cursor })
 }
 
 pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Import> {
-    Ok(view(import_access(state, caller, id, Action::ImportRead).await?))
+    let (row, access) = import_access(state, caller, id, Action::ImportRead).await?;
+    let users = reads_users(&access, row.project_id);
+    Ok(view(row, users))
 }
 
 /// Ends an open import that is not writing production; the preview stays.
@@ -661,7 +691,7 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Im
     }
     end(&mut tx, &audit, &row, "canceled", "migration.canceled", json!({})).await?;
     tx.commit().await?;
-    Ok(view(repo::imports::get(&state.db, id).await?.ok_or_else(AppError::not_found)?))
+    Ok(view(repo::imports::get(&state.db, id).await?.ok_or_else(AppError::not_found)?, false))
 }
 
 async fn end(
@@ -695,7 +725,11 @@ fn cutover_detail(report: &Report) -> String {
         parts.push(format!("restore {} tables ({rows} rows) into production", db.tables.len()));
     }
     if let Some(auth) = &report.auth {
-        parts.push(format!("import {} users", auth.importable));
+        let less =
+            [(auth.not_imported, "do not come"), (auth.app_metadata_left, "come closed (app_metadata over 1 KiB)")];
+        let less: Vec<String> = less.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+        let less = if less.is_empty() { String::new() } else { format!(" ({})", less.join(", ")) };
+        parts.push(format!("import {} users{less}", auth.importable));
     }
     if let Some(b) = &report.biome {
         parts.push(format!(
@@ -713,7 +747,7 @@ fn cutover_detail(report: &Report) -> String {
 
 /// `POST /v1/imports/{id}/cutover`: always `202 Approval`.
 pub async fn cutover(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Approval> {
-    let row = import_access(state, caller, id, Action::ImportWrite).await?;
+    let (row, _) = import_access(state, caller, id, Action::ImportWrite).await?;
     if row.state != "ready" {
         return Err(not_ready());
     }
