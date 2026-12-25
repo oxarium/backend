@@ -21,9 +21,7 @@
 //! that), and a name stands in no query text, where another session could read it. A function that drops all of
 //! them ends the connection, because B no longer finds its own.
 
-use bytes::Bytes;
-
-use crate::wire::{self, Message, Out, ServerError, WireError, frontend};
+use crate::wire::{self, Out, ServerError, WireError, frontend};
 
 /// Every variable of a request, for this transaction only.
 pub const SETTINGS_SQL: &str = "SELECT set_config('role', $1, true), set_config('request.jwt.claims', $2, true), \
@@ -181,8 +179,8 @@ pub fn write<'p>(
 pub enum Step {
     /// Nothing to do (a completion, a parameter status, a notice).
     Nothing,
-    /// A row of the planned statement (a `DataRow` body).
-    Row(Bytes),
+    /// The message is a row of the planned statement.
+    Row,
     /// The planned statement completed with this tag; its rows are all there. Not yet safe to
     /// answer: see [`Step::Answered`].
     Completed(String),
@@ -320,19 +318,20 @@ impl<'a> Exchange<'a> {
         Ok(Step::Nothing)
     }
 
-    pub fn on(&mut self, m: &Message) -> Result<Step, Broken> {
+    /// A message: its tag and its body.
+    pub fn on(&mut self, tag: u8, body: &[u8]) -> Result<Step, Broken> {
         let protocol = |what| Err(Broken::Protocol(WireError(what)));
-        match m.tag {
+        match tag {
             // A parameter status, a notice: anywhere.
             b'S' | b'N' => return Ok(Step::Nothing),
             b'A' => {
-                let channel = wire::notification_channel(&m.body).map_err(Broken::Protocol)?;
+                let channel = wire::notification_channel(body).map_err(Broken::Protocol)?;
                 return Ok(if channel == b"pgrst" { Step::SchemaChanged } else { Step::Nothing });
             }
-            b'E' => return self.failed(wire::server_error(&m.body).map_err(Broken::Protocol)?),
+            b'E' => return self.failed(wire::server_error(body).map_err(Broken::Protocol)?),
             _ => {}
         }
-        match (self.stage, m.tag) {
+        match (self.stage, tag) {
             (Stage::A(_), b'1') => {
                 self.parsed += 1;
                 Ok(Step::Nothing)
@@ -347,18 +346,18 @@ impl<'a> Exchange<'a> {
             }
             // The settings statement's one row.
             (Stage::A(0), b'D') => Ok(Step::Nothing),
-            (Stage::A(1), b'D') => Ok(Step::Row(m.body.clone())),
+            (Stage::A(1), b'D') => Ok(Step::Row),
             (Stage::A(0), b'C') => {
                 self.stage = Stage::A(1);
                 Ok(Step::Nothing)
             }
             (Stage::A(1), b'C') => {
                 self.stage = Stage::A(2);
-                let tag = m.body.strip_suffix(b"\0").unwrap_or(&m.body);
+                let tag = body.strip_suffix(b"\0").unwrap_or(body);
                 Ok(Step::Completed(String::from_utf8_lossy(tag).into_owned()))
             }
             (Stage::A(2) | Stage::AFailed, b'Z') => {
-                let status = wire::ready_status(&m.body).map_err(Broken::Protocol)?;
+                let status = wire::ready_status(body).map_err(Broken::Protocol)?;
                 self.stage = Stage::B;
                 match self.error.take() {
                     Some(e) if status == b'I' => Ok(Step::Answered(Err(e))),
@@ -369,7 +368,7 @@ impl<'a> Exchange<'a> {
             // Each of its statements is bound and completes, one gives a row; the unnamed statement is closed.
             (Stage::B, b'2' | b'C' | b'D' | b'3') => Ok(Step::Nothing),
             (Stage::B, b'Z') => {
-                let status = wire::ready_status(&m.body).map_err(Broken::Protocol)?;
+                let status = wire::ready_status(body).map_err(Broken::Protocol)?;
                 self.stage = Stage::Done;
                 Ok(Step::Cleared(self.b_clean && status == b'I'))
             }
@@ -384,10 +383,10 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use bytes::{Bytes, BytesMut};
+    use bytes::BytesMut;
 
     use super::{Broken, Exchange, OWN, Own, Settings, Statement, Step, write};
-    use crate::wire::{Message, Out, take};
+    use crate::wire::{Out, take};
 
     fn settings() -> Settings<'static> {
         Settings {
@@ -405,8 +404,14 @@ mod tests {
         }
     }
 
-    fn msg(tag: u8, body: &'static [u8]) -> Message {
-        Message { tag, body: Bytes::from_static(body) }
+    type Msg = (u8, &'static [u8]);
+
+    fn msg(tag: u8, body: &'static [u8]) -> Msg {
+        (tag, body)
+    }
+
+    fn on(x: &mut Exchange<'_>, m: Msg) -> Result<Step, Broken> {
+        x.on(m.0, m.1)
     }
 
     /// What one exchange sends: the tags, and of each statement that runs its text, as far as `known` has it.
@@ -491,18 +496,13 @@ mod tests {
             msg(b'C', b"LISTEN\0"),
             msg(b'Z', b"I"),
         ]
-        .iter()
-        .map(|m| x.on(m).unwrap())
+        .into_iter()
+        .map(|m| on(&mut x, m).unwrap())
         .filter(|s| *s != Step::Nothing)
         .collect();
         assert_eq!(
             steps,
-            vec![
-                Step::Row(Bytes::from_static(b"\0\x01\0\0\0\x01y")),
-                Step::Completed("SELECT 1".to_owned()),
-                Step::Answered(Ok(())),
-                Step::Cleared(true),
-            ]
+            vec![Step::Row, Step::Completed("SELECT 1".to_owned()), Step::Answered(Ok(())), Step::Cleared(true),]
         );
         assert!(x.prepared() && x.done());
     }
@@ -510,17 +510,17 @@ mod tests {
     #[test]
     fn an_error_in_a_is_answered_and_b_still_clears() {
         let mut x = Exchange::new();
-        x.on(&msg(b'2', b"")).unwrap();
-        x.on(&msg(b'D', b"\0\0")).unwrap();
-        x.on(&msg(b'C', b"SELECT 1\0")).unwrap();
-        x.on(&msg(b'2', b"")).unwrap();
-        x.on(&msg(b'E', b"VERROR\0C42501\0Mpermission denied\0\0")).unwrap();
-        match x.on(&msg(b'Z', b"I")).unwrap() {
+        on(&mut x, msg(b'2', b"")).unwrap();
+        on(&mut x, msg(b'D', b"\0\0")).unwrap();
+        on(&mut x, msg(b'C', b"SELECT 1\0")).unwrap();
+        on(&mut x, msg(b'2', b"")).unwrap();
+        on(&mut x, msg(b'E', b"VERROR\0C42501\0Mpermission denied\0\0")).unwrap();
+        match on(&mut x, msg(b'Z', b"I")).unwrap() {
             Step::Answered(Err(e)) => assert_eq!(e.code, "42501"),
             other => panic!("{other:?}"),
         }
-        x.on(&msg(b'C', b"RESET\0")).unwrap();
-        assert_eq!(x.on(&msg(b'Z', b"I")).unwrap(), Step::Cleared(true));
+        on(&mut x, msg(b'C', b"RESET\0")).unwrap();
+        assert_eq!(on(&mut x, msg(b'Z', b"I")).unwrap(), Step::Cleared(true));
     }
 
     #[test]
@@ -532,15 +532,15 @@ mod tests {
         // The connection's own are prepared: Bind, row and end of the settings, then the statement's Parse and Bind.
         let (parsed, bound) = (msg(b'1', b""), msg(b'2', b""));
         let settings = [msg(b'2', b""), msg(b'D', b"\0\0"), msg(b'C', b"SELECT 1\0")];
-        let of = |own_prepared, prepare, types: &'static [u32], before: &[Message], error| {
+        let of = |own_prepared, prepare, types: &'static [u32], before: &[Msg], error| {
             let statement = Statement { name: "q", sql: "", types, prepare, close: None };
             let mut x = Exchange::of(own_prepared, &statement);
-            before.iter().for_each(|m| assert_eq!(x.on(m).unwrap(), Step::Nothing));
-            x.on(&msg(b'E', error)).unwrap();
-            let Step::Answered(Err(e)) = x.on(&msg(b'Z', b"I")).unwrap() else { panic!("an error") };
+            before.iter().for_each(|m| assert_eq!(on(&mut x, *m).unwrap(), Step::Nothing));
+            on(&mut x, msg(b'E', error)).unwrap();
+            let Step::Answered(Err(e)) = on(&mut x, msg(b'Z', b"I")).unwrap() else { panic!("an error") };
             e.early
         };
-        let after = |more: &[&Message]| settings.iter().chain(more.iter().copied()).cloned().collect::<Vec<_>>();
+        let after = |more: &[&Msg]| settings.iter().chain(more.iter().copied()).copied().collect::<Vec<_>>();
         assert!(of(true, true, &[23, 23], &[], PLANNING), "the settings");
         assert!(of(true, true, &[23, 23], &after(&[]), PLANNING), "Parse");
         assert!(of(true, true, &[23, 23], &after(&[&parsed]), PARAMETER), "a parameter of a type of Postgres'");
@@ -553,7 +553,7 @@ mod tests {
         assert!(!of(true, false, &[23, 23], &after(&[]), PLANNING), "planning, prepared before");
         assert!(!of(true, true, &[23, 23], &after(&[&parsed, &bound]), PARAMETER), "it runs");
         // The connection's own come first, when they are not prepared yet.
-        let first = [&vec![parsed.clone(); OWN][..], &settings].concat();
+        let first = [&[parsed; OWN][..], &settings].concat();
         assert!(of(false, true, &[], &first, PLANNING), "Parse, after the connection's own");
         assert!(!of(false, false, &[], &first, PLANNING), "planning, after the connection's own");
     }
@@ -561,20 +561,20 @@ mod tests {
     #[test]
     fn a_farewell_ends_and_a_dirty_b_is_not_clean() {
         let mut x = Exchange::new();
-        match x.on(&msg(b'E', b"VFATAL\0C57P01\0Mterminating connection\0\0")) {
+        match on(&mut x, msg(b'E', b"VFATAL\0C57P01\0Mterminating connection\0\0")) {
             Err(Broken::Ended(e)) => assert_eq!(e.code, "57P01"),
             other => panic!("{other:?}"),
         }
         let mut x = Exchange::new();
-        x.on(&msg(b'E', b"VERROR\0C57014\0Mcanceled\0\0")).unwrap();
-        x.on(&msg(b'Z', b"I")).unwrap();
-        x.on(&msg(b'E', b"VERROR\0C25P02\0Mfailed\0\0")).unwrap();
-        assert_eq!(x.on(&msg(b'Z', b"E")).unwrap(), Step::Cleared(false));
+        on(&mut x, msg(b'E', b"VERROR\0C57014\0Mcanceled\0\0")).unwrap();
+        on(&mut x, msg(b'Z', b"I")).unwrap();
+        on(&mut x, msg(b'E', b"VERROR\0C25P02\0Mfailed\0\0")).unwrap();
+        assert_eq!(on(&mut x, msg(b'Z', b"E")).unwrap(), Step::Cleared(false));
         let mut x = Exchange::new();
-        assert!(x.on(&msg(b'Z', b"I")).is_err(), "A cannot end before its statements");
+        assert!(on(&mut x, msg(b'Z', b"I")).is_err(), "A cannot end before its statements");
         let mut x = Exchange::new();
-        x.on(&msg(b'C', b"SELECT 1\0")).unwrap();
-        x.on(&msg(b'C', b"SELECT 1\0")).unwrap();
-        assert!(x.on(&msg(b'Z', b"T")).is_err(), "A must end idle");
+        on(&mut x, msg(b'C', b"SELECT 1\0")).unwrap();
+        on(&mut x, msg(b'C', b"SELECT 1\0")).unwrap();
+        assert!(on(&mut x, msg(b'Z', b"T")).is_err(), "A must end idle");
     }
 }
