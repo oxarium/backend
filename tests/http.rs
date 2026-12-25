@@ -21,6 +21,7 @@ async fn health_meta_and_headers() {
     let meta = app.get("/v1/meta", &Auth::None).await;
     meta.assert(StatusCode::OK, "");
     assert!(meta.body["version"].is_string());
+    assert_eq!(meta.body["console_url"], ORIGIN_OK, "where the CLI sends a person who has to approve something");
 
     for (name, value) in [
         ("cache-control", "no-store"),
