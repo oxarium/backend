@@ -1173,7 +1173,7 @@ impl<'q> Writer<'_, 'q> {
 mod write;
 pub use write::{BODY_MAX, Body, Conflict, Write, WriteKind, plan_write, read_body};
 mod rpc;
-pub use rpc::{ArgValue, Call, Called, Shape, plan_call};
+pub use rpc::{ArgValue, Call, Called, Shape, body_args, plan_call};
 
 #[cfg(test)]
 mod tests;

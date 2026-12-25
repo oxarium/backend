@@ -31,6 +31,8 @@ pub struct Call<'a> {
     /// The body as it came, for a function with one unnamed `json`/`jsonb` argument; with
     /// `single_object` (`Prefer: params=single-object`) also for a named one.
     pub body: Option<&'a str>,
+    /// How many objects of arguments the body has: `args` are those of the first.
+    pub objects: usize,
     pub single_object: bool,
     /// A POST: a JSON body may be the one argument (said so when no function is found).
     pub post: bool,
@@ -58,12 +60,46 @@ pub struct Called {
     pub volatile: bool,
 }
 
+/// The arguments of a JSON body, and how many objects of them there are: those of its object, or of the
+/// first of a list. `None`: a list whose items are not objects with the same keys.
+pub fn body_args(body: serde_json::Value) -> Option<(Vec<(String, ArgValue)>, usize)> {
+    use serde_json::Value;
+    let named = |o: serde_json::Map<String, Value>| {
+        o.into_iter().map(|(k, v)| (k, if v.is_null() { ArgValue::Null } else { ArgValue::Json(v) })).collect()
+    };
+    match body {
+        Value::Object(o) => Some((named(o), 1)),
+        Value::Array(items) => {
+            let count = items.len();
+            let mut items = items.into_iter();
+            let Some(first) = items.next() else { return Some((Vec::new(), 0)) };
+            let Value::Object(first) = first else { return None };
+            items
+                .all(|i| {
+                    i.as_object().is_some_and(|o| o.len() == first.len() && o.keys().all(|k| first.contains_key(k)))
+                })
+                .then(|| (named(first), count))
+        }
+        _ => Some((Vec::new(), 0)),
+    }
+}
+
 fn is_json(type_oid: u32) -> bool {
     type_oid == oid::JSON || type_oid == oid::JSONB
 }
 
 pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Result<Called, PlanError> {
     let (f, single) = choose(schema, call)?;
+    // PostgREST calls the function with the first object and drops the others without a word.
+    if !single && call.objects > 1 {
+        return Err(PlanError {
+            status: 400,
+            code: "PGRST102",
+            message: "A function takes one object of arguments, not a list of them".to_owned(),
+            details: None,
+            hint: None,
+        });
+    }
     let mut w = Writer {
         schema,
         limits,
@@ -292,6 +328,7 @@ mod tests {
             name,
             args: &args,
             body,
+            objects: 1,
             single_object: false,
             post: body.is_some(),
             query: &query,
@@ -315,6 +352,42 @@ mod tests {
         assert!(c.plan.sql.contains("\"api\".\"echo\"($1)"), "{}", c.plan.sql);
         assert_eq!(c.plan.params, [Param { value: r#"{"k":1}"#.into(), type_oid: oid::JSONB }]);
         assert_eq!(call("ping", &[], None, "").unwrap().shape, Shape::Void);
+    }
+
+    #[test]
+    fn a_list_of_objects_is_one_argument_or_one_call() {
+        let plan = |name: &str, body: &str| {
+            let (args, objects) = body_args(serde_json::from_str(body).unwrap()).unwrap();
+            let query = parse_query("", &Limits::default()).unwrap();
+            let (count, role) = (Count::None, Role::Anon);
+            let body = Some(body);
+            let call = Call {
+                schema: "api",
+                name,
+                args: &args,
+                body,
+                objects,
+                single_object: false,
+                post: true,
+                query: &query,
+                count,
+                role,
+            };
+            plan_call(&schema(), &call, &PlanLimits::default())
+        };
+        let two = r#"[{"a":1},{"a":3}]"#;
+        // The one unnamed argument is the whole list.
+        assert_eq!(plan("echo", two).unwrap().plan.params, [Param { value: two.into(), type_oid: oid::JSONB }]);
+        // Named arguments are those of one object; the second is not dropped in silence.
+        assert_eq!(
+            plan("add", r#"[{"a":1}]"#).unwrap().plan.params,
+            [Param { value: "1".into(), type_oid: oid::INT4 }]
+        );
+        let refused = plan("add", two).unwrap_err();
+        assert_eq!((refused.status, refused.code), (400, "PGRST102"));
+        for uneven in [r#"[1]"#, r#"[{"a":1},{"b":1}]"#, r#"[{"a":1},{"a":1,"b":2}]"#, r#"[{"a":1},2]"#] {
+            assert!(body_args(serde_json::from_str(uneven).unwrap()).is_none(), "{uneven}");
+        }
     }
 
     #[test]

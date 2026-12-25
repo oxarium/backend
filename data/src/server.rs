@@ -550,26 +550,16 @@ impl<C: Connect> Service<C> {
         let plan = if let Some(name) = &function {
             let raw = body.as_deref().filter(|b| !b.iter().all(u8::is_ascii_whitespace));
             let mut args = get_args;
+            let mut objects = 1;
             let text = match raw {
                 Some(bytes) => {
                     let value: Value = serde_json::from_slice(bytes)
                         .map_err(|_| error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned()))?;
-                    match value {
-                        Value::Object(map) => {
-                            for (k, v) in map {
-                                args.push((k, if v.is_null() { ArgValue::Null } else { ArgValue::Json(v) }));
-                            }
-                        }
-                        // One call per object (PostgREST's bulk call) is not offered.
-                        Value::Array(_) => {
-                            return Err(error(
-                                StatusCode::BAD_REQUEST,
-                                "PGRST102",
-                                "All object keys must match".to_owned(),
-                            ));
-                        }
-                        _ => {}
-                    }
+                    let (named, count) = crate::plan::body_args(value).ok_or_else(|| {
+                        error(StatusCode::BAD_REQUEST, "PGRST102", "All object keys must match".to_owned())
+                    })?;
+                    args.extend(named);
+                    objects = count;
                     Some(
                         std::str::from_utf8(bytes).map_err(|_| {
                             error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned())
@@ -584,6 +574,7 @@ impl<C: Connect> Service<C> {
                 name,
                 args: &args,
                 body: text,
+                objects,
                 single_object: prefer(headers, "params=single-object"),
                 post: writes,
                 query: &query,

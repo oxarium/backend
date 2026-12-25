@@ -255,6 +255,10 @@ GET /rpc/add_note?body=read+only
 GET /rpc/hidden
 GET /rpc/add?a=x
 POST /rpc/add ## body: [1]
+POST /rpc/add ## body: [{"a":1},{"b":2}]
+POST /rpc/add ## body: [{"a":1,"b":2}]
+POST /rpc/add ## body: [{"a":1,"b":2},{"a":3,"b":4}]
+POST /rpc/echo ## body: [{"k":1},{"k":2}]
 POST /notes?columns=id,body,created&select=id,body,created ## Prefer: return=representation,missing=default ## body: [{"id":30,"body":"with date","created":"2026-06-01T00:00:00Z"},{"id":31,"body":"default date"}]
 POST /notes?columns=id,body,created&select=id,body,created ## Prefer: return=representation ## body: [{"id":32,"body":"null date"}]
 GET /notes?select=id,author_id,body,tag,created&order=id
