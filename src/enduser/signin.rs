@@ -389,10 +389,9 @@ async fn signed_in(
     }
 }
 
-/// [`signed_in`]; with a password sign-in's failure keys (user, address)
-/// the session opens only while both are under their limits, and `None`
-/// means they were reached meanwhile: nothing was written, and the caller
-/// answers exactly like a wrong password.
+/// [`signed_in`]; with a password's `attempt`, `None` means that it is over
+/// ([`store::Attempt`]): nothing was written, and the caller answers exactly
+/// like a wrong password.
 async fn open_session(
     state: &AppState,
     ctx: &Ctx,
@@ -400,7 +399,7 @@ async fn open_session(
     c: &Context,
     user: &store::User,
     way: store::Way<'_>,
-    under_limits: Option<(&str, &str)>,
+    attempt: Option<&store::Attempt>,
 ) -> Option<Response> {
     let user_id = user.id;
     let opened = async {
@@ -416,7 +415,7 @@ async fn open_session(
                 ip: ctx.raw_ip.map(|ip| ip.to_string()),
                 user_agent: ctx.user_agent(),
                 replaces: replaced.as_deref(),
-                under_limits,
+                attempt,
                 project_id: None,
             },
         )
@@ -437,24 +436,14 @@ async fn open_session(
     }
 }
 
-/// Where the limits are checked again after the hash, for failures written
-/// meanwhile.
+/// Where the limits and the password are checked again after the hash, for
+/// what was written meanwhile.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recheck {
     /// In the caller's own write that opens the session (no round trip more).
     InTheWrite,
     /// Here, with one more read (re-authentication, linking).
     Here,
-}
-
-/// The failure keys of one password attempt: the typed address and the
-/// client's address. The check counts under them, and so do the write that
-/// opens the session and a failure after it; nothing builds them again from
-/// the user, whose address may not be the one that was typed.
-#[derive(Debug, Clone)]
-pub struct FailureKeys {
-    pub user: String,
-    pub address: String,
 }
 
 /// What a password check found. One lives for one request and is matched
@@ -466,7 +455,7 @@ pub(crate) enum PasswordOutcome {
     /// the session is open.
     /// `waits`: at a project's API, an account without a person waits there
     /// for the address; the sign-in takes it over.
-    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess, keys: FailureKeys, waits: bool },
+    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess, attempt: store::Attempt, waits: bool },
     /// Unknown user, wrong password, or the user's failures are over the limit.
     Wrong,
     /// The address's failures are over the limit.
@@ -528,7 +517,7 @@ pub(crate) async fn check_password(
     }
     // Unknown users and users without a password cost the same hashing work.
     let stored = check.user.as_ref().and(check.hash.clone());
-    let source = check.source();
+    let (source, set_at) = (check.source(), check.set_at.clone());
     let verified = state.passwords.verify_in(project, password.clone(), stored).await?;
     // At a project's API a failed attempt costs a second hash: the newest
     // waiting sign-up's password, else a dummy, so its time tells nothing
@@ -544,11 +533,11 @@ pub(crate) async fn check_password(
     let known = check.user.is_some();
     let mut over = false;
     if verified.valid && limits == Recheck::Here {
-        // Failures may have been written while it hashed (another replica):
-        // a right password over the limits counts like a wrong one.
+        // While it hashed, failures may have been written (another replica)
+        // or a new password set: then a right one counts like a wrong one.
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         let now = store::password_check(&mut conn, email, &user_key, &address_key, project, way).await?;
-        over = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES;
+        over = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES || now.set_at != set_at;
     }
     let Some(user) = check.user.filter(|_| verified.valid && !over) else {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
@@ -576,8 +565,9 @@ pub(crate) async fn check_password(
             Err(err) => tracing::warn!(error = %err, "password rehash failed"),
         }
     }
-    let keys = FailureKeys { user: user_key, address: address_key };
-    Ok(PasswordOutcome::Valid { user, rehash, guess, keys, waits: check.waits })
+    let project = project.filter(|_| way != store::PasswordWay::Pages);
+    let attempt = store::Attempt { user_key, address_key, set_at, project };
+    Ok(PasswordOutcome::Valid { user, rehash, guess, attempt, waits: check.waits })
 }
 
 /// `POST /signin/password`.
@@ -601,8 +591,8 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     let project = c.client.as_ref().map(|client| client.row.project_id);
     let outcome =
         check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project, store::PasswordWay::Pages).await;
-    let (user, rehash, _guess, failure) = match outcome {
-        Ok(PasswordOutcome::Valid { user, rehash, guess, keys, .. }) => (user, rehash, guess, keys),
+    let (user, rehash, _guess, attempt) = match outcome {
+        Ok(PasswordOutcome::Valid { user, rehash, guess, attempt, .. }) => (user, rehash, guess, attempt),
         // Only a project's API reads a waiting sign-up's password.
         Ok(PasswordOutcome::Wrong | PasswordOutcome::NotConfirmed) => {
             return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
@@ -630,8 +620,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    let keys = Some((failure.user.as_str(), failure.address.as_str()));
-    match open_session(&state, &ctx, &mut conn, &c, &user, "pwd".into(), keys).await {
+    match open_session(&state, &ctx, &mut conn, &c, &user, "pwd".into(), Some(&attempt)).await {
         Some(page) => {
             if let Some(rehash) = rehash
                 && let Err(err) = store::rehash(&mut conn, user.id, &rehash).await
@@ -640,9 +629,9 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
             }
             page
         }
-        // Right password, but the limits were reached while it hashed:
-        // counted and answered like a wrong one.
-        None => match store::password_failed(&mut conn, &failure.user, &failure.address).await {
+        // Right password, but while it hashed the limits were reached or
+        // somebody set a new one: counted and answered like a wrong one.
+        None => match attempt.failed(&mut conn).await {
             Ok(()) => again(T::BadCredentials, StatusCode::UNAUTHORIZED),
             Err(err) => failure_page(&ctx, c.lang, err.into()),
         },
@@ -1073,8 +1062,8 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Ok(_) => return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => return failure_page(&ctx, c.lang, err.into()),
     };
-    let ended = match store::set_password(&mut conn, user.id, &hash, &ticket.email).await {
-        Ok(ended) => ended,
+    let ended = match store::set_password(&mut conn, user.id, &hash, &ticket.email, None).await {
+        Ok(ended) => ended.unwrap_or_default(),
         Err(err) => return failure_page(&ctx, c.lang, err.into()),
     };
     if ticket.intent == "reset" {

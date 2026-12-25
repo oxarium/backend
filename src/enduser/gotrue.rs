@@ -515,7 +515,7 @@ async fn open(
             ip: ctx.raw_ip.map(|ip| ip.to_string()),
             user_agent: ctx.user_agent(),
             replaces: None,
-            under_limits: None,
+            attempt: None,
             project_id: Some(client.row.project_id),
         },
     )
@@ -570,7 +570,7 @@ async fn signed_in(
     let open = crate::enduser::takes_new_accounts(client);
     match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE, open }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, &done.granted.user())?),
-        Err(Refused::OverLimits) => Err(Error::invalid_credentials()),
+        Err(Refused::Password) => Err(Error::invalid_credentials()),
         // A closed project and a person without an account here: as an
         // unknown address.
         Err(Refused::Closed) if password => Err(Error::invalid_credentials()),
@@ -700,7 +700,7 @@ async fn link_exchange(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { user: &user, way: Way::oauth(&waiting.provider), limits: None, rehash: None };
+    let proof = Proof { user: &user, way: Way::oauth(&waiting.provider), attempt: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
 }
 
@@ -752,7 +752,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     let open = crate::enduser::takes_new_accounts(client);
     let way = if open { PasswordWay::Api } else { PasswordWay::ApiClosed };
     match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, way).await? {
-        PasswordOutcome::Valid { user, rehash, guess, keys, waits } => {
+        PasswordOutcome::Valid { user, rehash, guess, mut attempt, waits } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             // The person's own password goes first and takes over an
             // account that waits here for their address (auth.md "Sign-up",
@@ -763,10 +763,13 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
                     .await?
                 {
                     Waiting::Banned | Waiting::Joined { banned: true } => return Err(Error::banned()),
-                    _ => {}
+                    // The person's password was typed; the account may have
+                    // brought one of its own along.
+                    Waiting::Joined { banned: false } => attempt.project = None,
+                    Waiting::None => {}
                 }
             }
-            let proof = Proof { user: &user, way: "pwd".into(), limits: Some(keys), rehash };
+            let proof = Proof { user: &user, way: "pwd".into(), attempt: Some(attempt), rehash };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
             answer
@@ -1348,7 +1351,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
-        let proof = Proof { user: &user, way: flow.amr().into(), limits: None, rehash: None };
+        let proof = Proof { user: &user, way: flow.amr().into(), attempt: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
@@ -1368,7 +1371,7 @@ async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str
         .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
         .ok_or(Error::otp_expired())?;
     let user = verified_user(state, &mut conn, ctx, &live, &flow, client).await?;
-    let proof = Proof { user: &user, way: flow.amr().into(), limits: None, rehash: None };
+    let proof = Proof { user: &user, way: flow.amr().into(), attempt: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
 
@@ -1505,7 +1508,7 @@ pub(crate) async fn app_end(
             web::redirect_with(end.back_to, &[("code", &code)])
         }
         None => {
-            let proof = Proof { user, way: end.way, limits: None, rehash: None };
+            let proof = Proof { user, way: end.way, attempt: None, rehash: None };
             let mut session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
             if let Some(tokens) = end.provider_tokens {
                 with_provider_tokens(&mut session, tokens);

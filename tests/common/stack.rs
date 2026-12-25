@@ -366,6 +366,28 @@ impl Stack {
         value
     }
 
+    /// Holds the rows of all users, as whoever signs in with a password or writes one does, until `call` waits for
+    /// them. Then it commits `meanwhile`, and `call` goes on.
+    pub async fn meanwhile<T>(&self, meanwhile: &str, call: impl Future<Output = T>) -> T {
+        let waiting = "SELECT count(*) FROM pg_stat_activity \
+                        WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let mut admin = self.admin().await;
+        sqlx::raw_sql("BEGIN; SELECT 1 FROM auth.users FOR NO KEY UPDATE").execute(&mut admin).await.unwrap();
+        let write = async {
+            let mut looks = 0;
+            while self.scalar(waiting).await == 0 {
+                assert!(looks < 1000, "nobody waits for a user: {meanwhile}");
+                looks += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let sql = format!("{meanwhile}; COMMIT");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(call, write);
+        admin.close().await.ok();
+        answer
+    }
+
     /// Drops the Workspace DB and its roles in the shared test Postgres.
     pub async fn teardown(&self) {
         let mut conn = PgConnection::connect(&self.router.pg.admin_url).await.unwrap();

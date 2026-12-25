@@ -24,7 +24,9 @@ use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Context, PasswordOutcome, Post, Recheck, check_password, context, post, signed_in, six_digits};
+use super::{
+    Context, PasswordOutcome, Post, Recheck, check_password, context, open_session, post, signed_in, six_digits,
+};
 use crate::crypto::{random_array, sha256};
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, token_hash};
@@ -32,7 +34,7 @@ use crate::enduser::gotrue::oauth::{self, AppFlow, Failed, LinkOf};
 use crate::enduser::gotrue::{AppEnd, app_end};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::{self, Callback, Configured, Pending, Person, ProviderTokens, STATE_TTL_S};
-use crate::enduser::store::{self, USER_JSON, User, Way};
+use crate::enduser::store::{self, Attempt, USER_JSON, User, Way};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, mail};
 use crate::error::{AppError, AppResult};
@@ -737,7 +739,7 @@ async fn app_verified(
     let open = crate::enduser::gotrue::signup_open(app_ctx, client);
     let project = Some(client.row.project_id);
     let user = match store::user_by_verified_email(conn, &ctx.macs, email, open, "email", project).await {
-        Ok(Some(_)) => match link(conn, p).await {
+        Ok(Some(_)) => match link(conn, p, None).await {
             Ok(Some(user)) if user.active() => Ok(user),
             Ok(Some(_)) => Err(Failed::Denied("user_banned")),
             Ok(None) => Err(Failed::Denied("identity_already_exists")),
@@ -907,7 +909,7 @@ async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, place: Place) -> 
         if store::user_by_verified_email(conn, macs, email, open, "email", Some(project)).await?.is_none() {
             return Ok(Known::Closed);
         }
-        return Ok(link(conn, p).await?.map_or(Known::Exists, Known::Linked));
+        return Ok(link(conn, p, None).await?.map_or(Known::Exists, Known::Linked));
     }
     // Verified, not owned: an account here (a waiting one too) needs the
     // code; else a new account, which opens nothing that is there.
@@ -985,23 +987,30 @@ async fn pages_person(
 }
 
 /// Stores the identity for the person of its address and returns that
-/// user; `None` when the identity is another person's. A person may have
-/// more than one login of a provider (docs/auth-parity.md "One address, one
-/// account").
-async fn link(conn: &mut Conn, p: &Person) -> AppResult<Option<User>> {
+/// user; `None` when the identity is another person's, or when the password
+/// that proved the address does not count any more (its `attempt` is over).
+/// A person may have more than one login of a provider (docs/auth-parity.md
+/// "One address, one account").
+async fn link(conn: &mut Conn, p: &Person, attempt: Option<&Attempt>) -> AppResult<Option<User>> {
     let Some(email) = p.email.as_deref() else { return Ok(None) };
     let mut insert = params![email];
     insert.extend(identity(p));
+    insert.extend(Attempt::params(attempt));
     let mut select = identity(p);
     select.extend(params![email]);
     let results = conn
         .run(&[
+            crate::wsdb::statement("SELECT 1 FROM auth.users WHERE email = $1 FOR NO KEY UPDATE", params![email]),
             crate::wsdb::statement(
                 &store::add_event(
-                    "i AS (INSERT INTO auth.identities (user_id, provider, issuer, subject, email, set_by, \
-                                                        last_sign_in_at) \
-                           SELECT id, $2, $3, $4, $1, 'user', now() FROM auth.users WHERE email = $1 \
-                           ON CONFLICT DO NOTHING RETURNING user_id), ",
+                    &format!(
+                        "i AS (INSERT INTO auth.identities (user_id, provider, issuer, subject, email, set_by, \
+                                                            last_sign_in_at) \
+                               SELECT u.id, $2, $3, $4, $1, 'user', now() FROM auth.users u \
+                                WHERE u.email = $1 AND {} \
+                               ON CONFLICT DO NOTHING RETURNING user_id), ",
+                        Attempt::good_sql("u.id", 5)
+                    ),
                     "SELECT c.project_id, c.user_id FROM i JOIN auth.consents c ON c.user_id = i.user_id",
                     "way_added",
                     "user",
@@ -1104,12 +1113,38 @@ fn link_flow(p: &Person) -> String {
     format!("plink|{}", data_encoding::HEXLOWER.encode(&sha256(identity.as_bytes())))
 }
 
-async fn linked(state: &AppState, ctx: &Ctx, c: &Context, conn: &mut Conn, p: &Person, amr: &str) -> Response {
-    match link(conn, p).await {
-        Ok(Some(user)) if user.active() => signed_in(state, ctx, conn, c, &user, amr.into()).await,
+/// Links `p` to the person of its address, who proved it with a code, and
+/// signs them in.
+async fn linked(state: &AppState, ctx: &Ctx, c: &Context, conn: &mut Conn, p: &Person) -> Response {
+    match link(conn, p, None).await {
+        Ok(Some(user)) if user.active() => signed_in(state, ctx, conn, c, &user, "otp".into()).await,
         Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => failure_page(ctx, c.lang, err),
     }
+}
+
+/// Links `p` to `user`, whose password was typed, and signs them in. `None`:
+/// the attempt is over, which counts and answers like a wrong password.
+async fn linked_by_password(
+    state: &AppState,
+    ctx: &Ctx,
+    c: &Context,
+    conn: &mut Conn,
+    p: &Person,
+    user: &User,
+    attempt: &Attempt,
+) -> AppResult<Option<Response>> {
+    let page = match link(conn, p, Some(attempt)).await? {
+        Some(user) if user.active() => open_session(state, ctx, conn, c, &user, "pwd".into(), Some(attempt)).await,
+        _ => attempt
+            .good(conn, user.id)
+            .await?
+            .then(|| message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn)),
+    };
+    if page.is_none() {
+        attempt.failed(conn).await?;
+    }
+    Ok(page)
 }
 
 /// `POST /signin/provider/link` (`link`, `password`): the password proves
@@ -1136,22 +1171,23 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    let again = |error, status| (error, status);
-    let retry = match outcome {
+    let bad = (Some(T::BadCredentials), StatusCode::UNAUTHORIZED);
+    let (error, status) = match outcome {
         // A password proves no address nobody proved (an import's): the
         // code does (the page then offers only the code).
-        Ok(PasswordOutcome::Valid { user, .. }) if !user.email_verified => Some(again(None, StatusCode::OK)),
-        Ok(PasswordOutcome::Valid { .. }) => None,
-        Ok(PasswordOutcome::TooMany) => Some(again(Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS)),
-        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive | PasswordOutcome::NotConfirmed) => {
-            Some(again(Some(T::BadCredentials), StatusCode::UNAUTHORIZED))
+        Ok(PasswordOutcome::Valid { user, .. }) if !user.email_verified => (None, StatusCode::OK),
+        Ok(PasswordOutcome::Valid { user, attempt, .. }) => {
+            match linked_by_password(&state, &ctx, &c, &mut conn, &p, &user, &attempt).await {
+                Ok(Some(page)) => return page,
+                Ok(None) => bad,
+                Err(err) => return failure_page(&ctx, c.lang, err),
+            }
         }
+        Ok(PasswordOutcome::TooMany) => (Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS),
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive | PasswordOutcome::NotConfirmed) => bad,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    if let Some((error, status)) = retry {
-        return link_page(&ctx, &c, &pre, &p, &name, &mut conn, error, status).await;
-    }
-    linked(&state, &ctx, &c, &mut conn, &p, "pwd").await
+    link_page(&ctx, &c, &pre, &p, &name, &mut conn, error, status).await
 }
 
 /// `POST /signin/provider/link/code` (`link`): a code to the account's
@@ -1326,7 +1362,7 @@ pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
             // made when there is none and sign-up is open.
             match store::user_by_verified_email(&mut conn, &ctx.macs, &email, c.signup_open(&ctx), "email", None).await
             {
-                Ok(_) => linked(&state, &ctx, &c, &mut conn, &p, "otp").await,
+                Ok(_) => linked(&state, &ctx, &c, &mut conn, &p).await,
                 Err(err) => failure_page(&ctx, c.lang, err.into()),
             }
         }

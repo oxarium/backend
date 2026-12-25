@@ -30,7 +30,7 @@ use crate::enduser::ended::Ended;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::signin::{CodeError, CodeRequest};
-use crate::enduser::store::{self, KeyAccount, NewAccount};
+use crate::enduser::store::{self, KeyAccount, NewAccount, USER_HELD};
 use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{connect, member, notices, signin, token};
@@ -538,6 +538,9 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
         let address = new_email.as_deref().or(old.as_deref()).unwrap_or("");
         let mut statements: Vec<Statement<'_>> = Vec::new();
         let mut sign_out_at = None;
+        if hash.is_some() {
+            statements.push(statement(USER_HELD, params![holder]));
+        }
         if let Some(new) = &new_email {
             statements.push(statement(END_CODES, params![project, holder, old.as_deref(), client_id]));
             statements.push(statement(END_WAITING, params![project, holder]));
