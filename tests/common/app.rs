@@ -32,7 +32,7 @@ impl Site {
             ("preview", OF_PR_7, "active", None),
         ];
         self.stack.on_the_web(self.a_id, &domains).await;
-        format!("web-{}.{APPS_DOMAIN}", self.a)
+        format!("pages-{}.{APPS_DOMAIN}", self.a)
     }
 
     /// [`site`] whose Shop is on the web and has passkeys on.
