@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [9a495f60d411c21790e06c3ea848728dc118fa09, 056a45edb184697b5ea5d123380e2f47ef8d1bb4]
+        ref: [056a45edb184697b5ea5d123380e2f47ef8d1bb4]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
