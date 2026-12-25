@@ -2667,6 +2667,28 @@ async fn a_rotation_during_a_failing_deployment_restarts_the_old_release() {
     assert_eq!(c.runtime(prod, "web").await["image"], image("web", 1));
 }
 
+/// A deployment fails while the environment has a managed variable that the release that serves
+/// never took: that one goes on. It would come up again for nothing, because an app takes a new
+/// variable with its next deployment.
+#[tokio::test]
+async fn a_new_managed_variable_starts_no_release_again() {
+    let (c, _s3, prod, _) = with_database().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let aad = oxarium_backend::crypto::Aad::Variable { environment_id: prod, key: "OXARIUM_NEW" };
+    let sealed = app.state.keyring.seal(b"value", aad).unwrap();
+    oxarium_backend::repo::variables::upsert_managed(&app.owner_db, prod, "OXARIUM_NEW", &sealed).await.unwrap();
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let new = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 2)).expect("new web");
+    c.fail_instance(&new["id"], "container exited with code 1");
+    assert_eq!(c.finish(r.id_at("/id")).await["status"], "failed");
+    assert_eq!(deployments(app).await, 2, "nothing starts again");
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((&web["image"], &web["config_stale"]), (&json!(image("web", 1)), &json!(true)));
+}
+
 // ---------------------------------------------------------------------------
 
 const REGISTRY_HOST: &str = "registry.example.test";
