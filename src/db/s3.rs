@@ -24,6 +24,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_MAX: usize = 8 << 20;
 /// S3 deletes at most 1 000 keys per request.
 const DELETE_BATCH: usize = 1000;
+/// The most of an object that waits here between two pieces of [`S3Client::read`].
+const PIECE_MAX: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct S3Error(String);
@@ -148,9 +150,8 @@ impl S3Client {
     ) -> Result<(), S3Error> {
         let url = self.bucket.put_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
         const STALL: Duration = Duration::from_secs(60);
-        let start = tokio::time::Instant::now();
-        let moved = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let body = ChannelBody { parts, left: len, start, moved: moved.clone() };
+        let body = ChannelBody::new(parts, len);
+        let (start, moved) = (body.start, body.moved.clone());
         let request = Self::builder(hyper::Method::PUT, &url)?
             .header(hyper::header::CONTENT_LENGTH, len)
             .body(body)
@@ -392,6 +393,33 @@ impl S3Client {
         }
     }
 
+    /// Opens the object at `key` (`None`: no such object): its length, and its bytes, which come
+    /// only as fast as they are taken.
+    pub async fn read(&self, key: &str) -> Result<Option<(u64, Arriving)>, S3Error> {
+        tokio::time::timeout(TIMEOUT, self.open(key)).await.map_err(|_| err("S3 request timed out"))?
+    }
+
+    async fn open(&self, key: &str) -> Result<Option<(u64, Arriving)>, S3Error> {
+        let url = self.bucket.get_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
+        let request = Self::builder(hyper::Method::GET, &url)?.body(Full::new(Bytes::new())).map_err(err)?;
+        let io = hyper_util::rt::TokioIo::new(self.connect(&url).await?);
+        let mut http = hyper::client::conn::http1::Builder::new();
+        let (mut sender, conn) = http.max_buf_size(PIECE_MAX).handshake(io).await.map_err(err)?;
+        let connection = Connection(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let response = sender.send_request(request).await.map_err(err)?;
+        match response.status() {
+            hyper::StatusCode::NOT_FOUND => return Ok(None),
+            s if s.is_success() => {}
+            s => return Err(err(format_args!("get {key}: HTTP {s}"))),
+        }
+        let length = response.headers().get(hyper::header::CONTENT_LENGTH);
+        let length = length.and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        let length = length.ok_or_else(|| err(format_args!("get {key}: no length")))?;
+        Ok(Some((length, Arriving { body: response.into_body(), _sender: sender, _connection: connection })))
+    }
+
     /// Writes the object at `key` into `file` as it arrives (never whole in memory); its length,
     /// `None`: no such object. Nothing arriving for 60 s ends it.
     pub async fn get_to_file(&self, key: &str, file: &mut tokio::fs::File) -> Result<Option<u64>, S3Error> {
@@ -408,6 +436,42 @@ impl S3Client {
             }
             s => Err(err(format_args!("get {key}: HTTP {s}"))),
         }
+    }
+}
+
+/// The bytes of an object as they are asked for ([`S3Client::read`]); its connection ends with it.
+pub struct Arriving {
+    body: hyper::body::Incoming,
+    _sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    _connection: Connection,
+}
+
+/// The task of a connection.
+struct Connection(tokio::task::JoinHandle<()>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl hyper::body::Body for Arriving {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -430,13 +494,19 @@ enum Payload {
 
 type Answer = (hyper::StatusCode, hyper::HeaderMap, Bytes);
 
-/// Exactly `left` bytes from a channel as a request body; the channel closing early is an error.
-struct ChannelBody {
+/// Exactly `left` bytes from a channel as a body; the channel closing early is an error.
+pub struct ChannelBody {
     parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
     left: u64,
     start: tokio::time::Instant,
-    /// When the upload last moved, in ms after `start` (its end counts too).
+    /// When it last moved, in ms after `start` (its end counts too).
     moved: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ChannelBody {
+    pub fn new(parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>, length: u64) -> Self {
+        Self { parts, left: length, start: tokio::time::Instant::now(), moved: Arc::default() }
+    }
 }
 
 impl hyper::body::Body for ChannelBody {
@@ -455,11 +525,9 @@ impl hyper::body::Body for ChannelBody {
         let fail = |text: &str| Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text))));
         match this.parts.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => fail("the upload ended before its length"),
+            Poll::Ready(None) => fail("the data ended before its length"),
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-            Poll::Ready(Some(Ok(data))) if data.len() as u64 > this.left => {
-                fail("the upload is longer than its length")
-            }
+            Poll::Ready(Some(Ok(data))) if data.len() as u64 > this.left => fail("the data is longer than its length"),
             Poll::Ready(Some(Ok(data))) => {
                 this.left -= data.len() as u64;
                 let at = u64::try_from(this.start.elapsed().as_millis()).unwrap_or(u64::MAX);
