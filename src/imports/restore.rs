@@ -22,6 +22,12 @@ use crate::domain::Extension;
 /// Rounds of retrying functions and views that failed on a dependency.
 const ROUNDS: usize = 4;
 
+/// Locks of a restore that are not for something it makes: on the roles that get rights, and on what the Data API's
+/// triggers read.
+const OTHER_LOCKS: usize = 100;
+/// The advisory locks of [`fits`] are `(this, n)`: nobody else takes any there.
+const LOCK_SPACE: i32 = 0x6f78_6131;
+
 fn lost(err: PgError) -> JobError {
     tracing::warn!(error = %err, "import target connection failed");
     JobError::new("restore_failed", "The connection to the target database was lost.")
@@ -187,6 +193,56 @@ fn supported_function(f: &Function) -> bool {
 
 fn restorable_table(t: &Table) -> bool {
     t.kind == "r" && !t.partition
+}
+
+/// The locks that a restore of `cat` holds at its end, as Postgres 18 keeps them until the commit of what a transaction
+/// makes: a table or view and the type of its rows, two more where long values are stored apart, an index, a sequence, a
+/// type, a key and its index, a reference to another table. Also a function that one of these uses or whose rights are
+/// set, and a schema.
+pub fn locks(cat: &Catalog) -> usize {
+    let schemas: HashSet<String> = restored_schemas(cat).into_iter().collect();
+    let here = |schema: &String| schemas.contains(schema);
+    let stored = |toast: bool| if toast { 4 } else { 2 };
+    let tables = cat.tables.iter().filter(|t| restorable_table(t) && here(&t.schema)).map(|t| stored(t.toast));
+    let views = cat.views.iter().filter(|v| here(&v.schema)).map(|v| stored(v.toast));
+    let constraints = cat.constraints.iter().filter(|c| here(&c.schema)).map(|c| match c.kind.as_str() {
+        "p" | "u" | "x" => 2,
+        "f" => 1,
+        _ => 0,
+    });
+    let indexes = cat.indexes.iter().filter(|i| here(&i.schema)).count();
+    let sequences = cat.sequences.iter().filter(|s| here(&s.schema)).count();
+    let types = cat.types.iter().filter(|t| t.kind == "e" && here(&t.schema)).count();
+    let functions = cat.functions.iter().filter(|f| supported_function(f) && here(&f.schema)).count();
+    let stores = tables.sum::<usize>() + views.sum::<usize>() + constraints.sum::<usize>() + indexes + sequences;
+    schemas.len() + stores + types + functions + OTHER_LOCKS
+}
+
+/// Refuses a catalog that is too large for the target, before anything of it is written: a restore whose locks Postgres
+/// has no room for would lose its last statements, after all of the data. One statement takes as many, of a kind that
+/// nobody waits for, and gives them back.
+pub async fn fits<T: Stream>(dst: &mut PgConn<T>, cat: &Catalog) -> Result<(), JobError> {
+    let locks = locks(cat);
+    let sql = format!(
+        "SELECT pg_catalog.count(*) FROM pg_catalog.generate_series(1, {locks}) n \
+         WHERE pg_catalog.pg_try_advisory_xact_lock_shared({LOCK_SPACE}, n)"
+    );
+    match dst.run(&[&sql], 0, 1, 1024).await {
+        Ok(_) => Ok(()),
+        // `out_of_memory`: of the server's shared memory, where the locks of all sessions are.
+        Err(PgError::Server(e)) if e.code == "53200" => {
+            let tables = cat.tables.iter().filter(|t| restorable_table(t)).count();
+            Err(JobError::new(
+                "target_too_small",
+                &format!(
+                    "A restore is one transaction, and with {tables} tables and what belongs to them this one needs \
+                     {locks} locks: more than the target database has room for. Delete at the source what the app does \
+                     not use, then import again."
+                ),
+            ))
+        }
+        Err(other) => Err(lost(other)),
+    }
 }
 
 /// `GENERATED … AS IDENTITY`, `GENERATED ALWAYS AS (…) STORED|VIRTUAL`.
@@ -713,6 +769,7 @@ mod tests {
             rls: true,
             force: false,
             partition: false,
+            toast: false,
             columns: vec![id, total],
         };
         assert_eq!(
@@ -725,6 +782,7 @@ mod tests {
             schema: "public".to_owned(),
             name: "v".to_owned(),
             materialized: false,
+            toast: false,
             def: " SELECT 1;".to_owned(),
             options: Some(vec!["security_invoker=true".to_owned(), "evil=1); DROP".to_owned()]),
         };

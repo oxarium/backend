@@ -108,6 +108,8 @@ pub struct Table {
     /// `FORCE ROW LEVEL SECURITY`.
     pub force: bool,
     pub partition: bool,
+    /// Its long values are stored apart, in a table with an index of its own.
+    pub toast: bool,
     pub columns: Vec<Column>,
 }
 
@@ -157,6 +159,8 @@ pub struct View {
     pub schema: String,
     pub name: String,
     pub materialized: bool,
+    /// As a [`Table`]'s; only a materialized view stores any.
+    pub toast: bool,
     pub def: String,
     pub options: Option<Vec<String>>,
 }
@@ -462,7 +466,7 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'kind', c.relkind::text, \
                'persistence', c.relpersistence::text, 'rls', c.relrowsecurity, \
-               'force', c.relforcerowsecurity, 'partition', c.relispartition, \
+               'force', c.relforcerowsecurity, 'partition', c.relispartition, 'toast', c.reltoastrelid <> 0, \
                'columns', (SELECT coalesce(jsonb_agg(jsonb_build_object( \
                    'name', a.attname, 'type', format_type(a.atttypid, a.atttypmod), 'not_null', a.attnotnull, \
                    'default', pg_get_expr(d.adbin, d.adrelid), 'identity', a.attidentity::text, \
@@ -536,7 +540,7 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'materialized', c.relkind = 'm', \
-               'def', pg_get_viewdef(c.oid), 'options', to_jsonb(c.reloptions)) \
+               'toast', c.reltoastrelid <> 0, 'def', pg_get_viewdef(c.oid), 'options', to_jsonb(c.reloptions)) \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE {filter} AND c.relkind IN ('v', 'm') AND {} ORDER BY c.oid",
             not_extension_member("pg_class", "c.oid")

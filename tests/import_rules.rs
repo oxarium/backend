@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -14,29 +15,41 @@ use common::router::PgTarget;
 use oxarium_backend::db::pgwire::PgConn;
 use oxarium_backend::db::scram::ClientSecret;
 use oxarium_backend::imports::access::{self, Api};
+use oxarium_backend::imports::catalog::View;
 use oxarium_backend::imports::report::DatabaseReport;
 use oxarium_backend::imports::restore::{self, Restorer};
 use oxarium_backend::imports::source::{Patient, SESSION_SETTINGS, SILENCE_MAX, SourceConn, Stream};
 use oxarium_backend::imports::{JobError, catalog};
 use sqlx::{Connection, PgConnection, Row};
 use tokio::net::TcpStream;
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 const PASSWORD: &str = "import-rules";
 const ADA: &str = "0a0a0a0a-0000-4000-8000-000000000001";
 const BOB: &str = "0b0b0b0b-0000-4000-8000-000000000002";
 
+/// The test Postgres, shared by the tests here. Whoever fills it has it alone.
+static SERVER: RwLock<()> = RwLock::const_new(());
+
 /// Two databases of the test Postgres, each with its owner: `{name}_src` and `{name}_dst`.
 struct Sides {
     name: String,
     pg: PgTarget,
+    /// Its turn at [`SERVER`].
+    _turn: Box<dyn Any>,
 }
 
 impl Sides {
     /// `seed` runs at the source as its owner, whose objects are granted to all visitors by default, as Supabase does it.
     async fn start(seed: &str) -> Self {
+        Self::with(Box::new(SERVER.read().await), seed).await
+    }
+
+    async fn with(turn: Box<dyn Any>, seed: &str) -> Self {
         let pg = PgTarget::from_env();
-        let sides = Self { name: format!("oxrules_{}", &Uuid::now_v7().simple().to_string()[20..]), pg };
+        let name = format!("oxrules_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let sides = Self { name, pg, _turn: turn };
         let name = &sides.name;
         let mut admin = PgConnection::connect(&sides.pg.admin_url).await.unwrap();
         data_api::roles(&mut admin).await;
@@ -106,6 +119,7 @@ impl Sides {
         let (mut src, mut dst) = (self.owner("src").await, self.owner("dst").await);
         let cat = catalog::read(&mut src).await?;
         assert!(access::installed(&mut dst).await?);
+        restore::fits(&mut dst, &cat).await?;
         restore::begin(&mut dst).await?;
         let mut restorer = Restorer::new(&mut src, &mut dst, restore::describe(&cat, &[], &api));
         restorer.run(&cat).await?;
@@ -114,6 +128,12 @@ impl Sides {
         restorer.rules(&cat, &api).await?;
         let took = began.elapsed();
         let report = restorer.report;
+        let (held, counted) = (locks_held(&mut dst).await, restore::locks(&cat));
+        println!("a restore of {} tables holds {held} locks, {counted} were counted before", cat.tables.len());
+        assert!(held <= counted, "{held} locks, {counted} were counted before");
+        if report.failed.is_empty() {
+            assert!(counted - held <= 110, "{held} locks, {counted} were counted before");
+        }
         restore::commit(&mut dst).await?;
         Ok((report, took))
     }
@@ -128,6 +148,15 @@ impl Sides {
         run(&mut admin, &format!("DROP ROLE {name}_editors, {name}_staff")).await;
         admin.close().await.ok();
     }
+}
+
+/// What a connection has in the server's lock table.
+async fn locks_held(conn: &mut SourceConn) -> usize {
+    let sql = "SELECT count(DISTINCT (locktype, database, relation, virtualxid, transactionid::text, classid, objid, \
+                                      objsubid))::text \
+               FROM pg_locks WHERE pid = pg_backend_pid() AND NOT fastpath";
+    let found = conn.run(&[sql], 0, 1, 1024).await.unwrap();
+    found.rows[0][0].as_deref().unwrap().parse().unwrap()
 }
 
 async fn run(db: &mut PgConnection, sql: &str) {
@@ -538,6 +567,47 @@ async fn one_right_too_many_ends_the_restore() {
     run(&mut dst, &format!("ALTER DEFAULT PRIVILEGES FOR ROLE {owner} REVOKE EXECUTE ON FUNCTIONS FROM anon")).await;
     sides.import().await.unwrap();
     dst.close().await.ok();
+    sides.drop().await;
+}
+
+/// Everything that a restore makes stays locked until its commit, and a server has room for so many locks only. What is too
+/// large is refused before its first table.
+#[tokio::test]
+async fn what_the_target_cannot_hold_is_refused_before_the_restore() {
+    let seed = "CREATE TYPE public.mood AS ENUM ('good'); \
+                CREATE TABLE public.notes (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text UNIQUE); \
+                CREATE TABLE public.points (x int, y int, note bigint REFERENCES public.notes, felt public.mood); \
+                CREATE INDEX ON public.points (x); \
+                CREATE SEQUENCE public.numbers; CREATE VIEW public.titles AS SELECT id FROM public.notes; \
+                CREATE MATERIALIZED VIEW public.bodies AS SELECT body FROM public.notes; \
+                CREATE INDEX ON public.bodies (body); \
+                CREATE FUNCTION public.two() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;";
+    let sides = Sides::with(Box::new(SERVER.write().await), seed).await;
+    let (mut src, mut dst) = (sides.owner("src").await, sides.owner("dst").await);
+    let mut cat = catalog::read(&mut src).await.unwrap();
+    // `notes` with its long values, two keys and a sequence; `points` with an index and a reference; the other sequence;
+    // the two views, one with long values and an index; the type; the function; the schema.
+    assert_eq!(restore::locks(&cat) - 100, (4 + 4 + 1) + (2 + 1 + 1) + 1 + 2 + (4 + 1) + 1 + 1 + 1);
+    restore::fits(&mut dst, &cat).await.unwrap();
+
+    let own = cat.views.len();
+    cat.views.extend((0..200_000).map(|n| View {
+        schema: "public".to_owned(),
+        name: format!("view_{n}"),
+        materialized: false,
+        toast: false,
+        def: "SELECT 1".to_owned(),
+        options: None,
+    }));
+    let err = restore::fits(&mut dst, &cat).await.unwrap_err();
+    assert_eq!(err.code, "target_too_small");
+    assert!(err.message.contains("with 2 tables") && err.message.ends_with("then import again."), "{}", err.message);
+    // It has kept nothing, and the connection goes on.
+    assert_eq!(locks_held(&mut dst).await, 0);
+    cat.views.truncate(own);
+    restore::fits(&mut dst, &cat).await.unwrap();
+    drop((src, dst));
+    sides.import().await.unwrap();
     sides.drop().await;
 }
 

@@ -385,6 +385,7 @@ async fn open_target(
             "The production database already has tables in a schema the import restores.",
         ));
     }
+    restore::fits(&mut dst, order.cat).await?;
     let deadline = Instant::now() + EXTENSION_WAIT;
     let installed = loop {
         let installed = restore::installed_extensions(&mut dst).await?;
