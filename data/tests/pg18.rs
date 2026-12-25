@@ -179,13 +179,8 @@ async fn the_pipeline_on_postgres() {
     assert!(o.clean);
     let o = run(&mut c, &pg, "dealloc", "SELECT dealloc()::text").await;
     eprintln!("DEALLOCATE ALL in a function: {:?}", o.answered.as_ref().err().map(|e| (&e.code, &e.message)));
-    if code(&o) == "ok" {
-        // Our settings statement went with it: the next request fails at its Bind.
-        let o = c.exchange(&anon, &again, &[]).await.unwrap();
-        eprintln!("after DEALLOCATE ALL: {:?}", o.answered.as_ref().err().map(|e| (&e.code, &e.message)));
-        assert_eq!(code(&o), "26000");
-        assert!(o.clean);
-    }
+    // What clears the session went with it: the connection is not used again.
+    assert_eq!((code(&o).as_str(), o.clean), ("ok", false));
     c.close().await.unwrap();
     admin.close().await.unwrap();
     the_schema_cache_holds_open_objects_only(&addr).await;

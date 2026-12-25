@@ -15,6 +15,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use data_encoding::BASE64URL_NOPAD;
+use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -22,7 +24,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::budget::{Charge, PART, Patience, Room};
-use crate::pipeline::{Broken, Exchange, Settings, Statement, Step};
+use crate::pipeline::{Broken, Exchange, Own, Settings, Statement, Step};
 use crate::wire::{self, Fields, Message, Out, ServerError, WireError, frontend};
 
 #[derive(Debug)]
@@ -86,6 +88,8 @@ pub struct Outcome {
     pub schema_changed: bool,
     /// The planned statement's `Parse` completed (it was sent and is prepared now).
     pub parsed: bool,
+    /// Its `Bind` completed: an error that came after it is the statement's own.
+    pub bound: bool,
     /// The `Close` sent in front of it completed.
     pub closed: bool,
     /// What the rows hold in the budget of bytes (when they were charged).
@@ -127,9 +131,20 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    /// Whether a row of `len` bytes is taken: there is room for it. (Several small ones are charged
-    /// together.) `here`: it was read already.
-    async fn takes(&mut self, len: usize, here: bool) -> bool {
+    /// Takes a row of `len` bytes if no charge is due for it: several small ones are charged together.
+    fn takes(&mut self, len: usize) -> bool {
+        let Some((_, left)) = &mut self.room else { return true };
+        let uncharged = self.uncharged + len + size_of::<Bytes>();
+        if self.dropped.is_some() || len > *left || uncharged >= PART {
+            return false;
+        }
+        *left -= len;
+        self.uncharged = uncharged;
+        true
+    }
+
+    /// Takes a row that [`Self::takes`] did not, if there is room for it. `here`: it was read already.
+    async fn charges(&mut self, len: usize, here: bool) -> bool {
         let Some((room, left)) = &mut self.room else { return true };
         if self.dropped.is_some() {
             self.past += len;
@@ -137,22 +152,15 @@ impl Rows<'_> {
         }
         let holds = self.uncharged + if here { len } else { 0 };
         self.uncharged += len + size_of::<Bytes>();
-        let why = match left.checked_sub(len) {
-            None => Dropped::TooLarge,
-            Some(rest) => {
-                *left = rest;
-                if self.uncharged < PART {
-                    return true;
-                }
-                match room.charge(self.uncharged, holds).await {
-                    Some(c) => {
-                        self.charge.merge(c);
-                        self.uncharged = 0;
-                        return true;
-                    }
-                    None => Dropped::NoRoom,
-                }
-            }
+        let why = if len > *left {
+            Dropped::TooLarge
+        } else if let Some(charge) = room.charge(self.uncharged, holds).await {
+            *left -= len;
+            self.charge.merge(charge);
+            self.uncharged = 0;
+            return true;
+        } else {
+            Dropped::NoRoom
         };
         self.dropped = Some(why);
         self.past = len;
@@ -166,8 +174,8 @@ pub struct Conn<S> {
     stream: S,
     rbuf: BytesMut,
     wbuf: BytesMut,
-    /// The settings statement is prepared on this connection.
-    pub settings_prepared: bool,
+    /// What it prepares for itself.
+    pub own: Own,
     /// The cancel key the router gave (`BackendKeyData`).
     pub cancel_key: Option<Bytes>,
     /// The router it goes through: a cancel goes there, with the key.
@@ -177,11 +185,13 @@ pub struct Conn<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// Sends the startup message and reads up to the first `ReadyForQuery`.
     pub async fn start(stream: S, params: &[(&str, &str)]) -> Result<Self, ConnError> {
+        let mut tag = [0; 16];
+        SystemRandom::new().fill(&mut tag).map_err(|_| std::io::Error::other("no random numbers"))?;
         let mut conn = Self {
             stream,
             rbuf: BytesMut::with_capacity(8192),
             wbuf: BytesMut::with_capacity(1024),
-            settings_prepared: false,
+            own: Own::new(BASE64URL_NOPAD.encode(&tag))?,
             cancel_key: None,
             origin: None,
         };
@@ -210,16 +220,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         loop {
             if let Some(m) = wire::take(&mut self.rbuf)? {
                 return Ok(m);
-            }
-            self.fill().await?;
-        }
-    }
-
-    /// The tag of the next message and the length of its body, both still in front of the buffer.
-    async fn head(&mut self) -> Result<(u8, usize), ConnError> {
-        loop {
-            if let Some(head) = wire::head(&self.rbuf)? {
-                return Ok(head);
             }
             self.fill().await?;
         }
@@ -302,9 +302,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let timeout = settings.timeout();
         let mut messages = self.out();
         let params = params.iter().copied();
-        crate::pipeline::write(&mut messages, self.settings_prepared, settings, &timeout, statement, params)?;
+        crate::pipeline::write(&mut messages, &self.own, settings, &timeout, statement, params)?;
         self.send(messages).await?;
-        let mut x = Exchange::of(self.settings_prepared, statement);
+        let mut x = Exchange::of(self.own.prepared, statement);
         let mut out = Outcome {
             rows: Vec::new(),
             tag: None,
@@ -312,28 +312,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             clean: false,
             schema_changed: false,
             parsed: false,
+            bound: false,
             closed: false,
             charge: Charge::default(),
             dropped: None,
             left: false,
         };
         let mut rows = Rows { room: room.map(|r| (Patience::of(r), r.max)), ..Rows::default() };
-        let settings_parse = u8::from(!self.settings_prepared);
         while !x.done() {
-            let (tag, len) = self.head().await?;
+            let Some((tag, len)) = wire::head(&self.rbuf)? else {
+                self.fill().await?;
+                continue;
+            };
+            // A small message is read where it stands in the buffer.
+            let small = len <= PART;
+            if small && self.rbuf.len() < wire::HEAD + len {
+                self.rbuf.reserve(wire::HEAD + len - self.rbuf.len());
+                self.fill().await?;
+                continue;
+            }
             let step = match tag {
-                _ if len <= PART => x.on(&self.recv().await?)?,
-                b'D' if x.answers() => {
-                    if rows.takes(len, false).await {
-                        let row = self.body(len).await?;
-                        rows.rows.push(row);
-                    } else if settings.read_only && rows.past > DROPPED_MAX {
-                        out.left = true;
-                        break;
-                    } else {
-                        self.pieces(len, |_| {}).await?;
-                    }
-                    Step::Nothing
+                b'D' if x.answers() => Step::Row,
+                _ if small => {
+                    let step = x.on(tag, &self.rbuf[wire::HEAD..wire::HEAD + len])?;
+                    self.rbuf.advance(wire::HEAD + len);
+                    step
                 }
                 b'E' => {
                     let mut fields = Fields::default();
@@ -342,18 +345,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 }
                 b'D' | b'N' | b'S' => {
                     self.pieces(len, |_| {}).await?;
-                    x.on(&Message { tag, body: Bytes::new() })?
+                    x.on(tag, &[])?
                 }
                 _ => return Err(WireError("a message larger than the limit").into()),
             };
             match step {
                 Step::Nothing => {}
-                Step::Row(body) => {
-                    if rows.takes(body.len(), true).await {
-                        rows.rows.push(if body.len() > SHARED { Bytes::copy_from_slice(&body) } else { body });
+                Step::Row => {
+                    if rows.takes(len) || rows.charges(len, small).await {
+                        let row = if len > SHARED {
+                            self.body(len).await?
+                        } else {
+                            self.rbuf.advance(wire::HEAD);
+                            self.rbuf.split_to(len).freeze()
+                        };
+                        rows.rows.push(row);
                     } else if settings.read_only && rows.past > DROPPED_MAX {
                         out.left = true;
                         break;
+                    } else {
+                        self.pieces(len, |_| {}).await?;
                     }
                 }
                 Step::Completed(tag) => out.tag = Some(tag),
@@ -363,11 +374,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             }
         }
         (out.rows, out.charge, out.dropped) = (rows.rows, rows.charge, rows.dropped);
-        // The settings statement is the first Parse when it was sent.
-        if !self.settings_prepared && x.parsed > 0 {
-            self.settings_prepared = true;
-        }
-        out.parsed = statement.prepare && x.parsed > settings_parse;
+        self.own.prepared = x.own_prepared();
+        out.parsed = x.prepared();
+        out.bound = x.bound;
         out.closed = x.closed;
         Ok(out)
     }
