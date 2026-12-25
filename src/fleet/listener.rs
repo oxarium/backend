@@ -3,6 +3,7 @@
 //! up to 60 s), problem+json errors. Separate from the public API: no
 //! cookies, no CORS, no `X-Forwarded-For` (agents connect directly).
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
+use crate::config::DataAddr;
 use crate::error::{AppError, AppResult};
 use crate::fleet::agent::{self, AgentConn, Desired};
 use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
@@ -441,19 +443,39 @@ pub async fn serve(listener: TcpListener, state: AppState, shutdown: impl std::f
     serve_app(listener, state, app, cap, shutdown).await;
 }
 
+/// The listener of `DATA_ADDR` and its address: as given, or for `:port` the overlay address of the
+/// node on this machine. That is the only one of the nodes' addresses that can be bound here.
+async fn bind_data(addr: DataAddr, state: &AppState) -> Result<(TcpListener, SocketAddr), String> {
+    let port = match addr {
+        DataAddr::At(addr) => return Ok((crate::server::listener("data", addr).await?, addr)),
+        DataAddr::OwnNode(port) => port,
+    };
+    let nodes = {
+        let _turn = state.turns.take("data listener").await;
+        crate::repo::fleet::overlay_addresses(&state.db).await.map_err(|e| format!("the nodes' addresses: {e}"))?
+    };
+    let mut refused = None;
+    for ip in nodes.iter().filter_map(|address| address.parse::<Ipv4Addr>().ok()) {
+        let addr = SocketAddr::from((ip, port));
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return Ok((listener, addr)),
+            // Another machine's, or this one's before its agent brings the address up.
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {}
+            Err(err) => refused = Some(format!("cannot bind {addr}: {err}")),
+        }
+    }
+    Err(refused.unwrap_or_else(|| "no node's overlay address is on this machine yet".to_owned()))
+}
+
 /// Binds `DATA_ADDR` (again and again until the address exists: the agent brings up the overlay),
 /// then accepts `oxa-data` connections until `shutdown` resolves, then drains.
-pub async fn serve_data_when_bound(
-    addr: std::net::SocketAddr,
-    state: AppState,
-    shutdown: impl std::future::Future<Output = ()>,
-) {
+pub async fn serve_data_when_bound(addr: DataAddr, state: AppState, shutdown: impl std::future::Future<Output = ()>) {
     tokio::pin!(shutdown);
     let mut pause = Duration::from_secs(1);
-    let listener = loop {
-        match crate::server::listener("data", addr).await {
-            Ok(listener) => break listener,
-            Err(err) => tracing::warn!(addr = %addr, error = %err, "data listener: cannot bind yet"),
+    let (listener, bound) = loop {
+        match bind_data(addr, &state).await {
+            Ok(bound) => break bound,
+            Err(err) => tracing::warn!(error = %err, "data listener: cannot bind yet"),
         }
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
@@ -461,7 +483,14 @@ pub async fn serve_data_when_bound(
         }
         pause = (pause * 2).min(Duration::from_secs(30));
     };
-    tracing::info!(addr = %addr, "data listener ready");
+    let _ = state.fleet.data_listener.set(bound);
+    tracing::info!(addr = %bound, "data listener ready");
+    if matches!(addr, DataAddr::OwnNode(_)) {
+        // Only now is it known what the instances are told; after a restore they have the address
+        // of the server that was lost.
+        let _turn = state.turns.take("data workload").await;
+        crate::service::data_workload::maintenance(&state).await;
+    }
     let app = data_router(state.clone());
     serve_app(listener, state, app, DATA_CONNECTIONS, shutdown).await;
 }

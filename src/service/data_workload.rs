@@ -3,13 +3,15 @@
 //! routers' `data` listeners, nothing else). It exists only while a project has the API on, and goes
 //! 10 minutes after the last one. Kept in step by [`ensure`]: at start, after a switch, and every
 //! minute from the jobs (a DB router that moved is in the list within a minute; the snapshot names
-//! it at once, so the new router's databases wait that long at most).
+//! it at once, so the new router's databases wait that long at most), and with `DATA_ADDR=:port`
+//! as soon as the `data` listener has its address.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use uuid::Uuid;
 
+use crate::config::DataAddr;
 use crate::domain::Pool;
 use crate::error::AppResult;
 use crate::fleet::model::{ContainerSpec, EgressTo, HealthSpec, PortSpec, Resources};
@@ -29,7 +31,22 @@ const UNUSED_FOR_S: i64 = 600;
 /// What the agent accepts in `egress_to`.
 const EGRESS_MAX: usize = 16;
 
-/// The spec: `control` is `DATA_ADDR`, `routers` the overlay addresses of the DB routers.
+/// Where the instances find this control plane: `DATA_ADDR` as given, or for `:port` the address its
+/// listener got on this machine. `None` until it has one; then [`ensure`] runs again.
+fn control(state: &AppState) -> Option<SocketAddrV4> {
+    let addr = match state.config.fleet.data_addr? {
+        DataAddr::At(addr) => addr,
+        DataAddr::OwnNode(_) => *state.fleet.data_listener.get()?,
+    };
+    // Checked at start (config.rs): DATA_IMAGE needs DATA_ADDR on IPv4.
+    match addr {
+        SocketAddr::V4(addr) => Some(addr),
+        SocketAddr::V6(_) => None,
+    }
+}
+
+/// The spec: `control` is where the `data` listener is, `routers` the overlay addresses of the DB
+/// routers.
 pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr]) -> ContainerSpec {
     let mut egress_to = vec![EgressTo { address: control.ip().to_string(), port: control.port() }];
     for router in routers {
@@ -74,8 +91,7 @@ pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr]) -> Contain
 /// Creates, updates or removes the workload (idempotent; every replica may run it).
 pub async fn ensure(state: &AppState) -> AppResult<()> {
     let Some(image) = state.config.databases.data_image.as_deref() else { return Ok(()) };
-    // Checked at start (config.rs): DATA_IMAGE needs DATA_ADDR on IPv4.
-    let Some(SocketAddr::V4(control)) = state.config.fleet.data_addr else { return Ok(()) };
+    let Some(control) = control(state) else { return Ok(()) };
     let wanted: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_data_api WHERE enabled)").fetch_one(&state.db).await?;
     let routers: Vec<Option<String>> = sqlx::query_scalar(

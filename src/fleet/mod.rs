@@ -95,6 +95,8 @@ pub struct Fleet {
     /// this replica just started (a crash between a commit and its bump).
     /// The scheduler then propagates without a version change.
     pub peers_owed: std::sync::atomic::AtomicBool,
+    /// Where the data listener answers, once it does (`DATA_ADDR`).
+    pub data_listener: std::sync::OnceLock<std::net::SocketAddr>,
 }
 
 /// See [`Fleet::snapshots`].
@@ -129,6 +131,7 @@ impl Fleet {
             snapshots: tokio::sync::Semaphore::new(CONCURRENT_SNAPSHOTS),
             peers_bumper: crate::coalesce::Coalescer::default(),
             peers_owed: std::sync::atomic::AtomicBool::new(false),
+            data_listener: std::sync::OnceLock::new(),
         })
     }
 

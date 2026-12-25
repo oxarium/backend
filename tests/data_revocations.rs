@@ -8,6 +8,8 @@ mod common;
 
 use common::TestApp;
 use http::StatusCode;
+use oxarium_backend::domain::Pool;
+use oxarium_backend::fleet::listener;
 use oxarium_backend::repo::data_api::DataApiRow;
 use oxarium_backend::service::data_revocations::{self as revocations, Scope};
 use oxarium_backend::service::data_workload;
@@ -269,6 +271,71 @@ async fn the_data_workload_lives_while_a_project_has_the_api_on() {
         .unwrap();
     data_workload::ensure(&app.state).await.unwrap();
     assert!(spec().await.is_none(), "gone 10 minutes after the last project");
+}
+
+/// `DATA_ADDR=:port` is the overlay address of the node on this machine, not the first node's: a
+/// restored server is a new node beside the record of the lost one, and its service must not go on
+/// asking the lost one's address.
+#[tokio::test]
+async fn the_data_listener_is_on_this_servers_own_node() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("DATA_IMAGE".to_owned(), "registry.example/oxa-data:0.1.0".to_owned());
+        env.insert("DATA_ADDR".to_owned(), ":18446".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "On").await;
+    switch(&app, project, true).await;
+    // The lost server, a node on another machine, and this one (all of 127/8 is on this machine).
+    let nodes = [(1, "127.0.0.31", "removed"), (2, "192.0.2.2", "ready"), (3, "127.0.0.33", "ready")];
+    for (index, address, status) in nodes {
+        sqlx::query(
+            "INSERT INTO nodes (id, hostname, pool, status, cpu_millis, memory_bytes, disk_bytes, advertise_address, \
+             wg_public_key, wg_listen_port, ipam_index, overlay_address, instance_subnet) \
+             VALUES ($1, 'server-' || $2::int, 'system', $3, 2000, 2147483648, 42949672960, '192.0.2.' || $2::int, \
+             'key' || $2::int, 51820, $2, $4, '10.96.' || $2::int || '.0/24')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(index)
+        .bind(status)
+        .bind(address)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    }
+    // What the backup brought back.
+    let lost = data_workload::spec("registry.example/oxa-data:0.1.0", "127.0.0.31:18446".parse().unwrap(), &[]);
+    oxarium_backend::repo::workloads::insert(&app.owner_db, Uuid::now_v7(), "data", Pool::Edge, 1, &lost)
+        .await
+        .unwrap();
+    let told = || async {
+        let spec: serde_json::Value = sqlx::query_scalar("SELECT spec FROM system_workloads WHERE name = 'data'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+        (spec["env"]["OXARIUM_DATA_CONTROL_PLANE"].clone(), spec["egress_to"].clone())
+    };
+    data_workload::ensure(&app.state).await.unwrap();
+    assert_eq!(told().await.0, "127.0.0.31:18446", "nothing better is known before the listener has an address");
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(listener::serve_data_when_bound(
+        app.state.config.fleet.data_addr.unwrap(),
+        app.state.clone(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let here = (json!("127.0.0.33:18446"), json!([{ "address": "127.0.0.33", "port": 18446 }]));
+    let begun = std::time::Instant::now();
+    while told().await != here {
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20), "{:?}", told().await);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::net::TcpStream::connect("127.0.0.33:18446").await.expect("the listener is where the instances ask");
+    assert!(tokio::net::TcpStream::connect("127.0.0.31:18446").await.is_err(), "and nowhere else");
+    drop(stop);
+    tokio::time::timeout(std::time::Duration::from_secs(20), serving).await.unwrap().unwrap();
 }
 
 /// `seq` is in commit order (fleet-protocol.md): a statement that commits later never has a lower
