@@ -11,6 +11,16 @@
    "reason": "By design (auth.md, second step): when a key takes a factor away, every session of the account ends. At GoTrue they go on at aal1."
   },
   {
+   "step": "passkey.startRegistration*",
+   "field": "*authenticatorSelection.requireResidentKey",
+   "reason": "An extra field of the standard, for browsers that know only the older word for what residentKey says."
+  },
+  {
+   "step": "passkey.verifyRegistration: another question",
+   "field": "*code",
+   "reason": "By design (auth.md, passkeys): a question is not stored, so an answer that comes with the id of another one is refused like one with an id that nobody knows. GoTrue has both in its database, and finds that the answer does not fit the other."
+  },
+  {
    "step": "passkey.startRegistration: there is one",
    "field": "*excludeCredentials[].transports*",
    "reason": "An extra field of the standard: the ways to reach a device that has a passkey already, so that the browser asks it."
