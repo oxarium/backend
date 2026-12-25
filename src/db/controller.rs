@@ -870,6 +870,8 @@ async fn restore_step(
         Some(t) if running(t) => {
             // Switch routes to the restored instance, then drop the old one.
             repo::databases::set_instances(&mut *conn, row.id, Some(t.id), None).await?;
+            // A system migration applied after the moment it went back to is not in it.
+            repo::databases::forget_system_migrations(&mut *conn, row.id).await?;
             if row.kind == crate::domain::DatabaseKind::Workspace {
                 // Its sign-in sessions came back with it (auth.md "Restore").
                 sqlx::query("UPDATE databases SET revoke_sessions = true WHERE id = $1")
@@ -1032,6 +1034,11 @@ async fn move_step(
                 audit(conn, row, "database.unarchived", json!({ "node_id": t.node_id })).await?;
                 *routes = true;
                 return Ok(());
+            }
+            if force {
+                // Without a clean stop the source's last minutes are lost, and with them a system
+                // migration applied in them.
+                repo::databases::forget_system_migrations(&mut *conn, row.id).await?;
             }
             audit(
                 conn,
@@ -1230,9 +1237,11 @@ async fn handle_operations(conn: &mut PgConnection, state: &AppState, effects: &
         match op.kind.as_str() {
             "postgres.system_migration" if succeeded => {
                 if let (Some(db), Some(name)) = (op.database_id, op.params.get("name").and_then(Value::as_str)) {
-                    // Every migration of the batch applied, the last one too.
+                    // Every migration of the batch applied, the last one too (a restored
+                    // database's batch is named after it and the instance, [`migration_batch`]).
                     let sql = op.params.get("sql").and_then(Value::as_str).unwrap_or_default();
-                    for applied in batch_names(sql).into_iter().chain([name]) {
+                    let last = name.split('.').next().unwrap_or(name);
+                    for applied in batch_names(sql).into_iter().chain([last]) {
                         repo::databases::record_system_migration(&mut *tx, db, applied).await?;
                     }
                 }
@@ -1369,7 +1378,10 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
             None
         };
         // All pending migrations in one operation (e2e B10).
-        let Some((name, sql)) = migration_batch(&pending, verifier.as_deref(), production.as_deref()) else { continue };
+        let restored = c.restored.then_some(c.instance_id);
+        let Some((name, sql)) = migration_batch(&pending, verifier.as_deref(), production.as_deref(), restored) else {
+            continue;
+        };
         let mut tx = conn.begin().await?;
         repo::fleet::lock_nodes(&mut tx, &[c.node_id]).await?;
         let queued = repo::databases::insert_operation(
@@ -1401,11 +1413,18 @@ const BATCH_SQL_MAX: usize = 448 * 1024;
 /// the node's `_platform.system_migrations` lists all of them. Stops before
 /// a migration that cannot be rendered yet (no `platform` verifier) or that
 /// would make the script too large.
+///
+/// A database `restored` from its backups (the instance they were restored
+/// into) has some of them, and only it knows which: a later one may be there
+/// and an earlier one not. So each asks for itself ([`once`]), and the
+/// operation has a name of its own: the agent skips one whose name the
+/// database has.
 fn migration_batch(
     pending: &[&migrations::SystemMigration],
     verifier: Option<&str>,
     production: Option<&[(Uuid, Uuid)]>,
-) -> Option<(&'static str, String)> {
+    restored: Option<Uuid>,
+) -> Option<(String, String)> {
     let mut parts: Vec<(&'static str, String)> = Vec::new();
     let mut bytes = 0;
     for m in pending {
@@ -1416,12 +1435,16 @@ fn migration_batch(
         bytes += sql.len() + 128;
         parts.push((m.name, sql));
     }
-    let (last, _) = *parts.last()?;
+    let last = parts.last()?.0;
     let mut script = String::with_capacity(bytes);
     for (i, (name, sql)) in parts.iter().enumerate() {
         script.push_str(BATCH_MARKER);
         script.push_str(name);
         script.push('\n');
+        if restored.is_some() {
+            script.push_str(&once(name, sql));
+            continue;
+        }
         script.push_str(sql);
         script.push_str("\n;\n");
         if i + 1 < parts.len() {
@@ -1431,7 +1454,18 @@ fn migration_batch(
             ));
         }
     }
-    Some((last, script))
+    Some((restored.map_or_else(|| last.to_owned(), |instance| format!("{last}.{instance}")), script))
+}
+
+/// A migration that applies and records itself unless the database has it.
+fn once(name: &str, sql: &str) -> String {
+    format!(
+        "DO $oxarium_once$\nBEGIN\n\
+         IF NOT EXISTS (SELECT 1 FROM _platform.system_migrations WHERE name = '{name}') THEN\n\
+         EXECUTE $oxarium_sql${sql}$oxarium_sql$;\n\
+         INSERT INTO _platform.system_migrations (name) VALUES ('{name}');\n\
+         END IF;\nEND\n$oxarium_once$;\n"
+    )
 }
 
 /// Names of the migrations a batch script holds (known names only).
@@ -1462,26 +1496,46 @@ mod tests {
         use crate::domain::DatabaseKind;
         let all: Vec<_> = migrations::for_kind(DatabaseKind::Workspace, true).collect();
         // Without the `platform` verifier the batch stops before the auth migrations.
-        let Some((last, sql)) = migration_batch(&all, None, None) else { panic!("no batch") };
+        let Some((last, sql)) = migration_batch(&all, None, None, None) else { panic!("no batch") };
         assert_eq!(last, "0003_workspace_users_view_read");
         assert_eq!(batch_names(&sql), ["0001_platform", "0002_workspace_schemas", "0003_workspace_users_view_read"]);
         assert_eq!(sql.matches("INSERT INTO _platform.system_migrations").count(), 2, "the last is the agent's");
         assert!(sql.contains("VALUES ('0001_platform') ON CONFLICT DO NOTHING"));
         let verifier = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
         let production = [(Uuid::from_u128(1), Uuid::from_u128(2))];
-        let Some((last, sql)) = migration_batch(&all[3..], Some(verifier), Some(&production)) else {
+        let Some((last, sql)) = migration_batch(&all[3..], Some(verifier), Some(&production), None) else {
             panic!("no auth batch")
         };
-        assert_eq!(Some(last), all.last().map(|m| m.name));
+        assert_eq!(Some(last.as_str()), all.last().map(|m| m.name));
         assert_eq!(batch_names(&sql), all[3..].iter().map(|m| m.name).collect::<Vec<_>>());
         assert!(sql.len() < 512 * 1024);
-        assert_eq!(migration_batch(&all[3..4], None, None), None, "nothing renderable");
+        assert_eq!(migration_batch(&all[3..4], None, None, None), None, "nothing renderable");
         // Without the production environments the batch stops before the first that needs them (the
         // writers of the shared attributes are every project).
-        let Some((last, _)) = migration_batch(&all[3..], Some(verifier), None) else { panic!("no batch") };
+        let Some((last, _)) = migration_batch(&all[3..], Some(verifier), None, None) else { panic!("no batch") };
         assert_eq!(last, crate::enduser::schema::ADMIN);
         // An operation of an older control plane carries no markers.
         assert!(batch_names("CREATE SCHEMA x;\n-- oxarium:system_migration nope\n").is_empty());
+    }
+
+    #[test]
+    fn a_restored_databases_migrations_each_ask_whether_they_are_there() {
+        use crate::domain::DatabaseKind;
+        let all: Vec<_> = migrations::for_kind(DatabaseKind::Workspace, true).collect();
+        let verifier = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
+        let production = [(Uuid::from_u128(1), Uuid::from_u128(2))];
+        let instance = Uuid::from_u128(3);
+        let Some((name, sql)) = migration_batch(&all, Some(verifier), Some(&production), Some(instance)) else {
+            panic!("no batch")
+        };
+        // The database may have the last one and lack another: under that name the agent would run nothing.
+        assert_eq!(name, format!("{}.{instance}", migrations::ENDED_ACCOUNTS));
+        assert_eq!(batch_names(&sql), all.iter().map(|m| m.name).collect::<Vec<_>>());
+        assert_eq!(sql.matches("IF NOT EXISTS (SELECT 1 FROM _platform.system_migrations").count(), all.len());
+        // No script ends the quotes around it.
+        assert_eq!(sql.matches("$oxarium_sql$").count(), 2 * all.len());
+        assert_eq!(sql.matches("$oxarium_once$").count(), 2 * all.len());
+        assert!(sql.len() < 512 * 1024);
     }
 
     #[test]

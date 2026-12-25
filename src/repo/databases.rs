@@ -1882,6 +1882,17 @@ pub async fn record_system_migration(
         .map(|_| ())
 }
 
+/// The database came back from its backups, which may end before a system
+/// migration recorded here: all go out again, and each looks in the database
+/// whether it is there.
+pub async fn forget_system_migrations(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM database_system_migrations WHERE database_id = $1")
+        .bind(database_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// Ready databases with a running serving instance that miss a system
 /// migration and have no open or recently failed one.
 #[derive(Clone, Debug, FromRow)]
@@ -1893,6 +1904,8 @@ pub struct MigrationCandidate {
     pub node_id: Uuid,
     /// The workspace has end-user sign-in enabled (Workspace DBs only).
     pub auth: bool,
+    /// The instance was restored from backups.
+    pub restored: bool,
     pub applied: Vec<String>,
 }
 
@@ -1945,6 +1958,7 @@ pub async fn migration_candidates(
 ) -> Result<Vec<MigrationCandidate>, sqlx::Error> {
     sqlx::query_as(
         "SELECT d.id, d.kind, i.id AS instance_id, i.node_id, a.workspace_id IS NOT NULL AS auth, \
+                COALESCE(i.spec->'init'->>'mode' = 'restore', false) AS restored, \
                 COALESCE((SELECT array_agg(name ORDER BY name) FROM database_system_migrations m \
                           WHERE m.database_id = d.id), '{}') AS applied \
          FROM databases d JOIN instances i ON i.id = d.instance_id JOIN nodes n ON n.id = i.node_id \
