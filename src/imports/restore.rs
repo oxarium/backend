@@ -224,7 +224,7 @@ fn create_view(v: &View) -> String {
 /// the protocol already allows only one statement).
 fn starts_with_any(def: &str, prefixes: &[&str]) -> bool {
     let head = def.trim_start();
-    prefixes.iter().any(|p| head.len() >= p.len() && head[..p.len()].eq_ignore_ascii_case(p))
+    prefixes.iter().any(|p| head.get(..p.len()).is_some_and(|start| start.eq_ignore_ascii_case(p)))
 }
 
 pub struct Restorer<'a, S, T> {
@@ -676,5 +676,7 @@ mod tests {
         assert_eq!(create_view(&view), "CREATE VIEW \"public\".\"v\" WITH (security_invoker=true) AS SELECT 1");
         assert!(starts_with_any("  create index i ON t (a)", &["CREATE INDEX "]));
         assert!(!starts_with_any("DROP TABLE t", &["CREATE INDEX "]));
+        // Whoever answers as a source may answer anything: here the word ends within a character.
+        assert!(!starts_with_any("CREATE INDEX\u{20ac} i", &["CREATE INDEX "]));
     }
 }
