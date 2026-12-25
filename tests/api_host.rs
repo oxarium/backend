@@ -16,9 +16,12 @@ use axum::body::Body;
 use common::stack::{HOST, api_host};
 use data_encoding::BASE64URL_NOPAD;
 use http::{HeaderMap, Method, Request, StatusCode};
+use oxarium_backend::enduser::flow::{new_token, token_hash};
 use oxarium_backend::enduser::keys::{KeyKind, Signer};
 use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
+use oxarium_backend::enduser::{connect, store, users};
 use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::wsdb::Conn;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
@@ -1279,7 +1282,9 @@ async fn an_anonymous_sign_in_follows_the_projects_setting() {
     let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["user"]["is_anonymous"], true, "{}", r.text);
+    assert_eq!((&r.body["user"]["email"], r.body["user"].get("confirmed_at")), (&json!(""), None), "{}", r.text);
     assert_eq!(r.body["user"]["user_metadata"]["theme"], "dark", "{}", r.text);
+    assert_eq!(r.body["user"]["app_metadata"], json!({}), "a guest came in by no provider: {}", r.text);
     let access = r.body["access_token"].as_str().unwrap().to_owned();
     assert_eq!(claims_of(&access)["is_anonymous"], true);
     let r = site.get_user(&site.a, "", &access).await;
@@ -2850,8 +2855,7 @@ async fn a_named_statement_follows_a_migration() {
     .await
     .unwrap();
     let user = oxarium_backend::enduser::store::gotrue_user(&mut conn, sub, session, site.a_id, false).await;
-    let user: Value = serde_json::from_str(user.unwrap().unwrap().user.get()).unwrap();
-    assert_eq!(user["email"], json!(EMAIL));
+    assert_eq!(user.unwrap().unwrap().user().value().unwrap()["email"], json!(EMAIL));
     let rows = conn.run(std::slice::from_ref(&shape)).await.unwrap().remove(0).rows;
     assert_eq!(rows, vec![vec![Some("2".to_owned()), Some("3".to_owned())]], "the view's new shape");
     assert!(conn.statements().0 > parses, "the changed shape was parsed again");
@@ -3301,6 +3305,71 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
     assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_admin")));
     let r = site.call(&host, Method::GET, "/auth/v1/admin/audit", &[("authorization", &good)], None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+/// `listUsers` shows an account as `getUserById` does, only without its identities. A page that would be longer than
+/// 8 MiB is refused whole, and with fewer accounts on a page every one of them is seen once.
+#[tokio::test]
+async fn a_page_of_users_is_whole_or_refused() {
+    // One of them is the account the site starts with.
+    const PEOPLE: usize = 600;
+    let site = site().await;
+    let (host, good) = (api_host(&site.a), format!("Bearer {}", site.a_secret));
+    let get = async |path: String| {
+        site.call(&host, Method::GET, &format!("/auth/v1/admin/users{path}"), &[("authorization", &good)], None).await
+    };
+    let mut db = site.stack.admin().await;
+    sqlx::query(
+        "WITH people AS (INSERT INTO auth.users (id, email, email_verified) \
+                         SELECT gen_random_uuid(), 'p' || n || '@example.test', true FROM generate_series(1, $2) n \
+                         RETURNING id, email) \
+         INSERT INTO auth.consents (user_id, project_id, email, email_confirmed_at, user_metadata) \
+         SELECT id, $1, email, now(), jsonb_build_object('note', repeat('x', 15000), 'at', jsonb_build_array(1, email)) \
+           FROM people",
+    )
+    .bind(site.a_id)
+    .bind(PEOPLE as i32 - 1)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auth.identities (user_id, provider, subject, email, project_id) \
+         SELECT u.id, 'google', 'g-1', u.email, $1 FROM auth.users u WHERE u.email = 'p1@example.test'",
+    )
+    .bind(site.a_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.ok();
+
+    let r = get("?per_page=1000".to_owned()).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("validation_failed")), "{}", r.text);
+    assert!(r.text.contains("8 MiB"), "{}", r.text);
+
+    let mut seen = std::collections::HashSet::new();
+    for page in 1..=PEOPLE / 50 {
+        let r = get(format!("?per_page=50&page={page}")).await;
+        assert_eq!((r.status, r.headers["x-total-count"].to_str().unwrap()), (StatusCode::OK, "600"));
+        let users = r.body["users"].as_array().unwrap();
+        assert_eq!(users.len(), 50, "page {page}");
+        seen.extend(users.iter().map(|user| user["id"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(seen.len(), PEOPLE);
+    let r = get(format!("?per_page=50&page={}", PEOPLE / 50 + 1)).await;
+    assert_eq!(
+        (r.status, &r.body["users"], r.headers["x-total-count"].to_str().unwrap()),
+        (StatusCode::OK, &json!([]), "600")
+    );
+
+    let r = get("?filter=p1@example".to_owned()).await;
+    let listed = r.body["users"][0].clone();
+    assert_eq!((&listed["email"], &r.body["aud"]), (&json!("p1@example.test"), &json!("authenticated")));
+    assert_eq!(listed["app_metadata"]["providers"], json!(["google"]));
+    let mut alone = get(format!("/{}", listed["id"].as_str().unwrap())).await.body;
+    assert_eq!(alone["identities"].as_array().unwrap().len(), 2);
+    alone["identities"] = Value::Null;
+    assert_eq!(alone, listed);
+    site.stack.teardown().await;
 }
 
 /// A5 `createUser`: an account of this project only, the same whoever has the address elsewhere;
@@ -4433,6 +4502,212 @@ async fn the_console_mails_a_password_link_writes_attributes_and_exports() {
     site.stack.teardown().await;
 }
 
+/// How many wait for a lock in the workspace's database.
+async fn waiting(site: &Site) -> i64 {
+    let sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    site.stack.scalar(sql).await
+}
+
+/// A moment, between two looks at who waits.
+async fn moment() {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+/// The refresh token of hash `hash` that follows `presented`.
+fn following<'a>(presented: &'a store::Presented, hash: &'a str) -> store::NewRefresh<'a> {
+    let g = &presented.granted;
+    store::NewRefresh {
+        id: Uuid::now_v7(),
+        family_id: g.family_id,
+        token_hash: hash,
+        user_id: g.profile.holder,
+        session_id: g.session_id,
+        client_id: &g.client_id,
+        project_id: g.project_id,
+        scope: &g.scope,
+        env: &g.env,
+        confidential: presented.confidential,
+    }
+}
+
+/// A refresh in its two halves: the token is locked and read, then the next one is written and committed.
+struct Refreshing {
+    conn: Conn,
+    /// Its connection, as Postgres names it.
+    pid: i64,
+    presented: store::Presented,
+}
+
+impl Refreshing {
+    /// None when there is no such token (any more).
+    async fn begin(site: &Site, token: &str) -> Option<Self> {
+        let mut conn = connect(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
+        let pid = conn.query_one("SELECT to_jsonb(pg_backend_pid())", Vec::new()).await.unwrap();
+        let presented = store::lock_refresh(&mut conn, &token_hash(token), None).await.unwrap()?;
+        Some(Self { conn, pid, presented })
+    }
+
+    /// Returns the next token.
+    async fn end(mut self) -> String {
+        let next = new_token().unwrap();
+        let hash = token_hash(&next);
+        let new = following(&self.presented, &hash);
+        store::rotate(&mut self.conn, self.presented.id, &new, "k1", b"sealed").await.unwrap();
+        next
+    }
+
+    /// Returns once somebody waits for it.
+    async fn waited_for(&self, site: &Site) {
+        let sql = format!("SELECT count(*) FROM pg_stat_activity WHERE {} = ANY(pg_blocking_pids(pid))", self.pid);
+        while site.stack.scalar(&sql).await == 0 {
+            moment().await;
+        }
+    }
+}
+
+/// Whoever is signed out while their apps refresh is signed out, also of a single sign-on that stays for other
+/// projects, and also when one app refreshes twice while the sign-out waits for another one.
+#[tokio::test]
+async fn a_refresh_that_has_begun_ends_with_the_sign_out() {
+    let site = site().await;
+    let (host, secret) = (api_host(&site.a), format!("Bearer {}", site.a_secret));
+    let mut admin = site.stack.admin().await;
+    for way in ["signOut", "a password from the key", "the person's sessions", "the token revoked"] {
+        // Two single sign-ons, each with a token of the other project too.
+        let (first, second) = (site.sign_in(&site.a, "").await, site.sign_in(&site.a, "").await);
+        let [one, two] = [&first, &second].map(|signed| signed.body["refresh_token"].as_str().unwrap());
+        let shared = format!(
+            "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
+                                                      project_id, scope, env, confidential, expires_at) \
+             SELECT uuidv7(), uuidv7(), sha256('b'::bytea || token_hash), user_id, session_id, '{}', '{}', scope, env, \
+                    confidential, expires_at FROM auth_private.refresh_tokens; \
+             UPDATE auth_private.sessions SET project_id = NULL",
+            site.b, site.b_id
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(shared)).execute(&mut admin).await.unwrap();
+        let access = second.body["access_token"].as_str().unwrap();
+        let claims = claims_of(access);
+        let way_out = async {
+            let r = match way {
+                "signOut" => {
+                    let bearer = format!("Bearer {access}");
+                    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+                    site.call(&host, Method::POST, "/auth/v1/logout?scope=global", &headers, None).await
+                }
+                "a password from the key" => {
+                    let path = format!("/auth/v1/admin/users/{}", claims["sub"].as_str().unwrap());
+                    let headers = [("authorization", secret.as_str())];
+                    site.call(&host, Method::PUT, &path, &headers, Some(json!({ "password": PASSWORD }))).await
+                }
+                "the token revoked" => {
+                    let headers = [("content-type", "application/x-www-form-urlencoded")];
+                    let form = format!("token={one}&client_id={}", site.a);
+                    let path = "/auth/v1/oauth/revoke";
+                    site.call_from("203.0.113.7:40000", &host, Method::POST, path, &headers, Some(form)).await
+                }
+                _ => {
+                    let (state, workspace) = (&site.stack.app.state, site.stack.owner.workspace_id);
+                    let person = "SELECT DISTINCT user_id::text FROM auth_private.sessions".to_owned();
+                    let person = site.stack.text(person).await.parse().unwrap();
+                    let mut conn = connect(state, workspace).await.unwrap();
+                    let ended = users::revoke_sessions(&mut conn, person).await.unwrap();
+                    assert!(ended.is_some_and(|ended| !ended.is_empty()));
+                    return;
+                }
+            };
+            assert!(r.status.is_success(), "{way}: {}", r.text);
+        };
+        let first = Refreshing::begin(&site, one).await.unwrap();
+        let refreshes = async {
+            first.waited_for(&site).await;
+            if way == "the token revoked" {
+                first.end().await;
+                return;
+            }
+            let second = Refreshing::begin(&site, two).await.unwrap();
+            let next = first.end().await;
+            second.waited_for(&site).await;
+            // The first app at once again: it waits for the sign-out too, and then there is no token.
+            let again = Refreshing::begin(&site, &next);
+            tokio::pin!(again);
+            let mut begun = None;
+            while begun.is_none() && waiting(&site).await < 2 {
+                begun = tokio::time::timeout(std::time::Duration::from_millis(5), &mut again).await.ok();
+            }
+            second.end().await;
+            let begun = match begun {
+                Some(begun) => begun,
+                None => again.await,
+            };
+            if let Some(again) = begun {
+                again.end().await;
+            }
+        };
+        tokio::join!(way_out, refreshes);
+        let left = async |project: Uuid| {
+            let sql = "SELECT count(*) FROM auth_private.refresh_tokens WHERE rotated_at IS NULL AND project_id =";
+            site.stack.scalar(&format!("{sql} '{project}'")).await
+        };
+        let expected = match way {
+            "the token revoked" => (1, 2),
+            "the person's sessions" => (0, 0),
+            _ => (0, 2),
+        };
+        assert_eq!((left(site.a_id).await, left(site.b_id).await), expected, "{way}");
+        sqlx::raw_sql("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+    }
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// An account that joins its person locks the user, the sessions and the tokens, and so does a refresh: the second of
+/// the two waits, and Postgres need not end one of them.
+#[tokio::test]
+async fn a_refresh_and_a_joining_account_do_not_wait_for_each_other() {
+    let site = site().await;
+    let signed = site.sign_in(&site.a, "").await;
+    let token = signed.body["refresh_token"].as_str().unwrap();
+    let mut join = site.stack.admin().await;
+    sqlx::raw_sql("BEGIN; SELECT 1 FROM auth.users FOR UPDATE").execute(&mut join).await.unwrap();
+    let (refreshed, ()) = tokio::join!(site.refresh(&site.a, "", token), async {
+        while waiting(&site).await == 0 {
+            moment().await;
+        }
+        let rest = "UPDATE auth_private.sessions SET last_seen_at = now(); \
+                    UPDATE auth_private.refresh_tokens SET scope = scope; COMMIT";
+        sqlx::raw_sql(rest).execute(&mut join).await.unwrap();
+    });
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.text);
+    let again = site.refresh(&site.a, "", refreshed.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text);
+    join.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// A code redeemed while its session ends stores no token: it is a code that is not known, and no error of ours.
+#[tokio::test]
+async fn a_code_redeemed_while_its_session_ends_stores_no_token() {
+    let site = site().await;
+    let signed = site.sign_in(&site.a, "").await;
+    let token = signed.body["refresh_token"].as_str().unwrap();
+    let Refreshing { mut conn, presented, .. } = Refreshing::begin(&site, token).await.unwrap();
+    conn.rollback().await.unwrap();
+    let new = following(&presented, "00");
+    let mut admin = site.stack.admin().await;
+    sqlx::raw_sql("BEGIN; DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+    let (stored, ()) = tokio::join!(store::create_refresh(&mut conn, &new), async {
+        while waiting(&site).await == 0 {
+            moment().await;
+        }
+        sqlx::raw_sql("COMMIT").execute(&mut admin).await.unwrap();
+    });
+    assert!(!stored.unwrap(), "it ended meanwhile");
+    assert!(!store::create_refresh(&mut conn, &new).await.unwrap(), "it has ended");
+    drop(conn);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
 /// Every way out tells the Data API exactly what ended (fleet-protocol.md "Data API service"): with the API on
 /// for A, the account signs in twice, leaves by one way, and the entries written since name exactly the sessions
 /// that ended (the one that must stay is not among them); a ban and a deletion close the account before and after.
@@ -5092,6 +5367,12 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
           WHERE i.provider = 'github' AND i.subject = '777' AND i.project_id IS NULL AND u.email = '{EMAIL}'"
     );
     assert_eq!(site.stack.scalar(&person).await, 1, "the identity is the person's");
+    // The app learns which login it was from the session, for the identity is not the account's own.
+    let github = json!({ "provider": "github", "providers": ["github"] });
+    assert_eq!(r.body["user"]["app_metadata"], github, "{}", r.text);
+    let claims = claims_of(r.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["app_metadata"], github);
+    assert_eq!(claims["amr"], json!([{ "method": "oauth", "timestamp": claims["amr"][0]["timestamp"] }]));
 }
 
 /// A site whose workspace has GitHub on (the stub, client `gh-client`), and the stub.

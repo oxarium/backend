@@ -98,11 +98,6 @@
    "reason": "GoTrue's answer to admin.createUser leaves confirmed_at out though email_confirmed_at is set; ours answers both, as every other call of both does."
   },
   {
-   "step": "admin.inviteUserByEmail",
-   "field": "0.body:*confirmed_at",
-   "reason": "GoTrue leaves confirmed_at and email_confirmed_at out of an invited account that has not accepted; ours answers them as null."
-  },
-  {
    "step": "admin.customProviders.listProviders",
    "reason": "By design: providers are the workspace's and set in its sign-in settings, not per project through the API, so the call is 403."
   }

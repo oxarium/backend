@@ -38,16 +38,17 @@ use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::member::Waiting;
 use crate::enduser::pages::{T, html_to, origin_of};
+use crate::enduser::profile;
 use crate::enduser::session::{self, ForApp, Proof, Refused};
 use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
-use crate::enduser::store::{self, NewGrant, NewSession, PasswordWay, User};
+use crate::enduser::store::{self, NewGrant, NewSession, PasswordWay, User, Way};
 use crate::enduser::token::{self, Caller};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::error::AppError;
 use crate::params;
 use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
-use crate::wsdb::{Conn, statement};
+use crate::wsdb::{Conn, Json, statement};
 
 pub mod admin;
 mod id_token;
@@ -229,7 +230,7 @@ pub(crate) fn key_from_a_browser(headers: &HeaderMap) -> Response {
 }
 
 /// A JSON answer that the envelope leaves as it is, never cached.
-fn answer(status: StatusCode, body: &Value) -> Response {
+fn answer(status: StatusCode, body: &impl Serialize) -> Response {
     let mut response = (status, axum::Json(body)).into_response();
     response.extensions_mut().insert(crate::http::middleware::ProtocolError);
     response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -293,12 +294,7 @@ fn shaped(response: Response, dated: bool) -> Response {
     Response::from_parts(parts, axum::body::Body::from(body.to_string()))
 }
 
-/// [`answer`] of a JSON text that is already whole.
-fn answer_raw(status: StatusCode, body: Box<serde_json::value::RawValue>) -> Response {
-    answer_body(status, axum::body::Body::from(Box::<str>::from(body).into_string()))
-}
-
-/// A JSON answer whose body is already written (by the database).
+/// A JSON answer whose body is already written.
 fn answer_body(status: StatusCode, body: axum::body::Body) -> Response {
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -480,9 +476,8 @@ pub(crate) fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Re
 
 // ------------------------------------------------------------------ sessions
 
-/// The OIDC answer of [`token`] as a GoTrue session of `user` (GoTrue's
-/// user object).
-fn gotrue_session(mut tokens: Value, user: Value) -> Value {
+/// The OIDC answer of [`token`] as a GoTrue session of `user`.
+fn gotrue_session(mut tokens: Value, user: &profile::User<'_>) -> Result<Value, AppError> {
     let expires_in = tokens["expires_in"].as_i64().unwrap_or(token::TOKEN_TTL_S);
     if let Some(map) = tokens.as_object_mut() {
         map.remove("id_token");
@@ -490,8 +485,8 @@ fn gotrue_session(mut tokens: Value, user: Value) -> Value {
     }
     tokens["token_type"] = json!("bearer");
     tokens["expires_at"] = json!(OffsetDateTime::now_utc().unix_timestamp() + expires_in);
-    tokens["user"] = user;
-    tokens
+    tokens["user"] = user.value()?;
+    Ok(tokens)
 }
 
 /// A sign-in of `user` through the adapter: a session (never handed out as
@@ -503,7 +498,7 @@ async fn open(
     conn: &mut Conn,
     client: &Client,
     user: &User,
-    amr: &str,
+    way: Way<'_>,
     env: EnvironmentKind,
     redirect_uri: &str,
     code_challenge: &str,
@@ -516,7 +511,7 @@ async fn open(
             id: session_id,
             user_id: user.id,
             token_hash: &token_hash(&new_token()?),
-            amr,
+            way,
             ip: ctx.raw_ip.map(|ip| ip.to_string()),
             user_agent: ctx.user_agent(),
             replaces: None,
@@ -571,10 +566,10 @@ async fn signed_in(
     proof: Proof<'_>,
     env: EnvironmentKind,
 ) -> Result<Value, Error> {
-    let password = proof.amr == "pwd";
+    let password = proof.way.amr == "pwd";
     let open = crate::enduser::takes_new_accounts(client);
     match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE, open }).await {
-        Ok(done) => Ok(gotrue_session(done.tokens, done.granted.profile.ok_or(Error::session_not_found())?)),
+        Ok(done) => Ok(gotrue_session(done.tokens, &done.granted.user())?),
         Err(Refused::OverLimits) => Err(Error::invalid_credentials()),
         // A closed project and a person without an account here: as an
         // unknown address.
@@ -626,8 +621,8 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
                 let presented = b.refresh_token.unwrap_or_default();
                 // A refresh token that fails is not counted: nobody guesses
                 // 256 bits (auth.md "Limits").
-                let (tokens, user) = token::refresh(&state, &ctx, &caller(client), &presented, true).await?;
-                Ok(gotrue_session(tokens, user.ok_or(Error::session_not_found())?))
+                let (tokens, granted) = token::refresh(&state, &ctx, &caller(client), &presented).await?;
+                Ok(gotrue_session(tokens, &granted.user())?)
             }
             "pkce" => {
                 let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());
@@ -635,21 +630,17 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
                     return link_exchange(&state, &ctx, &client, &code, &verifier).await;
                 }
                 let redeemed = token::redeem(&state, &ctx, &caller(Arc::clone(&client)), &code, None, &verifier).await;
-                let (tokens, granted) = redeemed.map_err(|err| match Error::from(err) {
+                let (tokens, redeemed) = redeemed.map_err(|err| match Error::from(err) {
                     // Counted by `redeem` when it was a guess.
                     e if e.code == "refresh_token_not_found" => {
                         Error::new(StatusCode::BAD_REQUEST, "flow_state_not_found", "Invalid flow state")
                     }
                     e => e,
                 })?;
-                joined_inside(&state, &ctx, &client, &granted, &verifier).await?;
-                let provider_tokens = match &granted.provider_tokens {
-                    Some(sealed) => Some(opened_provider_tokens(&state, &ctx, &code, sealed)?),
-                    None => None,
-                };
-                let mut session = gotrue_session(tokens, granted.profile.ok_or(Error::session_not_found())?);
-                if let Some(provider_tokens) = &provider_tokens {
-                    with_provider_tokens(&mut session, provider_tokens);
+                joined_inside(&state, &ctx, &client, redeemed.granted.profile.holder, &verifier).await?;
+                let mut session = gotrue_session(tokens, &redeemed.granted.user())?;
+                if let Some(Json(sealed)) = &redeemed.provider_tokens {
+                    with_provider_tokens(&mut session, &opened_provider_tokens(&state, &ctx, &code, sealed)?);
                 }
                 Ok(session)
             }
@@ -709,7 +700,7 @@ async fn link_exchange(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { user: &user, amr: "oauth", limits: None, rehash: None };
+    let proof = Proof { user: &user, way: Way::oauth(&waiting.provider), limits: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
 }
 
@@ -718,11 +709,12 @@ async fn link_exchange(
 /// or came back from the provider. A sign-up's account
 /// confirmed by it is confirmed inside and joins the address's person
 /// (made when there is none), with its password (docs/auth-parity.md rule 2).
+/// `holder` holds the account.
 async fn joined_inside(
     state: &AppState,
     ctx: &Ctx,
     client: &Client,
-    granted: &store::Granted,
+    holder: Uuid,
     verifier: &str,
 ) -> Result<(), Error> {
     let project = client.row.project_id;
@@ -730,7 +722,7 @@ async fn joined_inside(
     // sign-up's challenge; one of `resend` does not.
     let challenge = data_encoding::BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(email) = store::confirmed_inside(&mut conn, project, granted.user.id, &challenge).await? else {
+    let Some(email) = store::confirmed_inside(&mut conn, project, holder, &challenge).await? else {
         return Ok(());
     };
     let person = store::user_by_verified_email(&mut conn, &ctx.macs, &email, true, "email", Some(project))
@@ -774,7 +766,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
                     _ => {}
                 }
             }
-            let proof = Proof { user: &user, amr: "pwd", limits: Some(keys), rehash };
+            let proof = Proof { user: &user, way: "pwd".into(), limits: Some(keys), rehash };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
             answer
@@ -1356,7 +1348,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
-        let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
+        let proof = Proof { user: &user, way: flow.amr().into(), limits: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
@@ -1376,7 +1368,7 @@ async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str
         .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
         .ok_or(Error::otp_expired())?;
     let user = verified_user(state, &mut conn, ctx, &live, &flow, client).await?;
-    let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
+    let proof = Proof { user: &user, way: flow.amr().into(), limits: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
 
@@ -1453,7 +1445,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
             redirect: &flow.r,
             back_to: &flow.r,
             challenge: flow.ch.as_deref(),
-            amr: flow.amr(),
+            way: flow.amr().into(),
             provider_tokens: None,
         };
         app_end(&state, &ctx, &mut conn, &client, &user, &end, Some(flow.kind())).await
@@ -1482,7 +1474,7 @@ pub(crate) struct AppEnd<'a> {
     /// The app's S256 challenge: a code in the query; else the tokens in
     /// the fragment.
     pub challenge: Option<&'a str>,
-    pub amr: &'static str,
+    pub way: Way<'a>,
     /// The provider's tokens for the app (`app_tokens`): kept sealed with
     /// the code until the exchange, or in the fragment.
     pub provider_tokens: Option<&'a crate::enduser::provider::ProviderTokens>,
@@ -1502,7 +1494,7 @@ pub(crate) async fn app_end(
 ) -> Result<String, Error> {
     let location = match end.challenge {
         Some(challenge) => {
-            let code = open(ctx, conn, client, user, end.amr, env_of(ctx), end.redirect, challenge).await?;
+            let code = open(ctx, conn, client, user, end.way, env_of(ctx), end.redirect, challenge).await?;
             if let Some(tokens) = end.provider_tokens {
                 let code_hash = ctx.bound_hash(&code);
                 let plain = serde_json::to_vec(tokens).map_err(AppError::internal)?;
@@ -1513,7 +1505,7 @@ pub(crate) async fn app_end(
             web::redirect_with(end.back_to, &[("code", &code)])
         }
         None => {
-            let proof = Proof { user, amr: end.amr, limits: None, rehash: None };
+            let proof = Proof { user, way: end.way, limits: None, rehash: None };
             let mut session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
             if let Some(tokens) = end.provider_tokens {
                 with_provider_tokens(&mut session, tokens);
@@ -1633,12 +1625,12 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
         let preview = ctx.preview().is_some();
         match store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id, preview).await? {
             Some(found) if found.banned => Err(Error::banned_bearer()),
-            Some(found) => Ok(found.user),
+            Some(found) => Ok(found),
             None => Err(Error::session_not_found()),
         }
     };
     match result.await {
-        Ok(user) => answer_raw(StatusCode::OK, user),
+        Ok(found) => answer(StatusCode::OK, &found.user()),
         Err(err) => err.into_response(),
     }
 }
@@ -1657,6 +1649,16 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
 /// It returns what it ended ([`crate::enduser::ended`]).
 fn sign_out_sql() -> String {
     sign_out_sql_if("true")
+}
+
+/// What stands before any of these sign-outs in its run
+/// ([`crate::enduser::ended::held_sql`]): `$1` the account's id, `$2` the
+/// project, `$3` = `preview` for previews' tokens only.
+pub(crate) fn sign_out_held_sql() -> String {
+    let person = crate::enduser::users::person_of("$2::uuid", "$1::uuid");
+    crate::enduser::ended::held_sql(&format!(
+        "user_id = {person} AND project_id = $2::uuid AND ($3::text IS NULL OR env = $3::text)"
+    ))
 }
 
 /// [`sign_out_sql`] that ends nothing unless `guard` (SQL) holds.
@@ -1714,9 +1716,14 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
             None => (sign_out_sql(), None),
         };
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let results = conn.run(&[statement(&sql, params![user, project, sid, scope, env])]).await?;
+        let results = conn
+            .run(&[
+                statement(&sign_out_held_sql(), params![user, project, env]),
+                statement(&sql, params![user, project, sid, scope, env]),
+            ])
+            .await?;
         drop(conn);
-        Ended::of(results.first())?.tell(&state, ctx.tenant.workspace_id).await;
+        Ended::of(results.last())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())
     };
     match result.await {

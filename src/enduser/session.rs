@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{new_token, token_hash};
-use crate::enduser::store::{self, Granted, NewRefresh, NewSession, Opening, User};
+use crate::enduser::store::{self, Granted, NewRefresh, NewSession, Opening, User, Way};
 use crate::enduser::token;
 use crate::enduser::web::Ctx;
 use crate::error::AppError;
@@ -22,8 +22,7 @@ use crate::wsdb::Conn;
 /// What a sign-in method proved.
 pub struct Proof<'a> {
     pub user: &'a User,
-    /// The session's `amr`: `pwd`, `otp`, `fed`.
-    pub amr: &'static str,
+    pub way: Way<'a>,
     /// A password was checked without a connection: the session opens only
     /// while the attempt's keys are still under the failure limits.
     pub limits: Option<crate::enduser::signin::FailureKeys>,
@@ -98,7 +97,7 @@ pub async fn complete(
             id: session_id,
             user_id: user.id,
             token_hash: &session_hash,
-            amr: proof.amr,
+            way: proof.way,
             ip: ctx.raw_ip.map(|ip| ip.to_string()),
             user_agent: ctx.user_agent(),
             replaces: None,

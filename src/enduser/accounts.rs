@@ -402,11 +402,13 @@ pub async fn set_ban(
                  VALUES (uuidv7(), $1, $2, $3::text, jsonb_build_object('by', $4::text))";
     let (kind, hook) = if ban.is_some() { ("banned", "user.banned") } else { ("unbanned", "user.unbanned") };
     let hook = crate::enduser::users::events_sql(hook, "c.project_id = $1 AND c.user_id = $2", false);
-    let sign_out = crate::enduser::gotrue::project_sign_out_sql();
+    let (held, sign_out) =
+        (crate::enduser::gotrue::sign_out_held_sql(), crate::enduser::gotrue::project_sign_out_sql());
     let answer = account_sql();
     let mut statements: Vec<Statement<'_>> =
         vec![statement(set, params![project, holder, ban.is_some(), ban.and_then(|b| b.until), ban.map(|b| b.reason)])];
     if ban.is_some() {
+        statements.push(statement(&held, params![id, project, None::<&str>]));
         statements.push(statement(&sign_out, params![id, project, Uuid::nil(), "global", None::<&str>]));
     }
     statements.push(statement(event, params![project, holder, kind, by]));
@@ -441,7 +443,8 @@ pub async fn end_sessions(
     struct Found {
         n: i64,
     }
-    let sign_out = crate::enduser::gotrue::project_sign_out_sql();
+    let (held, sign_out) =
+        (crate::enduser::gotrue::sign_out_held_sql(), crate::enduser::gotrue::project_sign_out_sql());
     let (scope, which) = match session {
         Some(session) => ("local", session),
         None => ("global", Uuid::nil()),
@@ -451,6 +454,7 @@ pub async fn end_sessions(
     let results = conn
         .run(&[
             statement(&found, params![project, id, session]),
+            statement(&held, params![id, project, None::<&str>]),
             statement(&sign_out, params![id, project, which, scope, None::<&str>]),
         ])
         .await?;
@@ -458,5 +462,5 @@ pub async fn end_sessions(
     if !found.is_some_and(|f| f.n > 0) {
         return Ok(None);
     }
-    Ok(Some(crate::enduser::ended::Ended::of(results.get(1))?))
+    Ok(Some(crate::enduser::ended::Ended::of(results.last())?))
 }

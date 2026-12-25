@@ -113,7 +113,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     }
     let column = store::metadata_column(preview);
     let guard = store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", "$6::jsonb", column);
-    let sign_out = super::sign_out_sql_if(&guard);
+    let (held, sign_out) = (super::sign_out_held_sql(), super::sign_out_sql_if(&guard));
     // Another call may change the metadata between the read and the write:
     // then it is read and merged once more.
     for _ in 0..2 {
@@ -124,10 +124,11 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         }
         let read_text = read.as_ref().map(Value::to_string);
         let others = hash.as_ref().map(|_| {
-            statement(
-                &sign_out,
-                crate::params![token.user_id, project, token.session_id, "others", None::<String>, read_text.clone()],
-            )
+            let (sub, session) = (token.user_id, token.session_id);
+            [
+                statement(&held, crate::params![sub, project, None::<&str>]),
+                statement(&sign_out, crate::params![sub, project, session, "others", None::<&str>, read_text.clone()]),
+            ]
         });
         let update = store::AccountUpdate {
             project,
@@ -143,21 +144,20 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
-            store::Updated::Done(mut user, ended) => {
+            store::Updated::Done(found, ended) => {
                 drop(conn);
                 ended.tell(state, ctx.tenant.workspace_id).await;
-                if let Some(new) = &asked_change {
-                    let now = time::OffsetDateTime::now_utc();
-                    let now = now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
-                    user["new_email"] = json!(new);
-                    user["email_change_sent_at"] = json!(now);
-                }
                 if hash.is_some()
                     && let Some(email) = &look.email
                 {
                     crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), email);
                 }
-                return Ok(user);
+                let mut user = found.user();
+                if let Some(new) = &asked_change {
+                    user.new_email = Some(new);
+                    user.email_change_sent_at = Some(time::OffsetDateTime::now_utc());
+                }
+                return Ok(user.value()?);
             }
             store::Updated::Gone => return Err(Error::session_not_found().into()),
             store::Updated::Changed => {
@@ -469,28 +469,27 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
     }
     let project = client.row.project_id;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let user = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
+    let found = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
         Some(found) if found.banned => return Err(Error::banned_bearer().into()),
-        Some(found) => serde_json::from_str::<Value>(found.user.get()).map_err(AppError::internal)?,
+        Some(found) => found,
         None => return Err(Error::session_not_found().into()),
     };
     let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id, false)
         .await?
         .ok_or(Error::session_not_found())?;
-    let identities = user["identities"].as_array().cloned().unwrap_or_default();
+    let identities = found.profile.identities();
     let not_found = || -> Refused {
         Error::new(StatusCode::UNPROCESSABLE_ENTITY, "identity_not_found", "Identity doesn't exist").into()
     };
     let wanted = Uuid::try_parse(id).map_err(|_| not_found())?;
-    let wanted_text = wanted.to_string();
-    let Some(identity) = identities.iter().find(|i| i["identity_id"].as_str() == Some(wanted_text.as_str())) else {
+    let Some(identity) = identities.iter().find(|identity| identity.identity_id == wanted) else {
         return Err(not_found());
     };
     if identities.len() <= 1 && look.hash.is_none() {
         let msg = "User must have at least 1 identity after unlinking";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "single_identity_not_deletable", msg).into());
     }
-    if identity["provider"] == "email" {
+    if identity.provider == "email" {
         let msg = "The email identity stays as long as the account has its email address";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", msg).into());
     }
