@@ -133,10 +133,11 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert_eq!(columns(&ran), 2);
     assert_eq!(dials(), 1, "the same connection");
 
-    // A function's DEALLOCATE ALL takes the settings statement too: it is answered, and the next request has
+    // A function's DEALLOCATE ALL takes what clears the session too: it is answered, and the next request has
     // another connection.
     let ran = run(&pool, &cancel, &request("SELECT dealloc()", false, second)).await.unwrap();
     assert!(ran.outcome.answered.is_ok(), "{:?}", ran.outcome.answered);
+    assert!(!ran.outcome.clean);
     let ran = run(&pool, &cancel, &request("SELECT * FROM t", false, second)).await.unwrap();
     assert!(ran.outcome.answered.is_ok(), "after DEALLOCATE ALL: {:?}", ran.outcome.answered);
     assert_eq!(dials(), 2);
@@ -347,7 +348,7 @@ async fn a_connection_that_lost_a_statement_is_not_used_again() {
         assert_eq!(pool_dials(&pool), 2, "on another connection after the loss of number {kept}");
         kept += 1;
     }
-    assert_eq!(kept, 2, "the settings and the planned one");
+    assert_eq!(kept, 9, "the settings, seven that clear the session, and the planned one");
     common::run_sql(&mut admin, "DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await;
 }
 

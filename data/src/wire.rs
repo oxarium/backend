@@ -61,6 +61,11 @@ impl<'a> Out<'a> {
         }
     }
 
+    /// Messages that were written before.
+    pub fn written(&mut self, messages: &[u8]) {
+        self.near.put_slice(messages);
+    }
+
     /// Bytes in all.
     fn len(&self) -> usize {
         self.near.len() + self.far.iter().map(|(_, t)| t.len()).sum::<usize>()
