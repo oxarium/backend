@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use rusty_s3::actions::ObjectIdentifier;
+use rusty_s3::actions::{ListObjectsV2, ListObjectsV2Response, ObjectIdentifier};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -172,32 +174,49 @@ impl S3Client {
         if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
     }
 
+    /// One page of what is under `prefix` and nothing else, after the page that gave `token`; with a
+    /// `delimiter` the folders right under it apart from the keys.
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: Option<&'static str>,
+        token: Option<String>,
+    ) -> Result<ListObjectsV2Response, S3Error> {
+        let full = self.full(prefix);
+        let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
+        list.with_prefix(&full);
+        list.with_max_keys(DELETE_BATCH);
+        if let Some(delimiter) = delimiter {
+            list.with_delimiter(delimiter);
+        }
+        if let Some(token) = token {
+            list.with_continuation_token(token);
+        }
+        let (status, body) = self.send(hyper::Method::GET, &list.sign(SIGN_FOR), None).await?;
+        if !status.is_success() {
+            return Err(err(format_args!("list {prefix}: HTTP {status}")));
+        }
+        let mut page = ListObjectsV2::parse_response(std::str::from_utf8(&body).map_err(err)?).map_err(err)?;
+        page.contents.retain(|o| o.key.starts_with(&full));
+        Ok(page)
+    }
+
+    /// The object keys of a page as callers name them.
+    fn keys(&self, page: ListObjectsV2Response) -> impl Iterator<Item = String> {
+        page.contents.into_iter().filter_map(|o| o.key.strip_prefix(&self.prefix).map(str::to_owned))
+    }
+
     /// The keys under `prefix` (without `BACKUP_S3_PREFIX`), at most `max_pages` pages of 1 000;
     /// an error when there are more.
     pub async fn list_keys(&self, prefix: &str, max_pages: usize) -> Result<Vec<String>, S3Error> {
-        let full = &self.full(prefix);
         let mut keys = Vec::new();
-        let mut token: Option<String> = None;
+        let mut token = None;
         for _ in 0..max_pages {
-            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-            list.with_prefix(full);
-            list.with_max_keys(DELETE_BATCH);
-            if let Some(token) = &token {
-                list.with_continuation_token(token.clone());
-            }
-            let url = list.sign(SIGN_FOR);
-            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("list {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&body).map_err(err)?;
-            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
-            keys.extend(
-                listing.contents.into_iter().filter_map(|o| o.key.strip_prefix(&self.prefix).map(str::to_owned)),
-            );
-            match listing.next_continuation_token {
-                Some(next) => token = Some(next),
-                None => return Ok(keys),
+            let mut page = self.page(prefix, None, token).await?;
+            token = page.next_continuation_token.take();
+            keys.extend(self.keys(page));
+            if token.is_none() {
+                return Ok(keys);
             }
         }
         Err(err(format_args!("list {prefix}: more than {max_pages} pages")))
@@ -206,18 +225,25 @@ impl S3Client {
     /// The names of the folders right under `prefix`; the first 1 000.
     pub async fn folders(&self, prefix: &str) -> Result<Vec<String>, S3Error> {
         let full = &self.full(prefix);
-        let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-        list.with_prefix(full);
-        list.with_delimiter("/");
-        list.with_max_keys(DELETE_BATCH);
-        let (status, body) = self.send(hyper::Method::GET, &list.sign(SIGN_FOR), None).await?;
-        if !status.is_success() {
-            return Err(err(format_args!("list {prefix}: HTTP {status}")));
-        }
-        let text = std::str::from_utf8(&body).map_err(err)?;
-        let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
+        let page = self.page(prefix, Some("/"), None).await?;
         let name = |folder: &str| Some(folder.strip_prefix(full)?.strip_suffix('/')?.to_owned());
-        Ok(listing.common_prefixes.iter().filter_map(|p| name(&p.prefix)).collect())
+        Ok(page.common_prefixes.iter().filter_map(|p| name(&p.prefix)).collect())
+    }
+
+    /// Whether anything under `prefix` was written after `at`; what does not say when, was.
+    pub async fn written_since(&self, prefix: &str, at: OffsetDateTime) -> Result<bool, S3Error> {
+        let mut token = None;
+        loop {
+            let page = self.page(prefix, None, token).await?;
+            let old = |time: &String| OffsetDateTime::parse(time, &Rfc3339).is_ok_and(|time| time <= at);
+            if !page.contents.iter().all(|o| o.last_modified.as_ref().is_some_and(old)) {
+                return Ok(true);
+            }
+            token = page.next_continuation_token;
+            if token.is_none() {
+                return Ok(false);
+            }
+        }
     }
 
     /// Deletes the given objects (missing ones count as deleted).
@@ -241,78 +267,33 @@ impl S3Client {
         Ok(())
     }
 
-    /// Deletes every object under `prefix`; returns how many were deleted.
     /// Bytes of every object under `prefix` (pages of 1 000 keys; at most
     /// `max_pages` pages, `None` when there are more).
     pub async fn prefix_bytes(&self, prefix: &str, max_pages: usize) -> Result<Option<u64>, S3Error> {
-        let prefix = &self.full(prefix);
         let mut total = 0u64;
-        let mut token: Option<String> = None;
+        let mut token = None;
         for _ in 0..max_pages {
-            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-            list.with_prefix(prefix);
-            list.with_max_keys(DELETE_BATCH);
-            if let Some(token) = &token {
-                list.with_continuation_token(token.clone());
-            }
-            let url = list.sign(SIGN_FOR);
-            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("list {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&body).map_err(err)?;
-            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
-            total += listing.contents.iter().filter(|o| o.key.starts_with(prefix)).filter_map(|o| o.size).sum::<u64>();
-            match listing.next_continuation_token {
-                Some(next) => token = Some(next),
-                None => return Ok(Some(total)),
+            let page = self.page(prefix, None, token).await?;
+            total += page.contents.iter().filter_map(|o| o.size).sum::<u64>();
+            token = page.next_continuation_token;
+            if token.is_none() {
+                return Ok(Some(total));
             }
         }
         Ok(None)
     }
 
+    /// Deletes every object under `prefix`; returns how many were deleted.
     pub async fn delete_prefix(&self, prefix: &str) -> Result<usize, S3Error> {
-        let prefix = &self.full(prefix);
         let mut deleted = 0;
         loop {
             // Always list from the start: deleted keys are gone.
-            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-            list.with_prefix(prefix);
-            list.with_max_keys(DELETE_BATCH);
-            let url = list.sign(SIGN_FOR);
-            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("list {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&body).map_err(err)?;
-            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
-            if listing.contents.is_empty() {
-                return Ok(deleted);
-            }
-            let keys: Vec<ObjectIdentifier> = listing
-                .contents
-                .into_iter()
-                .filter(|o| o.key.starts_with(prefix))
-                .map(|o| ObjectIdentifier::new(o.key))
-                .collect();
+            let keys: Vec<String> = self.keys(self.page(prefix, None, None).await?).collect();
             if keys.is_empty() {
                 return Ok(deleted);
             }
-            let count = keys.len();
-            let mut action = self.bucket.delete_objects(Some(&self.credentials), keys.iter());
-            action.set_quiet(true);
-            let url = action.sign(SIGN_FOR);
-            let (body, md5) = action.body_with_md5();
-            let (status, response) = self.send(hyper::Method::POST, &url, Some((body, md5))).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("delete under {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&response).map_err(err)?;
-            let result = rusty_s3::actions::DeleteObjectsResponse::parse(text).map_err(err)?;
-            if let Some(first) = result.errors.first() {
-                return Err(err(format_args!("delete {}: {}", first.key, first.code)));
-            }
-            deleted += count;
+            self.delete_keys(&keys).await?;
+            deleted += keys.len();
         }
     }
 
