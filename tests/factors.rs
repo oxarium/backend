@@ -21,7 +21,7 @@ use oxarium_backend::totp;
 use oxarium_backend::wsdb::{Conn, rows};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
-use two_projects::{Answer, EMAIL, Site, claims_of, github_site, site};
+use two_projects::{Answer, EMAIL, Site, captured_logs, claims_of, github_site, site};
 use uuid::Uuid;
 
 /// An authenticator in somebody's hand.
@@ -1986,6 +1986,211 @@ async fn whatever_meets_a_second_step_leaves_no_token_that_did_not_pass() {
         }
         owner.pass(&phone).await;
         passed.insert(owner.id());
+    }
+    site.stack.teardown().await;
+}
+
+/// Whoever only reads the mail of an account signs in with a code and gets no further, whoever confirmed the address
+/// before: nobody, a mail of ours, a provider, the project's key or an import. The account joins its person with that
+/// sign-in. What nobody vouched for ends then, but not the second step: the mailbox would be a way to get rid of it.
+/// The console shows that it is older than the proof, until somebody passes it.
+#[tokio::test]
+async fn the_mailbox_alone_does_not_get_past_a_second_step() {
+    let site = site().await;
+    site.set(json!({ "manual_linking": true })).await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let post = async |path: &str, body: Value| site.call(&host, Method::POST, path, &key, Some(body)).await;
+    let hash = app.state.passwords.hash(NEW_PASSWORD.to_owned()).await.unwrap();
+    for by in ["nobody", "outside", "inside", "provider", "key", "source"] {
+        let (id, email) = (Uuid::now_v7(), format!("{by}@example.test"));
+        site.sql(&format!(
+            "INSERT INTO auth.users (id, email, email_verified) VALUES ('{id}', NULL, false); \
+             INSERT INTO auth.consents (user_id, project_id, email, confirmed_by, email_confirmed_at) \
+             SELECT '{id}', '{project}', '{email}', c, CASE WHEN c IS NOT NULL THEN now() END \
+               FROM (SELECT nullif('{by}', 'nobody') AS c) confirmed; \
+             INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+             VALUES ('{project}', '{id}', '{hash}')",
+            project = site.a_id
+        ))
+        .await;
+        let phone = site.set_up(Owner::Account { project: site.a_id, id }, "phone").await;
+        let r = post("/auth/v1/otp", json!({ "email": email })).await;
+        assert_eq!(r.status, StatusCode::OK, "{by}: {}", r.text);
+        let body = json!({ "email": email, "token": site.mail(&email).0, "type": "email" });
+        let mut reader = Session::of(&site, "", &post("/auth/v1/verify", body).await);
+        assert_eq!((&claims_of(&reader.access)["sub"], reader.level()), (&json!(id), "aal1 otp".to_owned()), "{by}");
+        let factor = reader.user().await["factors"][0].clone();
+        assert_eq!((&factor["id"], &factor["status"]), (&json!(phone.id), &json!("verified")), "{by}");
+
+        let login = "/user/identities/authorize?provider=github&skip_http_redirect=true";
+        let factor = json!({ "factor_type": "totp", "friendly_name": "mine" });
+        for (method, path, body, refusal) in [
+            (Method::PUT, "/user".to_owned(), Some(json!({ "password": "a password of theirs" })), "401"),
+            (Method::PUT, "/user".to_owned(), Some(json!({ "email": "theirs@example.test" })), "401"),
+            (Method::POST, "/factors".to_owned(), Some(factor), "403"),
+            (Method::POST, CODES.to_owned(), Some(json!({})), "403"),
+            (Method::GET, login.to_owned(), None, "403"),
+            (Method::DELETE, format!("/factors/{}", phone.id), None, "422"),
+        ] {
+            let r = reader.call(method.clone(), &path, body).await;
+            assert_eq!(refused(&r), format!("{refusal} insufficient_aal"), "{by}: {method} {path}: {}", r.text);
+        }
+
+        // The password of an account that nobody vouched for is gone: whoever signed up could have set it.
+        let vouched = !["nobody", "outside"].contains(&by);
+        let r = post("/auth/v1/token?grant_type=password", json!({ "email": email, "password": NEW_PASSWORD })).await;
+        assert_eq!(r.status == StatusCode::OK, vouched, "{by}: {}", r.text);
+        let page = format!("/v1/projects/{}/users/{id}", site.a_id);
+        let marked = async || app.get(&page, &admin.auth).await.body["factors"][0]["before_proof"].clone();
+        assert_eq!(marked().await, !vouched, "{by}");
+        reader.pass(&phone).await;
+        assert_eq!(marked().await, false, "{by}");
+        let r = reader.call(Method::PUT, "/user", Some(json!({ "password": "the owner's new password" }))).await;
+        assert_eq!(r.status, StatusCode::OK, "{by}: {}", r.text);
+    }
+    site.stack.teardown().await;
+}
+
+/// The other way around: a stranger signed up with the address of somebody else, where a project confirms none, and set
+/// a second step up. Once the owner of the address signs in with a mailed code, nothing that the stranger has opens the
+/// account. The owner sees whom to ask, and the reset leaves nothing of the stranger's.
+#[tokio::test]
+async fn a_second_step_left_by_a_stranger_opens_nothing_for_them() {
+    const LEE: &str = "lee@example.test";
+    let site = site().await;
+    site.set(json!({ "confirm_email": false })).await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let post = async |path: &str, body: Value| site.call(&host, Method::POST, path, &key, Some(body)).await;
+    let password =
+        async || post("/auth/v1/token?grant_type=password", json!({ "email": LEE, "password": NEW_PASSWORD })).await;
+    let by_code = async |ask: &str, kind: &str| {
+        let r = post(ask, json!({ "email": LEE })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        post("/auth/v1/verify", json!({ "email": LEE, "token": site.mail(LEE).0, "type": kind })).await
+    };
+    let r = post("/auth/v1/signup", json!({ "email": LEE, "password": NEW_PASSWORD })).await;
+    let mut stranger = Session::of(&site, "", &r);
+    let id = claims_of(&stranger.access)["sub"].clone();
+    let phone = stranger.enroll("phone").await;
+    stranger.pass(&phone).await;
+    let codes = stranger.codes().await;
+    let mut beside = Session::of(&site, "", &password().await);
+    let waits = beside.challenge(&phone).await;
+
+    let owner = Session::of(&site, "", &by_code("/auth/v1/otp", "email").await);
+    assert_eq!((&claims_of(&owner.access)["sub"], owner.level()), (&id, "aal1 otp".to_owned()));
+    for session in [&mut stranger, &mut beside] {
+        assert_eq!(refused(&site.get_user(&site.a, "", &session.access).await), "403 session_not_found");
+        assert_eq!(refused(&session.refresh().await), "400 refresh_token_not_found");
+        site.forget_steps().await;
+        assert_eq!(refused(&session.verify(&phone, waits, &phone.code(0)).await), "403 session_not_found");
+        let r = session.post(&format!("{CODES}/verify"), json!({ "code": codes[0] })).await;
+        assert_eq!(refused(&r), "403 session_not_found");
+    }
+    assert_eq!(refused(&password().await), "400 invalid_credentials");
+    let r = owner.call(Method::PUT, "/user", Some(json!({ "password": "copper meadow drum nine" }))).await;
+    assert_eq!(refused(&r), "401 insufficient_aal");
+    site.sql("UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'").await;
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.send("/signin/email", &[("email", LEE)]).await;
+    browser.send("/signin/code", &[("code", &site.mailed_code(LEE))]).await.onward().await;
+    assert!(browser.asks("/signin/step"), "{}", browser.page.text);
+    assert!(browser.page.text.contains("If you did not set this up, ask"), "{}", browser.page.text);
+
+    let page = format!("/v1/projects/{}/users/{}", site.a_id, id.as_str().unwrap());
+    let r = app.get(&page, &admin.auth).await;
+    let factors = r.body["factors"].as_array().unwrap();
+    assert_eq!(factors.len(), 2, "{}", r.text);
+    assert!(factors.iter().all(|factor| factor["before_proof"] == true), "{}", r.text);
+    app.post(&format!("{page}/second-step/reset"), &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    let owner = Session::of(&site, "", &by_code("/auth/v1/recover", "recovery").await);
+    let r = owner.call(Method::PUT, "/user", Some(json!({ "password": "copper meadow drum nine" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body.get("factors"), None, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A secret is in the answer that gives it, and the recovery codes in theirs. Afterwards they are in no answer, page,
+/// file or mail, in no log line and in no row of either database, however they are written.
+#[tokio::test]
+async fn secrets_and_recovery_codes_are_shown_once_and_kept_nowhere() {
+    fn text(r: Answer) -> String {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.text
+    }
+    let logs = captured_logs();
+    let site = site().await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let mut later = Vec::new();
+    // Of an account, at its project's API. The second one is never verified.
+    let mut owner = Session::new(&site).await;
+    let (phone, open) = (owner.enroll("phone").await, owner.enroll("open").await);
+    later.push(owner.answer(&phone, &phone.no_code()).await.text);
+    later.push(text(owner.answer(&phone, &phone.code(0)).await));
+    let codes = owner.codes().await;
+    let r = owner.post(&format!("{CODES}/verify"), json!({ "code": codes[0] })).await;
+    let mut owner = Session::of(&site, "", &r);
+    later.extend([text(r), text(owner.refresh().await)]);
+    for path in ["/user", CODES] {
+        later.push(text(owner.call(Method::GET, path, None).await));
+    }
+    let person = site.person().await;
+    for path in [person.to_string(), format!("{person}/factors")] {
+        later.push(text(site.by_key(Method::GET, &path).await));
+    }
+
+    // Of the person, on the pages.
+    let mut browser = Browser::new(&site);
+    browser.open("/account").await.mailed().await.open("/account").await;
+    browser.send("/account/step", &[("name", "tablet")]).await;
+    let tablet = scanned(&browser);
+    browser.send("/account/step/verify", &[("code", &tablet.no_code())]).await;
+    later.push(browser.page.text.clone());
+    browser.send("/account/step/verify", &[("code", &tablet.code(0))]).await;
+    let persons = shown_codes(&browser);
+    later.push(browser.open("/account").await.page.text.clone());
+    site.forget_steps().await;
+    let at_a = format!("code_{}", site.a_id.simple());
+    browser.send("/account/export", &[(&at_a, &phone.code(0))]).await;
+    assert_eq!(browser.page.body["left_out"], Value::Null, "{}", browser.page.text);
+    later.push(browser.page.text.clone());
+    let mut second = Browser::new(&site);
+    second.open("/account").await.password().await.follow("recovery=1").await;
+    later.push(second.page.text.clone());
+    second.step(&persons[0]).await.open("/account").await;
+    assert_eq!(second.at, "/account", "{}", second.page.text);
+    later.push(second.page.text.clone());
+
+    let ws = admin.workspace_id;
+    for page in [format!("/v1/projects/{}/users/{person}", site.a_id), format!("/v1/workspaces/{ws}/users/{person}")] {
+        for path in [page.clone(), format!("{page}/export")] {
+            let r = app.get(&path, &admin.auth).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+            later.push(r.text);
+        }
+    }
+    relay_workspace(&app.state, ws).await.unwrap();
+    later.extend(app.state.mailer.captured().into_iter().map(|mail| format!("{mail:?}")));
+
+    let mut clear = Vec::new();
+    for device in [&phone, &open, &tablet] {
+        let base32 = totp::encode_secret(&device.secret);
+        clear.extend([base32.to_lowercase(), base32]);
+        clear.push(data_encoding::HEXLOWER.encode(&device.secret));
+        clear.push(data_encoding::BASE64_NOPAD.encode(&device.secret));
+        clear.push(data_encoding::BASE64URL_NOPAD.encode(&device.secret));
+    }
+    for code in codes.iter().chain(&persons) {
+        clear.extend([code.clone(), code.replace('-', "")]);
+    }
+    let clear: Vec<&str> = clear.iter().map(String::as_str).collect();
+    assert_eq!(site.tables_holding(&clear).await, Vec::<String>::new());
+    let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    for clear in clear {
+        assert!(!logged.contains(clear), "{clear} in the log");
+        assert!(!later.iter().any(|text| text.contains(clear)), "{clear} in an answer or a mail");
     }
     site.stack.teardown().await;
 }
