@@ -17,6 +17,7 @@ use super::sessions::{BATCH, Limits, Reader, Writer, Written, array, owners};
 use super::source::{self, SourceConn};
 use super::users::Columns;
 use super::{JobError, catalog, job};
+use crate::crypto::Aad;
 use crate::repo;
 use crate::repo::imports::{Follow, Saw};
 use crate::service::AuditCtx;
@@ -110,10 +111,9 @@ impl Newer {
 /// Brings the sessions up to date that got a token since the last look but one, and those of the next accounts of the
 /// round.
 async fn newer(state: &AppState, follow: &Follow) -> Result<(), JobError> {
-    let Some(mut row) = repo::imports::get(&state.db, follow.import_id).await? else { return Ok(()) };
-    row.source_key_id = Some(follow.source_key_id.clone());
-    row.source_sealed = Some(follow.source_sealed.clone());
-    let source = job::open_source(state, &row)?;
+    let Some(row) = repo::imports::get(&state.db, follow.import_id).await? else { return Ok(()) };
+    let aad = Aad::FollowedSource { workspace_id: row.workspace_id, import_id: row.id };
+    let (source, _) = job::unseal(state, &follow.source_key_id, &follow.source_sealed, aad)?;
     let limits = Limits::default();
     let room = (limits.all as u64).saturating_sub(u64::try_from(follow.came).unwrap_or(0));
     let mut writer = Writer::new(state, &row, room).await?;

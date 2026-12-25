@@ -3,7 +3,7 @@
 //! start, in one transaction:
 //!
 //! - nothing of the old server's sign-ins stays: the rows of every left-out table go (they are
-//!   not in a backup; this makes sure);
+//!   not in a backup; this makes sure), and an import that still looked at its source says that it does no more;
 //! - every node that is not removed is removed (the old server's: its certificate is refused, it
 //!   leaves the peer lists); its app instances are replaced by the controllers;
 //! - every database on such a node waits for a restore with `reason: node_lost` (the controller
@@ -170,6 +170,7 @@ pub async fn recover(
             .await
             .map_err(database)?;
     }
+    repo::imports::follows_lost(&mut *tx).await.map_err(database)?;
 
     let ctx = AuditCtx::system();
     let nodes: Vec<(Uuid, String)> =

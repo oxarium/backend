@@ -140,7 +140,12 @@ fn open_sealed(state: &AppState, row: &ImportRow) -> Result<(Source, Sealed), Jo
     let (Some(key_id), Some(blob)) = (row.source_key_id.as_deref(), row.source_sealed.as_deref()) else {
         return Err(JobError::internal("import without its sealed source"));
     };
-    let plain = state.keyring.open(key_id, blob, Aad::ImportSource { import_id: row.id })?;
+    unseal(state, key_id, blob, Aad::ImportSource { import_id: row.id })
+}
+
+/// The source that `blob` holds.
+pub(super) fn unseal(state: &AppState, key_id: &str, blob: &[u8], aad: Aad<'_>) -> Result<(Source, Sealed), JobError> {
+    let plain = state.keyring.open(key_id, blob, aad)?;
     let sealed: Sealed = serde_json::from_slice(&plain).map_err(JobError::internal)?;
     drop(plain);
     let source = Source::parse(&sealed.database_url, sealed.ca_certificate.as_deref())
@@ -149,15 +154,8 @@ fn open_sealed(state: &AppState, row: &ImportRow) -> Result<(Source, Sealed), Jo
 }
 
 /// The sealed Supabase connection.
-pub(super) fn open_source(state: &AppState, row: &ImportRow) -> Result<Source, JobError> {
-    let (Some(key_id), Some(blob)) = (row.source_key_id.as_deref(), row.source_sealed.as_deref()) else {
-        return Err(JobError::internal("import without its sealed source"));
-    };
-    let plain = state.keyring.open(key_id, blob, Aad::ImportSource { import_id: row.id })?;
-    let sealed: Sealed = serde_json::from_slice(&plain).map_err(JobError::internal)?;
-    drop(plain);
-    Source::parse(&sealed.database_url, sealed.ca_certificate.as_deref())
-        .map_err(|_| JobError::internal("the sealed source no longer parses"))
+fn open_source(state: &AppState, row: &ImportRow) -> Result<Source, JobError> {
+    open_sealed(state, row).map(|(source, _)| source)
 }
 
 /// The project's Data API, as it is now.

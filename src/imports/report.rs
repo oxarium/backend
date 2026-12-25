@@ -669,7 +669,9 @@ pub struct NewerTokens {
     source_kept_until: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     source_erased_at: Option<OffsetDateTime>,
-    /// What ended the looks: `time` (the 24 hours), `source` (it did not answer for ten minutes) or `admin`.
+    /// What ended the looks: `time` (the 24 hours), `source` (it did not answer for ten minutes), `admin`, or
+    /// `recovery` (this server came back from a backup, which does not hold the connection:
+    /// [`crate::repo::imports::follows_lost`]).
     ended_by: Option<&'static str>,
     /// The source has not answered since.
     #[serde(with = "time::serde::rfc3339::option")]
