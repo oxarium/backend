@@ -21,13 +21,18 @@
 //!   after [`IDLE_FOR`] by [`WsDb::prune`] or to make room for another
 //!   workspace.
 //!
+//! A request waits for an answer until its deadline, background work for a
+//! limited time ([`answered_within`]).
+//!
 //! A DB router that was replaced ends its sessions after seconds, in the
 //! middle of whatever they do. [`WsDb::follow_routers`] hears of it before,
 //! and its connections serve no new request.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -48,6 +53,33 @@ use crate::state::AppState;
 tokio::task_local! {
     /// Set for the requests of a preview environment's secret key.
     static PREVIEW_ACCOUNTS: ();
+    /// Set for background work ([`answered_within`]).
+    static PATIENCE: Patience;
+}
+
+/// How long background work waits for one answer. A database that works has given up on a statement
+/// long before (the role's `statement_timeout`).
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+struct Patience {
+    within: Duration,
+    /// An answer did not come in time.
+    over: Cell<bool>,
+}
+
+/// `work`, as long as every answer it waits for comes `within` that time. When one does not, its
+/// connection is closed and the work ends there, whatever it would do next: `None`.
+pub async fn answered_within<F: std::future::Future>(within: Duration, work: F) -> Option<F::Output> {
+    let answered = async {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| match work.as_mut().poll(cx) {
+            Poll::Ready(done) => Poll::Ready(Some(done)),
+            Poll::Pending if PATIENCE.with(|patience| patience.over.get()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await
+    };
+    PATIENCE.scope(Patience { within, over: Cell::new(false) }, answered).await
 }
 
 /// The setting [`crate::enduser::users::IN_VIEW`] reads.
@@ -781,7 +813,22 @@ impl Conn {
         } else {
             (statements, 0)
         };
-        match wire.pipeline_into(statements, MAX_ROWS, last).await {
+        let within = PATIENCE.try_with(|patience| patience.within).ok();
+        let answer = {
+            let answer = std::pin::pin!(wire.pipeline_into(statements, MAX_ROWS, last));
+            match within {
+                None => Some(answer.await),
+                Some(within) => tokio::time::timeout(within, answer).await.ok(),
+            }
+        };
+        let Some(answer) = answer else {
+            self.wire = None;
+            self.slot = None;
+            PATIENCE.with(|patience| patience.over.set(true));
+            // The work ends here: [`answered_within`] drops it.
+            return std::future::pending().await;
+        };
+        match answer {
             Ok(mut results) => {
                 results.drain(..skip.min(results.len()));
                 if wire.tx_status == TxStatus::Idle && results.iter().any(|r| writes(&r.command_tag)) {

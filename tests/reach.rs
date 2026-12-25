@@ -1,11 +1,15 @@
 //! Whether each Workspace DB answers, and since when (`src/reach.rs`): found out without anybody
 //! signing in, written down when it changes, and said by the sign-in settings, the installation
-//! page, the status page and an alert. One that hangs does not keep the relay, which finds it out.
+//! page, the status page and an alert. One that hangs keeps neither the relay, which finds it out,
+//! nor the minute pass.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/two_projects.rs"]
+mod two_projects;
 
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -16,12 +20,14 @@ use http::StatusCode;
 use oxarium_backend::alerts::{self, Audience};
 use oxarium_backend::enduser::relay;
 use oxarium_backend::webhooks::outbox::BATCH;
-use oxarium_backend::{reach, status};
+use oxarium_backend::{jobs, reach, status};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use two_projects::captured_logs;
+use uuid::Uuid;
 
 /// What is written down of the stack's Workspace DB: why it does not answer (nothing: it does), and
 /// since when that is so.
@@ -423,6 +429,60 @@ async fn a_sweep_stays_at_one_workspace_for_a_limited_time() {
         (true, 1, 0, 1),
         "the next one waited {next:?}; connections opened, given back after the cut, in the pool"
     );
+    other.close().await.ok();
+    stack.teardown().await;
+}
+
+/// The warnings in the log after its first `from` bytes that name `id`.
+fn warnings(logs: &Mutex<Vec<u8>>, from: usize, id: Uuid) -> Vec<Value> {
+    let (logs, id) = (logs.lock().unwrap(), id.to_string());
+    let lines = std::str::from_utf8(&logs[from..]).unwrap().lines().filter(|line| line.contains(&id));
+    lines.map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|line| line["level"] == "WARN").collect()
+}
+
+/// A Workspace DB that hangs ends what a step of the minute pass does there. One line in the log says
+/// so, the rest of the pass leaves that workspace alone, and the steps after it run. The connection
+/// that was cut is closed.
+#[tokio::test]
+async fn the_minute_pass_goes_on_without_a_database_that_hangs() {
+    let logs = captured_logs();
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&app.db).await.unwrap();
+
+    // Two steps go to this database: a deleted project's accounts end, and the users are counted.
+    sqlx::query("INSERT INTO auth_project_ends (project_id, workspace_id) VALUES (gen_random_uuid(), $1)")
+        .bind(owner.workspace_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    // The last step of all: another workspace, whose time is over, goes.
+    let over = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Over" })).await.id_at("/id");
+    let due = "status = 'pending_deletion', status_before_deletion = 'active', purge_at = now() - interval '1 second'";
+    set(&stack, &format!("workspaces SET {due} WHERE id = '{over}'")).await;
+
+    // The platform waits there for a lock, and nothing on that side ends it.
+    let mut other = stack.admin().await;
+    let role = pg_role(&stack.db_ref, "platform");
+    let endless = format!("ALTER ROLE {role} SET lock_timeout = 0; ALTER ROLE {role} SET statement_timeout = 0");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(endless)).execute(&mut other).await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE auth.consents").execute(&mut other).await.unwrap();
+
+    let (from, settled) = (logs.lock().unwrap().len(), app.state.wsdb.settled());
+    let pass = jobs::run_within(&app.state, Duration::from_secs(1));
+    tokio::time::timeout(Duration::from_secs(30), pass).await.expect("the pass hangs with that database");
+    assert_eq!(count("SELECT count(*) FROM workspaces WHERE status = 'pending_deletion'").await, 0, "the last step");
+    let told = warnings(&logs, from, owner.workspace_id);
+    let steps: Vec<&Value> = told.iter().map(|line| &line["fields"]["step"]).collect();
+    assert_eq!(steps, ["deleted project's accounts"], "{told:?}");
+    assert_eq!(app.state.wsdb.idle_connections(), 0, "the connection that was cut");
+
+    // It answers again: the next pass does what is left.
+    assert_eq!(count("SELECT count(*) FROM auth_project_ends").await, 1);
+    sqlx::raw_sql("ROLLBACK").execute(&mut other).await.unwrap();
+    jobs::run_once(&app.state).await;
+    assert_eq!(count("SELECT count(*) FROM auth_project_ends").await, 0);
+    assert_eq!(app.state.wsdb.settled(), settled, "nobody read the answer that was cut");
     other.close().await.ok();
     stack.teardown().await;
 }

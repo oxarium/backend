@@ -77,7 +77,9 @@ pub fn relay_soon(state: &AppState, workspace_id: Uuid) {
     tokio::spawn(async move {
         tokio::time::sleep(SOON).await;
         state.enduser.relaying.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&workspace_id);
-        if let Err(err) = relay_workspace(&state, workspace_id).await {
+        let relayed =
+            crate::jobs::at_workspace("sign-in events", workspace_id, relay_workspace(&state, workspace_id)).await;
+        if let Some(Err(err)) = relayed {
             tracing::debug!(workspace = %workspace_id, error = %err, "auth outbox relay failed; the sweep retries");
         }
     });

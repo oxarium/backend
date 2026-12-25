@@ -114,7 +114,8 @@ pub async fn maintenance(state: &AppState) {
         }
     };
     for workspace_id in due {
-        if let Err(err) = count(state, workspace_id).await {
+        let work = count(state, workspace_id);
+        if let Some(Err(err)) = crate::jobs::at_workspace("user counts", workspace_id, work).await {
             tracing::warn!(workspace = %workspace_id, error = %err, "counting auth and billing numbers failed");
         }
     }

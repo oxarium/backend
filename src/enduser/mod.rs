@@ -644,47 +644,60 @@ pub fn limit_tripped_at(state: &AppState, workspace_id: Uuid, project_id: Option
 pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
     let mut done = 0;
     for (workspace_id, database_id, db_ref) in crate::repo::enduser::restored_with_sessions(&state.db).await? {
-        let mut conn = match state.wsdb.acquire(state, &db_ref).await {
-            Ok(conn) => conn,
-            Err(err) => {
-                tracing::debug!(%workspace_id, error = %err, "restored Workspace DB not reachable yet");
-                continue;
-            }
-        };
-        let counts: Vec<serde_json::Value> = conn
-            .query(
-                "SELECT CASE WHEN to_regclass('auth_private.sessions') IS NULL THEN to_jsonb(0) ELSE \
-                   (SELECT to_jsonb(count(*)) FROM auth_private.sessions) END",
-                Vec::new(),
-            )
-            .await?;
-        let with_sign_in = conn
-            .query::<serde_json::Value>(
-                "SELECT to_jsonb(to_regclass('auth_private.refresh_tokens') IS NOT NULL)",
-                Vec::new(),
-            )
-            .await?
-            .first()
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let mut ended = ended::Ended::default();
-        if with_sign_in {
-            conn.begin().await?;
-            conn.execute("DELETE FROM auth_private.refresh_tokens", Vec::new()).await?;
-            let results = conn.run(&[crate::wsdb::statement(&ended::sessions_sql("true"), Vec::new())]).await?;
-            ended = ended::Ended::of(results.first())?;
-            conn.commit().await?;
+        let work = revoke_restored(state, workspace_id, database_id, &db_ref);
+        match crate::jobs::at_workspace("restored sessions", workspace_id, work).await {
+            Some(Ok(revoked)) => done += usize::from(revoked),
+            // The others' sign-in does not wait for this one.
+            Some(Err(err)) => tracing::warn!(
+                workspace = %workspace_id, error = %err, "revoking the sessions of a restored Workspace DB failed"
+            ),
+            None => {}
         }
-        drop(conn);
-        // Tokens of the revived sessions issued before the restore.
-        ended.tell(state, workspace_id).await;
-        crate::repo::enduser::sessions_revoked(&state.db, database_id).await?;
-        state.enduser.forget_workspace(workspace_id);
-        let sessions = counts.first().and_then(serde_json::Value::as_i64).unwrap_or(0);
-        tracing::info!(%workspace_id, sessions, "sessions revived by a restore were revoked");
-        done += 1;
     }
     Ok(done)
+}
+
+/// `false`: the database cannot be reached yet.
+async fn revoke_restored(state: &AppState, workspace_id: Uuid, database_id: Uuid, db_ref: &str) -> AppResult<bool> {
+    let mut conn = match state.wsdb.acquire(state, db_ref).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::debug!(%workspace_id, error = %err, "restored Workspace DB not reachable yet");
+            return Ok(false);
+        }
+    };
+    let counts: Vec<serde_json::Value> = conn
+        .query(
+            "SELECT CASE WHEN to_regclass('auth_private.sessions') IS NULL THEN to_jsonb(0) ELSE \
+               (SELECT to_jsonb(count(*)) FROM auth_private.sessions) END",
+            Vec::new(),
+        )
+        .await?;
+    let with_sign_in = conn
+        .query::<serde_json::Value>(
+            "SELECT to_jsonb(to_regclass('auth_private.refresh_tokens') IS NOT NULL)",
+            Vec::new(),
+        )
+        .await?
+        .first()
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let mut ended = ended::Ended::default();
+    if with_sign_in {
+        conn.begin().await?;
+        conn.execute("DELETE FROM auth_private.refresh_tokens", Vec::new()).await?;
+        let results = conn.run(&[crate::wsdb::statement(&ended::sessions_sql("true"), Vec::new())]).await?;
+        ended = ended::Ended::of(results.first())?;
+        conn.commit().await?;
+    }
+    drop(conn);
+    // Tokens of the revived sessions issued before the restore.
+    ended.tell(state, workspace_id).await;
+    crate::repo::enduser::sessions_revoked(&state.db, database_id).await?;
+    state.enduser.forget_workspace(workspace_id);
+    let sessions = counts.first().and_then(serde_json::Value::as_i64).unwrap_or(0);
+    tracing::info!(%workspace_id, sessions, "sessions revived by a restore were revoked");
+    Ok(true)
 }
 
 #[cfg(test)]

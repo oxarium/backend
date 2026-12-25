@@ -16,6 +16,7 @@ use crate::billing::model::PaymentStatus;
 use crate::billing::payments::{self, Cause, PaymentRow};
 use crate::billing::{access, connect, ledger};
 use crate::error::AppResult;
+use crate::jobs::at_workspace;
 use crate::params;
 use crate::repo;
 use crate::repo::audit::Resource;
@@ -44,10 +45,12 @@ pub async fn maintenance(state: &AppState) {
     match repo::billing::active_workspaces(&state.db, 500).await {
         Ok(workspaces) => {
             for workspace_id in workspaces {
-                if let Err(err) = relay_outbox(state, workspace_id).await {
+                let relayed = at_workspace("billing events", workspace_id, relay_outbox(state, workspace_id)).await;
+                if let Some(Err(err)) = relayed {
                     tracing::warn!(workspace = %workspace_id, error = %err, "billing outbox relay failed");
                 }
-                if let Err(err) = send_mail(state, workspace_id).await {
+                let sent = at_workspace("billing mail", workspace_id, send_mail(state, workspace_id)).await;
+                if let Some(Err(err)) = sent {
                     tracing::warn!(workspace = %workspace_id, error = %err, "billing mail failed");
                 }
             }
@@ -233,17 +236,20 @@ pub fn relay_soon(state: &AppState, workspace_id: Uuid) {
         tokio::time::sleep(RELAY_DELAY).await;
         state.billing.relay_release(workspace_id);
         loop {
-            match relay_outbox(&state, workspace_id).await {
-                Ok(RELAY_BATCH) => {}
-                Ok(_) => break,
-                Err(err) => {
+            match at_workspace("billing events", workspace_id, relay_outbox(&state, workspace_id)).await {
+                Some(Ok(RELAY_BATCH)) => {}
+                Some(Ok(_)) => break,
+                // The mail is in the same database.
+                None => return,
+                Some(Err(err)) => {
                     tracing::debug!(workspace = %workspace_id, error = %err, "billing outbox relay failed; the timer retries");
                     break;
                 }
             }
         }
         // A receipt leaves with the payment's webhook, not a minute later.
-        if let Err(err) = send_mail(&state, workspace_id).await {
+        let sent = at_workspace("billing mail", workspace_id, send_mail(&state, workspace_id)).await;
+        if let Some(Err(err)) = sent {
             tracing::debug!(workspace = %workspace_id, error = %err, "billing mail failed; the timer retries");
         }
     });
@@ -331,7 +337,8 @@ pub async fn send_mail(state: &AppState, workspace_id: Uuid) -> AppResult<usize>
 /// about the rest, oldest check first.
 pub async fn reconcile(state: &AppState) -> AppResult<()> {
     for workspace_id in repo::billing::claim_reconciliation(&state.db, WORKSPACES).await? {
-        if let Err(err) = reconcile_workspace(state, workspace_id).await {
+        let work = reconcile_workspace(state, workspace_id);
+        if let Some(Err(err)) = at_workspace("payment reconciliation", workspace_id, work).await {
             tracing::warn!(workspace = %workspace_id, error = %err, "reconciliation of a workspace failed");
         }
     }
@@ -431,7 +438,8 @@ pub async fn reconcile_workspace(state: &AppState, workspace_id: Uuid) -> AppRes
 /// after the grace period.
 pub async fn subscriptions(state: &AppState) -> AppResult<()> {
     for workspace_id in repo::billing::subscription_workspaces(&state.db, 500).await? {
-        if let Err(err) = subscriptions_of(state, workspace_id).await {
+        let work = subscriptions_of(state, workspace_id);
+        if let Some(Err(err)) = at_workspace("subscriptions", workspace_id, work).await {
             tracing::warn!(workspace = %workspace_id, error = %err, "subscription timer failed for a workspace");
         }
     }
@@ -499,33 +507,33 @@ pub async fn subscriptions_of(state: &AppState, workspace_id: Uuid) -> AppResult
 /// since their last check: per ledger, entries and balances agree.
 pub async fn integrity(state: &AppState) -> AppResult<()> {
     for workspace_id in repo::billing::claim_integrity(&state.db, WORKSPACES).await? {
-        let failed = {
-            let mut conn = match connect(state, workspace_id).await {
-                Ok(conn) => conn,
-                Err(err) => {
-                    tracing::warn!(workspace = %workspace_id, error = %err, "integrity check could not connect");
-                    continue;
-                }
-            };
-            let previews = crate::db::migrations::PREVIEW_LEDGERS;
-            let previews = matches!(
-                repo::enduser::workspace_database(&state.db, workspace_id, previews).await?,
-                Some((_, _, true))
-            );
-            ledger::integrity_failures(&mut conn, previews).await?
-        };
-        let newly = repo::ledgers::record_integrity(&state.db, workspace_id, &failed).await?;
-        for name in &newly {
-            tracing::error!(workspace = %workspace_id, ledger = %name, "ledger integrity check failed");
-            repo::audit::insert(
-                &state.db,
-                &AuditCtx::system()
-                    .event(Some(workspace_id), "ledger.integrity_failed")
-                    .resource(Resource::new("ledger", workspace_id, name))
-                    .meta(json!({ "ledger": name })),
-            )
-            .await?;
+        let work = integrity_of(state, workspace_id);
+        if let Some(Err(err)) = at_workspace("ledger integrity", workspace_id, work).await {
+            tracing::warn!(workspace = %workspace_id, error = %err, "a workspace's ledgers could not be checked");
         }
+    }
+    Ok(())
+}
+
+async fn integrity_of(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
+    let failed = {
+        let mut conn = connect(state, workspace_id).await?;
+        let previews = crate::db::migrations::PREVIEW_LEDGERS;
+        let previews =
+            matches!(repo::enduser::workspace_database(&state.db, workspace_id, previews).await?, Some((_, _, true)));
+        ledger::integrity_failures(&mut conn, previews).await?
+    };
+    let newly = repo::ledgers::record_integrity(&state.db, workspace_id, &failed).await?;
+    for name in &newly {
+        tracing::error!(workspace = %workspace_id, ledger = %name, "ledger integrity check failed");
+        repo::audit::insert(
+            &state.db,
+            &AuditCtx::system()
+                .event(Some(workspace_id), "ledger.integrity_failed")
+                .resource(Resource::new("ledger", workspace_id, name))
+                .meta(json!({ "ledger": name })),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -547,40 +555,41 @@ struct Volume {
 /// changes nothing).
 pub async fn meter(state: &AppState) -> AppResult<()> {
     for workspace_id in repo::billing::claim_metering(&state.db, WORKSPACES).await? {
-        let rows: Vec<Volume> = {
-            let mut conn = match connect(state, workspace_id).await {
-                Ok(conn) => conn,
-                Err(err) => {
-                    tracing::warn!(workspace = %workspace_id, error = %err, "metering could not connect");
-                    continue;
-                }
-            };
-            conn.query(
-                "SELECT jsonb_build_object('project_id', d.project_id, 'environment_id', d.environment_id, \
-                        'day', d.day, 'mode', d.mode, 'currency', d.currency, 'paid_amount', d.paid_amount, \
-                        'paid_count', d.paid_count, 'refunded_amount', d.refunded_amount) \
-                   FROM billing.revenue_daily d WHERE d.day >= (now() AT TIME ZONE 'UTC')::date - 3",
-                Vec::new(),
-            )
-            .await?
-        };
-        for row in &rows {
-            repo::billing::put_volume(
-                &state.db,
-                &repo::billing::VolumeRow {
-                    workspace_id,
-                    project_id: row.project_id,
-                    environment_id: row.environment_id,
-                    day: &row.day,
-                    mode: &row.mode,
-                    currency: &row.currency,
-                    paid_amount: row.paid_amount,
-                    paid_count: row.paid_count,
-                    refunded_amount: row.refunded_amount,
-                },
-            )
-            .await?;
+        let work = meter_of(state, workspace_id);
+        if let Some(Err(err)) = at_workspace("payment volume", workspace_id, work).await {
+            tracing::warn!(workspace = %workspace_id, error = %err, "volume metering of a workspace failed");
         }
+    }
+    Ok(())
+}
+
+async fn meter_of(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
+    let rows: Vec<Volume> = connect(state, workspace_id)
+        .await?
+        .query(
+            "SELECT jsonb_build_object('project_id', d.project_id, 'environment_id', d.environment_id, \
+                    'day', d.day, 'mode', d.mode, 'currency', d.currency, 'paid_amount', d.paid_amount, \
+                    'paid_count', d.paid_count, 'refunded_amount', d.refunded_amount) \
+               FROM billing.revenue_daily d WHERE d.day >= (now() AT TIME ZONE 'UTC')::date - 3",
+            Vec::new(),
+        )
+        .await?;
+    for row in &rows {
+        repo::billing::put_volume(
+            &state.db,
+            &repo::billing::VolumeRow {
+                workspace_id,
+                project_id: row.project_id,
+                environment_id: row.environment_id,
+                day: &row.day,
+                mode: &row.mode,
+                currency: &row.currency,
+                paid_amount: row.paid_amount,
+                paid_count: row.paid_count,
+                refunded_amount: row.refunded_amount,
+            },
+        )
+        .await?;
     }
     Ok(())
 }
