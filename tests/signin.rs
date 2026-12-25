@@ -971,6 +971,40 @@ async fn a_restore_of_the_workspace_db_revokes_its_sessions() {
     site.stack.teardown().await;
 }
 
+/// Back to a moment before an update: what the update added to the Workspace DB is added again, and
+/// people sign in as before. While it is missing sign-in waits, also where the database was in use a
+/// moment ago.
+#[tokio::test]
+async fn sign_in_works_after_a_restore_to_before_an_update() {
+    use oxarium_backend::enduser::schema::{ADMIN, WRITERS};
+    let site = Site::open().await;
+    let state = &site.stack.app.state;
+    let (mut b, _) = site.signed_up("198.51.100.21:5000", "rani@example.test").await;
+    assert_eq!(site.sessions().await, 1);
+    let columns = "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'auth' \
+                      AND table_name = 'consents' AND column_name IN ('invited_at', 'deleted_at', 'made_by')";
+    assert_eq!(site.stack.scalar(columns).await, 3);
+    site.stack
+        .restore_in_place(&format!(
+            "ALTER TABLE auth.consents DROP COLUMN invited_at, DROP COLUMN deleted_at, DROP COLUMN made_by; \
+             DELETE FROM _platform.system_migrations WHERE name IN ('{ADMIN}', '{WRITERS}')"
+        ))
+        .await;
+    assert_eq!(site.stack.scalar(columns).await, 0, "the database of before the update");
+    let r = site.get(&mut b, &site.authorize_path("")).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+
+    site.stack.run_system_migrations().await;
+    assert_eq!(site.stack.scalar(columns).await, 3);
+    assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 1);
+    assert_eq!(site.sessions().await, 0);
+    // The password of that moment, and somebody new.
+    site.password_session("198.51.100.22:5000", "rani@example.test", PASSWORD).await;
+    let (_, tokens) = site.signed_up("198.51.100.23:5000", "budi@example.test").await;
+    assert!(tokens["access_token"].is_string(), "{tokens}");
+    site.stack.teardown().await;
+}
+
 #[tokio::test]
 async fn brute_force_against_passwords_is_stopped() {
     let site = Site::open().await;

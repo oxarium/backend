@@ -870,8 +870,8 @@ async fn restore_step(
         Some(t) if running(t) => {
             // Switch routes to the restored instance, then drop the old one.
             repo::databases::set_instances(&mut *conn, row.id, Some(t.id), None).await?;
-            // A system migration applied after the moment it went back to is not in it.
-            repo::databases::forget_system_migrations(&mut *conn, row.id).await?;
+            // What happened after the moment it went back to is not in it.
+            came_back(conn, state, row).await?;
             if row.kind == crate::domain::DatabaseKind::Workspace {
                 // Its sign-in sessions came back with it (auth.md "Restore").
                 sqlx::query("UPDATE databases SET revoke_sessions = true WHERE id = $1")
@@ -893,6 +893,19 @@ async fn restore_step(
             *routes = true;
         }
         Some(_) => {}
+    }
+    Ok(())
+}
+
+/// A database came back from its backups without its last minutes, or days: what the control plane
+/// knew of its contents is newer than they are. For the switch to the restored instance.
+async fn came_back(conn: &mut PgConnection, state: &AppState, row: &DatabaseRow) -> AppResult<()> {
+    repo::databases::forget_system_migrations(&mut *conn, row.id).await?;
+    if let Some(workspace) = row.workspace_id.filter(|_| row.kind == crate::domain::DatabaseKind::Workspace) {
+        // Sign-in and billing look for their schema again, and wait for it. Nobody finds the
+        // database anew before it is ready; other replicas forget it within 30 s.
+        state.enduser.forget_workspace(workspace);
+        state.billing.refs.remove(&workspace);
     }
     Ok(())
 }
@@ -1036,9 +1049,8 @@ async fn move_step(
                 return Ok(());
             }
             if force {
-                // Without a clean stop the source's last minutes are lost, and with them a system
-                // migration applied in them.
-                repo::databases::forget_system_migrations(&mut *conn, row.id).await?;
+                // Without a clean stop the source's last minutes are lost.
+                came_back(conn, state, row).await?;
             }
             audit(
                 conn,
