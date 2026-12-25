@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use oxa_data::budget::{BYTES, Budget, Room};
+use oxa_data::cache::ANSWER_MAX;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::parse::{Limits, parse_query};
 use oxa_data::plan::{Count, EMBED_TOO_LARGE, EMBED_TOO_LARGE_SQL, PlanLimits, Read, Role, plan_read};
@@ -103,8 +105,10 @@ async fn the_embed_function_leaves_the_plan_alone() {
     let pool = Pool::new(Direct { addr: addr.clone() }, 2);
     let cancel = DirectCancel { addr: addr.clone(), sent: AtomicUsize::new(0) };
     let schemas = ["embed_test".to_owned()];
-    let cache =
-        oxa_data::cache::load(&pool, &cancel, &schemas, Instant::now() + Duration::from_secs(10)).await.unwrap();
+    let budget = Budget::new(BYTES);
+    let (project, wait) = (budget.project(), Duration::from_secs(10));
+    let room = Room { budget: &budget, project: &project, wait, by: Instant::now() + wait, max: ANSWER_MAX };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
 
     let mut parallel = 0;
     for (relation, q, count) in [
