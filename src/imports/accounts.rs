@@ -372,6 +372,17 @@ pub async fn take_back(state: &AppState, row: &ImportRow) -> Result<u64, JobErro
     target.take_back().await
 }
 
+/// How many accounts that an import wrote the project has.
+pub async fn still_here(state: &AppState, row: &ImportRow) -> Result<u64, JobError> {
+    let target = Target { state, row };
+    if target.database().await?.is_none() {
+        return Ok(0);
+    }
+    let sql = format!("SELECT to_jsonb(count(*)) FROM auth.consents WHERE project_id = $1::uuid AND made_by = '{BY}'");
+    let counted: Vec<u64> = decoded(&target.run(&[statement(&sql, params![row.project_id])]).await?)?;
+    Ok(counted.into_iter().sum())
+}
+
 /// Reads the source's users once, for the report before the cutover, and looks what the project has of them. Nothing is
 /// written, and no hash or secret is kept.
 pub async fn survey(
