@@ -1,9 +1,9 @@
 //! The HTTP side: a request from an HTTP router to an answer (`docs/data-api.md`).
 //!
-//! `GET`/`HEAD /rest/v1/<relation>` (and under `/preview/<name>`): the address and path pick the
-//! database from the snapshot, the keys and the token pick the role, the schema cache of that
-//! database and role resolves the names, the plan is run on a pool's connection, and its rows are
-//! the answer. Writes and `rpc` come next; until then they answer `405`.
+//! `/rest/v1/<relation>` and `/rest/v1/rpc/<function>` (and both under `/preview/<name>`): the address
+//! and path pick the database from the snapshot, the keys and the token pick the role, the schema
+//! cache of that database and role resolves the names, the plan is run on a pool's connection, and its
+//! rows are the answer.
 //!
 //! Errors have PostgREST's shape (`code`, `message`, `details`, `hint`). A closed object answers
 //! exactly as a missing one: the cache of `anon` and `authenticated` holds open objects only.
