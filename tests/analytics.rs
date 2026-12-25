@@ -199,6 +199,13 @@ async fn not_supported_without_compute() {
         .assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
 }
 
+/// Waits while an hour turns: the last point of a series is the hour, or the day, that it is now.
+async fn within_one_hour() {
+    while !(5..3580).contains(&(OffsetDateTime::now_utc().unix_timestamp() % 3600)) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 #[tokio::test]
 async fn counts_visitors_visits_and_breakdowns() {
     let (app, owner) = spawn().await;
@@ -215,6 +222,7 @@ async fn counts_visitors_visits_and_breakdowns() {
     assert_eq!(empty["totals"]["visitors"], 0);
     assert_eq!(empty["pages"], json!([]));
 
+    within_one_hour().await;
     let (a, b, c) = (visitor(1), visitor(2), visitor(3));
     let now = OffsetDateTime::now_utc();
     // A arrives from Google on a campaign, reads two pages; B reads one.
