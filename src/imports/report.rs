@@ -61,6 +61,9 @@ pub struct DatabaseReport {
     pub extensions: Vec<ExtensionReport>,
     pub rls: RlsReport,
     pub roles: Vec<RoleReport>,
+    /// What came and does not work here without a change.
+    #[serde(default)]
+    pub unmet: Vec<Unmet>,
     pub skipped: Vec<Skipped>,
     pub failed: Vec<Failed>,
     #[serde(default)]
@@ -285,6 +288,19 @@ pub struct RoleReport {
     pub source: String,
     pub mapped_to: String,
     pub grants: u64,
+}
+
+/// Something that came and does not work here without a change, although no statement failed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Unmet {
+    /// `auth_trigger` (a trigger on `auth.users`, which nothing would call here) or `function`.
+    pub kind: String,
+    pub name: String,
+    /// The function that the trigger called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<String>,
+    /// What is not here.
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
