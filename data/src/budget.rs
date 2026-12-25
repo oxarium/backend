@@ -809,6 +809,22 @@ mod tests {
         assert_eq!(budget.free(), 1 << 20);
     }
 
+    /// The connection and its buffer are the request's until its answer is written, not until it is taken.
+    #[tokio::test]
+    async fn a_requests_head_and_place_go_with_the_last_byte_of_its_answer() {
+        let budget = Budget::new(1 << 20);
+        let places = Arc::new(Semaphore::new(1));
+        let ledger = Arc::new(Ledger::default());
+        let mut body = Charged::new(Bytes::from(vec![1u8; 100]).into(), Charge::default(), Some(ledger.clone()));
+        let head = budget.charge(None, 64 << 10, 0, Instant::now()).await.unwrap();
+        body.keep(places.clone().try_acquire_owned().ok(), head);
+        let part = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        drop(body);
+        assert_eq!((budget.free(), places.available_permits()), ((1 << 20) - (64 << 10), 0), "taken, not written");
+        ledger.written(part.len());
+        assert_eq!((budget.free(), places.available_permits()), (1 << 20, 1));
+    }
+
     /// A row that is longer than a part is one buffer until its last byte is written, and never there twice.
     #[tokio::test]
     async fn a_long_row_is_charged_to_its_end() {
