@@ -12,7 +12,7 @@ use http::{HeaderValue, StatusCode};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{A, Me, Overview, a, again, back, mail_first, optional_input, post, when};
+use super::{A, Me, Overview, a, again, back, code_button, optional_input, post, when};
 use crate::crypto::normalize_recovery_code;
 use crate::enduser::ended::{Ended, sessions_sql};
 use crate::enduser::factors::{
@@ -178,51 +178,56 @@ pub(super) struct Own {
 /// The section, below what asks for a recent sign-in.
 pub(super) fn section(page: &mut Page, me: &Me, csrf: &str, overview: &Overview) {
     let (lang, recent, own) = (me.lang, me.recent(), &overview.factors);
-    page.raw(&format!("<h2>{}</h2>", esc(s(lang, S::Title))));
-    page.p(s(lang, S::Help));
+    page.section(s(lang, S::Title), Some(s(lang, S::Help)));
     let devices = || own.iter().filter(|factor| factor.kind != Kind::RecoveryCode);
-    for (device, n) in devices().zip(1..) {
-        let unnamed = || t(lang, T::StepUnnamed).replace("{n}", &format!("{n}"));
-        let mut line = device.name.clone().unwrap_or_else(unnamed);
-        line.push_str(&format!(", {}", s(lang, S::Added).replace("{when}", &when(&device.created_at))));
-        if let Some(used) = &device.last_used_at {
-            line.push_str(&format!(", {}", s(lang, S::LastUsed).replace("{when}", &when(used))));
-        }
-        page.p(&line);
-        if recent {
-            page.form("/account/step/remove", csrf, &[("factor", &device.id.to_string())]);
-            page.button(s(lang, S::Remove), None, true);
-            page.end_form();
-        }
-    }
     let first = devices().next().is_none();
     if first {
         page.p(s(lang, S::Warning));
     } else {
+        page.rows();
+        for (device, n) in devices().zip(1..) {
+            let unnamed = || t(lang, T::StepUnnamed).replace("{n}", &format!("{n}"));
+            let used = device.last_used_at.as_deref().map(|used| (S::LastUsed, used));
+            let known: Vec<String> = [(S::Added, device.created_at.as_str())]
+                .into_iter()
+                .chain(used)
+                .map(|(what, at)| s(lang, what).replace("{when}", &when(at)))
+                .collect();
+            page.row(&device.name.clone().unwrap_or_else(unnamed), &known);
+            if recent {
+                page.form("/account/step/remove", csrf, &[("factor", &device.id.to_string())]);
+                page.button(s(lang, S::Remove), None, true);
+                page.end_form();
+            }
+            page.end_row();
+        }
         let left = own.iter().find_map(|factor| factor.codes_left).unwrap_or(0);
-        page.p(&s(lang, S::CodesLeft).replace("{n}", &left.to_string()));
+        page.row(&s(lang, S::CodesLeft).replace("{n}", &left.to_string()), &[]);
         if recent {
             page.form("/account/step/codes", csrf, &[]);
             page.button(s(lang, S::NewCodes), None, true);
             page.end_form();
         }
+        page.end_row().end_rows();
     }
     if first && !me.by_mail() && (recent || overview.has_password) {
-        mail_first(page, csrf, s(lang, S::MailFirst));
+        page.p(s(lang, S::MailFirst));
+        code_button(page, csrf, true);
     } else if recent {
         page.form("/account/step", csrf, &[]);
         optional_input(page, s(lang, S::Name), "name", "", MAX_NAME);
         page.button(s(lang, S::Add), None, !first);
         page.end_form();
     } else {
-        page.p(a(lang, A::NeedsConfirm));
+        page.small(a(lang, A::NeedsConfirm));
     }
+    page.end_section();
 }
 
 /// In place of the password: they signed in lately, but passed their second step longer ago.
 pub(super) fn confirm(page: &mut Page, lang: Lang) {
-    page.p(s(lang, S::ConfirmHelp));
-    page.link(AGAIN, s(lang, S::Confirm));
+    page.section(a(lang, A::ConfirmTitle), Some(s(lang, S::ConfirmHelp)));
+    page.link_button(AGAIN, s(lang, S::Confirm), false).end_section();
 }
 
 // ------------------------------------------------------------------ the person's own
@@ -447,7 +452,7 @@ fn recovery(ctx: &Ctx, lang: Lang, set: &RecoveryCodes) -> Response {
         page.raw(&format!("<li>{}</li>", esc(code)));
     }
     page.raw("</ul>");
-    page.link("/account", s(lang, S::CodesKept));
+    page.link_button("/account", s(lang, S::CodesKept), false);
     html(StatusCode::OK, page.render(title, &ctx.brand(None)))
 }
 

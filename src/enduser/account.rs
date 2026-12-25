@@ -70,6 +70,7 @@ enum A {
     ChangeEmail,
     PasswordTitle,
     SetPassword,
+    SetPasswordHelp,
     Sessions,
     ThisBrowser,
     Revoke,
@@ -126,12 +127,14 @@ fn a(lang: Lang, key: A) -> &'static str {
         (Lang::Id, ChangeEmail) => "Ganti email",
         (Lang::En, PasswordTitle) => "Password",
         (Lang::Id, PasswordTitle) => "Kata sandi",
-        (Lang::En, SetPassword) => "Save password (signs out your other sessions)",
-        (Lang::Id, SetPassword) => "Simpan kata sandi (sesi lain akan keluar)",
+        (Lang::En, SetPassword) => "Save password",
+        (Lang::Id, SetPassword) => "Simpan kata sandi",
+        (Lang::En, SetPasswordHelp) => "Your other sessions are signed out.",
+        (Lang::Id, SetPasswordHelp) => "Sesi lain akan keluar.",
         (Lang::En, Sessions) => "Where you are signed in",
         (Lang::Id, Sessions) => "Tempat Anda masuk",
-        (Lang::En, ThisBrowser) => "this browser",
-        (Lang::Id, ThisBrowser) => "browser ini",
+        (Lang::En, ThisBrowser) => "This browser",
+        (Lang::Id, ThisBrowser) => "Browser ini",
         (Lang::En, Revoke) => "Sign out",
         (Lang::Id, Revoke) => "Keluarkan",
         (Lang::En, RevokeOthers) => "Sign out everywhere else",
@@ -186,8 +189,8 @@ fn a(lang: Lang, key: A) -> &'static str {
         (Lang::Id, WrongEmail) => "Itu bukan alamat email Anda.",
         (Lang::En, BadPicture) => "The picture must be an https URL of at most 2 KiB.",
         (Lang::Id, BadPicture) => "Foto harus berupa URL https paling panjang 2 KiB.",
-        (Lang::En, SignOut) => "Sign out of this browser",
-        (Lang::Id, SignOut) => "Keluar dari browser ini",
+        (Lang::En, SignOut) => "Sign out",
+        (Lang::Id, SignOut) => "Keluar",
     }
 }
 
@@ -362,34 +365,30 @@ async fn render(
     let user = &me.session.user;
     let mut page = Page::new(lang);
     let title = a(lang, A::Title);
-    page.h1(title);
-    page.p(&user.email);
-    page.error(error);
-    if let Some(notice) = notice {
-        page.raw(&format!("<p class=\"notice\" role=\"status\">{}</p>", esc(notice)));
-    }
+    page.wide().top(title, &user.email, ("/logout", a(lang, A::SignOut)));
+    page.error(error).notice(notice);
 
-    page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::Profile))));
+    page.section(a(lang, A::Profile), None);
     page.form("/account/profile", &csrf, &[]);
     optional_input(&mut page, a(lang, A::Name), "name", user.name.as_deref().unwrap_or(""), NAME_MAX);
     optional_input(&mut page, a(lang, A::Picture), "picture_url", user.picture.as_deref().unwrap_or(""), PICTURE_MAX);
     page.button(a(lang, A::Save), None, false);
-    page.end_form();
+    page.end_form().end_section();
 
     if me.by_mail() {
-        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::EmailTitle))));
+        page.section(a(lang, A::EmailTitle), None);
         page.form("/account/email", &csrf, &[]);
         page.input(a(lang, A::NewEmail), "email", "email", "", "autocomplete=\"email\" maxlength=\"254\"");
         page.button(a(lang, A::ChangeEmail), None, false);
-        page.end_form();
+        page.end_form().end_section();
     } else if me.recent() || overview.has_password {
         // Without a password the code below opens this form too.
-        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::EmailTitle))));
-        mail_first(&mut page, &csrf, a(lang, A::EmailHelp));
+        page.section(a(lang, A::EmailTitle), Some(a(lang, A::EmailHelp)));
+        code_button(&mut page, &csrf, true);
+        page.end_section();
     }
     if me.recent() {
-        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::PasswordTitle))));
-        page.p(page.t(T::PasswordRules));
+        page.section(a(lang, A::PasswordTitle), Some(page.t(T::PasswordRules)));
         page.form("/account/password", &csrf, &[]);
         page.input(
             page.t(T::NewPassword),
@@ -399,14 +398,14 @@ async fn render(
             "autocomplete=\"new-password\" minlength=\"10\" maxlength=\"128\"",
         );
         page.button(a(lang, A::SetPassword), None, false);
-        page.end_form();
+        page.small(a(lang, A::SetPasswordHelp));
+        page.end_form().end_section();
     } else if me.signed_in_recently() {
-        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::ConfirmTitle))));
         step::confirm(&mut page, lang);
     } else {
-        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::ConfirmTitle))));
+        let help = if overview.has_password { A::ConfirmHelp } else { A::ConfirmCodeHelp };
+        page.section(a(lang, A::ConfirmTitle), Some(a(lang, help)));
         if overview.has_password {
-            page.p(a(lang, A::ConfirmHelp));
             page.form("/account/reauth", &csrf, &[]);
             page.input(
                 page.t(T::Password),
@@ -416,80 +415,76 @@ async fn render(
                 "autocomplete=\"current-password\" maxlength=\"128\"",
             );
             page.button(a(lang, A::Confirm), None, false);
+            page.end_form();
         } else {
-            page.p(a(lang, A::ConfirmCodeHelp));
-            page.form("/account/reauth/code", &csrf, &[]);
-            page.button(page.t(T::SendCode), None, false);
+            code_button(&mut page, &csrf, false);
         }
-        page.end_form();
+        page.end_section();
     }
     step::section(&mut page, me, &csrf, &overview);
 
-    page.raw(&format!("<h2>{}</h2><ul>", esc(a(lang, A::Sessions))));
+    page.section(a(lang, A::Sessions), None).rows();
     for s in &overview.sessions {
-        let current = s.id == me.session.id;
-        let mut line = device::label(s.user_agent.as_deref());
-        if let Some(ip) = device::short_ip(s.ip.as_deref()) {
-            line.push_str(&format!(", {ip}"));
-        }
-        line.push_str(&format!(", {}", when(&s.last_seen_at)));
-        if current {
-            line.push_str(&format!(" ({})", a(lang, A::ThisBrowser)));
-        }
-        page.raw(&format!("<li>{}", esc(&line)));
-        if !current {
-            let id = s.id.to_string();
-            page.form("/account/sessions/revoke", &csrf, &[("session_id", &id)]);
+        let seen: Vec<String> = device::short_ip(s.ip.as_deref()).into_iter().chain([when(&s.last_seen_at)]).collect();
+        page.row(&device::label(s.user_agent.as_deref()), &seen);
+        if s.id == me.session.id {
+            page.tag(a(lang, A::ThisBrowser));
+        } else {
+            page.form("/account/sessions/revoke", &csrf, &[("session_id", &s.id.to_string())]);
             page.button(a(lang, A::Revoke), None, true);
             page.end_form();
         }
-        page.raw("</li>");
+        page.end_row();
     }
-    page.raw("</ul>");
+    page.end_rows();
     if overview.sessions.len() > 1 {
         page.form("/account/sessions/revoke", &csrf, &[("session_id", "others")]);
         page.button(a(lang, A::RevokeOthers), None, true);
         page.end_form();
     }
-    page.link("/logout", a(lang, A::SignOut));
+    page.end_section();
 
-    page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::Projects))));
-    let name = |project: Uuid| names.iter().find(|(id, _)| *id == project).map(|(_, name)| name);
-    if !overview.consents.iter().any(|consent| name(consent.project_id).is_some()) {
+    page.section(a(lang, A::Projects), None);
+    let apps: Vec<&(Uuid, String)> = overview
+        .consents
+        .iter()
+        .filter_map(|consent| names.iter().find(|(project, _)| *project == consent.project_id))
+        .collect();
+    if apps.is_empty() {
         page.p(a(lang, A::NoProjects));
+    } else {
+        page.rows();
+        for (project, name) in apps {
+            page.row(name, &[]);
+            page.form("/account/consents/withdraw", &csrf, &[("project_id", &project.to_string())]);
+            page.button(a(lang, A::Withdraw), None, true);
+            page.end_form().end_row();
+        }
+        page.end_rows();
     }
-    for consent in &overview.consents {
-        let Some(name) = name(consent.project_id) else { continue };
-        page.p(name);
-        let id = consent.project_id.to_string();
-        page.form("/account/consents/withdraw", &csrf, &[("project_id", &id)]);
-        page.button(a(lang, A::Withdraw), None, true);
-        page.end_form();
-    }
+    page.end_section();
 
     if me.recent() {
-        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::ExportTitle))));
+        page.section(a(lang, A::ExportTitle), None);
         page.form("/account/export", &csrf, &[]);
         step::fields(&mut page, lang, &overview.guarded, false);
         page.button(a(lang, A::Export), None, true);
-        page.end_form();
-        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::DeleteTitle))));
-        page.p(a(lang, A::DeleteHelp));
+        page.end_form().end_section();
+        page.section(a(lang, A::DeleteTitle), Some(a(lang, A::DeleteHelp)));
         page.form("/account/delete", &csrf, &[]);
         page.input(page.t(T::Email), "confirm_email", "email", "", "autocomplete=\"off\" maxlength=\"254\"");
         step::fields(&mut page, lang, &overview.guarded, true);
-        page.button(a(lang, A::Delete), None, true);
-        page.end_form();
+        page.danger(a(lang, A::Delete));
+        page.end_form().end_section();
     }
     web::with_cookies(html(status, page.render(title, &ctx.brand(None))), &[cookie])
 }
 
 /// In place of a form that wants a code mailed to the person's address
-/// ([`Me::by_mail`]): what it is for, and the button that sends it.
-fn mail_first(page: &mut Page, csrf: &str, help: &str) {
-    page.p(help);
+/// ([`Me::by_mail`]): the button that sends it.
+fn code_button(page: &mut Page, csrf: &str, secondary: bool) {
     page.form("/account/reauth/code", csrf, &[]);
-    page.button(page.t(T::SendCode), None, true);
+    page.button(page.t(T::SendCode), None, secondary);
     page.end_form();
 }
 
