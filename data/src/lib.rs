@@ -1,9 +1,9 @@
 //! The Data API: PostgREST's dialect as `postgrest-js` uses it.
 //!
 //! A request becomes a plan and the plan SQL text and parameters: `parse` reads the query string,
-//! `schema` is the cache of what a caller may reach, and `plan` writes the statement. Nothing of
-//! the request reaches SQL except through the schema cache (names) and parameters (values). These
-//! three are pure code.
+//! `prefer` the header beside it, `schema` is the cache of what a caller may reach, and `plan` writes
+//! the statement. Nothing of the request reaches SQL except through the schema cache (names) and
+//! parameters (values). These four are pure code.
 //!
 //! The statement then goes to the database: `wire` is the protocol's framing, `pipeline` one
 //! request's exchange (pure as well), `catalog` and `cache` the schema cache's loader, `statements`
@@ -27,6 +27,7 @@ pub mod parse;
 pub mod pipeline;
 pub mod plan;
 pub mod pool;
+pub mod prefer;
 pub mod report;
 pub mod revocations;
 pub mod router;

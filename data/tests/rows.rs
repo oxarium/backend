@@ -95,3 +95,81 @@ async fn one_object_or_nothing_is_written() {
     let end = "(1,7,a) (2,7,b) (3,7,c) (4,1,x) (5,2,) (6,2,) (7,2,) noted: 9";
     assert_eq!(state(&mut admin, schema).await, end);
 }
+
+#[tokio::test]
+async fn no_more_rows_change_than_the_request_allows() {
+    let schema = "row_most";
+    let Some((mut admin, service)) = project(schema, &tables(schema), 2).await else { return };
+    let before = state(&mut admin, schema).await;
+    let change = r#"{"title":"x"}"#;
+    let exceeds = "Query result exceeds max-affected preference constraint";
+    let returns_one = "Function must return SETOF or TABLE when max-affected preference is used with handling=strict";
+    let invalid = "Invalid preferences given with handling=strict";
+    for (method, path, prefer, body, code, message, details) in [
+        ("PATCH", "tasks?team=eq.7", "max-affected=2", change, "PGRST124", exceeds, json!("The query affects 3 rows")),
+        (
+            "PATCH",
+            "tasks?team=eq.7&select=id",
+            "return=representation, max-affected=0",
+            change,
+            "PGRST124",
+            exceeds,
+            json!("The query affects 3 rows"),
+        ),
+        ("DELETE", "tasks?team=eq.7", "max-affected=2", "", "PGRST124", exceeds, json!("The query affects 3 rows")),
+        ("POST", "rpc/add", "max-affected=1", r#"{"n":2}"#, "PGRST124", exceeds, json!("The query affects 2 rows")),
+        ("GET", "rpc/of_team?n=7", "max-affected=2", "", "PGRST124", exceeds, json!("The query affects 3 rows")),
+        ("POST", "rpc/add_one", "max-affected=9", "{}", "PGRST128", returns_one, json!(null)),
+        (
+            "PATCH",
+            "tasks?team=eq.7",
+            "max-affected=many",
+            change,
+            "PGRST122",
+            invalid,
+            json!("Invalid preferences: max-affected=many"),
+        ),
+        (
+            "PATCH",
+            "tasks?team=eq.7",
+            "tx=rollback, max-affected=9, count=planned",
+            change,
+            "PGRST122",
+            invalid,
+            json!("Invalid preferences: tx=rollback, count=planned"),
+        ),
+    ] {
+        let headers = [("prefer", "handling=strict"), ("prefer", prefer)];
+        let (status, _, answer) = ask(&service, "a", method, &format!("/rest/v1/{path}"), &headers, body).await;
+        let (what, answer) = (format!("{method} {path} {prefer}"), value(&answer));
+        assert_eq!((status, &answer["code"]), (400, &json!(code)), "{what}: {answer}");
+        assert_eq!((&answer["message"], &answer["details"]), (&json!(message), &details), "{what}");
+        assert_eq!(state(&mut admin, schema).await, before, "{what}: nothing of it stays");
+    }
+    // One object, and no more than so many: the first is said first.
+    let headers = [OBJECT, ("prefer", "handling=strict, max-affected=2")];
+    let (status, _, _) = ask(&service, "a", "PATCH", "/rest/v1/tasks?team=eq.7", &headers, change).await;
+    assert_eq!(status, 406);
+    let headers = [OBJECT, ("prefer", "handling=strict, max-affected=0")];
+    let (status, _, _) = ask(&service, "a", "PATCH", "/rest/v1/tasks?id=eq.1", &headers, change).await;
+    assert_eq!(status, 400);
+    assert_eq!(state(&mut admin, schema).await, before);
+
+    for (method, path, prefer, body, status) in [
+        ("PATCH", "tasks?team=eq.7", "handling=strict, max-affected=3", change, 204),
+        ("DELETE", "tasks?id=eq.1", "handling=strict, max-affected=3", "", 204),
+        ("POST", "rpc/add", "handling=strict, max-affected=2", r#"{"n":2}"#, 200),
+        // Not strict: passed over, with everything else that is not known.
+        ("PATCH", "tasks?team=eq.7", "max-affected=1", r#"{"title":"y"}"#, 204),
+        ("DELETE", "tasks?team=eq.7", "handling=lenient, max-affected=1, nonsense", "", 204),
+        ("POST", "rpc/add_one", "max-affected=0", "{}", 200),
+        // It says nothing of an insert.
+        ("POST", "tasks", "handling=strict, max-affected=1", r#"[{"id":8},{"id":9}]"#, 201),
+    ] {
+        let headers = [("prefer", prefer)];
+        let (said, _, answer) = ask(&service, "a", method, &format!("/rest/v1/{path}"), &headers, body).await;
+        assert_eq!(said, status, "{method} {path} {prefer}: {}", value(&answer));
+    }
+    let end = "(4,1,d) (5,2,) (6,2,) (7,2,) (8,2,) (9,2,) noted: 7";
+    assert_eq!(state(&mut admin, schema).await, end);
+}

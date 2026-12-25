@@ -30,6 +30,7 @@ use crate::plan::{
     plan_call, plan_read, plan_write,
 };
 use crate::pool::{Dial, Pool, Room};
+use crate::prefer::Preferences;
 use crate::report::Report;
 use crate::revocations::Revocations;
 use crate::run::{Cancel, Failure, Request as RunRequest, run};
@@ -221,6 +222,7 @@ struct Asked<'a> {
     schema: &'a str,
     role: Role,
     media: Media,
+    preferences: &'a Preferences,
     settings: &'a crate::snapshot::Settings,
 }
 
@@ -233,7 +235,6 @@ struct Planned {
     shape: Option<Shape>,
     /// The first row of a read's page.
     offset: u64,
-    representation: bool,
     /// What may write looks at it in its statement.
     expected: Expected,
 }
@@ -536,6 +537,8 @@ impl<C: Connect> Service<C> {
             Caller::User { .. } => Role::Authenticated,
             Caller::Service => Role::Service,
         };
+        let counts = role != Role::Anon || served.db.settings.anon_exact_count;
+        let preferences = Preferences::read(headers, counts).map_err(refused)?;
 
         let exposed = crate::catalog::exposed(&served.db.settings.schemas);
         let profile = if writes { "content-profile" } else { "accept-profile" };
@@ -627,6 +630,7 @@ impl<C: Connect> Service<C> {
             schema: &schema,
             role,
             media,
+            preferences: &preferences,
             settings: &served.db.settings,
         };
         // A long statement takes milliseconds to write. A project writes one at a time, so the others' requests come
@@ -636,8 +640,7 @@ impl<C: Connect> Service<C> {
         } else {
             None
         };
-        let Planned { plan, write, shape, offset, representation, expected } =
-            self.planned(&asked, schema_cache, body.as_ref())?;
+        let Planned { plan, write, shape, offset, expected } = self.planned(&asked, schema_cache, body.as_ref())?;
         let role_name = caller.role();
         let (claims, sub) = match caller {
             Caller::User { claims } => (claims.json, claims.sub.unwrap_or_default()),
@@ -757,9 +760,9 @@ impl<C: Connect> Service<C> {
         if writes {
             // An upsert that merges and inserted nothing: 200.
             let merged = method == Method::POST
-                && prefer(headers, "resolution=merge-duplicates")
+                && preferences.resolution == Some(Conflict::Merge)
                 && page.total.is_some_and(|inserted| inserted == 0);
-            return Ok(write_answer(method, representation, merged, page, media));
+            return Ok(write_answer(method, preferences.representation, merged, page, media));
         }
         // As PostgREST: with a known total, a page that does not hold every row is partial, and one
         // that starts past the end cannot be given.
@@ -793,7 +796,7 @@ impl<C: Connect> Service<C> {
     /// The plan of a request, from all that it says: what is built on the way is gone when this returns, so
     /// only as many requests as there are threads have it at a time.
     fn planned(&self, asked: &Asked<'_>, schema_cache: &Schema, body: Option<&Bytes>) -> Result<Planned, Answer> {
-        let &Asked { method, uri, headers, function, relation, schema, role, media, settings } = asked;
+        let &Asked { method, uri, headers, function, relation, schema, role, media, preferences, settings } = asked;
         let writes = method != Method::GET && method != Method::HEAD;
         // A call by GET: the parameters named like an argument of the function are its arguments.
         let mut args: Vec<(String, ArgValue)> = Vec::new();
@@ -845,13 +848,13 @@ impl<C: Connect> Service<C> {
             }
             None => {}
         }
-        let wants_count = prefer(headers, "count=exact");
-        let count =
-            if wants_count && (role != Role::Anon || settings.anon_exact_count) { Count::Exact } else { Count::None };
+        let count = if preferences.count { Count::Exact } else { Count::None };
         let limits =
             PlanLimits { max_rows: settings.max_rows, answer_bytes: ANSWER_MAX as u64, ..PlanLimits::default() };
-        let representation = prefer(headers, "return=representation");
-        let expected = Expected { one: media == Media::Object };
+        // As PostgREST: it says nothing of an insert, nor of a read of a table.
+        let affects = function.is_some() || method == Method::PATCH || method == Method::DELETE;
+        let at_most = preferences.max_affected.filter(|_| affects);
+        let expected = Expected { one: media == Media::Object, at_most };
         let offset = || query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value);
         if let Some(name) = function {
             let json = body.filter(|b| !b.iter().all(u8::is_ascii_whitespace));
@@ -868,7 +871,7 @@ impl<C: Connect> Service<C> {
                 args: &args,
                 body: json.or(writes.then_some(&empty)),
                 objects,
-                single_object: prefer(headers, "params=single-object"),
+                single_object: preferences.single_object,
                 post: writes,
                 query: &query,
                 count,
@@ -882,7 +885,6 @@ impl<C: Connect> Service<C> {
                 write: writes && called.volatile,
                 shape: Some(called.shape),
                 offset: offset(),
-                representation,
                 // One value or one row by its type is always one.
                 expected: if called.shape == Shape::Many { expected } else { Expected::default() },
             });
@@ -890,31 +892,24 @@ impl<C: Connect> Service<C> {
         if !writes {
             let read = Read { schema, relation, query: &query, count, role };
             let plan = plan_read(schema_cache, &read, &limits).map_err(refused)?;
-            return Ok(Planned { plan, write: false, shape: None, offset: offset(), representation, expected });
+            return Ok(Planned { plan, write: false, shape: None, offset: offset(), expected });
         }
         let nothing = Bytes::new();
         let read = |array| crate::plan::read_body(body.unwrap_or(&nothing), query.columns.as_deref(), array);
         let written;
         let kind = if method == Method::POST {
             written = read(true).map_err(refused)?;
-            let conflict = if prefer(headers, "resolution=merge-duplicates") {
-                Some(Conflict::Merge)
-            } else if prefer(headers, "resolution=ignore-duplicates") {
-                Some(Conflict::Ignore)
-            } else {
-                None
-            };
-            WriteKind::Insert { body: &written, conflict }
+            WriteKind::Insert { body: &written, conflict: preferences.resolution }
         } else if method == Method::PATCH {
             written = read(false).map_err(refused)?;
             WriteKind::Update { body: &written }
         } else {
             WriteKind::Delete
         };
-        let missing_default = prefer(headers, "missing=default");
+        let &Preferences { representation, missing_default, .. } = preferences;
         let spec = Write { schema, relation, query: &query, role, kind, representation, missing_default, expected };
         let plan = plan_write(schema_cache, &spec, &limits).map_err(refused)?;
-        Ok(Planned { plan, write: true, shape: None, offset: 0, representation, expected })
+        Ok(Planned { plan, write: true, shape: None, offset: 0, expected })
     }
 
     /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
@@ -1044,16 +1039,6 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-/// Whether a `Prefer` header holds `want`.
-fn prefer(headers: &HeaderMap, want: &str) -> bool {
-    headers
-        .get_all("prefer")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|p| p.trim().eq_ignore_ascii_case(want))
 }
 
 /// `request.headers`: the request's headers by lower-case name; a secret key is left out, so that
@@ -1378,7 +1363,7 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{
-        Connect, Loaded, Login, Media, Role, Service, apply_range, error_status, host_of, media, prefer, range_header,
+        Connect, Loaded, Login, Media, Role, Service, apply_range, error_status, host_of, media, range_header,
         relation_of, request_cookies, request_headers, rows_body, search_path,
     };
     use crate::cache::{Cache, SCHEMA_TOO_LARGE, Timeouts};
@@ -1579,8 +1564,6 @@ mod tests {
         assert_eq!(relation_of("/a/b"), None);
         assert_eq!(relation_of("/"), None);
         assert_eq!(relation_of("/%zz"), None);
-        h.insert("prefer", HeaderValue::from_static("return=minimal, count=exact"));
-        assert!(prefer(&h, "count=exact"));
         h.insert("apikey", HeaderValue::from_static("oxs_secret"));
         h.insert("authorization", HeaderValue::from_static("Bearer oxs_secret"));
         h.insert("x-app", HeaderValue::from_static("1"));

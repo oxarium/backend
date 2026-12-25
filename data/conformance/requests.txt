@@ -290,5 +290,25 @@ GET /rpc/of_team?n=1&select=title ## Accept: application/vnd.pgrst.object+json
 GET /rpc/first_author?select=id,name ## Accept: application/vnd.pgrst.object+json
 GET /rpc/add?a=1&b=2 ## Accept: application/vnd.pgrst.object+json
 GET /tasks?order=id
+# --- No more rows than the request allows, and strict preferences
+PATCH /tasks?team=eq.7 ## Prefer: handling=strict, max-affected=2 ## body: {"title":"many"}
+PATCH /tasks?team=eq.7&select=id ## Prefer: return=representation,handling=strict,max-affected=2 ## body: {"title":"many"}
+PATCH /tasks?team=eq.7 ## Prefer: handling=strict, max-affected=2 ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+PATCH /tasks?id=eq.4 ## Prefer: handling=strict, max-affected=0 ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+DELETE /tasks?team=eq.7 ## Prefer: handling=strict, max-affected=0
+POST /rpc/add_tasks ## Prefer: handling=strict, max-affected=1 ## body: {"n":2}
+POST /rpc/add_task ## Prefer: handling=strict, max-affected=5
+POST /rpc/add ## Prefer: handling=strict, max-affected=5 ## body: {"a":1,"b":2}
+GET /rpc/of_team?n=7 ## Prefer: handling=strict, max-affected=2
+GET /rpc/of_team?n=7&limit=2&order=id ## Prefer: handling=strict, max-affected=2
+PATCH /tasks?team=eq.7 ## Prefer: handling=strict, nonsense, max-affected=5 ## body: {"title":"many"}
+GET /tasks?order=id ## Prefer: handling=strict, nonsense
+GET /tasks?order=id ## Prefer: handling=lenient, nonsense
+PATCH /tasks?team=eq.7&select=id,title&order=id ## Prefer: return=representation,handling=strict,max-affected=3 ## body: {"title":"three"}
+PATCH /tasks?team=eq.7&select=id,title&order=id ## Prefer: return=representation,max-affected=2 ## body: {"title":"lenient"}
+POST /tasks?select=id ## Prefer: return=representation,handling=strict,max-affected=1 ## body: [{"id":7},{"id":8}]
+DELETE /tasks?id=gt.6&select=id ## Prefer: return=representation,handling=strict,max-affected=5
+POST /rpc/add_tasks?select=id ## Prefer: handling=strict, max-affected=1 ## body: {"n":1}
+GET /tasks?order=id ## Prefer: handling=strict, max-affected=1
 # Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
 DELETE /notes

@@ -92,6 +92,10 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
             hint: None,
         });
     }
+    if call.expected.at_most.is_some() && !f.set {
+        let message = "Function must return SETOF or TABLE when max-affected preference is used with handling=strict";
+        return Err(refuse(400, "PGRST128", message.to_owned()));
+    }
     let mut w = Writer {
         schema,
         limits,
