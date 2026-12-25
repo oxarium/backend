@@ -197,15 +197,23 @@ fn create_table(t: &Table) -> String {
     format!("CREATE {unlogged}TABLE {} ({})", qualified(&t.schema, &t.name), columns.join(", "))
 }
 
+/// Whether Postgres reads this as true or false; it keeps an option as somebody wrote it (`security_invoker=1`).
+fn boolean(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    let starts = |word: &str, least: usize| value.len() >= least && word.starts_with(&value);
+    matches!(value.as_str(), "0" | "1")
+        || [("true", 1), ("false", 1), ("yes", 1), ("no", 1), ("on", 2), ("off", 2)].iter().any(|(w, n)| starts(w, *n))
+}
+
 fn view_options(options: Option<&Vec<String>>) -> String {
     let allowed: Vec<&str> = options
         .into_iter()
         .flatten()
         .map(String::as_str)
-        .filter(|o| {
-            let Some((key, value)) = o.split_once('=') else { return false };
-            matches!(key, "security_invoker" | "security_barrier" | "check_option")
-                && matches!(value, "true" | "false" | "on" | "off" | "local" | "cascaded")
+        .filter(|o| match o.split_once('=') {
+            Some(("security_invoker" | "security_barrier", value)) => boolean(value),
+            Some(("check_option", value)) => matches!(value, "local" | "cascaded"),
+            _ => false,
         })
         .collect();
     if allowed.is_empty() { String::new() } else { format!(" WITH ({})", allowed.join(", ")) }
@@ -674,6 +682,13 @@ mod tests {
             options: Some(vec!["security_invoker=true".to_owned(), "evil=1); DROP".to_owned()]),
         };
         assert_eq!(create_view(&view), "CREATE VIEW \"public\".\"v\" WITH (security_invoker=true) AS SELECT 1");
+        for written in ["1", "0", "on", "OFF", "yes", "t", "Fal"] {
+            let options = vec![format!("security_invoker={written}")];
+            assert_eq!(view_options(Some(&options)), format!(" WITH (security_invoker={written})"));
+        }
+        for other in ["", "o", "2", "true) AS SELECT 1; --", "tru e"] {
+            assert_eq!(view_options(Some(&vec![format!("security_invoker={other}")])), "", "{other}");
+        }
         assert!(starts_with_any("  create index i ON t (a)", &["CREATE INDEX "]));
         assert!(!starts_with_any("DROP TABLE t", &["CREATE INDEX "]));
         // Whoever answers as a source may answer anything: here the word ends within a character.
