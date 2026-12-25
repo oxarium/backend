@@ -92,6 +92,8 @@ pub struct Outcome {
     pub charge: Charge,
     /// The rows were read and dropped.
     pub dropped: Option<Dropped>,
+    /// So many of them that the rest was left: the statement still runs, and the connection is of no use.
+    pub left: bool,
 }
 
 /// Why an answer's rows are not here though its statement ran.
@@ -103,6 +105,14 @@ pub enum Dropped {
     TooLarge,
 }
 
+/// A row up to this size stays a piece of the read buffer. A longer one is copied out of it, because a piece
+/// keeps the whole buffer: a page of rows of 3 KiB would hold a third more than it is charged for.
+const SHARED: usize = 1 << 10;
+
+/// What a read still sends after its rows are dropped is read to the end up to this much, which costs less than
+/// another connection. Past it the statement is given up.
+const DROPPED_MAX: usize = 8 << 20;
+
 /// The rows of an exchange as they arrive, charged and counted.
 #[derive(Default)]
 struct Rows<'a> {
@@ -112,6 +122,8 @@ struct Rows<'a> {
     charge: Charge,
     uncharged: usize,
     dropped: Option<Dropped>,
+    /// How many bytes were not taken.
+    past: usize,
 }
 
 impl Rows<'_> {
@@ -120,6 +132,7 @@ impl Rows<'_> {
     async fn takes(&mut self, len: usize, here: bool) -> bool {
         let Some((room, left)) = &mut self.room else { return true };
         if self.dropped.is_some() {
+            self.past += len;
             return false;
         }
         let holds = self.uncharged + if here { len } else { 0 };
@@ -142,6 +155,7 @@ impl Rows<'_> {
             }
         };
         self.dropped = Some(why);
+        self.past = len;
         self.rows = Vec::new();
         self.charge = Charge::default();
         false
@@ -276,7 +290,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// One whole exchange, its rows charged to the budget of bytes: a large one before it is read. Waiting
     /// for room leaves the rest in the socket (Postgres waits); without room in time, or past the most
     /// that an answer may have, the rows are dropped as they come and the exchange is read to its end, so
-    /// the connection stays usable.
+    /// the connection stays usable. A read that goes on for long after that is left ([`Outcome::left`]); a
+    /// write runs to its end.
     pub async fn exchange_charged(
         &mut self,
         settings: &Settings<'_>,
@@ -300,6 +315,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             closed: false,
             charge: Charge::default(),
             dropped: None,
+            left: false,
         };
         let mut rows = Rows { room: room.map(|r| (Patience::of(r), r.max)), ..Rows::default() };
         let settings_parse = u8::from(!self.settings_prepared);
@@ -311,6 +327,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     if rows.takes(len, false).await {
                         let row = self.body(len).await?;
                         rows.rows.push(row);
+                    } else if settings.read_only && rows.past > DROPPED_MAX {
+                        out.left = true;
+                        break;
                     } else {
                         self.pieces(len, |_| {}).await?;
                     }
@@ -331,7 +350,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 Step::Nothing => {}
                 Step::Row(body) => {
                     if rows.takes(body.len(), true).await {
-                        rows.rows.push(body);
+                        rows.rows.push(if body.len() > SHARED { Bytes::copy_from_slice(&body) } else { body });
+                    } else if settings.read_only && rows.past > DROPPED_MAX {
+                        out.left = true;
+                        break;
                     }
                 }
                 Step::Completed(tag) => out.tag = Some(tag),

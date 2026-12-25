@@ -26,6 +26,7 @@
 //! cap a platform function raises `54000`.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 
@@ -192,7 +193,7 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
         params: Vec::new(),
         aliases: 0,
         conditions: 0,
-        placed: Vec::new(),
+        placed: HashMap::new(),
         source: None,
     };
     let sql = w.statement(&node, read.count)?;
@@ -743,16 +744,28 @@ fn object(pairs: &[(String, String)]) -> String {
 struct Row {
     alias: String,
     columns: Vec<String>,
+    /// The same names, once there are more than [`FEW`].
+    known: HashSet<String>,
 }
+
+/// Up to so many names are compared one by one.
+const FEW: usize = 32;
 
 impl Row {
     fn new(alias: &str) -> Self {
-        Self { alias: alias.to_owned(), columns: Vec::new() }
+        Self { alias: alias.to_owned(), columns: Vec::new(), known: HashSet::new() }
     }
 
     fn col(&mut self, name: &str) -> String {
-        if !self.columns.iter().any(|c| c == name) {
+        let known =
+            if self.known.is_empty() { self.columns.iter().any(|c| c == name) } else { self.known.contains(name) };
+        if !known {
             self.columns.push(name.to_owned());
+            if self.columns.len() == FEW {
+                self.known.extend(self.columns.iter().cloned());
+            } else if self.columns.len() > FEW {
+                self.known.insert(name.to_owned());
+            }
         }
         format!("{}.{}", self.alias, ident(name))
     }
@@ -797,7 +810,7 @@ struct Writer<'s, 'q> {
     /// an `EXISTS` repeats an embed's filters, and each repeat reuses the parameter, so the
     /// parameters never hold more bytes than the request. By place, not by value: `a=eq.1&b=eq.1`
     /// and `a=eq.1&b=eq.2` stay one statement text.
-    placed: Vec<(Place<'q>, String)>,
+    placed: HashMap<Place<'q>, String>,
     /// What the top level reads instead of its relation: a function's call (`rpc`).
     source: Option<String>,
 }
@@ -805,14 +818,14 @@ struct Writer<'s, 'q> {
 /// Where a parameter's value stands in the request: the address of the parsed value and which
 /// part of it. The lifetime holds it to the request: a temporary value could reuse an address, and
 /// a filter would get another one's parameter.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Place<'q> {
     at: usize,
     part: Part,
     request: PhantomData<&'q ()>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
     Value,
     Config,
@@ -831,11 +844,11 @@ impl<'q> Writer<'_, 'q> {
 
     /// The parameter of a value from the request, written once however often it is used.
     fn param_at(&mut self, at: Place<'q>, value: impl FnOnce() -> String, type_oid: u32) -> String {
-        if let Some((_, p)) = self.placed.iter().find(|(x, _)| *x == at) {
+        if let Some(p) = self.placed.get(&at) {
             return p.clone();
         }
         let p = self.param(value(), type_oid);
-        self.placed.push((at, p.clone()));
+        self.placed.insert(at, p.clone());
         p
     }
 

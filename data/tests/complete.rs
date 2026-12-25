@@ -95,6 +95,36 @@ async fn values_reach_postgres_as_they_were_written() {
     );
 }
 
+/// More values than one `json_build_object` takes: several objects, and the row is still one.
+#[tokio::test]
+async fn a_row_of_many_values_is_one_object() {
+    let sql = "DO $$BEGIN EXECUTE (SELECT format('CREATE TABLE many (%s)', string_agg(format('c%s text', c), ', ')) \
+          FROM generate_series(1, 120) c); END$$; \
+        INSERT INTO many (c1, c49, c50, c51, c100, c120) VALUES ('{', '}', ',', '{\"a\": [1, 2]}', '\", \"', 'last'); \
+        INSERT INTO many (c50) VALUES (NULL); \
+        ALTER TABLE many ENABLE ROW LEVEL SECURITY; CREATE POLICY everyone ON many USING (true); \
+        GRANT SELECT ON many TO anon";
+    let Some((_admin, service)) = project("cpl_many_values", sql, 1).await else { return };
+    let read = async |uri: &str| {
+        let (status, _, body) = ask(&service, "a", "GET", uri, &[], "").await;
+        assert_eq!(status, 200, "{uri}: {}", value(&body));
+        body
+    };
+    let own = value(&read("/rest/v1/many?select=*&order=c1.nullslast").await);
+    let made = read("/rest/v1/many?select=*,again:c1&order=c1.nullslast").await;
+    let text = String::from_utf8_lossy(&made).into_owned();
+    let mut made = value(&made);
+    assert_eq!(made[0]["again"], "{");
+    assert_eq!(made[1]["again"], Value::Null);
+    for row in made.as_array_mut().unwrap() {
+        assert_eq!(row.as_object_mut().unwrap().len(), 121);
+        row.as_object_mut().unwrap().remove("again");
+    }
+    assert_eq!(made, own);
+    let places: Vec<usize> = (1..=120).map(|c| text.find(&format!("\"c{c}\" : ")).unwrap()).collect();
+    assert!(places.is_sorted(), "the keys in the order that was asked for");
+}
+
 /// A body that is announced and never comes.
 struct Never;
 
@@ -236,6 +266,33 @@ async fn an_answer_larger_than_the_limit_says_so() {
     let made = admin.query_value("SELECT count(*) FROM cpl_large.big WHERE starts_with(body, 'y')").await;
     assert_eq!(made.unwrap().unwrap().as_deref(), Some(&b"1000"[..]));
     assert_eq!(service.bytes_free(), BYTES, "nothing stays charged");
+}
+
+/// A read whose rows go on far past what an answer may have is cancelled, not read to its end.
+#[tokio::test]
+async fn a_read_far_past_the_limit_is_left() {
+    // A row of a MiB every 50 ms, for 50 s.
+    let sql = "CREATE FUNCTION slow(i int) RETURNS text LANGUAGE plpgsql VOLATILE AS $$BEGIN \
+          PERFORM pg_catalog.pg_sleep(0.05); RETURN repeat('x', 1048576); END$$; \
+        CREATE VIEW endless WITH (security_invoker = true) AS SELECT i, cpl_far.slow(i) AS body FROM generate_series(1, 1000) i; \
+        CREATE FUNCTION add(a int) RETURNS int LANGUAGE sql AS $$SELECT a$$; \
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cpl_far TO anon; GRANT SELECT ON endless TO anon";
+    let Some((mut admin, service)) = project("cpl_far", sql, 1).await else { return };
+    let started = std::time::Instant::now();
+    let (status, _, body) = ask(&service, "a", "GET", "/rest/v1/endless?select=body", &[], "").await;
+    assert_eq!((status, &value(&body)["code"]), (413, &json!("54000")), "{}", value(&body));
+    assert!(started.elapsed() < Duration::from_millis(2500), "before its timeout of 3 s: {:?}", started.elapsed());
+    let (status, _, body) = ask(&service, "a", "POST", "/rest/v1/rpc/add", &[], r#"{"a":1}"#).await;
+    assert_eq!((status, value(&body)), (200, json!(1)), "the place is free for the next");
+    let runs = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+        WHERE state = 'active' AND pid <> pg_catalog.pg_backend_pid() AND query LIKE '%\"endless\"%'";
+    timeout(PATIENT, async {
+        while admin.query_value(runs).await.unwrap().unwrap().as_deref() != Some(&b"0"[..]) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nothing of it runs any more");
 }
 
 /// Waits until less than `BYTES - n` is free, or for a second; what is free then.

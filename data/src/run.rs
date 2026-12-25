@@ -12,6 +12,7 @@
 //! - **The deadline:** the query is cancelled from outside (a function can raise its own
 //!   `statement_timeout`), and the connection is closed, never handed on after a cancel. If the
 //!   cancel does not end it within [`CANCEL_GRACE`], it is just closed.
+//! - **Far more rows than an answer may have:** a read is cancelled in the same way ([`Outcome::left`]).
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -162,8 +163,8 @@ where
         tokio::select! {
             r = &mut fut => Some(r),
             () = tokio::time::sleep_until(req.deadline) => {
-                if let Some(key) = key {
-                    cancel.cancel(key, origin).await;
+                if let Some(key) = &key {
+                    cancel.cancel(key.clone(), origin).await;
                 }
                 // Whatever it answers now, the connection is not handed on.
                 let _ = tokio::time::timeout(CANCEL_GRACE, &mut fut).await;
@@ -175,6 +176,11 @@ where
         None => Err(Sent::Deadline),
         Some(Err(e)) => Err(Sent::Broken(e)),
         Some(Ok(outcome)) => {
+            if outcome.left
+                && let Some(key) = key
+            {
+                cancel.cancel(key, origin).await;
+            }
             if used.prepare && !outcome.parsed {
                 lease.pooled.prepared.failed(req.sql, req.types);
             }
