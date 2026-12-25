@@ -1336,6 +1336,92 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     assert_eq!(told.len(), 2);
 }
 
+/// The addresses that a new release tells apps of (auth.md "The project's API host") reach the
+/// environments of the release before, and nobody notices: no app is shown as behind or starts
+/// again on their account, a release in progress neither. The next deployment has them.
+#[tokio::test]
+async fn an_environment_gets_its_new_addresses_unnoticed() {
+    use oxarium_backend::service::enduser_auth::add_new_addresses;
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("POSTGRES_IMAGE", "registry.example/postgres:18"),
+            ("ROUTER_IMAGE", "registry.example/oxarium-router:0.4.0"),
+            ("BACKUP_S3_ENDPOINT", "http://127.0.0.1:9"),
+            ("BACKUP_S3_BUCKET", "backups"),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key"),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789"),
+            ("AUTH_DOMAIN", "auth.example.test"),
+            ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none"),
+            ("MAIL_FROM", "Oxarium <login@example.test>"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let sign_in = format!("/v1/workspaces/{}/auth", c.owner.workspace_id);
+    app.put(&sign_in, owner, json!({ "enabled": true, "slug": "kopi" })).await.assert(StatusCode::OK, "");
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let project_ref = c.project_ref(project).await;
+    let preview = app.create_environment(owner, project, "pr-7").await;
+
+    // As the release before left them. Somebody had written one of the names by hand.
+    let new = ["OXARIUM_API_URL", "OXARIUM_PUBLISHABLE_KEY", "OXARIUM_SIGN_IN_URL"];
+    sqlx::query("DELETE FROM variables WHERE key = ANY($1)").bind(new).execute(&app.owner_db).await.unwrap();
+    let by_hand = "https://by-hand.example";
+    app.put(&format!("/v1/environments/{preview}/variables/{}", new[2]), owner, json!({ "value": by_hand }))
+        .await
+        .assert(StatusCode::OK, "");
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    // The next release is in progress and has taken its variables.
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let second = r.id_at("/id");
+    c.settle().await;
+    let taken: Option<i64> = sqlx::query_scalar("SELECT variables_version FROM deployments WHERE id = $1")
+        .bind(second)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(taken.is_some(), "it read its variables");
+
+    let counts = async || -> Vec<(Uuid, i64)> {
+        sqlx::query_as("SELECT environment_id, variables FROM environment_versions ORDER BY environment_id")
+            .fetch_all(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    let before = counts().await;
+    // Every start does it, and every replica.
+    for _ in 0..2 {
+        add_new_addresses(&app.state).await.unwrap();
+        assert_eq!(counts().await, before, "what is measured by the count is as it was");
+    }
+    let api = format!("https://{project_ref}.{APPS_DOMAIN}");
+    let preview_api = format!("{api}/preview/pr-7");
+    for (environment_id, values) in [
+        (prod, [api.as_str(), project_ref.as_str(), "https://kopi.auth.example.test"]),
+        (preview, [preview_api.as_str(), project_ref.as_str(), by_hand]),
+    ] {
+        for (key, value) in new.into_iter().zip(values) {
+            assert_eq!(variable(app, environment_id, key).await, value, "{key}");
+        }
+    }
+    let theirs: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM variables WHERE NOT managed").fetch_all(&app.owner_db).await.unwrap();
+    assert_eq!(theirs, [new[2]], "what somebody wrote stays theirs");
+
+    // The release goes on with what it took, and none follows it.
+    assert_eq!(c.finish(second).await["status"], "ready");
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], false);
+    assert_eq!(deployments(app).await, 2);
+
+    c.released(prod, json!({ "web": image("web", 3) }), None).await;
+    let desired = c.desired(&c.node).await;
+    let next = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 3)).unwrap();
+    assert_eq!(next["spec"]["secret_env"][new[0]], api);
+}
+
 /// Of the names a server had, the last two sets lead to it, each for 90 days.
 #[tokio::test]
 async fn former_names_end() {

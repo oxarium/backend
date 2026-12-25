@@ -1,7 +1,7 @@
 //! Variables. Only sealed values are ever written; no query here reads a
 //! value back except [`exists`], which reads nothing but a boolean.
 
-use sqlx::{FromRow, PgExecutor};
+use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -126,6 +126,44 @@ pub async fn upsert_managed(
     .bind(&sealed.key_id)
     .bind(&sealed.blob)
     .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Adds managed variables that everything which runs can do without. A variable of that name
+/// that an environment has stays, also one that a person wrote.
+///
+/// Each environment's count of changes ends where it was, in the same transaction. So whatever is
+/// measured by it has the same answer as before: whether an app is behind its variables, whether
+/// a release in progress took them before a rotation, whether an old password may end.
+pub async fn add_managed_uncounted(
+    conn: &mut PgConnection,
+    variables: &[(Uuid, &str, Sealed)],
+) -> Result<(), sqlx::Error> {
+    let environments: Vec<Uuid> = variables.iter().map(|(environment_id, ..)| *environment_id).collect();
+    let keys: Vec<&str> = variables.iter().map(|(_, key, _)| *key).collect();
+    let key_ids: Vec<&str> = variables.iter().map(|(.., sealed)| sealed.key_id.as_str()).collect();
+    let blobs: Vec<&[u8]> = variables.iter().map(|(.., sealed)| sealed.blob.as_slice()).collect();
+    let added: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, managed, updated_by_type, \
+                                updated_by_id, updated_by_name) \
+         SELECT environment_id, key, key_id, blob, true, 'system', NULL, 'system' \
+           FROM unnest($1::uuid[], $2::text[], $3::text[], $4::bytea[]) AS n (environment_id, key, key_id, blob) \
+         ON CONFLICT (environment_id, key) DO NOTHING RETURNING environment_id",
+    )
+    .bind(environments)
+    .bind(keys)
+    .bind(key_ids)
+    .bind(blobs)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE environment_versions v SET variables = v.variables - n.added \
+           FROM (SELECT id, count(*) AS added FROM unnest($1::uuid[]) AS id GROUP BY id) n \
+          WHERE v.environment_id = n.id",
+    )
+    .bind(added)
+    .execute(&mut *conn)
     .await
     .map(|_| ())
 }

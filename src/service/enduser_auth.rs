@@ -38,6 +38,8 @@ pub const VAR_CLIENT_ID: &str = "OXARIUM_CLIENT_ID";
 pub const VAR_API_URL: &str = "OXARIUM_API_URL";
 pub const VAR_PUBLISHABLE_KEY: &str = "OXARIUM_PUBLISHABLE_KEY";
 pub const VAR_SIGN_IN_URL: &str = "OXARIUM_SIGN_IN_URL";
+/// Those that 0.1.0-rc.4 brought.
+const NEW_ADDRESSES: [&str; 3] = [VAR_API_URL, VAR_PUBLISHABLE_KEY, VAR_SIGN_IN_URL];
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct Methods {
@@ -569,7 +571,8 @@ fn addresses(config: &Config, env: &Addressed) -> Vec<(&'static str, String)> {
 
 /// Writes the environment's addresses: all of them when sign-in is new there, else those of its
 /// variables that say another one. What is right stays untouched, because every variable that is
-/// written shows the environment's apps as behind. Returns what was written.
+/// written shows the environment's apps as behind; so one that an earlier release did not know is
+/// left to [`add_new_addresses`]. Returns what was written.
 async fn put_addresses(
     conn: &mut PgConnection,
     config: &Config,
@@ -654,6 +657,51 @@ pub async fn rename_issuers(
         repo::compute::variables_followed(&mut *conn, environment_id, written.len()).await?;
     }
     Ok(renamed)
+}
+
+/// Environments that [`add_new_addresses`] takes in one transaction, and its pause after one.
+const ADD_AT_ONCE: i64 = 50;
+const ADD_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+const ADD_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// After the start: the environments of earlier releases get the addresses that are new.
+pub fn spawn_new_addresses(state: &AppState) {
+    if !state.config.auth_enabled() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        while let Err(err) = add_new_addresses(&state).await {
+            tracing::warn!(error = ?err, "giving the environments their new addresses; again in 30 s");
+            tokio::time::sleep(ADD_AGAIN).await;
+        }
+    });
+}
+
+/// Every environment with sign-in gets the variables of [`NEW_ADDRESSES`] that it lacks. An app
+/// has them from its next deployment on; until then it is not behind on their account and does
+/// not start again, because what runs knows nothing of them.
+pub async fn add_new_addresses(state: &AppState) -> AppResult<()> {
+    let mut after = Uuid::nil();
+    loop {
+        let mut tx = state.db.begin().await?;
+        let envs = repo::enduser::addressed_without(&mut *tx, VAR_ISSUER, &NEW_ADDRESSES, after, ADD_AT_ONCE).await?;
+        let Some(last) = envs.last() else { return Ok(()) };
+        after = last.environment_id;
+        let mut new = Vec::new();
+        for env in &envs {
+            let environment_id = env.environment_id;
+            for (key, value) in addresses(&state.config, env) {
+                if NEW_ADDRESSES.contains(&key) {
+                    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
+                    new.push((environment_id, key, sealed));
+                }
+            }
+        }
+        repo::variables::add_managed_uncounted(&mut tx, &new).await?;
+        tx.commit().await?;
+        tokio::time::sleep(ADD_PAUSE).await;
+    }
 }
 
 /// A provider (a method, the Google client), the sender (address and mail server) or the sign-in

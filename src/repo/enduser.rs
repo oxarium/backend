@@ -762,6 +762,31 @@ pub async fn addressed_with(db: impl PgExecutor<'_>, key: &str) -> Result<Vec<Ad
     .await
 }
 
+/// The next environments after `after` that have the managed variable `key` and none of the name
+/// of one of `others`, at most `limit`. Until the transaction ends none of them goes, and no
+/// workspace of theirs gets another slug.
+pub async fn addressed_without(
+    db: impl PgExecutor<'_>,
+    key: &str,
+    others: &[&str],
+    after: Uuid,
+    limit: i64,
+) -> Result<Vec<Addressed>, sqlx::Error> {
+    sqlx::query_as(addressed!(
+        "WHERE e.id > $3 \
+           AND EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
+           AND (SELECT count(*) FROM variables n WHERE n.environment_id = e.id AND n.key = ANY($2)) \
+               < cardinality($2::text[]) \
+         ORDER BY e.id LIMIT $4 FOR SHARE OF w FOR KEY SHARE OF e"
+    ))
+    .bind(key)
+    .bind(others)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
 pub async fn has_secret_key(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM auth_secret_keys WHERE environment_id = $1 AND expires_at IS NULL)",

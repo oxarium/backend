@@ -626,6 +626,7 @@ async fn run(config: Config) -> Result<(), String> {
     let oxarium_backend::background::Background { tasks: background, analytics } =
         oxarium_backend::background::spawn(&state);
     oxarium_backend::names::spawn_restarts(&state);
+    oxarium_backend::service::enduser_auth::spawn_new_addresses(&state);
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
