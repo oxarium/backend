@@ -272,9 +272,12 @@ impl Stack {
     pub async fn backup(&self) -> String {
         let database = pg_database(&self.db_ref);
         let backup = format!("{database}_backup");
-        // Postgres copies no database that is in use (it waits up to 5 s for the last session).
+        // Postgres copies no database that is in use (it waits up to 5 s for the last session), and a
+        // pool may connect again at once: nobody does until the copy is there.
+        self.on_server(format!("ALTER DATABASE {database} ALLOW_CONNECTIONS false")).await;
         self.router.end_sessions();
         self.on_server(format!("CREATE DATABASE {backup} TEMPLATE {database}")).await;
+        self.on_server(format!("ALTER DATABASE {database} ALLOW_CONNECTIONS true")).await;
         backup
     }
 
