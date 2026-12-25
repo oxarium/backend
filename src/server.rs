@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -81,19 +81,24 @@ impl AsyncWrite for Evenly {
     }
 }
 
-/// From this length on, the values of a request's head get bytes of their own ([`own_values`]).
+/// From this length on, what a request's head says gets bytes of its own ([`own_head`]).
 const LONG_HEAD: usize = 4 * 1024;
 
-/// hyper gives a head's values as slices of the buffer it read the head into, so whoever keeps one of them keeps the
-/// whole head: the `Origin` that a CORS answer repeats did, for as long as the request's body took to arrive.
-fn own_values(headers: &mut HeaderMap) {
-    if headers.values().map(HeaderValue::len).sum::<usize>() < LONG_HEAD {
+/// hyper gives a head's values and its address as slices of the buffer it read the head into, so whoever keeps one of
+/// them keeps the whole head: the `Origin` that a CORS answer repeats did, for as long as the request's body took to
+/// arrive.
+fn own_head<B>(req: &mut http::Request<B>) {
+    let address = req.uri().path_and_query().map_or(0, |p| p.as_str().len());
+    if address + req.headers().values().map(HeaderValue::len).sum::<usize>() < LONG_HEAD {
         return;
     }
-    for value in headers.values_mut() {
+    for value in req.headers_mut().values_mut() {
         if let Ok(own) = HeaderValue::from_bytes(value.as_bytes()) {
             *value = own;
         }
+    }
+    if let Ok(own) = Uri::try_from(req.uri().to_string()) {
+        *req.uri_mut() = own;
     }
 }
 
@@ -184,7 +189,7 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                 let service = tower::service_fn(move |mut req: http::Request<Incoming>| {
                     asks.store(true, Ordering::Relaxed);
                     req.extensions_mut().insert(PeerAddr(peer));
-                    own_values(req.headers_mut());
+                    own_head(&mut req);
                     let (answer, leaving) = (app.clone().oneshot(req), leaving.clone());
                     async move {
                         let mut answer = answer.await?;
@@ -277,14 +282,19 @@ mod tests {
 
     #[test]
     fn a_value_that_is_kept_does_not_keep_its_head() {
-        for (length, own) in [(40_000, true), (1_000, false)] {
-            let head = Bytes::from(vec![b'x'; length]);
-            let mut headers = HeaderMap::new();
-            headers.insert(header::ORIGIN, HeaderValue::from_maybe_shared(head.slice(..20)).unwrap());
-            headers.insert(header::COOKIE, HeaderValue::from_maybe_shared(head.slice(20..)).unwrap());
-            own_values(&mut headers);
+        // The lengths of the address and of a cookie; whether what the head says has bytes of its own.
+        for (address, cookie, own) in [(10, 40_000, true), (40_000, 10, true), (500, 500, false)] {
+            let said = format!("/{}https://a.example{}", "a".repeat(address - 1), "c".repeat(cookie));
+            let head = Bytes::from(said.clone());
+            let value = |from: usize, to: usize| HeaderValue::from_maybe_shared(head.slice(from..to)).unwrap();
+            let mut req = http::Request::new(());
+            *req.uri_mut() = Uri::from_maybe_shared(head.slice(..address)).unwrap();
+            req.headers_mut().insert(header::ORIGIN, value(address, address + 17));
+            req.headers_mut().insert(header::COOKIE, value(address + 17, said.len()));
+            own_head(&mut req);
             assert_eq!(head.is_unique(), own);
-            assert_eq!((headers[header::ORIGIN].len(), headers[header::COOKIE].len()), (20, length - 20));
+            let kept = |name| req.headers()[name].to_str().unwrap().to_owned();
+            assert_eq!(format!("{}{}{}", req.uri(), kept(header::ORIGIN), kept(header::COOKIE)), said);
         }
     }
 }
