@@ -99,6 +99,10 @@ PREPARED = {"c_reset": "RESET ALL", "c_close": "CLOSE ALL", "c_temp": "DISCARD T
 pg.ask(parse("settings", SETTINGS, [25] * 11) + b"".join(parse(k, v) for k, v in PREPARED.items()) + SYNC)
 # As the service does: the statement is prepared by the role that runs it.
 pg.ask(bind("settings", VALUES) + EXECUTE + parse("read", READ, [20]) + SYNC)
+pg.ask(parse("q0123456789abcdef0123456789abcdef", PREPARED["c_unlock"]) + SYNC)
+pg.ask(parse("short", "SELECT set_config('role', $1, true), set_config('request.jwt.claims', $2, true), "
+             "set_config('statement_timeout', $3, true), set_config('search_path', $4, true), "
+             "set_config('transaction_read_only', $5, true)", [25] * 5) + SYNC)
 pg.ask(query("LISTEN pgrst"))
 A = bind("settings", VALUES) + EXECUTE + bind("read", ["4242"]) + EXECUTE
 
@@ -108,24 +112,25 @@ def run(*names):
 
 
 OLD = "RESET ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst"
+TEXT = "RESET ALL; CLOSE ALL; %sUNLISTEN *; LISTEN pgrst"
+GONE = "DISCARD TEMP; DISCARD SEQUENCES; "
+SHORT = bind("short", [VALUES[0], VALUES[1], VALUES[7], VALUES[8], VALUES[10]]) + EXECUTE + bind("read", ["4242"]) + EXECUTE
 VARIANTS = {
     "no clearing": A + SYNC,
-    "an empty query": A + SYNC + query(""),
-    "RESET ALL": A + SYNC + query("RESET ALL"),
-    "RESET ALL; LISTEN": A + SYNC + query("RESET ALL; LISTEN pgrst"),
-    "RESET ALL; UNLISTEN; LISTEN": A + SYNC + query("RESET ALL; UNLISTEN *; LISTEN pgrst"),
-    "before: + unlock": A + SYNC + query(OLD),
-    "reads now: + CLOSE ALL": A + SYNC + query(OLD.replace("ALL; S", "ALL; CLOSE ALL; S", 1)),
-    "+ DISCARD TEMP": A + SYNC + query(OLD.replace("ALL; S", "ALL; CLOSE ALL; DISCARD TEMP; S", 1)),
-    "+ DISCARD SEQUENCES": A + SYNC + query(OLD.replace("ALL; S", "ALL; CLOSE ALL; DISCARD SEQUENCES; S", 1)),
-    "writes now: + both": A + SYNC + query(OLD.replace("ALL; S", "ALL; CLOSE ALL; DISCARD TEMP; DISCARD SEQUENCES; S", 1)),
-    "reads, pg_catalog named": A + SYNC + query(OLD.replace("ALL; S", "ALL; CLOSE ALL; S", 1).replace("pg_adv", "pg_catalog.pg_adv")),
+    "no clearing, settings only": bind("settings", VALUES) + EXECUTE + SYNC,
+    "no clearing, five settings": SHORT + SYNC,
+    "before": A + SYNC + query(OLD),
+    "reads now": A + SYNC + query(TEXT % "SELECT pg_advisory_unlock_all(); "),
+    "writes now": A + SYNC + query(TEXT % (GONE + "SELECT pg_advisory_unlock_all(); ")),
+    "reads, no unlock": A + SYNC + query(TEXT % ""),
+    "reads, EXECUTE": A + SYNC + query(TEXT % "EXECUTE c_unlock; "),
+    "writes, EXECUTE": A + SYNC + query(TEXT % (GONE + "EXECUTE c_unlock; ")),
+    "reads, EXECUTE of a long name": A + SYNC + query(TEXT % "EXECUTE q0123456789abcdef0123456789abcdef; "),
+    "reads, text then prepared": A + SYNC + query(TEXT % "") + run("c_unlock"),
     "reads, all prepared": A + SYNC + run("c_reset", "c_close", "c_unlock", "c_unlisten", "c_listen"),
     "writes, all prepared": A + SYNC + run("c_reset", "c_close", "c_temp", "c_seq", "c_unlock", "c_unlisten", "c_listen"),
-    "reads, unlock prepared": A + SYNC + query("RESET ALL; CLOSE ALL") + run("c_unlock", "c_unlisten", "c_listen"),
 }
 READIES = {k: v.count(SYNC) + (b"Q\0\0" in v) for k, v in VARIANTS.items()}
-READIES["reads, unlock prepared"] = 3
 took = {k: [] for k in VARIANTS}
 names = list(VARIANTS)
 for turn in range(TURNS + 1):
@@ -137,7 +142,7 @@ for turn in range(TURNS + 1):
             pg.ask(data, readies)
         if turn:
             took[k].append((cpu(pid) - before) / N / 1000)
-base = statistics.median(took["before: + unlock"])
+base = statistics.median(took["before"])
 print(f"postgres CPU for one exchange (settings, a read by key, the clearing), {N} exchanges, {TURNS} turns")
 for k, v in took.items():
     m = statistics.median(v)
