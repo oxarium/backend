@@ -667,7 +667,7 @@ async fn a_preview_signs_nobody_out_of_production() {
     let (site, shop, pr_7, peer) = (&hosted.site, &hosted.shop, &hosted.pr_7, "198.51.100.74:40000");
     let app = &site.stack.app;
     let row = DataApiRow { enabled: true, server_bypasses_rls: Some(false), ..DataApiRow::defaults(site.a_id) };
-    data_api::put(&mut *app.owner_db.acquire().await.unwrap(), &row).await.unwrap();
+    data_api::put(&mut app.owner_db.acquire().await.unwrap(), &row).await.unwrap();
     data_revocations::refresh(&app.state).await;
     // The entries since the last time, for one session.
     let told = || async {
