@@ -265,8 +265,19 @@ pub async fn expire_operations(conn: &mut PgConnection) -> Result<Vec<Uuid>, sql
 
 // ------------------------------------------------------------------ scheduler state
 
+#[derive(FromRow)]
+struct SchedNodeRow {
+    id: Uuid,
+    pool: String,
+    status: String,
+    health: String,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    agent_version: Option<String>,
+}
+
 pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>, sqlx::Error> {
-    let rows: Vec<(Uuid, String, String, String, i64, i64, Option<String>)> = sqlx::query_as(
+    let rows: Vec<SchedNodeRow> = sqlx::query_as(
         "SELECT id, pool, status, health, cpu_millis, memory_bytes, agent_version FROM nodes \
           WHERE status <> 'removed' ORDER BY id",
     )
@@ -274,15 +285,15 @@ pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>,
     .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(id, pool, status, health, cpu_millis, memory_bytes, agent_version)| {
+        .filter_map(|r| {
             Some(SchedNode {
-                id,
-                pool: Pool::parse(&pool)?,
-                status: NodeStatus::parse(&status)?,
-                health: NodeHealth::parse(&health)?,
-                cpu_millis,
-                memory_bytes,
-                knows_egress_to: crate::fleet::agent_knows(agent_version.as_deref(), crate::fleet::EGRESS_TO_SINCE),
+                id: r.id,
+                pool: Pool::parse(&r.pool)?,
+                status: NodeStatus::parse(&r.status)?,
+                health: NodeHealth::parse(&r.health)?,
+                cpu_millis: r.cpu_millis,
+                memory_bytes: r.memory_bytes,
+                knows_egress_to: crate::fleet::agent_knows(r.agent_version.as_deref(), crate::fleet::EGRESS_TO_SINCE),
             })
         })
         .collect())
