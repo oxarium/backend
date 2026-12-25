@@ -224,6 +224,10 @@ pub(crate) fn mint(
     if let Some(nonce) = nonce {
         id["nonce"] = json!(nonce);
     }
+    if ctx.api.is_none() {
+        // The workspace's issuer and key are the same for a preview.
+        id["env"] = json!(g.env);
+    }
     claims(&mut id, &g.user, &g.scope);
     if has("email") {
         // The account's address and its confirmation, as in the access token.

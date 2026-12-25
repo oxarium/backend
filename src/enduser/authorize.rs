@@ -491,7 +491,12 @@ async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<H
         environment_issuer(config, &client.row.api_label, preview).is_some_and(|issuer| is(&issuer))
     };
     let (keys, production) = if is(&ctx.tenant.issuer) {
-        (key_set(state, ctx.tenant.workspace_id).await.ok()?, true)
+        // One issuer, key and audience for all: `scope` is an access token's,
+        // and `env` tells production's ID tokens from a preview's.
+        if text("scope").is_some() {
+            return None;
+        }
+        (key_set(state, ctx.tenant.workspace_id).await.ok()?, text("env") == Some(EnvironmentKind::Production.as_str()))
     } else if of_project(None) {
         (project_key_set(state, project, KeyKind::Production).await.ok()?, true)
     } else if keys::preview_named(iss).is_some_and(|name| of_project(Some(name))) {

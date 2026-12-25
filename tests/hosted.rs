@@ -837,6 +837,11 @@ async fn only_its_own_id_token_signs_a_browser_out_without_a_question() {
     let said = claims_of(own);
     let other = Browser::new(site, "198.51.100.76:40000").tokens(app).await;
     assert_ne!(claims_of(text(&other, "id_token"))["sid"], said["sid"]);
+    // The old way at the same single sign-on.
+    let (previews, before) = (browser.old_tokens(&hosted.pr_7).await, browser.old_tokens(app).await);
+    for tokens in [&previews, &before] {
+        assert_eq!(claims_of(text(tokens, "id_token"))["sid"], said["sid"]);
+    }
     let given = |tokens: &Value, name: &str| Ok(text(tokens, name).to_owned());
     let with = |iss: &str, aud: &str| {
         let mut claims = said.clone();
@@ -853,6 +858,8 @@ async fn only_its_own_id_token_signs_a_browser_out_without_a_question() {
     for (what, hint) in [
         ("production's of another browser", given(&other, "id_token")),
         ("production's of somebody else", production.signer.sign(&somebody)),
+        ("a preview's of the old way", given(&previews, "id_token")),
+        ("an access token of the old way", given(&before, "access_token")),
         ("a preview's", preview.signer.sign(&with(&hosted.pr_7.issuer, &app.client))),
         ("production's words with a preview's key", preview.signer.sign(&said)),
         ("a preview's words with production's key", production.signer.sign(&with(&hosted.pr_7.issuer, &app.client))),
@@ -883,8 +890,9 @@ async fn only_its_own_id_token_signs_a_browser_out_without_a_question() {
         assert_eq!(field(&page, name), value);
     }
     // Its own, also after its ten minutes. Where that sign-in has ended meanwhile nobody is left to ask.
-    for what in ["its own", "one that has expired", "one whose sign-in has ended"] {
-        let tokens = browser.tokens(app).await;
+    for what in ["its own", "one of the old way", "one that has expired", "one whose sign-in has ended"] {
+        let old = what == "one of the old way";
+        let tokens = if old { browser.old_tokens(app).await } else { browser.tokens(app).await };
         let mut hint = text(&tokens, "id_token").to_owned();
         if what == "one that has expired" {
             let mut said = claims_of(&hint);
