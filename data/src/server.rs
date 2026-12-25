@@ -22,6 +22,7 @@ use tokio::time::Instant;
 
 use crate::budget::{BodyError, Budget, Charge, Charged, Ledger, Payload, SMALL};
 use crate::cache::{self, Cache};
+use crate::conn::Dropped;
 use crate::parse::{Limits, parse_query};
 use crate::plan::{
     ArgValue, Call, Conflict, Count, PlanLimits, Read, Role, Shape, Write, WriteKind, plan_call, plan_read, plan_write,
@@ -59,6 +60,8 @@ const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 const SETUP_AGAIN: Duration = Duration::from_secs(5);
 /// Connections per database, both logins together, when the snapshot carries no `pool_data`.
 pub const POOL_DATA: usize = 6;
+/// The largest answer.
+pub const ANSWER_MAX: usize = 8 << 20;
 
 /// Which of the two logins a pool uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,7 +350,7 @@ impl<C: Connect> Service<C> {
         held.give_back(held.bytes().saturating_sub(body.len()));
         let more = body.len() - held.bytes();
         if more > 0 {
-            match self.budget.charge(project, more, Instant::now() + QUEUE_WAIT).await {
+            match self.budget.charge(project, more, more, Instant::now() + QUEUE_WAIT).await {
                 Some(rest) => held.merge(rest),
                 None => return busy().map(Charged::plain),
             }
@@ -675,6 +678,7 @@ impl<C: Connect> Service<C> {
                     project: &bytes,
                     wait: QUEUE_WAIT,
                     by: deadline - ROOM_BEFORE_DEADLINE,
+                    max: ANSWER_MAX,
                 }),
             };
             let ran = run(&pool, &*cancel, &request).await;
@@ -702,11 +706,11 @@ impl<C: Connect> Service<C> {
                 ));
             }
         };
-        if ran.outcome.over_budget {
-            return Err(busy());
-        }
         if let Err(e) = &ran.outcome.answered {
             return Err(server_error(e, role));
+        }
+        if let Some(why) = ran.outcome.dropped {
+            return Err(without_rows(why, write));
         }
         // The rows' charge goes on with the answer built from them.
         kept.held = std::mem::take(&mut ran.outcome.charge);
@@ -1157,6 +1161,24 @@ fn not_set_up() -> Answer {
     a
 }
 
+/// The statement ran, but its rows are not here. What it wrote is written, so the answer says that, and never
+/// asks for the same again.
+fn without_rows(why: Dropped, wrote: bool) -> Answer {
+    let what = match why {
+        Dropped::NoRoom if !wrote => return busy(),
+        Dropped::NoRoom => "too much is being answered at once".to_owned(),
+        Dropped::TooLarge => {
+            format!("the answer is larger than {} MiB: ask for fewer rows or columns", ANSWER_MAX >> 20)
+        }
+    };
+    let message = if wrote { format!("The change was made, but its rows cannot be returned: {what}") } else { what };
+    let (status, code) = match why {
+        Dropped::NoRoom => (StatusCode::SERVICE_UNAVAILABLE, "PGRST001"),
+        Dropped::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "54000"),
+    };
+    error(status, code, message)
+}
+
 /// No room in the budget of bytes within the queue's wait.
 fn busy() -> Answer {
     let mut a = error(
@@ -1183,6 +1205,8 @@ fn server_error(e: &ServerError, role: Role) -> Answer {
         "25006" => StatusCode::METHOD_NOT_ALLOWED,
         "42P01" | "42883" => StatusCode::NOT_FOUND,
         "53300" | "53400" | "57P01" | "57P02" | "57P03" => StatusCode::SERVICE_UNAVAILABLE,
+        // A program limit: an embed past its cap, for one.
+        c if c.starts_with("54") => StatusCode::PAYLOAD_TOO_LARGE,
         c if c.starts_with("22") || c.starts_with("23") => StatusCode::BAD_REQUEST,
         c if c.starts_with("P0") => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1222,12 +1246,12 @@ mod tests {
         let rows = [row(&[None, Some(r#"{"id":1}"#)]), row(&[None, Some(r#"{"id":2}"#)])];
         let mut page = rows_body(rows.to_vec(), 10).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
-        assert_eq!(&page.array().part(usize::MAX)[..], br#"[{"id":1},{"id":2}]"#);
+        assert_eq!(&page.array().part(usize::MAX).0[..], br#"[{"id":1},{"id":2}]"#);
         let page = rows_body(vec![row(&[Some("7"), Some("{}")]), row(&[Some("7"), Some("{}")])], 4).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("4-5/7", 2, Some(7)));
         let mut page = rows_body(vec![row(&[Some("0"), None])], 0).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
-        assert_eq!(&page.array().part(usize::MAX)[..], b"[]");
+        assert_eq!(&page.array().part(usize::MAX).0[..], b"[]");
         let page = rows_body(Vec::new(), 3).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/*", 0, None));
         assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's two columns");

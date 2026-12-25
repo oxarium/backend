@@ -9,7 +9,7 @@ mod common;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use data_encoding::HEXLOWER;
 use http_body_util::BodyExt;
 use hyper::Request;
@@ -47,8 +47,7 @@ struct DirectCancel {
 
 impl Cancel for DirectCancel {
     async fn cancel(&self, key: Bytes, _origin: Option<SocketAddr>) {
-        let mut buf = BytesMut::new();
-        frontend::cancel_request(&mut buf, &key).unwrap();
+        let buf = frontend::cancel_request(&key).unwrap();
         let mut s = TcpStream::connect(&self.addr).await.unwrap();
         s.write_all(&buf).await.unwrap();
     }
