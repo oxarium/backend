@@ -65,6 +65,9 @@ use super::xml;
 pub const FILE_THREADS: usize = 4;
 /// The bytes of a transfer a thread reads or writes at a time.
 pub const PIECE: usize = 256 * 1024;
+/// What comes in less than this is copied together. Each part of a body keeps the whole buffer it
+/// was read into (8 KiB at least): one that came byte by byte would hold gigabytes for a [`PIECE`].
+const SMALL: usize = 2 * 1024;
 pub const CONNECTIONS: usize = 64;
 /// One more from the same address is closed.
 pub const PEER_CONNECTIONS: usize = 24;
@@ -932,18 +935,19 @@ impl Upload {
 
     /// The next [`PIECE`], or what was left: the data, its length, and whether more comes.
     async fn piece(&mut self) -> (Vec<Bytes>, u64, Result<bool, S3Error>) {
-        let (mut piece, mut len) = (Vec::new(), 0);
-        while len < PIECE as u64 {
-            match self.next().await {
-                Ok(Some(data)) => {
-                    len += data.len() as u64;
-                    piece.push(data);
-                }
-                Ok(None) => return (piece, len, Ok(false)),
-                Err(e) => return (piece, len, Err(e)),
+        let mut piece = Gathered::default();
+        let more = loop {
+            if piece.len >= PIECE as u64 {
+                break Ok(true);
             }
-        }
-        (piece, len, Ok(true))
+            match self.next().await {
+                Ok(Some(data)) => piece.add(data),
+                Ok(None) => break Ok(false),
+                Err(e) => break Err(e),
+            }
+        };
+        let len = piece.len;
+        (piece.into_list(), len, more)
     }
 
     /// Reads on what is left of a refused request's body. A client reads the answer when it has
@@ -959,6 +963,37 @@ impl Upload {
             }
         };
         let _ = tokio::time::timeout(DRAIN_WITHIN, rest).await;
+    }
+}
+
+/// The data of one [`PIECE`]: large parts as they came, and each run of [`SMALL`] ones as one.
+#[derive(Default)]
+struct Gathered {
+    list: Vec<Bytes>,
+    run: Vec<u8>,
+    len: u64,
+}
+
+impl Gathered {
+    fn add(&mut self, data: Bytes) {
+        self.len += data.len() as u64;
+        if data.len() < SMALL {
+            self.run.extend_from_slice(&data);
+        } else {
+            self.end_run();
+            self.list.push(data);
+        }
+    }
+
+    fn end_run(&mut self) {
+        if !self.run.is_empty() {
+            self.list.push(Bytes::from(std::mem::take(&mut self.run)));
+        }
+    }
+
+    fn into_list(mut self) -> Vec<Bytes> {
+        self.end_run();
+        self.list
     }
 }
 
@@ -1659,6 +1694,43 @@ mod tests {
             exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         client.join().unwrap();
+    }
+
+    #[test]
+    fn small_parts_of_a_body_are_copied_together() {
+        let read = |data: &[u8]| {
+            let mut buffer = bytes::BytesMut::with_capacity(8 * 1024);
+            buffer.extend_from_slice(data);
+            buffer.freeze()
+        };
+        let large = read(&[7; SMALL]);
+        let at = large.as_ptr();
+        let mut piece = Gathered::default();
+        for _ in 0..10_000 {
+            piece.add(read(b"a"));
+        }
+        piece.add(large);
+        piece.add(read(b"end"));
+        assert_eq!(piece.len, 10_000 + SMALL as u64 + 3);
+        let list = piece.into_list();
+        assert_eq!(list.iter().map(Bytes::len).collect::<Vec<_>>(), [10_000, SMALL, 3]);
+        assert_eq!(list[1].as_ptr(), at, "a large one stays where it is");
+        assert_eq!(list.concat(), [vec![b'a'; 10_000], vec![7; SMALL], b"end".to_vec()].concat());
+    }
+
+    #[test]
+    fn a_body_that_comes_byte_by_byte_is_stored_whole() {
+        let server = start(0);
+        let control = As::new(server.addr, CONTROL_ID);
+        let body: Vec<u8> = (0..PIECE + 3_000).map(|n| n.to_le_bytes()[0]).collect();
+        let mut slow = control.begin_put("platform/slow", body.len());
+        slow.set_nodelay(true).unwrap();
+        for byte in body[..3_000].chunks(1) {
+            slow.write_all(byte).unwrap();
+        }
+        slow.write_all(&body[3_000..]).unwrap();
+        assert_eq!(answer(&mut slow, "PUT").status, 200);
+        assert_eq!(control.ask("GET", "platform/slow", &[]).body, body);
     }
 
     // A SIGTERM: the write in flight ends with its answer and is there afterwards; a connection
