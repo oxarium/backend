@@ -25,6 +25,8 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("router_reports", "DB router reports: fill up again"),
     ("database_router_stats", "DB router counters: fill up again"),
     ("data_api_errors", "what the Data API reported in the last minute: fills up again"),
+    ("data_api_served", "what the Data API serves: noted with the next snapshot"),
+    ("data_api_holders", "what each Data API instance has: noted when it asks"),
     ("instance_mail_hours", "mail sent per hour: fills up again"),
     ("autoscale_pools", "since when a pool signals: fills up again"),
     ("database_reach", "whether each Workspace DB answers: the new server finds out itself"),

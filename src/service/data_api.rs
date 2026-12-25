@@ -88,12 +88,18 @@ pub fn exposable_schema(name: &str) -> bool {
 /// One environment's state and its sentence (openapi.yaml `DataApi.environments`):
 /// - `off` while the switch is off;
 /// - `preparing` until its database reports the roles, functions and triggers, with a word when it
-///   sleeps, and while no server runs the service, with the reason;
+///   sleeps, while no server runs the service, with the reason, and while no running instance of it has
+///   the database (`awaited`): the address answers 503 or 404 until then;
 /// - `on`, with the agent's sentence when its last change is not applied yet (the API serves as
 ///   before);
 /// - `failed`, with the agent's sentence; also while `on` and oxa-data reports that it cannot serve
 ///   the database as it is set up.
-fn environment_state(enabled: bool, cloud: bool, env: &EnvironmentState) -> (&'static str, Option<String>) {
+fn environment_state(
+    enabled: bool,
+    cloud: bool,
+    awaited: bool,
+    env: &EnvironmentState,
+) -> (&'static str, Option<String>) {
     if env.database_id.is_none() {
         return ("no_database", None);
     }
@@ -108,6 +114,9 @@ fn environment_state(enabled: bool, cloud: bool, env: &EnvironmentState) -> (&'s
         // The database may be ready: the address answers 503 all the same.
         _ if env.unplaced.is_some() => ("preparing", env.unplaced.as_deref().map(|r| unplaced_sentence(r, cloud))),
         Some("on") if env.serve_error.is_some() => ("failed", Some(serve_error_sentence(env.serve_error.as_deref()))),
+        Some("on") if awaited => {
+            ("preparing", Some("The database is ready; the Data API's service does not serve it yet.".to_owned()))
+        }
         Some("on") => ("on", error),
         _ if env.asleep => ("preparing", Some("The database sleeps; it is set up when it wakes.".to_owned())),
         _ => ("preparing", None),
@@ -160,6 +169,8 @@ fn environment_url(state: &AppState, label: Option<&str>, env: &EnvironmentState
 async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppResult<DataApi> {
     let environments = repo::data_api::environments(&state.db, project.id).await?;
     let label = repo::data_api::api_label(&state.db, project.id).await?;
+    // Without the service on this installation the agent's word is all there is.
+    let service = state.config.databases.data_image.is_some();
     Ok(DataApi {
         project_id: project.id,
         enabled: row.enabled,
@@ -177,13 +188,16 @@ async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppRe
         environments: environments
             .iter()
             .map(|env| {
-                let (env_state, state_reason) = environment_state(row.enabled, state.config.cloud(), env);
+                let url = environment_url(state, label.as_deref(), env);
+                // The service is given only what has an address: nothing else waits for it.
+                let awaited = service && url.is_some() && !env.suspended && !env.held;
+                let (env_state, state_reason) = environment_state(row.enabled, state.config.cloud(), awaited, env);
                 DataApiEnvironment {
                     environment_id: env.environment_id,
                     name: env.name.clone(),
                     kind: env.kind.clone(),
                     database_id: env.database_id,
-                    url: environment_url(state, label.as_deref(), env),
+                    url,
                     state: env_state,
                     state_reason,
                 }
@@ -811,8 +825,11 @@ mod tests {
             asleep: false,
             serve_error: None,
             unplaced: None,
+            suspended: false,
+            held: true,
         };
-        let environment_state = |enabled: bool, env: &EnvironmentState| super::environment_state(enabled, false, env);
+        let environment_state =
+            |enabled: bool, env: &EnvironmentState| super::environment_state(enabled, false, false, env);
         assert_eq!(environment_state(true, &env(false, None)).0, "no_database");
         assert_eq!(environment_state(false, &env(true, Some("on"))).0, "off");
         assert_eq!(environment_state(true, &env(true, None)).0, "preparing");
@@ -848,11 +865,20 @@ mod tests {
         assert!(reason.unwrap().contains("64 MiB"));
         assert_eq!(environment_state(true, &unplaced("no_ready_nodes")).0, "preparing");
         // A cloud customer has no server to update.
-        let (state, reason) = super::environment_state(true, true, &unplaced("agent_too_old"));
+        let (state, reason) = super::environment_state(true, true, true, &unplaced("agent_too_old"));
         assert_eq!(state, "preparing");
         assert!(!reason.unwrap().contains("sudo"));
         assert_eq!(environment_state(false, &unplaced("agent_too_old")), ("off", None));
         let failed = EnvironmentState { unplaced: Some("agent_too_old".into()), ..env(true, Some("failed")) };
         assert_eq!(environment_state(true, &failed).0, "failed", "the database's own trouble comes first");
+        // The database is ready and no running instance of the service has it: not on.
+        let awaited = |enabled: bool, env: &EnvironmentState| super::environment_state(enabled, false, true, env);
+        let (state, reason) = awaited(true, &env(true, Some("on")));
+        assert_eq!(state, "preparing");
+        assert!(reason.unwrap().contains("does not serve it yet"));
+        assert_eq!(awaited(false, &env(true, Some("on"))), ("off", None));
+        assert_eq!(awaited(true, &env(true, Some("off"))), ("preparing", None), "the database is not ready either");
+        assert_eq!(awaited(true, &asleep).1, environment_state(true, &asleep).1);
+        assert_eq!(awaited(true, &env(true, Some("failed"))).0, "failed");
     }
 }
