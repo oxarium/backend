@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 use time::serde::rfc3339;
 use uuid::Uuid;
 
+use super::providers::gotrue_name;
 use super::store::PERSON_STATUS;
 use super::users::{ACCOUNT_ID, consented};
 use crate::error::{AppError, AppResult};
@@ -160,10 +161,14 @@ pub type Fields<'a> = BTreeMap<&'a str, Field<'a>>;
 #[serde(untagged)]
 pub enum Field<'a> {
     Stored(&'a Stored),
-    Text(&'a str),
+    Text(Cow<'a, str>),
     Id(Uuid),
     Flag(bool),
-    Names(Vec<&'a str>),
+    Names(Vec<Cow<'a, str>>),
+}
+
+fn text(value: &str) -> Field<'_> {
+    Field::Text(Cow::Borrowed(value))
 }
 
 /// The fields of stored `metadata`.
@@ -228,7 +233,7 @@ pub struct UserIdentity<'a> {
     id: Field<'a>,
     user_id: Uuid,
     identity_data: Fields<'a>,
-    pub provider: &'a str,
+    pub provider: Cow<'a, str>,
     #[serde(with = "rfc3339::option", skip_serializing_if = "Option::is_none")]
     last_sign_in_at: Option<OffsetDateTime>,
     #[serde(with = "rfc3339")]
@@ -242,9 +247,9 @@ pub struct UserIdentity<'a> {
 /// The way in by an address, with a password or a mailed code.
 const EMAIL: &str = "email";
 
-/// GoTrue's name of an identity's provider.
-fn provider_name(provider: &str) -> &str {
-    if provider == "password" { EMAIL } else { provider }
+/// The name of an identity's provider that apps know (auth.md "Names").
+fn provider_name(provider: &str) -> Cow<'_, str> {
+    if provider == "password" { Cow::Borrowed(EMAIL) } else { gotrue_name(provider) }
 }
 
 impl Profile {
@@ -322,7 +327,7 @@ impl Profile {
         }
         for (key, value) in [("name", &self.name), ("picture", &self.picture)] {
             if let Some(value) = value {
-                fields.insert(key, Field::Text(value));
+                fields.insert(key, text(value));
             }
         }
         fields.extend(stored(&self.user_metadata.0));
@@ -334,7 +339,7 @@ impl Profile {
     fn address(&self) -> [(&str, Field<'_>); 4] {
         [
             ("sub", Field::Id(self.id)),
-            ("email", Field::Text(self.email())),
+            ("email", text(self.email())),
             ("email_verified", Field::Flag(self.confirmed())),
             ("phone_verified", Field::Flag(false)),
         ]
@@ -343,19 +348,19 @@ impl Profile {
     /// `app_metadata`: what the project's key stored, and the ways in, which are ours to say: the account's own and
     /// that of the session, oldest first. The person's others would tell about other projects.
     pub fn app_metadata<'a>(&'a self, way: Option<&'a WayIn>) -> Fields<'a> {
-        let own = self.rows().map(|row| (row.created_at.0, provider_name(&row.provider)));
+        let own = self.rows().map(|row| (row.created_at.0, row.provider.as_str()));
         let mut ways: Vec<(OffsetDateTime, &str)> = own.chain(way.map(|way| (way.auth_time, way.provider()))).collect();
         ways.sort_by_key(|(since, _)| *since);
-        let mut names: Vec<&str> = Vec::with_capacity(ways.len().max(1));
-        for (_, name) in ways {
+        let mut names: Vec<Cow<'_, str>> = Vec::with_capacity(ways.len().max(1));
+        for name in ways.into_iter().map(|(_, provider)| provider_name(provider)) {
             if !names.contains(&name) {
                 names.push(name);
             }
         }
         if names.is_empty() {
-            names.push(EMAIL);
+            names.push(Cow::Borrowed(EMAIL));
         }
-        let first = Field::Text(names.first().copied().unwrap_or(EMAIL));
+        let first = Field::Text(names[0].clone());
         stored_under(&self.app_metadata.0, [("provider", first), ("providers", Field::Names(names))])
     }
 
@@ -370,24 +375,24 @@ impl Profile {
             id: Field::Id(self.id),
             user_id: self.id,
             identity_data: stored_under(&self.user_metadata.0, self.address()),
-            provider: EMAIL,
+            provider: Cow::Borrowed(EMAIL),
             last_sign_in_at: Some(self.last_seen_at),
             created_at: self.created_at,
             updated_at: self.updated_at,
             email: self.email.as_deref(),
         });
         let provided = self.rows().filter(|row| provider_name(&row.provider) != EMAIL).map(|row| {
-            let mut identity_data = stored_under(&row.data, [("sub", Field::Text(&row.subject))]);
+            let mut identity_data = stored_under(&row.data, [("sub", text(&row.subject))]);
             match &row.email {
-                Some(email) => identity_data.insert("email", Field::Text(email)),
+                Some(email) => identity_data.insert("email", text(email)),
                 None => identity_data.remove("email"),
             };
             UserIdentity {
                 identity_id: row.id,
-                id: Field::Text(&row.subject),
+                id: text(&row.subject),
                 user_id: self.id,
                 identity_data,
-                provider: &row.provider,
+                provider: provider_name(&row.provider),
                 last_sign_in_at: row.last_sign_in_at.map(|at| at.0),
                 created_at: row.created_at.0,
                 updated_at: row.updated_at.0,
@@ -592,14 +597,19 @@ mod tests {
             providers(&[("github", 3), ("google", 4)], Some(&way("otp", 1))),
             json!(["email", "github", "google"])
         );
+        // As GoTrue names them, not by our keys.
+        assert_eq!(
+            providers(&[("custom-acme", 1), ("microsoft", 2), ("linkedin", 3), ("x", 4)], None),
+            json!(["custom:acme", "azure", "linkedin_oidc", "x"])
+        );
     }
 
     #[test]
     fn an_identity_shows_what_its_provider_said() {
-        let ana = Profile { identities: identities(&[("google", 3), ("password", 1)]), ..ana() };
+        let ana = Profile { identities: identities(&[("google", 3), ("password", 1), ("microsoft", 4)]), ..ana() };
         let user = ana.user(None).value().unwrap();
         let listed: Vec<_> = user["identities"].as_array().unwrap().iter().map(|i| &i["provider"]).collect();
-        assert_eq!(listed, ["email", "google"]);
+        assert_eq!(listed, ["email", "google", "azure"]);
         assert_eq!(
             user["identities"][1],
             json!({
