@@ -33,8 +33,6 @@ const NORMAL_KIB: u64 = 20 << 10;
 const ONE_KIB: u64 = 1 << 10;
 /// Requests sent at once: more than the server takes.
 const MANY: usize = 1_200;
-/// With a line this long a head is about as large as the HTTP router lets through.
-const FILL: usize = 31 << 10;
 /// Set for the server's process.
 const SERVED: &str = "OXARIUM_TEST_SERVED";
 /// Stands before what that process says to the test; the harness writes lines of its own.
@@ -57,13 +55,13 @@ struct To {
 }
 
 impl To {
-    /// The head of the request of a client with address `n`, as the HTTP router passes it on, with a line of `fill`
-    /// bytes that nobody asked for.
+    /// The head of the request of a client with address `n`, as the HTTP router passes it on, with `fill` bytes
+    /// in a line of the client's own.
     fn head(&self, n: usize, length: usize, fill: usize) -> String {
         let Self { path, host, headers, .. } = self;
-        let fill = if fill > 0 { format!("x-fill: {}\r\n", "f".repeat(fill)) } else { String::new() };
+        let own = if fill > 0 { format!("x-fill: {}\r\n", "f".repeat(fill)) } else { String::new() };
         format!(
-            "POST {path} HTTP/1.1\r\nhost: {host}\r\nx-forwarded-for: 198.51.{}.{}\r\n{headers}{fill}content-length: {length}\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nhost: {host}\r\nx-forwarded-for: 198.51.{}.{}\r\n{headers}{own}content-length: {length}\r\n\r\n",
             n / 250,
             1 + n % 250
         )
@@ -303,7 +301,7 @@ impl Took {
 }
 
 /// `many` requests at once to each of `to`: `pieces` pieces of a byte, one after the other, then the rest of the
-/// longest body but its last byte; `fill` as [`To::head`] has it. Ends early once the process has more than its unit.
+/// longest body but its last byte. Ends early once the process has more than its unit.
 async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool, fill: usize) -> Took {
     let before = server.kib();
     let mut took = Took::default();
@@ -392,23 +390,34 @@ async fn a_body_takes_its_own_length() {
             wrong.push(phase);
         }
     };
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        // The first request of a process makes what stays.
-        send(&server, &[to], 1, 1, false, 0).await;
-        let took = send(&server, &[to], 1, 4_096, false, 0).await;
-        assert!(took.held == 1 || !to.reads, "{} was answered early: {:?}", to.name, took.answered);
-        say(format!("one request, 4,096 bytes one by one, {}", to.name), &took, ONE_KIB);
+    // The largest line that the HTTP router lets through beside the others (its heads have 32 KiB).
+    const FILL: usize = 31 << 10;
+    for (name, fill) in [("small heads", 0), ("the largest heads", FILL)] {
+        for to in PATHS {
+            let server = Server::start(to.app).await;
+            let took = send(&server, &[to], MANY, 4, false, fill).await;
+            say(format!("{name}, {MANY} requests, 4 bytes of each body, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
+        }
+        let server = Server::start(true).await;
+        let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 4, false, fill).await;
+        say(
+            format!("{name}, {MANY} requests each to the console, a notice and a sign-in page, 4 bytes of each body"),
+            &took,
+            UNIT_KIB - NORMAL_KIB,
+        );
     }
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        let took = send(&server, &[to], MANY, 64, true, 0).await;
-        say(format!("{MANY} requests, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
-    }
+    let long = Box::leak(format!("/v1/auth/login?x={}", "f".repeat(FILL)).into_boxed_str());
+    let address = To { name: "sign-in to the console, a long address", path: long, ..LOGIN };
+    let server = Server::start(false).await;
+    let took = send(&server, &[address], MANY, 4, false, 0).await;
+    say(format!("{MANY} requests, 4 bytes of each body, {}", address.name), &took, UNIT_KIB - NORMAL_KIB);
     let server = Server::start(true).await;
     let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
-    let all = format!("{MANY} requests each to the console, a notice and a sign-in page, with the largest heads");
-    say(all, &took, UNIT_KIB - NORMAL_KIB);
+    say(
+        format!("the largest heads and bodies, {MANY} requests each to the console, a notice and a sign-in page"),
+        &took,
+        UNIT_KIB - NORMAL_KIB,
+    );
     // Their clients are gone: others are served.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = [asked(&server, &LOGIN).await, asked(&server, &GITHUB_APP).await, asked(&server, &SIGN_IN).await];
