@@ -1556,13 +1556,14 @@ static REDEEM_GRANT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH pt AS (DELETE FROM auth_private.challenges ch USING auth_private.grants g \
                       WHERE {KNOWN_GRANT} AND ch.kind = 'oauth_state' AND ch.code_hash = g.code_hash \
-                     RETURNING ch.key_id, encode(ch.sealed, 'base64') AS sealed), \
-              g AS (UPDATE auth_private.grants g SET consumed_at = now() \
-                     WHERE {KNOWN_GRANT} AND g.consumed_at IS NULL RETURNING g.*) \
-         SELECT {redeemed} FROM g JOIN auth.users u ON u.id = g.user_id \
-           JOIN auth_private.sessions s ON s.id = g.session_id {account}",
+                     RETURNING ch.key_id, encode(ch.sealed, 'base64') AS sealed) \
+         UPDATE auth_private.grants g SET consumed_at = now() \
+           FROM auth_private.sessions s, auth.users u JOIN auth.consents c ON c.user_id = u.id \
+          WHERE {KNOWN_GRANT} AND g.consumed_at IS NULL AND s.id = g.session_id AND u.id = g.user_id \
+            AND c.project_id = g.project_id AND {consented} \
+         RETURNING {redeemed}",
+        consented = super::users::consented("c"),
         redeemed = Redeemed::select(),
-        account = account_of("g.project_id"),
     )
 });
 
