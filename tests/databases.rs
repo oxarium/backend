@@ -5961,10 +5961,15 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(r.body["errors"][0], json!({ "field": "server_bypasses_rls", "code": "required" }), "{}", r.text);
     assert_eq!(logins().await, 0);
 
+    // A router that holds the newest routes is told of the switch (its long-poll answers), not only
+    // one that asks for all of them.
+    let seen = c.sync_routes().await["generation"].as_i64().unwrap();
+    c.sim.routes(seen, 0).await.assert(204, "");
     let r = app
         .patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": false, "schemas": ["public", "api"] }))
         .await;
     r.assert(StatusCode::OK, "");
+    c.sim.routes(seen, 0).await.assert(200, "");
     assert_eq!(r.body["enabled"], true);
     assert_eq!(r.body["enabled_by"]["type"], "account");
     assert_eq!(r.body["server_bypasses_rls"], false);
@@ -6173,8 +6178,10 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(spec_role(&spec, "app")["bypass_rls"], true);
     assert_eq!(spec["data_api"]["authenticator_verifier"], first, "a change of settings keeps the login");
 
-    // Off: the logins go, the setting of the app's server stays.
+    // Off: the logins go, from the routers too; the setting of the app's server stays.
+    let seen = c.sync_routes().await["generation"].as_i64().unwrap();
     app.patch(&path, auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+    c.sim.routes(seen, 0).await.assert(200, "");
     assert_eq!(logins().await, 0);
     let spec = project_spec(&c, &db_ref).await;
     assert!(spec.get("data_api").is_none(), "{spec}");
