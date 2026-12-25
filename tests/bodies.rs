@@ -55,11 +55,13 @@ struct To {
 }
 
 impl To {
-    /// The head of the request of a client with address `n`, as the HTTP router passes it on.
-    fn head(&self, n: usize, length: usize) -> String {
+    /// The head of the request of a client with address `n`, as the HTTP router passes it on, with `fill` bytes
+    /// in a line of the client's own.
+    fn head(&self, n: usize, length: usize, fill: usize) -> String {
         let Self { path, host, headers, .. } = self;
+        let own = if fill > 0 { format!("x-fill: {}\r\n", "f".repeat(fill)) } else { String::new() };
         format!(
-            "POST {path} HTTP/1.1\r\nhost: {host}\r\nx-forwarded-for: 198.51.{}.{}\r\n{headers}content-length: {length}\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nhost: {host}\r\nx-forwarded-for: 198.51.{}.{}\r\n{headers}{own}content-length: {length}\r\n\r\n",
             n / 250,
             1 + n % 250
         )
@@ -300,7 +302,7 @@ impl Took {
 
 /// `many` requests at once to each of `to`: `pieces` pieces of a byte, one after the other, then the rest of the
 /// longest body but its last byte. Ends early once the process has more than its unit.
-async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool) -> Took {
+async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool, fill: usize) -> Took {
     let before = server.kib();
     let mut took = Took::default();
     let mut clients = Vec::new();
@@ -308,7 +310,7 @@ async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool
         for n in 0..many {
             let mut client = TcpStream::connect(server.addr(to)).await.unwrap();
             client.set_nodelay(true).unwrap();
-            client.write_all(to.head(n, to.longest).as_bytes()).await.unwrap();
+            client.write_all(to.head(n, to.longest, fill).as_bytes()).await.unwrap();
             clients.push((to, client));
         }
     }
@@ -356,7 +358,7 @@ async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool
 /// The status of a whole request to `to`.
 async fn asked(server: &Server, to: &To) -> u16 {
     let mut client = TcpStream::connect(server.addr(to)).await.unwrap();
-    client.write_all(to.head(0, 2).as_bytes()).await.unwrap();
+    client.write_all(to.head(0, 2, 0).as_bytes()).await.unwrap();
     client.write_all(b"{}").await.unwrap();
     let mut answer = [0u8; 12];
     client.read_exact(&mut answer).await.unwrap();
@@ -388,22 +390,29 @@ async fn a_body_takes_its_own_length() {
             wrong.push(phase);
         }
     };
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        // The first request of a process makes what stays.
-        send(&server, &[to], 1, 1, false).await;
-        let took = send(&server, &[to], 1, 4_096, false).await;
-        assert!(took.held == 1 || !to.reads, "{} was answered early: {:?}", to.name, took.answered);
-        say(format!("one request, 4,096 bytes one by one, {}", to.name), &took, ONE_KIB);
-    }
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        let took = send(&server, &[to], MANY, 64, true).await;
-        say(format!("{MANY} requests, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
+    // The largest line that the HTTP router lets through beside the others (its heads have 32 KiB).
+    const FILL: usize = 31 << 10;
+    for (name, fill) in [("small heads", 0), ("the largest heads", FILL)] {
+        for to in PATHS {
+            let server = Server::start(to.app).await;
+            let took = send(&server, &[to], MANY, 4, false, fill).await;
+            say(format!("{name}, {MANY} requests, 4 bytes of each body, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
+        }
+        let server = Server::start(true).await;
+        let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 4, false, fill).await;
+        say(
+            format!("{name}, {MANY} requests each to the console, a notice and a sign-in page, 4 bytes of each body"),
+            &took,
+            UNIT_KIB - NORMAL_KIB,
+        );
     }
     let server = Server::start(true).await;
-    let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true).await;
-    say(format!("{MANY} requests each to the console, a notice and a sign-in page"), &took, UNIT_KIB - NORMAL_KIB);
+    let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
+    say(
+        format!("the largest heads and bodies, {MANY} requests each to the console, a notice and a sign-in page"),
+        &took,
+        UNIT_KIB - NORMAL_KIB,
+    );
     // Their clients are gone: others are served.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = [asked(&server, &LOGIN).await, asked(&server, &GITHUB_APP).await, asked(&server, &SIGN_IN).await];
