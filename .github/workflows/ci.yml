@@ -50,7 +50,7 @@ jobs:
 
   deny:
     # ci/data is the Data API crate's own branch: lint and data only.
-    if: github.ref != 'refs/heads/ci/data'
+    if: github.ref != 'refs/heads/ci/data-red'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -67,7 +67,7 @@ jobs:
 
   test:
     # ci/data is the Data API crate's own branch: lint and data only.
-    if: github.ref != 'refs/heads/ci/data'
+    if: github.ref != 'refs/heads/ci/data-red'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -130,7 +130,7 @@ jobs:
   # v2.200.0 and against the sign-in host; status, error code and JSON shape per call.
   conformance:
     # ci/data is the Data API crate's own branch: lint and data only.
-    if: github.ref != 'refs/heads/ci/data'
+    if: github.ref != 'refs/heads/ci/data-red'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -271,7 +271,7 @@ jobs:
 
   analytics:
     # ci/data is the Data API crate's own branch: lint and data only.
-    if: github.ref != 'refs/heads/ci/data'
+    if: github.ref != 'refs/heads/ci/data-red'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     defaults:
