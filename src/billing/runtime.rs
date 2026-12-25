@@ -10,7 +10,7 @@ use axum::extract::{Extension, FromRequestParts, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFRESH};
+use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFRESH};
 use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Deserialize;
@@ -24,8 +24,9 @@ use crate::billing::model::{Direction, Method, PaymentStatus};
 use crate::billing::pages::{self, CheckoutView};
 use crate::billing::payments::{self, Filter, Payment};
 use crate::billing::{access, connect, ensure_ledger, ensure_ready};
-use crate::crypto::{looks_like_secret_key, sha256};
+use crate::crypto::sha256;
 use crate::enduser::Tenant;
+use crate::enduser::api::ServerKey;
 use crate::enduser::runtime::Unread;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::http::IDEMPOTENCY_KEY;
@@ -91,9 +92,9 @@ type Host = Extension<Arc<Tenant>>;
 
 // ------------------------------------------------------------ secret keys
 
-/// The environment the request's secret key belongs to: `401` unless the
-/// key is valid and of this workspace. An extractor, so that it runs
-/// before the body is looked at.
+/// The environment the request's secret key belongs to ([`ServerKey`]),
+/// where billing is ready. An extractor, so that it runs before the body is
+/// looked at.
 struct Key(Arc<SecretKeyOwner>);
 
 impl FromRequestParts<AppState> for Key {
@@ -101,16 +102,7 @@ impl FromRequestParts<AppState> for Key {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         ensure_ready(state)?;
-        let tenant = parts.extensions.get::<Arc<Tenant>>().ok_or_else(AppError::not_found)?;
-        let key = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .filter(|key| looks_like_secret_key(key))
-            .ok_or_else(AppError::unauthenticated)?;
-        let found = crate::enduser::api::key_owner(state, key).await?;
-        found.filter(|owner| owner.workspace_id == tenant.workspace_id).map(Key).ok_or_else(AppError::unauthenticated)
+        ServerKey::from_request_parts(parts, state).await.map(|ServerKey(owner)| Key(owner))
     }
 }
 

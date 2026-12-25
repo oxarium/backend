@@ -1,4 +1,4 @@
-//! Unified Auth (iteration 5, `contract-it8/auth.md`): the sign-in flows on
+//! The hosted sign-in with the workspace's issuer (auth.md): the sign-in flows on
 //! the sign-in host against a real Workspace DB (reached as `platform`
 //! through the fake DB router): discovery, `/authorize` with PKCE, the
 //! hosted pages (password, email codes, magic links, sign-up, reset),

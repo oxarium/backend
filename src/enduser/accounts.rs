@@ -402,7 +402,7 @@ pub async fn set_ban(
                  VALUES (uuidv7(), $1, $2, $3::text, jsonb_build_object('by', $4::text))";
     let (kind, hook) = if ban.is_some() { ("banned", "user.banned") } else { ("unbanned", "user.unbanned") };
     let hook = crate::enduser::users::events_sql(hook, "c.project_id = $1 AND c.user_id = $2", false);
-    let sign_out = crate::enduser::gotrue::key_sign_out_sql();
+    let sign_out = crate::enduser::gotrue::project_sign_out_sql();
     let answer = account_sql();
     let mut statements: Vec<Statement<'_>> =
         vec![statement(set, params![project, holder, ban.is_some(), ban.and_then(|b| b.until), ban.map(|b| b.reason)])];
@@ -441,7 +441,7 @@ pub async fn end_sessions(
     struct Found {
         n: i64,
     }
-    let sign_out = crate::enduser::gotrue::key_sign_out_sql();
+    let sign_out = crate::enduser::gotrue::project_sign_out_sql();
     let (scope, which) = match session {
         Some(session) => ("local", session),
         None => ("global", Uuid::nil()),

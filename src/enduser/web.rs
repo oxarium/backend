@@ -101,9 +101,10 @@ impl FromRequestParts<AppState> for Ctx {
 }
 
 /// The owner of `apikey` when it is the secret key of the API host's project
-/// and of the environment its path named, and no browser sent it. At a
-/// blocked address only a key found valid in the last hour is looked up;
-/// an unknown secret key is a failure of the address.
+/// and of the environment its path named. One that a page sent never gets
+/// here ([`browser_key::sent`](crate::enduser::browser_key::sent)). At a
+/// blocked address only a key found valid in the last hour is looked up; an
+/// unknown secret key is a failure of the address.
 async fn server_key(
     state: &AppState,
     api: &ApiHost,
@@ -113,9 +114,6 @@ async fn server_key(
     let Some(key) = headers.get("apikey").and_then(|v| v.to_str().ok()).filter(|k| looks_like_secret_key(k)) else {
         return Ok(None);
     };
-    if headers.contains_key(http::header::ORIGIN) || headers.contains_key("sec-fetch-site") {
-        return Ok(None);
-    }
     let owner = if state.enduser.limits.token_blocked(ip) {
         crate::enduser::api::owner_at_blocked(state, key).await.map_err(IntoResponse::into_response)?
     } else {
@@ -125,13 +123,7 @@ async fn server_key(
         }
         found
     };
-    Ok(owner.filter(|o| {
-        o.project_id == api.project.project_id
-            && match &api.preview {
-                Some((environment, _)) => o.environment_id == *environment,
-                None => o.environment_kind == "production",
-            }
-    }))
+    Ok(owner.filter(|owner| api.owns(owner)))
 }
 
 impl Ctx {
@@ -142,16 +134,9 @@ impl Ctx {
     /// no API host (sign-in off, suspended).
     pub async fn console(state: &AppState, project_ref: &str, raw_ip: Option<IpAddr>) -> AppResult<Option<Self>> {
         let Some(project) = crate::enduser::api_project(state, project_ref).await? else { return Ok(None) };
-        let Some(origin) = crate::enduser::api_url(&state.config, &project.label) else { return Ok(None) };
         let tenant = project.tenant.clone();
+        let Some(api) = ApiHost::new(&state.config, project, None) else { return Ok(None) };
         let key = flow::runtime_key(state).await?;
-        let api = ApiHost {
-            project,
-            preview: None,
-            issuer: format!("{origin}/auth/v1"),
-            base: origin,
-            prefix: String::new(),
-        };
         Ok(Some(Self {
             macs: Macs::new(key, tenant.workspace_id),
             tenant,
@@ -211,10 +196,7 @@ impl Ctx {
     /// production and at every other preview, and production's to no
     /// preview.
     pub fn bound_hash(&self, token: &str) -> String {
-        match self.preview() {
-            Some(environment) => flow::token_hash(&format!("preview:{environment}:{token}")),
-            None => flow::token_hash(token),
-        }
+        flow::bound_hash(self.preview(), token)
     }
 
     /// A page of this host: on an API host its stylesheets are below the

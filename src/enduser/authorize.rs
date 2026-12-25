@@ -1,5 +1,6 @@
-//! `GET /authorize` (OIDC authorization code flow with PKCE), the consent
-//! page (AU-04) and RP-initiated logout (auth.md "Endpoints").
+//! `GET /oauth/authorize` (OIDC authorization code flow with PKCE; until
+//! 0.1.0 also `/authorize` with the workspace's issuer), the consent page
+//! (AU-04) and RP-initiated logout (auth.md "Endpoints").
 //!
 //! Until the client and its `redirect_uri` are known to be registered
 //! (exact match, no prefixes, no wildcards), every error is a page on the
@@ -16,13 +17,15 @@ use http::StatusCode;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, token_hash};
+use crate::enduser::keys::{self, KeyKind};
 use crate::enduser::member::Waiting;
 use crate::enduser::pages::{Page, T, form_target, html, html_to};
 use crate::enduser::store::{self, Session};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
-use crate::enduser::{connect, key_set};
+use crate::enduser::{api_preview, connect, environment_issuer, key_set, project_key_set};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::wsdb::Conn;
@@ -37,27 +40,62 @@ fn is_challenge(value: &str) -> bool {
     value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// `GET /authorize`.
+/// `GET /oauth/authorize`: the hosted sign-in with the project's issuer. The
+/// redirect URI decides the environment, and with it the issuer that the app
+/// hears of and the address where its code is known. A loopback URI is on
+/// nobody's hostname: `preview=<name>`, which a preview's discovery document
+/// has in this address, says that it is that preview's.
+pub async fn project_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
+    start(&state, &ctx, query.as_deref(), true).await
+}
+
+/// `GET /authorize`: with the workspace's issuer.
 pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
-    if let Err(limited) = ctx.page_limit(&state) {
+    start(&state, &ctx, query.as_deref(), false).await
+}
+
+async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bool) -> Response {
+    if let Err(limited) = ctx.page_limit(state) {
         return limited;
     }
     let lang = ctx.lang(None);
-    let bad = |message| message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, message);
-    let Some(q) = pairs(query.as_deref().unwrap_or("").as_bytes()) else { return bad(T::BadRequest) };
+    let bad = |message| message_page(ctx, None, lang, StatusCode::BAD_REQUEST, message);
+    let Some(q) = pairs(query.unwrap_or("").as_bytes()) else { return bad(T::BadRequest) };
     let get = |name: &str| q.get(name).map(String::as_str).filter(|v| !v.is_empty());
     let Some(client_id) = get("client_id") else { return bad(T::BadClient) };
-    let client = match web::client_of(&state, &ctx, client_id).await {
+    let client = match web::client_of(state, ctx, client_id).await {
         Ok(Some(client)) => client,
         Ok(None) => return bad(T::BadClient),
-        Err(err) => return failure_page(&ctx, lang, err),
+        Err(err) => return failure_page(ctx, lang, err),
     };
-    // Exactly one of the client's URIs, or nothing happens.
+    // Exactly one of the client's URIs, or nothing happens. A preview that
+    // is not there is answered like a client that is not.
     let Some(redirect_uri) = get("redirect_uri") else { return bad(T::BadClient) };
-    let Some(env) = client.redirect_env(redirect_uri) else { return bad(T::BadClient) };
+    let preview = match get("preview").filter(|_| for_project) {
+        Some(name) => match api_preview(state, client.row.project_id, name).await {
+            Ok(Some(id)) if client.redirect_in(redirect_uri, Some(id)) => Some((id, name)),
+            Ok(_) => return bad(T::BadClient),
+            Err(err) => return failure_page(ctx, lang, err),
+        },
+        None => match client.redirect_preview(redirect_uri) {
+            Some(place) => place.map(|place| (place.environment_id, place.name.as_str())),
+            None => return bad(T::BadClient),
+        },
+    };
+    let env = if preview.is_some() { EnvironmentKind::Preview } else { EnvironmentKind::Production };
+    let issuer = if for_project {
+        let name = preview.map(|(_, name)| name);
+        let Some(issuer) = environment_issuer(&state.config, &client.row.api_label, name) else {
+            return bad(T::BadClient);
+        };
+        Some(issuer)
+    } else {
+        None
+    };
     let state_param = get("state");
     let fail = |error: &str, description: &str| {
-        let mut pairs = vec![("error", error), ("error_description", description), ("iss", ctx.tenant.issuer.as_str())];
+        let iss = issuer.as_deref().unwrap_or(&ctx.tenant.issuer);
+        let mut pairs = vec![("error", error), ("error_description", description), ("iss", iss)];
         if let Some(s) = state_param {
             pairs.push(("state", s));
         }
@@ -111,6 +149,8 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
         code_challenge: challenge.to_owned(),
         scope,
         env: env.as_str().to_owned(),
+        issuer: issuer.clone(),
+        preview: preview.filter(|_| for_project).map(|(id, _)| id),
         fresh: prompt.contains(&"login"),
         login_hint,
         locale: get("ui_locales").filter(|l| l.len() <= 64).map(str::to_owned),
@@ -121,14 +161,14 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
     let session = match (flow.fresh, ctx.sso_token()) {
         (false, Some(token)) => {
             let found = async {
-                let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+                let mut conn = connect(state, ctx.tenant.workspace_id).await?;
                 let session = store::session(&mut conn, &token_hash(&token), Some(client.row.project_id)).await?;
                 Ok::<_, AppError>((conn, session))
             };
             match found.await {
                 Ok((conn, Some(session))) if session.user.active() => Some((conn, session)),
                 Ok(_) => None,
-                Err(err) => return failure_page(&ctx, lang, err),
+                Err(err) => return failure_page(ctx, lang, err),
             }
         }
         _ => None,
@@ -145,11 +185,11 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
             if none {
                 return fail("access_denied", "the account may not sign in to this app");
             }
-            banned(&ctx, &client, lang, &flow)
+            banned(ctx, &client, lang, &flow)
         }
         Some((mut conn, session)) => {
             if session.consented && !prompt.contains(&"consent") {
-                return finish(&ctx, &mut conn, &flow, &client, &session, &[], false).await;
+                return finish(ctx, &mut conn, &flow, &client, &session, &[], false).await;
             }
             if none {
                 return fail("consent_required", "the user has not consented to this app");
@@ -204,7 +244,7 @@ pub async fn finish(
         store::create_grant(
             conn,
             &store::NewGrant {
-                code_hash: &token_hash(&code),
+                code_hash: &flow::bound_hash(flow.preview, &code),
                 family_id: Uuid::now_v7(),
                 client_id: &flow.client_id,
                 project_id: client.row.project_id,
@@ -224,22 +264,28 @@ pub async fn finish(
         Ok(code) => code,
         Err(err) => return web::with_cookies(failure_page(ctx, lang, err), cookies),
     };
-    let mut pairs = vec![("code", code.as_str()), ("iss", ctx.tenant.issuer.as_str())];
+    let mut pairs = vec![("code", code.as_str()), ("iss", issuer_of(ctx, flow))];
     if let Some(s) = flow.state.as_deref() {
         pairs.push(("state", s));
     }
     match redirect_with(&flow.redirect_uri, &pairs) {
-        // `GET /authorize` of a person signed in already: no form, a `303`.
+        // The start of a flow of a person signed in already: no form, a `303`.
         Some(location) if !after_form => see_other(&location, cookies),
         Some(location) => web::to_app(ctx, lang, &location, cookies),
         None => message_page(ctx, Some(client), lang, StatusCode::BAD_REQUEST, T::BadClient),
     }
 }
 
+/// `iss` of the redirects back to the app (RFC 9207): what the discovery
+/// document says that the app was set up with.
+fn issuer_of<'a>(ctx: &'a Ctx, flow: &'a Flow) -> &'a str {
+    flow.issuer.as_deref().unwrap_or(&ctx.tenant.issuer)
+}
+
 /// Sends the browser back to the app with `error=access_denied` or another
 /// OAuth error.
 pub fn deny(ctx: &Ctx, flow: &Flow, error: &str) -> Response {
-    let mut pairs = vec![("error", error), ("iss", ctx.tenant.issuer.as_str())];
+    let mut pairs = vec![("error", error), ("iss", issuer_of(ctx, flow))];
     if let Some(s) = flow.state.as_deref() {
         pairs.push(("state", s));
     }
@@ -432,26 +478,59 @@ async fn logout_target(
     }
 }
 
-/// The client an `id_token_hint` was issued to, when it is one of ours
-/// (its expiry does not matter: RP-initiated logout 1.0).
-async fn hint_audience(state: &AppState, ctx: &Ctx, hint: Option<&String>) -> Option<String> {
-    let keys = key_set(state, ctx.tenant.workspace_id).await.ok()?;
-    let claims = keys.verify(hint?)?;
-    let ours = |iss: &str| crate::names::is_issuer(&state.config, iss, &ctx.tenant.issuer);
-    if !crate::enduser::keys::claims_valid(&claims, ours, None, OffsetDateTime::now_utc(), false) {
-        return None;
-    }
-    claims.get("aud").and_then(serde_json::Value::as_str).map(str::to_owned)
+/// What an `id_token_hint` tells.
+struct Hint {
+    /// The client that the ID token was made for.
+    client_id: String,
+    /// The sign-in it was made for: nobody has to be asked before that one
+    /// ends. `None` for a preview's: it runs unreviewed code and holds its
+    /// visitors' ID tokens, so one of those proves no wish to sign out.
+    session: Option<Uuid>,
 }
 
-async fn end_session(state: &AppState, ctx: &Ctx) -> AppResult<()> {
-    if let Some(token) = ctx.sso_token() {
-        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        let ended = store::end_session(&mut conn, &token_hash(&token)).await?;
-        drop(conn);
-        ended.tell(state, ctx.tenant.workspace_id).await;
-    }
-    Ok(())
+/// The hint, when it is an ID token of a project of this workspace, signed
+/// with the key that its issuer has (its expiry does not matter:
+/// RP-initiated logout 1.0).
+async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<Hint> {
+    let token = token?;
+    // What it says unproved chooses the client and the keys, no more.
+    let said = keys::unverified(token)?;
+    let text = |name: &str| said.get(name).and_then(serde_json::Value::as_str);
+    let (client_id, iss) = (text("aud")?, text("iss")?);
+    let client = web::client_of(state, ctx, client_id).await.ok()??;
+    let (config, project) = (&state.config, client.row.project_id);
+    let is = |issuer: &str| crate::names::is_issuer(config, iss, issuer);
+    let of_project = |preview: Option<&str>| {
+        environment_issuer(config, &client.row.api_label, preview).is_some_and(|issuer| is(&issuer))
+    };
+    let (keys, production) = if is(&ctx.tenant.issuer) {
+        // One issuer, key and audience for all: `scope` is an access token's,
+        // and `env` tells production's ID tokens from a preview's.
+        if text("scope").is_some() {
+            return None;
+        }
+        (key_set(state, ctx.tenant.workspace_id).await.ok()?, text("env") == Some(EnvironmentKind::Production.as_str()))
+    } else if of_project(None) {
+        (project_key_set(state, project, KeyKind::Production).await.ok()?, true)
+    } else if keys::preview_named(iss).is_some_and(|name| of_project(Some(name))) {
+        (project_key_set(state, project, KeyKind::Preview).await.ok()?, false)
+    } else {
+        return None;
+    };
+    keys.verify(token)?;
+    let session = text("sid").filter(|_| production).and_then(|sid| Uuid::try_parse(sid).ok());
+    Some(Hint { client_id: client_id.to_owned(), session })
+}
+
+/// Ends the sign-in of this browser, with `only` just when it is that one.
+/// Returns whether somebody is still signed in here.
+async fn end_session(state: &AppState, ctx: &Ctx, only: Option<Uuid>) -> AppResult<bool> {
+    let Some(token) = ctx.sso_token() else { return Ok(false) };
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let (ended, left) = store::end_session(&mut conn, &token_hash(&token), only).await?;
+    drop(conn);
+    ended.tell(state, ctx.tenant.workspace_id).await;
+    Ok(left)
 }
 
 fn signed_out(ctx: &Ctx, client: Option<&Client>, location: Option<String>, after_form: bool) -> Response {
@@ -471,8 +550,9 @@ fn signed_out(ctx: &Ctx, client: Option<&Client>, location: Option<String>, afte
 }
 
 /// `GET /logout?client_id=&post_logout_redirect_uri=&state=&id_token_hint=`:
-/// with a valid `id_token_hint` the session ends at once; without one the
-/// user confirms (a plain link must not sign anyone out).
+/// the sign-in that production's `id_token_hint` was made for ends at once.
+/// With any other hint, or none, the user confirms: anybody can make a link,
+/// and put an ID token of their own in it.
 pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
     if let Err(limited) = ctx.page_limit(&state) {
         return limited;
@@ -481,20 +561,24 @@ pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): Ra
     let Some(q) = pairs(query.as_deref().unwrap_or("").as_bytes()) else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
     };
-    let audience = hint_audience(&state, &ctx, q.get("id_token_hint")).await;
-    if let (Some(aud), Some(id)) = (&audience, q.get("client_id"))
-        && aud != id
+    let hint = hinted(&state, &ctx, q.get("id_token_hint")).await;
+    if let (Some(hint), Some(id)) = (&hint, q.get("client_id"))
+        && hint.client_id != *id
     {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
     }
-    let Ok((location, client)) = logout_target(&state, &ctx, &q, audience.clone()).await else {
+    let session = hint.as_ref().and_then(|hint| hint.session);
+    let Ok((location, client)) = logout_target(&state, &ctx, &q, hint.map(|hint| hint.client_id)).await else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient);
     };
-    if audience.is_some() || ctx.sso_token().is_none() {
-        if let Err(err) = end_session(&state, &ctx).await {
-            return failure_page(&ctx, lang, err);
-        }
-        return signed_out(&ctx, client.as_deref(), location, false);
+    let still_here = match session {
+        Some(_) => end_session(&state, &ctx, session).await,
+        None => Ok(ctx.sso_token().is_some()),
+    };
+    match still_here {
+        Ok(true) => {}
+        Ok(false) => return signed_out(&ctx, client.as_deref(), location, false),
+        Err(err) => return failure_page(&ctx, lang, err),
     }
     let (pre, cookie) = match ctx.pre_session() {
         Ok(found) => found,
@@ -504,10 +588,9 @@ pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): Ra
     let title = page.t(T::LogoutTitle);
     page.h1(title);
     page.p(&format!("{} {}?", page.t(T::LogoutAsk), ctx.tenant.workspace_name));
-    let keep: Vec<(&str, &str)> = ["client_id", "post_logout_redirect_uri", "state"]
-        .into_iter()
-        .filter_map(|k| q.get(k).map(|v| (k, v.as_str())))
-        .collect();
+    // The client is kept by its name: the form brings no hint.
+    let mut keep: Vec<(&str, &str)> = client.iter().map(|client| ("client_id", client.id())).collect();
+    keep.extend(["post_logout_redirect_uri", "state"].into_iter().filter_map(|k| Some((k, q.get(k)?.as_str()))));
     page.form("/logout", &ctx.macs.csrf(&pre), &keep);
     page.button(page.t(T::LogOut), None, false);
     page.end_form();
@@ -531,7 +614,7 @@ pub async fn logout_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     let Ok((location, client)) = logout_target(&state, &ctx, &form, None).await else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient);
     };
-    if let Err(err) = end_session(&state, &ctx).await {
+    if let Err(err) = end_session(&state, &ctx, None).await {
         return failure_page(&ctx, lang, err);
     }
     signed_out(&ctx, client.as_deref(), location, true)

@@ -1221,10 +1221,15 @@ pub async fn running_envs(
     .await
 }
 
-/// One variable changed and so did [`running_envs`]: what runs is as far behind as before.
-pub async fn variable_followed(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE service_runtimes SET variables_version = variables_version + 1 WHERE environment_id = $1")
+/// `count` variables changed and so did [`running_envs`]: what runs is as far behind as before.
+pub async fn variables_followed(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    count: usize,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_runtimes SET variables_version = variables_version + $2 WHERE environment_id = $1")
         .bind(environment_id)
+        .bind(count as i64)
         .execute(db)
         .await
         .map(|_| ())

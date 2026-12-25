@@ -1,6 +1,9 @@
 //! `POST /token` (authorization code with PKCE, refresh token with
 //! rotation), `GET|POST /userinfo`, `POST /revoke` (RFC 7009) and the
-//! discovery document (auth.md "Endpoints", "Tokens").
+//! discovery document (auth.md "Endpoints", "Tokens"): on a project's API
+//! host with that project's issuer, below `/auth/v1/oauth` ("The hosted
+//! sign-in with the project's issuer"); on the sign-in host with the
+//! workspace's, until 0.1.0.
 //!
 //! Codes and refresh tokens are 256-bit random values stored as SHA-256;
 //! PKCE verifiers, secret keys and stored hashes are compared in constant
@@ -22,12 +25,14 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::crypto::{Aad, looks_like_secret_key, sha256};
-use crate::enduser::connect;
 use crate::enduser::flow::{is_token, new_token};
 use crate::enduser::keys::{KeySet, claims_valid};
+use crate::enduser::runtime::NotBefore;
 use crate::enduser::store::{self, Granted, NewRefresh, User};
 use crate::enduser::web::{self, Ctx};
+use crate::enduser::{browser_key, connect};
 use crate::error::AppError;
+use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
 
 /// ID and access tokens live 10 minutes (auth.md "Tokens").
@@ -135,16 +140,26 @@ fn no_store(headers: &mut HeaderMap) {
 // ------------------------------------------------------------------ discovery
 
 /// `GET /.well-known/openid-configuration`: only what the runtime serves.
+/// The pages and the cookie of the single sign-on are the sign-in host's,
+/// whichever address the document is read at; a preview's document names the
+/// preview there (RFC 6749 3.1: a client keeps that query).
 pub async fn discovery(ctx: Ctx) -> Response {
-    let issuer = &ctx.tenant.issuer;
+    let (pages, issuer) = (&ctx.tenant.issuer, ctx.issuer());
+    let (authorize, calls) = match &ctx.api {
+        Some(api) => {
+            let named = api.preview.as_ref().map(|(_, name)| format!("?preview={name}")).unwrap_or_default();
+            (format!("/oauth/authorize{named}"), format!("{issuer}/oauth"))
+        }
+        None => ("/authorize".to_owned(), issuer.to_owned()),
+    };
     let doc = json!({
         "issuer": issuer,
-        "authorization_endpoint": format!("{issuer}/authorize"),
-        "token_endpoint": format!("{issuer}/token"),
-        "userinfo_endpoint": format!("{issuer}/userinfo"),
+        "authorization_endpoint": format!("{pages}{authorize}"),
+        "token_endpoint": format!("{calls}/token"),
+        "userinfo_endpoint": format!("{calls}/userinfo"),
         "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
-        "revocation_endpoint": format!("{issuer}/revoke"),
-        "end_session_endpoint": format!("{issuer}/logout"),
+        "revocation_endpoint": format!("{calls}/revoke"),
+        "end_session_endpoint": format!("{pages}/logout"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -212,6 +227,10 @@ pub(crate) fn mint(
     });
     if let Some(nonce) = nonce {
         id["nonce"] = json!(nonce);
+    }
+    if ctx.api.is_none() {
+        // The workspace's issuer and key are the same for a preview.
+        id["env"] = json!(g.env);
     }
     claims(&mut id, &g.user, &g.scope);
     if has("email") {
@@ -300,6 +319,9 @@ pub(crate) struct Caller {
 
 /// `client_secret_basic` (RFC 6749 2.3.1: form-encoded id and secret),
 /// `client_secret_post`, or a public client with `client_id` only.
+///
+/// On a project's API host the only client is that project, its only secret
+/// the key of the environment the path names, and a browser sends none.
 async fn authenticate(
     state: &AppState,
     ctx: &Ctx,
@@ -324,12 +346,26 @@ async fn authenticate(
         }
         None => (form.get("client_id").cloned().unwrap_or_default(), form.get("client_secret").cloned(), false),
     };
+    if let (Some(api), Some(secret)) = (&ctx.api, &secret)
+        && browser_key::from_browser(&ctx.headers)
+    {
+        browser_key::tell(state, api, secret, ctx.ip);
+        return Err(OAuthError { basic: used_basic, ..OAuthError::invalid_client() });
+    }
+    // Whether a secret key is this client's, here.
+    let own = |owner: &SecretKeyOwner| {
+        owner.project_ref == client_id
+            && match &ctx.api {
+                Some(api) => api.owns(owner),
+                None => owner.workspace_id == ctx.tenant.workspace_id,
+            }
+    };
     // A blocked address: only the project's own secret key, found valid in
     // the last hour, goes on (an app's server speaks for many people);
     // anything else is refused here, at no database (auth.md "Limits").
     if state.enduser.limits.token_blocked(ctx.ip) {
         let known = match secret.as_deref() {
-            Some(secret) => crate::enduser::api::known_key(state, ctx.tenant.workspace_id, &client_id, secret).await?,
+            Some(secret) => crate::enduser::api::owner_at_blocked(state, secret).await?.is_some_and(|o| own(&o)),
             None => false,
         };
         if !known {
@@ -349,7 +385,8 @@ async fn authenticate(
         return Err(OAuthError { basic: true, ..OAuthError::invalid_client() });
     }
     let fail = || counted(OAuthError { basic: used_basic, ..OAuthError::invalid_client() });
-    if client_id.is_empty() {
+    // An API host has one client, its project.
+    if client_id.is_empty() || ctx.api.as_ref().is_some_and(|api| api.project.project_ref != client_id) {
         return Err(fail());
     }
     let client = web::client_of(state, ctx, &client_id).await?.ok_or_else(fail)?;
@@ -357,14 +394,23 @@ async fn authenticate(
     if !looks_like_secret_key(&secret) {
         return Err(fail());
     }
-    let owner = crate::enduser::api::key_owner(state, &secret).await?;
-    // The lookup was by hash; the owner must be this client of this workspace.
-    match owner {
-        Some(o) if o.workspace_id == ctx.tenant.workspace_id && o.project_ref == client.row.project_ref => {
-            Ok(Caller { client, confidential: true })
-        }
+    // The lookup is by hash; the owner must be this client.
+    match crate::enduser::api::key_owner(state, &secret).await? {
+        Some(owner) if own(&owner) => Ok(Caller { client, confidential: true }),
         _ => Err(fail()),
     }
+}
+
+/// The answer to a failure: no sooner than [`FAILURE_FLOOR`] after its
+/// request arrived, so that its time tells nothing. A blocked address is told
+/// at once.
+fn refuse(started: Instant, err: OAuthError) -> Response {
+    let blocked = err.status == StatusCode::TOO_MANY_REQUESTS;
+    let mut response = err.into_response();
+    if !blocked {
+        response.extensions_mut().insert(NotBefore(started + FAILURE_FLOOR));
+    }
+    response
 }
 
 // ------------------------------------------------------------------ /token
@@ -385,12 +431,7 @@ pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Resp
     let started = Instant::now();
     match token_inner(&state, &ctx, &body).await {
         Ok(answer) => success(answer),
-        // A blocked address is told at once: it holds nothing in flight.
-        Err(err) if err.status == StatusCode::TOO_MANY_REQUESTS => err.into_response(),
-        Err(err) => {
-            tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
-            err.into_response()
-        }
+        Err(err) => refuse(started, err),
     }
 }
 
@@ -452,7 +493,8 @@ pub(crate) async fn redeem(
         return Err(guess());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let granted = match store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env()).await? {
+    let known = store::redeem_grant(&mut conn, &ctx.bound_hash(code), caller.client.id(), ctx.grant_env()).await?;
+    let granted = match known {
         Ok(granted) => granted,
         Err(ended) => {
             // A code used again: the tokens issued from it are revoked.
@@ -469,7 +511,6 @@ pub(crate) async fn redeem(
     }
     let valid = pkce_ok
         && !granted.expired
-        && granted.client_id == caller.client.id()
         && redirect_uri.is_none_or(|uri| granted.redirect_uri.as_deref() == Some(uri))
         && granted.user.active()
         && !granted.project_banned;
@@ -545,14 +586,14 @@ pub(crate) async fn refresh(
     }
     if !g.user.active() {
         let refused = if g.user.status == "banned" { OAuthError::banned() } else { OAuthError::invalid_grant() };
-        let ended = store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+        let ended = store::revoke_family(&mut conn, g, true).await?;
         drop(conn);
         ended.tell(state, ctx.tenant.workspace_id).await;
         return Err(refused);
     }
     if g.project_banned {
         // Only this project's tokens end; the person stays signed in to others.
-        let ended = store::revoke_family(&mut conn, g.family_id, None).await?;
+        let ended = store::revoke_family(&mut conn, g, false).await?;
         drop(conn);
         ended.tell(state, ctx.tenant.workspace_id).await;
         return Err(OAuthError::banned());
@@ -590,8 +631,8 @@ pub(crate) async fn refresh(
         }
         Some(_) => {
             // Used again after the grace period: treated as theft.
-            tracing::info!(workspace = %ctx.tenant.workspace_id, "refresh token reused; family and session revoked");
-            let ended = store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+            tracing::info!(workspace = %ctx.tenant.workspace_id, env = %g.env, "refresh token reused: its family ends");
+            let ended = store::revoke_family(&mut conn, g, true).await?;
             drop(conn);
             ended.tell(state, ctx.tenant.workspace_id).await;
             Err(OAuthError::invalid_grant())
@@ -623,10 +664,7 @@ pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
             no_store(response.headers_mut());
             response
         }
-        Err(err) => {
-            tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
-            err.into_response()
-        }
+        Err(err) => refuse(started, err),
     }
 }
 
@@ -661,9 +699,9 @@ impl crate::repo::enduser::OfEnvironment for AccessToken {
     }
 }
 
-/// The access token of `Authorization: Bearer …`, when it is signed by the
-/// workspace, of its issuer and not expired; `Ok(None)` otherwise. Whether
-/// its session still lasts is the caller's question.
+/// The access token of `Authorization: Bearer …`, when it is signed with the
+/// keys of this address, of its issuer and not expired; `Ok(None)`
+/// otherwise. Whether its session still lasts is the caller's question.
 pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessToken>, AppError> {
     let Some(Ok(token)) = crate::http::extract::bearer(&ctx.headers) else { return Ok(None) };
     let keys = ctx.keys(state).await?;

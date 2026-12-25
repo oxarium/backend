@@ -365,6 +365,8 @@ pub struct ProjectAuthRow {
     pub workspace_id: Uuid,
     pub project_name: String,
     pub project_ref: String,
+    /// The first label of its API host: the ref, or one moved from Supabase.
+    pub api_label: String,
     pub disabled_methods: Vec<String>,
     pub app_name: Option<String>,
     pub accent: Option<String>,
@@ -388,7 +390,8 @@ pub struct ProjectAuthRow {
 }
 
 const PROJECT_AUTH_SELECT: &str = "SELECT p.id AS project_id, p.workspace_id, p.name AS project_name, \
-    p.ref AS project_ref, COALESCE(a.disabled_methods, '{}') AS disabled_methods, a.app_name, a.accent, a.logo_url, \
+    p.ref AS project_ref, COALESCE(p.api_label, p.ref) AS api_label, \
+    COALESCE(a.disabled_methods, '{}') AS disabled_methods, a.app_name, a.accent, a.logo_url, \
     a.terms_url, a.privacy_url, COALESCE(a.redirect_uris, '{}') AS redirect_uris, \
     COALESCE(a.post_logout_redirect_uris, '{}') AS post_logout_redirect_uris, a.signup, \
     COALESCE(a.confirm_email, true) AS confirm_email, COALESCE(a.anonymous, false) AS anonymous, \
@@ -489,17 +492,23 @@ pub async fn service_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<
     .await
 }
 
-/// Active custom domains of the project: (hostname, environment kind, environment, paths of
-/// the services mounted on the domain's service).
-pub async fn custom_hosts(
-    db: impl PgExecutor<'_>,
-    project_id: Uuid,
-) -> Result<Vec<(String, String, Uuid, Vec<String>)>, sqlx::Error> {
+/// An active custom domain of the project.
+#[derive(Clone, Debug, FromRow)]
+pub struct CustomHostRow {
+    pub hostname: String,
+    pub environment_id: Uuid,
+    pub environment_name: String,
+    pub environment_kind: String,
+    /// Paths of the services mounted on the domain's service.
+    pub mount_paths: Vec<String>,
+}
+
+pub async fn custom_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<CustomHostRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.hostname, e.kind, e.id, \
+        "SELECT d.hostname, e.id AS environment_id, e.name AS environment_name, e.kind AS environment_kind, \
                 ARRAY(SELECT m.config->'mount'->>'path' FROM service_runtimes m \
                        WHERE m.environment_id = d.environment_id AND m.config->'mount'->>'service' = s.name \
-                         AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) \
+                         AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) AS mount_paths \
            FROM domains d JOIN environments e ON e.id = d.environment_id JOIN services s ON s.id = d.service_id \
           WHERE d.project_id = $1 AND d.status = 'active' AND d.redirect_to IS NULL ORDER BY d.hostname LIMIT 500",
     )
@@ -701,18 +710,79 @@ pub async fn delete_retired_signing_keys(db: impl PgExecutor<'_>, before: Offset
 
 // ------------------------------------------------------------------ secret keys
 
-/// Environments of a workspace (or of one project): (environment id, project id, project ref).
-pub async fn environments(
+/// An environment with what its addresses are made of.
+#[derive(Clone, Debug, FromRow)]
+pub struct Addressed {
+    pub environment_id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_ref: String,
+    /// The first label of the project's API host.
+    pub api_label: String,
+    /// A preview's name.
+    pub preview: Option<String>,
+    /// The first label of the workspace's sign-in host.
+    pub slug: String,
+}
+
+macro_rules! addressed {
+    ($rest:literal) => {
+        concat!(
+            "SELECT e.id AS environment_id, p.id AS project_id, w.id AS workspace_id, p.ref AS project_ref, \
+                    COALESCE(p.api_label, p.ref) AS api_label, \
+                    CASE e.kind WHEN 'preview' THEN e.name END AS preview, w.slug \
+               FROM environments e JOIN projects p ON p.id = e.project_id \
+               JOIN workspaces w ON w.id = p.workspace_id ",
+            $rest
+        )
+    };
+}
+
+/// The environments of a workspace, or one of them.
+pub async fn addressed(
     db: impl PgExecutor<'_>,
     workspace_id: Uuid,
-    project_id: Option<Uuid>,
-) -> Result<Vec<(Uuid, Uuid, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT e.id, p.id, p.ref FROM environments e JOIN projects p ON p.id = e.project_id \
-          WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR p.id = $2) ORDER BY e.id",
-    )
-    .bind(workspace_id)
-    .bind(project_id)
+    environment_id: Option<Uuid>,
+) -> Result<Vec<Addressed>, sqlx::Error> {
+    sqlx::query_as(addressed!("WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR e.id = $2) ORDER BY e.id"))
+        .bind(workspace_id)
+        .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+/// Every environment that has the managed variable `key`.
+pub async fn addressed_with(db: impl PgExecutor<'_>, key: &str) -> Result<Vec<Addressed>, sqlx::Error> {
+    sqlx::query_as(addressed!(
+        "WHERE EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
+         ORDER BY e.id"
+    ))
+    .bind(key)
+    .fetch_all(db)
+    .await
+}
+
+/// The next environments after `after` that have the managed variable `key` and none of the name
+/// of one of `others`, at most `limit`. Until the transaction ends none of them goes, and no
+/// workspace of theirs gets another slug.
+pub async fn addressed_without(
+    db: impl PgExecutor<'_>,
+    key: &str,
+    others: &[&str],
+    after: Uuid,
+    limit: i64,
+) -> Result<Vec<Addressed>, sqlx::Error> {
+    sqlx::query_as(addressed!(
+        "WHERE e.id > $3 \
+           AND EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
+           AND (SELECT count(*) FROM variables n WHERE n.environment_id = e.id AND n.key = ANY($2)) \
+               < cardinality($2::text[]) \
+         ORDER BY e.id LIMIT $4 FOR SHARE OF w FOR KEY SHARE OF e"
+    ))
+    .bind(key)
+    .bind(others)
+    .bind(after)
+    .bind(limit)
     .fetch_all(db)
     .await
 }

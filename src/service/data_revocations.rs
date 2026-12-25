@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::domain::EnvironmentKind;
 use crate::enduser::token::TOKEN_TTL_S;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -144,9 +145,6 @@ pub async fn refresh(state: &AppState) {
     }
 }
 
-/// One revocation, with `before` taken once when it was asked for: a retry minutes later must not
-/// refuse the tokens of an account that was opened again and signed in meanwhile. The process'
-/// clock, as the tokens' `iat` is.
 /// After a change of the setting is committed. Switching on: this replica reads the set again first,
 /// so a sign-out here right after the answer writes its entry; only then `data_generation` moves,
 /// which is what makes `oxa-data` serve the project. Other replicas get the setting's NOTIFY with
@@ -165,19 +163,23 @@ pub async fn switched(state: &AppState, turned_on: bool) {
     }
 }
 
+/// One revocation, with `before` taken once when it was asked for: a retry minutes later must not
+/// refuse the tokens of an account that was opened again and signed in meanwhile. The process'
+/// clock, as the tokens' `iat` is.
 enum Entry {
-    Sessions(Scope, Arc<[Uuid]>, OffsetDateTime),
+    Sessions(Scope, Option<EnvironmentKind>, Arc<[Uuid]>, OffsetDateTime),
     Account(Uuid, Uuid, OffsetDateTime),
 }
 
 /// Sessions ended (sign-out, a new password, a reused refresh token, ended on the account page or in
-/// the console): `oxa-data` refuses their tokens issued up to now. Call it after the change is
-/// committed, with the ids the statement returned.
-pub async fn sessions_ended(state: &AppState, scope: Scope, session_ids: &[Uuid]) {
+/// the console): `oxa-data` refuses their tokens issued up to now, with `env` only those of that
+/// kind of environment: a preview ends what was signed in there, and production's tokens may hang
+/// on the same session. Call it after the change is committed, with the ids the statement returned.
+pub async fn sessions_ended(state: &AppState, scope: Scope, env: Option<EnvironmentKind>, session_ids: &[Uuid]) {
     if session_ids.is_empty() || !state.data_on.may_have(scope) {
         return;
     }
-    record(state, Entry::Sessions(scope, session_ids.into(), OffsetDateTime::now_utc())).await;
+    record(state, Entry::Sessions(scope, env, session_ids.into(), OffsetDateTime::now_utc())).await;
 }
 
 /// An account is banned or deleted: every token of it issued up to now is refused. Call it before
@@ -240,7 +242,7 @@ async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
     // is drawn) before the lock is held.
     let gate = format!("gate AS MATERIALIZED (SELECT pg_advisory_xact_lock({SEQ_LOCK}) AS locked)");
     let query = match entry {
-        Entry::Sessions(scope, ids, before) => {
+        Entry::Sessions(scope, env, ids, before) => {
             let (join, by) = match scope {
                 Scope::Project(_) => ("", "d.project_id = $2"),
                 Scope::Workspace(_) => ("JOIN projects p ON p.id = d.project_id", "p.workspace_id = $2"),
@@ -249,8 +251,8 @@ async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
                 Scope::Project(id) | Scope::Workspace(id) => *id,
             };
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "WITH {gate}, written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
-                   SELECT d.project_id, array_agg(u.id ORDER BY u.n), $4 \
+                "WITH {gate}, written AS (INSERT INTO data_revocations (project_id, session_ids, env, before) \
+                   SELECT d.project_id, array_agg(u.id ORDER BY u.n), $6, $4 \
                    FROM gate CROSS JOIN project_data_api d {join} \
                    CROSS JOIN unnest($3::uuid[]) WITH ORDINALITY AS u(id, n) \
                    WHERE {by} AND d.enabled \
@@ -262,6 +264,7 @@ async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
             .bind(ids.to_vec())
             .bind(*before)
             .bind(IDS_PER_ENTRY)
+            .bind(env.map(EnvironmentKind::as_str))
         }
         Entry::Account(project, sub, before) => sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH {gate}, written AS (INSERT INTO data_revocations (project_id, sub, before) \

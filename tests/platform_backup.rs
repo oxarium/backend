@@ -663,26 +663,43 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
     assert_eq!(events, 1);
 }
 
-/// A restore under other names: an app comes back with the address the sign-in pages have now,
+/// A restore under other names: an app comes back with the addresses that its sign-in has now,
 /// its other variables as they were, and nothing asks for a restart on that account.
 #[tokio::test]
 async fn a_restore_under_other_names_gives_apps_the_new_sign_in_address() {
     use oxarium_backend::crypto::Aad;
-    use oxarium_backend::{compute::spec, enduser, repo};
-    const KEY: &str = "OXARIUM_AUTH_ISSUER";
+    use oxarium_backend::{compute::spec, repo};
     let app = TestApp::spawn_with(|env| {
         env.insert("AUTH_DOMAIN".to_owned(), "auth.example.com".to_owned());
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.com".to_owned());
     })
     .await;
     let owner = app.setup_owner().await;
-    let (_, prod) = app.create_project(&owner.auth, owner.workspace_id, "shop").await;
+    let (project, prod) = app.create_project(&owner.auth, owner.workspace_id, "shop").await;
+    let (project_ref, slug): (String, String) = sqlx::query_as(
+        "SELECT p.ref, w.slug FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1",
+    )
+    .bind(project)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    let addresses = |domain: &str| -> BTreeMap<String, String> {
+        [
+            ("OXARIUM_API_URL", format!("https://{project_ref}.apps.{domain}")),
+            ("OXARIUM_AUTH_ISSUER", format!("https://{slug}.auth.{domain}")),
+            ("OXARIUM_SIGN_IN_URL", format!("https://{slug}.auth.{domain}")),
+        ]
+        .map(|(key, value)| (key.to_owned(), value))
+        .into()
+    };
     let keyring = &app.state.keyring;
-    let was = "https://main.auth.203-0-113-5.nip.io";
-    let sealed = keyring.seal(was.as_bytes(), Aad::Variable { environment_id: prod, key: KEY }).unwrap();
-    repo::variables::upsert_managed(&app.owner_db, prod, KEY, &sealed).await.unwrap();
+    let mut taken = addresses("203-0-113-5.nip.io");
+    for (key, value) in &taken {
+        let sealed = keyring.seal(value.as_bytes(), Aad::Variable { environment_id: prod, key }).unwrap();
+        repo::variables::upsert_managed(&app.owner_db, prod, key, &sealed).await.unwrap();
+    }
     let release = Uuid::now_v7();
-    let mut taken: BTreeMap<String, String> =
-        [(KEY, was), ("GREETING", "hello")].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+    taken.insert("GREETING".to_owned(), "hello".to_owned());
     let mut tx = app.owner_db.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.unwrap();
     repo::compute::put_deployment_env(&mut *tx, release, &spec::seal_env(keyring, release, &taken).unwrap())
@@ -704,21 +721,12 @@ async fn a_restore_under_other_names_gives_apps_the_new_sign_in_address() {
     let at = time::OffsetDateTime::from_unix_timestamp(1_798_092_000).unwrap();
     recover::recover(&app.state.config, &app.db, at, None).await.unwrap();
 
-    let slug: String = sqlx::query_scalar("SELECT slug FROM workspaces WHERE id = $1")
-        .bind(owner.workspace_id)
-        .fetch_one(&app.owner_db)
-        .await
-        .unwrap();
-    let now = enduser::issuer(&app.state.config, &slug).unwrap();
-    assert_eq!(now, format!("https://{slug}.auth.example.com"));
+    let now = addresses("example.com");
     let stored = repo::compute::sealed_managed_variables(&app.owner_db, prod).await.unwrap();
-    assert_eq!(
-        spec::open_variables(&app.state, prod, stored).unwrap(),
-        BTreeMap::from([(KEY.to_owned(), now.clone())])
-    );
+    assert_eq!(spec::open_variables(&app.state, prod, stored).unwrap(), now);
     let (_, key_id, blob) = repo::compute::running_envs(&app.owner_db, prod).await.unwrap().remove(0);
     let plain = keyring.open(&key_id, &blob, Aad::DeploymentEnv { deployment_id: release }).unwrap();
-    taken.insert(KEY.to_owned(), now);
+    taken.extend(now);
     assert_eq!(serde_json::from_slice::<BTreeMap<String, String>>(&plain).unwrap(), taken);
     let behind: bool = sqlx::query_scalar(
         "SELECT v.variables > r.variables_version FROM service_runtimes r JOIN environment_versions v USING (environment_id)",
