@@ -25,9 +25,66 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::Instant;
 
-/// The service's allocator (`main.rs`): what it keeps for itself counts too.
+/// Counts what is alive, by the size asked for.
+struct Counting;
+static MI: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+static BY: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+static BY_PEAK: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+
+fn class(n: usize) -> usize {
+    (usize::BITS - n.max(1).leading_zeros()) as usize
+}
+fn add(n: usize) {
+    let live = LIVE.fetch_add(n, Ordering::Relaxed) + n;
+    BY[class(n)].fetch_add(n, Ordering::Relaxed);
+    let old = PEAK.fetch_max(live, Ordering::Relaxed);
+    // The peak's shape, once per 256 KiB more.
+    if live > old && (live >> 18) > (old >> 18) {
+        for (a, b) in BY.iter().zip(&BY_PEAK) {
+            b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+}
+fn sub(n: usize) {
+    LIVE.fetch_sub(n, Ordering::Relaxed);
+    BY[class(n)].fetch_sub(n, Ordering::Relaxed);
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        add(l.size());
+        unsafe { MI.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        add(l.size());
+        unsafe { MI.alloc_zeroed(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        sub(l.size());
+        unsafe { MI.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        add(n);
+        sub(l.size());
+        unsafe { MI.realloc(p, l, n) }
+    }
+}
+
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: Counting = Counting;
+
+fn shape(by: &[AtomicUsize]) -> String {
+    let mut out = String::new();
+    for (i, b) in by.iter().enumerate() {
+        let kib = b.load(Ordering::Relaxed) >> 10;
+        if kib >= 64 {
+            out.push_str(&format!(" <{}:{kib}K", 1u64 << i));
+        }
+    }
+    out
+}
 
 const LIMIT_MIB: u64 = 48;
 /// With two projects attacked at once: what the service's container has.
@@ -69,6 +126,11 @@ impl Target {
     fn bytes_free(&mut self) -> usize {
         writeln!(self.process.stdin.as_mut().unwrap(), "free").unwrap();
         next_line(&mut self.says).parse().unwrap()
+    }
+
+    fn stats(&mut self) -> (String, String) {
+        writeln!(self.process.stdin.as_mut().unwrap(), "stats").unwrap();
+        (next_line(&mut self.says), next_line(&mut self.says))
     }
 
     fn mib(&self, field: &str) -> u64 {
@@ -121,7 +183,14 @@ async fn attacked(pg: &str) {
     println!("{SAYS}{} {}", listener.local_addr().unwrap(), signer.token("a", &objects));
     tokio::spawn(oxa_data::listener::serve(listener, service.clone(), std::future::pending()));
     let asked = move || {
-        for _ in std::io::stdin().lines() {
+        for line in std::io::stdin().lines() {
+            if line.unwrap() == "stats" {
+                let (live, peak) = (LIVE.load(Ordering::Relaxed), PEAK.load(Ordering::Relaxed));
+                println!("{SAYS}live {} KiB{}", live >> 10, shape(&BY));
+                println!("{SAYS}peak {} KiB{}", peak >> 10, shape(&BY_PEAK));
+                PEAK.store(live, Ordering::Relaxed);
+                continue;
+            }
             println!("{SAYS}{}", service.bytes_free());
         }
     };
@@ -382,6 +451,7 @@ impl Range {
         T: Send + 'static,
     {
         self.target.new_peak();
+        self.target.stats();
         let ticks = self.target.ticks();
         let stop = Arc::new(AtomicBool::new(false));
         let b = b_too.then(|| keep_asking_b(self.addr, stop.clone()));
@@ -406,6 +476,8 @@ impl Range {
         self.whole_again(what).await;
         let rss = self.target.mib("VmRSS:");
         eprintln!("{what}: VmHWM {peak} MiB, VmRSS {rss} MiB afterwards, {} ms of the processor", ticks * 10);
+        let (live, top) = self.target.stats();
+        eprintln!("{what}: DIAG {top}\n{what}: DIAG afterwards {live}");
         self.expect(peak < limit, format!("{what}: a peak of {peak} MiB"));
         if let Some(asked) = asked {
             let slowest = asked.iter().map(|a| a.1).max().unwrap_or_default();

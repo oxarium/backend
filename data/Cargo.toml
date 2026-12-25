@@ -47,7 +47,7 @@ lto = "fat"
 codegen-units = 1
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "allow"
 
 [lints.clippy]
 unwrap_used = "deny"
