@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use http::header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use serde::Serialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
@@ -27,8 +28,9 @@ use uuid::Uuid;
 use crate::crypto::{Aad, looks_like_secret_key, sha256};
 use crate::enduser::flow::{is_token, new_token};
 use crate::enduser::keys::{KeySet, claims_valid};
+use crate::enduser::profile::{Fields, Metadata, Method};
 use crate::enduser::runtime::NotBefore;
-use crate::enduser::store::{self, Granted, NewRefresh, User};
+use crate::enduser::store::{self, Granted, NewRefresh, Redeemed};
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{browser_key, connect};
 use crate::error::AppError;
@@ -188,6 +190,90 @@ pub async fn discovery(ctx: Ctx) -> Response {
 /// `aud` of the access tokens of a project's API host (GoTrue's).
 pub const API_AUDIENCE: &str = "authenticated";
 
+/// Whether `scope` names `one`.
+fn has(scope: &str, one: &str) -> bool {
+    scope.split(' ').any(|s| s == one)
+}
+
+/// The claims of an access token. Policies and backends written for GoTrue
+/// read those from `role` on: the level, the methods with their times, the
+/// address and number, and both metadata objects of the account.
+#[derive(Serialize)]
+struct AccessClaims<'a> {
+    iss: &'a str,
+    sub: Uuid,
+    aud: &'a str,
+    client_id: &'a str,
+    sid: Uuid,
+    scope: &'a str,
+    env: &'a str,
+    iat: i64,
+    exp: i64,
+    jti: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attrs: Option<&'a Metadata>,
+    role: &'static str,
+    aal: &'a str,
+    amr: Vec<Method<'a>>,
+    session_id: Uuid,
+    email: &'a str,
+    phone: &'a str,
+    is_anonymous: bool,
+    app_metadata: Fields<'a>,
+    user_metadata: Fields<'a>,
+}
+
+/// The claims of an ID token (OpenID Connect Core 1.0, section 2).
+#[derive(Serialize)]
+struct IdClaims<'a> {
+    iss: &'a str,
+    sub: Uuid,
+    aud: &'a str,
+    iat: i64,
+    exp: i64,
+    auth_time: i64,
+    amr: Vec<&'a str>,
+    sid: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<&'a str>,
+    #[serde(flatten)]
+    person: PersonClaims<'a>,
+}
+
+/// The standard claims about the person that a scope releases (section
+/// 5.4): `email` the address, `profile` the name and the picture, `null`
+/// when there is none.
+#[derive(Serialize)]
+struct PersonClaims<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture: Option<Option<&'a str>>,
+}
+
+impl<'a> PersonClaims<'a> {
+    fn new(
+        scope: &str,
+        (email, verified): (&'a str, bool),
+        name: &'a Option<String>,
+        picture: &'a Option<String>,
+    ) -> Self {
+        let (with_email, with_profile) = (has(scope, "email"), has(scope, "profile"));
+        Self {
+            email: with_email.then_some(email),
+            email_verified: with_email.then_some(verified),
+            name: with_profile.then_some(name.as_deref()),
+            picture: with_profile.then_some(picture.as_deref()),
+        }
+    }
+}
+
 /// The tokens of one answer.
 pub(crate) fn mint(
     keys: &KeySet,
@@ -196,58 +282,65 @@ pub(crate) fn mint(
     nonce: Option<&str>,
     refresh_token: Option<&str>,
 ) -> Result<Value, AppError> {
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    let has = |scope: &str| g.scope.split(' ').any(|s| s == scope);
-    // The account's id: one person has a different one in each project.
-    let sub = g.account.as_ref().and_then(|a| a.id).unwrap_or(g.user.id);
-    let issuer = ctx.issuer();
-    // On the project's API host GoTrue's audience, the same for everyone;
-    // `client_id` still names the project.
-    let audience = if ctx.api.is_some() { API_AUDIENCE } else { g.client_id.as_str() };
-    let mut access = json!({
-        "iss": issuer, "sub": sub, "aud": audience, "client_id": g.client_id,
-        "sid": g.session_id, "scope": g.scope, "env": g.env,
-        "iat": now, "exp": now + TOKEN_TTL_S, "jti": Uuid::now_v7(),
-    });
-    if has("attributes") {
-        access["attrs"] = g.attrs.clone();
-    }
-    account_claims(&mut access, g);
-    let mut access_token = keys.signer.sign(&access)?;
-    if access_token.len() > TOKEN_MAX_BYTES {
+    let iat = OffsetDateTime::now_utc().unix_timestamp();
+    let exp = iat + TOKEN_TTL_S;
+    let (account, scope) = (&g.profile, g.scope.as_str());
+    let email = account.email();
+    let mut access = AccessClaims {
+        iss: ctx.issuer(),
+        sub: account.id,
+        // On the project's API host GoTrue's audience, the same for everyone;
+        // `client_id` still names the project.
+        aud: if ctx.api.is_some() { API_AUDIENCE } else { &g.client_id },
+        client_id: &g.client_id,
+        sid: g.session_id,
+        scope,
+        env: &g.env,
+        iat,
+        exp,
+        jti: Uuid::now_v7(),
+        attrs: has(scope, "attributes").then_some(&g.attrs.0),
+        role: "authenticated",
+        aal: &g.way.aal,
+        amr: g.way.methods(),
+        session_id: g.session_id,
+        // The address and number only with the `email` scope (an OIDC client
+        // may not have asked for it; a GoTrue client always has it).
+        email: if has(scope, "email") { email } else { "" },
+        phone: if has(scope, "email") { account.phone() } else { "" },
+        is_anonymous: account.is_anonymous,
+        app_metadata: account.app_metadata(Some(&g.way)),
+        user_metadata: account.user_metadata(),
+    };
+    let mut claims = serde_json::to_vec(&access).map_err(AppError::internal)?;
+    if keys.signer.token_len(claims.len()) > TOKEN_MAX_BYTES {
         // Only user_metadata may go (the user writes it; no basis for
         // access). app_metadata is never cut: a missing key would read
         // as "allowed".
-        access["user_metadata"] = json!({});
-        access_token = keys.signer.sign(&access)?;
+        access.user_metadata = Fields::new();
+        claims = serde_json::to_vec(&access).map_err(AppError::internal)?;
     }
-    let mut id = json!({
-        "iss": issuer, "sub": sub, "aud": g.client_id, "iat": now, "exp": now + TOKEN_TTL_S,
-        "auth_time": g.auth_time.unix_timestamp(), "amr": g.amr, "sid": g.session_id,
-    });
-    if let Some(nonce) = nonce {
-        id["nonce"] = json!(nonce);
-    }
-    if ctx.api.is_none() {
+    let id = IdClaims {
+        iss: ctx.issuer(),
+        sub: account.id,
+        aud: &g.client_id,
+        iat,
+        exp,
+        auth_time: g.way.auth_time.unix_timestamp(),
+        amr: g.way.amr().collect(),
+        sid: g.session_id,
+        nonce,
         // The workspace's issuer and key are the same for a preview.
-        id["env"] = json!(g.env);
-    }
-    claims(&mut id, &g.user, &g.scope);
-    if has("email") {
+        env: ctx.api.is_none().then_some(&g.env),
         // The account's address and its confirmation, as in the access token.
-        if let Some(account) = &g.account {
-            if let Some(email) = &account.email {
-                id["email"] = json!(email);
-            }
-            id["email_verified"] = json!(account.email_confirmed_at.is_some());
-        }
-    }
+        person: PersonClaims::new(scope, (email, account.confirmed()), &account.name, &account.picture),
+    };
     let mut answer = json!({
-        "access_token": access_token,
+        "access_token": keys.signer.sign_json(&claims)?,
         "token_type": "Bearer",
         "expires_in": TOKEN_TTL_S,
         "id_token": keys.signer.sign(&id)?,
-        "scope": g.scope,
+        "scope": scope,
     });
     if let Some(refresh) = refresh_token {
         answer["refresh_token"] = json!(refresh);
@@ -269,44 +362,6 @@ pub const USER_METADATA_MAX_BYTES: usize = 16 * 1024;
 /// sign-in, `updateUser`.
 pub fn user_metadata_fits(metadata: &Value) -> bool {
     metadata.to_string().len() <= USER_METADATA_MAX_BYTES
-}
-
-/// The claims policies and backends written for GoTrue read: `role`,
-/// `aal`, `amr` with times, `session_id`, `email` and `phone` (`""` when
-/// none, or without the `email` scope), `is_anonymous` and both metadata
-/// objects of the account.
-fn account_claims(into: &mut Value, g: &Granted) {
-    let account = g.account.as_ref();
-    let object = |v: Option<&Value>| match v {
-        Some(v @ Value::Object(_)) => v.clone(),
-        _ => json!({}),
-    };
-    into["role"] = json!("authenticated");
-    into["aal"] = json!(g.aal.as_deref().unwrap_or("aal1"));
-    into["amr"] = if g.methods.is_array() { g.methods.clone() } else { json!([]) };
-    into["session_id"] = json!(g.session_id);
-    // The address and number only with the `email` scope (an OIDC client may
-    // not have asked for it; a GoTrue client always has it).
-    let email_scope = g.scope.split(' ').any(|s| s == "email");
-    let email = account.and_then(|a| a.email.as_deref()).unwrap_or(g.user.email.as_str());
-    into["email"] = json!(if email_scope { email } else { "" });
-    into["phone"] = json!(account.and_then(|a| a.phone.as_deref()).filter(|_| email_scope).unwrap_or(""));
-    into["is_anonymous"] = json!(account.is_some_and(|a| a.is_anonymous));
-    into["app_metadata"] = object(account.map(|a| &a.app_metadata));
-    into["user_metadata"] = object(account.map(|a| &a.user_metadata));
-}
-
-/// The standard claims a scope releases.
-fn claims(into: &mut Value, user: &User, scope: &str) {
-    let has = |s: &str| scope.split(' ').any(|x| x == s);
-    if has("email") {
-        into["email"] = json!(user.email);
-        into["email_verified"] = json!(user.email_verified);
-    }
-    if has("profile") {
-        into["name"] = json!(user.name);
-        into["picture"] = json!(user.picture);
-    }
 }
 
 // ------------------------------------------------------------------ client authentication
@@ -442,7 +497,7 @@ async fn token_inner(state: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, 
         Some("authorization_code") => authorization_code(state, ctx, &caller, &form).await,
         Some("refresh_token") => {
             let token = form.get("refresh_token").map(String::as_str).unwrap_or("");
-            refresh(state, ctx, &caller, token, false).await.map(|(answer, _)| answer)
+            refresh(state, ctx, &caller, token).await.map(|(answer, _)| answer)
         }
         _ => Err(OAuthError::new(
             StatusCode::BAD_REQUEST,
@@ -471,8 +526,7 @@ async fn authorization_code(
     redeem(state, ctx, caller, code, Some(redirect_uri), verifier).await.map(|(answer, _)| answer)
 }
 
-/// Uses an authorization code up and answers with its tokens and the grant
-/// (with GoTrue's user object in `profile`).
+/// Uses an authorization code up and answers with its tokens and the grant.
 /// The PKCE verifier must match; so must the redirect URI, unless `None`
 /// (the `supabase-js` adapter's codes, whose redirect is not sent back).
 pub(crate) async fn redeem(
@@ -482,7 +536,7 @@ pub(crate) async fn redeem(
     code: &str,
     redirect_uri: Option<&str>,
     verifier: &str,
-) -> Result<(Value, Granted), OAuthError> {
+) -> Result<(Value, Box<Redeemed>), OAuthError> {
     // An unknown code and a wrong verifier are guesses: counted against the
     // address.
     let guess = || {
@@ -494,8 +548,8 @@ pub(crate) async fn redeem(
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let known = store::redeem_grant(&mut conn, &ctx.bound_hash(code), caller.client.id(), ctx.grant_env()).await?;
-    let granted = match known {
-        Ok(granted) => granted,
+    let redeemed = match known {
+        Ok(redeemed) => redeemed,
         Err(ended) => {
             // A code used again: the tokens issued from it are revoked.
             drop(conn);
@@ -504,34 +558,33 @@ pub(crate) async fn redeem(
         }
     };
     let challenge = BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
-    let pkce_ok =
-        granted.code_challenge.as_deref().is_some_and(|c| bool::from(c.as_bytes().ct_eq(challenge.as_bytes())));
-    if !pkce_ok {
+    if !bool::from(redeemed.code_challenge.as_bytes().ct_eq(challenge.as_bytes())) {
         return Err(guess());
     }
-    let valid = pkce_ok
-        && !granted.expired
-        && redirect_uri.is_none_or(|uri| granted.redirect_uri.as_deref() == Some(uri))
-        && granted.user.active()
+    let granted = &redeemed.granted;
+    let valid = !granted.expired
+        && redirect_uri.is_none_or(|uri| redeemed.redirect_uri == uri)
+        && granted.profile.active()
         && !granted.project_banned;
     if !valid {
         return Err(OAuthError::invalid_grant());
     }
-    let answer = issue(state, ctx, &mut conn, &granted, caller.confidential).await?;
-    Ok((answer, granted))
+    let answer = issue(state, ctx, &mut conn, &redeemed, caller.confidential).await?;
+    Ok((answer, redeemed))
 }
 
 /// The tokens of a redeemed grant: a new refresh token family when
 /// `offline_access` was granted, and the signed tokens.
-pub(crate) async fn issue(
+async fn issue(
     state: &AppState,
     ctx: &Ctx,
     conn: &mut crate::wsdb::Conn,
-    granted: &Granted,
+    redeemed: &Redeemed,
     confidential: bool,
 ) -> Result<Value, OAuthError> {
     let keys = ctx.keys(state).await?;
-    let refresh = if granted.scope.split(' ').any(|s| s == "offline_access") {
+    let granted = &redeemed.granted;
+    let refresh = if has(&granted.scope, "offline_access") {
         let token = new_token()?;
         store::create_refresh(
             conn,
@@ -539,7 +592,7 @@ pub(crate) async fn issue(
                 id: Uuid::now_v7(),
                 family_id: granted.family_id,
                 token_hash: &ctx.bound_hash(&token),
-                user_id: granted.user.id,
+                user_id: granted.profile.holder,
                 session_id: granted.session_id,
                 client_id: &granted.client_id,
                 project_id: granted.project_id,
@@ -553,30 +606,27 @@ pub(crate) async fn issue(
     } else {
         None
     };
-    Ok(mint(&keys, ctx, granted, granted.nonce.as_deref(), refresh.as_deref())?)
+    Ok(mint(&keys, ctx, granted, redeemed.nonce.as_deref(), refresh.as_deref())?)
 }
 
-/// The refresh grant: the new tokens and, with `profile`, GoTrue's user
-/// object. Two round trips and one commit (auth.md "Cost per operation"):
-/// the token is locked and read, then the rotation is written.
+/// The refresh grant: the new tokens, and what they were made from. Two
+/// round trips and one commit (auth.md "Cost per operation"): the token is
+/// locked and read, then the rotation is written.
 pub(crate) async fn refresh(
     state: &AppState,
     ctx: &Ctx,
     caller: &Caller,
     token: &str,
-    profile: bool,
-) -> Result<(Value, Option<Value>), OAuthError> {
+) -> Result<(Value, Granted), OAuthError> {
     if !is_token(token) {
         return Err(OAuthError::invalid_grant());
     }
     let keys = ctx.keys(state).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(mut presented) = store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env(), profile).await?
-    else {
+    let Some(presented) = store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env()).await? else {
         conn.rollback().await?;
         return Err(OAuthError::invalid_grant());
     };
-    let user = presented.granted.profile.take();
     let g = &presented.granted;
     // Another client's token, or a confidential client's token without its
     // key: nothing is revealed and nothing changes.
@@ -584,8 +634,8 @@ pub(crate) async fn refresh(
         conn.rollback().await?;
         return Err(OAuthError::invalid_grant());
     }
-    if !g.user.active() {
-        let refused = if g.user.status == "banned" { OAuthError::banned() } else { OAuthError::invalid_grant() };
+    if !g.profile.active() {
+        let refused = if g.profile.status == "banned" { OAuthError::banned() } else { OAuthError::invalid_grant() };
         let ended = store::revoke_family(&mut conn, g, true).await?;
         drop(conn);
         ended.tell(state, ctx.tenant.workspace_id).await;
@@ -606,7 +656,7 @@ pub(crate) async fn refresh(
                 id: Uuid::now_v7(),
                 family_id: g.family_id,
                 token_hash: &ctx.bound_hash(&new_token),
-                user_id: g.user.id,
+                user_id: g.profile.holder,
                 session_id: g.session_id,
                 client_id: &g.client_id,
                 project_id: g.project_id,
@@ -618,7 +668,7 @@ pub(crate) async fn refresh(
             let answer = mint(&keys, ctx, g, None, Some(&new_token))?;
             let sealed = state.keyring.seal(answer.to_string().as_bytes(), aad(presented.id))?;
             store::rotate(&mut conn, presented.id, &new, &sealed.key_id, &sealed.blob).await?;
-            Ok((answer, user))
+            Ok((answer, presented.granted))
         }
         Some(age) if age <= REFRESH_GRACE_S => {
             conn.rollback().await?;
@@ -627,7 +677,7 @@ pub(crate) async fn refresh(
             };
             let blob = BASE64.decode(reply.replace(['\n', '\r'], "").as_bytes()).map_err(AppError::internal)?;
             let opened = state.keyring.open(key_id, &blob, aad(presented.id))?;
-            Ok((serde_json::from_slice(&opened).map_err(AppError::internal)?, user))
+            Ok((serde_json::from_slice(&opened).map_err(AppError::internal)?, presented.granted))
         }
         Some(_) => {
             // Used again after the grace period: treated as theft.
@@ -744,19 +794,21 @@ pub async fn userinfo(State(state): State<AppState>, ctx: Ctx) -> Response {
     };
     match user.await {
         Ok(Some(user)) => {
-            let mut answer = json!({ "sub": user.id });
-            claims_into(&mut answer, &user, &token.scope);
-            let mut response = (StatusCode::OK, Json(answer)).into_response();
+            #[derive(Serialize)]
+            struct UserInfo<'a> {
+                sub: Uuid,
+                #[serde(flatten)]
+                person: PersonClaims<'a>,
+            }
+            let address = (user.email.as_str(), user.email_verified);
+            let person = PersonClaims::new(&token.scope, address, &user.name, &user.picture);
+            let mut response = (StatusCode::OK, Json(UserInfo { sub: user.id, person })).into_response();
             no_store(response.headers_mut());
             response
         }
         Ok(None) => unauthorized(),
         Err(err) => OAuthError::from(err).into_response(),
     }
-}
-
-fn claims_into(into: &mut Value, user: &User, scope: &str) {
-    claims(into, user, scope);
 }
 
 #[cfg(test)]

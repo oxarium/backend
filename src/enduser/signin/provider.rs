@@ -32,7 +32,7 @@ use crate::enduser::gotrue::oauth::{self, AppFlow, Failed, LinkOf};
 use crate::enduser::gotrue::{AppEnd, app_end};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::{self, Callback, Configured, Pending, Person, ProviderTokens, STATE_TTL_S};
-use crate::enduser::store::{self, USER_JSON, User};
+use crate::enduser::store::{self, USER_JSON, User, Way};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, mail};
 use crate::error::{AppError, AppResult};
@@ -295,7 +295,7 @@ async fn finish(
     // for it, or the person's address is unproven, a code proves it first.
     match known(&mut conn, &ctx.macs, &person, Place::Pages { signup_open: c.signup_open(ctx) }).await {
         Ok(Known::Linked(user)) | Ok(Known::Created(user)) if user.active() && user.email_verified => {
-            signed_in(state, ctx, &mut conn, c, &user, "fed").await
+            signed_in(state, ctx, &mut conn, c, &user, Way::fed(&pending.key)).await
         }
         Ok(Known::Linked(user)) if user.active() && person.email.is_some() => {
             link_page(ctx, c, pre, &person, &name, &mut conn, None, StatusCode::OK).await
@@ -654,8 +654,8 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         _ => return end(Failed::Unavailable),
     };
     let back_to = app.redirect();
-    let finish =
-        AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: None, amr: "oauth", provider_tokens: None };
+    let way = Way::oauth(&app.key);
+    let finish = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: None, way, provider_tokens: None };
     match app_end(&state, &app_ctx, &mut conn, &client, &user, &finish, None).await {
         Ok(location) => web::to_app(&ctx, c.lang, &location, &[]),
         Err(_) => end(Failed::Unavailable),
@@ -687,7 +687,7 @@ async fn app_finish(
         redirect: &app.redirect,
         back_to: &back_to,
         challenge: app.challenge.as_deref(),
-        amr: "oauth",
+        way: Way::oauth(&app.key),
         provider_tokens: tokens,
     };
     match app_end(state, app_ctx, conn, client, user, &end, None).await {
@@ -1106,7 +1106,7 @@ fn link_flow(p: &Person) -> String {
 
 async fn linked(state: &AppState, ctx: &Ctx, c: &Context, conn: &mut Conn, p: &Person, amr: &str) -> Response {
     match link(conn, p).await {
-        Ok(Some(user)) if user.active() => signed_in(state, ctx, conn, c, &user, amr).await,
+        Ok(Some(user)) if user.active() => signed_in(state, ctx, conn, c, &user, amr.into()).await,
         Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => failure_page(ctx, c.lang, err),
     }

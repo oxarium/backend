@@ -7,7 +7,7 @@
 //! `Authorization`. A browser's call is refused before anything is read,
 //! and the routes send no CORS headers.
 //!
-//! The user is the one of `getUser` ([`store::gotrue_user_json`]): it tells
+//! The user is the one of `getUser` ([`crate::enduser::profile`]): it tells
 //! nothing of the account's person, who they are or that the workspace
 //! banned them (rule 6).
 
@@ -22,18 +22,20 @@ use axum::routing::{MethodRouter, any, get};
 use axum::{Extension, Router};
 use http::header::AUTHORIZATION;
 use http::{HeaderValue, Method, StatusCode};
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{BODY_MAX, Error};
 use crate::crypto::looks_like_secret_key;
+use crate::enduser::profile::{Profile, User};
 use crate::enduser::users::{ACCOUNT_ID, consented};
 use crate::enduser::web::{Ctx, pairs};
-use crate::enduser::{browser_key, connect, store, token};
+use crate::enduser::{browser_key, connect, token};
 use crate::params;
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
-use crate::wsdb::statement;
+use crate::wsdb::{DbError, DbResult, epoch, first, statement};
 
 pub mod audit;
 pub(crate) mod write;
@@ -166,33 +168,40 @@ async fn admit(state: &AppState, ctx: &Ctx) -> Result<AdminKey, Error> {
     Err(invalid_api_key())
 }
 
-/// A session alias for the user object, which names the way in of a
-/// session: an admin call has none.
-const NO_SESSION: &str =
-    "LEFT JOIN (SELECT NULL::uuid AS id, NULL::text[] AS amr, NULL::timestamptz AS auth_time) s ON true";
-
-/// What an admin answer adds to `getUser`'s user, when set: the project's
-/// ban (never the person's), our last invite and a soft delete.
-const ADMIN_FIELDS: &str = "jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until, \
-                                                               'invited_at', c.invited_at, \
-                                                               'deleted_at', c.deleted_at))";
-
-/// The user object of an admin answer: `getUser`'s with [`ADMIN_FIELDS`].
-fn admin_user_json() -> String {
-    format!("({} || {ADMIN_FIELDS})", store::gotrue_user_json("$1::uuid", "false"))
+crate::columns! {
+    /// The account `c` of `u` in the project `$1`, as the admin calls answer it.
+    pub(crate) struct Account() {
+        profile: Profile = Profile::select("$1::uuid", "false"),
+        banned_until: Option<OffsetDateTime> = epoch("c.banned_until"),
+        deleted_at: Option<OffsetDateTime> = epoch("c.deleted_at"),
+    }
 }
 
-/// [`admin_user_json`] of a `listUsers` page: `identities` is `null`, as
-/// GoTrue's.
-fn listed_user_json() -> String {
-    format!("({} || {ADMIN_FIELDS})", store::gotrue_listed_user_json("$1::uuid", "false"))
+impl Account {
+    /// `getUser`'s user, as no session sees it, with what only an admin reads.
+    fn user(&self) -> User<'_> {
+        self.for_an_admin(self.profile.user(None))
+    }
+
+    /// [`Account::user`] as `listUsers` has it.
+    fn listed(&self) -> User<'_> {
+        self.for_an_admin(self.profile.listed(None))
+    }
+
+    /// Adds the project's ban (never the person's), our last invite and a soft delete.
+    fn for_an_admin<'a>(&self, mut user: User<'a>) -> User<'a> {
+        user.invited_at = self.profile.invited_at;
+        user.banned_until = self.banned_until;
+        user.deleted_at = self.deleted_at;
+        user
+    }
 }
 
 static USER_BY_ID: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {user} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
+        "SELECT {account} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {consented}",
-        user = admin_user_json(),
+        account = Account::select(),
         consented = consented("c"),
     )
 });
@@ -215,13 +224,13 @@ async fn get_user_by_id(
         let id = Uuid::try_parse(&id)
             .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let found: Option<Box<serde_json::value::RawValue>> = conn.query_opt(&USER_BY_ID, params![project, id]).await?;
+        let found: Option<Account> = conn.row(&USER_BY_ID, params![project, id]).await?;
         let found = found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))?;
         audit::read(&state, &key, 1);
         Ok::<_, Error>(found)
     };
     match result.await {
-        Ok(user) => super::answer_raw(StatusCode::OK, user),
+        Ok(account) => super::answer(StatusCode::OK, &account.user()),
         Err(err) => err.into_response(),
     }
 }
@@ -250,34 +259,48 @@ fn contains(text: &str) -> String {
     out
 }
 
-fn list_sql(descending: bool) -> String {
-    let dir = if descending { "DESC" } else { "ASC" };
-    let matching = format!(
-        "c.project_id = $1 AND {consented} \
-         AND ($2::text IS NULL OR coalesce(c.email, u.email) ILIKE $2 ESCAPE '\\' \
-              OR c.user_metadata ->> 'full_name' ILIKE $2 ESCAPE '\\')",
-        consented = consented("c"),
-    );
-    // The answer is built here as text, with its size beside it: past
-    // PAGE_MAX nothing of it leaves the database.
+/// The accounts that a list counts and shows: those of the project `$1`, with `$2` only where the address or the name
+/// is like it.
+static LISTED: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH page AS (SELECT {user} AS x, c.granted_at AS at, {ACCOUNT_ID} AS id \
-                         FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
-                        WHERE {matching} \
-                        ORDER BY c.granted_at {dir}, {ACCOUNT_ID} {dir} \
-                        LIMIT $3 OFFSET $4), \
-              body AS (SELECT jsonb_build_object('users', coalesce(jsonb_agg(x ORDER BY at {dir}, id {dir}), \
-                                                                   '[]'::jsonb), \
-                                                 'aud', 'authenticated')::text AS t FROM page) \
-         SELECT (SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id WHERE {matching}), \
-                octet_length(t), CASE WHEN octet_length(t) <= {PAGE_MAX} THEN t END \
-           FROM body",
-        user = listed_user_json(),
+        "FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {consented} \
+            AND ($2::text IS NULL OR coalesce(c.email, u.email) ILIKE $2 ESCAPE '\\' \
+                 OR c.user_metadata ->> 'full_name' ILIKE $2 ESCAPE '\\')",
+        consented = consented("c"),
+    )
+});
+
+static LIST_COUNT: LazyLock<String> = LazyLock::new(|| format!("SELECT count(*) {}", *LISTED));
+
+/// `$3` accounts after the first `$4`.
+fn list_sql(dir: &str) -> String {
+    format!(
+        "SELECT {account} {listed} ORDER BY c.granted_at {dir}, {ACCOUNT_ID} {dir} LIMIT $3 OFFSET $4",
+        account = Account::select(),
+        listed = *LISTED,
     )
 }
 
-static LIST_DESC: LazyLock<String> = LazyLock::new(|| list_sql(true));
-static LIST_ASC: LazyLock<String> = LazyLock::new(|| list_sql(false));
+static LIST_DESC: LazyLock<String> = LazyLock::new(|| list_sql("DESC"));
+static LIST_ASC: LazyLock<String> = LazyLock::new(|| list_sql("ASC"));
+
+const PAGE_OPENS: &[u8] = br#"{"users":["#;
+const PAGE_ENDS: &[u8] = br#"],"aud":"authenticated"}"#;
+
+/// Writes one more account into the text of a page. One that is longer than [`PAGE_MAX`] is given up (`None`), and
+/// what follows is not kept.
+fn add_to_page(page: &mut Option<Vec<u8>>, account: &Account) -> DbResult<()> {
+    let Some(text) = page else { return Ok(()) };
+    if text.len() > PAGE_OPENS.len() {
+        text.push(b',');
+    }
+    serde_json::to_writer(&mut *text, &account.listed()).map_err(|err| DbError::Decode(err.to_string()))?;
+    if text.len() + PAGE_ENDS.len() > PAGE_MAX {
+        *page = None;
+    }
+    Ok(())
+}
 
 /// How long an answer of `listUsers` may wait to be read.
 const PAGE_UNREAD: Duration = Duration::from_secs(30);
@@ -289,7 +312,7 @@ type Places = (tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePer
 /// What is left of a page, and the list's places, until its last byte is
 /// taken or [`PAGE_UNREAD`] has passed.
 struct Left {
-    text: String,
+    text: Vec<u8>,
     at: usize,
     places: Option<Places>,
     expired: bool,
@@ -303,7 +326,7 @@ struct Left {
 struct Page(Arc<Mutex<Left>>);
 
 impl Page {
-    fn new(text: String, places: Places) -> Self {
+    fn new(text: Vec<u8>, places: Places) -> Self {
         let left = Arc::new(Mutex::new(Left { text, at: 0, places: Some(places), expired: false }));
         let timer = Arc::downgrade(&left);
         tokio::spawn(async move {
@@ -312,7 +335,7 @@ impl Page {
             if let Ok(mut left) = left.lock()
                 && left.places.is_some()
             {
-                *left = Left { text: String::new(), at: 0, places: None, expired: true };
+                *left = Left { text: Vec::new(), at: 0, places: None, expired: true };
             }
         });
         Self(left)
@@ -334,10 +357,10 @@ impl hyper::body::Body for Page {
             return std::task::Poll::Ready(Some(Err(axum::Error::new("the page was not read in time"))));
         }
         let end = left.text.len().min(left.at + PAGE_CHUNK);
-        let chunk = bytes::Bytes::copy_from_slice(&left.text.as_bytes()[left.at..end]);
+        let chunk = bytes::Bytes::copy_from_slice(&left.text[left.at..end]);
         left.at = end;
         if left.at >= left.text.len() {
-            left.text = String::new();
+            left.text = Vec::new();
             left.at = 0;
             left.places = None;
         }
@@ -361,10 +384,10 @@ impl hyper::body::Body for Page {
     }
 }
 
-/// One page and the count, as the database wrote them.
+/// One page and the count.
 struct Listed {
     total: u64,
-    body: String,
+    body: Vec<u8>,
 }
 
 /// What `listUsers` asked for.
@@ -426,8 +449,8 @@ fn link_header(base: &str, q: &ListQuery, total: u64) -> String {
     links.join(", ")
 }
 
-/// `GET /admin/users?page=&per_page=&filter=&sort=`: one page and the
-/// count in one round trip, at most 5 s of the database.
+/// `GET /admin/users?page=&per_page=&filter=&sort=`: the count and one
+/// page in one round trip, at most 5 s of the database for each.
 async fn list_users(
     State(state): State<AppState>,
     ctx: Ctx,
@@ -451,21 +474,24 @@ async fn list_users(
         let sql = if q.descending { &*LIST_DESC } else { &*LIST_ASC };
         let offset = (q.page - 1) * q.per_page;
         let filter = q.filter.as_deref().map(contains);
-        let mut results = conn
-            .run(&[
-                statement("SET LOCAL statement_timeout = '5s'", vec![]),
-                statement(sql, params![project, filter, q.per_page.to_string(), offset.to_string()]),
-            ])
+        let mut page = Some(PAGE_OPENS.to_vec());
+        let results = conn
+            .run_each(
+                &[
+                    statement("SET LOCAL statement_timeout = '5s'", vec![]),
+                    statement(&LIST_COUNT, params![project, filter]),
+                    statement(sql, params![project, filter, q.per_page.to_string(), offset.to_string()]),
+                ],
+                |account: Account| add_to_page(&mut page, &account),
+            )
             .await?;
         drop(conn);
-        // Taken out of the results, never copied: a page is held once.
-        let mut row = results.pop().and_then(|r| r.rows.into_iter().next()).unwrap_or_default();
-        drop(results);
-        let mut column = |i: usize| row.get_mut(i).and_then(Option::take);
-        let total = column(0).and_then(|t| t.parse::<u64>().ok());
-        let Some(total) = total else { return Err(Error::from(crate::error::AppError::internal("no list"))) };
+        let total = first::<u64>(results.into_iter().nth(1))?;
+        let Some(total) = total else { return Err(Error::from(crate::error::AppError::internal("no count"))) };
         // Too long: refused, never cut (`per_page` asks for fewer).
-        let body = column(2).ok_or(Error::validation("The page is larger than 8 MiB: ask for fewer with per_page"))?;
+        let mut body = page.ok_or(Error::validation("The page is larger than 8 MiB: ask for fewer with per_page"))?;
+        body.extend_from_slice(PAGE_ENDS);
+        body.shrink_to_fit();
         Ok::<_, Error>((q, Listed { total, body }, (held, running)))
     };
     let (q, listed, places) = match result.await {
@@ -476,7 +502,6 @@ async fn list_users(
     // The accounts of this page: counted in the key's reads of the hour.
     let offset = (q.page - 1).saturating_mul(q.per_page);
     audit::read(&state, &key, total.saturating_sub(offset).min(q.per_page));
-    // The text the database wrote (jsonb's own output), passed on as it is.
     let mut response = super::answer_body(StatusCode::OK, axum::body::Body::new(Page::new(listed.body, places)));
     let base = ctx.api.as_ref().map_or("", |api| api.base.as_str());
     let headers = response.headers_mut();

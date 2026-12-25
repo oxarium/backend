@@ -9,6 +9,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
@@ -26,6 +27,8 @@ pub const ROTATE_AFTER: Duration = Duration::days(90);
 pub const OVERLAP: Duration = Duration::hours(24);
 /// Upper bound of a compact JWS the runtime looks at.
 pub const MAX_JWT_LEN: usize = 8 * 1024;
+/// An ES256 signature in a JWS: two numbers of 32 bytes.
+const SIGNATURE_LEN: usize = 64;
 
 /// A generated key pair: PKCS#8 private half, uncompressed public point.
 pub struct NewKey {
@@ -76,6 +79,8 @@ pub fn jwk(kid: &str, public_key: &[u8]) -> Option<Value> {
 /// The key that signs now.
 pub struct Signer {
     pub kid: String,
+    /// The first part of each of its tokens, with the dot.
+    header: String,
     pair: EcdsaKeyPair,
 }
 
@@ -83,22 +88,32 @@ impl Signer {
     pub fn from_pkcs8(kid: String, pkcs8: &[u8]) -> AppResult<Self> {
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, &SystemRandom::new())
             .map_err(|_| AppError::internal("stored signing key does not parse"))?;
-        Ok(Self { kid, pair })
+        let header = json!({ "alg": "ES256", "typ": "JWT", "kid": kid }).to_string();
+        Ok(Self { header: BASE64URL_NOPAD.encode(header.as_bytes()) + ".", kid, pair })
     }
 
     /// A compact JWS over `claims`.
-    pub fn sign(&self, claims: &Value) -> AppResult<String> {
-        let header = json!({ "alg": "ES256", "typ": "JWT", "kid": self.kid });
-        let mut token = BASE64URL_NOPAD.encode(header.to_string().as_bytes());
-        token.push('.');
-        token.push_str(&BASE64URL_NOPAD.encode(claims.to_string().as_bytes()));
+    pub fn sign(&self, claims: &impl Serialize) -> AppResult<String> {
+        self.sign_json(&serde_json::to_vec(claims).map_err(AppError::internal)?)
+    }
+
+    /// A compact JWS over claims that are JSON text already.
+    pub fn sign_json(&self, claims: &[u8]) -> AppResult<String> {
+        let mut token = String::with_capacity(self.token_len(claims.len()));
+        token.push_str(&self.header);
+        BASE64URL_NOPAD.encode_append(claims, &mut token);
         let signature = self
             .pair
             .sign(&SystemRandom::new(), token.as_bytes())
             .map_err(|_| AppError::internal("token signing failed"))?;
         token.push('.');
-        token.push_str(&BASE64URL_NOPAD.encode(signature.as_ref()));
+        BASE64URL_NOPAD.encode_append(signature.as_ref(), &mut token);
         Ok(token)
+    }
+
+    /// How long the token over `claims` bytes of JSON is.
+    pub fn token_len(&self, claims: usize) -> usize {
+        self.header.len() + BASE64URL_NOPAD.encode_len(claims) + 1 + BASE64URL_NOPAD.encode_len(SIGNATURE_LEN)
     }
 }
 
@@ -376,6 +391,7 @@ mod tests {
             panic!("sign")
         };
         let Some(claims) = keys.verify(&token) else { panic!("verify") };
+        assert_eq!(token.len(), keys.signer.token_len(claims.to_string().len()));
         let now = OffsetDateTime::now_utc();
         assert!(claims_valid(&claims, |i| i == "https://x.auth.test", Some("c1"), now, true));
         assert!(!claims_valid(&claims, |i| i == "https://y.auth.test", Some("c1"), now, true));

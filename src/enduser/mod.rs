@@ -37,6 +37,7 @@ pub mod mail;
 pub mod member;
 pub mod notices;
 pub mod pages;
+pub mod profile;
 pub mod project_end;
 pub mod provider;
 pub mod providers;

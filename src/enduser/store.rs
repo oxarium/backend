@@ -12,9 +12,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
+use crate::enduser::profile::{self, Metadata, Profile, WayIn, account_of};
 use crate::enduser::users::ACCOUNT_ID;
 use crate::params;
-use crate::wsdb::{Conn, DbResult, affected, rows, statement};
+use crate::wsdb::{Conn, DbResult, Json, affected, epoch, first, rows, statement};
 
 /// `auth.users` columns the tokens and pages need.
 #[derive(Clone, Debug, Deserialize)]
@@ -54,106 +55,6 @@ pub(crate) fn project_banned(project: &str) -> String {
     )
 }
 
-/// The account fields of a token for project `project` (SQL of a uuid), of
-/// the user `u` and session `s`, for `jsonb_build_object`: the account's
-/// phone, metadata and anonymity, the session's level, and its methods with
-/// their times, newest first (GoTrue's `amr`). `provider` and `providers`
-/// in `app_metadata` are ours.
-fn token_account(project: &str, preview: &str) -> String {
-    format!(
-        "'account', {account}, \
-         'aal', s.aal, \
-         'methods', CASE WHEN jsonb_array_length(s.methods) > 0 THEN s.methods \
-                    ELSE COALESCE((SELECT jsonb_agg(jsonb_build_object( \
-                                     'method', CASE m WHEN 'pwd' THEN 'password' WHEN 'fed' THEN 'oauth' ELSE m END, \
-                                     'timestamp', floor(extract(epoch FROM s.auth_time))::bigint)) \
-                                     FROM unnest(s.amr) m), '[]'::jsonb) END",
-        account = account_fields(project, preview),
-    )
-}
-
-/// What the account `u` of project `project` (SQL of a uuid) shows to its
-/// app, the same in a token and in GoTrue's user object: its id (`sub`),
-/// address, `phone` (`""` when none), `is_anonymous`, `user_metadata`,
-/// `app_metadata`, and its own times: when it came to this project and
-/// last signed in here, never the person's, which would tell one project
-/// about another (docs/auth-parity.md rule 6). With a
-/// session `s` (null where there is none) it is that session's view. Where
-/// `preview` (SQL) holds, a preview's own `data` shows over the account's
-/// (`preview_user_metadata`, auth.md "At a preview's address").
-/// `user_metadata` starts with what GoTrue copies from the address's
-/// identity (`sub`, `email`, `email_verified`, `phone_verified`), under
-/// what the account stored: rendered here and never saved, so that
-/// `updateUser({ data })` does not keep them and they follow the address.
-/// While an address change waits: `new_email` and `email_change_sent_at`
-/// (apps show "waiting for …" from it), from its row of this project.
-/// An account a key made has not signed in while `last_seen_at` is still
-/// the time it was made: no `last_sign_in_at`, as GoTrue leaves it out, so
-/// apps can list who never came.
-const LAST_SIGN_IN: &str =
-    "CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at THEN NULL ELSE c.last_seen_at END";
-/// What GoTrue keeps in `user_metadata` of an account a key made: only
-/// `email_verified` (nothing for an invite not yet accepted), beside what
-/// the caller gave; people copy it into their own tables.
-const KEY_MADE_METADATA: &str = "CASE WHEN c.invited_at IS NOT NULL AND c.email_confirmed_at IS NULL THEN '{}'::jsonb \
-          ELSE jsonb_build_object('email_verified', c.email_confirmed_at IS NOT NULL) END";
-
-fn account_fields(project: &str, preview: &str) -> String {
-    format!(
-        "(SELECT (jsonb_build_object('id', coalesce(c.subject, u.id), \
-                   'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
-                   'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
-                   'created_at', c.granted_at, 'last_sign_in_at', {last_sign_in}, 'updated_at', c.updated_at, \
-                   'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
-                   'user_metadata', CASE WHEN c.made_by IN ('key', 'admin') THEN {key_made} \
-                                         WHEN c.email IS NOT NULL AND {open} \
-                                         THEN jsonb_build_object('sub', coalesce(c.subject, u.id)::text, \
-                                                  'email', c.email, \
-                                                  'email_verified', c.email_confirmed_at IS NOT NULL, \
-                                                  'phone_verified', false) \
-                                         ELSE '{{}}'::jsonb END \
-                                    || jsonb_strip_nulls(jsonb_build_object( \
-                                        'name', CASE WHEN {open} THEN u.name END, \
-                                        'picture', CASE WHEN {open} THEN u.picture_url END)) \
-                                    || coalesce(c.user_metadata, '{{}}'::jsonb) \
-                                    || CASE WHEN {preview} THEN coalesce(c.preview_user_metadata, '{{}}'::jsonb) \
-                                            ELSE '{{}}'::jsonb END, \
-                   'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
-                 || coalesce((SELECT jsonb_build_object('new_email', ch.email, 'email_change_sent_at', ch.created_at) \
-                                FROM auth_private.challenges ch \
-                               WHERE ch.user_id = c.user_id AND ch.project_id = {project} \
-                                 AND ch.kind = 'email_change_new' AND ch.consumed_at IS NULL AND ch.expires_at > now() \
-                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb)) \
-                 - CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at \
-                        THEN 'last_sign_in_at' ELSE '' END \
-            FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
-        providers = providers(project),
-        last_sign_in = LAST_SIGN_IN,
-        key_made = KEY_MADE_METADATA,
-        open = format_args!("(c.user_id IS NULL OR {})", super::users::consented("c")),
-    )
-}
-
-/// `provider` and `providers` of `app_metadata` (docs/auth-parity.md
-/// section 8, 2): the account's own identities in project `project` and
-/// the way in of session `s`, oldest first; never the person's other ways
-/// in, which tell about other projects.
-fn providers(project: &str) -> String {
-    format!(
-        "(SELECT jsonb_build_object('provider', coalesce(w.ways -> 0, '\"email\"'::jsonb), \
-                                    'providers', coalesce(w.ways, '[\"email\"]'::jsonb)) \
-            FROM (SELECT jsonb_agg(p ORDER BY o) AS ways \
-                    FROM (SELECT p, min(o) AS o \
-                            FROM (SELECT CASE WHEN i.provider = 'password' THEN 'email' ELSE i.provider END, \
-                                         i.created_at \
-                                    FROM auth.identities i WHERE i.user_id = u.id AND i.project_id = {project} \
-                                  UNION ALL \
-                                  SELECT CASE WHEN 'fed' = ANY(s.amr) THEN 'google' ELSE 'email' END, s.auth_time \
-                                   WHERE s.id IS NOT NULL) a(p, o) \
-                           GROUP BY p) b) w)"
-    )
-}
-
 /// [`USER_JSON`] whose status is also `banned` while `project` bans them.
 pub(crate) fn user_json_in(project: &str) -> String {
     // A holder has no address of its own: its account's in the project.
@@ -165,15 +66,6 @@ pub(crate) fn user_json_in(project: &str) -> String {
                             'name', u.name, 'picture', u.picture_url, \
                             'status', CASE WHEN {banned} THEN 'banned' ELSE {PERSON_STATUS} END)",
         banned = project_banned(project)
-    )
-}
-
-/// [`USER_JSON`] of a token's user in `project`: a holder has no address of
-/// its own, so it reads its account's (`""` for an anonymous account).
-fn token_user_json(project: &str) -> String {
-    format!(
-        "({USER_JSON} || jsonb_build_object('email', coalesce(u.email, \
-             (SELECT ue.email FROM auth.consents ue WHERE ue.user_id = u.id AND ue.project_id = {project}), '')))"
     )
 }
 
@@ -539,11 +431,37 @@ pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &st
 
 // ------------------------------------------------------------------ sessions
 
+/// How somebody came in, as their session keeps it ([`WayIn`] reads it).
+#[derive(Clone, Copy)]
+pub struct Way<'a> {
+    /// `pwd`, `otp`, `recovery`, `admin_link`, `anonymous`, `fed` (a provider at the pages) or `oauth` (one that an
+    /// app asked for).
+    pub amr: &'a str,
+    /// The key of that provider.
+    pub provider: Option<&'a str>,
+}
+
+impl<'a> Way<'a> {
+    pub fn fed(provider: &'a str) -> Self {
+        Self { amr: "fed", provider: Some(provider) }
+    }
+
+    pub fn oauth(provider: &'a str) -> Self {
+        Self { amr: "oauth", provider: Some(provider) }
+    }
+}
+
+impl<'a> From<&'a str> for Way<'a> {
+    fn from(amr: &'a str) -> Self {
+        Self { amr, provider: None }
+    }
+}
+
 pub struct NewSession<'a> {
     pub id: Uuid,
     pub user_id: Uuid,
     pub token_hash: &'a str,
-    pub amr: &'a str,
+    pub way: Way<'a>,
     pub ip: Option<String>,
     pub user_agent: Option<&'a str>,
     /// The session this browser had before (replaced: a new token on every
@@ -566,9 +484,10 @@ pub struct NewSession<'a> {
 /// the session did not open.
 fn session_statements(s: &NewSession<'_>) -> Vec<(&'static str, Vec<Option<String>>)> {
     let (user_key, address_key) = s.under_limits.unzip();
+    let Way { amr, provider } = s.way;
     let mut statements = vec![(
         SESSION_INSERT.as_str(),
-        params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key, s.project_id],
+        params![s.id, s.user_id, s.token_hash, amr, s.ip, s.user_agent, user_key, address_key, s.project_id, provider],
     )];
     if let Some(replaces) = s.replaces {
         statements.push((SESSION_REPLACED.as_str(), params![replaces, s.id]));
@@ -584,9 +503,14 @@ static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let (user_failures, address_failures) = (super::limits::USER_FAILURES, super::limits::ADDRESS_FAILURES);
     format!(
-        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id) \
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id, \
+                                            methods) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), string_to_array($4, ','), $5::text, left($6, 300), \
-                now() + interval '{days} days', $9::uuid \
+                now() + interval '{days} days', $9::uuid, \
+                CASE WHEN $10::text IS NULL THEN '[]'::jsonb \
+                     ELSE jsonb_build_array(jsonb_build_object( \
+                              'method', 'oauth', 'provider', $10::text, \
+                              'timestamp', floor(extract(epoch FROM now()))::bigint)) END \
           WHERE (SELECT count(*) FROM auth_private.attempts \
                   WHERE kind = 'password_user' AND key = decode($7, 'hex') \
                     AND at > now() - interval '{window} minutes') < {user_failures} \
@@ -640,29 +564,26 @@ pub struct Opening<'a> {
 
 /// Opens a session ([`create_session`]) with the user's consent to the
 /// project (the first one queues `user.created`) and its first refresh
-/// token, stores a rehash, and answers what the tokens need, with GoTrue's
-/// user object. `None`: the failure limits were reached meanwhile and
-/// nothing was written.
+/// token, stores a rehash, and answers what the tokens need. `None`: the
+/// failure limits were reached meanwhile and nothing was written.
 pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<Granted>> {
     let (s, r) = (&o.session, &o.refresh);
     let parts = session_statements(s);
     let consent: &str = if o.open { &OPENING_CONSENT_OPEN } else { &OPENING_CONSENT };
     let (refresh, refresh_params) = insert_refresh(r);
-    let (answer, seen) = (OPENING_ANSWER.as_str(), OPENING_SEEN.as_str());
     let rehash = o.rehash.map(|rehash| rehash.statement(s.user_id, Some(s.id)));
     let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
     statements.extend([
         statement(consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
         statement(&o.give_back.0, o.give_back.1.clone()),
-        statement(seen, params![s.user_id, s.id, r.project_id, r.env]),
+        statement(&OPENING_SEEN, params![s.user_id, s.id, r.project_id, r.env]),
         statement(refresh, refresh_params),
     ]);
     if let Some((sql, params)) = &rehash {
         statements.push(statement(sql, params.clone()));
     }
-    statements.push(statement(answer, params![r.id]));
-    let results = conn.run(&statements).await?;
-    Ok(results.last().map(rows::<Granted>).transpose()?.and_then(|r| r.into_iter().next()))
+    statements.push(statement(&OPENING_ANSWER, params![r.id]));
+    first(conn.run(&statements).await?.pop())
 }
 
 /// The consent of [`open_session`], for a project that takes new accounts
@@ -675,13 +596,10 @@ static OPENING_CONSENT: LazyLock<String> =
 /// The answer of [`open_session`].
 static OPENING_ANSWER: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT jsonb_build_object({granted}, 'profile', {profile}) \
-           FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
-           JOIN auth_private.sessions s ON s.id = t.session_id \
-          WHERE t.id = $1 \
-            AND EXISTS (SELECT 1 FROM auth.consents ac WHERE ac.user_id = t.user_id AND ac.project_id = t.project_id)",
-        granted = token_granted(),
-        profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
+        "SELECT {granted} FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
+           JOIN auth_private.sessions s ON s.id = t.session_id {account} WHERE t.id = $1",
+        granted = Granted::select("t"),
+        account = account_of("t.project_id"),
     )
 });
 
@@ -1509,47 +1427,30 @@ pub async fn create_grant(conn: &mut Conn, g: &NewGrant<'_>) -> DbResult<()> {
     .map(|_| ())
 }
 
-/// Everything the token endpoint needs about a grant or refresh token.
-#[derive(Debug, Deserialize)]
-pub struct Granted {
-    pub family_id: Uuid,
-    pub client_id: String,
-    pub project_id: Uuid,
-    #[serde(default)]
-    pub redirect_uri: Option<String>,
-    #[serde(default)]
-    pub code_challenge: Option<String>,
-    pub session_id: Uuid,
-    pub scope: String,
-    #[serde(default)]
-    pub nonce: Option<String>,
-    pub env: String,
-    pub expired: bool,
-    pub user: User,
-    #[serde(with = "time::serde::rfc3339")]
-    pub auth_time: OffsetDateTime,
-    pub amr: Vec<String>,
-    pub attrs: Value,
-    /// GoTrue's user object ([`gotrue_user_json`]), where the query asked for it.
-    #[serde(default)]
-    pub profile: Option<Value>,
-    /// Whether the token's project bans the user now; `user.status` is the
-    /// person's own.
-    #[serde(default)]
-    pub project_banned: bool,
-    /// The account in the token's project ([`Account`]); none before its
-    /// first consent is written.
-    #[serde(default)]
-    pub account: Option<Account>,
-    #[serde(default)]
-    pub aal: Option<String>,
-    /// `[{ method, timestamp }]`.
-    #[serde(default)]
-    pub methods: Value,
-    /// The provider's tokens kept with the code ([`keep_provider_tokens`]),
-    /// gone from the table with this answer.
-    #[serde(default)]
-    pub provider_tokens: Option<SealedTokens>,
+crate::columns! {
+    /// Everything the token endpoint needs about a grant or refresh token `t` of the user `u`, with its session `s`
+    /// and its account `c` ([`account_of`]).
+    pub struct Granted(t: &str) {
+        pub family_id: Uuid = format!("{t}.family_id"),
+        pub client_id: String = format!("{t}.client_id"),
+        pub project_id: Uuid = format!("{t}.project_id"),
+        pub session_id: Uuid = "s.id",
+        pub scope: String = format!("{t}.scope"),
+        pub env: String = format!("{t}.env"),
+        pub expired: bool = format!("{t}.expires_at <= now() OR s.expires_at <= now()"),
+        pub attrs: Json<Metadata> = visible_attributes("u.id", &format!("{t}.project_id"), true),
+        /// Whether the token's project bans the account now; `profile.status` is the person's own.
+        pub project_banned: bool = "coalesce(c.banned_until > now(), false)",
+        pub way: WayIn = WayIn::select(),
+        pub profile: Profile = Profile::select(&format!("{t}.project_id"), &format!("{t}.env = 'preview'")),
+    }
+}
+
+impl Granted {
+    /// GoTrue's user object, as this session sees it.
+    pub fn user(&self) -> profile::User<'_> {
+        self.profile.user(Some(&self.way))
+    }
 }
 
 /// The provider's tokens of an app's flow, sealed (base64 of the blob).
@@ -1583,26 +1484,38 @@ pub async fn keep_provider_tokens(
     .map(|_| ())
 }
 
-/// What a token says about the account (docs/auth-parity.md section 6).
-#[derive(Clone, Debug, Deserialize)]
-pub struct Account {
-    /// Its `sub`: the account's subject, the person's id when it has none.
-    #[serde(default)]
-    pub id: Option<Uuid>,
-    #[serde(default)]
-    pub email: Option<String>,
-    /// When the account's address was confirmed (as the database writes it).
-    #[serde(default)]
-    pub email_confirmed_at: Option<String>,
-    #[serde(default)]
-    pub phone: Option<String>,
-    #[serde(default)]
-    pub is_anonymous: bool,
-    #[serde(default)]
-    pub user_metadata: Value,
-    #[serde(default)]
-    pub app_metadata: Value,
+crate::columns! {
+    /// An authorization code `g` that was just used up.
+    pub struct Redeemed() {
+        pub redirect_uri: String = "g.redirect_uri",
+        pub code_challenge: String = "g.code_challenge",
+        pub nonce: Option<String> = "g.nonce",
+        /// The provider's tokens kept with the code ([`keep_provider_tokens`]), gone from the table with this answer.
+        pub provider_tokens: Option<Json<SealedTokens>> =
+            "(SELECT json_build_object('key_id', key_id, 'sealed', sealed) FROM pt LIMIT 1)",
+        pub granted: Granted = Granted::select("g"),
+    }
 }
+
+/// The code `$1` of the client `$2`, with `$3` only when it is of that environment.
+const KNOWN_GRANT: &str = "g.code_hash = decode($1, 'hex') AND g.client_id = $2::text \
+                           AND ($3::text IS NULL OR g.env = $3::text)";
+
+/// The query of [`redeem_grant`]. The provider's tokens kept with the code go with any use of it, whatever follows.
+static REDEEM_GRANT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH pt AS (DELETE FROM auth_private.challenges ch USING auth_private.grants g \
+                      WHERE {KNOWN_GRANT} AND ch.kind = 'oauth_state' AND ch.code_hash = g.code_hash \
+                     RETURNING ch.key_id, encode(ch.sealed, 'base64') AS sealed) \
+         UPDATE auth_private.grants g SET consumed_at = now() \
+           FROM auth_private.sessions s, auth.users u JOIN auth.consents c ON c.user_id = u.id \
+          WHERE {KNOWN_GRANT} AND g.consumed_at IS NULL AND s.id = g.session_id AND u.id = g.user_id \
+            AND c.project_id = g.project_id AND {consented} \
+         RETURNING {redeemed}",
+        consented = super::users::consented("c"),
+        redeemed = Redeemed::select(),
+    )
+});
 
 /// Uses an authorization code of `client` up and returns it, unless it was
 /// used before (then every token issued from it is revoked: RFC 6749 4.1.2)
@@ -1613,40 +1526,12 @@ pub async fn redeem_grant(
     code_hash: &str,
     client: &str,
     env: Option<&str>,
-) -> DbResult<Result<Granted, super::ended::Ended>> {
-    let known = |g: &str| {
-        format!(
-            "{g}.code_hash = decode($1, 'hex') AND {g}.client_id = $2::text \
-             AND ($3::text IS NULL OR {g}.env = $3::text)"
-        )
-    };
-    // The provider's tokens kept with the code go with any use of it,
-    // whatever follows ([`keep_provider_tokens`]).
-    let sql = format!(
-        "WITH pt AS (DELETE FROM auth_private.challenges c USING auth_private.grants g \
-                      WHERE {known} AND c.kind = 'oauth_state' AND c.code_hash = g.code_hash \
-                     RETURNING c.key_id, encode(c.sealed, 'base64') AS sealed) \
-         UPDATE auth_private.grants g SET consumed_at = now() FROM auth.users u, auth_private.sessions s \
-          WHERE {known} AND g.consumed_at IS NULL AND u.id = g.user_id AND s.id = g.session_id \
-         RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
-                     'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
-                     'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
-                     'user', {user}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
-                     'project_banned', {banned}, {account}, 'profile', {profile}, \
-                     'provider_tokens', \
-                       (SELECT jsonb_build_object('key_id', key_id, 'sealed', sealed) FROM pt LIMIT 1))",
-        known = known("g"),
-        user = token_user_json("g.project_id"),
-        attrs = visible_attributes("u.id", "g.project_id", true),
-        banned = project_banned("g.project_id"),
-        account = token_account("g.project_id", "g.env = 'preview'"),
-        profile = gotrue_user_json("g.project_id", "g.env = 'preview'"),
-    );
-    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, client, env]).await? {
-        return Ok(Ok(granted));
+) -> DbResult<Result<Box<Redeemed>, super::ended::Ended>> {
+    if let Some(redeemed) = conn.row(&REDEEM_GRANT, params![code_hash, client, env]).await? {
+        return Ok(Ok(Box::new(redeemed)));
     }
     let revoke =
-        super::ended::family_sql(&format!("(SELECT g.family_id FROM auth_private.grants g WHERE {})", known("g")));
+        super::ended::family_sql(&format!("(SELECT g.family_id FROM auth_private.grants g WHERE {KNOWN_GRANT})"));
     let results = conn.run(&[statement(&revoke, params![code_hash, client, env])]).await?;
     Ok(Err(super::ended::Ended::of(results.first())?))
 }
@@ -1705,64 +1590,37 @@ pub async fn create_refresh(conn: &mut Conn, r: &NewRefresh<'_>) -> DbResult<()>
     conn.execute(sql, params).await.map(|_| ())
 }
 
-/// The [`Granted`] fields of refresh token `t`, its user `u` and session `s`,
-/// for `jsonb_build_object`.
-fn token_granted() -> String {
-    format!(
-        "'family_id', t.family_id, 'client_id', t.client_id, 'project_id', t.project_id, 'session_id', t.session_id, \
-         'scope', t.scope, 'env', t.env, 'expired', t.expires_at <= now() OR s.expires_at <= now(), \
-         'user', {user}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
-         'project_banned', {banned}, {account}",
-        user = token_user_json("t.project_id"),
-        attrs = visible_attributes("u.id", "t.project_id", true),
-        banned = project_banned("t.project_id"),
-        account = token_account("t.project_id", "t.env = 'preview'"),
-    )
-}
-
-/// A refresh token as presented, locked for the rest of the transaction.
-#[derive(Debug, Deserialize)]
-pub struct Presented {
-    pub id: Uuid,
-    pub confidential: bool,
-    /// Seconds since its rotation (`None`: not rotated yet).
-    pub rotated_for: Option<f64>,
-    pub reply_key_id: Option<String>,
-    /// base64 of the sealed answer of its first use.
-    pub reply: Option<String>,
-    #[serde(flatten)]
-    pub granted: Granted,
+crate::columns! {
+    /// A refresh token `t` as presented, locked for the rest of the transaction.
+    pub struct Presented() {
+        pub id: Uuid = "t.id",
+        pub confidential: bool = "t.confidential",
+        /// Seconds since its rotation (`None`: not rotated yet).
+        pub rotated_for: Option<f64> = epoch("now() - t.rotated_at"),
+        pub reply_key_id: Option<String> = "t.reply_key_id",
+        /// base64 of the sealed answer of its first use.
+        pub reply: Option<String> = "encode(t.reply_sealed, 'base64')",
+        pub granted: Granted = Granted::select("t"),
+    }
 }
 
 /// Opens a transaction and locks the refresh token of `token_hash`, in one
-/// round trip; with `profile`, GoTrue's user object comes along. The caller
-/// ends the transaction ([`rotate`], [`revoke_family`] or
-/// [`Conn::commit`]). With `env`, a token of another environment is not
+/// round trip. The caller ends the transaction ([`rotate`], [`revoke_family`]
+/// or [`Conn::commit`]). With `env`, a token of another environment is not
 /// found.
-pub async fn lock_refresh(
-    conn: &mut Conn,
-    token_hash: &str,
-    env: Option<&str>,
-    profile: bool,
-) -> DbResult<Option<Presented>> {
-    let results = conn
-        .run(&[statement("BEGIN", Vec::new()), statement(&REFRESH_LOCK, params![token_hash, profile, env])])
-        .await?;
-    Ok(results.last().map(rows::<Presented>).transpose()?.and_then(|r| r.into_iter().next()))
+pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, env: Option<&str>) -> DbResult<Option<Presented>> {
+    let lock = statement(&REFRESH_LOCK, params![token_hash, env]);
+    first(conn.run(&[statement("BEGIN", Vec::new()), lock]).await?.pop())
 }
 
 /// The query of [`lock_refresh`].
 static REFRESH_LOCK: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT jsonb_build_object('id', t.id, 'confidential', t.confidential, \
-                  'rotated_for', EXTRACT(EPOCH FROM now() - t.rotated_at), 'reply_key_id', t.reply_key_id, \
-                  'reply', encode(t.reply_sealed, 'base64'), {granted}, \
-                  'profile', CASE WHEN $2::boolean THEN {profile} END) \
-           FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
-           JOIN auth_private.sessions s ON s.id = t.session_id \
-          WHERE t.token_hash = decode($1, 'hex') AND ($3::text IS NULL OR t.env = $3::text) FOR UPDATE OF t",
-        granted = token_granted(),
-        profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
+        "SELECT {presented} FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
+           JOIN auth_private.sessions s ON s.id = t.session_id {account} \
+          WHERE t.token_hash = decode($1, 'hex') AND ($2::text IS NULL OR t.env = $2::text) FOR UPDATE OF t",
+        presented = Presented::select(),
+        account = account_of("t.project_id"),
     )
 });
 
@@ -1872,60 +1730,6 @@ pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uui
     .await
 }
 
-/// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
-pub fn gotrue_user_json(project: &str, preview: &str) -> String {
-    format!(
-        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', {identities}) \
-         || {account}",
-        identities = identities_json(project),
-        account = account_fields(project, preview),
-    )
-}
-
-/// [`gotrue_user_json`] as GoTrue's `listUsers` gives it: `identities`
-/// is `null` there (it does not load them), which also spares a subquery
-/// per user of a page.
-pub fn gotrue_listed_user_json(project: &str, preview: &str) -> String {
-    format!(
-        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', NULL) || {account}",
-        account = account_fields(project, preview),
-    )
-}
-
-/// `identities` of GoTrue's user object (auth.md "The user"): one per way
-/// in of the account of `u` in `project`, `email` for its address first,
-/// then its own providers; never the person's. `identity_data` is `sub`,
-/// `email`, `email_verified`, `phone_verified` over the metadata, as
-/// GoTrue. The `email` identity has no row: its `identity_id` is made from
-/// the account's id, so it stays the same.
-fn identities_json(project: &str) -> String {
-    format!(
-        "(SELECT coalesce(jsonb_agg(x ORDER BY x ->> 'provider' <> 'email', x ->> 'created_at'), '[]'::jsonb) \
-            FROM (SELECT jsonb_build_object( \
-                           'identity_id', md5('email:' || {ACCOUNT_ID}::text)::uuid, 'id', {ACCOUNT_ID}, \
-                           'user_id', {ACCOUNT_ID}, 'provider', 'email', 'email', c.email, \
-                           'identity_data', coalesce(c.user_metadata, '{{}}'::jsonb) \
-                                            || jsonb_build_object('sub', {ACCOUNT_ID}::text, 'email', c.email, \
-                                                                  'email_verified', c.email_confirmed_at IS NOT NULL, \
-                                                                  'phone_verified', false), \
-                           'last_sign_in_at', c.last_seen_at, 'created_at', c.granted_at, 'updated_at', c.updated_at) \
-                    FROM auth.consents c \
-                   WHERE c.user_id = u.id AND c.project_id = {project} AND c.email IS NOT NULL AND {consented} \
-                  UNION ALL \
-                  SELECT jsonb_build_object( \
-                           'identity_id', i.id, 'id', i.subject, 'user_id', {ACCOUNT_ID}, 'provider', i.provider, \
-                           'email', i.email, \
-                           'identity_data', i.data || jsonb_build_object('sub', i.subject, 'email', i.email), \
-                           'last_sign_in_at', i.last_sign_in_at, 'created_at', i.created_at, \
-                           'updated_at', i.updated_at) \
-                    FROM auth.identities i \
-                    JOIN auth.consents c ON c.user_id = i.user_id AND c.project_id = {project} AND {consented} \
-                   WHERE i.user_id = u.id AND i.project_id = {project} \
-                     AND i.provider NOT IN ('email', 'password')) ids(x))",
-        consented = super::users::consented("c"),
-    )
-}
-
 /// What `updateUser`, `reauthenticate` and `unlinkIdentity` need of the
 /// account `sub` of `project` while session `session` lasts, read once
 /// without a lock ([`password_change_look`]).
@@ -2031,8 +1835,8 @@ pub struct AccountUpdate<'a> {
 
 /// What [`update_account`] did.
 pub enum Updated {
-    /// Written; GoTrue's user object, and the sessions the sign-out ended.
-    Done(Value, crate::enduser::ended::Ended),
+    /// Written; the user as it is now, and the sessions the sign-out ended.
+    Done(Box<BearerUser>, crate::enduser::ended::Ended),
     /// The session is gone: nothing was written.
     Gone,
     /// The metadata changed since it was read: nothing was written.
@@ -2093,20 +1897,14 @@ pub async fn update_account(
         statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
     }
     statements.push(statement(answer, params![u.sub, u.session, u.project, u.preview]));
-    let results = conn.run(&statements).await?;
+    let mut results = conn.run(&statements).await?;
     let same = results.first().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
     let Some(same) = same else { return Ok(Updated::Gone) };
     if same["same"] != Value::Bool(true) {
         return Ok(Updated::Changed);
     }
-    let user = results.last().map(rows::<BearerUser>).transpose()?.and_then(|r| r.into_iter().next());
-    match user {
-        Some(found) => Ok(Updated::Done(
-            serde_json::from_str(found.user.get()).map_err(|e| crate::wsdb::DbError::Decode(e.to_string()))?,
-            crate::enduser::ended::Ended::of(sign_out_at.and_then(|i| results.get(i)))?,
-        )),
-        None => Ok(Updated::Gone),
-    }
+    let ended = crate::enduser::ended::Ended::of(sign_out_at.and_then(|i| results.get(i)))?;
+    Ok(first(results.pop())?.map_or(Updated::Gone, |user| Updated::Done(Box::new(user), ended)))
 }
 
 /// The two challenges of `updateUser({ email })` (auth.md "`updateUser`"):
@@ -2484,14 +2282,21 @@ pub async fn signup_offer(conn: &mut Conn, id: Uuid, pkce: Option<&str>) -> DbRe
     Ok(found.is_some_and(|f| f.offer))
 }
 
-/// The user of a GoTrue bearer token: its object, or that a ban (the
-/// person's or the project's) keeps it out. The object stays the text the
-/// database wrote: `getUser` answers it as it is, without decoding it and
-/// writing it again.
-#[derive(Debug, Deserialize)]
-pub struct BearerUser {
-    pub user: Box<serde_json::value::RawValue>,
-    pub banned: bool,
+crate::columns! {
+    /// The user of a GoTrue bearer token ([`gotrue_user`]).
+    pub struct BearerUser() {
+        /// A ban (the person's or the project's) keeps it out.
+        pub banned: bool = format!("{PERSON_STATUS} = 'banned' OR NOT ({})", super::users::may_act(Some("$1"))),
+        way: WayIn = WayIn::select(),
+        pub profile: Profile = Profile::select("$3::uuid", "$4::boolean"),
+    }
+}
+
+impl BearerUser {
+    /// GoTrue's user object, as this session sees it.
+    pub fn user(&self) -> profile::User<'_> {
+        self.profile.user(Some(&self.way))
+    }
 }
 
 /// GoTrue's user object of the account `sub` in project `project_id`,
@@ -2504,7 +2309,7 @@ pub async fn gotrue_user(
     project_id: Uuid,
     preview: bool,
 ) -> DbResult<Option<BearerUser>> {
-    conn.query_opt(gotrue_user_sql(), params![sub, session_id, project_id, preview]).await
+    conn.row(gotrue_user_sql(), params![sub, session_id, project_id, preview]).await
 }
 
 /// The query of [`gotrue_user`]: `$1` sub, `$2` session, `$3` project,
@@ -2515,13 +2320,10 @@ pub fn gotrue_user_sql() -> &'static str {
 
 static GOTRUE_USER: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR NOT ({act})) \
-           FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-           JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
-          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
-        user = gotrue_user_json("$3::uuid", "$4::boolean"),
-        act = super::users::may_act(Some("$1")),
-        consented = super::users::consented("c"),
+        "SELECT {bearer} FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id {account} \
+          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {ACCOUNT_ID} = $1",
+        bearer = BearerUser::select(),
+        account = account_of("$3::uuid"),
     )
 });
 
