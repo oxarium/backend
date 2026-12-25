@@ -43,11 +43,14 @@ pub fn decode_secret(encoded: &str) -> Option<[u8; SECRET_LEN]> {
     BASE32_NOPAD.decode(encoded.as_bytes()).ok().and_then(|b| b.try_into().ok())
 }
 
+/// The address that an authenticator app reads from the QR code. The issuer
+/// ends at the first colon there, so neither name keeps one.
 pub fn otpauth_uri(issuer: &str, account: &str, secret: &[u8; SECRET_LEN]) -> String {
-    let issuer = percent_encode(issuer);
+    let name = |text: &str| percent_encode(text.replace(':', " ").trim());
+    let issuer = name(issuer);
     format!(
         "otpauth://totp/{issuer}:{}?secret={}&issuer={issuer}&algorithm=SHA1&digits=6&period=30",
-        percent_encode(account),
+        name(account),
         encode_secret(secret)
     )
 }
@@ -88,5 +91,8 @@ mod tests {
         assert_eq!(decode_secret(&encoded), Some(secret));
         let uri = otpauth_uri("My Oxarium", "a@b.c", &secret);
         assert!(uri.starts_with("otpauth://totp/My%20Oxarium:a@b.c?secret="));
+        let uri = otpauth_uri("Shop: Bandung", "a:b", &secret);
+        assert!(uri.starts_with("otpauth://totp/Shop%20%20Bandung:a%20b?secret="), "{uri}");
+        assert!(uri.contains("&issuer=Shop%20%20Bandung&"), "{uri}");
     }
 }

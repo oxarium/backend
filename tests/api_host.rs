@@ -21,11 +21,15 @@ use oxarium_backend::enduser::keys::{KeyKind, Signer};
 use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
 use oxarium_backend::enduser::{connect, store, users};
 use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::totp;
 use oxarium_backend::wsdb::Conn;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
-use two_projects::{Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, issuer, site, site_with};
+use two_projects::{
+    Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, captured_logs, claims_of, code_of, github_site, issuer, site,
+    site_with,
+};
 use uuid::Uuid;
 
 /// Test 1: one person with an account in A and in B. A's token at B's host is `403 bad_jwt`, also
@@ -697,7 +701,7 @@ async fn a_project_api_takes_the_account_password_first() {
     assert_eq!(try_password(&site.b, own).await, StatusCode::BAD_REQUEST);
 
     // A rehash whose password changed after the check writes nothing.
-    use oxarium_backend::enduser::store::{self, PasswordCheck};
+    use oxarium_backend::enduser::store::PasswordCheck;
     let state = &site.stack.app.state;
     let person: Uuid = serde_json::from_value(json!(
         site.stack.text(format!("SELECT id::text FROM auth.users WHERE email = '{EMAIL}'")).await
@@ -716,7 +720,8 @@ async fn a_project_api_takes_the_account_password_first() {
         .unwrap();
     admin.close().await.ok();
     let mut conn = oxarium_backend::enduser::connect(state, site.stack.owner.workspace_id).await.unwrap();
-    store::rehash(&mut conn, person, &rehash).await.unwrap();
+    let (sql, params) = rehash.statement(person, None);
+    conn.execute(&sql, params).await.unwrap();
     drop(conn);
     assert_eq!(person_hash().await, "changed meanwhile");
     site.stack.teardown().await;
@@ -1996,7 +2001,8 @@ async fn a_sign_up_goes_after_seven_days() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let mut admin = site.stack.admin().await;
     for sql in [
-        "UPDATE auth.consents SET granted_at = now() - interval '8 days'",
+        "UPDATE auth.consents SET granted_at = granted_at - interval '8 days', \
+                                  last_seen_at = last_seen_at - interval '8 days'",
         "UPDATE auth_private.challenges \
             SET expires_at = now() - interval '1 day', created_at = now() - interval '8 days'",
     ] {
@@ -3247,7 +3253,7 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
 
     let nil = Uuid::nil().to_string();
     for (route, methods) in ROUTES {
-        let path = route.replace("{id}", &nil).replace("{*rest}", "audit");
+        let path = route.replace("{id}", &nil).replace("{factor_id}", &nil).replace("{*rest}", "audit");
         for method in methods.iter() {
             let body =
                 (*method == Method::POST || *method == Method::PUT).then(|| json!({ "email": "x@example.test" }));
@@ -4293,7 +4299,8 @@ async fn the_console_lists_a_projects_accounts_and_shows_one() {
     let account = |project: Uuid, id: &str| format!("/v1/projects/{project}/users/{id}");
     let r = app.get(&account(site.a_id, &person.to_string()), &owner.auth).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["person"], json!({ "id": person.to_string(), "accounts": 2 }), "{}", r.text);
+    let whose = json!({ "id": person.to_string(), "accounts": 2, "second_step": false });
+    assert_eq!(r.body["person"], whose, "{}", r.text);
     assert_eq!(r.body["sessions"].as_array().map(Vec::len), Some(1), "{}", r.text);
     assert!(r.body["sessions"][0].get("user_agent").is_none(), "{}", r.text);
     assert!(r.body["sessions"][0].get("browser").is_some(), "{}", r.text);
@@ -4572,6 +4579,7 @@ fn following<'a>(presented: &'a store::Presented, hash: &'a str) -> store::NewRe
         scope: &g.scope,
         env: &g.env,
         confidential: presented.confidential,
+        step: None,
     }
 }
 
@@ -4726,7 +4734,8 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
     for way in ["updateUser", "the key", "the pages", "the first proof"] {
         let signed = site.sign_in(&site.a, "").await;
         let access = signed.body["access_token"].as_str().unwrap();
-        let person = claims_of(access)["sub"].as_str().unwrap().to_owned();
+        let claims = claims_of(access);
+        let (person, session) = (claims["sub"].as_str().unwrap(), claims["sid"].as_str().unwrap().parse().unwrap());
         let mut code = String::new();
         if way == "the first proof" {
             sqlx::raw_sql("UPDATE auth.users SET email_verified = false").execute(&mut admin).await.unwrap();
@@ -4748,7 +4757,7 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
                 }
                 "the pages" => {
                     let mut conn = connect(state, site.stack.owner.workspace_id).await.unwrap();
-                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, None).await;
+                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, session).await;
                     assert!(set.unwrap().is_some_and(|ended| !ended.is_empty()));
                     return;
                 }
@@ -5006,8 +5015,8 @@ async fn every_way_out_tells_the_data_api_what_ended() {
     site.stack.teardown().await;
 }
 
-/// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
-/// for good, nothing of it stays. A person's account in B is not touched.
+/// A5 `deleteUser`: soft, the id stays and the account has no way in and no second step, its address free for a new
+/// one; for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]
 async fn delete_user_soft_keeps_the_id_and_no_way_in() {
     let site = site().await;
@@ -5023,9 +5032,26 @@ async fn delete_user_soft_keeps_the_id_and_no_way_in() {
     let access = at_a.body["access_token"].as_str().unwrap().to_owned();
     let refresh = at_a.body["refresh_token"].as_str().unwrap().to_owned();
     let path = format!("/auth/v1/admin/users/{id}");
+    // A second step in A and in B.
+    let mut db = site.stack.admin().await;
+    let made = sqlx::query(
+        "INSERT INTO auth_private.factors (id, user_id, project_id, kind, verified_at, key_id, sealed) \
+         SELECT gen_random_uuid(), user_id, project_id, 'totp', now(), 'k', '\\x00' FROM auth.consents \
+          WHERE coalesce(subject, user_id) = $1::uuid",
+    )
+    .bind(&id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(made.rows_affected(), 2);
+    db.close().await.ok();
 
     let r = admin(Method::DELETE, path.clone(), Some(json!({ "should_soft_delete": true }))).await;
     assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({})), "{}", r.text);
+    for (project, left) in [(site.a_id, 0), (site.b_id, 1)] {
+        let factors = format!("SELECT count(*) FROM auth_private.factors WHERE project_id = '{project}'");
+        assert_eq!(site.stack.scalar(&factors).await, left);
+    }
     // Visible where the id is the point.
     let r = admin(Method::GET, path.clone(), None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -5504,23 +5530,6 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
     assert_eq!(claims["amr"], json!([{ "method": "oauth", "timestamp": claims["amr"][0]["timestamp"] }]));
 }
 
-/// A site whose workspace has GitHub on (the stub, client `gh-client`), and the stub.
-async fn github_site() -> (Site, common::github::GitHub) {
-    let github = common::github::GitHub::start().await;
-    let (origin, host) = (github.base.clone(), github.host().to_owned());
-    let site = site_with(move |vars| {
-        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
-        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
-    })
-    .await;
-    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
-    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
-                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
-                                       "client_secret": "gh-secret" }] });
-    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
-    (site, github)
-}
-
 /// A hidden field of a page.
 fn field(html: &str, name: &str) -> String {
     let marker = format!("name=\"{name}\" value=\"");
@@ -5703,6 +5712,99 @@ async fn link_identity_adds_a_way_in_to_the_asking_account_and_cannot_be_forced(
     let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
     assert!(!to.as_str().contains("access_token") && !to.as_str().contains("code="), "{to}");
     assert!(site.account_identities(EMAIL).await.contains(&"github:903".to_owned()));
+}
+
+/// The access token of A's session of `access` after it added an authenticator and passed it.
+async fn with_a_second_step(site: &Site, access: &str) -> String {
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let post = async |path: &str, body: Value| -> Value {
+        let r = site.call(&api_host(&site.a), Method::POST, path, &headers, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        r.body
+    };
+    let added = post("/auth/v1/factors", json!({ "factor_type": "totp" })).await;
+    let factor = format!("/auth/v1/factors/{}", added["id"].as_str().unwrap());
+    let secret = totp::decode_secret(added["totp"]["secret"].as_str().unwrap()).unwrap();
+    let challenge = post(&format!("{factor}/challenge"), json!({})).await;
+    let code = totp::generate(secret, totp::now_unix()).unwrap();
+    let passed = post(&format!("{factor}/verify"), json!({ "challenge_id": challenge["id"], "code": code })).await;
+    passed["access_token"].as_str().unwrap().to_owned()
+}
+
+/// The level of an access token and its methods, the newest first.
+fn level(access: &str) -> Value {
+    let claims = claims_of(access);
+    let methods = claims["amr"].as_array().unwrap().iter().map(|method| method["method"].clone());
+    std::iter::once(claims["aal"].clone()).chain(methods).collect()
+}
+
+/// Once the account has a second step, only a session that passed it links a login. One that began before that ends
+/// wherever it is: at GitHub, at the page's button and at the exchange. The session of the exchange keeps the level.
+#[tokio::test]
+async fn a_login_is_linked_only_after_the_second_step() {
+    let (site, github) = github_site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "manual_linking": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let (api, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=s256");
+    let approved = async |access: &str, subject: u64, extra: &str| -> (String, String) {
+        let r = site.link_url(access, extra).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let (authorize, browser) = through_start(&site, r.body["url"].as_str().unwrap()).await;
+        (browser, github.approve(&authorize, subject, "octo@example.test", true))
+    };
+    let location = |r: &Answer| r.headers["location"].to_str().unwrap().to_owned();
+    let exchange = async |location: &str| -> Answer {
+        let to = url::Url::parse(location).unwrap();
+        let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+        let body = json!({ "auth_code": code, "code_verifier": VERIFIER });
+        site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(body)).await
+    };
+    let access = site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap().to_owned();
+    let at_github = approved(&access, 920, &pkce).await;
+    let (browser, answer) = approved(&access, 921, "").await;
+    let page = site.github_back(&browser, &answer).await;
+    let (csrf, link) = (field(&page.text, "csrf"), field(&page.text, "link"));
+    let form = [("csrf", csrf.as_str()), ("link", link.as_str()), ("answer", "yes")];
+    let (other, answer) = approved(&access, 922, &pkce).await;
+    let waiting = location(&site.github_back(&other, &answer).await);
+
+    let raised = with_a_second_step(&site, &access).await;
+    let refused = (StatusCode::FORBIDDEN, &json!("insufficient_aal"));
+    let r = site.link_url(&access, "").await;
+    assert_eq!((r.status, &r.body["code"]), refused, "the token of before: {}", r.text);
+    let r = exchange(&waiting).await;
+    assert_eq!((r.status, &r.body["code"]), refused, "{}", r.text);
+    for r in [
+        site.github_back(&at_github.0, &at_github.1).await,
+        site.form_post(&browser, "/signin/provider/link/app", &form).await,
+    ] {
+        let to = location(&r);
+        assert!(to.contains("error=access_denied&error_code=insufficient_aal"), "{to}");
+    }
+    assert!(site.account_identities(EMAIL).await.iter().all(|i| !i.starts_with("github:")));
+
+    let (browser, answer) = approved(&raised, 923, &pkce).await;
+    let r = exchange(&location(&site.github_back(&browser, &answer).await)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap();
+    assert_eq!(level(access), json!(["aal2", "totp", "oauth"]));
+    let r = site.refresh(&site.a, "", r.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(level(r.body["access_token"].as_str().unwrap()), json!(["aal2", "totp", "oauth"]));
+    // And only such a session removes it.
+    let linked = |i: &&Value| i["provider"] == "github";
+    let identity = r.body["user"]["identities"].as_array().unwrap().iter().find(linked).unwrap();
+    let path = format!("/auth/v1/user/identities/{}", identity["identity_id"].as_str().unwrap());
+    let weak = site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap().to_owned();
+    for (access, status) in [(weak.as_str(), StatusCode::FORBIDDEN), (access, StatusCode::OK)] {
+        let bearer = format!("Bearer {access}");
+        let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+        let r = site.call(&api, Method::DELETE, &path, &headers, None).await;
+        assert_eq!(r.status, status, "{}", r.text);
+    }
+    assert!(site.account_identities(EMAIL).await.iter().all(|i| !i.starts_with("github:")));
 }
 
 /// A link whose session ends, or whose account is banned, between the callback and the exchange links
@@ -6118,74 +6220,22 @@ async fn an_id_token_links_a_login_to_the_account_whose_token_asks() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["user"]["email"], EMAIL, "the account that asked, not the login's address");
     assert!(site.account_identities(EMAIL).await.contains(&"google:g-10".to_owned()));
-    let r = link(access, "", token_for("g-10", "d"), "d").await;
+    let r = link(access.clone(), "", token_for("g-10", "d"), "d").await;
     assert_eq!(
         (r.status, &r.body["code"]),
         (StatusCode::UNPROCESSABLE_ENTITY, &json!("identity_already_exists")),
         "{}",
         r.text
     );
-}
 
-/// Every log line of this test binary from the first call on, at TRACE level.
-fn captured_logs() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
-    #[derive(Clone)]
-    struct Writer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Writer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
-        type Writer = Writer;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-    static LOGS: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
-    LOGS.get_or_init(|| {
-        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(Writer(buffer.clone()))
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
-        buffer
-    })
-    .clone()
-}
-
-/// The tables of the Workspace DB and of the control database whose rows hold `needle` as text.
-async fn tables_holding(site: &Site, needle: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut admin = site.stack.admin().await;
-    let mut owner = site.stack.app.owner_db.acquire().await.unwrap();
-    for (db, conn) in [("workspace", &mut admin), ("control", &mut *owner)] {
-        let tables: Vec<(String, String)> = sqlx::query_as(
-            "SELECT table_schema, table_name FROM information_schema.tables \
-              WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')",
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .unwrap();
-        for (schema, table) in tables {
-            let sql = format!("SELECT count(*) FROM \"{schema}\".\"{table}\" x WHERE x::text LIKE '%' || $1 || '%'");
-            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-                .bind(needle)
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap_or_else(|e| panic!("{db} {schema}.{table}: {e}"));
-            if n > 0 {
-                found.push(format!("{db} {schema}.{table}"));
-            }
-        }
-    }
-    found
+    // Once the account has a second step: only for a session that passed it, whose level the new one keeps.
+    let raised = with_a_second_step(&site, &access).await;
+    let r = link(access, "", token_for("g-11", "e"), "e").await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("insufficient_aal")), "{}", r.text);
+    let r = link(raised, "", token_for("g-11", "f"), "f").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(level(r.body["access_token"].as_str().unwrap()), json!(["aal2", "totp", "oauth"]));
+    assert!(site.account_identities(EMAIL).await.contains(&"google:g-11".to_owned()));
 }
 
 /// `app_tokens` (auth.md "Scopes and tokens of the provider"): GitHub's token comes once, with the exchange
@@ -6250,7 +6300,7 @@ async fn the_providers_token_comes_once_and_is_kept_nowhere() {
     let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
     for given in [&token, &second] {
         for needle in [given.as_str(), &given[..8]] {
-            assert_eq!(tables_holding(&site, needle).await, Vec::<String>::new(), "{needle} in a table");
+            assert_eq!(site.tables_holding(&[needle]).await, Vec::<String>::new(), "{needle} in a table");
             assert!(!logged.contains(needle), "{needle} in the log");
         }
     }

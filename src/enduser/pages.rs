@@ -131,6 +131,23 @@ pub enum T {
     GuestAccount,
     Connect,
     Cancel,
+    StepTitle,
+    /// `{name}`: the app's, or the workspace's.
+    StepAsk,
+    /// `{name}` as in [`T::StepAsk`].
+    StepAskRecovery,
+    StepDevice,
+    /// `{n}`: which of them, counted from 1.
+    StepUnnamed,
+    RecoveryCode,
+    StepUseRecovery,
+    StepUseDevice,
+    StepLost,
+    StepForeign,
+    StepBack,
+    StepWrong,
+    StepWrongRecovery,
+    StepLocked,
 }
 
 pub fn t(lang: Lang, key: T) -> &'static str {
@@ -282,6 +299,44 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, Connect) => "Hubungkan",
         (Lang::En, Cancel) => "Cancel",
         (Lang::Id, Cancel) => "Batal",
+        (Lang::En, StepTitle) => "Confirm that it is you",
+        (Lang::Id, StepTitle) => "Pastikan ini Anda",
+        (Lang::En, StepAsk) => "Enter the 6-digit code that your authenticator app shows for {name}.",
+        (Lang::Id, StepAsk) => "Masukkan kode 6 digit yang ditampilkan aplikasi autentikator Anda untuk {name}.",
+        (Lang::En, StepAskRecovery) => "Enter one of your recovery codes for {name}. Each of them works once.",
+        (Lang::Id, StepAskRecovery) => {
+            "Masukkan salah satu kode pemulihan Anda untuk {name}. Setiap kode hanya berlaku sekali."
+        }
+        (Lang::En, StepDevice) => "Device",
+        (Lang::Id, StepDevice) => "Perangkat",
+        (Lang::En, StepUnnamed) => "Authenticator app {n}",
+        (Lang::Id, StepUnnamed) => "Aplikasi autentikator {n}",
+        (Lang::En, RecoveryCode) => "Recovery code",
+        (Lang::Id, RecoveryCode) => "Kode pemulihan",
+        (Lang::En, StepUseRecovery) => "Use a recovery code",
+        (Lang::Id, StepUseRecovery) => "Gunakan kode pemulihan",
+        (Lang::En, StepUseDevice) => "Use your authenticator app",
+        (Lang::Id, StepUseDevice) => "Gunakan aplikasi autentikator Anda",
+        (Lang::En, StepLost) => {
+            "If you have lost your device and your recovery codes, ask the app's support to reset your second step."
+        }
+        (Lang::Id, StepLost) => {
+            "Jika perangkat dan kode pemulihan Anda hilang, minta dukungan aplikasi untuk mereset langkah kedua Anda."
+        }
+        (Lang::En, StepForeign) => "If you did not set this up, ask the app's support.",
+        (Lang::Id, StepForeign) => "Jika bukan Anda yang mengaturnya, hubungi dukungan aplikasi.",
+        (Lang::En, StepBack) => "Back to your account",
+        (Lang::Id, StepBack) => "Kembali ke akun Anda",
+        (Lang::En, StepWrong) => "This code is not right or has been used. Enter the one that your app shows now.",
+        (Lang::Id, StepWrong) => {
+            "Kode ini salah atau sudah dipakai. Masukkan kode yang sedang ditampilkan aplikasi Anda."
+        }
+        (Lang::En, StepWrongRecovery) => "This recovery code is not right or has been used.",
+        (Lang::Id, StepWrongRecovery) => "Kode pemulihan ini salah atau sudah dipakai.",
+        (Lang::En, StepLocked) => "Too many wrong codes. No code is accepted for a while; try again later.",
+        (Lang::Id, StepLocked) => {
+            "Terlalu banyak kode salah. Untuk sementara tidak ada kode yang diterima; coba lagi nanti."
+        }
     }
 }
 
@@ -406,6 +461,17 @@ impl Page {
             esc(value),
             extra
         );
+        self
+    }
+
+    /// One of `options`, each its value and its text; `chosen` is the value of the one that it begins with.
+    pub fn select(&mut self, label: &str, name: &str, options: &[(String, String)], chosen: &str) -> &mut Self {
+        let _ = write!(self.body, "<label>{}<select name=\"{}\">", esc(label), esc(name));
+        for (value, text) in options {
+            let selected = if value == chosen { " selected" } else { "" };
+            let _ = write!(self.body, "<option value=\"{}\"{selected}>{}</option>", esc(value), esc(text));
+        }
+        self.body.push_str("</select></label>");
         self
     }
 
@@ -576,8 +642,10 @@ h1{font-size:22px;margin:0 0 16px}\
 .brand{color:#555;margin:0 0 20px;font-size:14px}\
 .logo{display:block;max-height:48px;max-width:160px;margin:0 0 16px}\
 label{display:block;margin:0 0 14px;font-size:14px;font-weight:600}\
-input{display:block;width:100%;margin-top:6px;padding:10px 12px;font:inherit;border:1px solid #c9ccd3;border-radius:8px}\
-input:focus{outline:2px solid var(--accent);outline-offset:1px}\
+input,select{display:block;width:100%;margin-top:6px;padding:10px 12px;font:inherit;border:1px solid #c9ccd3;\
+border-radius:8px}\
+select{background:#fff;color:inherit}\
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px}\
 button{width:100%;padding:11px;font:inherit;font-weight:600;border:0;border-radius:8px;\
 background:var(--accent);color:var(--on-accent);cursor:pointer;margin:4px 0 8px}\
 button.secondary{background:#e9eaee;color:#16181d}\
@@ -586,9 +654,10 @@ form{margin:0 0 16px}\
 .link{margin:8px 0;font-size:14px}\
 a{color:inherit}\
 ul{padding-left:20px}\
+.key{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}\
 footer{margin-top:24px;font-size:13px;color:#666}\
 @media (prefers-color-scheme:dark){body{background:#111317;color:#e8e9ec}main{background:#1b1e24}\
-.brand,footer{color:#a4a8b1}input{background:#111317;color:inherit;border-color:#3a3f49}\
+.brand,footer{color:#a4a8b1}input,select{background:#111317;color:inherit;border-color:#3a3f49}\
 button.secondary{background:#2a2e36;color:#e8e9ec}.error{background:#3a1418;color:#ffb3b9}}";
 
 /// `/assets/accent/<rrggbb>.css`: the project's colour and the text colour

@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
         .route("/signin/code", post(signin::code))
         .route("/signin/link", get(signin::link_page).post(signin::link))
         .route("/signin/password/set", post(signin::set_password))
+        .route("/signin/step", get(signin::step::page).post(signin::step::answer))
         // Every sign-in provider (auth.md "Sign-in providers"); the static
         // paths above and below win over `{key}`.
         .route("/signin/{key}", post(signin::provider::start))
@@ -80,6 +81,10 @@ pub fn router(state: AppState) -> Router {
         .route("/account/email", post(account::email_start))
         .route("/account/email/verify", post(account::email_verify))
         .route("/account/password", post(account::password))
+        .route("/account/step", post(account::step::add))
+        .route("/account/step/verify", post(account::step::verify))
+        .route("/account/step/remove", post(account::step::remove))
+        .route("/account/step/codes", post(account::step::codes))
         .route("/account/reauth", post(account::reauth))
         .route("/account/reauth/code", post(account::reauth_code))
         .route("/account/reauth/verify", post(account::reauth_verify))

@@ -185,7 +185,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
             return Err(Error::banned().into());
         }
         let holder = holder_user(made.holder, &email);
-        let proof = Proof { user: &holder, way: "pwd".into(), attempt: None, rehash: None };
+        let proof = Proof::of(&holder, "pwd");
         return Ok(signed_in(state, ctx, &mut conn, &client, proof, env_of(ctx)).await?);
     }
 
@@ -389,7 +389,7 @@ async fn anonymous(state: &AppState, ctx: &Ctx, client: &Client, metadata: &Valu
     };
     let made = store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or(Error::unavailable())?;
     let holder = holder_user(made.holder, "");
-    let proof = Proof { user: &holder, way: "anonymous".into(), attempt: None, rehash: None };
+    let proof = Proof::of(&holder, "anonymous");
     Ok(signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await?)
 }
 

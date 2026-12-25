@@ -33,7 +33,7 @@ use crate::enduser::signin::{CodeError, CodeRequest};
 use crate::enduser::store::{self, KeyAccount, NewAccount, USER_HELD};
 use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{connect, member, notices, signin, token};
+use crate::enduser::{connect, factors, member, notices, signin, token};
 use crate::params;
 use crate::password;
 use crate::state::AppState;
@@ -508,6 +508,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     let set_ban = "UPDATE auth.consents SET banned_until = $3::timestamptz, updated_at = now() \
                     WHERE project_id = $1 AND user_id = $2";
     let (held, sign_out) = (sign_out_held_sql(), project_sign_out_sql());
+    let (forgive, wrong_codes) = factors::forgive(factors::Owner::Account { project, id });
     let event = events_sql("user.updated", "c.project_id = $1 AND c.user_id = $2 AND c.updated_at = now()", false);
     let answer = format!(
         "SELECT {account} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -556,6 +557,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
             statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
             statements.push(statement(END_WAITING, params![project, holder]));
             statements.push(statement(END_CODES, params![project, holder, address, client_id]));
+            statements.push(statement(&forgive, wrong_codes.clone()));
         }
         if b.user_metadata.is_some() || b.app_metadata.is_some() {
             let (user, user_gone) = patch(b.user_metadata.as_ref(), &[]);
@@ -710,12 +712,17 @@ async fn delete(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     let gone = events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
     let mut statements: Vec<Statement<'_>> =
         vec![statement(&gone, params![project, holder]), audit::event(project, holder, "auth.user_deleted", &told)];
-    let tables = ["auth.identities", "auth_private.project_passwords", "auth_private.refresh_tokens"];
-    let deletes: Vec<String> = tables
-        .iter()
-        .chain(["auth_private.grants", "auth_private.challenges", "auth_private.sessions"].iter())
-        .map(|table| format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"))
-        .collect();
+    let tables = [
+        "auth.identities",
+        "auth_private.project_passwords",
+        "auth_private.factors",
+        "auth_private.refresh_tokens",
+        "auth_private.grants",
+        "auth_private.challenges",
+        "auth_private.sessions",
+    ];
+    let deletes: Vec<String> =
+        tables.iter().map(|table| format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2")).collect();
     statements.extend(deletes.iter().map(|sql| statement(sql, params![project, holder])));
     let (old, client_id) = (found.email.as_deref(), api.project.project_ref.as_str());
     statements.push(statement(END_CODES, params![project, holder, old, client_id]));

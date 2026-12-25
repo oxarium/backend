@@ -38,6 +38,7 @@ pub mod platform_backup;
 pub mod policy;
 pub mod pool;
 pub mod principal;
+pub mod qr;
 pub mod ratelimit;
 pub mod repo;
 pub mod server;

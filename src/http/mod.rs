@@ -259,6 +259,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/users/{user_id}/ban", post(users::ban_account))
         .route("/v1/projects/{project_id}/users/{user_id}/unban", post(users::unban_account))
         .route("/v1/projects/{project_id}/users/{user_id}/password-link", post(users::account_password_link))
+        .route("/v1/projects/{project_id}/users/{user_id}/second-step/reset", post(users::reset_account_second_step))
         .route(
             "/v1/projects/{project_id}/users/{user_id}/attributes",
             axum::routing::patch(users::write_account_attributes),
@@ -274,6 +275,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/ban", post(users::ban))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/unban", post(users::unban))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/sessions/revoke", post(users::revoke_sessions))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/second-step/reset", post(users::reset_second_step))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/export", get(users::export))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/attributes", patch(users::write_attributes))
         .route(

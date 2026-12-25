@@ -28,6 +28,7 @@ pub mod browser_key;
 pub mod clients;
 pub mod device;
 pub mod ended;
+pub mod factors;
 pub mod flow;
 pub mod google;
 pub mod gotrue;

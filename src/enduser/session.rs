@@ -28,6 +28,16 @@ pub struct Proof<'a> {
     pub attempt: Option<store::Attempt>,
     /// A new hash of the checked password, made with the current parameters.
     pub rehash: Option<crate::enduser::store::Rehash>,
+    /// The session that asked for this one: the second step that it passed is
+    /// this one's as well.
+    pub step_of: Option<Uuid>,
+}
+
+impl<'a> Proof<'a> {
+    /// `user` came in by `way`, and proved nothing more.
+    pub fn of(user: &'a User, way: impl Into<Way<'a>>) -> Self {
+        Self { user, way: way.into(), attempt: None, rehash: None, step_of: None }
+    }
 }
 
 /// Tokens for a project's app.
@@ -102,6 +112,7 @@ pub async fn complete(
             replaces: None,
             attempt: proof.attempt.as_ref(),
             project_id: Some(app.client.row.project_id),
+            step: None,
         },
         refresh: NewRefresh {
             id: Uuid::now_v7(),
@@ -114,7 +125,9 @@ pub async fn complete(
             scope: app.scope,
             env: app.env.as_str(),
             confidential: false,
+            step: None,
         },
+        step_of: proof.step_of,
         rehash: proof.rehash.as_ref(),
         give_back: store::give_back_bans(&ctx.macs, &user.email, Some(app.client.row.project_id)),
         open: app.open,

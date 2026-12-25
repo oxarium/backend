@@ -3,7 +3,12 @@
  "differences": [
   {
    "phase": "B",
-   "reason": "Not served yet: phase B (MFA, passkeys). Passkey calls need a browser's WebAuthn and are not in this script."
+   "field": "*identity_data.theme",
+   "reason": "By design (auth.md, \"The user\"): identity_data of the email identity shows the account's metadata as it is now. GoTrue keeps there what the account was made with. An extra field."
+  },
+  {
+   "step": "getUser: an admin took the factor",
+   "reason": "By design (auth.md, second step): when a key takes a factor away, every session of the account ends. At GoTrue they go on at aal1."
   },
   {
    "phase": "C",
@@ -41,9 +46,9 @@
    "reason": "With HS256 supabase-js checks the token through GET /user; with ES256 it verifies locally against the JWKS. The claims it returns are compared in 'token claims'."
   },
   {
-   "step": "token claims",
+   "step": "token claims*",
    "field": "note:*",
-   "reason": "By design: our access token also carries sid, scope, env, client_id and jti (auth.md \"Tokens\"), which GoTrue's has not."
+   "reason": "By design: our access token also carries sid, scope, env, client_id and jti, and the verified factors of an account that has some (auth.md \"Tokens\"), which GoTrue's has not."
   },
   {
    "step": "password: sign-in",

@@ -11,7 +11,7 @@ use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
 use crate::http::handlers::path_id;
 use crate::service::accounts;
-use crate::service::users::{self as service, BanRequest, DetailQuery, EraseRequest, ListQuery};
+use crate::service::users::{self as service, BanRequest, DetailQuery, EraseRequest, ListQuery, ResetRequest};
 use crate::state::AppState;
 
 pub async fn list_workspace(
@@ -53,6 +53,17 @@ pub async fn delete_account(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn reset_account_second_step(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+    ApiJson(req): ApiJson<ResetRequest>,
+) -> AppResult<impl IntoResponse> {
+    caller.recent(&state).await?;
+    accounts::reset_second_step(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn account(
     State(state): State<AppState>,
     Auth(caller): Auth,
@@ -78,6 +89,17 @@ pub async fn erase(
 ) -> AppResult<impl IntoResponse> {
     caller.recent(&state).await?;
     service::erase(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn reset_second_step(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+    ApiJson(req): ApiJson<ResetRequest>,
+) -> AppResult<impl IntoResponse> {
+    caller.recent(&state).await?;
+    service::reset_second_step(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

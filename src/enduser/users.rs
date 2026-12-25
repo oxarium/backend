@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
 use crate::enduser::attributes::{Definition, Write};
+use crate::enduser::factors::listed_sql;
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
 use crate::wsdb::{Conn, DbResult, ToParam, rows, statement};
@@ -507,18 +508,20 @@ pub async fn admin_list(conn: &mut Conn, project: Option<Uuid>, f: &Filter) -> D
 }
 
 /// A user with the projects they used (ids; the control plane adds the
-/// names), the attributes the workspace (and `project`) sees, and the
-/// number of open sessions.
+/// names), the second step of the sign-in pages, the attributes the
+/// workspace (and `project`) sees, and the number of open sessions.
 pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>) -> DbResult<Option<Value>> {
     let sql = format!(
         "SELECT {} || jsonb_build_object( \
                 'used_projects', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', c.project_id, \
                                     'joined_at', c.granted_at, 'last_seen_at', c.last_seen_at) ORDER BY c.granted_at) \
                                     FROM auth.consents c WHERE c.user_id = u.id), '[]'::jsonb), \
+                'factors', {}, \
                 'attributes', {}, \
                 'sessions', (SELECT count(*) FROM auth_private.sessions s WHERE s.user_id = u.id AND s.expires_at > now())) \
            FROM auth.users u WHERE u.id = $1",
         admin_object("(SELECT c.granted_at FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2::uuid)"),
+        listed_sql("f.user_id = u.id AND f.project_id IS NULL", ""),
         attributes_sql("u.id", "$2::uuid"),
     );
     conn.query_opt(&sql, params![user_id, project]).await
@@ -663,9 +666,13 @@ pub struct ErasedAccount {
 }
 
 /// Everything stored about a user, as JSON (UU PDP; the admin's export and
-/// the user's own are the same): profile, sign-in methods, attributes,
-/// consents, sessions. Never a hash, code or token.
-pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Value>> {
+/// the user's own are the same): profile, sign-in methods, second steps
+/// (`project_id`: `null` for the one of the sign-in pages), attributes,
+/// consents, sessions. Never a hash, secret, code or token. Nothing of the
+/// accounts in the projects `without`.
+pub async fn export(conn: &mut Conn, user_id: Uuid, without: &[Uuid]) -> DbResult<Option<Value>> {
+    let without = format!("{{{}}}", without.iter().map(Uuid::to_string).collect::<Vec<_>>().join(","));
+    let shown = |project: &str| format!("NOT coalesce({project} = ANY($2::uuid[]), false)");
     let sql = format!(
         "SELECT jsonb_build_object( \
            'user', jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
@@ -674,24 +681,31 @@ pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Value>> {
                     'created_at', u.created_at, 'updated_at', u.updated_at, 'last_seen_at', u.last_seen_at), \
            'identities', COALESCE((SELECT jsonb_agg(jsonb_build_object('provider', i.provider, 'subject', i.subject, \
                                      'created_at', i.created_at) ORDER BY i.created_at) \
-                                     FROM auth.identities i WHERE i.user_id = u.id), '[]'::jsonb), \
+                                     FROM auth.identities i WHERE i.user_id = u.id AND {identities}), '[]'::jsonb), \
            'password', (SELECT jsonb_build_object('updated_at', p.updated_at) FROM auth_private.passwords p \
                          WHERE p.user_id = u.id), \
+           'factors', {factors}, \
            'attributes', COALESCE((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'scope', a.scope, \
                                      'project_id', a.project_id, 'value', ua.value, 'updated_at', ua.updated_at) \
                                      ORDER BY a.name) \
                                      FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id \
-                                    WHERE ua.user_id = u.id), '[]'::jsonb), \
+                                    WHERE ua.user_id = u.id AND {attributes}), '[]'::jsonb), \
            'consents', COALESCE((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id, 'scopes', c.scopes, \
                                    'granted_at', c.granted_at, 'last_seen_at', c.last_seen_at) ORDER BY c.granted_at) \
-                                   FROM auth.consents c WHERE c.user_id = u.id), '[]'::jsonb), \
+                                   FROM auth.consents c WHERE c.user_id = u.id AND {consents}), '[]'::jsonb), \
            'sessions', COALESCE((SELECT jsonb_agg(jsonb_build_object('created_at', s.created_at, \
                                    'last_seen_at', s.last_seen_at, 'expires_at', s.expires_at, 'ip', s.ip, \
                                    'user_agent', s.user_agent, 'methods', s.amr) ORDER BY s.created_at) \
-                                   FROM auth_private.sessions s WHERE s.user_id = u.id), '[]'::jsonb)) \
-      FROM auth.users u WHERE u.id = $1"
+                                   FROM auth_private.sessions s WHERE s.user_id = u.id AND {sessions}), '[]'::jsonb)) \
+      FROM auth.users u WHERE u.id = $1",
+        identities = shown("i.project_id"),
+        factors =
+            listed_sql(&format!("f.user_id = u.id AND {}", shown("f.project_id")), ", 'project_id', f.project_id"),
+        attributes = shown("a.project_id"),
+        consents = shown("c.project_id"),
+        sessions = shown("s.project_id"),
     );
-    conn.query_opt(&sql, params![user_id]).await
+    conn.query_opt(&sql, params![user_id, without]).await
 }
 
 #[cfg(test)]

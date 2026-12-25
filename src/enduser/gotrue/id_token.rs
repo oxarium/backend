@@ -132,7 +132,7 @@ pub(super) async fn grant(state: &AppState, ctx: &Ctx, b: IdTokenBody) -> Result
         }
         Err(_) => return Err(needs_proof()),
     };
-    let proof = Proof { user: &user, way: Way::oauth(&person.key), attempt: None, rehash: None };
+    let proof = Proof::of(&user, Way::oauth(&person.key));
     signed_in(state, ctx, &mut conn, &client, proof, env_of(ctx)).await
 }
 
@@ -165,7 +165,7 @@ async fn link(
 ) -> Result<Value, Error> {
     let (client, bearer) = super::bearer(state, ctx).await?;
     if ctx.preview().is_some() {
-        return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview"));
+        return Err(Error::not_in_preview());
     }
     if !client.row.manual_linking {
         return Err(Error::new(StatusCode::NOT_FOUND, "manual_linking_disabled", "Manual linking is disabled"));
@@ -183,6 +183,7 @@ async fn link(
         project,
         user: bearer.user_id,
         session: bearer.session_id,
+        aal2: bearer.aal2,
         provider: &person.key,
         issuer: person.issuer.as_deref(),
         subject: &person.subject,
@@ -204,6 +205,7 @@ async fn link(
         }
         store::Linking::Taken => return Err(taken()),
         store::Linking::AddressTaken => return Err(email_exists()),
+        store::Linking::NeedsStep => return Err(Error::linking_needs_step()),
         store::Linking::Gone | store::Linking::Linked { .. } => return Err(Error::session_not_found()),
     }
     let user = match store::link_identity(&mut conn, &l, true).await? {
@@ -216,6 +218,7 @@ async fn link(
         }
         store::Linking::Taken => return Err(taken()),
         store::Linking::AddressTaken => return Err(email_exists()),
+        store::Linking::NeedsStep => return Err(Error::linking_needs_step()),
         _ => return Err(Error::session_not_found()),
     };
     // A guest account that took the address: as it is now (whatever anybody
@@ -224,7 +227,7 @@ async fn link(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { user: &user, way: Way::oauth(&person.key), attempt: None, rehash: None };
+    let proof = Proof { step_of: Some(bearer.session_id), ..Proof::of(&user, Way::oauth(&person.key)) };
     signed_in(state, ctx, &mut conn, &client, proof, env_of(ctx)).await
 }
 

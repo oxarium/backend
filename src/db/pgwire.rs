@@ -284,6 +284,10 @@ fn statement_name(name: u64) -> String {
     format!("s{name}")
 }
 
+/// The server ended the transaction because it and another waited for each
+/// other.
+pub const DEADLOCK_DETECTED: &str = "40P01";
+
 /// The server no longer has a name this connection made (`26000`), or a
 /// named statement's result changed its shape (`0A000` "cached plan must
 /// not change result type").
@@ -745,10 +749,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     /// their queries with `LIMIT`). The first server error is returned after
     /// ReadyForQuery, so the connection stays usable.
     ///
-    /// With [`PgConn::name_statements`]: when the server lost a name, all
-    /// names are forgotten, and a pipeline that ran as its own implicit
-    /// transaction (so nothing of it stayed) runs once more. Inside a
-    /// transaction block that is an error like any other.
+    /// A pipeline that ran as its own implicit transaction (so nothing of it
+    /// stayed) runs once more when the server ended it because it and another
+    /// transaction waited for each other, and, with
+    /// [`PgConn::name_statements`], when the server lost a name; all names
+    /// are forgotten then. Inside a transaction block these are errors like
+    /// any other.
     pub async fn pipeline(
         &mut self,
         statements: &[Statement<'_>],
@@ -762,7 +768,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     /// against `max_rows`: for an answer too large to be held twice. What it
     /// was given counts for nothing when this returns an error. A pipeline
     /// that runs again has given it nothing before: a lost name is noticed
-    /// before the first row.
+    /// before the first row, and after a deadlock, which any row may meet,
+    /// one with `last` does not run again.
     pub async fn pipeline_into(
         &mut self,
         statements: &[Statement<'_>],
@@ -770,9 +777,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         mut last: Option<&mut TakeRow<'_>>,
     ) -> Result<Vec<StatementResult>, PgError> {
         let started = self.tx_status;
+        let kept = last.is_none();
         match self.pipeline_once(statements, max_rows, last.as_deref_mut()).await {
             // The names were forgotten when the answer ended ([`PgConn::note`]).
-            Err(PgError::Server(err)) if self.named.is_some() && names_in_doubt(&err) => {
+            Err(PgError::Server(err))
+                if (kept && err.code == DEADLOCK_DETECTED) || (self.named.is_some() && names_in_doubt(&err)) =>
+            {
                 let alone = started == TxStatus::Idle
                     && self.tx_status == TxStatus::Idle
                     && !statements.iter().any(|s| controls_transaction(s.sql));
@@ -1433,6 +1443,26 @@ mod tests {
                 assert!(conn.pipeline(&ask(), 10).await.is_ok(), "{code} {read}");
                 assert_eq!(conn.parses(), if names == 1 { 2 } else { 3 }, "{code} {read}");
             }
+        }
+    }
+
+    /// Nothing stays of a transaction that the server ended for a deadlock: a pipeline of its own runs once more.
+    #[tokio::test]
+    async fn a_pipeline_runs_once_more_after_a_deadlock() {
+        for (control, second, right) in [("SELECT 2", true, true), ("SELECT 2", false, false), ("COMMIT", true, false)]
+        {
+            let ask = ["SELECT 1", control].map(|sql| Statement { sql, params: Vec::new() });
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            let mut conn = PgConn::new(near);
+            let mut answer = making_answer(true, "");
+            // The second statement answers as the first, before the end of both.
+            let end = answer.split_off(answer.len() - 6);
+            answer.extend([answer.clone(), end].concat());
+            let again = if second { answer } else { making_answer(false, DEADLOCK_DETECTED) };
+            assert!(far.write_all(&making_answer(false, DEADLOCK_DETECTED)).await.is_ok());
+            assert!(far.write_all(&again).await.is_ok());
+            let done = conn.pipeline(&ask, 10).await;
+            assert_eq!(done.is_ok_and(|results| results.len() == 2), right, "{control} {second}");
         }
     }
 
