@@ -116,6 +116,8 @@ walg "$first" "st put /tmp/part basebackups_005/$lost/tar_partitions/part_001.ta
 [ -d "$stored/$id~/basebackups_005~/$lost~" ] || fail "nothing was put"
 walg "$first" "st rm basebackups_005/$lost/ > /dev/null 2>&1"
 [ ! -e "$stored/$id~/basebackups_005~/$lost~" ] || fail "the parts of a refused backup are left"
+sql "$first" "INSERT INTO t VALUES (0, 'one for the next segment')"
+rows=$((rows + 1))
 sql "$first" "SELECT pg_switch_wal()" > /dev/null
 for _ in $(seq 100); do
 	segment=$(sql "$first" "SELECT last_archived_wal FROM pg_stat_archiver")
@@ -158,6 +160,11 @@ recovery_target_action = 'promote'
 hot_standby = off
 CONF
 start "$second"
+# pg_ctl is content with a consistent state; clients get in once the archive is replayed.
+for _ in $(seq 150); do
+	! sql "$second" "SELECT" > /dev/null 2>&1 || break
+	sleep 0.2
+done
 [ "$(sql "$second" "SELECT count(*) FROM t")" = "$rows" ] || fail "$(sql "$second" "SELECT count(*) FROM t") rows came back, not $rows"
 backup "$second"
 [ "$(backups "$second")" = "$pushed" ] || fail "the copy's list has $(backups "$second"), not $pushed"
