@@ -1,4 +1,4 @@
-//! Alerts (OB-02, contract insights.md "Alerts"): eight fixed rules, one
+//! Alerts (OB-02, contract insights.md "Alerts"): ten fixed rules, one
 //! alert per (rule, target) while its condition holds, one message to the
 //! workspace's channels when it fires and one when it resolves.
 //!
@@ -42,7 +42,7 @@ pub struct Rule {
 
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 
-pub static RULES: [Rule; 9] = [
+pub static RULES: [Rule; 10] = [
     Rule { name: "deploy_failed", locked: false, thresholds: &[], quiet: None, manual: false, sql: DEPLOY_FAILED },
     Rule {
         name: "error_spike",
@@ -62,6 +62,14 @@ pub static RULES: [Rule; 9] = [
         sql: CRASH_LOOP,
     },
     Rule { name: "database_failed", locked: false, thresholds: &[], quiet: None, manual: false, sql: DATABASE_FAILED },
+    Rule {
+        name: "sign_in_unavailable",
+        locked: false,
+        thresholds: &[],
+        quiet: None,
+        manual: false,
+        sql: SIGN_IN_UNAVAILABLE,
+    },
     Rule {
         name: "payment_connection_error",
         locked: false,
@@ -105,6 +113,9 @@ struct Condition {
     environment_id: Option<Uuid>,
     summary: String,
     details: Value,
+    /// Since when it holds, for a rule that knows it: the alert begins there, not with the pass.
+    #[sqlx(default)]
+    since: Option<OffsetDateTime>,
 }
 
 // Environment-scoped rules look at production only: preview environments
@@ -263,6 +274,32 @@ SELECT l.workspace_id, l.id::text AS key, 'ledger' AS target_type, l.id::text AS
                     WHERE a.rule = 'ledger_integrity_failed' AND a.key = l.id::text AND a.status = 'resolved'
                       AND a.resolved_at > coalesce(l.integrity_checked_at, '-infinity'))";
 
+/// Nobody could sign in to a workspace's apps for five minutes, because its database does not
+/// answer ([`crate::reach`]). An open one ends when the database answers, not when somebody begins
+/// to restore or move it.
+const SIGN_IN_UNAVAILABLE: &str = "\
+SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text AS target_id,
+       d.ref AS target_name, NULL::uuid AS project_id, NULL::uuid AS environment_id,
+       format('End users of %s cannot sign in: %s', w.name,
+              CASE WHEN x.away THEN 'its database is being restored or moved'
+                   WHEN d.status = 'failed' THEN 'its database has failed'
+                   WHEN r.reason = 'router' THEN 'the part of Oxarium that leads to the databases is not running'
+                   WHEN r.reason = 'refused' THEN 'its database refuses the connection'
+                   ELSE 'its database does not answer' END) AS summary,
+       jsonb_build_object('reason', CASE WHEN d.status = 'failed' THEN 'database' ELSE r.reason END) AS details,
+       r.since
+  FROM databases d
+  JOIN workspace_auth a ON a.workspace_id = d.workspace_id AND a.enabled
+  JOIN workspaces w ON w.id = d.workspace_id
+  LEFT JOIN database_reach r ON r.database_id = d.id
+ CROSS JOIN LATERAL (SELECT d.op IS NOT NULL OR d.status NOT IN ('ready', 'failed')
+                            OR d.maintenance->>'reason' IS NOT DISTINCT FROM 'node_lost' AS away) x
+ WHERE d.kind = 'workspace' AND d.deleted_at IS NULL AND d.status NOT IN ('archived', 'deleting')
+   AND (r.answers IS FALSE AND r.since < now() - interval '5 minutes' AND NOT x.away
+        OR r.answers IS NOT TRUE
+            AND EXISTS (SELECT 1 FROM alerts o
+                         WHERE o.rule = 'sign_in_unavailable' AND o.key = d.id::text AND o.status = 'firing'))";
+
 // ------------------------------------------------------------------ settings
 
 /// A workspace's switch and thresholds of one rule (defaults filled in).
@@ -399,8 +436,8 @@ async fn reconcile(
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO alerts (id, workspace_id, rule, key, target_type, target_id, target_name, project_id, \
-                                 environment_id, status, summary, details) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'firing', $10, $11)",
+                                 environment_id, status, summary, details, started_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'firing', $10, $11, COALESCE($12, now()))",
         )
         .bind(id)
         .bind(c.workspace_id)
@@ -413,6 +450,7 @@ async fn reconcile(
         .bind(c.environment_id)
         .bind(&c.summary)
         .bind(&c.details)
+        .bind(c.since)
         .execute(&mut *conn)
         .await?;
         changes.push(Change { alert_id: id, fired: true });
@@ -723,7 +761,7 @@ mod tests {
 
     #[test]
     fn defaults_fill_in_and_locked_rules_stay_on() {
-        let [_, spike, _, crash, _, _, _, ledger, credit] = &RULES;
+        let [_, spike, _, crash, _, _, _, _, ledger, credit] = &RULES;
         assert_eq!((spike.name, crash.name, ledger.name), ("error_spike", "crash_loop", "ledger_integrity_failed"));
         assert_eq!(credit.name, "credit_low");
         let s = Setting::of(spike, Some((true, json!({ "min_errors": 5 }))));

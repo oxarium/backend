@@ -1,6 +1,6 @@
 //! Whether each Workspace DB answers, and since when (`src/reach.rs`): found out without anybody
 //! signing in, written down when it changes, and said by the sign-in settings, the installation
-//! page and the status page.
+//! page, the status page and an alert.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::stack::Stack;
 use http::StatusCode;
 use oxarium_backend::enduser::relay;
-use oxarium_backend::{reach, status};
+use oxarium_backend::{alerts, reach, status};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::sync::watch;
@@ -61,6 +61,14 @@ async fn set(stack: &Stack, what: &str) {
 async fn refuse(stack: &Stack, sqlstate: Option<&'static str>) {
     stack.router.refuse(sqlstate);
     tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// This process forgets what it wrote, as it does of a database without connections: the next
+/// change is written at once.
+async fn forget(stack: &Stack) {
+    let state = &stack.app.state;
+    assert!(state.wsdb.acquire(state, &stack.db_ref).await.is_err(), "nothing is left to go back to the pool");
+    state.wsdb.prune();
 }
 
 /// The last try was long ago: tried again.
@@ -154,6 +162,76 @@ async fn sign_in_that_does_not_work_is_known_and_said() {
     assert_eq!(settings(&stack).await["unavailable"], Value::Null);
     assert_eq!(installation().await["unavailable"], json!([]));
     assert_eq!(reading().await, "operational");
+    stack.teardown().await;
+}
+
+/// One message when nobody could sign in for 5 minutes, one when somebody can again; none because
+/// the database is being moved or restored, and then the time starts anew.
+#[tokio::test]
+async fn an_alert_says_since_when_end_users_cannot_sign_in() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let fired = async || {
+        let changes = alerts::pass(&app.state).await.unwrap();
+        changes.iter().map(|c| c.fired).collect::<Vec<bool>>()
+    };
+    let alert = async || -> (String, String, OffsetDateTime) {
+        sqlx::query_as("SELECT status, summary, started_at FROM alerts WHERE rule = 'sign_in_unavailable'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+    };
+    const MOVED: &str = "databases SET op = 'move', op_started_at = now(), status = 'moving' WHERE kind = 'workspace'";
+    const QUEUED: &str =
+        "databases SET maintenance = '{\"kind\": \"move\", \"reason\": \"node_lost\"}' WHERE kind = 'workspace'";
+    const BACK: &str = "databases SET op = NULL, op_started_at = NULL, status = 'ready', maintenance = NULL \
+                        WHERE kind = 'workspace'";
+    let rules = app.get(&format!("/v1/workspaces/{}/alert-rules", owner.workspace_id), &owner.auth).await;
+    let rule = rules.body["data"].as_array().unwrap().iter().find(|r| r["rule"] == "sign_in_unavailable").unwrap();
+    assert_eq!((&rule["enabled"], &rule["locked"]), (&json!(true), &json!(false)));
+
+    refuse(&stack, Some("57P03")).await;
+    sweep(&stack, Some("database")).await;
+    set(&stack, "database_reach SET since = now() - interval '4 minutes'").await;
+    assert!(fired().await.is_empty(), "4 minutes");
+
+    // Moved meanwhile, or in the queue of a server that was lost: not meant, whatever the time says; and
+    // it is forgotten.
+    for away in [MOVED, QUEUED] {
+        set(&stack, "database_reach SET since = now() - interval '6 minutes'").await;
+        set(&stack, away).await;
+        assert!(fired().await.is_empty(), "{away}");
+        assert_eq!(settings(&stack).await["unavailable"], Value::Null, "{away}");
+        again(&stack).await;
+        assert_eq!(noted(&stack).await, None, "{away}");
+        set(&stack, BACK).await;
+
+        // It does not answer afterwards either: the time starts anew.
+        forget(&stack).await;
+        let since = sweep(&stack, Some("database")).await;
+        assert!(OffsetDateTime::now_utc() - since < time::Duration::minutes(1));
+    }
+    set(&stack, "database_reach SET since = now() - interval '6 minutes'").await;
+    let since = noted(&stack).await.unwrap().1;
+    assert_eq!(fired().await, [true]);
+    let (state, summary, started_at) = alert().await;
+    assert_eq!((state.as_str(), started_at), ("firing", since), "since it does not answer, not since the pass");
+    assert_eq!(summary, "End users of Acme cannot sign in: its database does not answer");
+    assert!(fired().await.is_empty(), "one message");
+
+    // Somebody restores it: nobody can sign in yet, so that is not over.
+    set(&stack, MOVED).await;
+    again(&stack).await;
+    assert!(fired().await.is_empty(), "nothing is over");
+    let (state, summary, _) = alert().await;
+    assert_eq!((state.as_str(), summary.ends_with("its database is being restored or moved")), ("firing", true));
+    set(&stack, BACK).await;
+    assert!(fired().await.is_empty(), "back, and nobody has reached it");
+
+    refuse(&stack, None).await;
+    sweep(&stack, None).await;
+    assert_eq!(fired().await, [false]);
+    assert_eq!(alert().await.0, "resolved");
     stack.teardown().await;
 }
 
