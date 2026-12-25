@@ -6,11 +6,13 @@
 //! a second statement. Table data is piped `COPY` to `COPY`, one message at
 //! a time.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::JobError;
 use super::access::{self, Api};
 use super::catalog::{self, Catalog, Function, Table, View, ident, literal, qualified, valid_name};
+use super::names::Moved;
 use super::report::{DatabaseReport, ExtensionReport, Policy, RoleReport, TableReport, clip, push};
 use super::source::{self, SESSION_SETTINGS, Stream};
 use crate::db::migrations::LOCKED_SCHEMAS;
@@ -259,6 +261,8 @@ pub struct Restorer<'a, S, T> {
     pub dst: &'a mut PgConn<T>,
     pub report: DatabaseReport,
     schemas: HashSet<String>,
+    /// The source's extensions that are elsewhere here.
+    pub(super) moved: Moved,
     /// `schema.name` of the tables created.
     created: HashSet<(String, String)>,
     /// The functions that came, by their oid at the source.
@@ -268,13 +272,22 @@ pub struct Restorer<'a, S, T> {
 impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
     pub fn new(src: &'a mut PgConn<S>, dst: &'a mut PgConn<T>, report: DatabaseReport) -> Self {
         let schemas = report.schemas.iter().cloned().collect();
-        Self { src, dst, report, schemas, created: HashSet::new(), functions: HashSet::new() }
+        Self { src, dst, report, schemas, moved: Moved::default(), created: HashSet::new(), functions: HashSet::new() }
     }
 
     /// One statement under a savepoint: `Ok(Ok(()))`, or the server's
     /// message after rolling it back.
     pub(super) async fn exec(&mut self, sql: &str) -> Result<Result<(), String>, JobError> {
-        match self.dst.run(&["SAVEPOINT oxa_step", sql, "RELEASE SAVEPOINT oxa_step"], 0, 0, 0).await {
+        self.exec_all(&[sql]).await
+    }
+
+    /// [`Self::exec`] of statements that go together.
+    async fn exec_all(&mut self, statements: &[&str]) -> Result<Result<(), String>, JobError> {
+        let written: Vec<Cow<'_, str>> = statements.iter().map(|sql| self.moved.written(sql)).collect();
+        let mut step = vec!["SAVEPOINT oxa_step"];
+        step.extend(written.iter().map(|sql| &**sql));
+        step.push("RELEASE SAVEPOINT oxa_step");
+        match self.dst.run(&step, 0, 0, 0).await {
             Ok(_) => Ok(Ok(())),
             Err(PgError::Server(e)) => {
                 self.dst.simple("ROLLBACK TO SAVEPOINT oxa_step").await.map_err(lost)?;
@@ -308,6 +321,10 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
 
     /// Everything, in dependency order; the caller commits.
     pub async fn run(&mut self, cat: &Catalog) -> Result<(), JobError> {
+        let extensions = "SELECT jsonb_build_array(e.extname, n.nspname) \
+                          FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace";
+        let here: Vec<(String, String)> = access::ask(self.dst, extensions).await?;
+        self.moved = Moved::new(&cat.members, &here.into_iter().collect());
         let schemas: Vec<String> = self.report.schemas.clone();
         for schema in &schemas {
             if schema != "public" {
@@ -520,7 +537,12 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
                 self.report.skip("function", format!("{}.{}({})", f.schema, f.name, f.args), "unexpected definition");
                 continue;
             }
-            match self.exec(def).await? {
+            let path = f.path.as_deref().and_then(|path| self.moved.path(path)).map(|path| {
+                format!("ALTER ROUTINE {}({}) SET search_path TO {path}", qualified(&f.schema, &f.name), f.args)
+            });
+            let mut statements = vec![def];
+            statements.extend(path.as_deref());
+            match self.exec_all(&statements).await? {
                 Ok(()) => {
                     self.report.count("functions");
                     self.functions.insert(f.oid);
