@@ -14,7 +14,7 @@ use crate::compute::config::{self, ServiceConfig};
 use crate::crypto::{Aad, random_array};
 use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind};
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
-use crate::imports::report::{DomainReport, Report, VariableReport, VercelReport, clip};
+use crate::imports::report::{DomainReport, NewerTokens, Report, VariableReport, VercelReport, clip};
 use crate::imports::source::{Sealed, Source};
 use crate::imports::vercel::{self, Fetched, Target};
 use crate::imports::{JobError, job};
@@ -149,6 +149,23 @@ fn show_taken(report: &mut Value, users: bool) {
         let detail = format!("{} Taken already: {}{more}.", check["detail"].as_str().unwrap_or(""), names.join(", "));
         check["detail"] = Value::String(detail);
     }
+}
+
+/// Says in the reports of `rows` how it stands with the looks at their sources after the cutover. The looks that ended
+/// are in the report itself.
+async fn show_follows(state: &AppState, rows: &mut [ImportRow]) -> AppResult<()> {
+    let done: Vec<Uuid> = rows.iter().filter(|row| row.state == "completed").map(|row| row.id).collect();
+    if done.is_empty() {
+        return Ok(());
+    }
+    for follow in repo::imports::follows(&state.db, &done).await? {
+        let row = rows.iter_mut().find(|row| row.id == follow.import_id);
+        let sessions = row.and_then(|row| row.report.pointer_mut("/cutover/sessions")).and_then(Value::as_object_mut);
+        if let Some(sessions) = sessions {
+            sessions.insert("newer_tokens".to_owned(), json!(NewerTokens::new(&follow, None)));
+        }
+    }
+    Ok(())
 }
 
 fn in_progress() -> AppError {
@@ -661,7 +678,8 @@ fn reads_users(access: &Access, project_id: Uuid) -> bool {
 pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid, page: PageRequest) -> AppResult<Page<Import>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ImportRead, project.id)?;
-    let rows = repo::imports::list(&state.db, project.id, page.before, page.fetch_limit()).await?;
+    let mut rows = repo::imports::list(&state.db, project.id, page.before, page.fetch_limit()).await?;
+    show_follows(state, &mut rows).await?;
     let page = Page::from_rows(rows, page, |r| r.id);
     let users = reads_users(&access, project.id);
     let data = page.data.into_iter().map(|row| view(row, users)).collect();
@@ -669,7 +687,8 @@ pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid, page: Pag
 }
 
 pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Import> {
-    let (row, access) = import_access(state, caller, id, Action::ImportRead).await?;
+    let (mut row, access) = import_access(state, caller, id, Action::ImportRead).await?;
+    show_follows(state, std::slice::from_mut(&mut row)).await?;
     let users = reads_users(&access, row.project_id);
     Ok(view(row, users))
 }
@@ -702,6 +721,37 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Im
     Ok(view(repo::imports::get(&state.db, id).await?.ok_or_else(AppError::not_found)?, false))
 }
 
+/// `DELETE /v1/imports/{id}/source`: ends the looks at the source after a cutover, and with them what is left of the
+/// connection to it. One that is open needs it still.
+pub async fn erase_source(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<()> {
+    let (row, _) = import_access(state, caller, id, Action::ImportWrite).await?;
+    if !row.ended() {
+        return Err(AppError::conflict(ErrorCode::Conflict, "This import still reads its source. Cancel it instead."));
+    }
+    end_follow(state, id, "admin", &AuditCtx::from_caller(caller)).await
+}
+
+/// Ends the looks at the source of an import, if there are any, and erases the connection to it. The report keeps what
+/// they came to.
+pub async fn end_follow(state: &AppState, id: Uuid, by: &'static str, audit: &AuditCtx) -> AppResult<()> {
+    let mut tx = state.db.begin().await?;
+    let Some(row) = repo::imports::lock(&mut tx, id).await? else { return Ok(()) };
+    let Some(last) = repo::imports::end_follow(&mut *tx, id).await? else { return Ok(()) };
+    let told = NewerTokens::new(&last, Some((OffsetDateTime::now_utc(), by)));
+    repo::imports::set_newer_tokens(&mut *tx, id, &json!(told)).await?;
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(row.workspace_id), "migration.source_erased")
+            .resource(Resource::new("import", row.id, "import"))
+            .project(row.project_id)
+            .meta(json!({ "ended_by": by, "renewed": last.renewed, "opened": last.opened })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn end(
     conn: &mut PgConnection,
     audit: &AuditCtx,
@@ -726,7 +776,7 @@ async fn end(
 }
 
 /// What the approval says will be written, with the users' sessions or without.
-fn cutover_detail(report: &Report, sessions: bool) -> String {
+fn cutover_detail(report: &Report, with_sessions: bool) -> String {
     let mut parts = Vec::new();
     if let Some(db) = &report.database {
         let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
@@ -737,12 +787,15 @@ fn cutover_detail(report: &Report, sessions: bool) -> String {
             [(auth.not_imported, "do not come"), (auth.app_metadata_left, "come closed (app_metadata over 1 KiB)")];
         let less: Vec<String> = less.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
         let less = if less.is_empty() { String::new() } else { format!(" ({})", less.join(", ")) };
-        let sessions = if sessions {
+        let sessions = if with_sessions {
             format!("with {} sessions", auth.sessions.as_ref().map_or(0, |sessions| sessions.importable))
         } else {
             "without their sessions".to_owned()
         };
         parts.push(format!("import {} users {sessions}{less}", auth.importable));
+        if with_sessions && auth.sessions.as_ref().is_some_and(|sessions| sessions.random_tokens > 0) {
+            parts.push("keep the sealed connection to the source for up to 24 hours for newer tokens".to_owned());
+        }
     }
     if let Some(b) = &report.biome {
         parts.push(format!(
@@ -1056,9 +1109,10 @@ pub async fn cutover_failed(state: &AppState, row: &ImportRow, err: &JobError) -
     Ok(())
 }
 
-pub async fn cutover_done(state: &AppState, row: &ImportRow, report: &Report) -> AppResult<()> {
+pub async fn cutover_done(state: &AppState, row: &ImportRow, mut report: Report) -> AppResult<()> {
     let audit = AuditCtx::system();
-    let value = serde_json::to_value(report).map_err(|_| AppError::internal("report"))?;
+    let follow_after = report.cutover.as_mut().and_then(|cut| cut.follow_after.take());
+    let value = serde_json::to_value(&report).map_err(|_| AppError::internal("report"))?;
     let mut tx = state.db.begin().await?;
     let Some(locked) = repo::imports::lock(&mut tx, row.id).await? else { return Ok(()) };
     if locked.state != "cutting_over" || locked.attempts != row.attempts {
@@ -1067,6 +1121,11 @@ pub async fn cutover_done(state: &AppState, row: &ImportRow, report: &Report) ->
     repo::imports::set_report(&mut *tx, row.id, &value).await?;
     repo::imports::set_error(&mut *tx, row.id, None).await?;
     let summary = serde_json::to_value(&report.cutover).unwrap_or(Value::Null);
+    // Before the import's own secrets are erased.
+    if let Some(after) = follow_after {
+        let brought = summary.pointer("/sessions/written").and_then(Value::as_i64).unwrap_or(0);
+        repo::imports::follow(&mut *tx, row.id, after, brought).await?;
+    }
     end(&mut tx, &audit, &locked, "completed", "migration.cutover_completed", json!({ "cutover": summary })).await?;
     if let Some(prod_id) = repo::imports::production_environment(&mut *tx, row.project_id).await? {
         event(&mut tx, &locked, prod_id, "migration.cutover_completed", "completed", json!({ "cutover": summary }))

@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
+
+use crate::repo::imports::FollowState;
 
 /// Entries kept per list (tables, failures, policies, variables …).
 pub const LIST_MAX: usize = 1_000;
@@ -221,6 +224,9 @@ pub struct SessionsReport {
     /// Who has a session that comes, and how many of these there are.
     pub users: u64,
     pub importable: u64,
+    /// Those of the `importable` that have a random token. The next one of these tells nothing of the one before it, so
+    /// the import looks for it at the source after the cutover ([`super::follow`]).
+    pub random_tokens: u64,
     /// Sessions that stay behind: of other apps to which the source signs its users in (`other_apps`), older ones than
     /// an account or an import brings along ([`super::sessions::Limits`], `too_many`), opened without the second step
     /// of a user whose second step cannot come (`second_step`), whose key the source encrypted (`encrypted`), and
@@ -389,6 +395,15 @@ impl AuthReport {
              user) is not known here and does not go on"
                 .to_owned(),
         );
+        if sessions.random_tokens > 0 {
+            told.push(format!(
+                "{} of them have a token that the source replaces whenever it is used. For 24 hours after the cutover \
+                 the import looks for the newer ones there, once a minute, and keeps the connection to the source \
+                 sealed for that long. It erases it before that when the source has not answered for ten minutes, or \
+                 when you say so (DELETE /v1/imports/<id>/source)",
+                sessions.random_tokens
+            ));
+        }
         (if whole { found } else { "warning" }, format!("{}.", told.join(". ")))
     }
 
@@ -479,6 +494,38 @@ pub struct Check {
     pub detail: String,
 }
 
+/// The looks at the source for newer tokens after the cutover ([`super::follow`]): `cutover.sessions.newer_tokens`.
+#[derive(Debug, Serialize)]
+pub struct NewerTokens {
+    /// The connection to the source is kept sealed until then at the latest, or was erased then.
+    #[serde(with = "time::serde::rfc3339::option")]
+    source_kept_until: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    source_erased_at: Option<OffsetDateTime>,
+    /// What ended the looks: `time` (the 24 hours), `source` (it did not answer for ten minutes) or `admin`.
+    ended_by: Option<&'static str>,
+    /// The source has not answered since.
+    #[serde(with = "time::serde::rfc3339::option")]
+    silent_since: Option<OffsetDateTime>,
+    /// Sessions that got a newer token, and sessions that were new.
+    renewed: i64,
+    opened: i64,
+}
+
+impl NewerTokens {
+    /// `ended`: when the looks ended, and by what.
+    pub fn new(state: &FollowState, ended: Option<(OffsetDateTime, &'static str)>) -> Self {
+        Self {
+            source_kept_until: ended.is_none().then_some(state.until),
+            source_erased_at: ended.map(|(at, _)| at),
+            ended_by: ended.map(|(_, by)| by),
+            silent_since: state.silent_since,
+            renewed: state.renewed,
+            opened: state.opened,
+        }
+    }
+}
+
 /// Steps of a cutover already done (a retried job skips them).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CutoverReport {
@@ -494,6 +541,10 @@ pub struct CutoverReport {
     pub domains: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Value>,
+    /// Between the step `sessions` and the end of the cutover: the token of the source after which the looks for newer
+    /// ones begin ([`super::follow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_after: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biome_users: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -579,6 +630,10 @@ mod tests {
             }
         }
         assert_eq!(said(SessionsReport::default()), ("passed", "0 sessions of 0 users come along.".to_owned()));
+        // The connection to the source is kept where a session needs it, and nowhere else.
+        let kept = |random_tokens: u64| said(SessionsReport { random_tokens, ..some.clone() }).1;
+        assert!(kept(1).contains("1 of them have a token") && kept(1).contains("For 24 hours after the cutover"));
+        assert!(!kept(0).contains("24 hours"), "{}", kept(0));
         for (status, text) in [
             said(SessionsReport { unread: true, ..some }),
             AuthReport { existing: 1, ..AuthReport::default() }.signed_in(),

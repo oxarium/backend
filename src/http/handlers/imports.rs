@@ -51,6 +51,16 @@ pub async fn cancel(
     Ok(Json(imports::cancel(&state, &caller, path_id(&import_id)?).await?))
 }
 
+/// Ends the looks at the source after a cutover (migration.md "Sessions").
+pub async fn erase_source(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(import_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    imports::erase_source(&state, &caller, path_id(&import_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Always `202 Approval` (migration.md "Cutover").
 pub async fn cutover(
     State(state): State<AppState>,

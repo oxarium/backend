@@ -135,6 +135,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/imports/{import_id}", get(imports::get))
         .route("/v1/imports/{import_id}/cancel", post(imports::cancel))
         .route("/v1/imports/{import_id}/cutover", post(imports::cutover))
+        .route("/v1/imports/{import_id}/source", delete(imports::erase_source))
         .route("/v1/environments/{environment_id}/variables", get(projects::list_variables))
         .route(
             "/v1/environments/{environment_id}/variables/{key}",

@@ -140,7 +140,7 @@ fn open_sealed(state: &AppState, row: &ImportRow) -> Result<(Source, Sealed), Jo
 }
 
 /// The sealed Supabase connection.
-fn open_source(state: &AppState, row: &ImportRow) -> Result<Source, JobError> {
+pub(super) fn open_source(state: &AppState, row: &ImportRow) -> Result<Source, JobError> {
     let (Some(key_id), Some(blob)) = (row.source_key_id.as_deref(), row.source_sealed.as_deref()) else {
         return Err(JobError::internal("import without its sealed source"));
     };
@@ -543,17 +543,18 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
         let alive = || lease.check();
         cut.sessions = Some(if repo::imports::with_sessions(&state.db, row.approval_id).await? {
             let source = open_source(state, row)?;
-            sessions::import(state, row, &source, sessions::Limits::default(), &alive).await?
+            let brought = sessions::import(state, row, &source, sessions::Limits::default(), &alive).await?;
+            cut.follow_after = brought.follow_after;
+            brought.report
         } else {
             sessions::leave(state, row, &alive).await?
         });
         report.cutover = Some(cut.clone());
         save(state, row, lease, &report).await?;
-        sessions::forget(state, row).await;
     }
     report.cutover = Some(cut);
     lease.check()?;
-    crate::service::imports::cutover_done(state, row, &report).await.map_err(JobError::from)
+    crate::service::imports::cutover_done(state, row, report).await.map_err(JobError::from)
 }
 
 /// The production database, created when the environment has none.

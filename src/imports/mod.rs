@@ -8,11 +8,13 @@
 //! a workspace one: nobody's slow source keeps the others waiting. A job is
 //! leased for 60 s and renewed; one whose lease lapses is taken over by any
 //! replica and run again (the restore is one transaction, the other steps
-//! are idempotent).
+//! are idempotent). After a cutover the worker looks at the source once a
+//! minute for newer tokens of its browsers ([`follow`]).
 
 pub mod accounts;
 pub mod biome;
 pub mod catalog;
+pub mod follow;
 pub mod job;
 pub mod report;
 pub mod restore;
@@ -110,7 +112,7 @@ pub async fn run_pending(state: &AppState) -> usize {
 /// Runs the worker until the task is aborted, and its jobs end with it.
 pub async fn run(state: AppState) {
     let imports: Arc<Imports> = state.imports.clone();
-    let mut jobs = JoinSet::new();
+    let (mut jobs, mut looks) = (JoinSet::new(), JoinSet::new());
     loop {
         while jobs.len() < AT_A_TIME
             && let Some(row) = claim(&state).await
@@ -118,12 +120,23 @@ pub async fn run(state: AppState) {
             let state = state.clone();
             jobs.spawn(async move { job::run(&state, row).await });
         }
+        while looks.len() < follow::AT_A_TIME
+            && let Some(due) = follow::due(&state).await
+        {
+            let state = state.clone();
+            looks.spawn(async move { follow::look(&state, &due).await });
+        }
         tokio::select! {
             () = imports.kick.notified() => {}
             Some(ended) = jobs.join_next() => {
                 if let Err(err) = ended {
                     // Its lease lapses, and the job is run again.
                     tracing::error!(error = %err, "an import job stopped");
+                }
+            }
+            Some(ended) = looks.join_next() => {
+                if let Err(err) = ended {
+                    tracing::error!(error = %err, "a look at an import's source stopped");
                 }
             }
             () = tokio::time::sleep(POLL) => {}

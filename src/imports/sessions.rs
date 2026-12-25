@@ -1,7 +1,8 @@
 //! The sessions of a Supabase source (docs/auth-parity.md section 7 point 3): whoever is signed in to the app stays
 //! signed in when it moves. They are the cutover's last step, for the accounts that this import wrote, and each batch
-//! is read as the source has it at that moment: a browser gets a new token there about every hour. Nothing that is
-//! kept of a token opens anything by itself ([`crate::enduser::moved`]).
+//! is read as the source has it at that moment: a browser gets a new token there about every hour. What it gets after
+//! the cutover [`super::follow`] brings. Nothing that is kept of a token opens anything by itself
+//! ([`crate::enduser::moved`]).
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -26,9 +27,12 @@ use crate::state::AppState;
 use crate::wsdb::statement;
 
 /// Accounts whose sessions are asked for at once.
-const BATCH: usize = 250;
+pub(super) const BATCH: usize = 250;
 /// Sessions of one answer of the source, which are written in one statement.
 const ANSWER: usize = 5_000;
+/// Tokens of the source that may be on their way when somebody asks for the newest: they have a lower id, and are there
+/// a moment later.
+const ON_THEIR_WAY: i64 = 100;
 
 /// How many sessions come along, the newest ones: of one account (at most [`ANSWER`]), and of an import as a whole.
 #[derive(Clone, Copy, Debug)]
@@ -202,7 +206,7 @@ impl SourceSession {
 
 /// An account that may get the sessions of its user.
 #[derive(Deserialize)]
-struct Owner {
+pub(super) struct Owner {
     /// The user's id at the source.
     id: Uuid,
     /// The row that holds the account here (none is there before the cutover).
@@ -237,15 +241,22 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) async fn open(src: &mut SourceConn, columns: &Columns, limits: Limits) -> Result<Self, JobError> {
+    pub(super) fn new(columns: &Columns, limits: Limits) -> Self {
         let mut reader = Self { report: SessionsReport::default(), limits, sql: None, after: None };
         if columns.has("sessions", "user_id") && columns.has("refresh_tokens", "session_id") {
-            let terms = Terms::new(columns);
-            let bound: Vec<String> = catalog::rows_of_a_table(src, &bound_sql(&terms, limits)).await?;
-            reader.after = bound.into_iter().next();
-            reader.sql = Some(sessions_sql(columns, &terms, limits));
+            reader.sql = Some(sessions_sql(columns, &Terms::new(columns), limits));
         } else {
             reader.report.unread = true;
+        }
+        reader
+    }
+
+    /// [`Self::new`] of all sessions of the source: where they are more than `limits` lets come, the older ones stay.
+    pub(super) async fn open(src: &mut SourceConn, columns: &Columns, limits: Limits) -> Result<Self, JobError> {
+        let mut reader = Self::new(columns, limits);
+        if reader.sql.is_some() {
+            let bound: Vec<String> = catalog::rows_of_a_table(src, &bound_sql(&Terms::new(columns), limits)).await?;
+            reader.after = bound.into_iter().next();
         }
         Ok(reader)
     }
@@ -300,6 +311,7 @@ impl Reader {
         }
         self.report.users += u64::from(!coming.is_empty());
         self.report.importable += coming.len() as u64;
+        self.report.random_tokens += coming.iter().filter(|c| matches!(c.opens, Opens::Random { .. })).count() as u64;
         coming
     }
 
@@ -337,7 +349,7 @@ impl Reader {
 }
 
 /// `ids` as the text of a Postgres array.
-fn array(ids: impl Iterator<Item = Uuid>) -> String {
+pub(super) fn array(ids: impl Iterator<Item = Uuid>) -> String {
     let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
     format!("{{{}}}", ids.join(","))
 }
@@ -389,8 +401,20 @@ fn owners_sql() -> String {
     owners(&who)
 }
 
+/// The next accounts after the holder `$2` for which the import `$3` brought a session.
+fn noted_sql() -> String {
+    let who = format!(
+        "c.user_id = ANY (ARRAY( \
+           SELECT m.user_id FROM auth_private.moved_accounts m \
+            WHERE m.project_id = $1::uuid AND m.user_id > $2::uuid AND m.import_id = $3::uuid \
+            ORDER BY m.user_id LIMIT {BATCH})) \
+         ORDER BY c.user_id"
+    );
+    owners(&who)
+}
+
 /// SQL: the accounts of the project `$1` that `who` says.
-fn owners(who: &str) -> String {
+pub(super) fn owners(who: &str) -> String {
     format!(
         "SELECT jsonb_build_object('id', coalesce(c.subject, c.user_id), 'holder', c.user_id, \
                                    'step', EXISTS (SELECT 1 FROM auth_private.factors f \
@@ -476,8 +500,8 @@ fn write_sql() -> String {
            SELECT n.token_id, n.token_id, decode(n.mac, 'hex'), decode(n.parent, 'hex'), n.kept, n.holder, \
                   n.session_id, $4, $1::uuid, $5, 'production', n.expires_at FROM new n), \
          noted AS ( \
-           INSERT INTO auth_private.moved_accounts AS m (user_id, project_id, sessions) \
-           SELECT x.user_id, $1::uuid, sum(x.n) \
+           INSERT INTO auth_private.moved_accounts AS m (user_id, project_id, import_id, sessions) \
+           SELECT x.user_id, $1::uuid, $2::uuid, sum(x.n) \
              FROM (SELECT holder AS user_id, 1 AS n FROM new UNION ALL SELECT user_id, -1 FROM gone) x \
             GROUP BY x.user_id \
            ON CONFLICT (user_id, project_id) DO UPDATE SET sessions = m.sessions + excluded.sessions) \
@@ -502,19 +526,19 @@ pub struct Written {
 }
 
 /// Writes the sessions of one import.
-struct Writer<'a> {
-    target: Target<'a>,
+pub(super) struct Writer<'a> {
+    pub(super) target: Target<'a>,
     macs: Macs,
     /// The project's client, for which they are.
     client: String,
     sql: String,
     /// How many may still be opened.
     room: u64,
-    done: Written,
+    pub(super) done: Written,
 }
 
 impl<'a> Writer<'a> {
-    async fn new(state: &'a AppState, row: &'a ImportRow, room: u64) -> Result<Self, JobError> {
+    pub(super) async fn new(state: &'a AppState, row: &'a ImportRow, room: u64) -> Result<Self, JobError> {
         let project = repo::projects::get(&state.db, row.project_id)
             .await?
             .ok_or_else(|| JobError::internal("the import's project vanished"))?;
@@ -524,16 +548,34 @@ impl<'a> Writer<'a> {
     }
 
     /// The accounts of the project that `sql` finds by `find`.
-    async fn owners(&self, sql: &str, find: String) -> Result<Vec<Owner>, JobError> {
+    pub(super) async fn owners(&self, sql: &str, find: String) -> Result<Vec<Owner>, JobError> {
         decoded(&self.target.run(&[statement(sql, params![self.target.row.project_id, find])]).await?)
     }
 
-    /// Whether an import noted sessions that came along ([`forget`]).
-    async fn noted(&self) -> Result<bool, JobError> {
-        let sql = "SELECT to_jsonb(EXISTS (SELECT 1 FROM auth_private.moved_accounts WHERE project_id = $1::uuid))";
-        let noted: Vec<bool> =
-            decoded(&self.target.run(&[statement(sql, params![self.target.row.project_id])]).await?)?;
-        Ok(noted.contains(&true))
+    /// Those with a session from this import, [`BATCH`] at a time ([`noted_sql`]).
+    async fn noted(&self, after: Uuid) -> Result<Vec<Owner>, JobError> {
+        let row = self.target.row;
+        let find = params![row.project_id, after, row.id];
+        decoded(&self.target.run(&[statement(&noted_sql(), find)]).await?)
+    }
+
+    /// Writes what `reader` finds at the source for `owners`. `all`: who has no session there may have one here.
+    pub(super) async fn bring(
+        &mut self,
+        src: &mut SourceConn,
+        reader: &mut Reader,
+        mut owners: Vec<Owner>,
+        all: bool,
+        alive: Alive<'_>,
+    ) -> Result<(), JobError> {
+        while !owners.is_empty() {
+            alive()?;
+            let Answer { holders, coming } = reader.next(src, &mut owners).await?;
+            if all || !coming.is_empty() {
+                self.write(holders, coming).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes what the source says of the accounts `holders`: they have the sessions `coming` there, and no others.
@@ -570,42 +612,30 @@ impl<'a> Writer<'a> {
 /// Whether the job that brings or ends sessions may go on.
 type Alive<'a> = &'a (dyn Fn() -> Result<(), JobError> + Sync);
 
+/// What the last step of a cutover did.
+pub struct Brought {
+    pub report: Value,
+    /// The token of the source after which the looks for newer ones begin ([`super::follow`]). None where no session
+    /// needs them.
+    pub follow_after: Option<i64>,
+}
+
 /// Leaves the sessions behind, as the cutover was asked to. Those that an earlier run of it brought end, but for the
 /// ones that somebody uses.
 pub async fn leave(state: &AppState, row: &ImportRow, alive: Alive<'_>) -> Result<Value, JobError> {
     let mut writer = Writer::new(state, row, 0).await?;
     if writer.target.database().await?.is_some() {
-        let next = format!(
-            "SELECT to_jsonb(user_id) FROM auth_private.moved_accounts \
-              WHERE project_id = $1::uuid AND user_id > $2::uuid ORDER BY user_id LIMIT {BATCH}"
-        );
-        let mut after = Uuid::nil();
+        // Every id that this import made is later than its own.
+        let mut after = row.id;
         loop {
             alive()?;
-            let page = writer.target.run(&[statement(&next, params![row.project_id, after])]).await?;
-            let noted: Vec<Uuid> = decoded(&page)?;
-            let Some(last) = noted.last() else { break };
+            let holders: Vec<Uuid> = writer.noted(after).await?.iter().map(|owner| owner.holder).collect();
+            let Some(last) = holders.last() else { break };
             after = *last;
-            writer.write(noted, Vec::new()).await?;
+            writer.write(holders, Vec::new()).await?;
         }
     }
     Ok(json!({ "wanted": false, "users": 0, "written": 0, "left": {} }))
-}
-
-/// Forgets which accounts got sessions: nothing brings another one after this. Without a Workspace DB that answers,
-/// `store::purge_expired` does it.
-pub async fn forget(state: &AppState, row: &ImportRow) {
-    let sql = "DELETE FROM auth_private.moved_accounts WHERE project_id = $1::uuid";
-    let target = Target { state, row };
-    let forgotten = async {
-        if target.database().await?.is_some() {
-            target.run(&[statement(sql, params![row.project_id])]).await?;
-        }
-        Ok::<_, JobError>(())
-    };
-    if let Err(err) = forgotten.await {
-        tracing::warn!(code = err.code, import = %row.id, "import: what the sessions' step noted stays for some days");
-    }
 }
 
 /// Brings the sessions of the accounts that this import wrote: the cutover's last step.
@@ -615,35 +645,36 @@ pub async fn import(
     source: &Source,
     limits: Limits,
     alive: Alive<'_>,
-) -> Result<Value, JobError> {
+) -> Result<Brought, JobError> {
     let mut writer = Writer::new(state, row, limits.all as u64).await?;
-    let mut left = Value::Object(serde_json::Map::new());
+    let (mut left, mut follow_after) = (Value::Object(serde_json::Map::new()), None);
     // Without a Workspace DB there is no account either.
     if writer.target.database().await?.is_some() {
-        let (next, again) = (owners_sql(), writer.noted().await?);
         let mut src = source::connect(state, source).await?;
         source::newest(&mut src).await.map_err(|e| source::query_error(&e))?;
         let columns = Columns::read(&mut src).await?;
         let mut reader = Reader::open(&mut src, &columns, limits).await?;
-        // Every id that this import made is later than its own.
-        let mut after = row.id;
-        loop {
-            let mut owners = writer.owners(&next, after.to_string()).await?;
-            let Some(last) = owners.last() else { break };
-            after = last.holder;
-            while !owners.is_empty() {
-                alive()?;
-                let Answer { holders, coming } = reader.next(&mut src, &mut owners).await?;
-                if again || !coming.is_empty() {
-                    writer.write(holders, coming).await?;
-                }
+        // A source whose sessions cannot be read says nothing of those that are here.
+        if !reader.report.unread {
+            let newest = "SELECT to_jsonb(coalesce(max(id), 0)) FROM auth.refresh_tokens";
+            let newest = catalog::rows::<i64>(&mut src, newest).await?.into_iter().next().unwrap_or(0);
+            // Every id that this import made is later than its own.
+            let (next, again) = (owners_sql(), !writer.noted(row.id).await?.is_empty());
+            let mut after = row.id;
+            loop {
+                let owners = writer.owners(&next, after.to_string()).await?;
+                let Some(last) = owners.last() else { break };
+                after = last.holder;
+                writer.bring(&mut src, &mut reader, owners, again, alive).await?;
             }
+            follow_after = (reader.report.random_tokens > 0).then(|| newest.saturating_sub(ON_THEIR_WAY));
         }
         catalog::finish(&mut src).await;
         src.close().await;
         left = json!(reader.report.left);
     }
-    Ok(json!({ "wanted": true, "users": writer.done.users, "written": writer.done.sessions, "left": left }))
+    let report = json!({ "wanted": true, "users": writer.done.users, "written": writer.done.sessions, "left": left });
+    Ok(Brought { report, follow_after })
 }
 
 #[cfg(test)]

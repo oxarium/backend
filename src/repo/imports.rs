@@ -329,6 +329,132 @@ pub async fn release_undecided(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Err
     .map(|r| r.rows_affected())
 }
 
+/// A look at the source after the cutover (`import_follows`).
+#[derive(FromRow)]
+pub struct Follow {
+    pub import_id: Uuid,
+    pub source_key_id: String,
+    pub source_sealed: Vec<u8>,
+    pub seen_id: i64,
+    pub after_id: i64,
+    /// Sessions that came along so far.
+    pub came: i64,
+    /// Its day is over.
+    pub over: bool,
+}
+
+/// What the report says of the looks.
+#[derive(FromRow)]
+pub struct FollowState {
+    pub import_id: Uuid,
+    pub until: OffsetDateTime,
+    pub silent_since: Option<OffsetDateTime>,
+    pub renewed: i64,
+    pub opened: i64,
+}
+
+/// Keeps the sealed source of an import that ends for the looks at it, which begin after the token `after`. The cutover
+/// brought `brought` sessions.
+pub async fn follow(db: impl PgExecutor<'_>, id: Uuid, after: i64, brought: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO import_follows (import_id, source_key_id, source_sealed, seen_id, after_id, brought) \
+         SELECT id, source_key_id, source_sealed, $2, $2, $3 FROM imports WHERE id = $1 AND source_sealed IS NOT NULL",
+    )
+    .bind(id)
+    .bind(after)
+    .bind(brought)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Takes the look that has been due for the longest time; the next one of its import is due in a minute.
+pub async fn due_follow(db: impl PgExecutor<'_>) -> Result<Option<Follow>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE import_follows SET due_at = now() + interval '1 minute' \
+          WHERE import_id = (SELECT import_id FROM import_follows WHERE due_at <= now() \
+                              ORDER BY due_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
+         RETURNING import_id, source_key_id, source_sealed, seen_id, after_id, brought + opened AS came, \
+                   until <= now() AS over",
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// The source answered. `false`: the looks have ended meanwhile.
+pub async fn follow_answered(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    let done =
+        sqlx::query("UPDATE import_follows SET silent_since = NULL WHERE import_id = $1").bind(id).execute(db).await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// The source did not answer; whether it has not for ten minutes.
+pub async fn follow_silent(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    let silent: Option<bool> = sqlx::query_scalar(
+        "UPDATE import_follows SET silent_since = coalesce(silent_since, now()) WHERE import_id = $1 \
+         RETURNING silent_since <= now() - interval '10 minutes'",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(silent == Some(true))
+}
+
+/// The look `follow` saw every token up to `upto`. What it saw first is read once more by the next one.
+pub async fn follow_saw(
+    db: impl PgExecutor<'_>,
+    follow: &Follow,
+    upto: i64,
+    renewed: u64,
+    opened: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE import_follows SET after_id = least($2, $3), seen_id = greatest(seen_id, $2), \
+                                   renewed = renewed + $4, opened = opened + $5 WHERE import_id = $1",
+    )
+    .bind(follow.import_id)
+    .bind(upto)
+    .bind(follow.seen_id)
+    .bind(i64::try_from(renewed).unwrap_or(i64::MAX))
+    .bind(i64::try_from(opened).unwrap_or(i64::MAX))
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Those of the imports `ids` whose source is still looked at.
+pub async fn follows(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<FollowState>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT import_id, until, silent_since, renewed, opened FROM import_follows WHERE import_id = ANY ($1)",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+}
+
+/// Ends the looks and erases the connection to the source; what they came to. `None`: there were none.
+pub async fn end_follow(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<FollowState>, sqlx::Error> {
+    sqlx::query_as(
+        "DELETE FROM import_follows WHERE import_id = $1 RETURNING import_id, until, silent_since, renewed, opened",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Writes into the report of an import what its looks came to.
+pub async fn set_newer_tokens(db: impl PgExecutor<'_>, id: Uuid, told: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE imports SET report = jsonb_set(report, '{cutover,sessions,newer_tokens}', $2), updated_at = now() \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(told)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 pub async fn service_id(db: impl PgExecutor<'_>, project_id: Uuid, name: &str) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT id FROM services WHERE project_id = $1 AND name = $2")
         .bind(project_id)
