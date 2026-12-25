@@ -281,8 +281,8 @@ pub async fn page(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQ
     web::with_cookies(page, &[cookie])
 }
 
-/// `POST /signin/step` (`flow`, `ticket` or `for`, `code`, `factor` or `recovery`): a right code signs the person in, or
-/// sends them on to the app or back to `/account`.
+/// `POST /signin/step` (`flow`, `ticket` or `for`, `code`, `factor` or `recovery`): a right code signs the person in,
+/// or sends them on to the app or back to `/account`.
 pub async fn answer(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let Post { form, c, pre } = match post(&state, &ctx, &body).await {
         Ok(post) => post,
