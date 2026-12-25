@@ -4602,6 +4602,7 @@ async fn delete_user_soft_keeps_the_id_and_no_way_in() {
     let access = at_a.body["access_token"].as_str().unwrap().to_owned();
     let refresh = at_a.body["refresh_token"].as_str().unwrap().to_owned();
     let path = format!("/auth/v1/admin/users/{id}");
+    // A second step in A and in B.
     let mut db = site.stack.admin().await;
     let made = sqlx::query(
         "INSERT INTO auth_private.factors (id, user_id, project_id, kind, verified_at, key_id, sealed) \
@@ -4612,12 +4613,15 @@ async fn delete_user_soft_keeps_the_id_and_no_way_in() {
     .execute(&mut db)
     .await
     .unwrap();
-    assert_eq!(made.rows_affected(), 1);
+    assert_eq!(made.rows_affected(), 2);
     db.close().await.ok();
 
     let r = admin(Method::DELETE, path.clone(), Some(json!({ "should_soft_delete": true }))).await;
     assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({})), "{}", r.text);
-    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.factors").await, 0);
+    for (project, left) in [(site.a_id, 0), (site.b_id, 1)] {
+        let factors = format!("SELECT count(*) FROM auth_private.factors WHERE project_id = '{project}'");
+        assert_eq!(site.stack.scalar(&factors).await, left);
+    }
     // Visible where the id is the point.
     let r = admin(Method::GET, path.clone(), None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
