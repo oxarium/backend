@@ -630,9 +630,9 @@ mod tests {
         let value = |k: &str| named.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
         assert_eq!(value("n"), "12345678901234567890.12", "the last one, with all its digits");
         assert_eq!(value("a"), r#"[1, {"k":"v"}]"#);
-        assert_eq!(string(&value("s")).unwrap(), "x y".into());
+        assert_eq!(string(&value("s")).unwrap(), "x y");
         assert!(matches!(string(&value("s")).unwrap(), Text::Body(_)), "no copy");
-        assert_eq!(string(&Bytes::from_static(br#""a\"\u00e9\n""#)).unwrap(), "a\"\u{e9}\n".into());
+        assert_eq!(string(&Bytes::from_static(br#""a\"\u00e9\n""#)).unwrap(), "a\"\u{e9}\n");
         assert_eq!(string(&Bytes::from_static(br#""\ud800""#)), Err(Refused::Invalid), "half a character");
         assert_eq!(arguments(&Bytes::from_static(b"5")).unwrap(), (Vec::new(), 0));
         assert_eq!(arguments(&Bytes::from_static(b"[]")).unwrap(), (Vec::new(), 0));
