@@ -4,8 +4,8 @@
 //! - **A farewell or EOF on an idle connection** (the pool's look): nothing was sent, so any
 //!   request, a write too, takes another connection.
 //! - **The connection broke after the request was sent:** a read is sent once more on another
-//!   connection; a write may have committed, so it is not, and the answer is `503` with
-//!   `Retry-After: 1` ([`Failure::Lost`]).
+//!   connection; a write may have committed, so it is not ([`Failure::Lost`]), and the answer is a
+//!   `503` that says so and does not ask for the same again.
 //! - **A prepared statement went bad** (`0A000` after DDL, `26000` after a function ran `DEALLOCATE
 //!   ALL`): nothing committed. The connection's statements are dropped on both sides and the
 //!   request is sent once more on it.
@@ -62,8 +62,8 @@ pub struct Ran {
 pub enum Failure {
     /// No connection could be had (the router, the database): nothing ran. `503`.
     Unavailable(ConnError),
-    /// A write was sent and the connection broke before its answer: it may have committed.
-    /// `503` with `Retry-After: 1`.
+    /// It was sent, a read twice, and the connection broke before the answer: a write may have
+    /// committed. `503`.
     Lost(ConnError),
     /// The deadline passed; the query was cancelled.
     Deadline,

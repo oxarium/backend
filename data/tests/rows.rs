@@ -278,3 +278,33 @@ async fn a_set_of_values_is_a_page_as_rows_are() {
     let (status, _, _) = ask(&service, "a", "GET", "/rest/v1/rpc/numbers?n=5&offset=9", &counted, "").await;
     assert_eq!(status, 416);
 }
+
+#[tokio::test]
+async fn a_write_that_got_no_answer_says_so() {
+    let schema = "row_lost";
+    let ends = "LANGUAGE sql SECURITY DEFINER AS $$SELECT pg_terminate_backend(pg_backend_pid())::int$$";
+    let sql = format!(
+        "CREATE FUNCTION ends() RETURNS int VOLATILE {ends}; CREATE FUNCTION ends_reading() RETURNS int STABLE {ends}; {}",
+        tables(schema)
+    );
+    let Some((mut admin, service)) = project(schema, &sql, 1).await else { return };
+    let before = state(&mut admin, schema).await;
+    let unknown =
+        "The connection to the database ended before it answered: it is not known whether the change was made";
+    // Whoever is told to come back does the same again. That is for what only reads.
+    for (method, path, retry, message) in [
+        ("POST", "ends", None, unknown),
+        ("POST", "ends_reading", Some("1"), "The database is not available now"),
+        ("GET", "ends", Some("1"), "The database is not available now"),
+    ] {
+        let body = if method == "GET" { "" } else { "{}" };
+        let (status, head, answer) = ask(&service, "a", method, &format!("/rest/v1/rpc/{path}"), &[], body).await;
+        let (what, answer) = (format!("{method} {path}"), value(&answer));
+        assert_eq!((status, &answer["code"]), (503, &json!("PGRST001")), "{what}: {answer}");
+        assert_eq!(answer["message"], message, "{what}");
+        assert_eq!(head.get("retry-after").and_then(|v| v.to_str().ok()), retry, "{what}");
+    }
+    let (status, _, _) = ask(&service, "a", "POST", "/rest/v1/rpc/add", &[], r#"{"n":1}"#).await;
+    assert_eq!(status, 200, "the next one has a connection");
+    assert_ne!(state(&mut admin, schema).await, before);
+}

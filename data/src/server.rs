@@ -722,6 +722,9 @@ impl<C: Connect> Service<C> {
             (ran, place)
         });
         let Ok((ran, place)) = task.await else {
+            if write {
+                return Err(lost());
+            }
             return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "PGRST000", "the request's task failed".into()));
         };
         kept.place = place;
@@ -729,6 +732,7 @@ impl<C: Connect> Service<C> {
             Ok(ran) => ran,
             // No connection within the queue's wait, or none could be opened.
             Err(Failure::Unavailable(_)) => return Err(unavailable(2)),
+            Err(Failure::Lost(_)) if write => return Err(lost()),
             Err(Failure::Lost(_)) => return Err(unavailable(1)),
             Err(Failure::Deadline) => {
                 return Err(error(
@@ -1352,6 +1356,14 @@ fn busy() -> Answer {
     );
     a.headers_mut().insert("retry-after", HeaderValue::from(1u32));
     a
+}
+
+/// A write was sent, and what came of it is not known. Without `Retry-After`: whoever did the same again could
+/// do it twice.
+fn lost() -> Answer {
+    let message =
+        "The connection to the database ended before it answered: it is not known whether the change was made";
+    error(StatusCode::SERVICE_UNAVAILABLE, "PGRST001", message.to_owned())
 }
 
 fn unavailable(retry_after: u32) -> Answer {
