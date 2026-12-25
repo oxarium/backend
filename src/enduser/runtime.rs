@@ -351,10 +351,16 @@ impl Unread {
     }
 }
 
+/// When an answer may go out at the earliest (a response extension), where
+/// its time would tell something ([`whole_then_fly`]).
+#[derive(Clone, Copy)]
+pub struct NotBefore(pub std::time::Instant);
+
 /// A request takes its place in flight once its body is whole (auth.md
 /// "Limits"): from then on only our own speed decides how long it holds it,
 /// and no client holds one by sending slowly. A body that is still arriving
-/// is counted apart ([`crate::http::bodies`]).
+/// is counted apart ([`crate::http::bodies`]). An answer that has to wait
+/// ([`NotBefore`]) has given its place back by then.
 ///
 /// A request that may write then runs to its end in a task of its own,
 /// with its place in flight and its body's bytes, even when its client goes
@@ -381,7 +387,17 @@ async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next)
         Err(response) => return response,
     };
     let rest = next.run(Request::from_parts(parts, axum::body::Body::from(bytes)));
-    if writes { crate::http::to_end::to_its_end(rest, landed).await } else { rest.await }
+    let mut response = if writes {
+        crate::http::to_end::to_its_end(rest, landed).await
+    } else {
+        let response = rest.await;
+        drop(landed);
+        response
+    };
+    if let Some(NotBefore(earliest)) = response.extensions_mut().remove() {
+        tokio::time::sleep_until(earliest.into()).await;
+    }
+    response
 }
 
 /// `Access-Control-Allow-Origin: *` and the preflight of the endpoints

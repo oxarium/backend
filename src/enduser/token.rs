@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::crypto::{Aad, looks_like_secret_key, sha256};
 use crate::enduser::flow::{is_token, new_token};
 use crate::enduser::keys::{KeySet, claims_valid};
+use crate::enduser::runtime::NotBefore;
 use crate::enduser::store::{self, Granted, NewRefresh, User};
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{browser_key, connect};
@@ -397,14 +398,16 @@ async fn authenticate(
     }
 }
 
-/// Answers a failure no sooner than [`FAILURE_FLOOR`] after its request
-/// arrived. A blocked address is told at once: an answer that waits holds a
-/// place in flight.
-async fn refuse(started: Instant, err: OAuthError) -> Response {
-    if err.status != StatusCode::TOO_MANY_REQUESTS {
-        tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
+/// The answer to a failure: no sooner than [`FAILURE_FLOOR`] after its
+/// request arrived, so that its time tells nothing. A blocked address is told
+/// at once.
+fn refuse(started: Instant, err: OAuthError) -> Response {
+    let blocked = err.status == StatusCode::TOO_MANY_REQUESTS;
+    let mut response = err.into_response();
+    if !blocked {
+        response.extensions_mut().insert(NotBefore(started + FAILURE_FLOOR));
     }
-    err.into_response()
+    response
 }
 
 // ------------------------------------------------------------------ /token
@@ -425,7 +428,7 @@ pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Resp
     let started = Instant::now();
     match token_inner(&state, &ctx, &body).await {
         Ok(answer) => success(answer),
-        Err(err) => refuse(started, err).await,
+        Err(err) => refuse(started, err),
     }
 }
 
@@ -658,7 +661,7 @@ pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
             no_store(response.headers_mut());
             response
         }
-        Err(err) => refuse(started, err).await,
+        Err(err) => refuse(started, err),
     }
 }
 

@@ -8,6 +8,7 @@ mod common;
 #[path = "common/two_projects.rs"]
 mod two_projects;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use data_encoding::{BASE64, BASE64URL_NOPAD};
 use http::{Method, StatusCode};
 use oxarium_backend::enduser::flow::SSO_COOKIE;
 use oxarium_backend::enduser::keys::KeyKind;
+use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
 use oxarium_backend::enduser::project_key_set;
 use oxarium_backend::repo::data_api::{self, DataApiRow};
 use oxarium_backend::service::data_revocations;
@@ -786,6 +788,40 @@ async fn a_blocked_address_is_told_at_once() {
         // Every other refusal takes that long at least, however fast the machine.
         assert!(quickest < Duration::from_millis(250), "{path}: {quickest:?}");
     }
+    hosted.site.stack.teardown().await;
+}
+
+/// Any other refusal waits, so that its time tells nothing. Its place in flight is the next one's by then: nobody fills
+/// them with failures that cost nothing.
+#[tokio::test]
+async fn a_refusal_that_waits_holds_no_place() {
+    let hosted = hosted().await;
+    let (site, app, peer) = (&hosted.site, &hosted.shop, "198.51.100.81:40000");
+    let settings = async || get(site, peer, &app.at("/settings"), &[("apikey", site.a.as_str())]).await.status;
+    assert_eq!(settings().await, StatusCode::OK);
+    // One place is left for the project.
+    let limits = &site.stack.app.state.enduser.limits;
+    let held = (1..IN_FLIGHT_OWNER).map(|_| limits.fly(site.a_id).unwrap()).collect::<Vec<_>>();
+    for path in ["/oauth/token", "/oauth/revoke"] {
+        let waits = Cell::new(true);
+        let refused = async {
+            let r = post(site, peer, &app.at(path), None, &[], &[("client_id", site.b.as_str())]).await;
+            waits.set(false);
+            r
+        };
+        let others = async {
+            let mut through = 0;
+            while waits.get() {
+                through += usize::from(settings().await == StatusCode::OK && waits.get());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            through
+        };
+        let (r, through) = tokio::join!(refused, others);
+        assert_eq!((r.status.as_u16(), text(&r.body, "error")), (401, "invalid_client"), "{path}: {}", r.text);
+        assert!(through > 0, "{path}: its place is taken until it is answered");
+    }
+    drop(held);
     hosted.site.stack.teardown().await;
 }
 
