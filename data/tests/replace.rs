@@ -126,7 +126,7 @@ async fn instances_replace_each_other_and_every_request_is_answered() {
     while let Some(client) = clients.join_next().await {
         client.unwrap();
     }
-    let lost = lost.lock().unwrap();
+    let lost = std::mem::take(&mut *lost.lock().unwrap());
     eprintln!("ten replacements: {} answered, {} not", answered.load(Ordering::Relaxed), lost.len());
     assert!(answered.load(Ordering::Relaxed) > 500, "requests came all the time");
     assert!(lost.is_empty(), "unanswered: {:?}", &lost[..lost.len().min(20)]);
