@@ -62,6 +62,9 @@ const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 const SETUP_AGAIN: Duration = Duration::from_secs(5);
 /// One whose schemas are too large after this long: looking costs it the whole answer.
 const TOO_LARGE_AGAIN: Duration = Duration::from_secs(30);
+/// What a request takes for its statement, parameters and settings without being charged for it: more than an
+/// ordinary one has.
+const PLANNED_FREE: usize = 8 << 10;
 /// Connections per database, both logins together, when the snapshot carries no `pool_data`.
 pub const POOL_DATA: usize = 6;
 /// The largest answer.
@@ -128,6 +131,10 @@ pub struct Service<C: Connect> {
 /// What an answer leaves behind for the one who sends it.
 #[derive(Default)]
 struct Kept {
+    /// What the request's head takes beside its connection's first buffer ([`budget::head`]), and the
+    /// charge for it.
+    head: usize,
+    head_charge: Charge,
     /// The database it was for (counted in the report).
     db_ref: Option<String>,
     /// Its place among its project's requests, until the answer is taken.
@@ -176,6 +183,15 @@ struct Texts {
     headers: String,
     cookies: String,
     search_path: String,
+}
+
+impl Texts {
+    fn weight(&self) -> usize {
+        [&self.claims, &self.sub, &self.method, &self.path, &self.headers, &self.cookies, &self.search_path]
+            .iter()
+            .map(|t| t.capacity())
+            .sum()
+    }
 }
 
 /// An answer as it is built.
@@ -352,20 +368,22 @@ impl<C: Connect> Service<C> {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (parts, body) = req.into_parts();
+        let head = budget::head(&parts);
         let cors = below_rest(parts.uri.path());
         if cors && parts.method == Method::OPTIONS && parts.headers.contains_key("access-control-request-method") {
-            return Ok(preflight());
+            return Ok(last_of(head, preflight()));
         }
         let started = Instant::now();
         let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
-        let mut kept = Kept::default();
+        let mut kept = Kept { head, ..Kept::default() };
         // Only a write has a body; it is read once the request is known to be planned (`answer`).
         let mut body = std::pin::pin!(body);
         let written = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body.as_mut());
         let answer =
             self.answer(&parts.method, &parts.uri, &parts.headers, written, &mut kept).await.unwrap_or_else(|a| a);
-        let mut sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
-        sent.body_mut().keep(kept.place);
+        let mut sent = last_of(head, self.charged(answer, kept.project.as_ref(), kept.held, ledger).await);
+        let uncharged = head - kept.head_charge.bytes().min(head);
+        sent.body_mut().keep(kept.place, kept.head_charge);
         if cors && !kept.secret_from_browser {
             allow_any_origin(sent.headers_mut());
         }
@@ -374,7 +392,7 @@ impl<C: Connect> Service<C> {
             self.report.answered(&db_ref, status, started.elapsed(), status == 503);
         }
         if !kept.body_done && !body.is_end_stream() {
-            budget::drain(&self.budget, body, crate::plan::BODY_MAX, DRAIN_WITHIN).await;
+            budget::drain(&self.budget, body, crate::plan::BODY_MAX, uncharged, DRAIN_WITHIN).await;
         }
         Ok(sent)
     }
@@ -473,6 +491,10 @@ impl<C: Connect> Service<C> {
         let db = self.db(&served.db.db_ref, served.db.pool_data);
         kept.place = Some(db.places.clone().try_acquire_owned().map_err(|_| busy())?);
         kept.project = Some(db.bytes.clone());
+        if kept.head > 0 {
+            let charge = self.budget.charge(Some(&db.bytes), kept.head, kept.head, Instant::now() + QUEUE_WAIT).await;
+            kept.head_charge = charge.ok_or_else(busy)?;
+        }
         let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
         let (schema_cache, own_timeout, default_timeout) = match role {
             Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),
@@ -482,9 +504,8 @@ impl<C: Connect> Service<C> {
 
         // The body last, and only for a request that will be planned: host, path, method, media
         // type, key, token and schema are known, and so is the table or the function's name. What
-        // arrives is charged to the project's share of the budget; the charge is held until the
-        // answer is built.
-        let (body, _body_charge) = match body {
+        // arrives is charged to the project's share of the budget, for as long as it is held.
+        let (body, body_charge) = match body {
             None => (None, Charge::default()),
             Some(_) if function.as_ref().is_some_and(|f| schema_cache.functions(&schema, f).next().is_none()) => {
                 let name = function.as_deref().unwrap_or_default();
@@ -560,6 +581,12 @@ impl<C: Connect> Service<C> {
             cookies: request_cookies(headers),
             search_path: search_path(&schema),
         };
+        // From here on the request is its statement, parameters and settings. They are charged when they are more
+        // than an ordinary one's; the body is let go when no parameter is a piece of it.
+        let body_held = if plan.holds_body() { body_charge.bytes() } else { 0 };
+        drop(body);
+        let weight = plan.weight() + texts.weight();
+        let charge = self.recharged(&db.bytes, body_charge, body_held, weight).await.ok_or_else(busy)?;
 
         let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
         let started = Instant::now();
@@ -568,11 +595,13 @@ impl<C: Connect> Service<C> {
         let cancel = self.connect.canceller();
         let (db_run, cache_version) = (db.clone(), cache.version.clone());
         let (budget, bytes) = (self.budget.clone(), db.bytes.clone());
+        let place = kept.place.take();
         // Once taken, a connection finishes its request in a task of its own, even when the client
         // goes away meanwhile (hyper then drops this future): it goes back to the pool clean instead
         // of being closed mid-exchange, and a write that was sent runs to its end. The deadline still
-        // bounds it.
+        // bounds it. The task has the request's place and charges, so what it holds counts until it ends.
         let task = tokio::spawn(async move {
+            let _charge = charge;
             let settings = crate::pipeline::Settings {
                 role: role_name,
                 claims: &texts.claims,
@@ -611,11 +640,12 @@ impl<C: Connect> Service<C> {
             {
                 db_run.stale.store(true, Ordering::Release);
             }
-            ran
+            (ran, place)
         });
-        let Ok(ran) = task.await else {
+        let Ok((ran, place)) = task.await else {
             return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "PGRST000", "the request's task failed".into()));
         };
+        kept.place = place;
         let mut ran = match ran {
             Ok(ran) => ran,
             // No connection within the queue's wait, or none could be opened.
@@ -820,6 +850,24 @@ impl<C: Connect> Service<C> {
         Ok(Planned { plan, write: true, shape: None, offset: 0, representation })
     }
 
+    /// The charge of a planned request: `body` bytes of its body's charge stay, and `weight` is added when it is
+    /// more than [`PLANNED_FREE`]; `None` when there is no room for it within the queue's wait.
+    async fn recharged(
+        &self,
+        project: &Arc<tokio::sync::Semaphore>,
+        mut held: Charge,
+        body: usize,
+        weight: usize,
+    ) -> Option<Charge> {
+        let needs = body + if weight > PLANNED_FREE { weight } else { 0 };
+        held.give_back(held.bytes().saturating_sub(needs));
+        let more = needs - held.bytes();
+        if more > 0 {
+            held.merge(self.budget.charge(Some(project), more, more, Instant::now() + QUEUE_WAIT).await?);
+        }
+        Some(held)
+    }
+
     /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
     /// answer.
     fn caller(&self, served: &Served, headers: &HeaderMap, secret_from_browser: &mut bool) -> Result<Caller, Answer> {
@@ -850,6 +898,15 @@ impl<C: Connect> Service<C> {
             },
         )
     }
+}
+
+/// The answer to a request whose head took more than its connection's first buffer (`head`) is the last on it:
+/// the connection would keep that buffer while it waits for another request.
+fn last_of(head: usize, mut answer: Sent) -> Sent {
+    if head > 0 {
+        answer.headers_mut().insert("connection", HeaderValue::from_static("close"));
+    }
+    answer
 }
 
 /// `/rest/v1…` or `/preview/<name>/rest/v1…`, served here or not.
