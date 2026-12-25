@@ -13,7 +13,7 @@ set -euo pipefail
 backend=$(realpath "$1")
 image=ghcr.io/oxarium/postgres:0.1.0-rc.3@sha256:a8be70ad44592f263f8de7d3406c2fdbaa70012435f875a092b0f68ad61e025f
 id=0193aaaa-bbbb-7ccc-8ddd-0000000000db copy=0193aaaa-bbbb-7ccc-8ddd-0000000000dc
-port=${STORAGE_PORT:-39390} work=$(mktemp -d) vol=/var/lib/postgresql storage=
+port=${STORAGE_PORT:-9390} work=$(mktemp -d) vol=/var/lib/postgresql storage=
 first=oxa-walg-$$-first second=oxa-walg-$$-second
 stored=$work/store/objects/oxarium-backups/databases~
 
@@ -43,9 +43,11 @@ mkdir "$work/store"
 storage=$!
 secret() { printf 'key/%s' "$1" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$root" -r | cut -d' ' -f1; }
 for _ in $(seq 50); do
-	[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/oxarium-backups" || true)" != 403 ] || break
+	said=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/oxarium-backups" || true)
+	[ "$said" != 403 ] || break
 	sleep 0.1
 done
+[ "$said" = 403 ] && kill -0 "$storage" || fail "the storage does not answer on port $port ($said)"
 
 # --- a database as the agent sets it up: 4 MiB segments, WAL-G's configuration in a file ---
 box() { # NAME: Postgres and WAL-G, nothing started yet
