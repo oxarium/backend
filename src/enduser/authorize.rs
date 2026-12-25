@@ -19,11 +19,12 @@ use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
+use crate::enduser::factors::Proof;
 use crate::enduser::flow::{self, Flow, token_hash};
 use crate::enduser::keys::{self, KeyKind};
 use crate::enduser::member::Waiting;
 use crate::enduser::pages::{Page, T, form_target, html, html_to};
-use crate::enduser::store::{self, Session};
+use crate::enduser::store::{self, NewGrant, Session};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
 use crate::enduser::{api_preview, connect, environment_issuer, key_set, project_key_set};
 use crate::error::{AppError, AppResult};
@@ -188,8 +189,11 @@ async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bo
             banned(ctx, &client, lang, &flow)
         }
         Some((mut conn, session)) => {
-            if session.consented && !prompt.contains(&"consent") {
-                return finish(ctx, &mut conn, &flow, &client, &session, &[], false).await;
+            if session.account.is_some() && !prompt.contains(&"consent") {
+                return match issue(&mut conn, &flow, &client, &session).await {
+                    Ok(None) if none => fail("interaction_required", "the user has to pass a second step"),
+                    issued => issued_page(ctx, &flow, &client, issued, &[], false),
+                };
             }
             if none {
                 return fail("consent_required", "the user has not consented to this app");
@@ -205,7 +209,7 @@ async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bo
 /// are told so in the project's look, and no code is issued (an app would
 /// only see `invalid_grant`). One link leads to the sign-in form, so that
 /// someone else at the same computer can still sign in.
-fn banned(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang, flow: &Flow) -> Response {
+pub(super) fn banned(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang, flow: &Flow) -> Response {
     let mut page = Page::new(lang);
     let title = page.t(T::SignIn);
     page.h1(title);
@@ -228,7 +232,8 @@ fn closed(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang, flow: &
 }
 
 /// Issues the authorization code of a signed-in, consented flow and sends
-/// the browser back to the app (with `cookies`, e.g. a new SSO session).
+/// the browser back to the app (with `cookies`, e.g. a new SSO session), or
+/// first to the second step of the account.
 pub async fn finish(
     ctx: &Ctx,
     conn: &mut Conn,
@@ -238,33 +243,72 @@ pub async fn finish(
     cookies: &[Option<http::HeaderValue>],
     after_form: bool,
 ) -> Response {
+    let issued = issue(conn, flow, client, session).await;
+    issued_page(ctx, flow, client, issued, cookies, after_form)
+}
+
+/// The code of a signed-in, consented flow; `None` for an account that has a
+/// second step of its own here, and when the sign-in has ended meanwhile.
+async fn issue(conn: &mut Conn, flow: &Flow, client: &Client, session: &Session) -> AppResult<Option<String>> {
+    let code = flow::new_token()?;
+    let hash = flow::bound_hash(flow.preview, &code);
+    let made = store::create_grant(conn, &new_grant(flow, client, session, &hash, None)).await?;
+    Ok(made.then_some(code))
+}
+
+/// The code with this hash, for the app of `flow`; `step`: the account's own
+/// second step, passed for it.
+pub(super) fn new_grant<'a>(
+    flow: &'a Flow,
+    client: &Client,
+    session: &Session,
+    hash: &'a str,
+    step: Option<&'a Proof>,
+) -> NewGrant<'a> {
+    NewGrant {
+        code_hash: hash,
+        family_id: Uuid::now_v7(),
+        client_id: &flow.client_id,
+        project_id: client.row.project_id,
+        redirect_uri: &flow.redirect_uri,
+        code_challenge: &flow.code_challenge,
+        user_id: session.user.id,
+        session_id: session.id,
+        scope: &flow.scope,
+        nonce: flow.nonce.as_deref(),
+        env: &flow.env,
+        step,
+    }
+}
+
+/// Where the browser goes with what [`issue`] said: the second step's page
+/// finds out what is missing.
+fn issued_page(
+    ctx: &Ctx,
+    flow: &Flow,
+    client: &Client,
+    issued: AppResult<Option<String>>,
+    cookies: &[Option<http::HeaderValue>],
+    after_form: bool,
+) -> Response {
+    match issued {
+        Ok(Some(code)) => to_client(ctx, flow, client, &code, cookies, after_form),
+        Ok(None) => see_other(&format!("/signin/step?flow={}", ctx.macs.flow(flow)), cookies),
+        Err(err) => web::with_cookies(failure_page(ctx, ctx.lang(Some(flow)), err), cookies),
+    }
+}
+
+/// Sends the browser back to the app with its `code`.
+pub(super) fn to_client(
+    ctx: &Ctx,
+    flow: &Flow,
+    client: &Client,
+    code: &str,
+    cookies: &[Option<http::HeaderValue>],
+    after_form: bool,
+) -> Response {
     let lang = ctx.lang(Some(flow));
-    let issued = async {
-        let code = flow::new_token()?;
-        store::create_grant(
-            conn,
-            &store::NewGrant {
-                code_hash: &flow::bound_hash(flow.preview, &code),
-                family_id: Uuid::now_v7(),
-                client_id: &flow.client_id,
-                project_id: client.row.project_id,
-                redirect_uri: &flow.redirect_uri,
-                code_challenge: &flow.code_challenge,
-                user_id: session.user.id,
-                session_id: session.id,
-                scope: &flow.scope,
-                nonce: flow.nonce.as_deref(),
-                env: &flow.env,
-            },
-        )
-        .await?;
-        Ok::<_, AppError>(code)
-    };
-    let code = match issued.await {
-        Ok(code) => code,
-        Err(err) => return web::with_cookies(failure_page(ctx, lang, err), cookies),
-    };
-    let mut pairs = vec![("code", code.as_str()), ("iss", issuer_of(ctx, flow))];
+    let mut pairs = vec![("code", code), ("iss", issuer_of(ctx, flow))];
     if let Some(s) = flow.state.as_deref() {
         pairs.push(("state", s));
     }
@@ -317,7 +361,9 @@ pub async fn continue_flow(
     match store::session(conn, &token_hash(sso_token), Some(client.row.project_id)).await {
         // The SSO cookie stays: the person is signed in to other projects.
         Ok(Some(session)) if session.project_banned => web::with_cookies(banned(ctx, &client, lang, flow), cookies),
-        Ok(Some(session)) if session.consented => finish(ctx, conn, flow, &client, &session, cookies, true).await,
+        Ok(Some(session)) if session.account.is_some() => {
+            finish(ctx, conn, flow, &client, &session, cookies, true).await
+        }
         Ok(Some(_)) => see_other(&format!("/consent?flow={}", ctx.macs.flow(flow)), cookies),
         Ok(None) => message_page(ctx, Some(&client), lang, StatusCode::BAD_REQUEST, T::Expired),
         Err(err) => failure_page(ctx, lang, err.into()),
@@ -337,7 +383,12 @@ async fn flow_and_client(state: &AppState, ctx: &Ctx, raw: Option<&String>) -> R
     }
 }
 
-async fn current_session(state: &AppState, ctx: &Ctx, project: Uuid) -> AppResult<Option<(Conn, Session, String)>> {
+/// Who is signed in on the pages, with a connection and the cookie's token.
+pub(super) async fn current_session(
+    state: &AppState,
+    ctx: &Ctx,
+    project: Uuid,
+) -> AppResult<Option<(Conn, Session, String)>> {
     let Some(token) = ctx.sso_token() else { return Ok(None) };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let session = store::session(&mut conn, &token_hash(&token), Some(project)).await?;

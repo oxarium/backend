@@ -262,9 +262,10 @@ async fn the_hosted_sign_ins_calls_cost_the_same_at_both_hosts() {
                 scope: "openid email profile offline_access",
                 nonce: None,
                 env: "production",
+                step: None,
             };
             let mut conn = connect(&state, ws).await.unwrap();
-            create_grant(&mut conn, &grant).await.unwrap();
+            assert!(create_grant(&mut conn, &grant).await.unwrap());
             drop(conn);
             let mut tokens = Value::Null;
             for (what, spent) in &mut cost {

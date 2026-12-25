@@ -34,6 +34,7 @@ use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::connect;
 use crate::enduser::ended::Ended;
+use crate::enduser::factors::Writes;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::member::Waiting;
@@ -522,9 +523,9 @@ async fn open(
     code_challenge: &str,
 ) -> Result<String, Error> {
     let session_id = Uuid::now_v7();
-    // It replaces no session: nothing ends.
-    let _ = store::create_session(
-        conn,
+    let mut writes = Writes::default();
+    store::enter(
+        &mut writes,
         &NewSession {
             id: session_id,
             user_id: user.id,
@@ -535,9 +536,10 @@ async fn open(
             replaces: None,
             attempt: None,
             project_id: Some(client.row.project_id),
+            step: None,
         },
-    )
-    .await?;
+    );
+    writes.run(conn).await?;
     // The user typed their credentials into the app itself: that is the
     // consent (the first one announces the user to the project).
     let consented =
@@ -554,24 +556,22 @@ async fn open(
         return Err(Error::banned());
     }
     let code = new_token()?;
-    store::create_grant(
-        conn,
-        &NewGrant {
-            code_hash: &ctx.bound_hash(&code),
-            family_id: Uuid::now_v7(),
-            client_id: client.id(),
-            project_id: client.row.project_id,
-            redirect_uri,
-            code_challenge,
-            user_id: user.id,
-            session_id,
-            scope: SCOPE,
-            nonce: None,
-            env: env.as_str(),
-        },
-    )
-    .await?;
-    Ok(code)
+    let grant = NewGrant {
+        code_hash: &ctx.bound_hash(&code),
+        family_id: Uuid::now_v7(),
+        client_id: client.id(),
+        project_id: client.row.project_id,
+        redirect_uri,
+        code_challenge,
+        user_id: user.id,
+        session_id,
+        scope: SCOPE,
+        nonce: None,
+        env: env.as_str(),
+        step: None,
+    };
+    // None: the session has ended already.
+    if store::create_grant(conn, &grant).await? { Ok(code) } else { Err(Error::otp_expired()) }
 }
 
 /// Signs the user of `proof` in and answers with a GoTrue session: one

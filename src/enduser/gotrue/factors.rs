@@ -17,8 +17,8 @@ use uuid::Uuid;
 use super::{Error, SCOPE, bearer, body, env_of, gotrue_session, reply};
 use crate::enduser::clients::Client;
 use crate::enduser::factors::{
-    self, Ask, Check, Enrolment, Factor, Kind, Look, MAX_FACTORS, MAX_NAME, Outcome, Owner, RecoveryCodes, Verdict,
-    Writes, Written,
+    self, Answers, Ask, Check, Enrolment, Factor, Kind, Look, MAX_FACTORS, MAX_NAME, Outcome, Owner, RecoveryCodes,
+    Verdict, Writes, Written,
 };
 use crate::enduser::flow::new_token;
 use crate::enduser::store::{Granted, NewRefresh};
@@ -106,7 +106,7 @@ impl<'a> Call<'a> {
             session: Some(token.session_id),
             preview: ctx.preview(),
             address: ctx.ip,
-            challenge: None,
+            answers: None,
         };
         Ok(Self { state, ctx, client, token, ask })
     }
@@ -328,7 +328,7 @@ async fn verify(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String>,
         let b: VerifyBody = body(&raw)?;
         let code = b.code.filter(|code| !code.is_empty()).ok_or(empty_code())?;
         let answered = b.challenge_id.unwrap_or_default();
-        call.ask.challenge = Some((answered, factor));
+        call.ask.answers = Some(Answers::Challenge(answered, factor));
         call.pass(Kind::Totp, |look| {
             let found = look.factor(factor).ok_or(no_factor())?;
             if found.kind != Kind::Totp {

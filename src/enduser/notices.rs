@@ -166,6 +166,37 @@ pub fn locked_out(state: &AppState, tenant: &Tenant, lang: Lang, to: &str) {
     queue(state, tenant, to, subject, &[&body, &help], "locked_out");
 }
 
+/// "Your password does not sign in to this app": somebody typed the right
+/// password of a person with a second step in the own form of `app`, where it
+/// opens nothing (docs/auth-parity.md section 4, rule 4), at most once a day.
+/// The app hears of a wrong password only.
+pub fn password_elsewhere(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (url, workspace) = (account_url(tenant), &tenant.workspace_name);
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("Your {workspace} password does not work in {app}'s own form"),
+            format!(
+                "Someone typed the right password of your {workspace} account in the sign-in form of {app}. You have \
+                 set up a second step, which that form does not ask for, so nobody was signed in. If it was you: \
+                 sign in there with a code by email, or choose \"Forgot password\" there to set a password for {app} \
+                 alone."
+            ),
+            format!("If it was not you, somebody knows your password: change it now: {url}"),
+        ),
+        Lang::Id => (
+            format!("Kata sandi {workspace} Anda tidak berlaku di formulir {app}"),
+            format!(
+                "Seseorang memasukkan kata sandi akun {workspace} Anda yang benar di formulir masuk {app}. Anda sudah \
+                 mengatur langkah kedua, dan formulir itu tidak memintanya, jadi tidak ada yang masuk. Jika itu Anda: \
+                 masuklah di sana dengan kode lewat email, atau pilih \"Lupa kata sandi\" di sana untuk membuat kata \
+                 sandi khusus {app}."
+            ),
+            format!("Jika bukan Anda, ada orang yang tahu kata sandi Anda: segera ganti: {url}"),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "password_elsewhere");
+}
+
 /// What happened to the second step of an account of `app` (auth.md
 /// "Phase B: the second step"), to its address.
 pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str, change: Change) {

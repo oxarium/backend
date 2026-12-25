@@ -26,7 +26,9 @@ use oxarium_backend::wsdb::Conn;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
-use two_projects::{Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, issuer, site, site_with};
+use two_projects::{
+    Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, github_site, issuer, site, site_with,
+};
 use uuid::Uuid;
 
 /// Test 1: one person with an account in A and in B. A's token at B's host is `403 bad_jwt`, also
@@ -653,7 +655,7 @@ async fn a_project_api_takes_the_account_password_first() {
     assert_eq!(try_password(&site.b, own).await, StatusCode::BAD_REQUEST);
 
     // A rehash whose password changed after the check writes nothing.
-    use oxarium_backend::enduser::store::{self, PasswordCheck};
+    use oxarium_backend::enduser::store::PasswordCheck;
     let state = &site.stack.app.state;
     let person: Uuid = serde_json::from_value(json!(
         site.stack.text(format!("SELECT id::text FROM auth.users WHERE email = '{EMAIL}'")).await
@@ -672,7 +674,8 @@ async fn a_project_api_takes_the_account_password_first() {
         .unwrap();
     admin.close().await.ok();
     let mut conn = oxarium_backend::enduser::connect(state, site.stack.owner.workspace_id).await.unwrap();
-    store::rehash(&mut conn, person, &rehash).await.unwrap();
+    let (sql, params) = rehash.statement(person, None);
+    conn.execute(&sql, params).await.unwrap();
     drop(conn);
     assert_eq!(person_hash().await, "changed meanwhile");
     site.stack.teardown().await;
@@ -4685,7 +4688,8 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
     for way in ["updateUser", "the key", "the pages", "the first proof"] {
         let signed = site.sign_in(&site.a, "").await;
         let access = signed.body["access_token"].as_str().unwrap();
-        let person = claims_of(access)["sub"].as_str().unwrap().to_owned();
+        let claims = claims_of(access);
+        let (person, session) = (claims["sub"].as_str().unwrap(), claims["sid"].as_str().unwrap().parse().unwrap());
         let mut code = String::new();
         if way == "the first proof" {
             sqlx::raw_sql("UPDATE auth.users SET email_verified = false").execute(&mut admin).await.unwrap();
@@ -4707,7 +4711,7 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
                 }
                 "the pages" => {
                     let mut conn = connect(state, site.stack.owner.workspace_id).await.unwrap();
-                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, None).await;
+                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, session).await;
                     assert!(set.unwrap().is_some_and(|ended| !ended.is_empty()));
                     return;
                 }
@@ -5478,23 +5482,6 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
     let claims = claims_of(r.body["access_token"].as_str().unwrap());
     assert_eq!(claims["app_metadata"], github);
     assert_eq!(claims["amr"], json!([{ "method": "oauth", "timestamp": claims["amr"][0]["timestamp"] }]));
-}
-
-/// A site whose workspace has GitHub on (the stub, client `gh-client`), and the stub.
-async fn github_site() -> (Site, common::github::GitHub) {
-    let github = common::github::GitHub::start().await;
-    let (origin, host) = (github.base.clone(), github.host().to_owned());
-    let site = site_with(move |vars| {
-        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
-        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
-    })
-    .await;
-    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
-    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
-                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
-                                       "client_secret": "gh-secret" }] });
-    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
-    (site, github)
 }
 
 /// A hidden field of a page.
