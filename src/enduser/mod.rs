@@ -53,6 +53,7 @@ pub mod store;
 pub mod token;
 pub mod users;
 pub mod web;
+pub mod webauthn;
 
 use std::sync::Arc;
 use std::time::Duration;
