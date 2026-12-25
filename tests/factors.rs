@@ -2060,8 +2060,8 @@ async fn every_way_in_on_the_pages_asks_for_the_persons_second_step() {
         assert!(browser.onward().await.is_some(), "{method}: {}", browser.page.text);
         let r = browser.redeem(&site.a, &site.a_secret).await;
         assert_eq!(r.status, StatusCode::OK, "{method}: {}", r.text);
-        // It was the person's step, not one of their account in this project.
-        assert_eq!(level(r.body["access_token"].as_str().unwrap()), format!("aal1 {method}"));
+        // Their step counts in every project that they enter from here.
+        assert_eq!(level(r.body["access_token"].as_str().unwrap()), format!("aal2 totp {method}"));
         let step = "SELECT step_factor::text FROM auth_private.sessions".to_owned();
         assert_eq!(site.stack.text(step).await, tablet.id.to_string());
         site.later().await;
@@ -2161,10 +2161,13 @@ async fn an_app_gets_no_code_before_the_step_of_its_account() {
     assert_eq!((thief.answer("error").as_deref(), thief.code()), (Some("interaction_required"), None), "{}", thief.at);
     assert_eq!(site.stack.scalar(codes).await, before);
 
-    // With the code the app has its own, and the tokens say how they passed; the next time it asks again.
+    // With the code the app has its own, and the tokens carry that step. The next time it is asked for again.
     thief.enter(&site.a).await.step(&phone.code(0)).await;
     let r = thief.redeem(&site.a, &site.a_secret).await;
     assert_eq!(level(r.body["access_token"].as_str().unwrap()), "aal2 totp otp");
+    let steps = "SELECT string_agg(DISTINCT step_factor::text, ' ') FROM auth_private.refresh_tokens \
+                  WHERE project_id = '{a}'";
+    assert_eq!(site.stack.text(steps.replace("{a}", &site.a_id.to_string())).await, phone.id.to_string());
     site.forget_steps().await;
     assert!(thief.enter(&site.a).await.asks("/signin/step"), "{}", thief.page.text);
     assert!(thief.enter(&site.b).await.code().is_some(), "{}", thief.page.text);
