@@ -150,7 +150,7 @@ pub async fn acknowledge(state: &AppState, caller: &Caller, workspace_id: Uuid, 
     )
     .await?;
     tx.commit().await?;
-    alerts::notify(state, &[alerts::Change { alert_id, fired: false }]).await;
+    alerts::notify(state, &[alerts::Change { alert_id, fired: false, to: alerts::Audience::Everyone }]).await;
     Ok(alert_view(row))
 }
 

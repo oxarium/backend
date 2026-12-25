@@ -1,6 +1,7 @@
 //! Alerts (OB-02, contract insights.md "Alerts"): ten fixed rules, one
 //! alert per (rule, target) while its condition holds, one message to the
-//! workspace's channels when it fires and one when it resolves.
+//! workspace's channels when it fires and one when it resolves. Two alerts
+//! of one fault are one message ([`one_message`]).
 //!
 //! Cheap on a small box: one pass a minute (a single transaction holding an
 //! advisory lock, so one replica evaluates), and at once, two seconds after
@@ -198,7 +199,10 @@ SELECT e.workspace_id, w.id::text AS key, 'webhook' AS target_type, w.id::text A
 const DATABASE_FAILED: &str = "\
 SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text AS target_id,
        d.ref AS target_name, d.project_id, d.environment_id,
-       CASE WHEN d.status::text = 'failed'
+       CASE WHEN d.status::text = 'failed' AND users.name IS NOT NULL
+                 THEN format('Database %s, where the end users of %s sign in, failed (%s)', d.ref, users.name,
+                             coalesce(d.status_message, 'unknown'))
+            WHEN d.status::text = 'failed'
                  THEN format('Database %s failed (%s)', d.ref, coalesce(d.status_message, 'unknown'))
             WHEN a.failing
                  THEN format('Database %s cannot write its changes to the backup storage', d.ref)
@@ -215,6 +219,8 @@ SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text 
   LEFT JOIN instances i ON i.id = d.instance_id
   LEFT JOIN nodes n ON n.id = i.node_id
   LEFT JOIN LATERAL (SELECT max(finished_at) AS last FROM database_backups WHERE database_id = d.id) b ON true
+  LEFT JOIN LATERAL (SELECT w.name FROM workspace_auth s JOIN workspaces w ON w.id = s.workspace_id
+                      WHERE s.workspace_id = d.workspace_id AND s.enabled AND d.kind = 'workspace') users ON true
   CROSS JOIN LATERAL (
        SELECT w.last, i.postgres->>'archive_failing' = 'true' AND (d.tier::text = 'paid' OR n.pool::text = 'system')
                       AND coalesce(w.last, d.backup_since, d.created_at) < now() - interval '15 minutes' AS failing,
@@ -359,6 +365,23 @@ fn holds(rule: &Rule, c: &Condition, settings: &Settings) -> bool {
 pub struct Change {
     pub alert_id: Uuid,
     pub fired: bool,
+    pub to: Audience,
+}
+
+/// The channels that hear of a change ([`one_message`]), of those that want its rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    Everyone,
+    /// Not those that want this rule too: they heard of the same fault by it.
+    Without(&'static str),
+    /// Only those: what they heard of is over, and this is not.
+    Only(&'static str),
+}
+
+impl Audience {
+    fn without(covered_by: Option<&str>) -> Self {
+        covered_by.and_then(rule).map_or(Self::Everyone, |r| Self::Without(r.name))
+    }
 }
 
 const LOCK: i64 = 0x0A1E_0B02;
@@ -377,6 +400,7 @@ pub async fn pass(state: &AppState) -> Result<Vec<Change>, sqlx::Error> {
         let holding: Vec<Condition> = rows.into_iter().filter(|c| holds(rule, c, &settings)).collect();
         reconcile(&mut tx, rule, &holding, &mut changes).await?;
     }
+    one_message(&mut tx, &mut changes).await?;
     tx.commit().await?;
     Ok(changes)
 }
@@ -453,7 +477,7 @@ async fn reconcile(
         .bind(c.since)
         .execute(&mut *conn)
         .await?;
-        changes.push(Change { alert_id: id, fired: true });
+        changes.push(Change { alert_id: id, fired: true, to: Audience::Everyone });
     }
     if rule.manual {
         return Ok(());
@@ -476,11 +500,67 @@ async fn reconcile(
                 Some(_) => {}
             }
         }
-        sqlx::query("UPDATE alerts SET status = 'resolved', resolved_at = now(), clear_since = NULL WHERE id = $1")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-        changes.push(Change { alert_id: *id, fired: false });
+        let covered_by: Option<String> = sqlx::query_scalar(
+            "UPDATE alerts SET status = 'resolved', resolved_at = now(), clear_since = NULL WHERE id = $1 \
+             RETURNING covered_by",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        changes.push(Change { alert_id: *id, fired: false, to: Audience::without(covered_by.as_deref()) });
+    }
+    Ok(())
+}
+
+/// Those of `$1` that fired of the rule `$2` while an open alert tells of the same fault of the same
+/// database. An open `database_failed` does when it began with this fault: one that began with a
+/// missing backup told of something else.
+const COVER: &str = "\
+UPDATE alerts a SET covered_by = o.rule FROM alerts o
+ WHERE a.id = ANY($1) AND a.rule = $2
+   AND o.workspace_id = a.workspace_id AND o.key = a.key AND o.status = 'firing' AND o.covered_by IS NULL
+   AND CASE a.rule
+       WHEN 'database_failed' THEN o.rule = 'sign_in_unavailable' AND a.details->>'status' = 'failed'
+       WHEN 'sign_in_unavailable' THEN o.rule = 'database_failed' AND o.details->>'status' = 'failed'
+                                       AND o.started_at > a.started_at - interval '2 minutes'
+       ELSE false END
+ RETURNING a.id, a.covered_by";
+
+/// Those whose other alert has been over for a while, and that are still open: when a database is
+/// back, the two do not end in the same pass.
+const UNCOVER: &str = "\
+WITH alone AS (
+    SELECT a.id, a.covered_by FROM alerts a
+     WHERE a.status = 'firing' AND a.covered_by IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM alerts o
+                        WHERE o.rule = a.covered_by AND o.workspace_id = a.workspace_id AND o.key = a.key
+                          AND (o.status = 'firing' OR o.resolved_at > now() - interval '2 minutes')))
+UPDATE alerts a SET covered_by = NULL FROM alone WHERE a.id = alone.id
+ RETURNING a.id, alone.covered_by";
+
+/// One fault, one message. A Workspace DB that failed fires `database_failed` at once, and
+/// `sign_in_unavailable` when nobody could sign in for five minutes; one that is silent first, the
+/// other way around. The console shows both. The later one is told only to channels that do not
+/// hear of the first, and to the others when the first is over and this one is not.
+async fn one_message(conn: &mut PgConnection, changes: &mut Vec<Change>) -> Result<(), sqlx::Error> {
+    let fired: Vec<Uuid> = changes.iter().filter(|c| c.fired).map(|c| c.alert_id).collect();
+    if !fired.is_empty() {
+        // When both fire now, the one that says what it means for people is told.
+        for rule in ["database_failed", "sign_in_unavailable"] {
+            let covered: Vec<(Uuid, String)> =
+                sqlx::query_as(COVER).bind(&fired).bind(rule).fetch_all(&mut *conn).await?;
+            for (id, by) in &covered {
+                for change in changes.iter_mut().filter(|c| c.alert_id == *id) {
+                    change.to = Audience::without(Some(by.as_str()));
+                }
+            }
+        }
+    }
+    let alone: Vec<(Uuid, String)> = sqlx::query_as(UNCOVER).fetch_all(&mut *conn).await?;
+    for (alert_id, by) in &alone {
+        if let Some(by) = rule(by) {
+            changes.push(Change { alert_id: *alert_id, fired: true, to: Audience::Only(by.name) });
+        }
     }
     Ok(())
 }
@@ -554,6 +634,7 @@ async fn run(state: AppState) {
 
 #[derive(sqlx::FromRow)]
 struct Outgoing {
+    id: Uuid,
     workspace_id: Uuid,
     workspace_name: String,
     workspace_slug: String,
@@ -584,6 +665,15 @@ impl Target {
                 (Some(ids), Some(project)) => ids.contains(&project),
                 // Workspace-level targets go to every channel.
                 _ => true,
+            }
+    }
+
+    fn hears(&self, to: Audience, o: &Outgoing) -> bool {
+        self.wants(&o.rule, o.project_id)
+            && match to {
+                Audience::Everyone => true,
+                Audience::Without(other) => !self.wants(other, o.project_id),
+                Audience::Only(other) => self.wants(other, o.project_id),
             }
     }
 }
@@ -628,7 +718,7 @@ pub async fn notify(state: &AppState, changes: &[Change]) {
 async fn notify_inner(state: &AppState, changes: &[Change]) -> Result<(), sqlx::Error> {
     let ids: Vec<Uuid> = changes.iter().map(|c| c.alert_id).collect();
     let outgoing: Vec<Outgoing> = sqlx::query_as(
-        "SELECT a.workspace_id, w.name AS workspace_name, w.slug AS workspace_slug, a.rule, a.project_id, \
+        "SELECT a.id, a.workspace_id, w.name AS workspace_name, w.slug AS workspace_slug, a.rule, a.project_id, \
                 p.name AS project_name, a.summary, a.started_at, a.resolved_at \
            FROM alerts a JOIN workspaces w ON w.id = a.workspace_id LEFT JOIN projects p ON p.id = a.project_id \
           WHERE a.id = ANY($1)",
@@ -644,9 +734,9 @@ async fn notify_inner(state: &AppState, changes: &[Change]) -> Result<(), sqlx::
     .bind(&workspaces)
     .fetch_all(&state.db)
     .await?;
-    for o in &outgoing {
+    for (change, o) in changes.iter().filter_map(|c| Some((c, outgoing.iter().find(|o| o.id == c.alert_id)?))) {
         let (subject, text) = message(state, o);
-        for channel in channels.iter().filter(|c| c.workspace_id == o.workspace_id && c.wants(&o.rule, o.project_id)) {
+        for channel in channels.iter().filter(|c| c.workspace_id == o.workspace_id && c.hears(change.to, o)) {
             let result = deliver(state, channel, &subject, &text).await;
             record(state, channel.id, &result).await;
         }

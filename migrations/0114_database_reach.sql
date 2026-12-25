@@ -15,3 +15,7 @@ CREATE TABLE IF NOT EXISTS database_reach (
     CONSTRAINT database_reach_reason CHECK (answers = (reason IS NULL))
 );
 CREATE INDEX IF NOT EXISTS database_reach_silent ON database_reach (checked_at) WHERE NOT answers;
+
+-- The rule whose open alert told of the same fault first: channels that heard of it by that rule get
+-- no second message.
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS covered_by text;

@@ -9,10 +9,12 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use common::OWNER_EMAIL;
 use common::stack::Stack;
 use http::StatusCode;
+use oxarium_backend::alerts::{self, Audience};
 use oxarium_backend::enduser::relay;
-use oxarium_backend::{alerts, reach, status};
+use oxarium_backend::{reach, status};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::sync::watch;
@@ -232,6 +234,105 @@ async fn an_alert_says_since_when_end_users_cannot_sign_in() {
     sweep(&stack, None).await;
     assert_eq!(fired().await, [false]);
     assert_eq!(alert().await.0, "resolved");
+    stack.teardown().await;
+}
+
+/// A database that failed fires two rules. Everybody hears of the fault once, by the rule that
+/// fires first and that their channel wants, and the console shows both.
+#[tokio::test]
+async fn one_fault_is_one_message() {
+    let stack = Stack::start_with(|env| {
+        env.insert("MAIL_CAPTURE".to_owned(), "on".to_owned());
+    })
+    .await;
+    let (app, ws) = (&stack.app, stack.owner.workspace_id);
+    // The owner hears of everything, two others of one rule each.
+    for channel in [
+        json!({ "type": "email" }),
+        json!({ "type": "email", "addresses": ["sign-in@example.test"], "rules": ["sign_in_unavailable"] }),
+        json!({ "type": "email", "addresses": ["databases@example.test"], "rules": ["database_failed"] }),
+    ] {
+        let r = app.post(&format!("/v1/workspaces/{ws}/alert-channels"), &stack.owner.auth, channel).await;
+        r.assert(StatusCode::CREATED, "");
+    }
+    set(&stack, "alert_channel_addresses SET confirmed_at = now()").await;
+    set(&stack, "alert_channels SET status = 'active'").await;
+    // One pass, and who got which message by it: owner, sign-in, databases.
+    let pass = async || {
+        let subjects = |to: &str| -> Vec<String> {
+            let mail = app.state.mailer.captured();
+            mail.into_iter()
+                .filter(|m| m.to == to)
+                .filter_map(|m| Some(m.subject.strip_prefix("[Oxarium] ")?.to_owned()))
+                .collect()
+        };
+        let all = || [OWNER_EMAIL, "sign-in@example.test", "databases@example.test"].map(subjects);
+        let before = all().map(|mails| mails.len());
+        let changes = alerts::pass(&app.state).await.unwrap();
+        alerts::notify(&app.state, &changes).await;
+        let mut now = all();
+        for (mails, before) in now.iter_mut().zip(before) {
+            mails.drain(..before);
+        }
+        now.map(|mails| mails.join(" | "))
+    };
+    let firing = async || {
+        let r = app.get(&format!("/v1/workspaces/{ws}/alerts?status=firing"), &stack.owner.auth).await;
+        let mut rules: Vec<String> =
+            r.body["data"].as_array().unwrap().iter().map(|a| a["rule"].as_str().unwrap().to_owned()).collect();
+        rules.sort();
+        rules.join(" ")
+    };
+    const FAILED: &str = "databases SET status = 'failed', status_message = 'node_down' WHERE kind = 'workspace'";
+    const READY: &str = "databases SET status = 'ready', status_message = NULL WHERE kind = 'workspace'";
+    let long_ago = "alerts SET resolved_at = now() - interval '1 hour' WHERE status = 'resolved'";
+    let failed = format!("Firing: Database {}, where the end users of Acme sign in, failed (node_down)", stack.db_ref);
+
+    // It fails, which is known at once.
+    refuse(&stack, Some("57P03")).await;
+    set(&stack, FAILED).await;
+    assert_eq!(pass().await, [failed.as_str(), "", failed.as_str()]);
+    // The relay passes over it, so it is tried here, though nothing was noted of it before.
+    reach::again(&app.state).await;
+    until(&stack, Some("database")).await;
+    set(&stack, "database_reach SET since = now() - interval '6 minutes'").await;
+    let silent = "Firing: End users of Acme cannot sign in: its database has failed";
+    assert_eq!(pass().await, ["", silent, ""], "whoever heard of it hears nothing twice");
+    assert_eq!(firing().await, "database_failed sign_in_unavailable");
+
+    // It runs again and does not answer: that is told to those who only know that it runs.
+    set(&stack, READY).await;
+    let runs = failed.replace("Firing", "Resolved");
+    assert_eq!(pass().await, [runs.as_str(), "", runs.as_str()]);
+    assert_eq!(pass().await, ["", "", ""], "the two do not end in the same moment");
+    set(&stack, long_ago).await;
+    let silent = "Firing: End users of Acme cannot sign in: its database does not answer";
+    assert_eq!(pass().await, [silent, "", ""]);
+    refuse(&stack, None).await;
+    again(&stack).await;
+    until(&stack, None).await;
+    let over = silent.replace("Firing", "Resolved");
+    assert_eq!(pass().await, [over.as_str(), over.as_str(), ""]);
+
+    // The other way around: silent first, and then it is known to have failed.
+    set(&stack, long_ago).await;
+    refuse(&stack, Some("57P03")).await;
+    forget(&stack).await;
+    sweep(&stack, Some("database")).await;
+    set(&stack, "database_reach SET since = now() - interval '6 minutes'").await;
+    assert_eq!(pass().await, [silent, silent, ""]);
+    set(&stack, FAILED).await;
+    assert_eq!(pass().await, ["", "", failed.as_str()]);
+
+    // An alert about its backups from days ago told nobody that it does not answer.
+    set(
+        &stack,
+        "alerts SET status = 'resolved', resolved_at = now() - interval '1 hour' WHERE rule = 'sign_in_unavailable'",
+    )
+    .await;
+    set(&stack, "alerts SET started_at = now() - interval '2 days', covered_by = NULL WHERE status = 'firing'").await;
+    let changes = alerts::pass(&app.state).await.unwrap();
+    assert_eq!(changes.iter().map(|c| (c.fired, c.to)).collect::<Vec<_>>(), [(true, Audience::Everyone)]);
     stack.teardown().await;
 }
 
