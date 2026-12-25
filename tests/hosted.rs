@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use common::stack::{APPS_DOMAIN, HOST};
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use http::{Method, StatusCode};
+use oxarium_backend::enduser::flow::SSO_COOKIE;
 use oxarium_backend::enduser::keys::KeyKind;
 use oxarium_backend::enduser::project_key_set;
 use oxarium_backend::repo::data_api::{self, DataApiRow};
@@ -741,10 +742,10 @@ async fn a_preview_signs_nobody_out_of_production() {
     hosted.site.stack.teardown().await;
 }
 
-/// Without a question a sign-out needs an ID token that production's key of the named project has signed. Any other
-/// is no hint at all, or names the app only.
+/// Without a question a sign-out needs the ID token that production has of this browser's own sign-in, signed with the
+/// key of the project it names. Any other is no hint at all, or names the app only: anybody can make a link.
 #[tokio::test]
-async fn only_productions_id_token_signs_out_without_a_question() {
+async fn only_its_own_id_token_signs_a_browser_out_without_a_question() {
     let hosted = hosted().await;
     let (site, app, peer) = (&hosted.site, &hosted.shop, "198.51.100.73:40000");
     let state = &site.stack.app.state;
@@ -762,6 +763,9 @@ async fn only_productions_id_token_signs_out_without_a_question() {
     let tokens = browser.tokens(app).await;
     let own = text(&tokens, "id_token");
     let said = claims_of(own);
+    let other = Browser::new(site, "198.51.100.76:40000").tokens(app).await;
+    assert_ne!(claims_of(text(&other, "id_token"))["sid"], said["sid"]);
+    let given = |tokens: &Value, name: &str| Ok(text(tokens, name).to_owned());
     let with = |iss: &str, aud: &str| {
         let mut claims = said.clone();
         (claims["iss"], claims["aud"]) = (json!(iss), json!(aud));
@@ -772,14 +776,18 @@ async fn only_productions_id_token_signs_out_without_a_question() {
     let preview = key(site.a_id, KeyKind::Preview).await;
     let blogs = key(site.b_id, KeyKind::Production).await;
     let theirs = key(elsewhere, KeyKind::Production).await;
+    let mut somebody = said.clone();
+    (somebody["sub"], somebody["sid"]) = (json!(Uuid::now_v7()), json!(Uuid::now_v7()));
     for (what, hint) in [
+        ("production's of another browser", given(&other, "id_token")),
+        ("production's of somebody else", production.signer.sign(&somebody)),
         ("a preview's", preview.signer.sign(&with(&hosted.pr_7.issuer, &app.client))),
         ("production's words with a preview's key", preview.signer.sign(&said)),
         ("a preview's words with production's key", production.signer.sign(&with(&hosted.pr_7.issuer, &app.client))),
         ("production's words with another project's key", blogs.signer.sign(&said)),
         ("another project's words with this one's key", production.signer.sign(&with(&hosted.blog.issuer, &site.b))),
         ("another workspace's", theirs.signer.sign(&with(&issuer(&their_ref, ""), &their_ref))),
-        ("an access token", Ok(text(&tokens, "access_token").to_owned())),
+        ("an access token", given(&tokens, "access_token")),
         ("no token", Ok("not.a.token".to_owned())),
     ] {
         let r = browser.open(&format!("/logout?{}", form(&[("id_token_hint", hint.unwrap().as_str())]))).await;
@@ -792,9 +800,35 @@ async fn only_productions_id_token_signs_out_without_a_question() {
     let r = browser.open(&format!("/logout?{}", form(&asked))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
     assert!(browser.is_signed_in(app).await);
-    // Its own.
-    let r = browser.open(&format!("/logout?{}", form(&[("id_token_hint", own)]))).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert!(!browser.is_signed_in(app).await);
+    // The question keeps what the app asked for.
+    let asked = [
+        ("id_token_hint", text(&other, "id_token")),
+        ("post_logout_redirect_uri", app.signed_out.as_str()),
+        ("state", "bye"),
+    ];
+    let page = browser.open(&format!("/logout?{}", form(&asked))).await;
+    for (name, value) in [("client_id", app.client.as_str()), asked[1], asked[2]] {
+        assert_eq!(field(&page, name), value);
+    }
+    // Its own, also after its ten minutes. Where that sign-in has ended meanwhile nobody is left to ask.
+    for what in ["its own", "one that has expired", "one whose sign-in has ended"] {
+        let tokens = browser.tokens(app).await;
+        let mut hint = text(&tokens, "id_token").to_owned();
+        if what == "one that has expired" {
+            let mut said = claims_of(&hint);
+            said["exp"] = json!(1);
+            hint = production.signer.sign(&said).unwrap();
+        }
+        if what == "one whose sign-in has ended" {
+            let mut admin = site.stack.admin().await;
+            sqlx::query("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+            admin.close().await.ok();
+        }
+        let r = browser.open(&format!("/logout?{}", form(&[("id_token_hint", hint.as_str())]))).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+        assert!(!r.text.contains("action=\"/logout\""), "{what}: no question: {}", r.text);
+        assert!(!browser.cookies.contains_key(SSO_COOKIE), "{what}");
+        assert!(!browser.is_signed_in(app).await, "{what}");
+    }
     hosted.site.stack.teardown().await;
 }

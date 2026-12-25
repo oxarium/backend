@@ -469,9 +469,10 @@ async fn logout_target(
 struct Hint {
     /// The client that the ID token was made for.
     client_id: String,
-    /// The person need not be asked. A preview runs unreviewed code and holds
-    /// its visitors' ID tokens, so one of those proves no wish to sign out.
-    ends: bool,
+    /// The sign-in it was made for: nobody has to be asked before that one
+    /// ends. `None` for a preview's: it runs unreviewed code and holds its
+    /// visitors' ID tokens, so one of those proves no wish to sign out.
+    session: Option<Uuid>,
 }
 
 /// The hint, when it is an ID token of a project of this workspace, signed
@@ -489,7 +490,7 @@ async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<H
     let of_project = |preview: Option<&str>| {
         environment_issuer(config, &client.row.api_label, preview).is_some_and(|issuer| is(&issuer))
     };
-    let (keys, ends) = if is(&ctx.tenant.issuer) {
+    let (keys, production) = if is(&ctx.tenant.issuer) {
         (key_set(state, ctx.tenant.workspace_id).await.ok()?, true)
     } else if of_project(None) {
         (project_key_set(state, project, KeyKind::Production).await.ok()?, true)
@@ -499,17 +500,19 @@ async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<H
         return None;
     };
     keys.verify(token)?;
-    Some(Hint { client_id: client_id.to_owned(), ends })
+    let session = text("sid").filter(|_| production).and_then(|sid| Uuid::try_parse(sid).ok());
+    Some(Hint { client_id: client_id.to_owned(), session })
 }
 
-async fn end_session(state: &AppState, ctx: &Ctx) -> AppResult<()> {
-    if let Some(token) = ctx.sso_token() {
-        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        let ended = store::end_session(&mut conn, &token_hash(&token)).await?;
-        drop(conn);
-        ended.tell(state, ctx.tenant.workspace_id).await;
-    }
-    Ok(())
+/// Ends the sign-in of this browser, with `only` just when it is that one.
+/// Returns whether somebody is still signed in here.
+async fn end_session(state: &AppState, ctx: &Ctx, only: Option<Uuid>) -> AppResult<bool> {
+    let Some(token) = ctx.sso_token() else { return Ok(false) };
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let (ended, left) = store::end_session(&mut conn, &token_hash(&token), only).await?;
+    drop(conn);
+    ended.tell(state, ctx.tenant.workspace_id).await;
+    Ok(left)
 }
 
 fn signed_out(ctx: &Ctx, client: Option<&Client>, location: Option<String>, after_form: bool) -> Response {
@@ -529,9 +532,9 @@ fn signed_out(ctx: &Ctx, client: Option<&Client>, location: Option<String>, afte
 }
 
 /// `GET /logout?client_id=&post_logout_redirect_uri=&state=&id_token_hint=`:
-/// with production's `id_token_hint` the session ends at once; without one,
-/// or with a preview's, the user confirms (a plain link must not sign anyone
-/// out).
+/// the sign-in that production's `id_token_hint` was made for ends at once.
+/// With any other hint, or none, the user confirms: anybody can make a link,
+/// and put an ID token of their own in it.
 pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
     if let Err(limited) = ctx.page_limit(&state) {
         return limited;
@@ -546,15 +549,18 @@ pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): Ra
     {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
     }
-    let ends = hint.as_ref().is_some_and(|hint| hint.ends);
+    let session = hint.as_ref().and_then(|hint| hint.session);
     let Ok((location, client)) = logout_target(&state, &ctx, &q, hint.map(|hint| hint.client_id)).await else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient);
     };
-    if ends || ctx.sso_token().is_none() {
-        if let Err(err) = end_session(&state, &ctx).await {
-            return failure_page(&ctx, lang, err);
-        }
-        return signed_out(&ctx, client.as_deref(), location, false);
+    let still_here = match session {
+        Some(_) => end_session(&state, &ctx, session).await,
+        None => Ok(ctx.sso_token().is_some()),
+    };
+    match still_here {
+        Ok(true) => {}
+        Ok(false) => return signed_out(&ctx, client.as_deref(), location, false),
+        Err(err) => return failure_page(&ctx, lang, err),
     }
     let (pre, cookie) = match ctx.pre_session() {
         Ok(found) => found,
@@ -590,7 +596,7 @@ pub async fn logout_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     let Ok((location, client)) = logout_target(&state, &ctx, &form, None).await else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient);
     };
-    if let Err(err) = end_session(&state, &ctx).await {
+    if let Err(err) = end_session(&state, &ctx, None).await {
         return failure_page(&ctx, lang, err);
     }
     signed_out(&ctx, client.as_deref(), location, true)

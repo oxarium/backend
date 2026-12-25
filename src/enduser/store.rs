@@ -742,12 +742,22 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
     Ok(results.last().map(rows::<Session>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
-/// Ends a session; its refresh tokens and unused codes go with it (foreign
-/// keys `ON DELETE CASCADE`). Returns what ended.
-pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<super::ended::Ended> {
-    let sql = super::ended::sessions_sql("token_hash = decode($1, 'hex')");
-    let results = conn.run(&[statement(&sql, params![token_hash])]).await?;
-    super::ended::Ended::of(results.first())
+/// Ends the session of a browser's cookie, with `only` just when it is that
+/// one; its refresh tokens and unused codes go with it (foreign keys `ON
+/// DELETE CASCADE`). Returns what ended, and whether the cookie has a session
+/// left.
+pub async fn end_session(
+    conn: &mut Conn,
+    token_hash: &str,
+    only: Option<Uuid>,
+) -> DbResult<(super::ended::Ended, bool)> {
+    let ended = super::ended::sessions_sql("token_hash = decode($1, 'hex') AND ($2::uuid IS NULL OR id = $2::uuid)");
+    let left = "SELECT to_jsonb(EXISTS (SELECT 1 FROM auth_private.sessions \
+                                         WHERE token_hash = decode($1, 'hex') AND expires_at > now()))";
+    let results =
+        conn.run(&[statement(&ended, params![token_hash, only]), statement(left, params![token_hash])]).await?;
+    let left = results.last().map(rows::<bool>).transpose()?.is_some_and(|rows| rows == [true]);
+    Ok((super::ended::Ended::of(results.first())?, left))
 }
 
 // ------------------------------------------------------------------ consent
