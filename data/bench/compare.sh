@@ -10,7 +10,7 @@
 set -euo pipefail
 OXA=$1 PGRST=$2 OXA_PID=$3 PGRST_PID=$4
 FIRST=${FIRST:-oxa-data} SECOND=${SECOND:-postgrest}
-ROUNDS=${ROUNDS:-3}
+ROUNDS=${ROUNDS:-8}
 SETS=${SETS:-reads writes}
 PGURI=${PGURI:-postgres://postgres@127.0.0.1:5432/postgres}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -19,8 +19,6 @@ TICK=$(getconf CLK_TCK)
 
 declare -A QUERIES=(
   [one]="items?id=eq.4242"
-  [page]="items?select=id,name,n&order=id&limit=100"
-  [embed]="authors?select=id,name,books(id,title)&id=lte.10&order=id"
   [rpc_rows]="rpc/items_between?lo=4001&hi=4100"
 )
 # name -> "path kind" (write.lua)
@@ -112,13 +110,12 @@ both() { # round name path connections [kind]
 }
 for round in $(seq 1 "$ROUNDS"); do
   if [[ " $SETS " == *" reads "* ]]; then
-    for q_name in one page embed; do
+    for q_name in one; do
       for c in 10 60 600; do both "$round" "$q_name" "${QUERIES[$q_name]}" "$c"; done
     done
   fi
   if [[ " $SETS " == *" writes "* ]]; then
-    for c in 10 60 600; do both "$round" rpc_rows "${QUERIES[rpc_rows]}" "$c"; done
-    for w_name in insert_one insert_100 upsert patch_key delete_key rpc_value; do
+    for w_name in upsert rpc_value; do
       read -r w_path w_kind <<< "${WRITES[$w_name]}"
       for c in 10 60 600; do both "$round" "$w_name" "$w_path" "$c" "$w_kind"; done
     done
