@@ -14,13 +14,14 @@
 //!
 //! Every request sets every variable, `role` and the claims included, so nothing that a function
 //! left in the session with `set_config(…, false)` reaches the next caller.
+//!
+//! A function's SQL can prepare and drop statements as well, so all names of a connection begin with a random tag
+//! ([`Own`]), and nobody finds the statement that the next caller runs: only the superuser lists what is prepared
+//! (the node agent sees to that), and a name stands in no query text, where another session could read it.
 
 use bytes::Bytes;
 
 use crate::wire::{self, Message, Out, ServerError, WireError, frontend};
-
-/// The settings statement's name; it is prepared once per connection.
-pub const SETTINGS: &str = "oxa_settings";
 
 /// Every variable of a request, for this transaction only.
 pub const SETTINGS_SQL: &str = "SELECT set_config('role', $1, true), set_config('request.jwt.claims', $2, true), \
@@ -40,6 +41,23 @@ pub const CLEAR_WRITTEN_SQL: &str = "RESET ALL; CLOSE ALL; DISCARD TEMP; DISCARD
     SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst";
 
 const TEXT: u32 = 25;
+
+/// What a connection prepares for itself, once: the settings statement.
+pub struct Own {
+    /// What the names of all statements on this connection begin with.
+    pub tag: String,
+    /// The settings statement's name. (A planned statement's ends with a number.)
+    settings: String,
+    /// It is prepared.
+    pub prepared: bool,
+}
+
+impl Own {
+    /// `tag`: random, and short enough for a name (Postgres cuts one after 63 bytes).
+    pub fn new(tag: String) -> Self {
+        Self { settings: format!("{tag}s"), tag, prepared: false }
+    }
+}
 
 /// The variables of one request.
 #[derive(Debug, Clone, Copy)]
@@ -81,14 +99,14 @@ pub struct Statement<'a> {
 /// Writes the whole exchange of a request: segment A, then segment B. `timeout`: [`Settings::timeout`].
 pub fn write<'p>(
     out: &mut Out<'p>,
-    settings_prepared: bool,
+    own: &Own,
     s: &Settings<'p>,
     timeout: &'p str,
     statement: &Statement<'p>,
     params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
 ) -> Result<(), WireError> {
-    if !settings_prepared {
-        frontend::parse(out, SETTINGS, SETTINGS_SQL, &[TEXT; 11])?;
+    if !own.prepared {
+        frontend::parse(out, &own.settings, SETTINGS_SQL, &[TEXT; 11])?;
     }
     let read_only = if s.read_only { "on" } else { "off" };
     let values: [&'p str; 11] = [
@@ -104,7 +122,7 @@ pub fn write<'p>(
         s.work_mem,
         read_only,
     ];
-    frontend::bind(out, SETTINGS, values.iter().map(|v| Some(v.as_bytes())))?;
+    frontend::bind(out, &own.settings, values.iter().map(|v| Some(v.as_bytes())))?;
     frontend::execute(out);
     if let Some(old) = statement.close {
         frontend::close_statement(out, old)?;
@@ -312,7 +330,7 @@ mod tests {
 
     use bytes::{Bytes, BytesMut};
 
-    use super::{Broken, Exchange, Settings, Statement, Step, write};
+    use super::{Broken, Exchange, Own, Settings, Statement, Step, write};
     use crate::wire::{Message, Out, take};
 
     fn settings() -> Settings<'static> {
@@ -337,9 +355,10 @@ mod tests {
 
     #[test]
     fn the_exchange_is_two_segments_without_begin_or_commit() {
-        let sent = |settings_prepared, read_only, st: &Statement<'static>| {
+        let sent = |prepared, read_only, st: &Statement<'static>| {
+            let own = Own { prepared, ..Own::new("t-".to_owned()) };
             let (mut out, s) = (Out::default(), Settings { read_only, ..settings() });
-            write(&mut out, settings_prepared, &s, "3000ms", st, [Some(&b"7"[..])].into_iter()).unwrap();
+            write(&mut out, &own, &s, "3000ms", st, [Some(&b"7"[..])].into_iter()).unwrap();
             out.pieces().flatten().copied().collect::<BytesMut>()
         };
         let st = Statement { name: "q1", sql: "SELECT $1::int8", types: &[20], prepare: true, close: Some("q0") };

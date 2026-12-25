@@ -137,7 +137,7 @@ pub async fn run_for<D: Dial, C: Cancel>(
 async fn resync<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(lease: &mut Lease<S>) -> bool {
     match lease.pooled.conn.query_value("DEALLOCATE ALL").await {
         Ok(Ok(_)) => {
-            lease.pooled.conn.settings_prepared = false;
+            lease.pooled.conn.own.prepared = false;
             lease.pooled.prepared.forget();
             true
         }

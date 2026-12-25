@@ -15,6 +15,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use data_encoding::BASE64URL_NOPAD;
+use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -22,7 +24,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::budget::{Charge, PART, Patience, Room};
-use crate::pipeline::{Broken, Exchange, Settings, Statement, Step};
+use crate::pipeline::{Broken, Exchange, Own, Settings, Statement, Step};
 use crate::wire::{self, Fields, Message, Out, ServerError, WireError, frontend};
 
 #[derive(Debug)]
@@ -166,8 +168,8 @@ pub struct Conn<S> {
     stream: S,
     rbuf: BytesMut,
     wbuf: BytesMut,
-    /// The settings statement is prepared on this connection.
-    pub settings_prepared: bool,
+    /// What it prepares for itself.
+    pub own: Own,
     /// The cancel key the router gave (`BackendKeyData`).
     pub cancel_key: Option<Bytes>,
     /// The router it goes through: a cancel goes there, with the key.
@@ -177,11 +179,13 @@ pub struct Conn<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// Sends the startup message and reads up to the first `ReadyForQuery`.
     pub async fn start(stream: S, params: &[(&str, &str)]) -> Result<Self, ConnError> {
+        let mut tag = [0; 16];
+        SystemRandom::new().fill(&mut tag).map_err(|_| std::io::Error::other("no random numbers"))?;
         let mut conn = Self {
             stream,
             rbuf: BytesMut::with_capacity(8192),
             wbuf: BytesMut::with_capacity(1024),
-            settings_prepared: false,
+            own: Own::new(BASE64URL_NOPAD.encode(&tag)),
             cancel_key: None,
             origin: None,
         };
@@ -302,9 +306,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let timeout = settings.timeout();
         let mut messages = self.out();
         let params = params.iter().copied();
-        crate::pipeline::write(&mut messages, self.settings_prepared, settings, &timeout, statement, params)?;
+        crate::pipeline::write(&mut messages, &self.own, settings, &timeout, statement, params)?;
         self.send(messages).await?;
-        let mut x = Exchange::of(self.settings_prepared, statement);
+        let mut x = Exchange::of(self.own.prepared, statement);
         let mut out = Outcome {
             rows: Vec::new(),
             tag: None,
@@ -318,7 +322,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             left: false,
         };
         let mut rows = Rows { room: room.map(|r| (Patience::of(r), r.max)), ..Rows::default() };
-        let settings_parse = u8::from(!self.settings_prepared);
+        let settings_parse = u8::from(!self.own.prepared);
         while !x.done() {
             let (tag, len) = self.head().await?;
             let step = match tag {
@@ -364,8 +368,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         }
         (out.rows, out.charge, out.dropped) = (rows.rows, rows.charge, rows.dropped);
         // The settings statement is the first Parse when it was sent.
-        if !self.settings_prepared && x.parsed > 0 {
-            self.settings_prepared = true;
+        if !self.own.prepared && x.parsed > 0 {
+            self.own.prepared = true;
         }
         out.parsed = statement.prepare && x.parsed > settings_parse;
         out.closed = x.closed;

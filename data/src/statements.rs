@@ -40,8 +40,9 @@ pub struct Use {
 /// SHA-256 of a statement's types and text.
 type Key = [u8; 32];
 
-#[derive(Debug, Default)]
 pub struct Prepared {
+    /// What every name begins with ([`crate::pipeline::Own`]).
+    tag: String,
     /// The number in each one's name, and when it was used last.
     kept: HashMap<Key, (u64, u64)>,
     /// A counter for names and for recency.
@@ -49,6 +50,10 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub fn new(tag: &str) -> Self {
+        Self { tag: tag.to_owned(), kept: HashMap::new(), tick: 0 }
+    }
+
     /// The statement for `sql` with parameters of `types`, prepared or to be prepared. Until
     /// [`Self::failed`] or [`Self::forget`] it counts as prepared.
     pub fn take(&mut self, sql: &str, types: &[u32]) -> Use {
@@ -60,16 +65,16 @@ impl Prepared {
         let key = key(sql, types);
         if let Some((name, used)) = self.kept.get_mut(&key) {
             *used = tick;
-            return Use { name: named(*name), prepare: false, close: None };
+            return Use { name: named(&self.tag, *name), prepare: false, close: None };
         }
         let close = if self.kept.len() >= MAX {
             let oldest = self.kept.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| *key);
-            oldest.and_then(|key| self.kept.remove(&key)).map(|(name, _)| named(name))
+            oldest.and_then(|key| self.kept.remove(&key)).map(|(name, _)| named(&self.tag, name))
         } else {
             None
         };
         self.kept.insert(key, (tick, tick));
-        Use { name: named(tick), prepare: true, close }
+        Use { name: named(&self.tag, tick), prepare: true, close }
     }
 
     /// The `Parse` of `sql` with `types` did not complete (an error came before it): it is not
@@ -92,8 +97,8 @@ impl Prepared {
     }
 }
 
-fn named(number: u64) -> String {
-    format!("q{number}")
+fn named(tag: &str, number: u64) -> String {
+    format!("{tag}{number}")
 }
 
 /// How many types, the types, then the text.
@@ -115,7 +120,7 @@ mod tests {
 
     #[test]
     fn a_statement_is_prepared_once_and_the_least_used_goes() {
-        let mut p = Prepared::default();
+        let mut p = Prepared::new("q");
         let first = p.take("SELECT 0", &[]);
         assert!(first.prepare && first.close.is_none());
         let again = p.take("SELECT 0", &[]);
@@ -139,7 +144,7 @@ mod tests {
 
     #[test]
     fn a_long_statement_is_not_kept() {
-        let mut p = Prepared::default();
+        let mut p = Prepared::new("q");
         let short = p.take("SELECT 1", &[]);
         let long = format!("SELECT '{}'", "x".repeat(KEPT_MAX));
         for _ in 0..2 {
@@ -153,7 +158,7 @@ mod tests {
 
     #[test]
     fn a_failed_parse_and_a_bad_statement_are_forgotten() {
-        let mut p = Prepared::default();
+        let mut p = Prepared::new("q");
         p.take("SELECT bad", &[]);
         p.failed("SELECT bad", &[]);
         assert!(p.take("SELECT bad", &[]).prepare);
@@ -165,7 +170,7 @@ mod tests {
 
     #[test]
     fn the_same_text_with_other_types_is_another_statement() {
-        let mut p = Prepared::default();
+        let mut p = Prepared::new("q");
         let text = p.take("SELECT d->>$1 FROM t", &[25]);
         let int = p.take("SELECT d->>$1 FROM t", &[23]);
         assert!(text.prepare && int.prepare && text.name != int.name);
