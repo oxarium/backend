@@ -17,12 +17,17 @@
 //! of it; WAL segments are taken down to the reserve itself (refusing them would grow `pg_wal` on
 //! the same disk). A write counts from its first byte, so that several at once cannot cross a line
 //! that each alone would keep, and what a delete frees counts at once.
+//!
+//! What is stored is counted, and what crashes left is swept, beside the requests and at most once
+//! in [`SWEEP_EVERY`], whatever the number of starts. Without a count from the process before (the
+//! first start, a crash) WAL segments go at once and the rest waits for the count.
 
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -72,7 +77,13 @@ const MAX_HEAD: usize = 16 * 1024;
 /// How much of a refused request's body is read on, and for how long, before the answer.
 const DRAIN_MAX: u64 = 32 << 20;
 const DRAIN_WITHIN: Duration = Duration::from_secs(10);
-const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+pub const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+/// A sweep that is due waits this long after the start: a request came with it.
+const SWEEP_AFTER_START: Duration = Duration::from_secs(10);
+/// How long a write waits for the first count before it is asked to come again.
+const COUNT_WITHIN: Duration = Duration::from_secs(20);
+/// How long file work may still run when everything else has ended.
+const LAST_WORK: Duration = Duration::from_secs(2);
 
 /// What the storage serves.
 pub struct Settings {
@@ -93,11 +104,13 @@ pub struct Tuning {
     /// `None`: from the size of the disk.
     pub limits: Option<Limits>,
     pub stalled: Duration,
+    /// Before the first count, if one is needed.
+    pub count_after: Duration,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Self { clock_skew: 0, limits: None, stalled: STALLED }
+        Self { clock_skew: 0, limits: None, stalled: STALLED, count_after: Duration::ZERO }
     }
 }
 
@@ -205,20 +218,58 @@ struct Shared {
     root: Root,
     clock_skew: i64,
     stalled: Duration,
+    count_after: Duration,
+    /// Whether [`Store::used`] can be trusted.
+    counted: watch::Sender<bool>,
+    /// Unix seconds; 0 before the first sweep.
+    swept_at: AtomicI64,
 }
 
 impl Shared {
     fn open(settings: Settings) -> Result<Self, String> {
         let store = Store::open(&settings.data, &[settings.bucket.as_str()])
             .map_err(|e| format!("cannot open {}: {e}", settings.data.display()))?;
+        let swept = store.resume();
         Ok(Self {
             store,
+            count_after: settings.tuning.count_after,
+            counted: watch::Sender::new(swept.is_some()),
+            swept_at: AtomicI64::new(swept.unwrap_or(0)),
             room: Room { data: settings.data, limits: settings.tuning.limits, on_its_way: Mutex::default() },
             bucket: settings.bucket,
             root: settings.root,
             clock_skew: settings.tuning.clock_skew,
             stalled: settings.tuning.stalled,
         })
+    }
+
+    /// How long until the first sweep of this process.
+    fn sweep_in(&self) -> Duration {
+        if !*self.counted.borrow() {
+            return self.count_after;
+        }
+        let age = store::now().saturating_sub(self.swept_at.load(Ordering::Relaxed));
+        SWEEP_EVERY.saturating_sub(Duration::from_secs(u64::try_from(age).unwrap_or(0))).max(SWEEP_AFTER_START)
+    }
+
+    /// Counts what is stored and removes what was left behind (on a file thread).
+    fn sweep(&self) {
+        self.store.count();
+        self.counted.send_replace(true);
+        let swept = self.store.sweep(store::now());
+        if swept != store::Swept::default() {
+            tracing::info!(?swept, "swept what was left");
+        }
+        self.swept_at.store(store::now(), Ordering::Relaxed);
+    }
+
+    /// Waits for the count of what is stored, which the cap is held against.
+    async fn counted(&self) -> Result<(), S3Error> {
+        let mut counted = self.counted.subscribe();
+        match tokio::time::timeout(COUNT_WITHIN, counted.wait_for(|counted| *counted)).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(S3Error::new(Code::SlowDown, "what is stored is still being counted")),
+        }
     }
 }
 
@@ -250,7 +301,12 @@ fn run_until(
         .map_err(|e| format!("no runtime: {e}"))?;
     let idle_exit = settings.idle_exit;
     let shared = Arc::new(Shared::open(settings)?);
-    runtime.block_on(serve(&shared, listeners, idle_exit, stop))
+    let served = runtime.block_on(serve(&shared, listeners, idle_exit, stop));
+    runtime.shutdown_timeout(LAST_WORK);
+    if *shared.counted.borrow() {
+        shared.store.leave(shared.swept_at.load(Ordering::Relaxed));
+    }
+    served
 }
 
 async fn serve(
@@ -267,41 +323,30 @@ async fn serve(
         })
         .collect::<io::Result<Vec<_>>>()
         .map_err(|e| format!("socket: {e}"))?;
-    // What a crash left, and the room, before the first request is answered.
-    let at_start = shared.clone();
-    spawn_blocking(move || {
-        at_start.store.sweep(store::now());
-        at_start.store.count();
-    })
-    .await
-    .map_err(|e| format!("the first sweep failed: {e}"))?;
-    let sweeper = shared.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(SWEEP_EVERY).await;
-            let s = sweeper.clone();
-            let _ = spawn_blocking(move || {
-                let swept = s.store.sweep(store::now());
-                s.store.count();
-                if swept != store::Swept::default() {
-                    tracing::info!(?swept, "swept what was left");
-                }
-            })
-            .await;
-        }
-    });
-
     let (stopping, _) = watch::channel(());
     let mut open: JoinSet<()> = JoinSet::new();
     let mut last_seen = Instant::now();
+    let mut sweep_at = Instant::now() + shared.sweep_in();
+    let mut sweeping: Option<JoinHandle<()>> = None;
     let mut stop = std::pin::pin!(stop);
     loop {
-        let idle_until = idle_exit.filter(|_| open.is_empty()).map(|idle| last_seen + idle);
+        let quiet = open.is_empty() && sweeping.is_none();
+        let idle_until = idle_exit.filter(|_| quiet).map(|idle| last_seen + idle);
         let accepted = tokio::select! {
             biased;
             () = &mut stop => break,
             Some(_) = open.join_next() => {
                 last_seen = Instant::now();
+                continue;
+            }
+            () = tokio::time::sleep_until(sweep_at), if sweeping.is_none() => {
+                let shared = shared.clone();
+                sweeping = Some(spawn_blocking(move || shared.sweep()));
+                continue;
+            }
+            () = ended(&mut sweeping), if sweeping.is_some() => {
+                sweeping = None;
+                sweep_at = Instant::now() + SWEEP_EVERY;
                 continue;
             }
             accepted = accept(&listeners), if open.len() < CONNECTIONS => accepted,
@@ -332,6 +377,12 @@ async fn serve(
         tracing::warn!("requests in flight took too long to end: cut");
     }
     Ok(())
+}
+
+async fn ended(job: &mut Option<JoinHandle<()>>) {
+    if let Some(job) = job {
+        let _ = job.await;
+    }
 }
 
 async fn until(when: Option<Instant>) {
@@ -659,6 +710,9 @@ async fn answer_request(
             Ok(xml_answer(answer::list(&bucket, &query, &page), id))
         }
         Operation::CreateMultipartUpload { key } => {
+            if !is_wal(&key) {
+                s.counted().await?;
+            }
             let (b, k) = (bucket.clone(), key.clone());
             let upload = on_file_thread(move || {
                 let _room = Coming::begin(&s, &k, 0)?;
@@ -949,6 +1003,9 @@ async fn write(
         Payload::Sha256(hash) => Some(hash),
         _ => None,
     };
+    if !is_wal(&key) {
+        s.counted().await?;
+    }
     let (shared, name, md5) = (s.clone(), key.clone(), wanted.md5.is_some());
     let sink = on_file_thread(move || {
         let coming = Coming::begin(&shared, &name, decoded_len)?;
@@ -1499,6 +1556,46 @@ mod tests {
         server.end();
         let next = Server::on(server.data.clone(), tuning());
         assert_eq!(As::new(next.addr, CONTROL_ID).ask("GET", "platform/slow", &[]).body, body);
+    }
+
+    // The count outlives the process: the next one goes by it and looks at no file. Without it (a
+    // crash) the files are counted, and what needs the count waits for that.
+    #[test]
+    fn the_count_outlives_the_process() {
+        let small = || Tuning { limits: Some(Limits { reserve: 0, cap: 5 << 20 }), ..tuning() };
+        let full = vec![1u8; 2 << 20];
+        let mut server = start_with(small());
+        let control = As::new(server.addr, CONTROL_ID);
+        assert_eq!(control.ask("PUT", "platform/1", &full).status, 200);
+        assert_eq!(control.ask("PUT", "platform/2", &full).status, 200);
+        let (data, note) = (server.data.clone(), server.data.0.join("count"));
+        assert!(!note.exists(), "a crash now would leave no count");
+        server.end();
+        assert!(note.exists());
+        // Gone behind the storage's back: only one that counts the files knows.
+        std::fs::remove_file(data.0.join("objects/oxarium-backups/platform~/1")).unwrap();
+        let mut server = Server::on(data.clone(), small());
+        let control = As::new(server.addr, CONTROL_ID);
+        assert_eq!(control.ask("PUT", "platform/3", &full).status, 507, "by the count left");
+        server.end();
+        std::fs::remove_file(&note).unwrap();
+        let server = Server::on(data, small());
+        let control = As::new(server.addr, CONTROL_ID);
+        assert_eq!(control.ask("PUT", "platform/3", &full).status, 200, "by the files");
+        assert_eq!(control.ask("PUT", "platform/4", &full).status, 507);
+    }
+
+    #[test]
+    fn a_segment_does_not_wait_for_the_count() {
+        let server = start_with(Tuning { count_after: Duration::from_secs(2), ..tuning() });
+        let began = Instant::now();
+        let database = As::new(server.addr, &format!("db-{}", golden::DB));
+        let prefix = format!("databases/{}", golden::DB);
+        let segment = database.ask("PUT", &format!("{prefix}/wal_005/000000010000000000000003.lz4"), b"wal");
+        assert_eq!(segment.status, 200);
+        assert!(began.elapsed() < Duration::from_secs(1), "a segment took {:?}", began.elapsed());
+        assert_eq!(database.ask("PUT", &format!("{prefix}/basebackups_005/part"), b"part").status, 200);
+        assert!(began.elapsed() >= Duration::from_secs(2), "a backup waits for the count");
     }
 
     #[test]

@@ -20,7 +20,8 @@
 //! does not name it is swept after a day.
 //!
 //! The store knows the bytes it holds ([`Store::used`]): counted once ([`Store::count`]), then kept
-//! with every file that comes or goes.
+//! with every file that comes or goes. A process that ends well leaves the count to the next one in
+//! the file `count` ([`Store::leave`], [`Store::resume`]).
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
@@ -55,6 +56,9 @@ const CONTENT_TYPE_MAX: usize = 127;
 /// A write left in `tmp/` this long, or an upload this long, is a crash's leftover.
 pub const TMP_MAX_AGE: i64 = 60 * 60;
 pub const UPLOAD_MAX_AGE: i64 = 24 * 60 * 60;
+/// The note between two processes: `<head> <bytes used> <time of the last sweep> <CRC-32 of these>`.
+const NOTE: &str = "count";
+const NOTE_HEAD: &str = "oxarium-storage-1";
 /// One part in an object's list: number (2 bytes), length (8), SHA-256 (32).
 const ENTRY: usize = 42;
 /// The parts a read opens when it starts, so that a delete meanwhile does not cut it; the rest
@@ -214,6 +218,20 @@ fn decode_entries(bytes: &[u8], meta: &Meta) -> Option<Vec<Entry>> {
     }
     let ok = len == meta.len && bool::from(whole.finalize().as_slice().ct_eq(&meta.sha256));
     ok.then_some(entries)
+}
+
+fn note(used: u64, swept: i64) -> String {
+    let text = format!("{NOTE_HEAD} {used} {swept}");
+    let crc = crc32(text.as_bytes());
+    format!("{text} {crc:08x}\n")
+}
+
+fn parse_note(text: &str) -> Option<(u64, i64)> {
+    let (rest, _) = text.strip_suffix('\n')?.rsplit_once(' ')?;
+    let (used, swept) = rest.strip_prefix(NOTE_HEAD)?.strip_prefix(' ')?.split_once(' ')?;
+    let parsed = (used.parse().ok()?, swept.parse().ok()?);
+    // Written again it is the same line: digits, spaces and CRC.
+    (note(parsed.0, parsed.1) == text).then_some(parsed)
 }
 
 static HEADER_CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
@@ -465,6 +483,7 @@ struct Opened {
 
 /// The store: a data root and the buckets in it.
 pub struct Store {
+    root: OwnedFd,
     tmp: OwnedFd,
     uploads: OwnedFd,
     parts: OwnedFd,
@@ -486,6 +505,7 @@ impl Store {
             ensure_dir(&objects, bucket).map_err(std::io::Error::from)?;
         }
         Ok(Self {
+            root,
             tmp,
             uploads,
             parts,
@@ -509,6 +529,31 @@ impl Store {
         let used = [&self.objects, &self.uploads, &self.parts].into_iter().map(on_disk_below).sum();
         self.used.store(signed(used), Ordering::Relaxed);
         used
+    }
+
+    /// Takes the count from the process before, if that ended well: the time of its last sweep.
+    /// The note goes as it is read, so that a crash leaves none and the files are counted.
+    pub fn resume(&self) -> Option<i64> {
+        let mut text = String::new();
+        open_file(&self.root, NOTE).ok()?.take(256).read_to_string(&mut text).ok()?;
+        rustix::fs::unlinkat(&self.root, NOTE, AtFlags::empty()).ok()?;
+        let (used, swept) = parse_note(&text)?;
+        self.used.store(signed(used), Ordering::Relaxed);
+        Some(swept)
+    }
+
+    /// Leaves the count, and the time of the last sweep, to the next process. Not synced: what a
+    /// power cut makes of the note is no note.
+    pub fn leave(&self, swept: i64) {
+        let Ok(name) = random_hex(16) else { return };
+        let left = create_file(&self.tmp, &name).map_err(std::io::Error::from).and_then(|mut file| {
+            file.write_all(note(self.used(), swept).as_bytes())?;
+            rustix::fs::renameat(&self.tmp, name.as_str(), &self.root, NOTE)?;
+            Ok(())
+        });
+        if left.is_err() {
+            let _ = rustix::fs::unlinkat(&self.tmp, name.as_str(), AtFlags::empty());
+        }
     }
 
     fn came(&self, bytes: u64) {
@@ -1414,6 +1459,30 @@ mod tests {
         kept("a sweep");
         store.delete_many("b", &["a/1", "a/2", "big", "never"]);
         assert_eq!(kept("the deletes"), 0);
+    }
+
+    #[test]
+    fn the_count_is_left_to_the_next_process_once() {
+        let s = Scratch::new();
+        let store = s.store();
+        assert_eq!(store.resume(), None, "nobody was here");
+        put(&store, "a", &[1; 10_000]);
+        store.leave(1_766_600_000);
+        assert_eq!(s.count("tmp"), 0);
+        let next = s.store();
+        assert_eq!(next.used(), 0);
+        assert_eq!(next.resume(), Some(1_766_600_000));
+        assert_eq!(next.used(), store.count());
+        assert_eq!(next.resume(), None, "read once");
+        // Cut short, changed, or empty: no note, and gone.
+        let line = note(12_288, 1_766_600_000);
+        for bad in [&line[..line.len() - 1], &line.replace("12288", "12289"), &line.replacen(' ', "  ", 1), ""] {
+            std::fs::write(s.0.join(NOTE), bad).unwrap();
+            assert_eq!(s.store().resume(), None, "{bad:?}");
+            assert!(!s.0.join(NOTE).exists());
+        }
+        std::fs::write(s.0.join(NOTE), &line).unwrap();
+        assert_eq!(s.store().resume(), Some(1_766_600_000));
     }
 
     #[test]
