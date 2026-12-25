@@ -23,7 +23,7 @@ const DATABASES_MAX: usize = 4096;
 /// Exposed keys in one report at most; more wait for the next one.
 const EXPOSED_MAX: usize = 32;
 /// The `error` codes that are kept (`data_api_errors`); another is ignored.
-pub const ERRORS: [&str; 2] = ["embed_function_missing", "embed_function_denied"];
+pub const ERRORS: [&str; 3] = ["embed_function_missing", "embed_function_denied", "schema_too_large"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
