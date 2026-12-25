@@ -1,6 +1,7 @@
 //! `oxarium-backend [serve]` runs the API; `oxarium-backend healthcheck` probes a
 //! running instance (used by the container HEALTHCHECK: the image has no shell);
-//! `oxarium-backend join-token` makes a join token for the self-host installer.
+//! `oxarium-backend join-token` makes a join token for the self-host installer;
+//! `oxarium-backend storage` serves backups and logs from this server's disk.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         Some("recover") => recover(),
         Some("platform-open") => platform_open(),
         Some("recovery-key") => recovery_key(),
+        Some("storage") => storage(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -38,7 +40,7 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!(
                 "unknown command {other:?}; usage: oxarium-backend \
-                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|version]"
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|storage|version]"
             );
             ExitCode::from(2)
         }
@@ -370,6 +372,99 @@ fn recovery_key() -> ExitCode {
     }
 }
 
+/// `oxarium-backend storage [--data <dir>] [--bucket <name>] [--root <file>] [--listen <addr>]...`
+/// (self-host.md "Backups on this server"): the S3 the platform's own clients use, from files under
+/// the data root (`$STATE_DIRECTORY` under systemd). Every key's secret is derived from the root
+/// secret, 64 hex digits on the one line of the credential `storage.root` systemd passes: without it
+/// the storage does not start, and it never makes one. The sockets come from systemd, then the
+/// process exits a minute after its last connection; without them it binds `--listen` and stays.
+fn storage() -> ExitCode {
+    use oxarium_backend::objects::{keys, server};
+    const USAGE: &str =
+        "usage: oxarium-backend storage [--data <dir>] [--bucket <name>] [--root <file>] [--listen <addr>]...";
+    let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
+    let mut root_path = credentials.map(|dir| dir.join("storage.root"));
+    let mut data = std::env::var_os("STATE_DIRECTORY")
+        .map_or_else(|| std::path::PathBuf::from("/var/lib/oxarium/storage"), std::path::PathBuf::from);
+    let mut bucket = keys::BUCKET.to_owned();
+    let mut listen = Vec::new();
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        let Some(value) = args.next() else { return usage(USAGE) };
+        match flag.as_str() {
+            "--data" => data = std::path::PathBuf::from(value),
+            "--bucket" => bucket = value,
+            "--root" => root_path = Some(std::path::PathBuf::from(value)),
+            "--listen" => match value.parse::<std::net::SocketAddr>() {
+                Ok(addr) => listen.push(addr),
+                Err(_) => return usage(USAGE),
+            },
+            _ => return usage(USAGE),
+        }
+    }
+    let format = match std::env::var("LOG_FORMAT").as_deref() {
+        Ok("pretty") => oxarium_backend::config::LogFormat::Pretty,
+        _ => oxarium_backend::config::LogFormat::Json,
+    };
+    if let Err(err) = telemetry::init(format, &std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_owned())) {
+        eprintln!("storage: {err}");
+        return ExitCode::from(2);
+    }
+    let Some(root_path) = root_path else {
+        eprintln!("storage: no root secret: systemd passes the credential storage.root, or name --root");
+        return ExitCode::from(2);
+    };
+    let root = match keys::Root::from_file(&root_path) {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("storage: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut passed = listenfd::ListenFd::from_env();
+    let mut listeners = Vec::new();
+    for index in 0..passed.len() {
+        match passed.take_tcp_listener(index) {
+            Ok(Some(socket)) => listeners.push(socket),
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("storage: socket {index} from systemd: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let activated = !listeners.is_empty();
+    if !activated {
+        for addr in &listen {
+            match std::net::TcpListener::bind(addr) {
+                Ok(socket) => listeners.push(socket),
+                Err(err) => {
+                    eprintln!("storage: cannot bind {addr}: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+    if listeners.is_empty() {
+        eprintln!("storage: no socket from systemd and no --listen");
+        return ExitCode::from(2);
+    }
+    let settings = server::Settings {
+        data,
+        bucket,
+        root,
+        idle_exit: activated.then_some(server::IDLE_EXIT),
+        tuning: server::Tuning::default(),
+    };
+    match server::run(settings, listeners) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "storage stopped");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn usage(text: &str) -> ExitCode {
     eprintln!("{text}");
     ExitCode::from(2)
@@ -605,6 +700,7 @@ async fn run(config: Config) -> Result<(), String> {
 
     if state.config.databases.enabled() {
         oxarium_backend::db::ensure_router_workload(&state).await.map_err(|e| format!("db-router workload: {e}"))?;
+        oxarium_backend::service::data_workload::maintenance(&state).await;
         match oxarium_backend::db::controller::apply_self_host_windows(&state).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(databases = n, "self-hosted restore window applied"),
@@ -634,6 +730,11 @@ async fn run(config: Config) -> Result<(), String> {
         let _ = rx.wait_for(|stop| *stop).await;
     };
     let agents = tokio::spawn(fleet::listener::serve(agent_listener, state.clone(), stopped(stop_rx.clone())));
+    // The overlay address may come up after us (the agent brings up its link): the data listener
+    // binds when it can, the rest does not wait for it.
+    let data = state.config.fleet.data_addr.map(|addr| {
+        tokio::spawn(fleet::listener::serve_data_when_bound(addr, state.clone(), stopped(stop_rx.clone())))
+    });
     // `user.*` events from the Workspace DBs to the webhook queue.
     let auth_relay =
         state.config.auth_enabled().then(|| oxarium_backend::enduser::relay::spawn(&state, stop_rx.clone()));
@@ -659,6 +760,11 @@ async fn run(config: Config) -> Result<(), String> {
         stop_tx.send_replace(true);
     });
     server::serve(listener, http::router(state.clone()), stopped(stop_rx)).await;
+    if let Some(task) = data
+        && let Err(err) = task.await
+    {
+        tracing::warn!(error = %err, "data listener task ended abnormally");
+    }
     if let Err(err) = agents.await {
         tracing::warn!(error = %err, "agent listener task ended abnormally");
     }

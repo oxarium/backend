@@ -880,8 +880,8 @@ async fn permission_rows_for_humans_and_tokens() {
     c.drop_test_databases().await;
 }
 
-/// Leaving (leaving.md): an export gives the workspace's metadata behind a signed link, and
-/// a purge deletes its databases with their backups and WAL in storage, then the workspace.
+/// Leaving (leaving.md): an export gives the workspace's metadata behind a link, and a purge
+/// deletes its databases with their backups and WAL in storage, then the workspace.
 #[tokio::test]
 async fn leaving_exports_metadata_then_purges_backups() {
     use oxarium_backend::service::leaving;
@@ -910,7 +910,8 @@ async fn leaving_exports_metadata_then_purges_backups() {
         list.text
     );
     let key = format!("exports/{ws}/{export_id}/workspace.json");
-    assert!(export["files"][0]["url"].as_str().unwrap().contains(&key), "{export}");
+    let file = app.open_link(export["files"][0]["url"].as_str().unwrap()).await;
+    assert_eq!(file.headers["content-disposition"], "attachment; filename=\"workspace.json\"");
     // One lock: a second one inside the same statement would wait on the first forever.
     let stored = c.s3.bodies.lock().unwrap().iter().find(|(k, _)| k.ends_with(&key)).map(|(_, v)| v.clone());
     let body = String::from_utf8(stored.expect("the metadata object")).unwrap();
@@ -918,6 +919,7 @@ async fn leaving_exports_metadata_then_purges_backups() {
         body.contains("oxarium.workspace-export.v1") && body.contains("\"shop\"") && body.contains("DATABASE_URL"),
         "{body}"
     );
+    assert_eq!((file.status, &file.text), (StatusCode::OK, &body));
     assert!(!body.contains("postgres://"), "no variable value: {body}");
 
     // Scheduled, then past its date: the databases go first (storage included), then the rest.
@@ -1302,6 +1304,65 @@ async fn restore_into_a_new_database_leaves_the_source_alone() {
     restore(json!({ "target": { "backup": "base_A" }, "environment_name": name }))
         .await
         .assert(StatusCode::CONFLICT, "name_taken");
+    c.drop_test_databases().await;
+}
+
+/// Backups on the server itself: a database's key id reaches its own backups only. One made from
+/// another's backups reads those too, until it has one of its own; its node hears of that at once.
+#[tokio::test]
+async fn on_the_servers_own_storage_a_key_id_reaches_one_database() {
+    let c = Cluster::start_with(|env| {
+        let endpoint = env["BACKUP_S3_ENDPOINT"].clone();
+        env.retain(|name, _| !name.starts_with("BACKUP_S3_"));
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), endpoint);
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    let source = uuid_at(&c.admin_db(id).await, "/instance_id");
+    let backup_of = |desired: &Value, instance: Uuid| {
+        let all = postgres_instances(desired);
+        let found = all.iter().find(|i| i["id"] == instance.to_string());
+        found.unwrap_or_else(|| panic!("{instance} not in {desired}"))["spec"]["backup"].clone()
+    };
+    let root = app.state.config.databases.storage_root.as_ref().unwrap();
+    let is_key = |storage: &Value, key_id: String| {
+        assert_eq!(storage["access_key_id"], json!(key_id));
+        assert_eq!(storage["secret_access_key"], json!(root.secret_for(&key_id)));
+    };
+    let base = |name: &str| json!([{ "name": name, "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 }]);
+
+    c.pg_block.lock().unwrap()["backups"] = base("base_A");
+    let desired = c.converge(&c.db_node).await;
+    let backup = backup_of(&desired, source);
+    assert_eq!((&backup["retain_full"], &backup["storage"]["prefix"]), (&json!(4), &json!(format!("databases/{id}/"))));
+    is_key(&backup["storage"], format!("db-{id}"));
+
+    let made =
+        app.post(&format!("/v1/databases/{id}/restore"), auth, json!({ "target": { "backup": "base_A" } })).await;
+    made.assert(StatusCode::CREATED, "");
+    let fork = uuid_at(&made.body, "/id");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let instance = postgres_instances(&desired).iter().map(|i| uuid_at(i, "/id")).find(|i| *i != source).unwrap();
+    c.pg_block.lock().unwrap()["backups"] = json!([]);
+    c.report_one(&c.db_node, instance, "running").await;
+    c.pass().await;
+    assert_eq!(c.get_db(fork).await["status"], "ready");
+    let desired = c.db_node.desired(0, 0).await.body;
+    is_key(&backup_of(&desired, instance)["storage"], format!("db-{fork}.from-{id}"));
+
+    c.pg_block.lock().unwrap()["backups"] = base("base_B");
+    c.report_one(&c.db_node, instance, "running").await;
+    let next = c.db_node.desired(0, 0).await.body;
+    assert!(next["generation"].as_i64() > desired["generation"].as_i64(), "its node hears of it");
+    is_key(&backup_of(&next, instance)["storage"], format!("db-{fork}"));
+    c.report_one(&c.db_node, instance, "running").await;
+    assert_eq!(c.db_node.desired(0, 0).await.body["generation"], next["generation"], "once");
     c.drop_test_databases().await;
 }
 
@@ -1731,6 +1792,19 @@ async fn a_backup_storage_that_takes_nothing_alerts_on_a_one_server_install() {
     assert_eq!(firing().await, [format!("Database {db_ref} cannot write its changes to the backup storage")]);
     archived(0, false);
     assert!(firing().await.is_empty(), "resolved with the next upload");
+
+    // The server's own storage has no room for the next base backup: said at once, with the last good one.
+    let base = json!({ "name": "base_A", "started_at": "2026-12-24T03:05:00Z", "finished_at": "2026-12-24T03:10:42Z", "size_bytes": 1000 });
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(true);
+    let no_room = format!("The server's disk has no room for a backup of database {db_ref}; ");
+    assert_eq!(firing().await, [format!("{no_room}it has none yet")]);
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], false);
+    archived(0, false);
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(false);
+    assert!(firing().await.is_empty(), "resolved with the next backup");
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(true);
+    c.pg_block.lock().unwrap()["backups"] = json!([base]);
+    assert_eq!(firing().await, [format!("{no_room}the last good one is from 2026-12-24 03:10 UTC")]);
     c.drop_test_databases().await;
 }
 
@@ -1982,13 +2056,13 @@ async fn self_hosted_databases_get_more_connections_once_postgres_runs_with_them
     assert!(spec["resources"].get("memory_max_bytes").is_none(), "{spec}");
     assert_eq!(pool(&c.sync_routes().await), (Some(5), Some(4)));
 
-    // 0.4.0: the server's settings are sent, but the running Postgres still has 17.
+    // 0.4.0: the server's settings are sent (107: room for the Data API), but the running Postgres still has 17.
     report_as("0.4.0").await;
     let spec = postgres(&c.db_node.desired(0, 0).await.body)["spec"].clone();
     let settings = &spec["settings"];
     assert_eq!(
         (&settings["max_connections"], &settings["work_mem"], &settings["max_wal_size"]),
-        (&json!(75), &json!("4MB"), &json!("1GB")),
+        (&json!(107), &json!("4MB"), &json!("1GB")),
         "{spec}"
     );
     assert_eq!(settings["autovacuum_max_workers"], 3);
@@ -3348,11 +3422,11 @@ async fn count_as(conn: &mut PgConnection, role: &str, table: &str) -> Option<i6
     n.ok()
 }
 
-/// Runs the pending `postgres.system_migration` of the db node as the node
-/// agent would (twice: every script must be idempotent), reports success and
-/// returns the names in the order they were queued (one operation holds
-/// all pending ones, database.md "System migrations").
-async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
+/// Runs the pending `postgres.system_migration` of `node` as its agent would
+/// (twice: every script must be idempotent), reports success and returns the
+/// names in the order they were queued (one operation holds all pending
+/// ones, database.md "System migrations").
+async fn run_system_migrations(c: &Cluster, node: &SimAgent, db_ref: &str) -> Vec<String> {
     let rename = |sql: &str| {
         let mut sql = sql
             .replace("oxarium_admin", &format!("oxr_{db_ref}_admin"))
@@ -3369,7 +3443,7 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
     let mut names = Vec::new();
     for _ in 0..10 {
         c.pass().await;
-        let desired = c.db_node.desired(0, 0).await.body;
+        let desired = node.desired(0, 0).await.body;
         let ops: Vec<Value> = desired["operations"]
             .as_array()
             .unwrap()
@@ -3384,7 +3458,9 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
         assert!(!sql.contains("{{"), "{name}: placeholders are rendered");
         let batch: Vec<String> =
             sql.lines().filter_map(|l| l.strip_prefix("-- oxarium:system_migration ")).map(str::to_owned).collect();
-        assert_eq!(batch.last(), Some(&name), "the operation is named after the last: {batch:?}");
+        // (A restored database's with the instance behind it.)
+        let last = batch.last().map(String::as_str);
+        assert_eq!(last, name.split('.').next(), "the operation is named after the last: {batch:?}");
         let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(db_ref))).await.unwrap();
         // What the agent's bootstrap creates before any system migration.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -3397,28 +3473,192 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
         .execute(&mut admin)
         .await
         .unwrap();
-        // Each script twice, right after itself (the agent never reruns an
-        // earlier one after a later one applied).
-        for part in common::stack::batch_parts(&sql) {
-            for _ in 0..2 {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
-                    .execute(&mut admin)
-                    .await
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The agent runs nothing under a name the database has, and records the name after it ran.
+        let there: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _platform.system_migrations WHERE name = $1)")
+                .bind(&name)
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+        if !there {
+            // Each script twice, right after itself (the agent never reruns an
+            // earlier one after a later one applied).
+            for part in common::stack::batch_parts(&sql) {
+                for _ in 0..2 {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
+                        .execute(&mut admin)
+                        .await
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
             }
+            sqlx::query("INSERT INTO _platform.system_migrations (name) VALUES ($1)")
+                .bind(&name)
+                .execute(&mut admin)
+                .await
+                .unwrap();
         }
         admin.close().await.ok();
-        c.db_node
-            .report(
-                desired["generation"].as_i64().unwrap(),
-                json!([]),
-                json!([{ "id": op["id"], "state": "succeeded" }]),
-            )
-            .await
-            .assert(200, "");
+        node.report(
+            desired["generation"].as_i64().unwrap(),
+            json!([]),
+            json!([{ "id": op["id"], "state": "succeeded" }]),
+        )
+        .await
+        .assert(200, "");
         names.extend(batch);
     }
     panic!("system migrations do not end: {names:?}");
+}
+
+/// How many system migrations are recorded here for a database.
+async fn migrations_recorded(c: &Cluster, id: Uuid) -> usize {
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM database_system_migrations WHERE database_id = $1")
+        .bind(id)
+        .fetch_one(&c.app.db)
+        .await
+        .unwrap();
+    usize::try_from(n).unwrap()
+}
+
+/// Its backups may end before the system migrations of the last minutes, which are recorded here
+/// already; and one later in the list may be there while an earlier one is not (an update adds to
+/// the middle). So after a restore each is looked up in the database itself.
+#[tokio::test]
+async fn a_restored_database_gets_the_system_migrations_its_backups_lack() {
+    use oxarium_backend::enduser::schema::{ADMIN, WRITERS};
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let r = app.post_empty(&format!("/v1/workspaces/{ws}/database"), auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&r.body, "/id");
+    let db_ref = r.body["ref"].as_str().unwrap().to_owned();
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    sqlx::query("INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, true)")
+        .bind(ws)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let mut conn = app.db.acquire().await.unwrap();
+    oxarium_backend::service::databases::ensure_platform_credential(&mut conn, &app.state, id).await.unwrap();
+    drop(conn);
+    let all = run_system_migrations(&c, &c.db_node, &db_ref).await;
+    assert!(all.iter().any(|n| n == ADMIN) && all.last().is_some_and(|n| n != WRITERS), "{all:?}");
+    assert_eq!(migrations_recorded(&c, id).await, all.len());
+
+    // A move stops it cleanly first: nothing is lost, nothing goes out again.
+    let second = c.node("db-free", "db-2").await;
+    let target = json!({ "node_id": second.node_id.unwrap() });
+    app.post(&format!("/v1/admin/databases/{id}/move"), auth, target).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.converge(&second).await;
+    c.pass().await;
+    let moved = c.admin_db(id).await;
+    assert_eq!((&moved["status"], &moved["node_id"]), (&json!("ready"), &json!(second.node_id)), "{moved}");
+    assert_eq!(migrations_recorded(&c, id).await, all.len());
+
+    // Its server is lost before the last update's migrations reached the backups.
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(second.node_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    health::run_once(&app.state).await.unwrap();
+    c.pass().await;
+    let path = format!("/v1/admin/nodes/{}/restore-elsewhere", second.node_id.unwrap());
+    app.post(&path, auth, json!({})).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    sqlx::query("ALTER TABLE auth.consents DROP COLUMN made_by").execute(&mut admin).await.unwrap();
+    sqlx::query("DELETE FROM _platform.system_migrations WHERE name = ANY($1)")
+        .bind([ADMIN, WRITERS].map(str::to_owned))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let back = c.admin_db(id).await;
+    assert_eq!((&back["status"], &back["node_id"]), (&json!("ready"), &json!(c.db_node.node_id)), "{back}");
+    assert_eq!(migrations_recorded(&c, id).await, 0, "only the database knows");
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, all);
+    let there: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+          WHERE table_schema = 'auth' AND table_name = 'consents' AND column_name = 'made_by'",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(there, 1, "what the backups lacked was applied");
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM _platform.system_migrations ORDER BY name")
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
+    assert!(all.iter().all(|n| names.contains(n)), "{names:?}");
+    assert_eq!(migrations_recorded(&c, id).await, all.len(), "the operation's own name is none of them");
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, Vec::<String>::new(), "nothing more");
+
+    // Back to an earlier moment, in place: the same.
+    c.pg_block.lock().unwrap()["backups"] = json!([
+        { "name": "base_A", "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 },
+    ]);
+    c.converge(&c.db_node).await;
+    let body = json!({ "target": { "backup": "base_A" }, "confirm_name": db_ref });
+    app.post(&format!("/v1/databases/{id}/restore/in-place"), auth, body).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+    assert_eq!(migrations_recorded(&c, id).await, 0);
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, all);
+    assert_eq!(migrations_recorded(&c, id).await, all.len());
+    admin.close().await.ok();
+    c.drop_test_databases().await;
+}
+
+/// A new router fetches its routes before its first report, so without the roles an older one would
+/// refuse. On a restored server the gate for these is open already (it is in the backup, the routers'
+/// reports are not), and the databases may all be running by then: the report itself has to give it
+/// the rest, or nobody signs in until something else changes the routes.
+#[tokio::test]
+async fn a_routers_first_report_gives_it_the_whole_routes() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let r = app.post_empty(&format!("/v1/workspaces/{}/database", c.owner.workspace_id), &c.owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&r.body, "/id");
+    let db_ref = r.body["ref"].as_str().unwrap().to_owned();
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let mut conn = app.db.acquire().await.unwrap();
+    assert!(oxarium_backend::service::databases::ensure_platform_credential(&mut conn, &app.state, id).await.unwrap());
+    drop(conn);
+    c.pass().await;
+    let report = json!({ "router_version": "0.5.0", "databases": [] });
+    let has_role = |routes: &Value| route(routes, &db_ref)["roles"].get("platform").is_some();
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    assert!(has_role(&c.sync_routes().await), "the gate is open");
+
+    sqlx::query("DELETE FROM router_reports").execute(&app.owner_db).await.unwrap();
+    let routes = c.sync_routes().await;
+    assert!(route(&routes, &db_ref)["roles"].get("app").is_some() && !has_role(&routes), "no report yet: {routes}");
+    let since = routes["generation"].as_i64().unwrap();
+    c.sim.routes(since, 0).await.assert(204, "");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    let r = c.sim.routes(since, 0).await;
+    r.assert(200, "");
+    assert!(has_role(&r.body), "{}", r.body);
+
+    // The next ones, with the same version, are no reason to fetch them again.
+    let since = r.body["generation"].as_i64().unwrap();
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    c.sim.routes(since, 0).await.assert(204, "");
+    c.drop_test_databases().await;
 }
 
 #[tokio::test]
@@ -3437,7 +3677,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
 
     // Without end-user sign-in only the iteration-3 schemas.
     assert_eq!(
-        run_system_migrations(&c, &db_ref).await,
+        run_system_migrations(&c, &c.db_node, &db_ref).await,
         ["0001_platform", "0002_workspace_schemas", "0003_workspace_users_view_read"]
     );
     // The table viewer lists what it can read: `auth` with only its users
@@ -3510,7 +3750,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     assert!(!listed.to_string().contains("platform"), "not a tenant role: {listed}");
 
     assert_eq!(
-        run_system_migrations(&c, &db_ref).await,
+        run_system_migrations(&c, &c.db_node, &db_ref).await,
         [
             "auth_0001_platform_role",
             oxarium_backend::enduser::schema::SCHEMA,
@@ -3533,7 +3773,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::db::migrations::ENDED_ACCOUNTS
         ]
     );
-    assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, Vec::<String>::new(), "nothing more");
 
     // What each role may see.
     let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
@@ -5047,9 +5287,158 @@ async fn databases_follow_the_bucket_that_comes_later() {
     c.drop_test_databases().await;
 }
 
+/// After a bucket took over from the storage on the server, everything there goes at once: seven
+/// days after the last database's first backup in the bucket, and nothing younger than that.
+#[tokio::test]
+async fn what_a_bucket_replaced_on_the_server_goes_a_week_later() {
+    use oxarium_backend::db::storage::{clear_left_at, get};
+    // The objects of the fake storage are from this day, and here every clock is a parameter.
+    let day = |n: i64| time::macros::datetime!(2026-01-01 0:00 UTC) + time::Duration::days(n);
+    let second = time::Duration::seconds(1);
+    let here = FakeS3::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), here.endpoint.clone());
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let mut databases = Vec::new();
+    for name in ["first", "last"] {
+        let (_, prod) = app.create_project(auth, c.owner.workspace_id, name).await;
+        databases.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
+    }
+    let (first, last, purged, unknown) = (databases[0], databases[1], Uuid::now_v7(), Uuid::now_v7());
+    for held in [first, last, purged, unknown] {
+        backed_up(&here, held);
+    }
+    backed_up(&c.s3, first);
+    let (log, proof) = (format!("logs/{first}/_/{unknown}.ndjson.zst"), format!("billing/{first}/proofs/{last}/1.png"));
+    for key in [log.as_str(), &proof, "dumps/1.dump", "exports/1/workspace.json", "platform/20260101T000000Z.oxp"] {
+        here.put(key);
+        here.bodies.lock().unwrap().insert(key.to_owned(), key.as_bytes().to_vec());
+    }
+    sqlx::query(
+        "INSERT INTO audit_events (actor_type, actor_name, action, resource_type, resource_id) \
+         VALUES ('system', 'system', 'database.purged', 'database', $1)",
+    )
+    .bind(purged.to_string())
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    // They moved on day 1; since then the bucket has these, each done on its day.
+    sqlx::query("UPDATE databases SET backup_since = $1").bind(day(1)).execute(&app.owner_db).await.unwrap();
+    let backups = async |rows: &[(Uuid, &str, i64)]| {
+        sqlx::query("DELETE FROM database_backups").execute(&app.owner_db).await.unwrap();
+        for (id, name, on) in rows {
+            sqlx::query("INSERT INTO database_backups VALUES ($1, $2, $3, $3, 1)")
+                .bind(id)
+                .bind(name)
+                .bind(day(*on))
+                .execute(&app.owner_db)
+                .await
+                .unwrap();
+        }
+    };
+    let look = async |at: time::OffsetDateTime| {
+        clear_left_at(&app.state, at).await.unwrap();
+        here.keys()
+    };
+    let bucket = oxarium_backend::compute::logs::storage(&app.state).unwrap();
+    let read = async |key: &str| get(&app.state, &bucket, key).await.unwrap();
+
+    // A purged database's do not wait, and what is still to be read stays readable.
+    let all = here.keys();
+    let kept: Vec<String> = all.into_iter().filter(|k| !k.contains(&purged.to_string())).collect();
+    backups(&[(first, "base_A", 0), (last, "base_A", 0)]).await;
+    assert_eq!(look(day(100)).await, kept, "none in the bucket yet: these are from before");
+    assert_eq!(read(&log).await.as_deref(), Some(log.as_bytes()));
+    // A proof of payment is kept as long as its payment: the bucket has it now.
+    assert_eq!(c.s3.bodies.lock().unwrap().get(&proof).map(Vec::as_slice), Some(proof.as_bytes()));
+    let in_the_bucket = c.s3.keys();
+
+    backups(&[(first, "base_B", 2)]).await;
+    assert_eq!(look(day(100)).await, kept, "one of them has none in the bucket yet");
+    backups(&[(first, "base_B", 2), (last, "base_000000010000000000000002", 3)]).await;
+    assert_eq!(look(day(100)).await, kept, "its first one is here: its agent has not moved");
+    backups(&[(first, "base_B", 2), (last, "base_B", 3), (last, "base_C", 9)]).await;
+    assert_eq!(look(day(10) - second).await, kept, "the last one's first is not seven days old");
+    let left = look(day(10)).await;
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.iter().all(|k| k.contains(&unknown.to_string())), "a database nobody knows is left alone: {left:?}");
+    assert_eq!(read(&log).await, None);
+    assert_eq!(read(&proof).await.as_deref(), Some(proof.as_bytes()));
+
+    // Without a database: as long as the link to an export opens.
+    here.put("exports/2/workspace.json");
+    assert_eq!(look(day(7) - second).await.len(), 3, "not seven days old");
+    assert_eq!(look(day(7)).await, left);
+    assert_eq!(c.s3.keys(), in_the_bucket, "nothing in the bucket is touched");
+    c.drop_test_databases().await;
+}
+
+/// A database that was archived before a bucket took over from the storage on the server comes back
+/// from there, and goes to the bucket once it runs.
+#[tokio::test]
+async fn a_database_archived_before_the_bucket_came_is_woken_from_the_server() {
+    use oxarium_backend::db::storage::follow;
+    let here = FakeS3::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), here.endpoint.clone());
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "quiet").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    app.post_empty(&format!("/v1/databases/{id}/archive"), auth).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let last = desired["operations"].as_array().unwrap().iter().find(|o| o["kind"] == "postgres.backup").unwrap();
+    let done =
+        json!([{ "id": last["id"], "state": "succeeded", "result": { "backup": "base_000000010000000000000002" } }]);
+    c.db_node.report(desired["generation"].as_i64().unwrap(), json!([]), done).await.assert(200, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "archived");
+    backed_up(&here, id);
+    sqlx::query("INSERT INTO database_backups VALUES ($1, 'base_000000010000000000000002', now(), now(), 1)")
+        .bind(id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+
+    app.post_empty(&format!("/v1/databases/{id}/unarchive"), auth).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    // Its node reads there with this database's own key, and nothing moves it before it is back.
+    let told = async || {
+        let woken = postgres_instances(&c.db_node.desired(0, 0).await.body);
+        woken.into_iter().find(|i| i["spec"]["database_id"] == id.to_string()).unwrap()["spec"].clone()
+    };
+    let spec = told().await;
+    let root = app.state.config.server_storage().unwrap().1.unwrap();
+    assert_eq!(spec["init"]["from_prefix"], format!("databases/{id}/"));
+    let from = &spec["backup"]["storage"];
+    assert_eq!((&from["endpoint"], &from["access_key_id"]), (&json!(here.endpoint), &json!(format!("db-{id}"))));
+    assert_eq!(from["secret_access_key"], json!(root.secret_for(&format!("db-{id}"))));
+    follow(&app.state).await;
+    assert_eq!(told().await, spec, "it is still being restored");
+
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+    follow(&app.state).await;
+    let to = &told().await["backup"]["storage"];
+    assert_eq!((&to["endpoint"], &to["access_key_id"]), (&json!(c.s3.endpoint), &json!("test-access-key")));
+    c.drop_test_databases().await;
+}
+
 /// Backup downloads (database.md "Retention by plan"): a throwaway restore of
 /// the backup dumps it to a presigned URL; the link is handed out only from
-/// the download itself, admin+ only, one at a time and three a day.
+/// the download itself, admin+ only, one at a time and three a day. The storage
+/// here is no address for people (plain HTTP): the console passes the file on.
 #[tokio::test]
 async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
     let c = Cluster::start().await;
@@ -5120,8 +5509,12 @@ async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
         "{}",
         ready.text
     );
-    let url = ready.body["url"].as_str().unwrap();
-    assert!(url.contains(&format!("dumps/{id}/{download}.dump")) && url.contains("X-Amz-Signature"), "{url}");
+    c.s3.put(&format!("dumps/{id}/{download}.dump"));
+    c.s3.bodies.lock().unwrap().insert(format!("dumps/{id}/{download}.dump"), b"PGDMP".to_vec());
+    let file = app.open_link(ready.body["url"].as_str().unwrap()).await;
+    assert_eq!((file.status, file.text.as_str()), (StatusCode::OK, "PGDMP"));
+    let saved_as = format!("attachment; filename=\"{}.dump\"", db["ref"].as_str().unwrap());
+    assert_eq!(file.headers["content-disposition"], saved_as.as_str());
     assert!(ready.body["expires_at"].is_string() && ready.body["url_expires_at"].is_string());
     let list = app.get(&format!("/v1/databases/{id}/downloads"), auth).await;
     assert_eq!(list.body["data"][0]["id"], download.to_string());
@@ -5765,9 +6158,102 @@ fn spec_role<'a>(spec: &'a Value, name: &str) -> &'a Value {
     spec["roles"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {spec}"))
 }
 
+/// The Data API's service goes only to an agent that knows `egress_to` (0.5.0). With an older one
+/// the switch is kept, the console says what to do, and the service starts with a newer agent.
+#[tokio::test]
+async fn the_data_service_waits_for_an_agent_that_knows_it() {
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("OXARIUM_EDITION", "self_host"),
+            ("APPS_DOMAIN", "apps.example.test"),
+            ("DATA_IMAGE", "registry.example/oxa-data:0.1.0"),
+            ("DATA_ADDR", "10.90.0.1:8444"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    c.ready_db(auth, prod).await;
+    // The simulated agents report their own version with every report: set after each.
+    let version = |node: &SimAgent, version: &'static str| {
+        let id = node.node_id.unwrap();
+        async move {
+            sqlx::query("UPDATE nodes SET agent_version = $2 WHERE id = $1")
+                .bind(id)
+                .bind(version)
+                .execute(&app.owner_db)
+                .await
+                .unwrap();
+        }
+    };
+    version(&c.edge, "0.4.0").await;
+    version(&c.db_node, "0.4.0").await;
+
+    let path = format!("/v1/projects/{project}/data-api");
+    let r = app.patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": true })).await;
+    r.assert(StatusCode::OK, "");
+    c.pg_block.lock().unwrap()["data_api"] = json!({ "state": "on", "error": null });
+    c.converge(&c.db_node).await;
+    version(&c.db_node, "0.4.0").await;
+    schedule(app).await;
+    let state = || async {
+        let r = app.get(&path, auth).await;
+        assert_eq!(r.body["enabled"], true, "{}", r.text);
+        let env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+        env.map(|e| (e["state"].clone(), e["state_reason"].clone())).unwrap()
+    };
+    let workload = || async {
+        sqlx::query_as::<_, (Option<String>, Vec<Uuid>)>(
+            "SELECT w.unschedulable_reason, array(SELECT i.node_id FROM instances i WHERE i.workload_id = w.id) \
+               FROM system_workloads w WHERE w.name = 'data'",
+        )
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(workload().await, (Some("agent_too_old".to_owned()), Vec::new()));
+    let (now, reason) = state().await;
+    assert_eq!(now, "preparing", "the database is ready, its address is not");
+    assert!(reason.as_str().unwrap().contains("sudo sh install.sh upgrade"), "{reason}");
+
+    // A node with a newer agent beside the older one: there, and only there.
+    let newer = c.node("edge", "edge-2").await;
+    version(&newer, "0.5.0").await;
+    schedule(app).await;
+    let (reason, nodes) = workload().await;
+    assert_eq!(reason, None);
+    assert!(!nodes.is_empty() && nodes.iter().all(|n| Some(*n) == newer.node_id), "{nodes:?}");
+    assert_eq!(state().await, (json!("on"), Value::Null));
+    let data = |desired: &Value| -> Vec<Value> {
+        let all = desired["instances"].as_array().unwrap();
+        all.iter().filter(|i| i["spec"]["identity"] == "data").map(|i| i["spec"].clone()).collect()
+    };
+    assert!(data(&c.edge.desired(0, 0).await.body).is_empty());
+    let sent = data(&newer.desired(0, 0).await.body);
+    assert!(sent[0]["egress_to"].as_array().unwrap().contains(&json!({ "address": "10.90.0.1", "port": 8444 })));
+
+    // Its agent goes back to one that refuses the field: the instance leaves, the sentence is back.
+    version(&newer, "0.4.0").await;
+    schedule(app).await;
+    assert_eq!(workload().await, (Some("agent_too_old".to_owned()), Vec::new()));
+    assert_eq!(state().await.0, "preparing");
+    // The older one's update is enough too.
+    version(&c.edge, "0.5.0").await;
+    schedule(app).await;
+    assert_eq!(workload().await.1.first().copied(), c.edge.node_id);
+    assert_eq!(state().await.0, "on");
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn the_data_api_switch_reaches_the_spec() {
-    let c = Cluster::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+    })
+    .await;
     let app = &c.app;
     let auth = &c.owner.auth;
     let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
@@ -5869,10 +6355,15 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(r.body["errors"][0], json!({ "field": "server_bypasses_rls", "code": "required" }), "{}", r.text);
     assert_eq!(logins().await, 0);
 
+    // A router that holds the newest routes is told of the switch (its long-poll answers), not only
+    // one that asks for all of them.
+    let seen = c.sync_routes().await["generation"].as_i64().unwrap();
+    c.sim.routes(seen, 0).await.assert(204, "");
     let r = app
         .patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": false, "schemas": ["public", "api"] }))
         .await;
     r.assert(StatusCode::OK, "");
+    c.sim.routes(seen, 0).await.assert(200, "");
     assert_eq!(r.body["enabled"], true);
     assert_eq!(r.body["enabled_by"]["type"], "account");
     assert_eq!(r.body["server_bypasses_rls"], false);
@@ -5892,10 +6383,29 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(spec_role(&spec, "readonly")["bypass_rls"], true, "the console reads every row");
     assert!(spec_role(&spec, "app").get("bypass_rls").is_none());
     let first = spec["data_api"]["authenticator_verifier"].clone();
-    // The logins are not routed before the Data API's own listener.
+    // The two roles reach the routers only once every router has the `data` listener (an older
+    // one refuses the whole entry when it meets an unknown role), and never as a login.
     let routes = c.sync_routes().await;
     let text = route(&routes, &db_ref).to_string();
     assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "{text}");
+    let report = |version: &str| json!({ "router_version": version, "databases": [] });
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.0"))).await.assert(204, "");
+    let text = route(&c.sync_routes().await, &db_ref).to_string();
+    assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "no data listener yet: {text}");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.5.0"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    let data_route = route(&routes, &db_ref);
+    for name in ["authenticator", "oxa_service"] {
+        let key = &data_route["roles"][name];
+        assert!(key["client_key"].is_string() && key["server_key"].is_string(), "{data_route}");
+        assert!(!data_route["logins"].as_array().unwrap().iter().any(|l| l["user"] == name), "{data_route}");
+    }
+    assert!(data_route["pool"]["data"].as_u64().is_some_and(|n| (4..=32).contains(&n)), "{data_route}");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.0"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    let rolled_back = route(&routes, &db_ref);
+    assert!(rolled_back["roles"].get("authenticator").is_none(), "rolled back: {rolled_back}");
+    assert!(rolled_back["pool"].get("data").is_none(), "{rolled_back}");
 
     // While the API serves here, what the roles hold decides: a grant made by hand (no event
     // trigger in this database) on a table without RLS is open, and a view whose
@@ -5920,6 +6430,117 @@ async fn the_data_api_switch_reaches_the_spec() {
     let r = app.get(&path, auth).await;
     let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
     assert_eq!(prod_env.unwrap()["state"], "on", "{}", r.text);
+
+    // What oxa-data serves: nothing while the project's host is not served (sign-in off).
+    let snapshot = || async {
+        let body = oxarium_backend::service::data_snapshot::long_poll(&app.state, 0, std::time::Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("a snapshot");
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    assert_eq!(snapshot().await["databases"], json!([]));
+    sqlx::query(
+        "INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, true) \
+         ON CONFLICT (workspace_id) DO UPDATE SET enabled = true",
+    )
+    .bind(c.owner.workspace_id)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    // A secret key as the console makes one: only its hash is kept.
+    let secret = "oxs_test-secret-key-of-production";
+    let sha256: String = sqlx::query_scalar(
+        "INSERT INTO auth_secret_keys (id, workspace_id, project_id, environment_id, key_hash) \
+         VALUES ($1, $2, $3, $4, sha256(convert_to($5, 'UTF8'))) RETURNING encode(key_hash, 'hex')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(c.owner.workspace_id)
+    .bind(project)
+    .bind(prod)
+    .bind(secret)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    let project_ref: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let served = snapshot().await;
+    let entry = &served["databases"][0];
+    assert_eq!(served["databases"].as_array().unwrap().len(), 1, "{served}");
+    assert_eq!(entry["ref"], db_ref.as_str());
+    assert_eq!(entry["host"], format!("{project_ref}.apps.example.test"));
+    assert_eq!(entry["path"], "");
+    assert!(
+        entry["issuer"].as_str().unwrap().ends_with(&format!("{project_ref}.apps.example.test/auth/v1")),
+        "{entry}"
+    );
+    assert_eq!(entry["publishable_key"], project_ref.as_str());
+    assert_eq!(entry["secret_keys"], json!([{ "sha256": sha256, "expires_at": null }]));
+    assert!(!served.to_string().contains(secret), "no secret in the snapshot");
+    assert!(entry["jwks"][0]["kid"].is_string() && entry["jwks"][0].get("d").is_none(), "{entry}");
+    assert_eq!(entry["settings"]["schemas"], json!(["public", "api"]));
+    assert!(entry["memory_bytes"].as_i64().unwrap() > 0);
+
+    // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
+    // project's key tells its admins once.
+    let told = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = 'data_api.key_in_browser'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    let report = |db: &str, sha: &str| {
+        serde_json::from_value::<oxarium_backend::service::data_report::DataReport>(json!({
+            "version": "0.1.0",
+            "databases": [{ "ref": db, "requests": 3, "status_2xx": 2, "status_4xx": 1, "status_5xx": 0,
+                            "latency_p50_ms": 1.5, "latency_p95_ms": 4.0, "queued": 0, "shed": 0, "connections": 1 }],
+            "exposed_keys": [{ "ref": db, "sha256": sha, "at": "2026-12-24T10:00:00Z" }],
+        }))
+        .unwrap()
+    };
+    for (db, sha) in [(db_ref.as_str(), "ab".repeat(32)), ("aaaaaaaaaaaaaa", sha256.clone())] {
+        oxarium_backend::service::data_report::record(&app.state, report(db, &sha)).await.unwrap();
+    }
+    assert_eq!(told().await, 0, "nobody raises the alarm without the key");
+    for _ in 0..2 {
+        oxarium_backend::service::data_report::record(&app.state, report(&db_ref, &sha256)).await.unwrap();
+    }
+    assert_eq!(told().await, 1, "once a day");
+
+    // A database oxa-data cannot serve as it is set up: the environment says so while reports name it.
+    let unset = |code: &str| {
+        serde_json::from_value::<oxarium_backend::service::data_report::DataReport>(json!({
+            "version": "0.1.0",
+            "databases": [{ "ref": db_ref, "requests": 0, "status_2xx": 0, "status_4xx": 0, "status_5xx": 0,
+                            "latency_p50_ms": 0.0, "latency_p95_ms": 0.0, "queued": 0, "shed": 0, "connections": 0,
+                            "error": code }],
+        }))
+        .unwrap()
+    };
+    let prod_state = || async {
+        let r = app.get(&path, auth).await;
+        let env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+        env.map(|e| (e["state"].clone(), e["state_reason"].clone())).unwrap()
+    };
+    oxarium_backend::service::data_report::record(&app.state, unset("a_code_from_later")).await.unwrap();
+    assert_eq!(prod_state().await.0, "on", "an unknown code is ignored");
+    oxarium_backend::service::data_report::record(&app.state, unset("embed_function_denied")).await.unwrap();
+    let (state, reason) = prod_state().await;
+    assert_eq!(state, "failed");
+    assert!(reason.as_str().unwrap().contains("can no longer run"), "{reason}");
+    oxarium_backend::service::data_report::record(&app.state, unset("schema_too_large")).await.unwrap();
+    let (state, reason) = prod_state().await;
+    assert_eq!(state, "failed");
+    assert!(reason.as_str().unwrap().contains("Expose fewer schemas"), "{reason}");
+    sqlx::query("UPDATE data_api_errors SET seen_at = now() - interval '61 seconds'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(prod_state().await.0, "on", "no report for 60 s: served again");
+
     let listed = app.get(&objects, auth).await;
     listed.assert(StatusCode::OK, "");
     let object = |name: &str| {
@@ -5955,8 +6576,10 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(spec_role(&spec, "app")["bypass_rls"], true);
     assert_eq!(spec["data_api"]["authenticator_verifier"], first, "a change of settings keeps the login");
 
-    // Off: the logins go, the setting of the app's server stays.
+    // Off: the logins go, from the routers too; the setting of the app's server stays.
+    let seen = c.sync_routes().await["generation"].as_i64().unwrap();
     app.patch(&path, auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+    c.sim.routes(seen, 0).await.assert(200, "");
     assert_eq!(logins().await, 0);
     let spec = project_spec(&c, &db_ref).await;
     assert!(spec.get("data_api").is_none(), "{spec}");
@@ -5971,7 +6594,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_ne!(spec["data_api"]["authenticator_verifier"], first);
 
     let actions: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM audit_events WHERE action LIKE 'data_api.%' AND project_id = $1 ORDER BY id",
+        "SELECT action FROM audit_events WHERE action LIKE 'data_api.%' AND action <> 'data_api.key_in_browser' \
+           AND project_id = $1 ORDER BY id",
     )
     .bind(project)
     .fetch_all(&app.owner_db)

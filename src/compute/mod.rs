@@ -114,6 +114,7 @@ pub fn router_spec(state: &AppState, image: &str) -> ContainerSpec {
             HostPort { port: 80, interface: "overlay".to_owned(), allow_from: fleet_ranges },
             HostPort { port: ROUTER_HEALTH_PORT, interface: "loopback".to_owned(), allow_from: Vec::new() },
         ],
+        egress_to: None,
     }
 }
 

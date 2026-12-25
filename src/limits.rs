@@ -107,8 +107,21 @@ pub fn database_memory_max(
 }
 
 /// `max_connections` of a self-hosted server's databases, whatever the server has, so that more
-/// CPUs need no restart (database.md "Self-hosted servers", *Connections and settings*).
-pub const SELF_HOST_MAX_CONNECTIONS: i64 = 75;
+/// CPUs need no restart (database.md "Self-hosted servers", *Connections and settings*): 60 for the
+/// pool, 6 for the platform, 32 for the Data API and 9 for the rest. A running server takes it at
+/// its next start.
+pub const SELF_HOST_MAX_CONNECTIONS: i64 = 107;
+
+/// A running self-hosted server with at least this many connections has room for the pool of its
+/// node's CPUs (the setting before the Data API).
+const SELF_HOST_POOL_READY: i64 = 75;
+
+/// Connections of a running server that are none of the pools' (superuser, the agent, backups).
+const RESERVED_CONNECTIONS: i64 = 9;
+
+/// `pool.data`: at least this many, at most [`DATA_POOL_MAX`].
+pub const DATA_POOL_MIN: u32 = 4;
+pub const DATA_POOL_MAX: u32 = 32;
 
 /// The Postgres settings of a self-hosted server's database, whatever its tier: what a Free plan
 /// sells is not what a server can do. `effective_cache_size` is the agent's (it follows the
@@ -138,12 +151,38 @@ pub fn database_pool(
     node_cpu_millis: Option<i64>,
     running_max_connections: Option<i64>,
 ) -> (u32, u32) {
-    let ready = running_max_connections.is_some_and(|n| n >= SELF_HOST_MAX_CONNECTIONS);
+    let ready = running_max_connections.is_some_and(|n| n >= SELF_HOST_POOL_READY);
     if edition != Edition::SelfHost || !ready {
         return (crate::db::spec::pool_size(tier), crate::db::spec::platform_share(tier));
     }
     let cpus = node_cpu_millis.unwrap_or(0).max(0) / 1000;
     (u32::try_from((10 + 5 * cpus).min(60)).unwrap_or(60), 6)
+}
+
+/// The route's pool of a database with the Data API on, `(size, platform, data)`: `pool.data` is
+/// twice the node's CPUs, 4 to 32 (fleet-protocol.md "Data API service"). On a self-hosted server
+/// whose running Postgres has no room for both (it still runs with the old 75), the Data API gets
+/// what is left and at least 4, and `pool.size` is that much smaller until its next start
+/// (database.md). In the cloud and before the room is there: 4 beside the tier's pool.
+pub fn database_pool_with_data(
+    edition: Edition,
+    tier: DatabaseTier,
+    node_cpu_millis: Option<i64>,
+    running_max_connections: Option<i64>,
+) -> (u32, u32, u32) {
+    let (size, platform) = database_pool(edition, tier, node_cpu_millis, running_max_connections);
+    let ready = running_max_connections.is_some_and(|n| n >= SELF_HOST_POOL_READY);
+    let (Some(running), true) = (running_max_connections, edition == Edition::SelfHost && ready) else {
+        return (size, platform, DATA_POOL_MIN);
+    };
+    let cpus = node_cpu_millis.unwrap_or(0).max(0) / 1000;
+    let wanted =
+        u32::try_from((2 * cpus).clamp(i64::from(DATA_POOL_MIN), i64::from(DATA_POOL_MAX))).unwrap_or(DATA_POOL_MIN);
+    // Room for the pool and the Data API together.
+    let room = u32::try_from((running - i64::from(platform) - RESERVED_CONNECTIONS).max(0)).unwrap_or(0);
+    let data = wanted.min(room.saturating_sub(size)).max(DATA_POOL_MIN);
+    let size = size.min(room.saturating_sub(data)).max(1);
+    (size, platform, data)
 }
 
 #[cfg(test)]
@@ -229,11 +268,36 @@ mod tests {
     }
 
     #[test]
+    fn the_data_api_has_a_pool_of_its_own_in_the_room_the_server_has() {
+        let (free, paid) = (DatabaseTier::Free, DatabaseTier::Paid);
+        let pool = |cpu, running| database_pool_with_data(Edition::SelfHost, free, Some(cpu), running);
+        // Running with 107: the pool as before, twice the CPUs beside it, 4 to 32.
+        assert_eq!(pool(1000, Some(107)), (15, 6, 4));
+        assert_eq!(pool(4000, Some(107)), (30, 6, 8));
+        assert_eq!(pool(64_000, Some(107)), (60, 6, 32));
+        // Still running with 75: what is left, at least 4, and the pool that much smaller.
+        assert_eq!(pool(4000, Some(75)), (30, 6, 8));
+        assert_eq!(pool(16_000, Some(75)), (56, 6, 4));
+        assert_eq!(pool(64_000, Some(75)), (56, 6, 4));
+        // Never more than the server has room for, the reserve kept.
+        for cpu in [1000, 2000, 4000, 8000, 16_000, 64_000] {
+            for running in [75, 107] {
+                let (size, platform, data) = pool(cpu, Some(running));
+                assert!(i64::from(size + platform + data) + 9 <= running, "{cpu} {running}");
+            }
+        }
+        // Before the restart, and in the cloud: 4 beside the tier's pool.
+        assert_eq!(pool(4000, Some(17)), (5, 4, 4));
+        assert_eq!(pool(4000, None), (5, 4, 4));
+        assert_eq!(database_pool_with_data(Edition::Cloud, paid, Some(4000), Some(107)), (15, 6, 4));
+    }
+
+    #[test]
     fn a_self_hosted_database_has_the_servers_settings() {
         let s = database_settings(Edition::SelfHost, 1 << 30).unwrap_or_default();
         assert_eq!(
             s,
-            json!({ "max_connections": 75, "shared_buffers": "256MB", "work_mem": "4MB",
+            json!({ "max_connections": 107, "shared_buffers": "256MB", "work_mem": "4MB",
                     "maintenance_work_mem": "64MB", "max_wal_size": "1GB", "autovacuum_max_workers": 3 })
         );
         // A quarter of the guarantee, at least 32 MB.

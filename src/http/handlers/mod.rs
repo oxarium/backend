@@ -14,6 +14,7 @@ pub mod compute;
 pub mod data_api;
 pub mod databases;
 pub mod enduser;
+pub mod files;
 pub mod github;
 pub mod imports;
 pub mod instance;

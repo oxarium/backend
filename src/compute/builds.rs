@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::compute::logs;
 use crate::error::{AppError, AppResult};
+use crate::objects::keys::{ARTIFACTS, ARTIFACTS_MAX};
 use crate::repo::{self, audit::Resource, builds::BuildRow};
 use crate::service::AuditCtx;
 use crate::service::deployments::{Built, BuiltService};
@@ -25,7 +26,6 @@ use crate::state::AppState;
 /// Compressed source archives above this are refused (`413`).
 pub const SOURCE_MAX_BYTES: u64 = 100 << 20;
 pub const UPLOAD_VALID: Duration = Duration::from_secs(15 * 60);
-const ARTIFACTS_MAX: u64 = 2 << 20;
 const ARTIFACTS_UNPACKED_MAX: u64 = 16 << 20;
 /// URLs and tokens in a build spec live this long.
 const SPEC_VALID: Duration = Duration::from_secs(3600);
@@ -85,10 +85,14 @@ fn limits(state: &AppState, location: &str) -> Limits {
     }
 }
 
-/// The builder image, the registry and object storage are configured.
+/// The builder image, the registry and a bucket are configured. The storage on the server itself is
+/// none for builds: they run other people's code and get no way to it (self-host.md).
 pub fn configured(state: &AppState) -> bool {
     let c = &state.config.compute;
-    c.builder_image.is_some() && c.registry_host.is_some() && logs::storage(state).is_some()
+    c.builder_image.is_some()
+        && c.registry_host.is_some()
+        && logs::storage(state).is_some()
+        && !state.config.storage_is_here()
 }
 
 /// Builds can run: configured, and a `builder` node exists or the system
@@ -105,7 +109,7 @@ pub fn source_key(deployment_id: Uuid) -> String {
 }
 
 fn artifacts_key(deployment_id: Uuid) -> String {
-    format!("artifacts/{deployment_id}.tar.zst")
+    format!("{ARTIFACTS}{deployment_id}.tar.zst")
 }
 
 /// The stored spec of a build instance: everything but the secrets

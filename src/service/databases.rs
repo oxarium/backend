@@ -462,7 +462,7 @@ pub async fn request_download(
     .await?;
     // The controller places the copy on its next pass.
     Effects { kick: true, ..Effects::default() }.commit(state, tx).await?;
-    downloads::view(state, &created, false)
+    Ok(downloads::view(&created))
 }
 
 pub async fn downloads(
@@ -473,7 +473,7 @@ pub async fn downloads(
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
     let rows = crate::db::downloads::list(&state.db, row.id).await?;
-    rows.iter().map(|d| crate::db::downloads::view(state, d, false)).collect()
+    Ok(rows.iter().map(crate::db::downloads::view).collect())
 }
 
 pub async fn download(
@@ -485,7 +485,7 @@ pub async fn download(
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
     let d = crate::db::downloads::get(&state.db, row.id, id).await?.ok_or_else(AppError::not_found)?;
-    crate::db::downloads::view(state, &d, true)
+    crate::db::downloads::view_with_link(state, &d, &row.db_ref).await
 }
 
 pub async fn backups(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<BackupList> {
@@ -1444,6 +1444,7 @@ pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> 
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Write)?;
     crate::db::storage::require(state)?;
+    let from_server = crate::db::storage::archived_here(state, row.id).await?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
@@ -1454,8 +1455,13 @@ pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> 
     if let (Some(workspace_id), Some(project_id)) = (row.workspace_id, row.project_id) {
         crate::platform::free::ensure_active_room(&mut tx, state, workspace_id, project_id).await?;
     }
-    let params =
-        json!({ "reason": crate::db::controller::UNARCHIVE, "node_id": null, "force": true, "phase": "restoring" });
+    let params = json!({
+        "reason": crate::db::controller::UNARCHIVE,
+        "node_id": null,
+        "force": true,
+        "phase": "restoring",
+        "from_server": from_server,
+    });
     repo::databases::set_op(&mut *tx, row.id, "restoring", Some("move"), Some(&params)).await?;
     audit_db(&mut tx, &audit, &row, "database.restore_requested", json!({ "unarchive": true })).await?;
     repo::fleet::notify_scheduler(&mut tx).await?;

@@ -266,6 +266,51 @@ async fn a_page_can_read_every_answer_but_those_of_admin_calls() {
     site.stack.teardown().await;
 }
 
+/// `/rest/v1` comes here while nothing serves it: the project's Data API is off. The answer is one of the
+/// Data API's own, for the page's client library (docs/data-api.md section 1), and it says nothing about
+/// the project: one that is not there gets the same, and so does any key.
+#[tokio::test]
+async fn a_page_can_read_that_the_data_api_is_off() {
+    let site = site().await;
+    let (host, nobodys) = (api_host(&site.a), api_host("zzzzzzzzzz"));
+    let bearer = format!("Bearer {}", site.a_secret);
+    let ask = async |host: &str, method: Method, path: &str, key: (&str, &str)| {
+        let r = site.call(host, method, path, &[("origin", "https://shop.example"), key], None).await;
+        assert_eq!(r.headers["access-control-allow-origin"], "*", "{host}{path}: {} {}", r.status, r.text);
+        assert!(r.headers.get("access-control-allow-credentials").is_none(), "no cookies");
+        r
+    };
+    let mut answers = std::collections::BTreeSet::new();
+    for (host, path) in [
+        (host.as_str(), "/rest/v1/todos?select=*"),
+        (host.as_str(), "/rest/v1"),
+        (host.as_str(), "/preview/pr-7/rest/v1/rpc/add"),
+        (host.as_str(), "/preview/nope/rest/v1/todos"),
+        (nobodys.as_str(), "/rest/v1/todos"),
+    ] {
+        for key in [("apikey", site.a.as_str()), ("apikey", site.a_secret.as_str()), ("authorization", bearer.as_str())]
+        {
+            for method in [Method::GET, Method::POST, Method::PATCH, Method::DELETE] {
+                let r = ask(host, method.clone(), path, key).await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} {host}{path}: {}", r.text);
+                assert_eq!(r.body["code"], "PGRST125", "{method} {host}{path}: {}", r.text);
+                assert_eq!(r.headers["content-type"], "application/json", "{method} {host}{path}");
+                answers.insert(r.text);
+            }
+        }
+        let r = ask(host, Method::OPTIONS, path, ("access-control-request-method", "PATCH")).await;
+        assert_eq!((r.status, r.text.as_str()), (StatusCode::NO_CONTENT, ""), "{host}{path}");
+        assert!(r.headers["access-control-allow-methods"].to_str().unwrap().contains("PATCH"), "{:?}", r.headers);
+    }
+    assert_eq!(answers.len(), 1, "the same everywhere: {answers:?}");
+    for path in ["/rest", "/rest/v10/todos", "/x/rest/v1/todos", "/preview/pr-7/x/rest/v1/todos"] {
+        let r = ask(&host, Method::GET, path, ("apikey", site.a.as_str())).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
+        assert_ne!(r.body["code"], "PGRST125", "{path} is no path of the Data API");
+    }
+    site.stack.teardown().await;
+}
+
 /// Test 4: `X-Forwarded-Host` and an absolute URL in the request line do not change the project.
 #[tokio::test]
 async fn only_the_host_decides_the_project() {

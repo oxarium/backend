@@ -22,8 +22,19 @@ pub struct Windows {
 /// backups the agent keeps by default ([`crate::db::spec::RETAIN_FULL`], one a day)
 /// and the WAL between them, so the specs need no other retention.
 pub const SELF_HOST: Windows = Windows { pitr_days: 7, download_days: 7 };
+/// The same with the backups on the server itself (`oxarium-backend storage`), which share the
+/// databases' disk: any point of the last 3 days. Four full backups a day apart: as a new one makes
+/// the oldest go, the one after it is 3 days old. On a disk without room for the next one the agent
+/// keeps two, and the earliest restore point is a later one.
+pub const OWN_STORAGE: Windows = Windows { pitr_days: 3, download_days: 4 };
 // Restore points need their base backup: never a longer PITR window than downloads keep.
 const _: () = assert!(SELF_HOST.pitr_days <= SELF_HOST.download_days);
+const _: () = assert!(OWN_STORAGE.pitr_days < OWN_STORAGE.download_days);
+
+/// The windows of a self-hosted server; `own`: its backups are on its own disk.
+pub const fn self_hosted(own: bool) -> Windows {
+    if own { OWN_STORAGE } else { SELF_HOST }
+}
 
 /// The windows a plan gives.
 pub fn of_plan(plan: &str) -> Windows {

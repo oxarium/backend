@@ -1,0 +1,102 @@
+{
+  "about": "Differences between PostgREST v14.18 and oxa-data on data/conformance/requests.txt that are known, each with its reason. A difference not listed here fails the conformance run, and so does an entry that no difference needs any more. request is the whole line of requests.txt (headers included), or its beginning when it ends with *; field is status, content-range, content-type, body, withheld (a body that differs only in the details, the hint and a quoted value of a database error) or * (the default). Narrow an entry, or remove it, as soon as the request it covers conforms.",
+  "differences": [
+    {
+      "request": "*",
+      "field": "withheld",
+      "reason": "By design (security): an error of Postgres's own can quote a value of a row that the caller may not read, or name a column that it may not, so its details, its hint and the value in its message are for service_role; for visitors a message keeps its value only while nothing stored has been read (a filter's bad value). Code, status and the rest of the message are the same."
+    },
+    {
+      "request": "GET /book_titles?select=id,authors(name)*",
+      "reason": "Not served yet: relationships through a view. PostgREST follows a view's columns to the foreign keys of its tables; oxa-data's schema cache knows the foreign keys of tables only, and answers PGRST200."
+    },
+    {
+      "request": "GET /authors?select=id,book_titles(id)*",
+      "reason": "The same: a view as the embedded side."
+    },
+    {
+      "request": "GET /authors?select=id,nothing(id)",
+      "field": "body",
+      "reason": "PostgREST's hint names a relation with a similar name ('Perhaps you meant …'); oxa-data names none. Code, status, message and details are the same."
+    },
+    {
+      "request": "GET /authors?id=nope.1",
+      "field": "body",
+      "reason": "PostgREST's parser (parser combinators) lists in details every token it would have taken where it stopped; oxa-data's says in its own words what it needed. Code, status, message and column are the same."
+    },
+    {
+      "request": "GET /authors?select=id,",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id,books(",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id&or=(id.eq.1",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id&id=in.(1,2",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /Weird%20Names?select=%22with%22%22quote%22,UPPER&%22UPPER%22=gte.15",
+      "field": "body",
+      "reason": "The same: only details differ (neither reads a doubled quote inside a quoted name)."
+    },
+    {
+      "request": "GET /authors?select=id&meta->>kind=eq.poet&meta->=eq.x",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id,name&order=id&limit=2 ## Accept: text/csv",
+      "reason": "Not served yet: CSV. oxa-data answers 406 PGRST107 instead of JSON under a CSV request."
+    },
+    {
+      "request": "GET /authors?select=id&id=eq.1 ## Accept: application/geo+json",
+      "reason": "By design: oxa-data offers no GeoJSON (406 PGRST107). PostgREST tries PostGIS's st_asgeojson and, without PostGIS, answers 404 42883."
+    },
+    {
+      "request": "GET /authors?select=id&order=id&limit=5 ## Prefer: count=planned",
+      "reason": "Not served yet: count=planned (the planner's estimate). oxa-data answers without a total."
+    },
+    {
+      "request": "GET /authors?select=id&order=id&limit=5 ## Prefer: count=estimated",
+      "reason": "Not served yet: count=estimated."
+    },
+    {
+      "request": "DELETE /notes",
+      "reason": "By design: an update or a delete without a filter is refused for visitors (21000, as the safeupdate extension answers); PostgREST without it changes every row."
+    },
+    {
+      "request": "GET /rpc/hidden",
+      "field": "status",
+      "reason": "By design (security): a function is offered only to a role that holds an EXECUTE grant of its own. oxa-data's schema cache does not hold the others, so a call of one is answered 404 PGRST202 as for a function that does not exist; PostgREST knows every function of the schema and lets Postgres refuse it (401 42501), which tells the caller that it exists."
+    },
+    {
+      "request": "GET /rpc/hidden",
+      "field": "body",
+      "reason": "The same: PGRST202 instead of 42501."
+    },
+    {
+      "request": "POST /rpc/add ## body: {\"b\":2}",
+      "field": "body",
+      "reason": "No hint: PostgREST adds a 'Perhaps you meant to call ...' hint found by a fuzzy search over every function of the schema cache; oxa-data does not search, so the hint is null. Status, code, message and details are the same."
+    },
+    {
+      "request": "POST /rpc/add ## body: [{\"a\":1,\"b\":2},{\"a\":3,\"b\":4}]",
+      "reason": "By design: PostgREST calls the function once, with the first object of the list, and drops the others without saying so. oxa-data refuses a list of more than one object of arguments (400 PGRST102). A function with one unnamed json/jsonb argument takes the whole list, as with PostgREST."
+    },
+    {
+      "request": "GET /rpc/numbers?n=1 ## Accept: application/vnd.pgrst.object+json",
+      "field": "body",
+      "reason": "The one value of a set of values: PostgREST puts it into an object under a name of its own statement ({\"pgrst_scalar\":1}), oxa-data gives the value, as it does for a function that returns one."
+    }
+  ]
+}

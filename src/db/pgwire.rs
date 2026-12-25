@@ -169,7 +169,6 @@ pub struct PgConn<S> {
     owed: Option<Owed>,
     /// Pending `CopyData` of a `COPY … FROM STDIN`.
     out: Vec<u8>,
-    pub parameters: HashMap<String, String>,
     /// As of the last ReadyForQuery; [`TxStatus::Owed`] from a request on
     /// until its own was read.
     pub tx_status: TxStatus,
@@ -401,7 +400,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             input: BytesMut::with_capacity(8192),
             owed: None,
             out: Vec::new(),
-            parameters: HashMap::new(),
             tx_status: TxStatus::Idle,
             named: None,
             parses: 0,
@@ -562,7 +560,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     }
 
     /// Reads one backend message (NoticeResponse and ParameterStatus are
-    /// consumed here). It may be cut off anywhere: what was read stays in
+    /// passed over). It may be cut off anywhere: what was read stays in
     /// the input for the next call.
     pub async fn recv(&mut self) -> Result<Message, PgError> {
         loop {
@@ -575,19 +573,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                 }
                 continue;
             };
-            match tag {
-                b'N' => continue,
-                b'S' => {
-                    if let Some((k, next)) = read_cstr(&body, 0)
-                        && let Some((v, _)) = read_cstr(&body, next)
-                        && self.parameters.len() < 64
-                    {
-                        self.parameters
-                            .insert(String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned());
-                    }
-                    continue;
-                }
-                tag => return Ok(Message { tag, body }),
+            if !matches!(tag, b'N' | b'S') {
+                return Ok(Message { tag, body });
             }
         }
     }
@@ -867,7 +854,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                     None if current.rows.len() >= max_rows => overflow = true,
                     None => current.rows.push(parse_data_row(&msg.body)?.0),
                 },
-                b'C' | b'I' => {
+                b'C' | b'I' if results.len() < statements.len() => {
                     if msg.tag == b'C' {
                         let (tag, _) = read_cstr(&msg.body, 0).unwrap_or((b"", 0));
                         current.command_tag = String::from_utf8_lossy(tag).into_owned();
@@ -1363,6 +1350,20 @@ mod tests {
             assert!(conn.pipeline(&ask(), 10).await.is_ok_and(|r| r[0].rows == [[Some("7".to_owned())]]));
             assert_eq!(conn.tx_status, TxStatus::Idle);
         }
+    }
+
+    #[tokio::test]
+    async fn a_statement_has_one_result() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let mut conn = PgConn::new(near);
+        let mut answer = Vec::new();
+        for _ in 0..2 {
+            put_message(&mut answer, b'C', b"SELECT 0\0");
+        }
+        assert!(far.write_all(&answer).await.is_ok());
+        let ask = [Statement { sql: "SELECT 1", params: Vec::new() }];
+        let answered = tokio::time::timeout(std::time::Duration::ZERO, conn.pipeline(&ask, 10)).await;
+        assert!(answered.is_ok_and(|results| results.is_err()), "the second one is not waited past");
     }
 
     #[tokio::test]

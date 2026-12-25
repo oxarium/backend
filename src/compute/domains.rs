@@ -19,7 +19,6 @@ use uuid::Uuid;
 
 use crate::compute::{hostnames, routes};
 use crate::crypto::Aad;
-use crate::domain::EnvironmentKind;
 use crate::error::{AppError, AppResult};
 use crate::outbound;
 use crate::repo::domains::{Checked, DomainRow};
@@ -220,9 +219,7 @@ pub fn is_hostname(name: &str) -> bool {
 
 /// The service's default hostname (what a CNAME points at).
 pub fn default_hostname(state: &AppState, row: &DomainRow) -> String {
-    let kind = EnvironmentKind::parse(&row.environment_kind).unwrap_or(EnvironmentKind::Preview);
-    let apps_domain = state.config.compute.apps_domain.as_deref().unwrap_or_default();
-    hostnames::hostname(&row.service_name, &row.environment_name, kind, &row.project_ref, apps_domain)
+    hostnames::hostname(&row.label, state.config.compute.apps_domain.as_deref().unwrap_or_default())
 }
 
 /// The addresses that lead to the HTTP routers from the internet: what an apex domain points at.

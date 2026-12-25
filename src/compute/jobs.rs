@@ -173,20 +173,22 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
             } else if !contract && !after_switch.is_empty() {
                 lines.push(format!("after the switch: {}", after_switch.join(", ")));
             }
-            if contract {
-                let detail = failure.as_ref().map(Failure::audit_detail);
-                let state_now = if failure.is_some() { "failed" } else { "done" };
-                repo::migrations::set_after_switch(&state.db, deployment_id, state_now, detail.as_deref()).await?;
-            } else if failure.is_none() && !after_switch.is_empty() {
-                repo::migrations::set_after_switch(&state.db, deployment_id, "pending", None).await?;
-            }
             if let Err(err) =
                 crate::compute::logs::write(state, job.environment_id, deployment_id, "migration", &lines).await
             {
                 tracing::warn!(deployment_id = %deployment_id, error = ?err, "storing the migration log failed");
             }
+            // At once: whoever sees that the job is over finds its entry in the audit log.
+            let mut tx = state.db.begin().await?;
+            if contract {
+                let detail = failure.as_ref().map(Failure::audit_detail);
+                let state_now = if failure.is_some() { "failed" } else { "done" };
+                repo::migrations::set_after_switch(&mut *tx, deployment_id, state_now, detail.as_deref()).await?;
+            } else if failure.is_none() && !after_switch.is_empty() {
+                repo::migrations::set_after_switch(&mut *tx, deployment_id, "pending", None).await?;
+            }
             let finished =
-                repo::migrations::finish_job(&state.db, deployment_id, kind, None, count, error.as_ref()).await?;
+                repo::migrations::finish_job(&mut *tx, deployment_id, kind, None, count, error.as_ref()).await?;
             if finished && (!applied.is_empty() || (contract && failure.is_some())) {
                 let name = format!("#{}", job.number);
                 let ctx = AuditCtx::system();
@@ -201,8 +203,9 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
                         "failed": failure.is_some(),
                         "after_switch": contract,
                     }));
-                repo::audit::insert(&state.db, &event).await?;
+                repo::audit::insert(&mut *tx, &event).await?;
             }
+            tx.commit().await?;
         }
     }
     Ok(Some(job.environment_id))

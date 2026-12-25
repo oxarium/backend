@@ -296,12 +296,25 @@ pub async fn backup_key(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<(Str
         .await
 }
 
-/// Sealed backup encryption keys of several databases.
-pub async fn backup_keys(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<(Uuid, String, Vec<u8>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, backup_key_id, backup_key_sealed FROM databases WHERE id = ANY($1)")
-        .bind(ids)
-        .fetch_all(db)
-        .await
+/// A database's sealed backup encryption key.
+#[derive(FromRow)]
+pub struct BackupKey {
+    pub id: Uuid,
+    pub backup_key_id: String,
+    pub backup_key_sealed: Vec<u8>,
+    /// Whether it has a base backup of its own.
+    pub backed_up: bool,
+}
+
+pub async fn backup_keys(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<BackupKey>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, backup_key_id, backup_key_sealed, \
+                EXISTS (SELECT 1 FROM database_backups b WHERE b.database_id = d.id) AS backed_up \
+           FROM databases d WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
 }
 
 pub async fn set_status(
@@ -1065,6 +1078,27 @@ pub async fn set_routes_platform(conn: &mut PgConnection, platform: bool) -> Res
     Ok(generation)
 }
 
+/// Whether the snapshot of the current generation carries the Data API's two roles and `pool.data`.
+pub async fn routes_data(db: impl PgExecutor<'_>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT routes_data FROM fleet_state").fetch_one(db).await
+}
+
+/// Sets the Data API gate; when it changes, the routes generation is bumped in the same statement
+/// (returned), so routers see the change.
+pub async fn set_routes_data(conn: &mut PgConnection, data: bool) -> Result<Option<i64>, sqlx::Error> {
+    let generation: Option<i64> = sqlx::query_scalar(
+        "UPDATE fleet_state SET routes_data = $1, routes_generation = routes_generation + 1 \
+         WHERE routes_data IS DISTINCT FROM $1 RETURNING routes_generation",
+    )
+    .bind(data)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(generation) = generation {
+        sqlx::query("SELECT pg_notify($1, $2)").bind(ROUTES_CHANNEL).bind(generation.to_string()).execute(conn).await?;
+    }
+    Ok(generation)
+}
+
 pub async fn scram_mock(db: impl PgExecutor<'_>) -> Result<Option<(String, Vec<u8>)>, sqlx::Error> {
     let row: (Option<String>, Option<Vec<u8>>) =
         sqlx::query_as("SELECT scram_mock_key_id, scram_mock_sealed FROM fleet_state").fetch_one(db).await?;
@@ -1313,26 +1347,29 @@ pub struct RouterStat<'a> {
     pub traffic: Option<Value>,
 }
 
+/// Returns whether this version is news of this instance: its first report, or another version.
 pub async fn record_router_report(
     conn: &mut PgConnection,
     instance_id: Uuid,
     node_id: Uuid,
     version: &str,
     stats: &[RouterStat<'_>],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO router_reports (instance_id, node_id, router_version, databases) VALUES ($1, $2, $3, $4) \
+) -> Result<bool, sqlx::Error> {
+    let new_version: bool = sqlx::query_scalar(
+        "WITH before AS (SELECT router_version FROM router_reports WHERE instance_id = $1) \
+         INSERT INTO router_reports (instance_id, node_id, router_version, databases) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (instance_id) DO UPDATE SET node_id = EXCLUDED.node_id, \
-           router_version = EXCLUDED.router_version, databases = EXCLUDED.databases, reported_at = now()",
+           router_version = EXCLUDED.router_version, databases = EXCLUDED.databases, reported_at = now() \
+         RETURNING router_version IS DISTINCT FROM (SELECT b.router_version FROM before b)",
     )
     .bind(instance_id)
     .bind(node_id)
     .bind(version)
     .bind(i32::try_from(stats.len()).unwrap_or(i32::MAX))
-    .execute(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
     if stats.is_empty() {
-        return Ok(());
+        return Ok(new_version);
     }
     let refs: Vec<&str> = stats.iter().map(|s| s.db_ref).collect();
     let col = |f: fn(&RouterStat<'_>) -> i32| stats.iter().map(f).collect::<Vec<i32>>();
@@ -1370,8 +1407,8 @@ pub async fn record_router_report(
     .bind(stats.iter().map(|s| s.bytes_to_client).collect::<Vec<i64>>())
     .bind(stats.iter().map(|s| s.traffic.clone()).collect::<Vec<Option<Value>>>())
     .execute(conn)
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(new_version)
 }
 
 // ------------------------------------------------------------------ instances and volumes
@@ -1420,6 +1457,32 @@ pub async fn backed_up_elsewhere(
     .bind(place)
     .bind(databases_prefix)
     .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// A database with backups in the storage that a bucket replaced on this server.
+#[derive(Debug, FromRow)]
+pub struct BackedUpHere {
+    pub id: Uuid,
+    /// Deleted for good.
+    pub purged: bool,
+    /// Its first backup in the bucket.
+    pub first: Option<String>,
+    pub first_at: Option<OffsetDateTime>,
+}
+
+/// What is known of the databases `held`; one that nobody here knows is not among them.
+pub async fn backed_up_here(db: impl PgExecutor<'_>, held: &[Uuid]) -> Result<Vec<BackedUpHere>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT h.id, d.id IS NULL AS purged, b.name AS first, b.finished_at AS first_at \
+           FROM UNNEST($1) AS h(id) LEFT JOIN databases d ON d.id = h.id LEFT JOIN LATERAL ( \
+             SELECT name, finished_at FROM database_backups \
+              WHERE database_id = d.id AND started_at >= d.backup_since ORDER BY finished_at LIMIT 1) b ON true \
+          WHERE d.id IS NOT NULL OR EXISTS (SELECT 1 FROM audit_events a WHERE a.workspace_id IS NULL \
+                  AND a.action = 'database.purged' AND a.resource_id = h.id::text)",
+    )
+    .bind(held)
     .fetch_all(db)
     .await
 }
@@ -1690,34 +1753,40 @@ pub struct BackupEntry<'a> {
 /// Replaces the backup catalogues of the databases served by `instances`
 /// (on `node_id`) with what they reported, in one statement. Instances that
 /// serve no database (a restore target, a stopped source) are ignored;
-/// unchanged rows are not rewritten.
+/// unchanged rows are not rewritten. Returns whether a database made from
+/// another's backups now has its first of its own.
 pub async fn replace_backups(
     conn: &mut PgConnection,
     node_id: Uuid,
     instances: &[Uuid],
     backups: &[BackupEntry<'_>],
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if instances.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let owners: Vec<Uuid> = backups.iter().map(|b| b.instance_id).collect();
     let names: Vec<&str> = backups.iter().map(|b| b.name).collect();
     let started: Vec<OffsetDateTime> = backups.iter().map(|b| b.started_at).collect();
     let finished: Vec<OffsetDateTime> = backups.iter().map(|b| b.finished_at).collect();
     let sizes: Vec<i64> = backups.iter().map(|b| b.size_bytes).collect();
-    sqlx::query(
-        "WITH d AS (SELECT d.id AS database_id, i.id AS instance_id FROM databases d \
+    sqlx::query_scalar(
+        "WITH d AS (SELECT d.id AS database_id, i.id AS instance_id, \
+                           i.spec#>>'{init,from_prefix}' NOT LIKE '%' || d.id || '/' AS from_another \
+                      FROM databases d \
                     JOIN instances i ON i.id = d.instance_id WHERE i.id = ANY($1) AND i.node_id = $2), \
               r AS (SELECT * FROM UNNEST($3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[], $7::bigint[]) \
                     AS t(instance_id, name, started_at, finished_at, size_bytes)), \
               gone AS (DELETE FROM database_backups b USING d WHERE b.database_id = d.database_id \
-                       AND NOT EXISTS (SELECT 1 FROM r WHERE r.instance_id = d.instance_id AND r.name = b.name)) \
-         INSERT INTO database_backups AS b (database_id, name, started_at, finished_at, size_bytes) \
-         SELECT d.database_id, r.name, r.started_at, r.finished_at, r.size_bytes FROM r JOIN d USING (instance_id) \
-         ON CONFLICT (database_id, name) DO UPDATE SET started_at = EXCLUDED.started_at, \
-           finished_at = EXCLUDED.finished_at, size_bytes = EXCLUDED.size_bytes \
-         WHERE (b.started_at, b.finished_at, b.size_bytes) \
-           IS DISTINCT FROM (EXCLUDED.started_at, EXCLUDED.finished_at, EXCLUDED.size_bytes)",
+                       AND NOT EXISTS (SELECT 1 FROM r WHERE r.instance_id = d.instance_id AND r.name = b.name)), \
+              kept AS (INSERT INTO database_backups AS b (database_id, name, started_at, finished_at, size_bytes) \
+                       SELECT d.database_id, r.name, r.started_at, r.finished_at, r.size_bytes \
+                         FROM r JOIN d USING (instance_id) \
+                       ON CONFLICT (database_id, name) DO UPDATE SET started_at = EXCLUDED.started_at, \
+                         finished_at = EXCLUDED.finished_at, size_bytes = EXCLUDED.size_bytes \
+                       WHERE (b.started_at, b.finished_at, b.size_bytes) \
+                         IS DISTINCT FROM (EXCLUDED.started_at, EXCLUDED.finished_at, EXCLUDED.size_bytes)) \
+         SELECT EXISTS (SELECT 1 FROM r JOIN d USING (instance_id) WHERE d.from_another \
+                           AND NOT EXISTS (SELECT 1 FROM database_backups b WHERE b.database_id = d.database_id))",
     )
     .bind(instances)
     .bind(node_id)
@@ -1726,9 +1795,8 @@ pub async fn replace_backups(
     .bind(&started)
     .bind(&finished)
     .bind(&sizes)
-    .execute(conn)
+    .fetch_one(conn)
     .await
-    .map(|_| ())
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1838,6 +1906,17 @@ pub async fn record_system_migration(
         .map(|_| ())
 }
 
+/// The database came back from its backups, which may end before a system
+/// migration recorded here: all go out again, and each looks in the database
+/// whether it is there.
+pub async fn forget_system_migrations(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM database_system_migrations WHERE database_id = $1")
+        .bind(database_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// Ready databases with a running serving instance that miss a system
 /// migration and have no open or recently failed one.
 #[derive(Clone, Debug, FromRow)]
@@ -1849,6 +1928,8 @@ pub struct MigrationCandidate {
     pub node_id: Uuid,
     /// The workspace has end-user sign-in enabled (Workspace DBs only).
     pub auth: bool,
+    /// The instance was restored from backups.
+    pub restored: bool,
     pub applied: Vec<String>,
 }
 
@@ -1901,6 +1982,7 @@ pub async fn migration_candidates(
 ) -> Result<Vec<MigrationCandidate>, sqlx::Error> {
     sqlx::query_as(
         "SELECT d.id, d.kind, i.id AS instance_id, i.node_id, a.workspace_id IS NOT NULL AS auth, \
+                COALESCE(i.spec->'init'->>'mode' = 'restore', false) AS restored, \
                 COALESCE((SELECT array_agg(name ORDER BY name) FROM database_system_migrations m \
                           WHERE m.database_id = d.id), '{}') AS applied \
          FROM databases d JOIN instances i ON i.id = d.instance_id JOIN nodes n ON n.id = i.node_id \

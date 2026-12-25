@@ -1,0 +1,6 @@
+# Only sources and manifests go into the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!THIRD-PARTY-NOTICES.md

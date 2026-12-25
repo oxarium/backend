@@ -1,0 +1,90 @@
+name: data-versions
+
+# Two builds of oxa-data beside each other on one Postgres, the same bench in one run: is a change
+# slower? By hand, or on a push to bench/versions-<commit>, where <commit> is the one before.
+on:
+  workflow_dispatch:
+    inputs:
+      before:
+        description: The commit to compare with
+        required: true
+      rounds:
+        description: Rounds (the builds take turns)
+        default: "3"
+  push:
+    branches: ["bench/versions-*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      BEFORE: ${{ inputs.before }}
+      ROUNDS: ${{ inputs.rounds || '3' }}
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: data
+      - name: Both builds
+        run: |
+          set -euo pipefail
+          before=$(git rev-parse --verify "${BEFORE:-${GITHUB_REF_NAME##*-}}^{commit}")
+          echo "before $before, after $GITHUB_SHA"
+          (cd data && cargo build --locked --release --example direct)
+          cp data/target/release/examples/direct "$RUNNER_TEMP/after"
+          git worktree add -q "$RUNNER_TEMP/src" "$before"
+          (cd "$RUNNER_TEMP/src/data" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/data/target" \
+            cargo build --locked --release --example direct)
+          cp data/target/release/examples/direct "$RUNNER_TEMP/before"
+          if cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"; then echo "the same build twice"; exit 1; fi
+      - name: The database
+        run: |
+          sudo apt-get install -y -q wrk > /dev/null
+          psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -f data/bench/setup.sql
+      - name: The measurement
+        run: |
+          set -euo pipefail
+          nproc; grep -m1 'model name' /proc/cpuinfo
+          POOL=$((2 * $(nproc)))
+          # Each build runs with the allocator's settings of its own image.
+          settings() { sed -n 's/^ENV \(MIMALLOC_.*\)$/\1/p' "$1/data/Dockerfile"; }
+          echo "after: $(settings .); before: $(settings "$RUNNER_TEMP/src")"
+          env $(settings .) "$RUNNER_TEMP/after" 127.0.0.1:5432 authenticator 127.0.0.1:8080 "$POOL" bench &
+          AFTER=$!
+          env $(settings "$RUNNER_TEMP/src") "$RUNNER_TEMP/before" 127.0.0.1:5432 authenticator 127.0.0.1:8081 "$POOL" bench &
+          BEFORE_PID=$!
+          for i in $(seq 1 50); do
+            curl -fs -o /dev/null http://127.0.0.1:8080/healthz && curl -fs -o /dev/null http://127.0.0.1:8081/healthz && break
+            sleep 0.2
+          done
+          FIRST=after SECOND=before bash data/bench/compare.sh http://127.0.0.1:8080/rest/v1 \
+            http://127.0.0.1:8081/rest/v1 "$AFTER" "$BEFORE_PID" | tee bench.txt
+          kill "$AFTER" "$BEFORE_PID"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: data-versions
+          path: bench.txt
+          retention-days: 30
+          if-no-files-found: ignore

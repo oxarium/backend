@@ -102,13 +102,7 @@ pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult
     if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
         for service in repo::enduser::service_hosts(&state.db, row.project_id).await? {
             let Some(kind) = EnvironmentKind::parse(&service.environment_kind) else { continue };
-            let host = hostnames::hostname(
-                &service.service_name,
-                &service.environment_name,
-                kind,
-                &row.project_ref,
-                apps_domain,
-            );
+            let host = hostnames::hostname(&service.label, apps_domain);
             let place = Place { environment_id: service.environment_id, name: service.environment_name, kind };
             add(&host, place, &service.mount_paths);
         }

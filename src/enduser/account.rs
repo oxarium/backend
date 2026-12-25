@@ -235,9 +235,9 @@ async fn overview(conn: &mut Conn, user_id: Uuid) -> AppResult<Overview> {
     Ok(conn.query_one(&sql, params![user_id]).await?)
 }
 
-/// A sign-in proved again: the `auth_time` of `session` is now, and its
-/// `amr` begins with this proof ([`Me::by_mail`] reads it there). `false`,
-/// and nothing written, when the `attempt` of the password that proved it is
+/// A sign-in proved again: the `auth_time` of `session` is now, and `amr`
+/// begins with this proof ([`Me::by_mail`] reads it there). `false`, and
+/// nothing written, when the `attempt` of the password that proved it is
 /// over, or the session is.
 async fn reauthenticated(conn: &mut Conn, session: &Session, amr: &str, attempt: Option<&Attempt>) -> AppResult<bool> {
     let sql = format!(

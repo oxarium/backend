@@ -33,6 +33,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// a request again that changes something. So the connections end one by one, each with an answer that
 /// says so, and only those that nobody used in this time are closed.
 const LEAVING: Duration = Duration::from_millis(250);
+/// How much longer a connection has that brought no request yet: it was opened a moment ago, and its
+/// first one is on the way.
+const FIRST_REQUEST: Duration = Duration::from_millis(500);
 
 /// Raises the open-files soft limit to the hard limit (as the Go runtime
 /// does): container and systemd defaults are a soft 1024, which a few hundred
@@ -116,7 +119,10 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                     tracing::debug!(error = %err, "set_nodelay failed");
                 }
                 let (app, leaving) = (app.clone(), leaving.clone());
+                let asked = Arc::new(AtomicBool::new(false));
+                let asks = asked.clone();
                 let service = tower::service_fn(move |mut req: http::Request<Incoming>| {
+                    asks.store(true, Ordering::Relaxed);
                     req.extensions_mut().insert(PeerAddr(peer));
                     let (answer, leaving) = (app.clone().oneshot(req), leaving.clone());
                     async move {
@@ -136,7 +142,12 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                     tokio::pin!(conn);
                     let result = tokio::select! {
                         result = conn.as_mut() => result,
-                        () = async { let _ = stop.wait_for(|stop| *stop).await; } => {
+                        () = async {
+                            let _ = stop.wait_for(|stop| *stop).await;
+                            if !asked.load(Ordering::Relaxed) {
+                                tokio::time::sleep(FIRST_REQUEST).await;
+                            }
+                        } => {
                             conn.as_mut().graceful_shutdown();
                             conn.await
                         }
