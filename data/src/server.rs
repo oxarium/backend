@@ -102,6 +102,8 @@ struct Db<D: Dial> {
     bytes: Arc<tokio::sync::Semaphore>,
     /// Its requests under way ([`PLACES`]).
     places: Arc<tokio::sync::Semaphore>,
+    /// Whose turn it is to write a long statement ([`crate::plan::long`]).
+    turn: tokio::sync::Semaphore,
     /// `pool_data`: the cap of both pools together.
     size: usize,
     user: Arc<Pool<D>>,
@@ -298,6 +300,7 @@ impl<C: Connect> Service<C> {
                 Arc::new(Db {
                     bytes: self.budget.project(),
                     places: Arc::new(tokio::sync::Semaphore::new(PLACES)),
+                    turn: tokio::sync::Semaphore::new(1),
                     size,
                     user,
                     service,
@@ -564,6 +567,13 @@ impl<C: Connect> Service<C> {
             role,
             settings: &served.db.settings,
         };
+        // A long statement takes milliseconds to write. A project writes one at a time, so the others' requests come
+        // in between however many it sends, and none before there is room for the last.
+        let turn = if crate::plan::long(uri.query().unwrap_or(""), schema_cache) {
+            Some(room.wait(db.turn.acquire()).await.and_then(Result::ok).ok_or_else(busy)?)
+        } else {
+            None
+        };
         let Planned { plan, write, shape, offset, representation } =
             self.planned(&asked, schema_cache, body.as_ref())?;
         let role_name = caller.role();
@@ -587,6 +597,7 @@ impl<C: Connect> Service<C> {
         drop(body);
         let weight = plan.weight() + texts.weight();
         let charge = recharged(&mut room, body_charge, body_held, weight).await.ok_or_else(busy)?;
+        drop(turn);
 
         let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
         let started = Instant::now();
