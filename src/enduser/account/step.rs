@@ -12,7 +12,7 @@ use http::{HeaderValue, StatusCode};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{A, Me, a, again, back, optional_input, post, when};
+use super::{A, Me, Overview, a, again, back, mail_first, optional_input, post, when};
 use crate::crypto::normalize_recovery_code;
 use crate::enduser::ended::{Ended, sessions_sql};
 use crate::enduser::factors::{
@@ -32,6 +32,7 @@ enum S {
     Title,
     Help,
     Warning,
+    MailFirst,
     Name,
     Add,
     Added,
@@ -79,6 +80,14 @@ fn s(lang: Lang, key: S) -> &'static str {
         (Lang::Id, Warning) => {
             "Aplikasi yang meminta kata sandi Anda di formulirnya sendiri nanti akan meminta kode lewat email, atau \
              kata sandi yang Anda buat di aplikasi itu."
+        }
+        (Lang::En, MailFirst) => {
+            "Before you add the first one, enter a code that we send to your email address. So nobody who only knows \
+             your password can lock you out."
+        }
+        (Lang::Id, MailFirst) => {
+            "Sebelum menambahkan yang pertama, masukkan kode yang kami kirim ke alamat email Anda. Jadi orang yang \
+             hanya tahu kata sandi Anda tidak bisa mengunci akun Anda."
         }
         (Lang::En, Name) => "Name of the device (optional)",
         (Lang::Id, Name) => "Nama perangkat (opsional)",
@@ -167,8 +176,8 @@ pub(super) struct Own {
 }
 
 /// The section, below what asks for a recent sign-in.
-pub(super) fn section(page: &mut Page, me: &Me, csrf: &str, own: &[Own]) {
-    let (lang, recent) = (me.lang, me.recent());
+pub(super) fn section(page: &mut Page, me: &Me, csrf: &str, overview: &Overview) {
+    let (lang, recent, own) = (me.lang, me.recent(), &overview.factors);
     page.raw(&format!("<h2>{}</h2>", esc(s(lang, S::Title))));
     page.p(s(lang, S::Help));
     let devices = || own.iter().filter(|factor| factor.kind != Kind::RecoveryCode);
@@ -198,7 +207,9 @@ pub(super) fn section(page: &mut Page, me: &Me, csrf: &str, own: &[Own]) {
             page.end_form();
         }
     }
-    if recent {
+    if first && !me.by_mail() && (recent || overview.has_password) {
+        mail_first(page, csrf, s(lang, S::MailFirst));
+    } else if recent {
         page.form("/account/step", csrf, &[]);
         optional_input(page, s(lang, S::Name), "name", "", MAX_NAME);
         page.button(s(lang, S::Add), None, !first);
@@ -218,7 +229,8 @@ pub(super) fn confirm(page: &mut Page, lang: Lang) {
 
 /// Why nothing is changed.
 enum Not {
-    /// They did not sign in or pass their second step lately, or the session has ended.
+    /// They did not sign in or pass their second step lately, not with a mailed code for the first one, or the
+    /// session has ended.
     Recent,
     /// They have a device of that name.
     Named,
@@ -313,6 +325,8 @@ async fn change<T>(
 }
 
 /// `POST /account/step` (`name`, recent sign-in): one more authenticator app. The answer has its secret, this once.
+/// The first one wants the sign-in by a mailed code, as a new address does: the mailbox is the way back in once somebody
+/// else knows the password, and behind a second step it is none any more.
 pub async fn add(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let (form, pre, mut me) = match post(&state, &ctx, &body).await {
         Ok(p) => p,
@@ -323,8 +337,11 @@ pub async fn add(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Respon
         let text = t(me.lang, T::BadRequest);
         return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
     }
-    let (lang, email) = (me.lang, me.session.user.email.clone());
+    let (lang, email, by_mail) = (me.lang, me.session.user.email.clone(), me.by_mail());
     let added = change(&state, &ctx, me, |ask, look| {
+        if !look.guarded() && !by_mail {
+            return Err(Not::Recent);
+        }
         if !name.is_empty() && look.named(name) {
             return Err(Not::Named);
         }

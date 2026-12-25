@@ -2435,7 +2435,15 @@ fn shown_codes(browser: &Browser<'_>) -> Vec<String> {
 async fn a_person_manages_their_own_second_step() {
     let site = site().await;
     let (mut other, mut ana) = (Browser::home(&site, None).await, Session::new(&site).await);
+    // With the password alone nobody adds the first one: it would lock out whoever has the mailbox.
     let mut browser = Browser::home(&site, None).await;
+    assert!(browser.page.text.contains("So nobody who only knows your password"), "{}", browser.page.text);
+    assert!(!browser.asks("/account/step"), "{}", browser.page.text);
+    let form = browser.fields("/account/reauth/code");
+    browser.post("/account/step", form).await;
+    assert_eq!(browser.page.status, StatusCode::FORBIDDEN, "{}", browser.page.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.factors").await, 0);
+    browser.send("/account/reauth/code", &[]).await.type_code("/account/reauth/verify").await;
     let before = browser.page.text.split("Add an authenticator app</button>").next().unwrap();
     assert!(
         before.contains("Apps that ask for your password in a form of their own will then want a code"),

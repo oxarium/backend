@@ -385,10 +385,7 @@ async fn render(
     } else if me.recent() || overview.has_password {
         // Without a password the code below opens this form too.
         page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::EmailTitle))));
-        page.p(a(lang, A::EmailHelp));
-        page.form("/account/reauth/code", &csrf, &[]);
-        page.button(page.t(T::SendCode), None, true);
-        page.end_form();
+        mail_first(&mut page, &csrf, a(lang, A::EmailHelp));
     }
     if me.recent() {
         page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::PasswordTitle))));
@@ -426,7 +423,7 @@ async fn render(
         }
         page.end_form();
     }
-    step::section(&mut page, me, &csrf, &overview.factors);
+    step::section(&mut page, me, &csrf, &overview);
 
     page.raw(&format!("<h2>{}</h2><ul>", esc(a(lang, A::Sessions))));
     for s in &overview.sessions {
@@ -485,6 +482,15 @@ async fn render(
         page.end_form();
     }
     web::with_cookies(html(status, page.render(title, &ctx.brand(None))), &[cookie])
+}
+
+/// In place of a form that wants a code mailed to the person's address
+/// ([`Me::by_mail`]): what it is for, and the button that sends it.
+fn mail_first(page: &mut Page, csrf: &str, help: &str) {
+    page.p(help);
+    page.form("/account/reauth/code", csrf, &[]);
+    page.button(page.t(T::SendCode), None, true);
+    page.end_form();
 }
 
 fn optional_input(page: &mut Page, label: &str, name: &str, value: &str, max: usize) {
