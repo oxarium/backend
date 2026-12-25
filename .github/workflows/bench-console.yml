@@ -1,0 +1,95 @@
+# A side branch, not for main: what the console holds for clients that do not take their answers, as on an installed
+# server (tests/console/held.py says what is measured). One runner for each of the two routers.
+name: bench-console
+
+on:
+  push:
+    branches: ["bench/console*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  RELEASE: v0.1.0-rc.4
+
+jobs:
+  held:
+    name: held, router ${{ matrix.router }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        router: ["6a4387f", "9ae9b5b"]
+        include:
+          - router: "6a4387f"
+            commit: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
+          - router: "9ae9b5b"
+            commit: 9ae9b5bcf753066dc5c2da2bc48017653f34b148
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: oxarium
+        ports: ["127.0.0.1:5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: oxarium/http-router
+          ref: ${{ matrix.commit }}
+          path: http-router
+          persist-credentials: false
+      - name: The release, for its dashboard, its units and its roles
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP"
+          base="https://github.com/oxarium/oxarium/releases/download/$RELEASE" name="oxarium-${RELEASE#v}-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -O "$base/$name" -O "$base/SHA256SUMS"
+          grep -F " $name" SHA256SUMS | sha256sum -c -
+          tar -xzf "$name" -C release --no-same-owner
+          rm "$name"
+          [ -f release/manifest.json ] || { mv release release.outer; mv release.outer/* release; }
+          ls release release/selfhost | head -n 60
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      # Nothing here is compared with a release's speed: without its link time.
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          cp tests/console/routes.rs http-router/testkit/src/bin/console.rs
+          (cd http-router && cargo build --locked --release --workspace --bin oxarium-http-router --bin console)
+          cargo build --locked --release --bin oxarium-backend
+      - name: Measure
+        run: |
+          set -euo pipefail
+          nproc; free -m; uname -r; systemctl --version | head -n 1
+          sysctl net.ipv4.tcp_wmem net.ipv4.tcp_rmem net.ipv4.tcp_mem
+          sudo python3 -I -B tests/console/held.py run "$RUNNER_TEMP/release" target/release/oxarium-backend \
+            http-router/target/release/console "$RUNNER_TEMP/held.jsonl" "${{ matrix.router }}=http-router/target/release/oxarium-http-router"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 -I -B tests/console/held.py report "$RUNNER_TEMP/held.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What the kernel and the units said
+        if: ${{ !cancelled() }}
+        run: |
+          sudo dmesg | grep -i -E 'oom|killed process|tcp: out of memory|too many orphaned' | tail -n 60 || true
+          sudo journalctl -u bench-router -u oxarium-backend --no-pager -o cat | grep -v '"level":"INFO"' | tail -n 40 || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: held-${{ matrix.router }}
+          path: ${{ runner.temp }}/held.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
