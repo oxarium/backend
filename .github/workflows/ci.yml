@@ -272,6 +272,7 @@ jobs:
           set -euo pipefail
           data/target/debug/examples/direct 127.0.0.1:5432 authenticator 127.0.0.1:8080 4 api &
           PGRST_DB_URI=postgres://authenticator@127.0.0.1:5432/pgrst PGRST_DB_SCHEMAS=api \
+            PGRST_DB_EXTRA_SEARCH_PATH=public,extensions \
             PGRST_DB_ANON_ROLE=anon PGRST_DB_POOL=4 PGRST_DB_MAX_ROWS=1000 PGRST_SERVER_PORT=3000 \
             PGRST_LOG_LEVEL=crit "$RUNNER_TEMP/pgrst/postgrest" &
           for i in $(seq 1 50); do
