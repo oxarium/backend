@@ -1565,6 +1565,27 @@ impl World {
         imp
     }
 
+    /// Lets a cutover go on until its users are written and its restore stands still in production ([`LATE_SQL`]): its
+    /// job, and the connection that holds it.
+    async fn held_cutover(&self, id: Uuid, prod_ref: &str) -> (tokio::task::JoinHandle<usize>, PgConnection) {
+        self.in_database(prod_ref, LATE_SQL).await;
+        let mut gate = self.target(prod_ref).await;
+        sqlx::raw_sql("SELECT pg_advisory_lock(4711)").execute(&mut gate).await.unwrap();
+        self.approve_cutover(id).await;
+        let state = self.stack.app.state.clone();
+        let job = tokio::spawn(async move { oxarium_backend::imports::run_pending(&state).await });
+        let started = std::time::Instant::now();
+        let waits = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+        while self.rows(prod_ref, waits).await == 0 {
+            assert!(!job.is_finished() && started.elapsed().as_secs() < 60, "the restore did not begin");
+            self.converge().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(self.ws_scalar(IMPORTED).await, 6, "the users come before the database");
+        (job, gate)
+    }
+
     /// Statements in one of the databases, as its superuser.
     async fn in_database(&self, db_ref: &str, sql: &str) {
         let mut db = self.target(db_ref).await;
@@ -1573,6 +1594,15 @@ impl World {
     }
 }
 
+/// Production's own trigger, which ends a restore at its commit, and before that lets it wait at its first table for as
+/// long as another session holds the lock.
+const LATE_SQL: &str = "
+    CREATE SCHEMA late;
+    CREATE TABLE late.once (id int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+    CREATE FUNCTION late.twice() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER
+        AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(4711); INSERT INTO late.once VALUES (1); END $$;
+    CREATE EVENT TRIGGER late ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION late.twice()";
+
 /// Statements at the source, as its superuser.
 async fn at_source(source: &Source, sql: &str) {
     let mut src = PgConnection::connect(&common::router::PgTarget::from_env().url_for(&source.name)).await.unwrap();
@@ -1580,8 +1610,8 @@ async fn at_source(source: &Source, sql: &str) {
     src.close().await.ok();
 }
 
-/// No row is there whose owner is not: whatever refuses the restore does so before a user is written, the users come
-/// before the database, and a run after one that failed writes them again.
+/// No row is there whose owner is not, and nobody without their rows: whatever refuses the restore does so before a user is
+/// written, the users come before the database, and go again when it does not come. The next run begins from nothing.
 #[tokio::test]
 async fn a_cutover_writes_the_users_before_their_rows() {
     let w = World::start().await;
@@ -1596,18 +1626,15 @@ async fn a_cutover_writes_the_users_before_their_rows() {
     w.refused_cutover(id, "target_not_empty").await;
     assert_eq!(w.ws_scalar(IMPORTED).await, 0, "nobody was written");
 
-    // The restore's commit fails: the users are there, and no row is.
-    let late = "DROP TABLE public.mine; CREATE SCHEMA late; \
-                CREATE TABLE late.once (id int UNIQUE DEFERRABLE INITIALLY DEFERRED); \
-                CREATE FUNCTION late.twice() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER \
-                    AS $$ BEGIN INSERT INTO late.once VALUES (1); END $$; \
-                CREATE EVENT TRIGGER late ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION late.twice()";
-    w.in_database(&prod_ref, late).await;
+    // The restore's commit fails: no row is there, and the accounts that were are gone again.
+    w.in_database(&prod_ref, "DROP TABLE public.mine").await;
+    w.in_database(&prod_ref, LATE_SQL).await;
     w.approve_cutover(id).await;
     let imp = w.refused_cutover(id, "restore_failed").await;
     let cut = &imp["report"]["cutover"];
-    assert!(cut["users"]["inserted"] == 6 && cut["database"]["committing"].is_string(), "{cut:#}");
-    assert_eq!(w.ws_scalar(IMPORTED).await, 6);
+    assert_eq!(cut["taken_back"], json!({ "accounts": 6, "still_here": 0 }), "{cut:#}");
+    assert!(["database", "users", "writing_users"].iter().all(|step| cut.get(step).is_none()), "{cut:#}");
+    assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (0, 0));
     let tables = "SELECT count(*) FROM pg_class WHERE relname IN ('profiles', 'notes')";
     assert_eq!(w.rows(&prod_ref, tables).await, 0);
 
@@ -1631,8 +1658,76 @@ async fn a_cutover_writes_the_users_before_their_rows() {
     assert_eq!(imp["state"], "completed", "{imp:#}");
     let cut = &imp["report"]["cutover"];
     assert_eq!((&cut["users"]["users"], &cut["database"]["rows"]), (&json!(7), &json!(7)), "{cut:#}");
-    assert!(cut["database"].get("committing").is_none(), "{cut:#}");
+    assert!(cut["database"].get("committing").is_none() && cut.get("taken_back").is_none(), "{cut:#}");
     assert_ne!(w.account(new).await, Value::Null);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// A cutover whose workers stopped has written accounts and no row: the last one takes them back. Whoever signed in here
+/// meanwhile keeps theirs.
+#[tokio::test]
+async fn a_cutover_that_runs_out_takes_its_accounts_back() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (id, prod_ref) = w.ready_import(&source).await;
+    let (job, gate) = w.held_cutover(id, &prod_ref).await;
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    gate.close().await.ok();
+    w.api_signin("old@example.com", OLD_PASSWORD).await.unwrap();
+
+    w.lapse(id, "cutting_over", 3).await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!((&imp["state"], &imp["error"]["code"]), (&json!("ready"), &json!("interrupted")), "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!(cut["taken_back"], json!({ "accounts": 5, "still_here": 1 }), "{cut:#}");
+    let left = async || (w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await);
+    assert_eq!(left().await, (1, 0));
+
+    // Nobody asks for it again, and it expires.
+    w.exec(&format!("UPDATE imports SET ready_at = now() - interval '8 days' WHERE id = '{id}'")).await;
+    oxarium_backend::imports::maintenance(&w.stack.app.state).await;
+    assert_eq!(w.import(id).await["state"], "expired");
+    assert_eq!(left().await, (1, 0));
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// Nobody can give an import up whose accounts are still there: while the Workspace DB does not let them go, a failed
+/// cutover stays what it is, and a worker tries again.
+#[tokio::test]
+async fn a_cutover_that_is_given_up_leaves_no_account() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (id, prod_ref) = w.ready_import(&source).await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let (job, gate) = w.held_cutover(id, &prod_ref).await;
+    let mut admin = w.stack.admin().await;
+    let stay = "CREATE FUNCTION auth.stay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not now'; END $$; \
+                CREATE TRIGGER stay BEFORE DELETE ON auth.users EXECUTE FUNCTION auth.stay()";
+    sqlx::raw_sql(stay).execute(&mut admin).await.unwrap();
+    gate.close().await.ok();
+    assert_eq!(job.await.unwrap(), 1);
+    assert_eq!(w.import(id).await["state"], "cutting_over", "its accounts are still there");
+    assert_eq!(w.ws_scalar(IMPORTED).await, 6);
+    let cancel = format!("/v1/imports/{id}/cancel");
+    app.post_empty(&cancel, owner).await.assert(StatusCode::CONFLICT, "conflict");
+
+    sqlx::raw_sql("DROP TRIGGER stay ON auth.users; DROP FUNCTION auth.stay()").execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
+    w.lapse(id, "cutting_over", 3).await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!((&imp["state"], &imp["error"]["code"]), (&json!("ready"), &json!("interrupted")), "{imp:#}");
+    assert_eq!(imp["report"]["cutover"]["taken_back"], json!({ "accounts": 6, "still_here": 0 }), "{imp:#}");
+    app.post_empty(&cancel, owner).await.assert(StatusCode::OK, "");
+    assert_eq!(w.import(id).await["state"], "canceled");
+    assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (0, 0));
 
     drop_source(&source).await;
     w.cleanup().await;
