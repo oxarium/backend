@@ -24,6 +24,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { createHmac } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { Device } from './device.mjs';
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const KEPT_QUERY = new Set(['grant_type', 'type', 'scope', 'provider']);
@@ -228,6 +229,18 @@ async function record() {
 		return { note: { [`${data?.currentLevel} of ${data?.nextLevel}: ${methods}`]: true }, error };
 	}
 
+	// Where a browser would ask a device for a passkey, one in software answers.
+	const device = new Device(new URL(env.CALLBACK).origin);
+	const said = (asked, credential) => ({
+		challengeId: asked?.challenge_id ?? NIL,
+		credential: asked ? credential() : {}
+	});
+	const makes = (asked, by = device) => said(asked, () => by.create(asked.options));
+	const signs = (asked, by = device) => said(asked, () => by.get(asked.options));
+
+	/** A question for whoever comes with a passkey (not recorded). */
+	const question = async () => (await quietly(() => anon().auth.passkey.startAuthentication())).data;
+
 	/** Six digits that are not the code of any step near now. */
 	function noCode(secret) {
 		const near = [-2, -1, 0, 1, 2].map((steps) => totp(secret, steps));
@@ -415,6 +428,7 @@ async function record() {
 		['mfa.enroll: password only', 'B', () => ctx.half.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'other' })],
 		['mfa.unenroll: password only', 'B', () => ctx.half.auth.mfa.unenroll({ factorId: ctx.phone?.id ?? NIL })],
 		['mfa.recoveryCodes.generate: password only', 'B', () => ctx.half.auth.mfa.recoveryCodes.generate()],
+		['passkey.startRegistration: password only', 'B', () => ctx.half.auth.passkey.startRegistration()],
 		['mfa.verify: another session', 'B', () => answer(ctx.half, ctx.phone, totp(ctx.phone?.totp?.secret, 0))],
 		['mfa.recoveryCodes.getStatus: none', 'B', () => ctx.mfa.auth.mfa.recoveryCodes.getStatus()],
 		['mfa.recoveryCodes.generate', 'B', async () => {
@@ -450,6 +464,75 @@ async function record() {
 		['admin.mfa.deleteFactor', 'B', () =>
 			admin.auth.admin.mfa.deleteFactor({ userId: ctx.passed?.user?.id ?? NIL, id: ctx.phone?.id ?? NIL })],
 		['getUser: an admin took the factor', 'B', () => ctx.half.auth.getUser()],
+		['passkey.startRegistration', 'B', async () => {
+			const made = { email: addr('passkey'), password: env.PASSWORD, email_confirm: true };
+			ctx.holder = (await quietly(() => admin.auth.admin.createUser(made))).data?.user?.id;
+			ctx.keys = anon();
+			await quietly(() => ctx.keys.auth.signInWithPassword({ email: made.email, password: made.password }));
+			const r = await ctx.keys.auth.passkey.startRegistration();
+			ctx.adding = r.data;
+			return r;
+		}],
+		['passkey.verifyRegistration: another question', 'B', async () => {
+			const other = (await quietly(() => ctx.keys.auth.passkey.startRegistration())).data;
+			return ctx.keys.auth.passkey.verifyRegistration({ ...makes(ctx.adding), challengeId: other?.challenge_id ?? NIL });
+		}],
+		['passkey.verifyRegistration', 'B', async () => {
+			const r = await ctx.keys.auth.passkey.verifyRegistration(makes(ctx.adding));
+			ctx.passkey = r.data?.id ?? NIL;
+			return r;
+		}],
+		['passkey.verifyRegistration: used challenge', 'B', () =>
+			ctx.keys.auth.passkey.verifyRegistration(makes(ctx.adding))],
+		['passkey.startRegistration: there is one', 'B', () => ctx.keys.auth.passkey.startRegistration()],
+		['passkey.update', 'B', () => ctx.keys.auth.passkey.update({ passkeyId: ctx.passkey, friendlyName: 'phone' })],
+		['passkey.update: a long name', 'B', () =>
+			ctx.keys.auth.passkey.update({ passkeyId: ctx.passkey, friendlyName: 'p'.repeat(121) })],
+		['passkey.update: unknown passkey', 'B', () =>
+			ctx.keys.auth.passkey.update({ passkeyId: NIL, friendlyName: 'phone' })],
+		['passkey.startAuthentication', 'B', async () => {
+			const r = await anon().auth.passkey.startAuthentication();
+			ctx.asked = r.data;
+			return r;
+		}],
+		['passkey.verifyAuthentication', 'B', async () => {
+			ctx.entered = anon();
+			const r = await ctx.entered.auth.passkey.verifyAuthentication(signs(ctx.asked));
+			ctx.came = r.data?.session;
+			return r;
+		}],
+		['token claims: passkey', 'B', async () => ({ note: claimsOf(ctx.came?.access_token) })],
+		['mfa level: passkey', 'B', () => level(ctx.entered)],
+		['passkey.list', 'B', () => ctx.entered.auth.passkey.list()],
+		['passkey.verifyAuthentication: used challenge', 'B', () =>
+			anon().auth.passkey.verifyAuthentication(signs(ctx.asked))],
+		['passkey.verifyAuthentication: unknown challenge', 'B', async () =>
+			anon().auth.passkey.verifyAuthentication({ ...signs(await question()), challengeId: NIL })],
+		['passkey.verifyAuthentication: a wrong signature', 'B', async () => {
+			const answer = signs(await question());
+			answer.credential.response.signature = signs(await question()).credential.response.signature;
+			return anon().auth.passkey.verifyAuthentication(answer);
+		}],
+		['passkey.verifyAuthentication: unknown passkey', 'B', async () => {
+			const other = new Device(new URL(env.CALLBACK).origin);
+			makes(ctx.adding, other);
+			return anon().auth.passkey.verifyAuthentication(signs(await question(), other));
+		}],
+		['passkey.delete: unknown passkey', 'B', () => ctx.keys.auth.passkey.delete({ passkeyId: NIL })],
+		['passkey.delete', 'B', () => ctx.keys.auth.passkey.delete({ passkeyId: ctx.passkey })],
+		['passkey.list: none', 'B', () => ctx.keys.auth.passkey.list()],
+		['passkey.verifyAuthentication: a removed passkey', 'B', async () =>
+			anon().auth.passkey.verifyAuthentication(signs(await question()))],
+		['admin.passkey.listPasskeys', 'B', async () => {
+			const asked = (await quietly(() => ctx.keys.auth.passkey.startRegistration())).data;
+			ctx.passkey = (await quietly(() => ctx.keys.auth.passkey.verifyRegistration(makes(asked)))).data?.id ?? NIL;
+			return admin.auth.admin.passkey.listPasskeys({ userId: ctx.holder ?? NIL });
+		}],
+		['admin.passkey.deletePasskey: unknown passkey', 'B', () =>
+			admin.auth.admin.passkey.deletePasskey({ userId: ctx.holder ?? NIL, passkeyId: NIL })],
+		['admin.passkey.deletePasskey', 'B', () =>
+			admin.auth.admin.passkey.deletePasskey({ userId: ctx.holder ?? NIL, passkeyId: ctx.passkey })],
+		['getUser: an admin took the passkey', 'B', () => ctx.keys.auth.getUser()],
 
 		// ---- phases C and D
 		['otp: phone', 'C', () => anon().auth.signInWithOtp({ phone: '+15555550100' })],

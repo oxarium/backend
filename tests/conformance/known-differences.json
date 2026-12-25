@@ -11,6 +11,14 @@
    "reason": "By design (auth.md, second step): when a key takes a factor away, every session of the account ends. At GoTrue they go on at aal1."
   },
   {
+   "step": "mfa level: passkey",
+   "reason": "By design (auth.md, passkeys): a passkey whose device checked who holds it is both steps at once, so the session is aal2. At GoTrue it is always aal1."
+  },
+  {
+   "step": "getUser: an admin took the passkey",
+   "reason": "By design (auth.md, passkeys): when a key takes a passkey away, every session of the account ends. At GoTrue they go on."
+  },
+  {
    "phase": "C",
    "reason": "Not served yet: phase C (phone sign-in)."
   },

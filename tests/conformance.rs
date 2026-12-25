@@ -20,6 +20,7 @@ use common::stack::Stack;
 use http::StatusCode;
 use serde_json::json;
 
+const APP: &str = "app.example.test";
 const CALLBACK: &str = "https://app.example.test/auth/callback";
 const PASSWORD: &str = "a long and unusual pass";
 const EMAIL_PW: &str = "ana@example.test";
@@ -49,10 +50,10 @@ async fn supabase_js_calls_answer_as_gotrue_does() {
         .await
         .assert(StatusCode::OK, "");
     let (project, production) = stack.app.create_project(&stack.owner.auth, ws, "Conformance").await;
-    let r = stack
-        .app
-        .patch(&format!("/v1/projects/{project}/auth"), &stack.owner.auth, json!({ "redirect_uris": [CALLBACK] }))
-        .await;
+    stack.on_the_web(project, &[("production", APP, "active", None)]).await;
+    let passkeys = json!({ "enabled": true, "rp_id": APP });
+    let settings = json!({ "redirect_uris": [CALLBACK], "api_auth": { "passkeys": passkeys } });
+    let r = stack.app.patch(&format!("/v1/projects/{project}/auth"), &stack.owner.auth, settings).await;
     r.assert(StatusCode::OK, "");
     let client_id = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
     let r =
