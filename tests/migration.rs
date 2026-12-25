@@ -8,6 +8,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/moved.rs"]
+mod moved;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -23,6 +25,7 @@ use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
 use oxarium_backend::enduser::factors::{self, Ask, Check, Owner};
 use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::imports::sessions::Limits;
 use oxarium_backend::password::PasswordService;
 use oxarium_backend::totp;
 use serde_json::{Value, json};
@@ -531,6 +534,21 @@ impl World {
         oxarium_backend::imports::accounts::import(state, &row, &mut src, &|| Ok(())).await.unwrap()
     }
 
+    /// The sessions' step alone.
+    async fn import_sessions(&self, id: Uuid, source: &Source, limits: Limits) -> Value {
+        let state = &self.stack.app.state;
+        let row = oxarium_backend::repo::imports::get(&state.db, id).await.unwrap().unwrap();
+        let from = oxarium_backend::imports::source::Source::parse(&source.url, None).unwrap();
+        oxarium_backend::imports::sessions::import(state, &row, &from, limits, &|| Ok(())).await.unwrap()
+    }
+
+    /// A refresh at the project's API: the session, or the error's code.
+    async fn api_refresh(&self, token: &str) -> Result<Value, String> {
+        let path = "/auth/v1/token?grant_type=refresh_token";
+        let (status, body) = self.api(Method::POST, path, &self.client_id, json!({ "refresh_token": token })).await;
+        if status == StatusCode::OK { Ok(body) } else { Err(body["code"].as_str().unwrap_or("none").to_owned()) }
+    }
+
     /// The account that the user `id` of the source became, with its holder's rows.
     async fn account(&self, id: Uuid) -> Value {
         let sql = format!(
@@ -1014,9 +1032,13 @@ impl World {
     }
 
     async fn approve_cutover(&self, id: Uuid) -> Uuid {
-        let app = &self.stack.app;
-        let held = app.post_empty(&format!("/v1/imports/{id}/cutover"), &self.stack.owner.auth).await;
+        let held = self.stack.app.post_empty(&format!("/v1/imports/{id}/cutover"), &self.stack.owner.auth).await;
         held.assert(StatusCode::ACCEPTED, "");
+        self.approve(id, &held).await
+    }
+
+    async fn approve(&self, id: Uuid, held: &common::Resp) -> Uuid {
+        let app = &self.stack.app;
         let approval = held.id_at("/id");
         app.post_empty(&format!("/v1/approvals/{approval}/approve"), &self.stack.owner.auth)
             .await
@@ -1711,8 +1733,8 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
     let set_up: Vec<&Value> = auth["providers_to_set_up"].as_array().unwrap().iter().map(|p| &p["provider"]).collect();
     assert_eq!(set_up, ["github", "google"]);
     let sessions = entry(&verification["checks"], "name", "sessions");
-    assert_eq!(sessions["status"], "warning", "the source has no name of Supabase's");
-    assert!(sessions["detail"].as_str().unwrap().contains("storageKey: 'sb-<first part"), "{sessions}");
+    assert_eq!((&sessions["status"], &auth["sessions"]["unread"]), (&json!("warning"), &json!(true)), "{sessions}");
+    assert!(sessions["detail"].as_str().unwrap().starts_with("everybody signs in again"), "{sessions}");
     let told = entry(&verification["checks"], "name", "users")["detail"].as_str().unwrap();
     for text in ["3 do not come", "Taken already: taken@example.com.", "custom:acme 1", "2 have a confirmed address"] {
         assert!(told.contains(text), "{text}: {told}");
@@ -1728,12 +1750,16 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
     assert_eq!((&closed["status"], &verification["passed"]), (&json!("failed"), &json!(false)));
     assert_eq!((&imp["state"], &imp["approval_id"]), (&json!("ready"), &Value::Null));
 
-    let approval = w.approve_cutover(id).await;
-    let approval = app.get(&format!("/v1/approvals/{approval}"), owner).await;
-    assert!(approval.text.contains("import 20 users (3 do not come, 2 come closed"), "{}", approval.text);
+    let held = app.post(&format!("/v1/imports/{id}/cutover"), owner, json!({ "sessions": false })).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    let detail = held.body["detail"].as_str().unwrap();
+    assert!(detail.contains("import 20 users without their sessions (3 do not come, 2 come closed"), "{detail}");
+    w.approve(id, &held).await;
     assert_eq!(w.run_cutover().await, 1);
     let imp = w.import(id).await;
     assert_eq!(imp["state"], "completed", "{imp:#}");
+    let none = json!({ "wanted": false, "users": 0, "written": 0, "left": {} });
+    assert_eq!(imp["report"]["cutover"]["sessions"], none);
     let users = json!({
         "users": 20, "inserted": 20, "existing": 0, "with_password": 13, "not_imported": 3, "address_taken": 1,
         "login_taken": 1, "app_metadata_left": 2,
@@ -1813,7 +1839,7 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
 
 /// The second steps of [`seed_source`]'s users, in the tables of a source of today. Of ada an authenticator, a set of
 /// recovery codes and a phone; of linus, who never confirmed his address, an authenticator; of old one whose secret is
-/// encrypted; of grace a phone. The import's role may not read who has a passkey.
+/// encrypted; of grace a phone. The import's role may not read who has a passkey, or who is signed in.
 const STEPS_SQL: &str = r#"
     CREATE TYPE auth.factor_type AS ENUM ('totp', 'webauthn', 'phone', 'recovery_code');
     ALTER TABLE auth.mfa_factors ALTER COLUMN factor_type TYPE auth.factor_type USING factor_type::auth.factor_type,
@@ -1826,6 +1852,7 @@ const STEPS_SQL: &str = r#"
         mfa_recovery_code_set_id uuid NOT NULL REFERENCES auth.mfa_recovery_code_sets, consumed_at timestamptz);
     GRANT SELECT ON ALL TABLES IN SCHEMA auth TO {owner};
     CREATE TABLE auth.webauthn_credentials (user_id uuid REFERENCES auth.users);
+    CREATE TABLE auth.sessions (id uuid, user_id uuid); CREATE TABLE auth.refresh_tokens (session_id uuid);
     INSERT INTO auth.mfa_factors (id, user_id, factor_type, friendly_name, status, secret, phone)
         SELECT f.id::uuid, u.id, f.kind::auth.factor_type, f.name, 'verified', f.secret, f.phone
           FROM (VALUES
@@ -1873,6 +1900,7 @@ async fn second_steps_come_along_or_their_users_come_bare() {
     for (name, count) in [("with_second_step", 5), ("second_step_left", 3), ("factors_left", 1), ("with_password", 1)] {
         assert_eq!(auth[name], count, "{name}: {auth:#}");
     }
+    assert_eq!(auth["sessions"], json!({ "users": 0, "importable": 0, "left": {}, "unread": true }));
     let told = entry(&imp["report"]["verification"]["checks"], "name", "users")["detail"].as_str().unwrap();
     for text in ["3 have a second step that cannot come", "1 second steps stay behind", "how many have passkeys"] {
         assert!(told.contains(text), "{text}: {told}");
@@ -1967,6 +1995,277 @@ async fn second_steps_come_along_or_their_users_come_bare() {
 fn claims(session: &Value) -> Value {
     let payload = session["access_token"].as_str().unwrap().split('.').nth(1).unwrap();
     serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes()).unwrap()).unwrap()
+}
+
+/// The tables in which a source of today keeps its sessions.
+const SESSIONS_SQL: &str = r#"
+    CREATE TYPE auth.aal_level AS ENUM ('aal1', 'aal2', 'aal3');
+    CREATE TABLE auth.sessions (id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users,
+        created_at timestamptz, updated_at timestamptz, factor_id uuid, aal auth.aal_level, not_after timestamptz,
+        refreshed_at timestamp, user_agent text, ip inet, tag text, oauth_client_id uuid,
+        refresh_token_hmac_key text, refresh_token_counter bigint, scopes text);
+    CREATE TABLE auth.refresh_tokens (id bigserial PRIMARY KEY, token text UNIQUE, user_id text, revoked boolean,
+        parent text, session_id uuid REFERENCES auth.sessions ON DELETE CASCADE);
+    CREATE INDEX ON auth.refresh_tokens (session_id, revoked);
+    GRANT SELECT ON ALL TABLES IN SCHEMA auth TO {owner};
+"#;
+
+/// SQL: a session of `user` at the source, begun on 1 March 2025, as `set` says, with the random tokens `tokens`, of
+/// which each one replaced the one before it.
+fn session_there(id: Uuid, user: Uuid, set: &str, tokens: &[&str]) -> String {
+    let mut sql = format!(
+        "INSERT INTO auth.sessions (id, user_id, created_at, aal) VALUES ('{id}', '{user}', '2025-03-01', 'aal1'); \
+         UPDATE auth.sessions SET {set} WHERE id = '{id}';"
+    );
+    for (n, token) in tokens.iter().enumerate() {
+        let parent = n.checked_sub(1).map_or("", |before| tokens[before]);
+        let revoked = n + 1 < tokens.len();
+        sql.push_str(&format!(
+            "INSERT INTO auth.refresh_tokens (token, user_id, session_id, revoked, parent) \
+             VALUES ('{token}', '{user}', '{id}', {revoked}, '{parent}');"
+        ));
+    }
+    sql
+}
+
+/// SQL: `users` more users of the source with `each` sessions each.
+fn many_there(users: u32, each: u32) -> String {
+    format!(
+        "WITH u AS (INSERT INTO auth.users (id, email, email_confirmed_at) \
+                    SELECT gen_random_uuid(), 'many' || n || '@example.com', now() FROM generate_series(1, {users}) n \
+                    RETURNING id), \
+              s AS (INSERT INTO auth.sessions (id, user_id, created_at, aal) \
+                    SELECT gen_random_uuid(), u.id, now() - make_interval(mins => n), 'aal1' \
+                      FROM u CROSS JOIN generate_series(1, {each}) n RETURNING id, user_id) \
+         INSERT INTO auth.refresh_tokens (token, user_id, session_id, revoked) \
+         SELECT left(md5(id::text), 12), user_id, id, false FROM s;"
+    )
+}
+
+/// Changes the source, as its superuser.
+async fn at_source(source: &Source, sql: &str) {
+    let mut db = quiet(&common::router::PgTarget::from_env().url_for(&source.name)).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&mut db).await.unwrap();
+    db.close().await.ok();
+}
+
+/// Whoever is signed in at the source stays signed in here, with the token that their browser has. What cannot come is
+/// named before the cutover, and nothing that is kept of a token or of a key opens a session.
+#[tokio::test]
+async fn whoever_is_signed_in_at_the_source_stays_signed_in() {
+    let w = World::start().await;
+    logs().1.store(true, std::sync::atomic::Ordering::Release);
+    let (app, owner) = (&w.stack.app, &w.stack.owner.auth);
+    let source = seed_source_with(SESSIONS_SQL).await;
+    let [ada, grace, linus, _, old, rosa] = source.users;
+    let key = [0x5a_u8; 32];
+    let written_key = data_encoding::BASE64URL_NOPAD.encode(&key);
+    let [phone, laptop, tablet, work, home, signed_out] = [(); 6].map(|()| Uuid::now_v7());
+    let other = Uuid::now_v7;
+    let used = "refreshed_at = now() AT TIME ZONE 'UTC' - interval '1 day', user_agent = 'Firefox', ip = '203.0.113.9'";
+    let ends = "oauth_client_id = '00000000-0000-0000-0000-000000000000', not_after = now() + interval '2 days'";
+    let there = [
+        session_there(phone, ada, used, &["aaaaaaaa2222", "bbbbbbbb2222"]),
+        session_there(
+            laptop,
+            ada,
+            &format!("refresh_token_hmac_key = '{written_key}', refresh_token_counter = 5"),
+            &[],
+        ),
+        session_there(tablet, grace, ends, &["Q0xNWVpfLTAxMjM0NTY3OA"]),
+        session_there(work, rosa, "aal = 'aal2'", &["cccccccc2222"]),
+        session_there(home, linus, "aal = NULL", &["dddddddd2222"]),
+        // Another app's, one with a key that only the source can read, one without the second step of its user, one
+        // that is over, one that was signed out, and tokens from before there were sessions.
+        session_there(other(), ada, "oauth_client_id = gen_random_uuid()", &["eeeeeeee2222"]),
+        session_there(other(), ada, "refresh_token_hmac_key = '{\"key_id\": \"1\"}', refresh_token_counter = 1", &[]),
+        session_there(other(), rosa, "aal = 'aal1'", &["ffffffff2222"]),
+        session_there(other(), old, "not_after = now() - interval '1 minute'", &["gggggggg2222"]),
+        session_there(signed_out, old, "aal = 'aal1'", &["hhhhhhhh2222"]),
+        format!(
+            "UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = '{signed_out}'; \
+             INSERT INTO auth.refresh_tokens (token, user_id, revoked) \
+             VALUES ('iiiiiiii2222', '{ada}', false), ('jjjjjjjj2222', '{ada}', true);"
+        ),
+        many_there(300, 1),
+    ];
+    at_source(&source, &there.concat()).await;
+
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    let left = json!({ "encrypted": 1, "older": 1, "other_apps": 1, "second_step": 1 });
+    let comes = json!({ "users": 304, "importable": 305, "left": left, "unread": false });
+    assert_eq!(imp["report"]["auth"]["sessions"], comes, "{imp:#}");
+    let told = entry(&imp["report"]["verification"]["checks"], "name", "sessions");
+    assert_eq!(told["status"], "warning");
+    for text in
+        ["305 sessions of 304 users come along", "1 stay behind: the source encrypted", "storageKey: 'sb-<first"]
+    {
+        assert!(told["detail"].as_str().unwrap().contains(text), "{text}: {told}");
+    }
+    let approval = w.approve_cutover(id).await;
+    let approval = app.get(&format!("/v1/approvals/{approval}"), owner).await;
+    assert!(approval.text.contains("import 306 users with 305 sessions"), "{}", approval.text);
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    let left = json!({ "encrypted": 1, "other_apps": 1, "second_step": 1 });
+    let came = json!({ "wanted": true, "users": 304, "written": 305, "left": left });
+    assert_eq!(imp["report"]["cutover"]["sessions"], came);
+    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.moved_accounts").await, 0);
+
+    let as_there = format!(
+        "SELECT count(*) FROM auth_private.sessions \
+          WHERE id = '{phone}' AND ip = '203.0.113.9' AND user_agent = 'Firefox' AND auth_time = '2025-03-01' \
+            AND last_seen_at BETWEEN now() - interval '25 hours' AND now() - interval '23 hours'"
+    );
+    let with_its_end = format!(
+        "SELECT count(*) FROM auth_private.sessions s JOIN auth_private.refresh_tokens t ON t.session_id = s.id \
+          WHERE s.id = '{tablet}' AND s.expires_at = s.not_after AND t.expires_at = s.not_after"
+    );
+    assert_eq!((w.ws_scalar(&as_there).await, w.ws_scalar(&with_its_end).await), (1, 1));
+    let signed = moved::signed(laptop, 5, &key);
+    let opened = [
+        ("bbbbbbbb2222", ada, phone),
+        (signed.as_str(), ada, laptop),
+        ("Q0xNWVpfLTAxMjM0NTY3OA", grace, tablet),
+        ("cccccccc2222", rosa, work),
+        ("dddddddd2222", linus, home),
+    ];
+    let mut secrets = vec!["aaaaaaaa2222".to_owned(), written_key, data_encoding::HEXLOWER.encode(&key)];
+    secrets.extend(opened.iter().map(|(token, ..)| (*token).to_owned()));
+    let hash = |token: &String| data_encoding::HEXLOWER.encode(&oxarium_backend::crypto::sha256(token.as_bytes()));
+    let hashes: Vec<String> = secrets.iter().map(hash).collect();
+    secrets.extend(hashes);
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    assert_eq!(w.stack.tables_holding(&secrets).await, Vec::<String>::new());
+
+    for (token, user, session) in opened {
+        let body = w.api_refresh(token).await.unwrap();
+        let claims = claims(&body);
+        let who = (&claims["sub"], &claims["session_id"], &claims["aal"]);
+        assert_eq!(who, (&json!(user), &json!(session), &json!("aal1")), "{claims}");
+        assert_eq!(claims["amr"], json!([{ "method": "import", "timestamp": 1_740_787_200 }]), "{claims}");
+        let access = body["access_token"].as_str().unwrap();
+        let (status, me) = w.api_as(access, Method::GET, "/auth/v1/user", &w.client_id, Value::Null).await;
+        assert_eq!((status, &me["id"]), (StatusCode::OK, &json!(user)), "{me}");
+    }
+    for token in ["eeeeeeee2222", "ffffffff2222", "gggggggg2222", "hhhhhhhh2222", "iiiiiiii2222"] {
+        assert_eq!(w.api_refresh(token).await.unwrap_err(), "refresh_token_not_found", "{token}");
+    }
+    let log = String::from_utf8_lossy(&logs().0.lock().unwrap()).into_owned();
+    let logged: Vec<&&str> = secrets.iter().filter(|secret| log.contains(**secret)).collect();
+    assert!(logged.is_empty(), "{logged:?}");
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// The source goes on between two runs of the last step, and the second one brings what its browsers have then. Whoever
+/// changed something here in between gets nothing that was open before. An account that is used here stays as it is,
+/// and whoever signed out here stays signed out.
+#[tokio::test]
+async fn a_second_run_brings_the_sessions_as_they_are_now() {
+    let w = World::start().await;
+    let (app, owner, ws) = (&w.stack.app, &w.stack.owner.auth, w.stack.owner.workspace_id);
+    let source = seed_source_with(SESSIONS_SQL).await;
+    let [ada, grace, linus, nameless, old, _] = source.users;
+    let [phone, laptop] = [(); 2].map(|()| Uuid::now_v7());
+    let used = |days: u32| format!("refreshed_at = now() AT TIME ZONE 'UTC' - interval '{days} days'");
+    let there = [
+        session_there(phone, ada, &used(1), &["aaaaaaaa2222"]),
+        session_there(laptop, ada, &used(9), &["bbbbbbbb2222"]),
+        session_there(Uuid::now_v7(), grace, &used(7), &["cccccccc2222"]),
+        session_there(Uuid::now_v7(), linus, &used(8), &["dddddddd2222"]),
+        session_there(Uuid::now_v7(), old, &used(2), &["eeeeeeee2222"]),
+        session_there(Uuid::now_v7(), old, &used(3), &["eeeeeeee3333"]),
+        session_there(Uuid::now_v7(), old, &used(4), &["eeeeeeee4444"]),
+        session_there(Uuid::now_v7(), nameless, &used(5), &["ffffffff2222"]),
+        session_there(Uuid::now_v7(), nameless, &used(6), &["ffffffff3333"]),
+    ];
+    at_source(&source, &there.concat()).await;
+    let begin = async |project: Uuid| {
+        let r = app.post(&format!("/v1/projects/{project}/imports"), owner, request(&source, false)).await;
+        r.assert(StatusCode::CREATED, "");
+        let id = r.id_at("/id");
+        assert_eq!(w.import_users(id, &source).await["inserted"], 6);
+        id
+    };
+    let id = begin(w.project).await;
+
+    // Before the sessions come linus is banned, and while they are written the app's server gives grace a password.
+    let r = app.post_empty(&format!("/v1/environments/{}/auth/secret-key/rotate", w.prod), owner).await;
+    let secret = r.body["secret_key"].as_str().unwrap().to_owned();
+    let path = format!("/auth/v1/admin/users/{linus}");
+    let (status, body) = w.api(Method::PUT, &path, &secret, json!({ "ban_duration": "24h" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let password = format!(
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
+         SELECT project_id, user_id, 'x', 'key' FROM auth.consents WHERE subject = '{grace}'"
+    );
+    let first = w.stack.meanwhile(&password, w.import_sessions(id, &source, Limits::default())).await;
+    assert_eq!((&first["users"], &first["written"]), (&json!(3), &json!(7)), "{first}");
+
+    // There: one browser gets a new token, another signs out. Here: old comes, and the nameless one signs out.
+    let here = w.api_refresh("eeeeeeee2222").await.unwrap();
+    let leaves = w.api_refresh("ffffffff2222").await.unwrap();
+    let access = leaves["access_token"].as_str().unwrap();
+    let (status, _) = w.api_as(access, Method::POST, "/auth/v1/logout?scope=global", &w.client_id, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let goes_on = format!(
+        "UPDATE auth.refresh_tokens SET revoked = true WHERE token = 'aaaaaaaa2222'; \
+         INSERT INTO auth.refresh_tokens (token, user_id, session_id, revoked, parent) \
+         VALUES ('aaaaaaaa3333', '{ada}', '{phone}', false, 'aaaaaaaa2222'); \
+         DELETE FROM auth.sessions WHERE id = '{laptop}'"
+    );
+    at_source(&source, &goes_on).await;
+    let second = w.import_sessions(id, &source, Limits::default()).await;
+    assert_eq!((&second["users"], &second["written"]), (&json!(1), &json!(1)), "{second}");
+    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.sessions").await, 4);
+    for token in ["aaaaaaaa3333", "eeeeeeee3333", "eeeeeeee4444", here["refresh_token"].as_str().unwrap()] {
+        assert!(w.api_refresh(token).await.is_ok(), "{token}");
+    }
+    for token in ["bbbbbbbb2222", "cccccccc2222", "dddddddd2222", "ffffffff2222", "ffffffff3333"] {
+        assert_eq!(w.api_refresh(token).await.unwrap_err(), "refresh_token_not_found", "{token}");
+    }
+
+    // Into another project of the workspace: a session has an id of its own there. The newest come, as many as may.
+    let (blog, _) = app.create_project(owner, ws, "blog").await;
+    let id = begin(blog).await;
+    let few = w.import_sessions(id, &source, Limits { each: 2, all: 3 }).await;
+    assert_eq!(few, json!({ "wanted": true, "users": 2, "written": 3, "left": { "too_many": 5 } }));
+    let newest = format!(
+        "SELECT count(*) FROM auth_private.sessions \
+          WHERE project_id = '{blog}' AND last_seen_at > now() - interval '4 days' AND id <> '{phone}'"
+    );
+    assert_eq!(w.ws_scalar(&newest).await, 3);
+    // More than one answer of the source holds, and more of a user than come.
+    at_source(&source, &many_there(30, 201)).await;
+    w.import_users(id, &source).await;
+    let all = w.import_sessions(id, &source, Limits::default()).await;
+    assert_eq!(all, json!({ "wanted": true, "users": 35, "written": 6008, "left": { "too_many": 30 } }));
+
+    // One that is asked to leave them behind ends what the others brought, but for the session that somebody uses.
+    let used = format!(
+        "UPDATE auth_private.refresh_tokens SET rotated_at = now() \
+          WHERE id = (SELECT t.id FROM auth_private.refresh_tokens t \
+                        JOIN auth.consents c ON c.project_id = t.project_id AND c.user_id = t.user_id \
+                       WHERE c.project_id = '{blog}' AND c.subject = '{old}' LIMIT 1)"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(used)).execute(&mut w.stack.admin().await).await.unwrap();
+    let row = oxarium_backend::repo::imports::get(&app.db, id).await.unwrap().unwrap();
+    let none = oxarium_backend::imports::sessions::leave(&app.state, &row, &|| Ok(())).await.unwrap();
+    assert_eq!(none, json!({ "wanted": false, "users": 0, "written": 0, "left": {} }));
+    let of_blog = format!("SELECT count(*) FROM auth_private.sessions WHERE project_id = '{blog}'");
+    assert_eq!(w.ws_scalar(&of_blog).await, 1);
+    assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.sessions").await, 5);
+
+    drop_source(&source).await;
+    w.cleanup().await;
 }
 
 /// A new production database is `ready` before the routers know its route, and the job tries to

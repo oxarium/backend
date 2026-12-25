@@ -6,9 +6,9 @@ use axum::response::IntoResponse;
 use http::StatusCode;
 
 use crate::error::AppResult;
-use crate::http::extract::{ApiJson, Auth};
+use crate::http::extract::{ApiJson, Auth, OptionalJson};
 use crate::http::handlers::{PageQuery, path_id};
-use crate::service::imports::{self, ImportRequest};
+use crate::service::imports::{self, CutoverRequest, ImportRequest};
 use crate::state::AppState;
 use crate::validation::Validator;
 
@@ -56,6 +56,7 @@ pub async fn cutover(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(import_id): Path<String>,
+    OptionalJson(req): OptionalJson<CutoverRequest>,
 ) -> AppResult<impl IntoResponse> {
-    Ok((StatusCode::ACCEPTED, Json(imports::cutover(&state, &caller, path_id(&import_id)?).await?)))
+    Ok((StatusCode::ACCEPTED, Json(imports::cutover(&state, &caller, path_id(&import_id)?, &req).await?)))
 }

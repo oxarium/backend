@@ -65,6 +65,14 @@ pub struct ImportRequest {
     pub request_cutover: Option<bool>,
 }
 
+/// The optional body of a cutover.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CutoverRequest {
+    /// Whether the users' sessions come along; they do when nothing is said.
+    pub sessions: Option<bool>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ImportError {
     pub code: String,
@@ -717,8 +725,8 @@ async fn end(
     Ok(())
 }
 
-/// What the approval says will be written.
-fn cutover_detail(report: &Report) -> String {
+/// What the approval says will be written, with the users' sessions or without.
+fn cutover_detail(report: &Report, sessions: bool) -> String {
     let mut parts = Vec::new();
     if let Some(db) = &report.database {
         let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
@@ -729,7 +737,12 @@ fn cutover_detail(report: &Report) -> String {
             [(auth.not_imported, "do not come"), (auth.app_metadata_left, "come closed (app_metadata over 1 KiB)")];
         let less: Vec<String> = less.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
         let less = if less.is_empty() { String::new() } else { format!(" ({})", less.join(", ")) };
-        parts.push(format!("import {} users{less}", auth.importable));
+        let sessions = if sessions {
+            format!("with {} sessions", auth.sessions.as_ref().map_or(0, |sessions| sessions.importable))
+        } else {
+            "without their sessions".to_owned()
+        };
+        parts.push(format!("import {} users {sessions}{less}", auth.importable));
     }
     if let Some(b) = &report.biome {
         parts.push(format!(
@@ -746,20 +759,26 @@ fn cutover_detail(report: &Report) -> String {
 }
 
 /// `POST /v1/imports/{id}/cutover`: always `202 Approval`.
-pub async fn cutover(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Approval> {
+pub async fn cutover(state: &AppState, caller: &Caller, id: Uuid, req: &CutoverRequest) -> AppResult<Approval> {
     let (row, _) = import_access(state, caller, id, Action::ImportWrite).await?;
     if row.state != "ready" {
         return Err(not_ready());
     }
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
-    let approval = request_cutover(&mut tx, state, &audit, id).await?;
+    let approval = request_cutover(&mut tx, state, &audit, id, req.sessions.unwrap_or(true)).await?;
     tx.commit().await?;
     Ok(approval)
 }
 
-/// Files the approval (the import must be `ready`; locked here).
-async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &AuditCtx, id: Uuid) -> AppResult<Approval> {
+/// Files the approval (the import must be `ready`; locked here). `sessions`: the users' sessions come along.
+async fn request_cutover(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    id: Uuid,
+    sessions: bool,
+) -> AppResult<Approval> {
     let row = repo::imports::lock(conn, id).await?.ok_or_else(AppError::not_found)?;
     if row.state != "ready" {
         return Err(not_ready());
@@ -794,8 +813,8 @@ async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &Audi
             compute: Some(repo::approvals::ComputeTarget {
                 deployment_id: None,
                 service_id: None,
-                detail: cutover_detail(&report),
-                params: json!({ "import_id": row.id }),
+                detail: cutover_detail(&report, sessions),
+                params: json!({ "import_id": row.id, "sessions": sessions }),
             }),
             billing: None,
             end_user: None,
@@ -816,6 +835,7 @@ async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &Audi
                 "environment_id": prod.id,
                 "environment_name": prod.name,
                 "import_id": row.id,
+                "sessions": sessions,
             })),
         )
         .await?;
@@ -974,7 +994,7 @@ pub async fn job_ready(state: &AppState, row: &ImportRow, report: &Report) -> Ap
         // The requester asks, so the approval shows who started the import.
         let requester = AuditCtx::new(row.created_by(), None);
         let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        match request_cutover(&mut sp, state, &requester, row.id).await {
+        match request_cutover(&mut sp, state, &requester, row.id, true).await {
             Ok(_) => sp.commit().await?,
             Err(err) => {
                 tracing::info!(import = %row.id, error = %err, "agent-mode cutover not requested");

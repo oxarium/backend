@@ -45,9 +45,9 @@ const NAMES_MAX: usize = 50;
 /// Users that the report names of one kind.
 const NAMED_MAX: usize = 20;
 
-/// The columns that the source has of the tables read here. Older sources lack some.
+/// The columns that the source has of the tables read here and in [`super::sessions`]. Older sources lack some.
 #[derive(Default)]
-struct Columns {
+pub(super) struct Columns {
     found: HashSet<(String, String)>,
     /// Tables of newer sources that the import's role may not read, or not every row of. Without one of
     /// [`Self::NEEDED`] the import ends: who has a second step would come as if they had none.
@@ -57,7 +57,7 @@ struct Columns {
 impl Columns {
     const NEEDED: [&str; 3] = ["users", "identities", "mfa_factors"];
 
-    async fn read(conn: &mut SourceConn) -> Result<Self, JobError> {
+    pub(super) async fn read(conn: &mut SourceConn) -> Result<Self, JobError> {
         let found: Vec<(String, String, bool)> = catalog::rows(
             conn,
             "SELECT jsonb_build_array(c.relname, a.attname, \
@@ -65,7 +65,8 @@ impl Columns {
                FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
               WHERE a.attrelid IN (to_regclass('auth.users'), to_regclass('auth.identities'), \
                                    to_regclass('auth.mfa_factors'), to_regclass('auth.mfa_recovery_code_sets'), \
-                                   to_regclass('auth.mfa_recovery_codes'), to_regclass('auth.webauthn_credentials')) \
+                                   to_regclass('auth.mfa_recovery_codes'), to_regclass('auth.webauthn_credentials'), \
+                                   to_regclass('auth.sessions'), to_regclass('auth.refresh_tokens')) \
                 AND a.attnum > 0 AND NOT a.attisdropped",
         )
         .await?;
@@ -80,12 +81,12 @@ impl Columns {
         Ok(columns)
     }
 
-    fn has(&self, table: &str, column: &str) -> bool {
+    pub(super) fn has(&self, table: &str, column: &str) -> bool {
         self.found.contains(&(table.to_owned(), column.to_owned()))
     }
 
     /// SQL of a column of `auth.users u`, or a null of its type.
-    fn user(&self, column: &str, kind: &str) -> String {
+    pub(super) fn user(&self, column: &str, kind: &str) -> String {
         if self.has("users", column) { format!("u.{column}") } else { format!("NULL::{kind}") }
     }
 
@@ -464,6 +465,16 @@ impl NewUser {
         self.factors.iter_mut().try_for_each(|factor| factor.seal(keyring, workspace_id))
     }
 
+    /// Whether they may sign in: no ban of the source lasts, and they do not come closed.
+    pub fn gets_in(&self) -> bool {
+        self.banned_until.is_none() && !self.closed
+    }
+
+    /// Whether a second step comes along with them.
+    pub fn has_second_step(&self) -> bool {
+        !self.factors.is_empty()
+    }
+
     /// What tells whether the project has something of them already ([`Found`]).
     pub fn asked(&self) -> Value {
         let logins: Vec<Value> =
@@ -475,6 +486,7 @@ impl NewUser {
 /// Reads users batch by batch (by their id, inside the caller's snapshot) and counts what the source says of them.
 pub struct Reader {
     pub report: AuthReport,
+    pub(super) columns: Columns,
     sql: String,
     /// [`shared_sql`].
     shared: HashSet<Uuid>,
@@ -490,6 +502,7 @@ impl Reader {
         let columns = Columns::read(conn).await?;
         let mut reader = Self {
             report: AuthReport::default(),
+            columns: Columns::default(),
             sql: String::new(),
             shared: HashSet::new(),
             after: Uuid::nil(),
@@ -503,6 +516,7 @@ impl Reader {
             reader.sql = users_sql(&columns);
             reader.done = false;
         }
+        reader.columns = columns;
         Ok(reader)
     }
 

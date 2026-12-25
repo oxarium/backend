@@ -1,6 +1,7 @@
 //! One import job (migration.md): the preview import (Supabase dump and
 //! restore, users counted, verification) or the cutover (production
-//! database, users into the Workspace DB, staged variables, domains).
+//! database, users into the Workspace DB, staged variables, domains, the
+//! users' sessions).
 //! Each finished phase is stored in the report, so a job taken over after a
 //! lost lease skips what is already done.
 
@@ -16,7 +17,7 @@ use super::catalog::{self, Catalog};
 use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, Verification};
 use super::restore::{self, Restorer};
 use super::source::{self, Sealed, Source, SourceConn};
-use super::{JobError, MAX_ATTEMPTS, accounts};
+use super::{JobError, MAX_ATTEMPTS, accounts, sessions};
 use crate::crypto::{Aad, new_opaque_token};
 use crate::domain::Extension;
 use crate::effects::Effects;
@@ -409,7 +410,7 @@ pub fn verify(report: &Report) -> Verification {
             checks.push(check("app_metadata", "failed", closed));
         }
         if auth.importable > 0 {
-            let (status, detail) = auth.found_again();
+            let (status, detail) = auth.signed_in();
             checks.push(check("sessions", status, detail));
         }
     }
@@ -536,6 +537,19 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
         cut.domains = Some(domains);
         report.cutover = Some(cut.clone());
         save(state, row, lease, &report).await?;
+    }
+    // Last: the later they are read, the fewer browsers have another token by the time the app is here.
+    if row.has("supabase") && cut.sessions.is_none() {
+        let alive = || lease.check();
+        cut.sessions = Some(if repo::imports::with_sessions(&state.db, row.approval_id).await? {
+            let source = open_source(state, row)?;
+            sessions::import(state, row, &source, sessions::Limits::default(), &alive).await?
+        } else {
+            sessions::leave(state, row, &alive).await?
+        });
+        report.cutover = Some(cut.clone());
+        save(state, row, lease, &report).await?;
+        sessions::forget(state, row).await;
     }
     report.cutover = Some(cut);
     lease.check()?;

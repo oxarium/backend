@@ -917,6 +917,11 @@ pub const FACTORS: &str = "auth_0011_factors";
 /// `token_hash` is the MAC that finds it, `parent_hash` that of the one
 /// before it, and `moved` (null: a token of ours) keeps what else tells
 /// whether it is right.
+///
+/// `moved_accounts` has how many sessions a cutover wrote for an account,
+/// until it is through. One that runs again takes them back and writes what
+/// the source has then, but only where all of them are here and unused:
+/// else somebody was here since, and may have signed out.
 pub const MOVED_SQL: &str = r#"
 SET LOCAL ROLE oxarium_system;
 
@@ -925,6 +930,18 @@ ALTER TABLE auth_private.refresh_tokens
     ADD COLUMN IF NOT EXISTS moved       jsonb;
 CREATE INDEX IF NOT EXISTS refresh_tokens_parent_idx
     ON auth_private.refresh_tokens (parent_hash) WHERE parent_hash IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS auth_private.moved_accounts (
+    user_id    uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    project_id uuid NOT NULL,
+    sessions   bigint NOT NULL,
+    moved_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, project_id)
+);
+REVOKE ALL ON auth_private.moved_accounts FROM PUBLIC;
+ALTER TABLE auth_private.moved_accounts ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.moved_accounts;
+CREATE POLICY oxarium_system_all ON auth_private.moved_accounts TO oxarium_system USING (true) WITH CHECK (true);
 
 RESET ROLE;
 "#;

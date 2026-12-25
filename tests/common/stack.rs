@@ -446,6 +446,35 @@ impl Stack {
         value
     }
 
+    /// The tables of the Workspace DB and of the control database whose rows hold one of `needles` as text.
+    pub async fn tables_holding(&self, needles: &[&str]) -> Vec<String> {
+        let needles: Vec<String> = needles.iter().map(|needle| format!("%{needle}%")).collect();
+        let mut found = Vec::new();
+        let mut admin = self.admin().await;
+        let mut owner = self.app.owner_db.acquire().await.unwrap();
+        for (db, conn) in [("workspace", &mut admin), ("control", &mut *owner)] {
+            let tables: Vec<(String, String)> = sqlx::query_as(
+                "SELECT table_schema, table_name FROM information_schema.tables \
+                  WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            for (schema, table) in tables {
+                let sql = format!("SELECT count(*) FROM \"{schema}\".\"{table}\" x WHERE x::text LIKE ANY ($1)");
+                let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .bind(&needles)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap_or_else(|e| panic!("{db} {schema}.{table}: {e}"));
+                if n > 0 {
+                    found.push(format!("{db} {schema}.{table}"));
+                }
+            }
+        }
+        found
+    }
+
     /// Holds the rows of all users, as whoever signs in with a password or writes one does, until `call` waits for
     /// them. Then it commits `meanwhile`, and `call` goes on.
     pub async fn meanwhile<T>(&self, meanwhile: &str, call: impl Future<Output = T>) -> T {

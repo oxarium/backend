@@ -210,6 +210,24 @@ pub struct AuthReport {
     /// The API host that the project gets, where the source has a name to keep.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_host: Option<ApiHost>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<SessionsReport>,
+}
+
+/// The sessions of those who come ([`super::sessions`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionsReport {
+    /// Who has a session that comes, and how many of these there are.
+    pub users: u64,
+    pub importable: u64,
+    /// Sessions that stay behind: of other apps to which the source signs its users in (`other_apps`), older ones than
+    /// an account or an import brings along ([`super::sessions::Limits`], `too_many`), opened without the second step
+    /// of a user whose second step cannot come (`second_step`), whose key the source encrypted (`encrypted`), and
+    /// tokens from before the source had sessions (`older`).
+    pub left: BTreeMap<String, u64>,
+    /// The import's role may not read them, or the source is from before it had any: none comes.
+    pub unread: bool,
 }
 
 /// The name of a project's API host from the source on (auth.md "The label of a project moved from Supabase"):
@@ -287,8 +305,11 @@ impl AuthReport {
              somebody proves the address here",
         );
         say(self.open_invitations, "are invited and have not answered: the link in their mail opens nothing here");
-        say(self.anonymous, "are anonymous: their rows keep an owner, and nothing opens the account");
-        say(self.only_phone, "have only a phone number, which opens nothing here");
+        say(self.anonymous, "are anonymous: a browser that has their session opens the account, and nothing else does");
+        say(
+            self.only_phone,
+            "have only a phone number, which opens nothing here: the account is theirs as long as they stay signed in",
+        );
         say(self.phone_left, "come without their phone number, which is not one of 6 to 15 digits");
         say(self.user_metadata_left, "come without their user_metadata, which is over 256 KiB");
         say(
@@ -318,30 +339,83 @@ impl AuthReport {
         told
     }
 
-    /// Whether browsers find the sessions that they have, and what the app has to do for it: the check `sessions`.
-    pub fn found_again(&self) -> (&'static str, String) {
+    /// Who stays signed in, and what the app has to do for it: the check `sessions`.
+    pub fn signed_in(&self) -> (&'static str, String) {
+        let none = SessionsReport { unread: true, ..SessionsReport::default() };
+        let sessions = self.sessions.as_ref().unwrap_or(&none);
+        if sessions.unread {
+            let text = "everybody signs in again: the source's role may not read its sessions and refresh tokens, or \
+                        the source is from before it had sessions (August 2022).";
+            return ("warning", text.to_owned());
+        }
+        let mut told = Vec::new();
+        for (why, text) in [
+            ("too_many", "stay behind: only the newest 200 of an account come, and the newest 1000000 of all"),
+            (
+                "second_step",
+                "stay behind: they were opened without the second step of a user whose second step cannot come along",
+            ),
+            ("encrypted", "stay behind: the source encrypted the key of their tokens"),
+            ("other_apps", "stay behind that other apps have, to which the source signs its users in"),
+            ("older", "stay behind that nobody used since the source has sessions (August 2022)"),
+        ] {
+            if let Some(n) = sessions.left.get(why).filter(|n| **n > 0) {
+                told.push(format!("{n} {text}"));
+            }
+        }
+        if self.existing > 0 {
+            told.push(format!("none comes of the {} who have an account in the project already", self.existing));
+        }
+        let whole = told.is_empty();
+        let comes = format!("{} sessions of {} users come along", sessions.importable, sessions.users);
+        if sessions.importable == 0 {
+            told.insert(0, comes);
+            return (if whole { "passed" } else { "warning" }, format!("{}.", told.join(". ")));
+        }
+        told.insert(0, format!("{comes}, and each opens once with the refresh token that the browser has"));
+        let (found, address) = self.found_again();
+        told.push(address);
+        if self.with_second_step > self.second_step_left {
+            told.push("Whoever has a second step passes it once more".to_owned());
+        }
+        told.push(
+            "A browser that comes back within an hour still has an access token of the source: where getUser() answers \
+             403 the app calls refreshSession(). A page that stays open with the app's old code can sign its whole \
+             browser out: let open pages load again when the app moves"
+                .to_owned(),
+        );
+        told.push(
+            "What the source's dashboard sets for sessions (a time box, an end without use, one session for each \
+             user) is not known here and does not go on"
+                .to_owned(),
+        );
+        (if whole { found } else { "warning" }, format!("{}.", told.join(". ")))
+    }
+
+    /// Whether browsers find the sessions that they have, and what the app has to do for it.
+    fn found_again(&self) -> (&'static str, String) {
         let key = |label: &str| format!("auth: {{ storageKey: 'sb-{label}-auth-token' }}");
         match &self.api_host {
             Some(ApiHost { url, state, .. }) if matches!(state.as_str(), "free" | "set") => (
                 "passed",
                 format!(
-                    "the project's API host becomes {url}, so browsers look for their session under the same name as \
+                    "The project's API host becomes {url}, so browsers look for their session under the same name as \
                      before. An app that called the source under a domain of its own creates its client with {}",
                     key("<first part of that domain>")
                 ),
             ),
             Some(ApiHost { label, state, .. }) => {
                 let why = if state == "taken" {
-                    "another project of this server has the source's name"
+                    "Another project of this server has the source's name"
                 } else {
-                    "the project has accounts already, so its API host keeps its name"
+                    "The project has accounts already, so its API host keeps its name"
                 };
                 ("warning", format!("{why}: browsers find their session only when the app has {}", key(label)))
             }
             None => (
                 "warning",
                 format!(
-                    "the source does not say under which address the app called it: browsers find their session only \
+                    "The source does not say under which address the app called it: browsers find their session only \
                      when the app has {}",
                     key("<first part of that address's host>")
                 ),
@@ -419,6 +493,8 @@ pub struct CutoverReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domains: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biome_users: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consents: Option<Value>,
@@ -460,13 +536,19 @@ mod tests {
     #[test]
     fn an_app_is_told_how_browsers_find_their_session() {
         let label = "abcdefghijklmnopqrst";
+        let sessions = SessionsReport { users: 2, importable: 3, ..SessionsReport::default() };
         let said = |state: Option<&str>| {
             let host = |state: &str| ApiHost {
                 label: label.to_owned(),
                 url: format!("https://{label}.apps.example.com"),
                 state: state.to_owned(),
             };
-            AuthReport { api_host: state.map(host), ..AuthReport::default() }.found_again()
+            let sessions = Some(sessions.clone());
+            let (status, text) =
+                AuthReport { api_host: state.map(host), sessions, ..AuthReport::default() }.signed_in();
+            assert!(text.starts_with("3 sessions of 2 users come along"), "{text}");
+            assert!(text.contains("refreshSession()"), "{text}");
+            (status, text)
         };
         for comes in ["free", "set"] {
             let (status, text) = said(Some(comes));
@@ -479,6 +561,30 @@ mod tests {
         assert_ne!(said(Some("taken")).1, said(Some("in_use")).1);
         let (status, text) = said(None);
         assert!(status == "warning" && text.contains("storageKey: 'sb-<first part"), "{text}");
+    }
+
+    #[test]
+    fn sessions_that_stay_behind_are_told_with_their_reason() {
+        let host = ApiHost { label: String::new(), url: String::new(), state: "free".to_owned() };
+        let said = |sessions: SessionsReport| {
+            AuthReport { api_host: Some(host.clone()), sessions: Some(sessions), ..AuthReport::default() }.signed_in()
+        };
+        let some = SessionsReport { users: 1, importable: 1, ..SessionsReport::default() };
+        assert_eq!(said(some.clone()).0, "passed");
+        for why in ["other_apps", "too_many", "second_step", "encrypted", "older"] {
+            for comes in [&some, &SessionsReport::default()] {
+                let left = BTreeMap::from([(why.to_owned(), 41)]);
+                let (status, text) = said(SessionsReport { left, ..comes.clone() });
+                assert!(status == "warning" && text.contains(". 41 "), "{why}: {text}");
+            }
+        }
+        assert_eq!(said(SessionsReport::default()), ("passed", "0 sessions of 0 users come along.".to_owned()));
+        for (status, text) in [
+            said(SessionsReport { unread: true, ..some }),
+            AuthReport { existing: 1, ..AuthReport::default() }.signed_in(),
+        ] {
+            assert!(status == "warning" && text.starts_with("everybody signs in again"), "{text}");
+        }
     }
 
     #[test]

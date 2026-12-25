@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod job;
 pub mod report;
 pub mod restore;
+pub mod sessions;
 pub mod source;
 pub mod users;
 pub mod vercel;

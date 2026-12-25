@@ -14,10 +14,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::JobError;
 use super::report::{ApiHost, AuthReport, ProviderToSetUp};
 use super::source::{Source, SourceConn};
 use super::users::{NewUser, Reader};
+use super::{JobError, sessions};
 use crate::db::pgwire::{Statement, StatementResult};
 use crate::enduser::flow::{self, Macs};
 use crate::enduser::member::{LEDGER_TABLES, OTHER_TABLES, PERSON_TABLES, PROJECT_TABLES};
@@ -40,7 +40,11 @@ const REST_MAX: Duration = Duration::from_secs(1);
 /// Accounts that one statement takes back.
 const TAKE_BACK: u32 = 500;
 /// `made_by` and `set_by` of what an import wrote.
-const BY: &str = "import";
+pub(super) const BY: &str = "import";
+/// SQL: the import `$2` wrote the account `c` in the project `$1`, and every date of it is from before its holder `h`
+/// was made: nobody signed in to it or changed it here since.
+pub(super) const UNCHANGED: &str = "c.project_id = $1::uuid AND c.user_id > $2::uuid AND c.made_by = 'import' \
+     AND h.email IS NULL AND greatest(c.updated_at, c.last_seen_at) < uuid_extract_timestamp(h.id)";
 
 /// What the project has already of a user of the source.
 #[derive(Default, Deserialize)]
@@ -72,9 +76,9 @@ fn there_and_taken() -> String {
 }
 
 /// The project that an import writes to.
-struct Target<'a> {
-    state: &'a AppState,
-    row: &'a ImportRow,
+pub(super) struct Target<'a> {
+    pub(super) state: &'a AppState,
+    pub(super) row: &'a ImportRow,
 }
 
 /// Whether the same statement may pass when it is sent again: the database went away, or something else held a row or
@@ -87,7 +91,7 @@ fn may_pass(err: &DbError) -> bool {
 impl Target<'_> {
     /// Runs `statements` in one transaction on a connection that nobody else waits for afterwards, and again after what
     /// may pass. The answer is the last one's.
-    async fn run(&self, statements: &[Statement<'_>]) -> Result<StatementResult, JobError> {
+    pub(super) async fn run(&self, statements: &[Statement<'_>]) -> Result<StatementResult, JobError> {
         let since = Instant::now();
         let mut tries = 0;
         loop {
@@ -96,10 +100,10 @@ impl Target<'_> {
                     Ok(mut results) => return results.pop().ok_or_else(|| JobError::internal("no result")),
                     Err(err) => {
                         // Its text only: the detail beside it holds the row's values.
-                        tracing::warn!(error = %err, import = %self.row.id, "import: the Workspace DB refused users");
+                        tracing::warn!(error = %err, import = %self.row.id, "import: the Workspace DB refused a batch");
                         tries += 1;
                         if tries == TRIES || !may_pass(&err) {
-                            return Err(JobError::new("internal", "Writing users to the Workspace DB failed."));
+                            return Err(JobError::new("internal", "Writing to the Workspace DB failed."));
                         }
                     }
                 },
@@ -113,7 +117,7 @@ impl Target<'_> {
     }
 
     /// Whether the workspace has a database for its end users, and whether it can be asked now.
-    async fn database(&self) -> Result<Option<bool>, JobError> {
+    pub(super) async fn database(&self) -> Result<Option<bool>, JobError> {
         let database = repo::enduser::workspace_database(&self.state.db, self.row.workspace_id, schema::LATEST).await?;
         Ok(database.map(|(_, status, migrated)| status == "ready" && migrated))
     }
@@ -177,7 +181,7 @@ impl Target<'_> {
     }
 }
 
-fn decoded<T: DeserializeOwned>(answer: &StatementResult) -> Result<Vec<T>, JobError> {
+pub(super) fn decoded<T: DeserializeOwned>(answer: &StatementResult) -> Result<Vec<T>, JobError> {
     rows(answer).map_err(JobError::internal)
 }
 
@@ -186,13 +190,13 @@ fn by_id(answer: &StatementResult) -> Result<HashMap<Uuid, Found>, JobError> {
 }
 
 /// Leaves the database to others for as long as the work since `began` took.
-async fn rest(began: Instant) {
+pub(super) async fn rest(began: Instant) {
     tokio::time::sleep(began.elapsed().min(REST_MAX)).await;
 }
 
 /// Holds the project's imported users until the transaction ends: one run writes at a time, also while a worker that
 /// lost its lease does not know it yet.
-const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended('import_users:' || $1::text, 0))";
+pub(super) const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended('import_users:' || $1::text, 0))";
 
 /// Writes the users `$2` ([`NewUser`]) to the project `$1` with the scopes `$3`, but for those of whom it has something
 /// ([`Found`], the answer).
@@ -283,8 +287,7 @@ fn write_sql() -> String {
     )
 }
 
-/// Deletes accounts of the project `$1` that the import `$2` wrote, with their holders, where every date is from before
-/// the holder was made and nothing hangs on it that an import does not write.
+/// Deletes accounts ([`UNCHANGED`]) with their holders where nothing hangs on them that an import does not write.
 fn take_back_sql() -> String {
     let mut untouched = String::new();
     for table in [PROJECT_TABLES, PERSON_TABLES, OTHER_TABLES, LEDGER_TABLES].concat() {
@@ -296,9 +299,7 @@ fn take_back_sql() -> String {
     }
     format!(
         "WITH gone AS (SELECT h.id FROM auth.users h JOIN auth.consents c ON c.user_id = h.id \
-                        WHERE c.project_id = $1::uuid AND c.user_id > $2::uuid AND c.made_by = '{BY}' \
-                          AND h.email IS NULL \
-                          AND greatest(c.updated_at, c.last_seen_at) < uuid_extract_timestamp(h.id){untouched} \
+                        WHERE {UNCHANGED}{untouched} \
                         ORDER BY h.id LIMIT {TAKE_BACK} FOR UPDATE OF h, c) \
          DELETE FROM auth.users u USING gone WHERE u.id = gone.id"
     )
@@ -372,8 +373,8 @@ pub async fn take_back(state: &AppState, row: &ImportRow) -> Result<u64, JobErro
     target.take_back().await
 }
 
-/// Reads the source's users once, for the report before the cutover, and looks what the project has of them. Nothing is
-/// written, and no hash or secret is kept.
+/// Reads the source's users and their sessions once, for the report before the cutover, and looks what the project has
+/// of them. Nothing is written, and no hash or secret is kept.
 pub async fn survey(
     state: &AppState,
     row: &ImportRow,
@@ -385,11 +386,15 @@ pub async fn survey(
     let database = target.database().await?;
     // Without a database, or in a new project, there is nothing to find.
     let look = database == Some(true) && target.has_accounts().await?;
+    let mut sessions = sessions::Reader::open(src, &reader.columns, sessions::Limits::default()).await?;
     while let Some(users) = reader.next(src).await? {
         let found = if look && !users.is_empty() { target.look(&users).await? } else { HashMap::new() };
         reader.report.count(&users, &found);
+        sessions.survey(src, &users, &found).await?;
     }
+    sessions.survey_older(src).await?;
     let mut report = reader.report;
+    report.sessions = Some(sessions.report);
     report.not_compared = database == Some(false);
     report.providers_to_set_up = to_set_up(state, row.workspace_id, &report.logins).await?;
     report.api_host = api_host(&target, source, look).await?;

@@ -37,8 +37,10 @@ pub const PERSON_TABLES: &[&str] = &["auth_private.passwords", "auth_private.dev
 
 /// Handled by name below: the account itself, its attribute values, and its
 /// sessions (`project_id`, or for rows from before it was written, by the
-/// tokens that hang on them).
-pub const OTHER_TABLES: &[&str] = &["auth.consents", "auth.user_attributes", "auth_private.sessions"];
+/// tokens that hang on them). `moved_accounts` is about the holder that an
+/// import wrote, and goes with it.
+pub const OTHER_TABLES: &[&str] =
+    &["auth.consents", "auth.user_attributes", "auth_private.sessions", "auth_private.moved_accounts"];
 
 /// Balances and their entries: they move as entries, never rewritten, by
 /// [`move_balances`] in the same transaction.

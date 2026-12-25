@@ -239,6 +239,15 @@ pub async fn set_report(db: impl PgExecutor<'_>, id: Uuid, report: &Value) -> Re
         .map(|_| ())
 }
 
+/// Whether the cutover that this approval allowed brings the users' sessions. One from before there was a choice did
+/// not name them.
+pub async fn with_sessions(db: impl PgExecutor<'_>, approval_id: Option<Uuid>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT coalesce((SELECT (params->>'sessions')::boolean FROM approvals WHERE id = $1), false)")
+        .bind(approval_id)
+        .fetch_one(db)
+        .await
+}
+
 /// Resets the attempts of a job queued again (a new cutover).
 pub async fn requeue(db: impl PgExecutor<'_>, id: Uuid, state: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE imports SET state = $2, attempts = 0, lease_until = NULL, updated_at = now() WHERE id = $1")

@@ -282,6 +282,12 @@ pub async fn snapshot(conn: &mut SourceConn) -> Result<(), PgError> {
     conn.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL row_security = off").await
 }
 
+/// Opens a transaction in which every statement sees what is there when it begins: for what changes all the time and
+/// is wanted as it is now. As in a [`snapshot`] nothing is written, and hidden rows are an error.
+pub async fn newest(conn: &mut SourceConn) -> Result<(), PgError> {
+    conn.simple("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL row_security = off").await
+}
+
 fn startup_error(err: PgError) -> JobError {
     match err {
         PgError::Server(e) if e.code.starts_with("28") => {
