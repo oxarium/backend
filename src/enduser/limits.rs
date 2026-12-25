@@ -23,6 +23,12 @@ pub const ADDRESS_FAILURES: i64 = 20;
 pub const FAILURE_WINDOW_MIN: i64 = 15;
 /// Attempts one code allows.
 pub const CODE_ATTEMPTS: i64 = 5;
+/// Wrong codes of a second step per account (or person), over all its
+/// factors, in [`FAILURE_WINDOW_MIN`] and in a day: then right ones are
+/// refused as well. Three of a million codes are right at any moment, so
+/// the day's number is what makes guessing hopeless.
+pub const STEP_FAILURES: i64 = 5;
+pub const STEP_FAILURES_DAY: i64 = 20;
 
 /// An address as the limits count it: IPv6 per /64.
 pub fn address_key(ip: Option<IpAddr>) -> IpAddr {

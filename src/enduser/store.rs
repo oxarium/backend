@@ -2645,12 +2645,14 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     // A kept ban that is over gives nothing back any more.
     let kept_bans = purge("kept_bans", "banned_until", "<= now()");
     let factors = purge("factors", "created_at", "< now() - interval '1 day' AND verified_at IS NULL");
-    // A lockout notice's row (one email per user per day) stays its day.
+    // A lockout notice's row (one email per user per day) stays its day, and
+    // so do wrong codes of a second step.
     let attempts = purge(
         "attempts",
         "at",
         &format!(
-            "< now() - interval '{window} minutes' AND (kind <> 'lockout_notice' OR at < now() - interval '1 day')"
+            "< now() - interval '{window} minutes' \
+               AND (kind NOT IN ('lockout_notice', 'mfa_user') OR at < now() - interval '1 day')"
         ),
     );
     conn.run(&[

@@ -1,0 +1,986 @@
+//! The second step (auth.md "Phase B: the second step"): the factors of an account or a person, the codes that pass
+//! them, and how often somebody may guess.
+//!
+//! Every call that changes something is one transaction of two round trips. The first locks the owner and reads all
+//! of their second step at once ([`look`]), the decision falls here, and the second writes and commits. So of two
+//! requests with the same code one is the first, and no burst of guesses gets past the limit.
+
+use std::borrow::Cow;
+use std::net::IpAddr;
+use std::sync::LazyLock;
+
+use data_encoding::HEXLOWER;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::ended::{Ended, ended_row};
+use super::limits::{
+    self, ADDRESS_FAILURES, CODE_ATTEMPTS, FAILURE_WINDOW_MIN, STEP_FAILURES, STEP_FAILURES_DAY, USER_FAILURES,
+};
+use super::store::PERSON_STATUS;
+use super::users::{ACCOUNT_ID, consented, may_act};
+use crate::crypto::{self, Aad, Keyring};
+use crate::db::pgwire::StatementResult;
+use crate::domain::EnvironmentKind;
+use crate::error::{AppError, AppResult};
+use crate::params;
+use crate::totp::{self, SECRET_LEN};
+use crate::wsdb::{Conn, DbResult, rows, statement};
+
+/// Factors that one account or person may have, verified or not.
+pub const MAX_FACTORS: usize = 10;
+/// Characters of a factor's name, and of the issuer that an app gives.
+pub const MAX_NAME: usize = 120;
+/// Recovery codes of one set.
+pub const RECOVERY_CODES: usize = 10;
+/// Seconds for which a challenge can be answered.
+pub const CHALLENGE_S: i64 = 300;
+/// Challenges of one session at a time; the oldest goes.
+const CHALLENGES: i64 = 10;
+/// Minutes after which the next enrolment removes a factor that nobody verified.
+const ENROLMENT_MIN: i64 = 5;
+/// How old "a recent proof" may be, in seconds (auth.md "The project's settings").
+const RECENT_S: f64 = 600.0;
+/// Characters of the issuer in the address of a QR code, so that it fits with any name and any email address.
+const QR_ISSUER: usize = 60;
+
+/// SQL with its parameters, to run in one round trip with others.
+pub type Part = (Cow<'static, str>, Vec<Option<String>>);
+
+fn part(sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) -> Part {
+    (sql.into(), params)
+}
+
+/// Runs `parts` in one round trip.
+async fn run(conn: &mut Conn, parts: &[Part]) -> DbResult<Vec<StatementResult>> {
+    let statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
+    conn.run(&statements).await
+}
+
+// ------------------------------------------------------------------ whose, and who asks
+
+/// Whose second step it is. It guards the place where it was set (docs/auth-parity.md rule 9), so an account's and
+/// its person's are two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// The account `id` (the `sub` of its tokens) of `project`.
+    Account { project: Uuid, id: Uuid },
+    /// The person, by their own id.
+    Person(Uuid),
+}
+
+impl Owner {
+    /// The project, none for a person, and the id: `$1` and `$2` of the statements here.
+    fn ids(self) -> (Option<Uuid>, Uuid) {
+        match self {
+            Self::Account { project, id } => (Some(project), id),
+            Self::Person(id) => (None, id),
+        }
+    }
+
+    /// The rows that a change of the second step holds: the user first, as joining and leaving do, then the account,
+    /// which stays the same one when its user becomes another.
+    fn locks(self) -> Vec<Part> {
+        let (project, id) = self.ids();
+        match self {
+            Self::Account { .. } => vec![
+                part(USER_LOCK.as_str(), params![project, id]),
+                part(
+                    format!(
+                        "SELECT 1 FROM auth.consents c WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 FOR NO KEY UPDATE"
+                    ),
+                    params![project, id],
+                ),
+            ],
+            Self::Person(_) => {
+                vec![part("SELECT 1 FROM auth.users WHERE id = $1 FOR NO KEY UPDATE", params![id])]
+            }
+        }
+    }
+
+    /// `attempts.key` of the wrong codes, in hex: the plain ids, so that a person's new password finds the rows of
+    /// their accounts as well ([`forgive`]).
+    fn key(self, preview: bool) -> String {
+        let (project, id) = self.ids();
+        let project = project.map(|project| project.simple().to_string()).unwrap_or_default();
+        format!("{project}{}{}", id.simple(), if preview { "01" } else { "" })
+    }
+}
+
+static USER_LOCK: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM auth.users WHERE id = (SELECT c.user_id FROM auth.consents c \
+                                               WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2) FOR NO KEY UPDATE"
+    )
+});
+
+/// Who asks, and for whose second step.
+#[derive(Clone, Copy, Debug)]
+pub struct Ask {
+    pub owner: Owner,
+    /// The session that asks; none on the pages before there is one.
+    pub session: Option<Uuid>,
+    /// The preview environment whose address was called. Its code holds what its visitors send there: a code that it
+    /// tries uses up a time step and changes nothing else of production's, and its wrong ones count apart, so that it
+    /// locks nobody out.
+    pub preview: Option<Uuid>,
+    /// Where the call comes from, as the limits count it ([`limits::address_key`]).
+    pub address: IpAddr,
+    /// The challenge that a code answers, and the factor it is for.
+    pub challenge: Option<(Uuid, Uuid)>,
+}
+
+impl Ask {
+    /// The kind of environment whose tokens the call is about.
+    fn env(&self) -> &'static str {
+        let kind = if self.preview.is_some() { EnvironmentKind::Preview } else { EnvironmentKind::Production };
+        kind.as_str()
+    }
+
+    fn owner_key(&self) -> String {
+        self.owner.key(self.preview.is_some())
+    }
+
+    fn address_key(&self) -> String {
+        let label = if self.preview.is_some() { "mfa_address_preview" } else { "mfa_address" };
+        limits::failure_key(label, &limits::address_bytes(self.address))
+    }
+
+    /// `challenges.data` of a challenge for `factor`: it is good for this factor in this session at this address.
+    fn challenge_data(&self, factor: Uuid) -> Value {
+        json!({ "factor": factor, "session": self.session, "preview": self.preview })
+    }
+
+    /// The challenge that the code answers, with the data it must have.
+    fn answered(&self) -> Option<(Uuid, Value)> {
+        self.challenge.map(|(id, factor)| (id, self.challenge_data(factor)))
+    }
+}
+
+// ------------------------------------------------------------------ what there is
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Totp,
+    RecoveryCode,
+    Passkey,
+    Phone,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
+            Self::Passkey => "passkey",
+            Self::Phone => "phone",
+        }
+    }
+
+    /// Its name in the `amr` claim (GoTrue's).
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Totp => "totp",
+            Self::RecoveryCode => "mfa/recovery_code",
+            Self::Passkey => "passkey",
+            Self::Phone => "mfa/phone",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Factor {
+    pub id: Uuid,
+    pub kind: Kind,
+    /// Empty when it has none.
+    pub name: String,
+    /// Somebody proved to have it. Until then it guards nothing.
+    pub verified: bool,
+    /// Not verified for so long that the next enrolment removes it.
+    pub stale: bool,
+    key_id: Option<String>,
+    /// Hex of the sealed secret.
+    sealed: Option<String>,
+    last_step: i64,
+}
+
+/// The session that asks.
+#[derive(Debug, Deserialize)]
+pub struct Asking {
+    /// Seconds since its sign-in.
+    signed_in: f64,
+    /// The newest step that counts here, with a factor of this owner that is still there: of an account the step of a
+    /// live chain of the session's refresh tokens in this kind of environment, of a person that of the single sign-on.
+    pub step: Option<Step>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Step {
+    pub kind: Kind,
+    /// Seconds since then.
+    age: f64,
+}
+
+/// A challenge of this factor for this session, not answered yet.
+#[derive(Debug, Deserialize)]
+pub struct Challenge {
+    pub expired: bool,
+    attempts: i64,
+}
+
+impl Challenge {
+    /// Five wrong codes end it.
+    pub fn over(&self) -> bool {
+        self.attempts >= CODE_ATTEMPTS
+    }
+}
+
+/// An owner's second step as it stands while their row is locked ([`look`]).
+#[derive(Debug, Deserialize)]
+pub struct Look {
+    /// The user that the factors hang on: the person, or the holder of an account without one.
+    pub user: Uuid,
+    /// A ban, the person's or the project's, keeps them out.
+    pub banned: bool,
+    /// None when it has ended.
+    pub session: Option<Asking>,
+    /// Oldest first.
+    pub factors: Vec<Factor>,
+    /// Hashes of the recovery codes that nobody has used.
+    codes: Vec<String>,
+    /// Seconds until a code is looked at again: for the owner's wrong ones, the address's, and the wrong recovery
+    /// codes of the session. 0: now.
+    owner_wait: i64,
+    address_wait: i64,
+    codes_wait: i64,
+    pub challenge: Option<Challenge>,
+}
+
+impl Look {
+    pub fn factor(&self, id: Uuid) -> Option<&Factor> {
+        self.factors.iter().find(|factor| factor.id == id)
+    }
+
+    /// The one that the recovery codes belong to.
+    pub fn recovery(&self) -> Option<&Factor> {
+        self.factors.iter().find(|factor| factor.kind == Kind::RecoveryCode)
+    }
+
+    /// The factors that can be asked for a code, besides the recovery codes.
+    pub fn devices(&self) -> impl Iterator<Item = &Factor> {
+        self.factors.iter().filter(|factor| factor.verified && factor.kind == Kind::Totp)
+    }
+
+    /// There is a second step.
+    pub fn guarded(&self) -> bool {
+        self.factors.iter().any(|factor| factor.verified)
+    }
+
+    /// The session passed it.
+    pub fn passed(&self) -> bool {
+        self.step().is_some()
+    }
+
+    pub fn step(&self) -> Option<&Step> {
+        self.session.as_ref().and_then(|session| session.step.as_ref())
+    }
+
+    /// The session passed it within the last ten minutes.
+    pub fn passed_recently(&self) -> bool {
+        self.step().is_some_and(|step| step.age < RECENT_S)
+    }
+
+    /// The session began with a sign-in within the last ten minutes.
+    pub fn signed_in_recently(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.signed_in < RECENT_S)
+    }
+
+    /// Recovery codes that are left.
+    pub fn codes_left(&self) -> usize {
+        self.codes.len()
+    }
+
+    /// What goes when `factor` does: with the last other one the recovery codes too, which are never the only way.
+    pub fn go_with(&self, factor: Uuid) -> Vec<Uuid> {
+        let stays = |f: &&Factor| f.id != factor && f.verified && f.kind != Kind::RecoveryCode;
+        let last = !self.factors.iter().any(|f| stays(&f));
+        let codes = self.recovery().filter(|codes| last && codes.id != factor);
+        std::iter::once(factor).chain(codes.map(|codes| codes.id)).collect()
+    }
+}
+
+/// SQL: the refresh token or code `t` passed a factor of its own account that is still there. The person's step, or
+/// that of a factor which has been removed, is none here.
+pub(crate) fn passed_here(t: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM auth_private.factors pf \
+                  WHERE pf.id = {t}.step_factor AND pf.user_id = {t}.user_id AND pf.project_id = {t}.project_id \
+                    AND pf.verified_at IS NOT NULL)"
+    )
+}
+
+/// SQL: seconds until the rows of `kind` under `key` (SQL of a bytea) are fewer than each of `limits` in its window
+/// (`(number, interval)`), the longest window last; 0 when they are.
+fn wait_sql(kind: &str, key: &str, limits: &[(i64, &str)]) -> String {
+    let ends: Vec<String> = limits
+        .iter()
+        .map(|(number, window)| format!("max(a.at) FILTER (WHERE a.n = {number}) + interval '{window}'"))
+        .collect();
+    let (most, longest) = limits.last().copied().unwrap_or((1, "0 seconds"));
+    format!(
+        "(SELECT greatest(0, ceil(extract(epoch FROM greatest({ends}) - now())))::bigint \
+            FROM (SELECT at, row_number() OVER (ORDER BY at DESC) AS n FROM auth_private.attempts \
+                   WHERE kind = '{kind}' AND key = {key} AND at > now() - interval '{longest}' \
+                   ORDER BY at DESC LIMIT {most}) a)",
+        ends = ends.join(", "),
+    )
+}
+
+/// SQL of the wait for the wrong codes under the owner's key `key`.
+fn owner_wait_sql(key: &str) -> String {
+    let minutes = format!("{FAILURE_WINDOW_MIN} minutes");
+    wait_sql("mfa_user", key, &[(STEP_FAILURES, minutes.as_str()), (STEP_FAILURES_DAY, "1 day")])
+}
+
+/// The query of [`look`]: `$1` project, `$2` id, `$3` session, `$4` kind of environment, `$5` and `$6` the keys of the
+/// owner's and the address's wrong codes, `$7` and `$8` a challenge and its data.
+fn look_sql(person: bool) -> String {
+    let minutes = format!("{FAILURE_WINDOW_MIN} minutes");
+    let (from, own, banned, step) = if person {
+        (
+            format!("auth.users u WHERE $1::uuid IS NULL AND u.id = $2 AND {PERSON_STATUS} <> 'deleted'"),
+            "f.user_id = u.id AND f.project_id IS NULL",
+            format!("{PERSON_STATUS} = 'banned'"),
+            // Only production's pages open single sign-ons.
+            "SELECT f.kind, s.step_at AS at FROM auth_private.factors f \
+              WHERE f.id = s.step_factor AND $4::text = 'production'",
+        )
+    } else {
+        (
+            format!(
+                "auth.consents c JOIN auth.users u ON u.id = c.user_id \
+                  WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' AND {}",
+                consented("c")
+            ),
+            "f.user_id = u.id AND f.project_id = $1",
+            format!("{PERSON_STATUS} = 'banned' OR NOT ({})", may_act(Some("$2"))),
+            "SELECT f.kind, t.step_at AS at \
+               FROM auth_private.refresh_tokens t JOIN auth_private.factors f ON f.id = t.step_factor \
+              WHERE t.session_id = s.id AND t.project_id = $1 AND t.env = $4::text \
+                AND t.rotated_at IS NULL AND t.expires_at > now()",
+        )
+    };
+    format!(
+        "SELECT jsonb_build_object( \
+           'user', u.id, 'banned', {banned}, \
+           'session', (SELECT jsonb_build_object( \
+                                'signed_in', extract(epoch FROM now() - s.auth_time), \
+                                'step', (SELECT jsonb_build_object('kind', x.kind, \
+                                                                   'age', extract(epoch FROM now() - x.at)) \
+                                           FROM ({step} AND {own} AND f.verified_at IS NOT NULL \
+                                                 ORDER BY at DESC LIMIT 1) x)) \
+                         FROM auth_private.sessions s \
+                        WHERE s.id = $3 AND s.user_id = u.id AND s.expires_at > now()), \
+           'factors', coalesce((SELECT jsonb_agg(jsonb_build_object( \
+                                         'id', f.id, 'kind', f.kind, 'name', f.name, \
+                                         'verified', f.verified_at IS NOT NULL, \
+                                         'stale', f.verified_at IS NULL \
+                                                  AND f.created_at < now() - interval '{ENROLMENT_MIN} minutes', \
+                                         'key_id', f.key_id, 'sealed', encode(f.sealed, 'hex'), \
+                                         'last_step', f.last_step) ORDER BY f.created_at, f.id) \
+                                  FROM auth_private.factors f WHERE {own}), '[]'), \
+           'codes', coalesce((SELECT jsonb_agg(rc.hash) \
+                                FROM auth_private.recovery_codes rc JOIN auth_private.factors f ON f.id = rc.factor_id \
+                               WHERE {own} AND rc.used_at IS NULL), '[]'), \
+           'owner_wait', {owner_wait}, 'address_wait', {address_wait}, 'codes_wait', {codes_wait}, \
+           'challenge', (SELECT jsonb_build_object('expired', ch.expires_at <= now(), 'attempts', ch.attempts) \
+                           FROM auth_private.challenges ch \
+                          WHERE ch.id = $7 AND ch.kind = 'factor' AND ch.data = $8::jsonb)) \
+           FROM {from}",
+        owner_wait = owner_wait_sql("decode($5, 'hex')"),
+        address_wait = wait_sql("mfa_address", "decode($6, 'hex')", &[(ADDRESS_FAILURES, &minutes)]),
+        codes_wait = wait_sql("mfa_recovery", "uuid_send($3)", &[(USER_FAILURES, &minutes)]),
+    )
+}
+
+static ACCOUNT_LOOK: LazyLock<String> = LazyLock::new(|| look_sql(false));
+static PERSON_LOOK: LazyLock<String> = LazyLock::new(|| look_sql(true));
+
+/// Opens a transaction, locks the owner and reads their second step, in one round trip. The caller ends the
+/// transaction ([`Writes::commit`], [`wrong`] or a rollback). None, and no transaction, when the owner is gone or has
+/// withdrawn the consent.
+pub async fn look(conn: &mut Conn, ask: &Ask) -> DbResult<Option<Look>> {
+    let mut parts = vec![part("BEGIN", Vec::new())];
+    parts.extend(ask.owner.locks());
+    let (project, id) = ask.owner.ids();
+    let (challenge, data) = ask.answered().unzip();
+    let sql = match ask.owner {
+        Owner::Account { .. } => ACCOUNT_LOOK.as_str(),
+        Owner::Person(_) => PERSON_LOOK.as_str(),
+    };
+    let keys = (ask.owner_key(), ask.address_key());
+    parts.push(part(sql, params![project, id, ask.session, ask.env(), keys.0, keys.1, challenge, data]));
+    let found = run(conn, &parts).await?.last().map(rows).transpose()?.and_then(|found| found.into_iter().next());
+    if found.is_none() {
+        conn.rollback().await?;
+    }
+    Ok(found)
+}
+
+// ------------------------------------------------------------------ codes
+
+/// A code that somebody typed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Check {
+    /// It passes: [`passed`] writes it down.
+    Right(Proof),
+    /// It does not, and is counted: [`wrong`].
+    Wrong,
+    /// It was right and somebody has used it. Refused like a wrong one but not counted: that is no guess.
+    Used,
+    /// There were too many wrong ones. No code is looked at for so many seconds.
+    Locked(i64),
+}
+
+/// A factor that was passed, and what the code uses up.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub factor: Uuid,
+    pub kind: Kind,
+    spent: Spent,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Spent {
+    /// The time step: only a later one is taken from now on.
+    Step(i64),
+    /// The hash of a recovery code.
+    Code(String),
+}
+
+impl Look {
+    /// Whether `code` passes the authenticator `factor` now.
+    pub fn check(&self, keyring: &Keyring, workspace_id: Uuid, factor: &Factor, code: &str) -> AppResult<Check> {
+        let wait = self.owner_wait.max(self.address_wait);
+        if wait > 0 {
+            return Ok(Check::Locked(wait));
+        }
+        let (Kind::Totp, Some(key_id), Some(sealed)) = (factor.kind, &factor.key_id, &factor.sealed) else {
+            return Ok(Check::Wrong);
+        };
+        let sealed = HEXLOWER.decode(sealed.as_bytes()).map_err(AppError::internal)?;
+        let secret = keyring.open(key_id, &sealed, Aad::EndUserFactor { workspace_id, factor_id: factor.id })?;
+        let secret: [u8; SECRET_LEN] =
+            secret.try_into().map_err(|_| AppError::internal("the secret of a factor has another length"))?;
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(step) = totp::verify(secret, &code, totp::now_unix())? else { return Ok(Check::Wrong) };
+        let step = i64::try_from(step).map_err(AppError::internal)?;
+        if step <= factor.last_step {
+            return Ok(Check::Used);
+        }
+        Ok(Check::Right(Proof { factor: factor.id, kind: factor.kind, spent: Spent::Step(step) }))
+    }
+
+    /// Whether `code` is one of the recovery codes that are left. The owner's wrong codes of an authenticator do not
+    /// stand in its way: whoever has the password may cause those, and nobody guesses one of these.
+    pub fn check_recovery(&self, code: &str) -> Check {
+        let wait = self.codes_wait.max(self.address_wait);
+        if wait > 0 {
+            return Check::Locked(wait);
+        }
+        self.recovery()
+            .and_then(|factor| {
+                let hash = recovery_hash(factor.id, code)?;
+                let spent = self.codes.contains(&hash).then_some(Spent::Code(hash))?;
+                Some(Check::Right(Proof { factor: factor.id, kind: factor.kind, spent }))
+            })
+            .unwrap_or(Check::Wrong)
+    }
+}
+
+/// How a recovery code is kept: SHA-256 over its factor's id and the code itself. It has 79 random bits, so nobody
+/// finds it from the hash. None when it cannot be one.
+fn recovery_hash(factor: Uuid, code: &str) -> Option<String> {
+    let code = crypto::normalize_recovery_code(code)?;
+    Some(HEXLOWER.encode(&crypto::sha256(&[factor.as_bytes(), code.as_bytes()].concat())))
+}
+
+/// Writes a wrong code down and commits: one of an authenticator for the owner and at its challenge, a recovery code
+/// for the session (before there is one the page counts them itself), both for the address. `true` when no further code
+/// of the owner is looked at from now on: somebody has their password, and they should hear of it.
+pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
+    let recovery = kind == Kind::RecoveryCode;
+    let (challenge, data) = ask.answered().unzip();
+    let (counted, key) = if recovery {
+        ("mfa_recovery", ask.session.map(|session| session.simple().to_string()))
+    } else {
+        ("mfa_user", Some(ask.owner_key()))
+    };
+    let results = run(
+        conn,
+        &[
+            part(
+                "INSERT INTO auth_private.attempts (kind, key) \
+                 SELECT v.kind, decode(v.key, 'hex') \
+                   FROM (VALUES ($1::text, $2::text), ('mfa_address', $3::text)) v (kind, key) \
+                  WHERE v.key IS NOT NULL",
+                params![counted, key, ask.address_key()],
+            ),
+            part(
+                "UPDATE auth_private.challenges SET attempts = attempts + 1 \
+                  WHERE id = $1 AND kind = 'factor' AND data = $2::jsonb",
+                params![challenge, data],
+            ),
+            part(OWNER_LOCKED.as_str(), params![ask.owner_key()]),
+            part("COMMIT", Vec::new()),
+        ],
+    )
+    .await?;
+    let locked = results.get(2).map(rows::<bool>).transpose()?.is_some_and(|rows| rows == [true]);
+    Ok(locked && !recovery)
+}
+
+static OWNER_LOCKED: LazyLock<String> =
+    LazyLock::new(|| format!("SELECT to_jsonb({} > 0)", owner_wait_sql("decode($1, 'hex')")));
+
+/// The statements of one change after a [`look`]. The caller adds its own and commits all of them in one round trip.
+#[derive(Debug, Default)]
+pub struct Writes {
+    parts: Vec<Part>,
+    /// Which of them says what sessions it ended.
+    ended: Option<usize>,
+}
+
+impl Writes {
+    /// Adds a statement and returns its place in the results of [`Self::commit`].
+    pub fn add(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) -> usize {
+        self.parts.push(part(sql, params));
+        self.parts.len() - 1
+    }
+
+    /// Runs them all, and commits. Returns their results, and the sessions that ended.
+    pub async fn commit(mut self, conn: &mut Conn) -> DbResult<(Vec<StatementResult>, Ended)> {
+        self.add("COMMIT", Vec::new());
+        let results = run(conn, &self.parts).await?;
+        let ended = self.ended.map_or(Ok(Ended::default()), |at| Ended::of(results.get(at)))?;
+        Ok((results, ended))
+    }
+
+    /// Ends what is weak ([`weak_ends_sql`]) of the account of `user` in `project`, but not the session that asks. A
+    /// refresh that has begun goes on in a token that nobody else can see before it commits: it is waited for first.
+    fn end(&mut self, weak: &'static str, user: Uuid, project: Uuid, session: Option<Uuid>) {
+        self.add(CHAINS_LOCK, params![user, project]);
+        self.ended = Some(self.add(weak, params![user, project, session]));
+    }
+}
+
+const CHAINS_LOCK: &str = "SELECT 1 FROM auth_private.refresh_tokens \
+                            WHERE user_id = $1 AND project_id = $2 AND rotated_at IS NULL ORDER BY id FOR UPDATE";
+
+/// What a right code writes. It and its challenge are used up. In production the owner's factors that are not verified
+/// go, and of an account everything in its project that did not pass a factor of this account, except the session that
+/// asks: whoever got in with the password alone is out.
+pub fn passed(ask: &Ask, look: &Look, proof: &Proof) -> Writes {
+    let mut writes = Writes::default();
+    let step = match &proof.spent {
+        Spent::Step(step) => Some(*step),
+        Spent::Code(hash) => {
+            writes.add(
+                "UPDATE auth_private.recovery_codes SET used_at = now() \
+                  WHERE factor_id = $1 AND hash = $2 AND used_at IS NULL",
+                params![proof.factor, hash],
+            );
+            None
+        }
+    };
+    if let Some((challenge, _)) = ask.challenge {
+        writes.add("DELETE FROM auth_private.challenges WHERE id = $1", params![challenge]);
+    }
+    let preview = ask.preview.is_some();
+    writes.add(
+        "UPDATE auth_private.factors \
+            SET last_step = coalesce($2::bigint, last_step), last_used_at = now(), \
+                before_proof = before_proof AND $3::boolean, \
+                updated_at = CASE WHEN verified_at IS NULL THEN now() ELSE updated_at END, \
+                verified_at = coalesce(verified_at, now()) \
+          WHERE id = $1",
+        params![proof.factor, step, preview],
+    );
+    if preview {
+        return writes;
+    }
+    let (project, _) = ask.owner.ids();
+    writes.add(
+        "DELETE FROM auth_private.factors \
+          WHERE user_id = $1 AND project_id IS NOT DISTINCT FROM $2::uuid AND verified_at IS NULL",
+        params![look.user, project],
+    );
+    if let Some(project) = project {
+        writes.end(&UNPASSED_ENDS, look.user, project, ask.session);
+    }
+    writes
+}
+
+/// Ends what hangs on the account of user `$1` in project `$2` and is `weak` (SQL over a refresh token or code): the
+/// chains, the codes that nobody has redeemed, and the sessions of the project on which nothing else hangs. The session
+/// `$3` stays. A single sign-on is the person's and only loses this project's tokens. Returns what ended
+/// ([`ended_row`]) of other sessions; the one that asks knows.
+fn weak_ends_sql(weak: fn(&str) -> String) -> String {
+    let (token, code) = (weak("t"), weak("g"));
+    format!(
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens t \
+                        WHERE t.user_id = $1 AND t.project_id = $2 AND {token} \
+                       RETURNING t.id, t.session_id, t.env), \
+              codes AS (DELETE FROM auth_private.grants g \
+                         WHERE g.expires_at > now() AND g.consumed_at IS NULL \
+                           AND g.user_id = $1 AND g.project_id = $2 AND {code}), \
+              ended AS (DELETE FROM auth_private.sessions s \
+                         WHERE s.user_id = $1 AND s.project_id = $2 AND s.id IS DISTINCT FROM $3::uuid \
+                           AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                            WHERE t.session_id = s.id AND t.id NOT IN (SELECT id FROM gone)) \
+                        RETURNING s.id) \
+         SELECT {session} FROM ended e \
+         UNION ALL \
+         SELECT DISTINCT {chain} FROM gone \
+          WHERE gone.session_id IS DISTINCT FROM $3::uuid AND gone.session_id NOT IN (SELECT id FROM ended) \
+            AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                             WHERE t.session_id = gone.session_id AND t.project_id = $2 AND t.env = gone.env \
+                               AND t.id NOT IN (SELECT id FROM gone))",
+        session = ended_row("e.id", "$2::uuid", "NULL"),
+        chain = ended_row("gone.session_id", "$2::uuid", "gone.env"),
+    )
+}
+
+/// What did not pass a factor of the account that is still there.
+static UNPASSED_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|t| format!("NOT {}", passed_here(t))));
+
+/// What never passed any step.
+static STEPLESS_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|t| format!("{t}.step_factor IS NULL")));
+
+/// Removes `factor`, and with the last one the recovery codes ([`Look::go_with`]). Whoever waits at the question for a
+/// code must not gain from that: then every session of the account that never passed a step ends, except the one that
+/// asks.
+pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
+    let mut writes = Writes::default();
+    let gone = look.go_with(factor);
+    let guarded = look.factors.iter().any(|f| f.verified && !gone.contains(&f.id));
+    writes.add("DELETE FROM auth_private.factors WHERE id = ANY($1::uuid[])", params![array(&gone)]);
+    if let (Some(project), true, false) = (ask.owner.ids().0, look.guarded(), guarded) {
+        writes.end(&STEPLESS_ENDS, look.user, project, ask.session);
+    }
+    writes
+}
+
+/// `items` as the text of a Postgres array; none of them has a character that would need quotes.
+fn array(items: &[impl ToString]) -> String {
+    format!("{{{}}}", items.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))
+}
+
+/// A new password sets the wrong codes back (auth.md "Limits"), and nothing else does: of the owner whose password it
+/// is, and with a person's those of their accounts that have none of their own.
+pub fn forgive(owner: Owner) -> Part {
+    let delete = |keys: &str| {
+        format!(
+            "DELETE FROM auth_private.attempts a USING ({keys}) k (key) \
+              WHERE a.kind = 'mfa_user' AND a.key IN (k.key, k.key || '\\x01'::bytea)"
+        )
+    };
+    match owner {
+        Owner::Account { .. } => part(delete("SELECT decode($1, 'hex')"), params![owner.key(false)]),
+        Owner::Person(id) => part(
+            delete(&format!(
+                "SELECT uuid_send($1::uuid) \
+                 UNION ALL \
+                 SELECT uuid_send(c.project_id) || uuid_send({ACCOUNT_ID}) FROM auth.consents c \
+                  WHERE c.user_id = $1 \
+                    AND NOT EXISTS (SELECT 1 FROM auth_private.project_passwords pp \
+                                     WHERE pp.project_id = c.project_id AND pp.user_id = c.user_id)"
+            )),
+            params![id],
+        ),
+    }
+}
+
+// ------------------------------------------------------------------ challenges
+
+/// What [`challenge`] found.
+#[derive(Debug, Deserialize)]
+pub struct Challenged {
+    pub banned: bool,
+    /// The session lasts.
+    pub live: bool,
+    /// The factor, when the account has it, and whether it is verified.
+    pub kind: Option<Kind>,
+    pub verified: Option<bool>,
+    /// When the new challenge ends, in seconds since 1970; none: nothing was written.
+    pub expires_at: Option<i64>,
+}
+
+/// A challenge `id` for `factor`, in one round trip: only its session answers it, and only here. Of a factor that is no
+/// authenticator there is none, nor at a preview of one that is not verified. None when the account is gone.
+pub async fn challenge(conn: &mut Conn, ask: &Ask, factor: Uuid, id: Uuid) -> DbResult<Option<Challenged>> {
+    let (project, account) = ask.owner.ids();
+    let mut parts = Vec::new();
+    if ask.preview.is_none() {
+        parts.extend(ask.owner.locks());
+    }
+    let answer = parts.len();
+    parts.push(part(
+        CHALLENGE.as_str(),
+        params![project, account, ask.session, factor, id, ask.challenge_data(factor), ask.preview.is_some()],
+    ));
+    parts.push(part(
+        format!(
+            "DELETE FROM auth_private.challenges WHERE id IN ( \
+               SELECT ch.id FROM auth_private.challenges ch JOIN auth_private.sessions s ON s.user_id = ch.user_id \
+                WHERE s.id = $1 AND ch.kind = 'factor' AND ch.data ->> 'session' = s.id::text \
+                ORDER BY ch.created_at DESC, ch.id DESC OFFSET {CHALLENGES})"
+        ),
+        params![ask.session],
+    ));
+    if ask.preview.is_none() {
+        parts.push(part(
+            "UPDATE auth_private.factors SET last_challenged_at = now() \
+              WHERE id = $1 AND EXISTS (SELECT 1 FROM auth_private.challenges WHERE id = $2)",
+            params![factor, id],
+        ));
+    }
+    let results = run(conn, &parts).await?;
+    Ok(results.get(answer).map(rows).transpose()?.and_then(|found| found.into_iter().next()))
+}
+
+/// `$1` project, `$2` account, `$3` session, `$4` factor, `$5` the challenge's id, `$6` its data, `$7` at a preview.
+static CHALLENGE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH account AS ( \
+                SELECT u.id AS user_id, {PERSON_STATUS} = 'banned' OR NOT ({act}) AS banned, \
+                       EXISTS (SELECT 1 FROM auth_private.sessions s \
+                                WHERE s.id = $3 AND s.user_id = u.id AND s.expires_at > now()) AS live \
+                  FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+                 WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' AND {consented}), \
+              factor AS ( \
+                SELECT f.id, f.kind, f.verified_at IS NOT NULL AS verified \
+                  FROM auth_private.factors f JOIN account a ON a.user_id = f.user_id \
+                 WHERE f.id = $4 AND f.project_id = $1 AND f.kind <> 'passkey'), \
+              made AS ( \
+                INSERT INTO auth_private.challenges (id, kind, project_id, user_id, data, expires_at) \
+                SELECT $5::uuid, 'factor', $1::uuid, a.user_id, $6::jsonb, now() + interval '{CHALLENGE_S} seconds' \
+                  FROM account a, factor f \
+                 WHERE a.live AND NOT a.banned AND f.kind = 'totp' AND (f.verified OR NOT $7::boolean) \
+                RETURNING floor(extract(epoch FROM expires_at))::bigint AS at) \
+         SELECT jsonb_build_object('banned', a.banned, 'live', a.live, 'kind', f.kind, 'verified', f.verified, \
+                                   'expires_at', (SELECT at FROM made)) \
+           FROM account a LEFT JOIN factor f ON true",
+        act = may_act(Some("$2")),
+        consented = consented("c"),
+    )
+});
+
+// ------------------------------------------------------------------ new factors
+
+/// An authenticator that is being added. The secret goes to whoever adds it, this once, and is stored sealed.
+pub struct Enrolment {
+    pub id: Uuid,
+    secret: [u8; SECRET_LEN],
+}
+
+impl Enrolment {
+    pub fn new() -> AppResult<Self> {
+        Ok(Self { id: Uuid::now_v7(), secret: crypto::random_array()? })
+    }
+
+    /// The secret as people type it (base32).
+    pub fn secret(&self) -> String {
+        totp::encode_secret(&self.secret)
+    }
+
+    /// The address that an authenticator app reads: `issuer` is the name it shows, `account` whose it is.
+    pub fn uri(&self, issuer: &str, account: &str) -> String {
+        totp::otpauth_uri(&issuer.chars().take(QR_ISSUER).collect::<String>(), account, &self.secret)
+    }
+
+    /// Stores it for `owner`, whose [`look`] this is, and first removes those that nobody verified in time.
+    pub fn store(
+        &self,
+        keyring: &Keyring,
+        workspace_id: Uuid,
+        owner: Owner,
+        look: &Look,
+        name: &str,
+    ) -> AppResult<Writes> {
+        let sealed = keyring.seal(&self.secret, Aad::EndUserFactor { workspace_id, factor_id: self.id })?;
+        let mut writes = Writes::default();
+        let stale: Vec<Uuid> = look.factors.iter().filter(|f| f.stale).map(|f| f.id).collect();
+        if !stale.is_empty() {
+            writes.add("DELETE FROM auth_private.factors WHERE id = ANY($1::uuid[])", params![array(&stale)]);
+        }
+        writes.add(
+            "INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, key_id, sealed) \
+             VALUES ($1, $2, $3, 'totp', $4, $5, decode($6, 'hex'))",
+            params![self.id, look.user, owner.ids().0, name, sealed.key_id, HEXLOWER.encode(&sealed.blob)],
+        );
+        Ok(writes)
+    }
+}
+
+/// A new set of recovery codes, shown this once.
+pub struct RecoveryCodes {
+    /// The factor they belong to.
+    pub factor: Uuid,
+    pub codes: Vec<String>,
+}
+
+impl RecoveryCodes {
+    /// A set for `owner`, whose [`look`] this is. The first gets the `name`; one that is there keeps its own and its
+    /// id, and its old codes end.
+    pub fn new(owner: Owner, look: &Look, name: &str) -> AppResult<(Self, Writes)> {
+        let mut writes = Writes::default();
+        let factor = match look.recovery() {
+            Some(factor) => {
+                writes.add("DELETE FROM auth_private.recovery_codes WHERE factor_id = $1", params![factor.id]);
+                writes.add("UPDATE auth_private.factors SET updated_at = now() WHERE id = $1", params![factor.id]);
+                factor.id
+            }
+            None => {
+                let id = Uuid::now_v7();
+                writes.add(
+                    "INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, verified_at) \
+                     VALUES ($1, $2, $3, 'recovery_code', $4, now())",
+                    params![id, look.user, owner.ids().0, name],
+                );
+                id
+            }
+        };
+        let codes = (0..RECOVERY_CODES).map(|_| crypto::new_recovery_code()).collect::<AppResult<Vec<_>>>()?;
+        let hashes: Vec<String> = codes.iter().filter_map(|code| recovery_hash(factor, code)).collect();
+        writes.add(
+            "INSERT INTO auth_private.recovery_codes (factor_id, hash) SELECT $1, unnest($2::text[])",
+            params![factor, array(&hashes)],
+        );
+        Ok((Self { factor, codes }, writes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::KeyMaterial;
+
+    fn factor(id: u128, kind: Kind, verified: bool) -> Factor {
+        Factor {
+            id: Uuid::from_u128(id),
+            kind,
+            name: String::new(),
+            verified,
+            stale: false,
+            key_id: None,
+            sealed: None,
+            last_step: 0,
+        }
+    }
+
+    fn look(factors: Vec<Factor>) -> Look {
+        Look {
+            user: Uuid::from_u128(1),
+            banned: false,
+            session: None,
+            factors,
+            codes: Vec::new(),
+            owner_wait: 0,
+            address_wait: 0,
+            codes_wait: 0,
+            challenge: None,
+        }
+    }
+
+    #[test]
+    fn a_factor_opens_only_as_itself_and_in_its_workspace() {
+        let keyring = Keyring::new(&KeyMaterial { id: "k1".into(), key: [7; 32] }, &[]);
+        let (Ok(added), workspace) = (Enrolment::new(), Uuid::from_u128(9)) else { panic!("random") };
+        let seal = |id| keyring.seal(&added.secret, Aad::EndUserFactor { workspace_id: workspace, factor_id: id });
+        let Ok(sealed) = seal(added.id) else { panic!("sealed") };
+        let stored = |id, last_step| Factor {
+            id,
+            key_id: Some(sealed.key_id.clone()),
+            sealed: Some(HEXLOWER.encode(&sealed.blob)),
+            last_step,
+            ..factor(0, Kind::Totp, true)
+        };
+        let now = totp::now_unix();
+        let Ok(code) = totp::generate(added.secret, now) else { panic!("code") };
+        let look = look(Vec::new());
+        let step = i64::try_from(now / 30).unwrap_or_default();
+        let check = |workspace, factor: &Factor, code: &str| look.check(&keyring, workspace, factor, code).ok();
+        let right = Check::Right(Proof { factor: added.id, kind: Kind::Totp, spent: Spent::Step(step) });
+        assert_eq!(check(workspace, &stored(added.id, step - 1), &code), Some(right));
+        let (left, end) = code.split_at(3);
+        assert!(matches!(check(workspace, &stored(added.id, 0), &format!(" {left} {end}\n")), Some(Check::Right(_))));
+        assert_eq!(check(workspace, &stored(added.id, step), &code), Some(Check::Used));
+        for no in ["", "12345", "1234567", "12345a", "٠١٢٣٤٥"] {
+            assert_eq!(check(workspace, &stored(added.id, 0), no), Some(Check::Wrong), "{no}");
+        }
+        assert_eq!(check(workspace, &stored(Uuid::from_u128(5), 0), &code), None, "another factor's row");
+        assert_eq!(check(Uuid::from_u128(8), &stored(added.id, 0), &code), None, "another workspace's");
+        let codes = Factor { kind: Kind::RecoveryCode, ..stored(added.id, 0) };
+        assert_eq!(check(workspace, &codes, &code), Some(Check::Wrong), "no authenticator");
+    }
+
+    #[test]
+    fn a_recovery_code_is_taken_as_people_type_it() {
+        let (id, code) = (Uuid::from_u128(4), "abcd-efgh-jkmn-pqrs");
+        let Some(hash) = recovery_hash(id, code) else { panic!("a code") };
+        let look = Look { codes: vec![hash], ..look(vec![factor(4, Kind::RecoveryCode, true)]) };
+        for typed in [code, "ABCD-EFGH-JKMN-PQRS", " abcd efgh jkmn pqrs ", "abcdefghjkmnpqrs"] {
+            assert!(matches!(look.check_recovery(typed), Check::Right(_)), "{typed}");
+        }
+        for typed in ["", "abcd-efgh-jkmn-pqrt", "abcd-efgh-jkmn", "123456"] {
+            assert_eq!(look.check_recovery(typed), Check::Wrong, "{typed}");
+        }
+        assert_ne!(recovery_hash(id, code), recovery_hash(Uuid::from_u128(5), code), "bound to its factor");
+        assert_eq!(Look { codes_wait: 7, ..look }.check_recovery(code), Check::Locked(7));
+    }
+
+    #[test]
+    fn the_recovery_codes_go_with_the_last_other_factor() {
+        let ids = |ids: &[u128]| ids.iter().map(|id| Uuid::from_u128(*id)).collect::<Vec<_>>();
+        let all = look(vec![
+            factor(2, Kind::Totp, true),
+            factor(3, Kind::Totp, true),
+            factor(4, Kind::RecoveryCode, true),
+            factor(5, Kind::Totp, false),
+        ]);
+        assert_eq!(all.go_with(Uuid::from_u128(2)), ids(&[2]));
+        assert_eq!(all.go_with(Uuid::from_u128(4)), ids(&[4]));
+        let one =
+            look(vec![factor(2, Kind::Totp, true), factor(4, Kind::RecoveryCode, true), factor(5, Kind::Totp, false)]);
+        assert_eq!(one.go_with(Uuid::from_u128(2)), ids(&[2, 4]), "one that is not verified guards nothing");
+        assert_eq!(one.go_with(Uuid::from_u128(4)), ids(&[4]));
+        assert!(one.guarded() && !look(vec![factor(5, Kind::Totp, false)]).guarded());
+    }
+
+    #[test]
+    fn the_wrong_codes_have_a_key_for_each_owner() {
+        let (project, id) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let keys = [
+            Owner::Account { project, id }.key(false),
+            Owner::Account { project, id }.key(true),
+            Owner::Account { project: id, id: project }.key(false),
+            Owner::Person(id).key(false),
+            Owner::Person(project).key(false),
+        ];
+        assert_eq!(keys[1], format!("{}01", keys[0]));
+        let unlike: std::collections::BTreeSet<&String> = keys.iter().collect();
+        assert_eq!(unlike.len(), keys.len());
+    }
+
+    #[test]
+    fn the_longest_names_fit_into_the_picture() {
+        let Ok(added) = Enrolment::new() else { panic!("random") };
+        let address = format!("{}@{}.example.test", "+".repeat(64), "a".repeat(176));
+        assert_eq!(address.len(), 254);
+        let uri = added.uri(&"\u{1F600}".repeat(MAX_NAME), &address);
+        assert!(crate::qr::svg(&uri, "QR code").is_some(), "{} bytes", uri.len());
+    }
+}

@@ -303,6 +303,12 @@ pub enum Aad<'a> {
         workspace_id: Uuid,
         code_hash: &'a str,
     },
+    /// The secret of an end user's authenticator app. Not bound to the user:
+    /// an account that joins or leaves its person keeps the factor.
+    EndUserFactor {
+        workspace_id: Uuid,
+        factor_id: Uuid,
+    },
     /// An import's Supabase connection (JSON), kept until the import ends.
     ImportSource {
         import_id: Uuid,
@@ -439,6 +445,12 @@ impl Aad<'_> {
                 out.extend_from_slice(workspace_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(code_hash.as_bytes());
+            }
+            Self::EndUserFactor { workspace_id, factor_id } => {
+                out.extend_from_slice(b"end-user-factor/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(factor_id.as_bytes());
             }
             Self::ImportSource { import_id } => {
                 out.extend_from_slice(b"import-source/v1/");
