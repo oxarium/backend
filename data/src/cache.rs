@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use ring::digest::{Digest, SHA256, digest};
 
 use crate::budget::{Charge, Room};
 use crate::catalog;
@@ -16,9 +17,9 @@ use crate::run::{Cancel, Failure, Request, run};
 use crate::schema::Schema;
 use crate::wire::{ServerError, data_row};
 
-/// The largest catalogue answer for one role. What is built of it stays while the project is served, and takes
-/// two to three times as much.
-pub const ANSWER_MAX: usize = 4 << 20;
+/// The largest catalogue answer for one role: that of 2,000 tables of 30 columns. What is built of it stays while
+/// the project is served, and takes two to three times as much.
+pub const ANSWER_MAX: usize = 5 << 19;
 /// The code of a project whose exposed schemas have more than that.
 pub const SCHEMA_TOO_LARGE: &str = "schema_too_large";
 
@@ -155,11 +156,17 @@ pub async fn load<D: Dial, C: Cancel>(
         _ => return Err(LoadError::Bad("the embed check")),
     }
     let exposed = text_array(&catalog::exposed(schemas));
-    let mut roles = Vec::with_capacity(3);
+    let mut roles: Vec<(Digest, Arc<Schema>)> = Vec::with_capacity(3);
     for role in ["anon", "authenticated", "service_role"] {
         let params = [Some(role.as_bytes()), Some(exposed.as_bytes())];
         let (json, _charge) = value(pool, cancel, catalog::LOAD_SQL, &[25, 1009], &params, room).await?;
-        roles.push(Arc::new(catalog::build(&json).map_err(|_| LoadError::Bad("the catalogue answer"))?));
+        // Roles that may reach the same share one schema: most projects grant all three alike.
+        let answer = digest(&SHA256, &json);
+        let schema = match roles.iter().find(|(of, _)| of.as_ref() == answer.as_ref()) {
+            Some((_, schema)) => schema.clone(),
+            None => Arc::new(catalog::build(&json).map_err(|_| LoadError::Bad("the catalogue answer"))?),
+        };
+        roles.push((answer, schema));
     }
     let (json, _) = value(pool, cancel, catalog::ROLE_TIMEOUTS_SQL, &[], &[], room).await?;
     let own: std::collections::HashMap<String, String> =
@@ -170,7 +177,7 @@ pub async fn load<D: Dial, C: Cancel>(
         authenticated: timeout("authenticated"),
         service_role: timeout("service_role"),
     };
-    let mut roles = roles.into_iter();
+    let mut roles = roles.into_iter().map(|(_, schema)| schema);
     let (Some(anon), Some(authenticated), Some(service_role)) = (roles.next(), roles.next(), roles.next()) else {
         return Err(LoadError::Bad("three roles"));
     };

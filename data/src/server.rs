@@ -20,7 +20,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Payload, SMALL};
+use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Patience, Payload, SMALL};
 use crate::cache::{self, Cache};
 use crate::conn::Dropped;
 use crate::parse::{Limits, parse_query};
@@ -44,7 +44,7 @@ pub const USER_TIMEOUT_MS: u64 = 8000;
 pub const DEADLINE_MS: u64 = 60_000;
 /// The external cancel comes this long after the statement timeout (Postgres ends it first).
 const CANCEL_AFTER: Duration = Duration::from_millis(250);
-/// How long a request waits for a connection before `503`.
+/// How long a request waits before `503`, all its waits together: for room, for its turn, for a connection.
 pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
 /// How long loading a schema cache may take.
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
@@ -400,8 +400,8 @@ impl<C: Connect> Service<C> {
         Ok(sent)
     }
 
-    /// The answer, charged to the budget (to its project's share) until it is taken; `503` when
-    /// there is no room within the queue's wait. `held`: what its rows were charged as they came.
+    /// The answer, charged to the budget (to its project's share) until it is taken. `held`: what its rows were
+    /// charged as they came. What is no row is large only in an error; `503` when there is no room for that now.
     async fn charged(
         &self,
         answer: Answer,
@@ -416,7 +416,7 @@ impl<C: Connect> Service<C> {
         held.give_back(held.bytes().saturating_sub(body.len()));
         let more = body.len() - held.bytes();
         if more > 0 {
-            match self.budget.charge(project, more, more, Instant::now() + QUEUE_WAIT).await {
+            match self.budget.charge(project, more, more, Instant::now()).await {
                 Some(rest) => held.merge(rest),
                 None => return busy().map(Charged::plain),
             }
@@ -494,9 +494,9 @@ impl<C: Connect> Service<C> {
         let db = self.db(&served.db.db_ref, served.db.pool_data);
         kept.place = Some(db.places.clone().try_acquire_owned().map_err(|_| busy())?);
         kept.project = Some(db.bytes.clone());
+        let mut room = Patience::new(&self.budget, &db.bytes, QUEUE_WAIT);
         if kept.head > 0 {
-            let charge = self.budget.charge(Some(&db.bytes), kept.head, kept.head, Instant::now() + QUEUE_WAIT).await;
-            kept.head_charge = charge.ok_or_else(busy)?;
+            kept.head_charge = room.charge(kept.head, kept.head).await.ok_or_else(busy)?;
         }
         let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
         let (schema_cache, own_timeout, default_timeout) = match role {
@@ -524,7 +524,7 @@ impl<C: Connect> Service<C> {
             }
             Some(body) => {
                 let until = Instant::now() + BODY_WITHIN;
-                match budget::read_body(&self.budget, &db.bytes, body, crate::plan::BODY_MAX, until, QUEUE_WAIT).await {
+                match budget::read_body(&mut room, body, crate::plan::BODY_MAX, until).await {
                     Ok((bytes, charge)) => {
                         kept.body_done = true;
                         (Some(bytes), charge)
@@ -570,8 +570,7 @@ impl<C: Connect> Service<C> {
         // A long statement takes milliseconds to write. A project writes one at a time, so the others' requests come
         // in between however many it sends, and none before there is room for the last.
         let turn = if crate::plan::long(uri.query().unwrap_or(""), schema_cache) {
-            let turn = tokio::time::timeout(QUEUE_WAIT, db.turn.acquire()).await;
-            Some(turn.ok().and_then(Result::ok).ok_or_else(busy)?)
+            Some(room.wait(db.turn.acquire()).await.and_then(Result::ok).ok_or_else(busy)?)
         } else {
             None
         };
@@ -597,12 +596,13 @@ impl<C: Connect> Service<C> {
         let body_held = if plan.holds_body() { body_charge.bytes() } else { 0 };
         drop(body);
         let weight = plan.weight() + texts.weight();
-        let charge = self.recharged(&db.bytes, body_charge, body_held, weight).await.ok_or_else(busy)?;
+        let charge = recharged(&mut room, body_charge, body_held, weight).await.ok_or_else(busy)?;
         drop(turn);
 
         let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
         let started = Instant::now();
-        let (queue, deadline) = (started + QUEUE_WAIT, started + Duration::from_millis(timeout_ms) + CANCEL_AFTER);
+        let left = room.left();
+        let (queue, deadline) = (started + left, started + Duration::from_millis(timeout_ms) + CANCEL_AFTER);
         let pool = if role == Role::Service { db.service.clone() } else { db.user.clone() };
         let cancel = self.connect.canceller();
         let (db_run, cache_version) = (db.clone(), cache.version.clone());
@@ -640,7 +640,7 @@ impl<C: Connect> Service<C> {
                 rows: Some(budget::Room {
                     budget: &budget,
                     project: &bytes,
-                    wait: QUEUE_WAIT,
+                    wait: left,
                     by: deadline - ROOM_BEFORE_DEADLINE,
                     max: ANSWER_MAX,
                 }),
@@ -862,24 +862,6 @@ impl<C: Connect> Service<C> {
         Ok(Planned { plan, write: true, shape: None, offset: 0, representation })
     }
 
-    /// The charge of a planned request: `body` bytes of its body's charge stay, and `weight` is added when it is
-    /// more than [`PLANNED_FREE`]; `None` when there is no room for it within the queue's wait.
-    async fn recharged(
-        &self,
-        project: &Arc<tokio::sync::Semaphore>,
-        mut held: Charge,
-        body: usize,
-        weight: usize,
-    ) -> Option<Charge> {
-        let needs = body + if weight > PLANNED_FREE { weight } else { 0 };
-        held.give_back(held.bytes().saturating_sub(needs));
-        let more = needs - held.bytes();
-        if more > 0 {
-            held.merge(self.budget.charge(Some(project), more, more, Instant::now() + QUEUE_WAIT).await?);
-        }
-        Some(held)
-    }
-
     /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
     /// answer.
     fn caller(&self, served: &Served, headers: &HeaderMap, secret_from_browser: &mut bool) -> Result<Caller, Answer> {
@@ -910,6 +892,18 @@ impl<C: Connect> Service<C> {
             },
         )
     }
+}
+
+/// The charge of a planned request: `body` bytes of its body's charge stay, and `weight` is added when it is
+/// more than [`PLANNED_FREE`]; `None` when there is no room for it in time.
+async fn recharged(room: &mut Patience<'_>, mut held: Charge, body: usize, weight: usize) -> Option<Charge> {
+    let needs = body + if weight > PLANNED_FREE { weight } else { 0 };
+    held.give_back(held.bytes().saturating_sub(needs));
+    let more = needs - held.bytes();
+    if more > 0 {
+        held.merge(room.charge(more, more).await?);
+    }
+    Some(held)
 }
 
 /// The answer to a request whose head took more than its connection's first buffer (`head`) is the last on it:

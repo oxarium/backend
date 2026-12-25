@@ -36,7 +36,7 @@ const ATTACKERS: usize = 1000;
 /// Connections of each project to the database.
 const POOL: usize = 8;
 
-/// Set for the service's process: the Postgres it uses.
+/// Set for the service's process: the Postgres it uses, and the schema that its projects expose.
 const ATTACKED: &str = "OXA_DATA_ATTACKED";
 /// Stands before what that process says to the test; the harness writes lines of its own.
 const SAYS: &str = "service: ";
@@ -59,10 +59,10 @@ struct Target {
 }
 
 impl Target {
-    fn start(pg: &str) -> Self {
+    fn start(pg: &str, schema: &str) -> Self {
         let mut process = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "a_thousand_connections_do_not_take_the_memory", "--nocapture"])
-            .env(ATTACKED, pg)
+            .env(ATTACKED, format!("{pg} {schema}"))
             .envs(allocator())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -118,9 +118,10 @@ fn next_line(says: &mut BufReader<ChildStdout>) -> String {
 }
 
 /// The service's process: serves until the test is gone, and says how much of its budget is free when asked.
-async fn attacked(pg: &str) {
+async fn attacked(what: &str) {
+    let (pg, schema) = what.split_once(' ').unwrap();
     let signer = Signer::new();
-    let service = common::service(pg, "atk", &["a", "b"], POOL, &signer);
+    let service = common::service(pg, schema, &["a", "b"], POOL, &signer);
     let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let mut objects = String::from("[");
     while objects.len() < 5700 {
@@ -440,10 +441,18 @@ const SETUP: &str = "CREATE TABLE notes (id int8 PRIMARY KEY, body text); INSERT
       RAISE EXCEPTION '%', repeat('m', 5000000) USING DETAIL = repeat('d', 5000000), HINT = repeat('h', 5000000); END$$; \
     GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA atk TO anon, authenticated, service_role";
 
+/// Two thousand tables of 30 columns, not the same ones for any two roles, so that none share a schema.
+const MANY_TABLES: &str = "DO $$BEGIN FOR t IN 1..2000 LOOP \
+      EXECUTE format('CREATE TABLE atk_many.a_table_%s (%s)', t, \
+        (SELECT string_agg(format('a_column_name_%s int', c), ', ') FROM generate_series(1, 30) c)); \
+      EXECUTE format('ALTER TABLE atk_many.a_table_%s ENABLE ROW LEVEL SECURITY', t); END LOOP; END$$; \
+    GRANT SELECT ON ALL TABLES IN SCHEMA atk_many TO anon, authenticated, service_role; \
+    REVOKE SELECT ON atk_many.a_table_1 FROM anon; REVOKE SELECT ON atk_many.a_table_2 FROM authenticated";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thousand_connections_do_not_take_the_memory() {
-    if let Ok(pg) = std::env::var(ATTACKED) {
-        return attacked(&pg).await;
+    if let Ok(what) = std::env::var(ATTACKED) {
+        return attacked(&what).await;
     }
     let Some(pg) = common::pg() else { return };
     // An attacker is an open file on each side.
@@ -462,7 +471,7 @@ async fn a_thousand_connections_do_not_take_the_memory() {
         common::run_sql(&mut admin, &open).await;
     }
 
-    let target = Target::start(&pg);
+    let target = Target::start(&pg, "atk");
     let addr = target.addr;
     // Both projects loaded before the attacks: B's first answer is not a cold one.
     assert_eq!(ask_b(addr).await.0, 200);
@@ -585,8 +594,25 @@ async fn a_thousand_connections_do_not_take_the_memory() {
     eprintln!("the largest tokens: answers {}", tally(&statuses));
     range.expect(statuses.contains(&200), format!("the largest tokens: none is answered: {}", tally(&statuses)));
 
+    // What is kept of the largest schema that is served, for each project.
+    common::schema(&mut admin, "atk_many").await;
+    common::run_sql(&mut admin, MANY_TABLES).await;
+    let target = Target::start(&pg, "atk_many");
+    eprintln!("no schema yet: VmRSS {} MiB", target.mib("VmRSS:"));
+    for who in ["a", "b"] {
+        let started = Instant::now();
+        let status = asks(target.addr, who, "GET /rest/v1/a_table_7?limit=1 HTTP/1.1\r\n".to_owned(), b"").await;
+        let took = started.elapsed();
+        let (now, peak) = (target.mib("VmRSS:"), target.mib("VmHWM:"));
+        eprintln!(
+            "project {who} with 2,000 tables of 30 columns: VmRSS {now} MiB, VmHWM {peak} MiB, loaded in {took:?}"
+        );
+        range.expect(status == 200, format!("a project with 2,000 tables: {status}"));
+        range.expect(peak < LIMIT_MIB, format!("a project with 2,000 tables: a peak of {peak} MiB"));
+    }
+
     assert!(range.found.is_empty(), "{:#?}", range.found);
     drop(range);
-    common::run_sql(&mut admin, "DROP SCHEMA atk CASCADE").await;
+    common::run_sql(&mut admin, "DROP SCHEMA atk CASCADE; DROP SCHEMA atk_many CASCADE").await;
     admin.close().await.unwrap();
 }

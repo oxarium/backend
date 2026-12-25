@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -169,6 +170,15 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert!(cache.authenticated.find("run_test", "open_t").is_none(), "no grant, no USAGE");
     assert_eq!(cache.timeouts.anon, Some(5000));
     assert_eq!(cache.timeouts.authenticated, None);
+
+    // Roles that may reach the same share one schema.
+    let alike = "GRANT USAGE ON SCHEMA run_test TO authenticated; REVOKE SELECT ON run_test.t FROM anon, service_role; \
+        GRANT SELECT ON run_test.open_t TO authenticated, service_role";
+    assert!(admin.simple(alike).await.unwrap().is_none(), "grants");
+    let room = Room { by: Instant::now() + second, ..room };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
+    assert!(cache.service_role.find("run_test", "open_t").is_some());
+    assert!(Arc::ptr_eq(&cache.anon, &cache.authenticated) && Arc::ptr_eq(&cache.anon, &cache.service_role));
 
     admin.simple("ALTER ROLE anon RESET statement_timeout").await.unwrap();
     admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
