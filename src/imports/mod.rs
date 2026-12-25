@@ -10,6 +10,7 @@
 //! replica and run again (the restore is one transaction, the other steps
 //! are idempotent).
 
+pub mod access;
 pub mod accounts;
 pub mod biome;
 pub mod catalog;
@@ -17,6 +18,7 @@ pub mod job;
 pub mod report;
 pub mod restore;
 pub mod source;
+pub mod unmet;
 pub mod users;
 pub mod vercel;
 
