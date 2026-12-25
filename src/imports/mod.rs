@@ -10,6 +10,7 @@
 //! replica and run again (the restore is one transaction, the other steps
 //! are idempotent).
 
+pub mod access;
 pub mod accounts;
 pub mod biome;
 pub mod catalog;

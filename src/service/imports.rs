@@ -14,7 +14,8 @@ use crate::compute::config::{self, ServiceConfig};
 use crate::crypto::{Aad, random_array};
 use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind};
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
-use crate::imports::report::{DomainReport, Report, VariableReport, VercelReport, clip};
+use crate::imports::access::Api;
+use crate::imports::report::{CutoverReport, DomainReport, Report, VariableReport, VercelReport, clip};
 use crate::imports::source::{Sealed, Source};
 use crate::imports::vercel::{self, Fetched, Target};
 use crate::imports::{JobError, job};
@@ -729,7 +730,8 @@ fn cutover_detail(report: &Report) -> String {
     }
     if let Some(db) = &report.database {
         let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
-        parts.push(format!("restore {} tables ({rows} rows) into production", db.tables.len()));
+        let tables = db.tables.len();
+        parts.push(format!("restore {tables} tables ({rows} rows) into production ({})", db.rls.told()));
     }
     if let Some(b) = &report.biome {
         parts.push(format!(
@@ -772,6 +774,17 @@ async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &Audi
             ErrorCode::AuthDisabled,
             "Turn on end-user sign-in for the workspace before the users can be imported.",
         ));
+    }
+    let restored = report.cutover.as_ref().is_some_and(CutoverReport::database_done);
+    if let Some(db) = report.database.as_ref().filter(|_| !restored) {
+        let api = Api::from(repo::data_api::get_or_default(&mut *conn, row.project_id).await?);
+        if !api.is_that_of(&db.rls) {
+            return Err(AppError::conflict(
+                ErrorCode::DataApiChanged,
+                "The project's Data API has changed since the preview was restored, so its report no longer says what \
+                 visitors will reach. Set it back, or import again.",
+            ));
+        }
     }
     let prod_id = repo::imports::production_environment(&mut *conn, row.project_id)
         .await?
@@ -992,13 +1005,17 @@ pub async fn job_ready(state: &AppState, row: &ImportRow, report: &Report) -> Ap
 /// Why agent mode filed no cutover approval although the verification
 /// passed, in the words of migration.md's error table.
 fn agent_mode_refused(err: &AppError) -> (&'static str, &'static str) {
-    if err.code() == ErrorCode::AuthDisabled {
-        (
+    match err.code() {
+        ErrorCode::AuthDisabled => (
             "auth_disabled",
             "No cutover was requested: turn on end-user sign-in for the workspace, then request the cutover.",
-        )
-    } else {
-        ("internal", "No cutover was requested because of an internal error; request the cutover again.")
+        ),
+        ErrorCode::DataApiChanged => (
+            "data_api_changed",
+            "No cutover was requested: the project's Data API has changed since the preview was restored. Set it back, \
+             then request the cutover, or import again.",
+        ),
+        _ => ("internal", "No cutover was requested because of an internal error; request the cutover again."),
     }
 }
 

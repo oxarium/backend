@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::JobError;
+use super::access::{Access, Questions};
 use super::source::{SILENCE_MAX, SourceConn, TABLE_MAX, query_error, snapshot};
 use crate::db::pgwire::Statement;
 
@@ -102,6 +103,8 @@ pub struct Table {
     /// `u` = unlogged.
     pub persistence: String,
     pub rls: bool,
+    /// `FORCE ROW LEVEL SECURITY`.
+    pub force: bool,
     pub partition: bool,
     pub columns: Vec<Column>,
 }
@@ -182,6 +185,10 @@ pub struct PolicyRow {
     pub name: String,
     pub permissive: bool,
     pub roles: Vec<String>,
+    /// It is for `PUBLIC`.
+    pub everybody: bool,
+    /// Those of `anon`, `authenticated` and `service_role` that have the rights of a role it names.
+    pub here: Vec<String>,
     pub command: String,
     pub using: Option<String>,
     pub with_check: Option<String>,
@@ -217,6 +224,8 @@ pub struct Catalog {
     pub triggers: Vec<Trigger>,
     pub policies: Vec<PolicyRow>,
     pub grants: Vec<Grant>,
+    /// What visitors may do in the schemas to restore.
+    pub access: Access,
     pub unsupported: Vec<Unsupported>,
 }
 
@@ -255,7 +264,7 @@ fn schema_filter() -> String {
 }
 
 /// SQL condition: the object `oid` of catalog `class` is not part of an extension.
-fn not_extension_member(class: &str, oid: &str) -> String {
+pub(super) fn not_extension_member(class: &str, oid: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM pg_depend dx WHERE dx.classid = '{class}'::regclass AND dx.objid = {oid} AND dx.deptype = 'e')"
     )
@@ -404,7 +413,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'kind', c.relkind::text, \
-               'persistence', c.relpersistence::text, 'rls', c.relrowsecurity, 'partition', c.relispartition, \
+               'persistence', c.relpersistence::text, 'rls', c.relrowsecurity, \
+               'force', c.relforcerowsecurity, 'partition', c.relispartition, \
                'columns', (SELECT coalesce(jsonb_agg(jsonb_build_object( \
                    'name', a.attname, 'type', format_type(a.atttypid, a.atttypmod), 'not_null', a.attnotnull, \
                    'default', pg_get_expr(d.adbin, d.adrelid), 'identity', a.attidentity::text, \
@@ -514,14 +524,30 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         &mut left,
         conn,
         &format!(
-            "SELECT jsonb_build_object('schema', p.schemaname, 'table', p.tablename, 'name', p.policyname, \
-               'permissive', p.permissive = 'PERMISSIVE', 'roles', to_jsonb(p.roles::text[]), 'command', p.cmd, \
-               'using', p.qual, 'with_check', p.with_check) \
-             FROM pg_policies p JOIN pg_namespace n ON n.nspname = p.schemaname \
-             WHERE {filter} ORDER BY p.schemaname, p.tablename, p.policyname LIMIT 1001"
+            "SELECT jsonb_build_object('schema', n.nspname, 'table', c.relname, 'name', p.polname, \
+               'permissive', p.polpermissive, 'everybody', 0 = ANY (p.polroles), \
+               'roles', CASE WHEN 0 = ANY (p.polroles) THEN '[\"public\"]'::jsonb ELSE \
+                   (SELECT coalesce(jsonb_agg(r.rolname ORDER BY r.rolname), '[]'::jsonb) FROM pg_roles r \
+                    WHERE r.oid = ANY (p.polroles)) END, \
+               'here', (SELECT coalesce(jsonb_agg(r.rolname ORDER BY r.rolname), '[]'::jsonb) FROM pg_roles r \
+                        WHERE r.rolname IN ('anon', 'authenticated', 'service_role') \
+                          AND EXISTS (SELECT 1 FROM unnest(p.polroles) x(oid) \
+                                      WHERE x.oid <> 0 AND pg_has_role(r.oid, x.oid, 'USAGE'))), \
+               'command', CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' \
+                                        WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
+               'using', pg_get_expr(p.polqual, p.polrelid), 'with_check', pg_get_expr(p.polwithcheck, p.polrelid)) \
+             FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE {filter} ORDER BY n.nspname, c.relname, p.polname"
         ),
     )
     .await?;
+    let access = Questions::about(&filter);
+    c.access = Access {
+        schemas: rows_of(&mut left, conn, &access.schemas).await?,
+        relations: rows_of(&mut left, conn, &access.relations).await?,
+        routines: rows_of(&mut left, conn, &access.routines).await?,
+        sequences: rows_of(&mut left, conn, &access.sequences).await?,
+    };
     c.grants = rows_of(
         &mut left,
         conn,

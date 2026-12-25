@@ -94,6 +94,7 @@ pub enum ErrorCode {
     // Imports (migration.md).
     ImportInProgress,
     ImportNotReady,
+    DataApiChanged,
     // Unified Auth (auth.md "Failure mapping").
     AuthNotReady,
     AuthDisabled,
@@ -163,6 +164,7 @@ impl ErrorCode {
             Self::DatabaseBusy => "database_busy",
             Self::ImportInProgress => "import_in_progress",
             Self::ImportNotReady => "import_not_ready",
+            Self::DataApiChanged => "data_api_changed",
             Self::DatabaseNotReady => "database_not_ready",
             Self::DataApiNotReady => "data_api_not_ready",
             Self::RotationInProgress => "rotation_in_progress",
