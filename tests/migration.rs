@@ -23,7 +23,8 @@ use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{ConnectOptions, Connection, PgConnection};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -36,8 +37,9 @@ const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 // ------------------------------------------------------------------ log capture
 
-/// The log lines written while `on` (the test's own seeding statements,
-/// which hold the source password and the bcrypt hash, are not captured).
+/// The log lines written while `on`, of all tests of the process. Their
+/// seeding statements, which hold the source password and the bcrypt hash,
+/// are in no log ([`quiet`]).
 #[derive(Clone, Default)]
 struct Logs(Arc<Mutex<Vec<u8>>>, Arc<std::sync::atomic::AtomicBool>);
 
@@ -173,6 +175,11 @@ fn pg_host_port() -> String {
     common::router::PgTarget::from_env().addr
 }
 
+/// A connection that writes no statement into the log.
+async fn quiet(url: &str) -> PgConnection {
+    url.parse::<PgConnectOptions>().unwrap().disable_statement_logging().connect().await.unwrap()
+}
+
 /// A small Supabase-shaped database, owned by a SCRAM login role.
 async fn seed_source() -> Source {
     seed_source_with("").await
@@ -182,7 +189,7 @@ async fn seed_source() -> Source {
 async fn seed_source_with(extra: &str) -> Source {
     let pg = common::router::PgTarget::from_env();
     let name = format!("oxsrc_{}", &Uuid::now_v7().simple().to_string()[20..]);
-    let mut admin = PgConnection::connect(&pg.admin_url).await.unwrap();
+    let mut admin = quiet(&pg.admin_url).await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET password_encryption = 'scram-sha-256'; CREATE ROLE {name} LOGIN PASSWORD '{SOURCE_PASSWORD}'; \
          DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; \
@@ -199,7 +206,7 @@ async fn seed_source_with(extra: &str) -> Source {
     let users = [(); 6].map(|()| Uuid::now_v7());
     // Supabase writes `$2a$`; the crate writes `$2b$` (same algorithm).
     let hash = bcrypt::hash(OLD_PASSWORD, 4).unwrap().replacen("$2b$", "$2a$", 1);
-    let mut db = PgConnection::connect(&pg.url_for(&name)).await.unwrap();
+    let mut db = quiet(&pg.url_for(&name)).await;
     let [u1, u2, u3, u4, u5, u6] = users;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         r#"

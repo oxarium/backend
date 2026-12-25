@@ -1850,9 +1850,10 @@ async fn more_metadata_than_allowed_only_shrinks() {
     assert_eq!((r.status, r.body["code"].clone()), refused, "{}", r.text);
 
     let picture = |r: &Answer| r.body["user_metadata"]["picture"].as_str().map(str::len);
-    let r = admin(json!({ "ban_duration": "24h" })).await;
-    assert!(r.body["banned_until"].is_string() && picture(&r) == Some(100_000), "{}", r.status);
-    let r = admin(json!({ "ban_duration": "none", "user_metadata": { "picture": "x".repeat(20_000) } })).await;
+    let r = admin(json!({ "app_metadata": { "role": "editor" } })).await;
+    assert_eq!((r.status, picture(&r)), (StatusCode::OK, Some(100_000)));
+    assert_eq!(r.body["app_metadata"]["role"], "editor");
+    let r = admin(json!({ "user_metadata": { "picture": "x".repeat(20_000) } })).await;
     assert_eq!((r.status, picture(&r)), (StatusCode::OK, Some(20_000)));
     let r = user(json!({ "data": { "picture": "x".repeat(18_000), "theme": "dark" } })).await;
     assert_eq!((r.status, picture(&r)), (StatusCode::OK, Some(18_000)), "still past 16 KiB");
