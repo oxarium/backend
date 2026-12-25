@@ -89,33 +89,21 @@ fn token_account(project: &str, preview: &str) -> String {
 /// (apps show "waiting for …" from it), from its row of this project.
 /// An account a key made has not signed in while `last_seen_at` is still
 /// the time it was made: no `last_sign_in_at`, as GoTrue leaves it out, so
-/// apps can list who never came. Only there is the finished object taken
-/// apart again (`-` copies all of it): everybody else's is used as it is,
-/// and `OFFSET 0` keeps the planner from writing it out twice.
-fn account_fields(project: &str, preview: &str) -> String {
-    format!(
-        "(SELECT CASE WHEN a.never_came THEN a.object - 'last_sign_in_at' ELSE a.object END \
-            FROM (SELECT {object} AS object, \
-                         c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at AS never_came \
-                    FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project} \
-                  OFFSET 0) a)",
-        object = account_object(project, preview),
-    )
-}
-
+/// apps can list who never came.
+const LAST_SIGN_IN: &str =
+    "CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at THEN NULL ELSE c.last_seen_at END";
 /// What GoTrue keeps in `user_metadata` of an account a key made: only
 /// `email_verified` (nothing for an invite not yet accepted), beside what
 /// the caller gave; people copy it into their own tables.
 const KEY_MADE_METADATA: &str = "CASE WHEN c.invited_at IS NOT NULL AND c.email_confirmed_at IS NULL THEN '{}'::jsonb \
           ELSE jsonb_build_object('email_verified', c.email_confirmed_at IS NOT NULL) END";
 
-/// The object of [`account_fields`], over the user `u` and the account `c`.
-fn account_object(project: &str, preview: &str) -> String {
+fn account_fields(project: &str, preview: &str) -> String {
     format!(
-        "jsonb_build_object('id', coalesce(c.subject, u.id), \
+        "(SELECT (jsonb_build_object('id', coalesce(c.subject, u.id), \
                    'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
                    'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
-                   'created_at', c.granted_at, 'last_sign_in_at', c.last_seen_at, 'updated_at', c.updated_at, \
+                   'created_at', c.granted_at, 'last_sign_in_at', {last_sign_in}, 'updated_at', c.updated_at, \
                    'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
                    'user_metadata', CASE WHEN c.made_by IN ('key', 'admin') THEN {key_made} \
                                          WHEN c.email IS NOT NULL AND {open} \
@@ -135,8 +123,12 @@ fn account_object(project: &str, preview: &str) -> String {
                                 FROM auth_private.challenges ch \
                                WHERE ch.user_id = c.user_id AND ch.project_id = {project} \
                                  AND ch.kind = 'email_change_new' AND ch.consumed_at IS NULL AND ch.expires_at > now() \
-                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb)",
+                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb)) \
+                 - CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at \
+                        THEN 'last_sign_in_at' ELSE '' END \
+            FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
+        last_sign_in = LAST_SIGN_IN,
         key_made = KEY_MADE_METADATA,
         open = format_args!("(c.user_id IS NULL OR {})", super::users::consented("c")),
     )
