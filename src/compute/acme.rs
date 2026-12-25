@@ -29,6 +29,9 @@ type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Sen
 const JOSE: &str = "application/jose+json";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const DETAIL_MAX: usize = 500;
+/// How often a request is sent again whose nonce the CA refused. The refusal brings a new one, which another of the
+/// CA's servers may not know yet either.
+const NONCE_RETRIES: usize = 3;
 /// How long a step may hold a hostname; a crashed replica's lease ends by itself.
 const LEASE: std::time::Duration = std::time::Duration::from_secs(300);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -171,7 +174,7 @@ impl AcmeIssuer {
         self.nonce.lock().map_err(|_| "lock")?.take().ok_or_else(|| "the CA gave no nonce".to_owned())
     }
 
-    /// A signed POST (`payload: None` is a POST-as-GET), with one retry on `badNonce`.
+    /// A signed POST (`payload: None` is a POST-as-GET), sent again on `badNonce` ([`NONCE_RETRIES`]).
     async fn post(
         &self,
         state: &AppState,
@@ -180,7 +183,7 @@ impl AcmeIssuer {
         payload: Option<&Value>,
         signer: &Signer<'_>,
     ) -> Result<Response, Stop> {
-        for attempt in 0..2 {
+        for _ in 0..=NONCE_RETRIES {
             let nonce = self.fresh_nonce(state, dir).await?;
             let body = jws(signer, &nonce, url, payload)?;
             let answer = self.send(state, Request::post(url, JOSE, body)).await?;
@@ -188,7 +191,7 @@ impl AcmeIssuer {
                 return Ok(answer);
             }
             let (kind, detail) = problem(&answer);
-            if kind.ends_with(":badNonce") && attempt == 0 {
+            if kind.ends_with(":badNonce") {
                 continue;
             }
             if kind.ends_with(":rateLimited") && limits_one_name(&detail) {

@@ -6,6 +6,12 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
 use common::TestApp;
 use oxarium_backend::compute::acme::AcmeIssuer;
 use oxarium_backend::compute::domains::{Issued, Issuer};
@@ -87,6 +93,67 @@ async fn status_at_ca(app: &TestApp, management: &str, ca_file: &str, chain_pem:
     let answer = outbound::fetch(&app.state, request).await.unwrap();
     let body = answer.json().unwrap_or_default();
     body["Status"].as_str().unwrap_or_else(|| panic!("{} {:?}", answer.status, answer.body)).to_owned()
+}
+
+/// A stand-in for a CA whose servers do not know each other's nonces at once: it refuses the first
+/// `refusals` signed requests, each with a new nonce, then makes the account, and takes no order. Its
+/// directory, and the nonce of every request for an account.
+async fn forgetful_ca(refusals: usize) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let directory = serde_json::json!({
+        "newNonce": format!("{base}/nonce"), "newAccount": format!("{base}/account"),
+        "newOrder": format!("{base}/order"), "revokeCert": format!("{base}/revoke"),
+    });
+    let account = {
+        let (asked, base) = (asked.clone(), base.clone());
+        move |body: String| async move {
+            let jws: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let protected =
+                data_encoding::BASE64URL_NOPAD.decode(jws["protected"].as_str().unwrap().as_bytes()).unwrap();
+            let protected: serde_json::Value = serde_json::from_slice(&protected).unwrap();
+            let mut asked = asked.lock().unwrap();
+            asked.push(protected["nonce"].as_str().unwrap().to_owned());
+            let nonce = [("replay-nonce", format!("nonce-{}", asked.len()))];
+            if asked.len() <= refusals {
+                let refusal = serde_json::json!({ "type": "urn:ietf:params:acme:error:badNonce", "detail": "unknown" });
+                return (StatusCode::BAD_REQUEST, nonce, Json(refusal)).into_response();
+            }
+            (StatusCode::CREATED, nonce, [("location", format!("{base}/account/1"))]).into_response()
+        }
+    };
+    let no_order = serde_json::json!({ "type": "urn:ietf:params:acme:error:malformed", "detail": "no orders here" });
+    let router = axum::Router::new()
+        .route("/directory", get(move || async move { Json(directory) }))
+        .route("/nonce", get(|| async { ([("replay-nonce", "nonce-0")], "") }))
+        .route("/account", post(account))
+        .route("/order", post(move || async move { (StatusCode::BAD_REQUEST, Json(no_order)) }));
+    tokio::spawn(async move { axum::serve(listener, router).await.ok() });
+    (format!("{base}/directory"), asked)
+}
+
+/// A CA answers from several servers, and one of them may not know the nonce that another has given: the
+/// request is sent again with the nonce of the refusal, three times, and only then the step waits for its next turn.
+#[tokio::test]
+async fn a_refused_nonce_is_followed_by_the_new_one() {
+    for (refusals, asked_for) in [(0, 1), (3, 4), (4, 4)] {
+        let (directory, asked) = forgetful_ca(refusals).await;
+        let (url, allow) = (directory.clone(), authority(&directory));
+        let app = TestApp::spawn_with(move |env| {
+            env.insert("ACME_DIRECTORY_URL".to_owned(), url);
+            env.insert("OUTBOUND_ALLOW_HOSTS".to_owned(), allow);
+        })
+        .await;
+        let issuer = AcmeIssuer::from_config(&app.state.config.compute).unwrap().expect("ACME_DIRECTORY_URL is set");
+        let issued = issuer.issue(&app.state, "shop.example.com").await;
+        let nonces: Vec<String> = (0..asked_for).map(|n| format!("nonce-{n}")).collect();
+        assert_eq!(*asked.lock().unwrap(), nonces, "{refusals} refusals");
+        // With an account the CA is asked for an order, which this one refuses for good.
+        let made = matches!(&issued, Issued::Failed("acme_failed", detail) if detail.contains("no orders here"));
+        assert_eq!(made, refusals < asked_for, "{refusals} refusals: {}", describe(&issued));
+        assert!(made || matches!(issued, Issued::Later), "{refusals} refusals: {}", describe(&issued));
+    }
 }
 
 /// The console of a server without a domain: a certificate for its address, of six days, as
