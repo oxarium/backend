@@ -1185,7 +1185,6 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     use oxarium_backend::crypto::Aad;
     use oxarium_backend::domain::EnvironmentKind;
     use oxarium_backend::{enduser, repo};
-    const ISSUER: &str = "OXARIUM_AUTH_ISSUER";
     let mut c = Cluster::start_with(at_an_address).await;
     let by_address = c.app.state.config.clone();
     let by_domain = at_domain(&by_address, "example.com");
@@ -1200,10 +1199,20 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
         .fetch_one(&c.app.owner_db)
         .await
         .unwrap();
-    let issuer = |config: &Config| enduser::issuer(config, &slug).unwrap();
-    let variable = Aad::Variable { environment_id: prod, key: ISSUER };
-    let sealed = c.app.state.keyring.seal(issuer(&by_address).as_bytes(), variable).unwrap();
-    repo::variables::upsert_managed(&c.app.owner_db, prod, ISSUER, &sealed).await.unwrap();
+    let preview = c.app.create_environment(&owner, project, "pr-7").await;
+    let addresses = |domain: &str, below: &str| {
+        [
+            ("OXARIUM_API_URL", format!("https://{project_ref}.apps.{domain}{below}")),
+            ("OXARIUM_AUTH_ISSUER", format!("https://{slug}.auth.{domain}")),
+            ("OXARIUM_SIGN_IN_URL", format!("https://{slug}.auth.{domain}")),
+        ]
+    };
+    for (environment_id, below) in [(prod, ""), (preview, "/preview/pr-7")] {
+        for (key, value) in addresses("203-0-113-5.nip.io", below) {
+            let sealed = c.app.state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key }).unwrap();
+            repo::variables::upsert_managed(&c.app.owner_db, environment_id, key, &sealed).await.unwrap();
+        }
+    }
     let web_was = format!("web-{project_ref}.apps.203-0-113-5.nip.io");
     let web_now = format!("web-{project_ref}.apps.example.com");
     let elsewhere = "http://localhost:3000/auth/callback";
@@ -1256,8 +1265,11 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     );
     assert_eq!(
         (&told[0]["variables"], &told[0]["addresses"], &told[0]["environments"]),
-        (&json!(1), &json!(2), &json!(1))
+        (&json!(2), &json!(2), &json!(1))
     );
+    for (key, value) in addresses("example.com", "/preview/pr-7") {
+        assert_eq!(variable(&c.app, preview, key).await, value, "{key}");
+    }
     assert_eq!(c.runtime(prod, "web").await["image"], image("console.example.com"));
     let hook: String =
         sqlx::query_scalar("SELECT url FROM webhook_endpoints").fetch_one(&c.app.owner_db).await.unwrap();
@@ -1310,7 +1322,9 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     let spec = &after[0]["spec"];
     assert_eq!(spec["image"], image("console.example.com"));
     assert_eq!(spec["env"]["OXARIUM_URL"], format!("https://{web_now}"));
-    assert_eq!(spec["secret_env"][ISSUER], issuer(&by_domain));
+    for (key, value) in addresses("example.com", "") {
+        assert_eq!(spec["secret_env"][key], value);
+    }
     // The server's names lead to the server, also those an app may have written down.
     for name in [web_now.as_str(), &web_was, "console.example.com"] {
         assert_eq!(spec["hosts"][name], "192.0.2.10", "{name}: {spec}");
@@ -1325,6 +1339,92 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     assert_eq!(c.runtime(prod, "web").await["image"], image("203.0.113.5"));
     let told: Vec<Value> = sqlx::query_scalar(changes).fetch_all(&c.app.owner_db).await.unwrap();
     assert_eq!(told.len(), 2);
+}
+
+/// The addresses that a new release tells apps of (auth.md "The project's API host") reach the
+/// environments of the release before, and nobody notices: no app is shown as behind or starts
+/// again on their account, a release in progress neither. The next deployment has them.
+#[tokio::test]
+async fn an_environment_gets_its_new_addresses_unnoticed() {
+    use oxarium_backend::service::enduser_auth::add_new_addresses;
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("POSTGRES_IMAGE", "registry.example/postgres:18"),
+            ("ROUTER_IMAGE", "registry.example/oxarium-router:0.4.0"),
+            ("BACKUP_S3_ENDPOINT", "http://127.0.0.1:9"),
+            ("BACKUP_S3_BUCKET", "backups"),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key"),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789"),
+            ("AUTH_DOMAIN", "auth.example.test"),
+            ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none"),
+            ("MAIL_FROM", "Oxarium <login@example.test>"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let sign_in = format!("/v1/workspaces/{}/auth", c.owner.workspace_id);
+    app.put(&sign_in, owner, json!({ "enabled": true, "slug": "kopi" })).await.assert(StatusCode::OK, "");
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let project_ref = c.project_ref(project).await;
+    let preview = app.create_environment(owner, project, "pr-7").await;
+
+    // As the release before left them. Somebody had written one of the names by hand.
+    let new = ["OXARIUM_API_URL", "OXARIUM_PUBLISHABLE_KEY", "OXARIUM_SIGN_IN_URL"];
+    sqlx::query("DELETE FROM variables WHERE key = ANY($1)").bind(new).execute(&app.owner_db).await.unwrap();
+    let by_hand = "https://by-hand.example";
+    app.put(&format!("/v1/environments/{preview}/variables/{}", new[2]), owner, json!({ "value": by_hand }))
+        .await
+        .assert(StatusCode::OK, "");
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    // The next release is in progress and has taken its variables.
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let second = r.id_at("/id");
+    c.settle().await;
+    let taken: Option<i64> = sqlx::query_scalar("SELECT variables_version FROM deployments WHERE id = $1")
+        .bind(second)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(taken.is_some(), "it read its variables");
+
+    let counts = async || -> Vec<(Uuid, i64)> {
+        sqlx::query_as("SELECT environment_id, variables FROM environment_versions ORDER BY environment_id")
+            .fetch_all(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    let before = counts().await;
+    // Every start does it, and every replica.
+    for _ in 0..2 {
+        add_new_addresses(&app.state).await.unwrap();
+        assert_eq!(counts().await, before, "what is measured by the count is as it was");
+    }
+    let api = format!("https://{project_ref}.{APPS_DOMAIN}");
+    let preview_api = format!("{api}/preview/pr-7");
+    for (environment_id, values) in [
+        (prod, [api.as_str(), project_ref.as_str(), "https://kopi.auth.example.test"]),
+        (preview, [preview_api.as_str(), project_ref.as_str(), by_hand]),
+    ] {
+        for (key, value) in new.into_iter().zip(values) {
+            assert_eq!(variable(app, environment_id, key).await, value, "{key}");
+        }
+    }
+    let theirs: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM variables WHERE NOT managed").fetch_all(&app.owner_db).await.unwrap();
+    assert_eq!(theirs, [new[2]], "what somebody wrote stays theirs");
+
+    // The release goes on with what it took, and none follows it.
+    assert_eq!(c.finish(second).await["status"], "ready");
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], false);
+    assert_eq!(deployments(app).await, 2);
+
+    c.released(prod, json!({ "web": image("web", 3) }), None).await;
+    let desired = c.desired(&c.node).await;
+    let next = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 3)).unwrap();
+    assert_eq!(next["spec"]["secret_env"][new[0]], api);
 }
 
 /// Of the names a server had, the last two sets lead to it, each for 90 days.
@@ -2574,14 +2674,19 @@ async fn with_database() -> (Cluster, common::s3::FakeS3, Uuid, Uuid) {
 
 /// The environment's `DATABASE_URL` as stored now.
 async fn database_url(app: &TestApp, environment_id: Uuid) -> String {
-    let (key_id, blob): (String, Vec<u8>) = sqlx::query_as(
-        "SELECT value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND key = 'DATABASE_URL'",
-    )
-    .bind(environment_id)
-    .fetch_one(&app.owner_db)
-    .await
-    .unwrap();
-    let aad = oxarium_backend::crypto::Aad::Variable { environment_id, key: "DATABASE_URL" };
+    variable(app, environment_id, "DATABASE_URL").await
+}
+
+/// The value of an environment's variable as stored now.
+async fn variable(app: &TestApp, environment_id: Uuid, key: &str) -> String {
+    let (key_id, blob): (String, Vec<u8>) =
+        sqlx::query_as("SELECT value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND key = $2")
+            .bind(environment_id)
+            .bind(key)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    let aad = oxarium_backend::crypto::Aad::Variable { environment_id, key };
     String::from_utf8(app.state.keyring.open(&key_id, &blob, aad).unwrap()).unwrap()
 }
 
@@ -2670,6 +2775,28 @@ async fn a_rotation_during_a_failing_deployment_restarts_the_old_release() {
         assert_eq!((&deployment, &url), (&restart["id"], &json!(now)));
     }
     assert_eq!(c.runtime(prod, "web").await["image"], image("web", 1));
+}
+
+/// A deployment fails while the environment has a managed variable that the release that serves
+/// never took: that one goes on. It would come up again for nothing, because an app takes a new
+/// variable with its next deployment.
+#[tokio::test]
+async fn a_new_managed_variable_starts_no_release_again() {
+    let (c, _s3, prod, _) = with_database().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let aad = oxarium_backend::crypto::Aad::Variable { environment_id: prod, key: "OXARIUM_NEW" };
+    let sealed = app.state.keyring.seal(b"value", aad).unwrap();
+    oxarium_backend::repo::variables::upsert_managed(&app.owner_db, prod, "OXARIUM_NEW", &sealed).await.unwrap();
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let new = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 2)).expect("new web");
+    c.fail_instance(&new["id"], "container exited with code 1");
+    assert_eq!(c.finish(r.id_at("/id")).await["status"], "failed");
+    assert_eq!(deployments(app).await, 2, "nothing starts again");
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((&web["image"], &web["config_stale"]), (&json!(image("web", 1)), &json!(true)));
 }
 
 // ---------------------------------------------------------------------------

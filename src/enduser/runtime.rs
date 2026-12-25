@@ -1,26 +1,29 @@
 //! The auth runtime (auth.md "The auth runtime", `[D 1]`): a second HTTP
 //! listener of this binary (`AUTH_BIND_ADDR`), plain HTTP behind the HTTP
-//! router, which terminates TLS for the sign-in hosts. The workspace is
-//! chosen by `Host` = `<slug>.<AUTH_DOMAIN>`; any other host is `404`.
+//! router, which terminates TLS. `Host` decides what is served; any other
+//! host is `404`:
 //!
-//! Serves discovery and the public keys, the OIDC endpoints
-//! ([`super::authorize`], [`super::token`]), the hosted pages
-//! ([`super::signin`], [`super::account`]) and their stylesheet, billing's
-//! server API and pages, and the analytics event endpoint.
+//! - `<slug>.<AUTH_DOMAIN>`, a workspace's sign-in host: the hosted pages
+//!   ([`super::signin`], [`super::account`], [`super::authorize`]) and their
+//!   stylesheet, billing's pages; and until 0.1.0 what the next one has.
+//! - `<label>.<APPS_DOMAIN>`, a project's API host: what is called and never
+//!   looked at. GoTrue's calls ([`super::gotrue`]), the hosted sign-in's
+//!   tokens and discovery ([`super::token`]), the server API of auth, billing
+//!   and analytics, the public keys.
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use http::header::{CACHE_CONTROL, HOST};
 use http::{HeaderValue, StatusCode};
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::enduser::{
-    ApiHost, Tenant, api_label_of_host, api_preview, api_project, api_url, key_set, slug_of_host, tenant,
+    ApiHost, Tenant, api_label_of_host, api_preview, api_project, browser_key, key_set, slug_of_host, tenant,
 };
 use uuid::Uuid;
 
@@ -45,8 +48,16 @@ pub fn router(state: AppState) -> Router {
         .route("/userinfo", get(token::userinfo).post(token::userinfo))
         .route("/revoke", post(token::revoke))
         .layer(axum::middleware::from_fn(open_cors));
+    // The same with the project's issuer, on its API host (auth.md "The
+    // hosted sign-in with the project's issuer"); its keys are GoTrue's route.
+    let hosted = Router::new()
+        .route("/auth/v1/.well-known/openid-configuration", get(token::discovery))
+        .route("/auth/v1/oauth/token", post(token::token))
+        .route("/auth/v1/oauth/userinfo", get(token::userinfo).post(token::userinfo))
+        .route("/auth/v1/oauth/revoke", post(token::revoke));
     let pages = Router::new()
         .route("/authorize", get(authorize::authorize))
+        .route("/oauth/authorize", get(authorize::project_authorize))
         .route("/consent", get(authorize::consent_page).post(authorize::consent_post))
         .route("/logout", get(authorize::logout).post(authorize::logout_post))
         .route("/signin", get(signin::signin_page))
@@ -80,8 +91,10 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/accent/{file}", get(accent));
     let inner: Router = Router::new()
         .merge(api)
+        .merge(hosted)
         .merge(pages)
         .layer(form_limit)
+        .route(WEBHOOK_KEYS, get(own_webhook_keys))
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
         .route("/.well-known/oxarium-webhook-keys/{client_id}/preview", get(preview_webhook_keys))
         // GoTrue's calls of supabase-js, under `/auth/v1`.
@@ -117,12 +130,10 @@ pub fn router(state: AppState) -> Router {
 /// project's backend, with the environment's secret key. `202`, no body.
 async fn track_event(
     State(state): State<AppState>,
-    axum::Extension(tenant): axum::Extension<Arc<Tenant>>,
-    headers: http::HeaderMap,
+    crate::enduser::api::ServerKey(key): crate::enduser::api::ServerKey,
     crate::http::extract::JsonBytes(body): crate::http::extract::JsonBytes,
 ) -> Result<StatusCode, AppError> {
-    let key = crate::http::extract::bearer(&headers).and_then(Result::ok);
-    crate::analytics::track::track(&state, tenant.workspace_id, key, &body).await?;
+    crate::analytics::track::track(&state, key.environment_id, &body).await?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -133,8 +144,9 @@ async fn track_event(
 async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
         return match found {
-            ApiLookup::Found(api) => api_host(*api, req, next).await,
-            ApiLookup::DataApiOff => data_api_off(&req),
+            ApiLookup::Found(api) => on_api_host(&state, *api, req, next).await,
+            ApiLookup::Preflight => StatusCode::NO_CONTENT.into_response(),
+            ApiLookup::DataApiOff => data_api_off(),
             ApiLookup::Unknown => AppError::not_found().into_response(),
             ApiLookup::Failed(what) => AppError::internal(what).into_response(),
         };
@@ -146,8 +158,8 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     let Some(slug) = slug_of_host(&state.config, host) else {
         return AppError::not_found().into_response();
     };
-    // GoTrue's calls are served on the project's API host only.
-    if is_gotrue(req.uri().path()) {
+    let path = req.uri().path();
+    if below_auth(path) || path == WEBHOOK_KEYS {
         return AppError::not_found().into_response();
     }
     match tenant(&state, &slug).await {
@@ -169,67 +181,61 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     }
 }
 
-fn is_gotrue(path: &str) -> bool {
+/// The public keys of the webhooks of an API host's environment.
+const WEBHOOK_KEYS: &str = "/.well-known/oxarium-webhook-keys";
+
+/// Whether a path is one of the calls below `/auth/v1`, which exist on a
+/// project's API host only.
+fn below_auth(path: &str) -> bool {
     path == "/auth/v1" || path.starts_with("/auth/v1/")
 }
 
-/// The Data API's paths, production's and a preview's (docs/data-api.md): `oxa-data` serves them
-/// while a project has it on. The HTTP router sends one here only while it is off, or for an
-/// environment without a database (compute/routes.rs `data_api_paths`).
+/// Whether a path is one of the server API's (auth, billing, analytics).
+fn below_server_api(path: &str) -> bool {
+    path.starts_with("/v1/")
+}
+
+/// Whether a path is one of GoTrue's admin calls
+/// ([`crate::enduser::gotrue::admin`]). They are for an app's server: a page
+/// is told nothing of them.
+fn for_servers_only(path: &str) -> bool {
+    path == "/auth/v1/invite" || path == "/auth/v1/admin" || path.starts_with("/auth/v1/admin/")
+}
+
+/// An API host's path in two: the preview it names, and the path at that
+/// preview, or at production.
+fn split_preview(path: &str) -> (Option<&str>, &str) {
+    match path.strip_prefix("/preview/") {
+        Some(after) => {
+            let (name, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
+            (Some(name), rest)
+        }
+        None => (None, path),
+    }
+}
+
+/// The Data API's paths, production's and a preview's (docs/data-api.md):
+/// `oxa-data` serves them while a project has it on. The HTTP router sends
+/// one here only while it is off, or for an environment without a database
+/// (compute/routes.rs `data_api_paths`).
 fn is_data_api(path: &str) -> bool {
-    let rest = match path.strip_prefix("/preview/") {
-        Some(after) => after.find('/').map_or("", |slash| &after[slash..]),
-        None => path,
-    };
+    let rest = split_preview(path).1;
     rest == "/rest/v1" || rest.starts_with("/rest/v1/")
 }
 
-/// The `404` of [`is_data_api`]'s paths: PostgREST's shape, and like every answer of the Data API a
-/// page of any origin may read it, so an app shows what is wrong and not a network error. It is the
-/// same for every project, preview and key, there or not: nothing is looked up. The headers are
-/// `oxa-data`'s (data/src/server.rs); a secret key never gets them (docs/data-api.md section 1).
-fn data_api_off(req: &Request) -> Response {
-    use http::header::{
-        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-        ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION,
-    };
-    let preflight = req.method() == http::Method::OPTIONS && req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD);
-    let mut response = if preflight {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        let body = serde_json::json!({
-            "code": "PGRST125",
-            "message": "There is no Data API at this address",
-            "details": "It is switched off for this project, or this environment has no database.",
-            "hint": "An admin of the workspace switches it on in the project's settings.",
-        });
-        let mut response = (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
-        response.extensions_mut().insert(crate::http::middleware::ProtocolError);
-        response
-    };
-    let secret = [req.headers().get("apikey"), req.headers().get(AUTHORIZATION)].into_iter().flatten().any(|value| {
-        value.to_str().is_ok_and(|v| v.split_whitespace().any(|w| w.starts_with(crate::crypto::SECRET_KEY_PREFIX)))
+/// The `404` of [`is_data_api`]'s paths, in PostgREST's shape, so an app
+/// shows what is wrong. It is the same for every project, preview and key,
+/// there or not: nothing is looked up. [`api_route`] lets a page read it,
+/// like every answer of an API host.
+fn data_api_off() -> Response {
+    let body = serde_json::json!({
+        "code": "PGRST125",
+        "message": "There is no Data API at this address",
+        "details": "It is switched off for this project, or this environment has no database.",
+        "hint": "An admin of the workspace switches it on in the project's settings.",
     });
-    if secret {
-        return response;
-    }
-    let headers = response.headers_mut();
-    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    headers.insert(
-        ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("content-range, content-profile, preference-applied, location, retry-after"),
-    );
-    if preflight {
-        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, HEAD, POST, PATCH, PUT, DELETE"));
-        headers.insert(
-            ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static(
-                "authorization, apikey, content-type, prefer, range, range-unit, accept-profile, content-profile, \
-                 x-client-info, *",
-            ),
-        );
-        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
-    }
+    let mut response = (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
+    response.extensions_mut().insert(crate::http::middleware::ProtocolError);
     response
 }
 
@@ -238,7 +244,10 @@ fn data_api_off(req: &Request) -> Response {
 #[derive(Clone)]
 enum ApiLookup {
     Found(Box<ApiHost>),
-    /// A path of the Data API while nothing serves it: its own `404` ([`data_api_off`]).
+    /// A page asks whether it may call: always, so nothing is looked up.
+    Preflight,
+    /// A path of the Data API while nothing serves it: its own `404`
+    /// ([`data_api_off`]).
     DataApiOff,
     /// No such project, environment or path: `404`.
     Unknown,
@@ -250,35 +259,71 @@ enum ApiLookup {
 /// host") the label decides the project and `/preview/<name>` the
 /// environment; nothing else does, not `X-Forwarded-Host`, not the
 /// authority of an absolute URL in the request line. The router then sees
-/// the path below the preview's. Only GoTrue's calls are served; everything
-/// else is `404`, the Data API's paths with an answer of their own.
+/// the path below the preview's.
+///
+/// Any page may call an API host. That is said here, around everything that
+/// answers, so that a page can read a refusal and a failure too, whichever
+/// layer they come from.
 async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    if host.len() <= 255
-        && state.config.auth_enabled()
-        && let Some(label) = api_label_of_host(&state.config, host)
-    {
-        // Owned: a request's body is not `Sync`, so no reference to it may
-        // be held across the lookup.
-        let (path, query) = (req.uri().path().to_owned(), req.uri().query().map(str::to_owned));
-        let found = if is_data_api(&path) {
-            ApiLookup::DataApiOff
-        } else {
-            match api_lookup(&state, &label, &path, query.as_deref()).await {
-                Ok(Some((api, uri))) => {
-                    *req.uri_mut() = uri;
-                    ApiLookup::Found(Box::new(api))
-                }
-                Ok(None) => ApiLookup::Unknown,
-                Err(err) => {
-                    tracing::warn!(error = %err, "API host lookup failed");
-                    ApiLookup::Failed("API host lookup failed")
-                }
-            }
-        };
-        req.extensions_mut().insert(found);
+    if host.len() > 255 || !state.config.auth_enabled() {
+        return next.run(req).await;
     }
-    next.run(req).await
+    let Some(label) = api_label_of_host(&state.config, host) else { return next.run(req).await };
+    // Owned: a request's body is not `Sync`, so no reference to it may be
+    // held across the lookup.
+    let (path, query) = (req.uri().path().to_owned(), req.uri().query().map(str::to_owned));
+    let open = !for_servers_only(split_preview(&path).1);
+    let preflight = open && req.method() == http::Method::OPTIONS;
+    let found = if preflight {
+        ApiLookup::Preflight
+    } else if is_data_api(&path) {
+        ApiLookup::DataApiOff
+    } else {
+        match api_lookup(&state, &label, &path, query.as_deref()).await {
+            Ok(Some((api, uri))) => {
+                *req.uri_mut() = uri;
+                ApiLookup::Found(Box::new(api))
+            }
+            Ok(None) => ApiLookup::Unknown,
+            Err(err) => {
+                tracing::warn!(error = %err, "API host lookup failed");
+                ApiLookup::Failed("API host lookup failed")
+            }
+        }
+    };
+    req.extensions_mut().insert(found);
+    let mut response = next.run(req).await;
+    if open {
+        open_to_pages(response.headers_mut(), preflight);
+    }
+    response
+}
+
+/// Any origin may call (no cookie is read or set on the API host), with
+/// every method a route here has and any header: what supabase-js sends
+/// today is named for browsers that do not know `*`, and `*` covers an
+/// app's own (`global.headers`) and the next version's. supabase-js reads
+/// the version header of errors. A preflight is good for two hours, so a
+/// page pays for one and not for one per call.
+fn open_to_pages(headers: &mut http::HeaderMap, preflight: bool) {
+    use http::header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    };
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-supabase-api-version"));
+    if preflight {
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE"));
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-retry-count, \
+                 traceparent, tracestate, baggage, *",
+            ),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
+    }
 }
 
 /// The project and environment of an API host request, and its URI below
@@ -289,37 +334,47 @@ pub(crate) async fn api_lookup(
     path: &str,
     query: Option<&str>,
 ) -> AppResult<Option<(ApiHost, http::Uri)>> {
-    let Some(project) = api_project(state, label).await? else { return Ok(None) };
-    let (preview, rest) = match path.strip_prefix("/preview/") {
-        Some(after) => {
-            let (name, rest) = after.split_once('/').unwrap_or((after, ""));
-            let Some(environment_id) = api_preview(state, project.project_id, name).await? else { return Ok(None) };
-            (Some((environment_id, name.to_owned())), format!("/{rest}"))
-        }
-        None => (None, path.to_owned()),
-    };
-    if !is_gotrue(&rest) {
+    let (preview, rest) = split_preview(path);
+    // No page is served here: they are the sign-in host's.
+    if !below_auth(rest) && !below_server_api(rest) && rest != WEBHOOK_KEYS {
         return Ok(None);
     }
-    let Some(origin) = api_url(&state.config, &project.label) else { return Ok(None) };
+    let Some(project) = api_project(state, label).await? else { return Ok(None) };
+    let preview = match preview {
+        Some(name) => match api_preview(state, project.project_id, name).await? {
+            Some(environment_id) => Some((environment_id, name.to_owned())),
+            None => return Ok(None),
+        },
+        None => None,
+    };
     let uri = match query {
         Some(query) => format!("{rest}?{query}"),
-        None => rest,
+        None => rest.to_owned(),
     };
     let Ok(uri) = uri.parse::<http::Uri>() else { return Ok(None) };
-    let prefix = preview.as_ref().map_or_else(String::new, |(_, name)| format!("/preview/{name}"));
-    let base = format!("{origin}{prefix}");
-    let issuer = format!("{base}/auth/v1");
-    Ok(Some((ApiHost { project, preview, base, prefix, issuer }, uri)))
+    Ok(ApiHost::new(&state.config, project, preview).map(|api| (api, uri)))
 }
 
 /// A request [`api_route`] found a project for. No cookie is read or set
-/// here.
-async fn api_host(api: ApiHost, mut req: Request, next: Next) -> Response {
-    req.headers_mut().remove(http::header::COOKIE);
-    req.extensions_mut().insert(api.project.tenant.clone());
-    req.extensions_mut().insert(api);
-    let mut response = next.run(req).await;
+/// here, and a page that sends a secret key opens nothing with it. A
+/// preview's calls of the server API see only the accounts that signed in at
+/// a preview.
+async fn on_api_host(state: &AppState, api: ApiHost, req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let server_api = below_server_api(parts.uri.path());
+    if browser_key::sent(state, &api, &parts) {
+        return if server_api {
+            AppError::unauthenticated().into_response()
+        } else {
+            crate::enduser::gotrue::key_from_a_browser(&parts.headers)
+        };
+    }
+    parts.headers.remove(http::header::COOKIE);
+    let previews_only = api.preview.is_some() && server_api;
+    parts.extensions.insert(api.project.tenant.clone());
+    parts.extensions.insert(api);
+    let rest = next.run(Request::from_parts(parts, body));
+    let mut response = if previews_only { crate::wsdb::preview_accounts_only(rest).await } else { rest.await };
     response.headers_mut().remove(http::header::SET_COOKIE);
     response
 }
@@ -387,10 +442,16 @@ impl Unread {
     }
 }
 
+/// When an answer may go out at the earliest (a response extension), where
+/// its time would tell something ([`whole_then_fly`]).
+#[derive(Clone, Copy)]
+pub struct NotBefore(pub std::time::Instant);
+
 /// A request takes its place in flight once its body is whole (auth.md
 /// "Limits"): from then on only our own speed decides how long it holds it,
 /// and no client holds one by sending slowly. A body that is still arriving
-/// is counted apart ([`crate::http::bodies`]).
+/// is counted apart ([`crate::http::bodies`]). An answer that has to wait
+/// ([`NotBefore`]) has given its place back by then.
 ///
 /// A request that may write then runs to its end in a task of its own,
 /// with its place in flight and its body's bytes, even when its client goes
@@ -417,7 +478,17 @@ async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next)
         Err(response) => return response,
     };
     let rest = next.run(Request::from_parts(parts, axum::body::Body::from(bytes)));
-    if writes { crate::http::to_end::to_its_end(rest, landed).await } else { rest.await }
+    let mut response = if writes {
+        crate::http::to_end::to_its_end(rest, landed).await
+    } else {
+        let response = rest.await;
+        drop(landed);
+        response
+    };
+    if let Some(NotBefore(earliest)) = response.extensions_mut().remove() {
+        tokio::time::sleep_until(earliest.into()).await;
+    }
+    response
 }
 
 /// `Access-Control-Allow-Origin: *` and the preflight of the endpoints
@@ -476,36 +547,43 @@ async fn jwks(State(state): State<AppState>, req: Request) -> Response {
     }
 }
 
-/// `GET /.well-known/oxarium-webhook-keys/<client_id>` (auth.md "Keys"): the
-/// public keys of production's webhooks, `{ keys: [{ key_id, public_key,
-/// created_at }] }`, cacheable for 10 minutes. A project of another
-/// workspace is `404`.
-async fn webhook_keys(state: State<AppState>, client_id: Path<String>, req: Request) -> Response {
-    listed_webhook_keys(state, client_id, req, false).await
+/// `GET /.well-known/oxarium-webhook-keys` on a project's API host (auth.md
+/// "Keys"): the public keys that sign the webhooks of its production, or
+/// below a preview's path those of its previews, `{ keys: [{ key_id,
+/// public_key, created_at }] }`, cacheable for 10 minutes.
+async fn own_webhook_keys(State(state): State<AppState>, Extension(api): Extension<ApiHost>) -> Response {
+    let project = &api.project;
+    listed_webhook_keys(&state, project.tenant.workspace_id, &project.project_ref, api.preview.is_some()).await
+}
+
+/// `GET /.well-known/oxarium-webhook-keys/<client_id>` on the sign-in host,
+/// until 0.1.0: production's keys. A project of another workspace is `404`.
+async fn webhook_keys(
+    State(state): State<AppState>,
+    Path(client_id): Path<String>,
+    Extension(tenant): Extension<Arc<Tenant>>,
+) -> Response {
+    listed_webhook_keys(&state, tenant.workspace_id, &client_id, false).await
 }
 
 /// `GET /.well-known/oxarium-webhook-keys/<client_id>/preview`: the keys of
 /// all the project's previews, and none of production's.
-async fn preview_webhook_keys(state: State<AppState>, client_id: Path<String>, req: Request) -> Response {
-    listed_webhook_keys(state, client_id, req, true).await
-}
-
-async fn listed_webhook_keys(
+async fn preview_webhook_keys(
     State(state): State<AppState>,
     Path(client_id): Path<String>,
-    req: Request,
-    preview: bool,
+    Extension(tenant): Extension<Arc<Tenant>>,
 ) -> Response {
-    let Some(tenant) = req.extensions().get::<Arc<Tenant>>().cloned() else {
-        return AppError::not_found().into_response();
-    };
-    if client_id.len() != 10 || !client_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+    listed_webhook_keys(&state, tenant.workspace_id, &client_id, true).await
+}
+
+async fn listed_webhook_keys(state: &AppState, workspace_id: Uuid, project_ref: &str, preview: bool) -> Response {
+    if project_ref.len() != 10 || !project_ref.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
         return AppError::not_found().into_response();
     }
     let listed = async {
         let mut conn = state.db.acquire().await?;
         Ok::<_, AppError>(
-            crate::repo::webhooks::listed_keys_by_ref(&mut conn, tenant.workspace_id, &client_id, preview).await?,
+            crate::repo::webhooks::listed_keys_by_ref(&mut conn, workspace_id, project_ref, preview).await?,
         )
     };
     match listed.await {

@@ -26,7 +26,7 @@ use crate::enduser::limits::address_key;
 use crate::enduser::token::access_token;
 use crate::enduser::users::{self, Filter};
 use crate::enduser::web::Ctx;
-use crate::enduser::{Tenant, clients, connect, relay};
+use crate::enduser::{ApiHost, Tenant, browser_key, clients, connect, relay};
 use crate::error::{AppError, AppResult};
 use crate::http::extract::ApiJson;
 use crate::repo;
@@ -51,9 +51,14 @@ pub fn routes() -> Router<AppState> {
 
 // ------------------------------------------------------------ secret keys
 
-/// The environment of the request's secret key, of this workspace. Keys
-/// are looked up by their SHA-256, so no comparison of the secret itself
-/// can leak timing; failures count against the address like `/token`
+/// The environment of the request's secret key (`Authorization: Bearer
+/// oxs_…`), when the key is this address's: on a project's API host its
+/// environment's own, and not sent by a browser; on a sign-in host any of
+/// the workspace's (until 0.1.0). Any other is answered like an unknown
+/// one. Every server API asks for it, also billing's and the events'.
+///
+/// Keys are looked up by their SHA-256, so no comparison of the secret
+/// itself can leak timing; failures count against the address like `/token`
 /// failures (30 a minute, then `429` for a minute).
 pub struct ServerKey(pub Arc<SecretKeyOwner>);
 
@@ -62,27 +67,31 @@ impl FromRequestParts<AppState> for ServerKey {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let tenant = parts.extensions.get::<Arc<Tenant>>().cloned().ok_or_else(AppError::not_found)?;
+        let api = parts.extensions.get::<ApiHost>().cloned();
         let ip = address_key(crate::http::extract::client_ip(parts, state));
         let key =
             crate::http::extract::bearer(&parts.headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key));
-        // A blocked address: a key the cache knows goes on (an app's server
-        // speaks for many people); anything else is refused at no database.
-        if state.enduser.limits.token_blocked(ip) {
-            let owner = match key {
-                Some(key) => owner_at_blocked(state, key).await?,
-                None => None,
-            };
-            return match owner.filter(|owner| owner.workspace_id == tenant.workspace_id) {
-                Some(owner) => Ok(ServerKey(owner)),
-                None => Err(AppError::rate_limited(60)),
-            };
+        // A page has no key to send (one it did send never gets here): it
+        // guesses nothing, so nothing is counted.
+        if api.is_some() && browser_key::from_browser(&parts.headers) {
+            return Err(AppError::unauthenticated());
         }
+        let blocked = state.enduser.limits.token_blocked(ip);
         let found = match key {
+            // A blocked address: a key the cache knows goes on (an app's
+            // server speaks for many people); anything else is refused at
+            // no database.
+            Some(key) if blocked => owner_at_blocked(state, key).await?,
             Some(key) => key_owner(state, key).await?,
             None => None,
         };
-        match found.filter(|owner| owner.workspace_id == tenant.workspace_id) {
+        let own = found.filter(|owner| match &api {
+            Some(api) => api.owns(owner),
+            None => owner.workspace_id == tenant.workspace_id,
+        });
+        match own {
             Some(owner) => Ok(ServerKey(owner)),
+            None if blocked => Err(AppError::rate_limited(60)),
             None => {
                 state.enduser.limits.token_failed(ip);
                 Err(AppError::unauthenticated())
@@ -99,14 +108,6 @@ pub async fn owner_at_blocked(state: &AppState, key: &str) -> AppResult<Option<A
         return Ok(None);
     }
     key_owner(state, key).await
-}
-
-/// Whether `key` is a secret key of the project `project_ref` of the
-/// workspace, sent from a blocked address ([`owner_at_blocked`]): what
-/// passes it at `/token`.
-pub async fn known_key(state: &AppState, workspace_id: Uuid, project_ref: &str, key: &str) -> AppResult<bool> {
-    let owner = owner_at_blocked(state, key).await?;
-    Ok(owner.is_some_and(|o| o.workspace_id == workspace_id && o.project_ref == project_ref))
 }
 
 /// The environment a secret key belongs to, from a cache of 10 seconds.

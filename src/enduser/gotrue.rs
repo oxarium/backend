@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use data_encoding::HEXLOWER;
 use http::header::{CACHE_CONTROL, RETRY_AFTER};
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -94,7 +94,6 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/assets/accent/{file}", get(crate::enduser::runtime::accent))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
         .layer(from_fn(error_shape))
-        .layer(from_fn(cors))
 }
 
 // ------------------------------------------------------------------ answers
@@ -147,6 +146,11 @@ impl Error {
     /// The same for a bearer token's call (GoTrue `authenticateBearerToken`).
     const fn banned_bearer() -> Self {
         Self::new(StatusCode::FORBIDDEN, "user_banned", "User is banned")
+    }
+
+    /// What a page may not send at all: a secret key, or an admin call.
+    const fn from_a_browser() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "no_authorization", "Secret keys and admin calls are for servers only")
     }
 
     const fn session_not_found() -> Self {
@@ -219,6 +223,11 @@ pub(crate) fn invalid_forwarded_for() -> Response {
     Error::validation("Sb-Forwarded-For must be one IP address").into_response()
 }
 
+/// The answer to a page that sent a secret key, whatever it called.
+pub(crate) fn key_from_a_browser(headers: &HeaderMap) -> Response {
+    shaped(Error::from_a_browser().into_response(), dated(headers))
+}
+
 /// A JSON answer that the envelope leaves as it is, never cached.
 fn answer(status: StatusCode, body: &Value) -> Response {
     let mut response = (status, axum::Json(body)).into_response();
@@ -253,8 +262,8 @@ fn error_answer(status: StatusCode, code: &'static str, msg: String, extra: Opti
 /// Whether a request's `X-Supabase-Api-Version` is `2024-01-01` or later:
 /// then errors are `{code, message}` (GoTrue `DetermineClosestAPIVersion`;
 /// a value that is no date counts as none).
-fn dated(req: &Request) -> bool {
-    let Some(v) = req.headers().get("x-supabase-api-version").and_then(|v| v.to_str().ok()) else { return false };
+fn dated(headers: &HeaderMap) -> bool {
+    let Some(v) = headers.get("x-supabase-api-version").and_then(|v| v.to_str().ok()) else { return false };
     let v = v.trim();
     let part = |range: std::ops::Range<usize>| v.get(range).filter(|p| p.bytes().all(|b| b.is_ascii_digit()));
     let date = match (v.len(), part(0..4), v.get(4..5), part(5..7), v.get(7..8), part(8..10)) {
@@ -269,8 +278,11 @@ fn dated(req: &Request) -> bool {
 
 /// Writes an error's body in the shape the request's version asks for.
 pub(crate) async fn error_shape(req: Request, next: Next) -> Response {
-    let dated = dated(&req);
-    let response = next.run(req).await;
+    let dated = dated(req.headers());
+    shaped(next.run(req).await, dated)
+}
+
+fn shaped(response: Response, dated: bool) -> Response {
     let Some(shape) = response.extensions().get::<Shape>().cloned().filter(|_| dated) else { return response };
     let mut body = json!({ "code": shape.code, "message": shape.msg });
     if let (Some(Value::Object(more)), Some(map)) = (shape.extra, body.as_object_mut()) {
@@ -301,36 +313,6 @@ fn reply(result: Result<Value, Error>) -> Response {
         Ok(body) => answer(StatusCode::OK, &body),
         Err(err) => err.into_response(),
     }
-}
-
-/// Any origin may call (no cookie is read or set on the API host), with
-/// every method a route here has and any header: what supabase-js sends
-/// today is named for browsers that do not know `*`, and `*` covers an
-/// app's own (`global.headers`) and the next version's. supabase-js reads
-/// the version header of errors. A preflight is good for two hours, so a
-/// page pays for one and not for one per call.
-async fn cors(req: Request, next: Next) -> Response {
-    use http::header::{
-        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-        ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
-    };
-    let preflight = req.method() == http::Method::OPTIONS;
-    let mut response = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
-    let headers = response.headers_mut();
-    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-supabase-api-version"));
-    if preflight {
-        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE"));
-        headers.insert(
-            ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static(
-                "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-retry-count, \
-                 traceparent, tracestate, baggage, *",
-            ),
-        );
-        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
-    }
-    response
 }
 
 // ------------------------------------------------------------------ requests
@@ -469,8 +451,8 @@ fn env_of(ctx: &Ctx) -> EnvironmentKind {
 }
 
 /// Where a magic link ends: `redirect_to` when it is a redirect URI of the
-/// path's environment; without one, production's first registered URI, else
-/// the environment's first `/auth/callback`.
+/// path's environment; without one, the first registered URI that is
+/// production's, else the environment's first `/auth/callback`.
 pub(crate) fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Result<String, Error> {
     let preview = ctx.preview();
     if let Some(uri) = asked.filter(|u| !u.is_empty()) {
@@ -480,7 +462,7 @@ pub(crate) fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Re
         return Ok(uri.to_owned());
     }
     if preview.is_none()
-        && let Some(uri) = client.row.redirect_uris.first()
+        && let Some(uri) = client.row.redirect_uris.iter().find(|uri| client.redirect_in(uri, None))
     {
         return Ok(uri.clone());
     }
@@ -489,8 +471,8 @@ pub(crate) fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Re
         .redirect
         .iter()
         .find(|a| match preview {
-            Some(environment) => a.environment_id == environment,
-            None => a.env == EnvironmentKind::Production,
+            Some(environment) => a.place.environment_id == environment,
+            None => a.place.kind == EnvironmentKind::Production,
         })
         .map(|a| a.uri.clone())
         .ok_or(Error::validation("The environment has no redirect URI"))
@@ -1682,11 +1664,13 @@ fn sign_out_sql_if(guard: &str) -> String {
     sign_out_sql_of(guard, "true")
 }
 
-/// [`sign_out_sql`] for a project's key (`updateUserById`): it ends this
-/// project's refresh tokens and the sessions of this project only; a
-/// workspace session (`project_id` null, the person's single sign-on)
-/// stays, whatever hung on it. A leaked key reaches no other project.
-pub(crate) fn key_sign_out_sql() -> String {
+/// [`sign_out_sql`] that ends this project's refresh tokens and the
+/// sessions of this project only; a workspace session (`project_id` null,
+/// the person's single sign-on) stays, whatever hung on it. For a project's
+/// key (`updateUserById`): a leaked one reaches no other project. And for a
+/// preview's address: its code holds what its visitors' sessions gave it,
+/// and must not sign them out of production.
+pub(crate) fn project_sign_out_sql() -> String {
     sign_out_sql_of("true", "s.project_id = $2::uuid")
 }
 
@@ -1709,8 +1693,9 @@ fn sign_out_sql_of(guard: &str, sessions: &str) -> String {
          UNION ALL \
          SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended)",
         person = crate::enduser::users::person_of("$2::uuid", "$1::uuid"),
-        session = crate::enduser::ended::ended_row("e.id", "e.project_id"),
-        token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid"),
+        session = crate::enduser::ended::ended_row("e.id", "e.project_id", "NULL"),
+        // Not the tokens' own kind: at production's address both ended.
+        token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid", "$5::text"),
     )
 }
 
@@ -1722,11 +1707,14 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         if !matches!(scope.as_str(), "local" | "global" | "others") {
             return Err(Error::validation("scope must be local, global or others"));
         }
-        // Below a preview's path only previews' tokens go; production's
-        // scopes reach the previews' too.
-        let env = ctx.preview().map(|_| "preview");
+        // Below a preview's path only previews' tokens go, and no single
+        // sign-on; production's scopes reach the previews' too.
+        let (sql, env) = match ctx.preview() {
+            Some(_) => (project_sign_out_sql(), Some("preview")),
+            None => (sign_out_sql(), None),
+        };
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let results = conn.run(&[statement(&sign_out_sql(), params![user, project, sid, scope, env])]).await?;
+        let results = conn.run(&[statement(&sql, params![user, project, sid, scope, env])]).await?;
         drop(conn);
         Ended::of(results.first())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())
