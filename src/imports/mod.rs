@@ -15,6 +15,7 @@ pub mod accounts;
 pub mod biome;
 pub mod catalog;
 pub mod job;
+pub mod names;
 pub mod report;
 pub mod restore;
 pub mod sessions;
