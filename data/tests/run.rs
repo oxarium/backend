@@ -1,8 +1,10 @@
-//! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `pg18.rs`; nothing
-//! tested without it): a broken connection (a read once more, a write not), statements that went
-//! bad, the deadline's cancel, and the schema cache loaded through the pool.
+//! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): a broken
+//! connection (a read once more, a write not), statements that went bad, the deadline's cancel, and the
+//! schema cache loaded through the pool.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+
+mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -78,18 +80,14 @@ fn columns(ran: &oxa_data::run::Ran) -> usize {
 
 #[tokio::test]
 async fn a_request_is_tried_again_only_where_that_is_safe() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
         CREATE TABLE run_test.t (a int); INSERT INTO run_test.t VALUES (1); \
-        CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$; \
-        CREATE SCHEMA IF NOT EXISTS _platform; \
-        CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:1'$$";
+        CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$";
     assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
+    common::platform(&mut admin).await;
     let pool = Pool::new(Direct { addr: addr.clone(), dials: AtomicUsize::new(0) }, 2);
     let cancel = DirectCancel { addr: addr.clone(), sent: AtomicUsize::new(0) };
     let dials = || pool_dials(&pool);
@@ -146,10 +144,7 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     eprintln!("deadline: {took:?} from start to the answer");
 
     // The schema cache through the same pool: the version first, the roles' own timeouts.
-    let roles = "DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE run_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+    let roles = "DO $$BEGIN CREATE ROLE run_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
         ALTER SCHEMA run_test OWNER TO run_owner; GRANT USAGE ON SCHEMA run_test TO anon, service_role; \
         GRANT SELECT ON run_test.t TO anon, service_role; \
         CREATE TABLE run_test.open_t (id int8 PRIMARY KEY); ALTER TABLE run_test.open_t ENABLE ROW LEVEL SECURITY; \
