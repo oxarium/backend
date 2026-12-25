@@ -293,3 +293,34 @@ async fn a_read_far_past_the_limit_is_left() {
     .await
     .expect("nothing of it runs any more");
 }
+
+#[tokio::test]
+async fn a_schema_too_large_is_a_state_of_the_project() {
+    // 1,000 tables of 30 columns, as a large app has.
+    let sql = "DO $$BEGIN FOR t IN 1..1000 LOOP EXECUTE format( \
+          'CREATE TABLE cpl_many.a_table_with_a_name_%s (%s)', t, \
+          (SELECT string_agg(format('a_column_name_%s int', c), ', ') FROM generate_series(1, 30) c)); \
+          EXECUTE format('ALTER TABLE cpl_many.a_table_with_a_name_%s ENABLE ROW LEVEL SECURITY', t); END LOOP; END$$; \
+        GRANT SELECT ON ALL TABLES IN SCHEMA cpl_many TO anon, authenticated, service_role; \
+        CREATE POLICY everyone ON a_table_with_a_name_7 USING (true)";
+    let Some((mut admin, service)) = project("cpl_many", sql, 1).await else { return };
+    let load = oxa_data::catalog::LOAD_SQL.replace("$1", "'anon'").replace("$2", "'{cpl_many}'");
+    let size = admin.query_value(&format!("SELECT octet_length(v) FROM ({load}) q(v)")).await.unwrap().unwrap();
+    eprintln!("the catalogue's answer for 1,000 tables of 30 columns: {:?} bytes a role", size.unwrap());
+    let (status, _, body) = ask(&service, "a", "GET", "/rest/v1/a_table_with_a_name_7", &[], "").await;
+    assert_eq!((status, value(&body)), (200, json!([])), "served");
+    common::run_sql(&mut admin, "DROP SCHEMA cpl_many CASCADE").await;
+
+    // 60,000 columns with the longest names.
+    let sql = "DO $$BEGIN FOR t IN 1..40 LOOP EXECUTE format('CREATE TABLE cpl_giant.t%s (%s)', t, \
+          (SELECT string_agg(format('%s bool', rpad('c' || c || '_', 63, 'x')), ', ') FROM generate_series(1, 1500) c)); \
+          EXECUTE format('ALTER TABLE cpl_giant.t%s ENABLE ROW LEVEL SECURITY', t); END LOOP; END$$; \
+        GRANT SELECT ON ALL TABLES IN SCHEMA cpl_giant TO anon, authenticated, service_role";
+    let Some((mut admin, service)) = project("cpl_giant", sql, 1).await else { return };
+    let (status, _, body) = ask(&service, "a", "GET", "/rest/v1/t1?select=nothing", &[], "").await;
+    assert_eq!((status, &value(&body)["code"]), (503, &json!("PGRST002")), "{}", value(&body));
+    let report = service.report().take("t", |_| (0, 0));
+    let said: Vec<&Value> = report["databases"].as_array().unwrap().iter().filter_map(|d| d.get("error")).collect();
+    assert_eq!(said, [&json!("schema_too_large")], "{report}");
+    common::run_sql(&mut admin, "DROP SCHEMA cpl_giant CASCADE").await;
+}
