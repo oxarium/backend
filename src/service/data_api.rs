@@ -133,6 +133,12 @@ fn unplaced_sentence(reason: &str, cloud: bool) -> String {
 /// What an environment says while oxa-data cannot serve its database (`data_report::ERRORS`).
 fn serve_error_sentence(code: Option<&str>) -> String {
     let what = match code {
+        Some("schema_too_large") => {
+            return "The exposed schemas hold more tables, columns and functions than the Data API can keep in memory \
+                    (it has room for about 2,000 tables of 30 columns), so it answers 503. Expose fewer schemas, or move \
+                    what the API does not need into a schema that is not exposed; it looks again every 30 seconds."
+                .to_owned();
+        }
         Some("embed_function_denied") => {
             "The API's roles can no longer run the function auth.data_api_embed_too_large()"
         }
@@ -828,6 +834,10 @@ mod tests {
         assert_eq!(state, "failed");
         assert!(reason.unwrap().contains("is missing"));
         assert_eq!(environment_state(false, &unset), ("off", None));
+        let large = EnvironmentState { serve_error: Some("schema_too_large".into()), ..env(true, Some("on")) };
+        let (state, reason) = environment_state(true, &large);
+        assert_eq!(state, "failed");
+        assert!(reason.unwrap().contains("Expose fewer schemas"));
         // The database is ready and no server runs the service: not on, with what to do about it.
         let unplaced = |reason: &str| EnvironmentState { unplaced: Some(reason.into()), ..env(true, Some("on")) };
         let (state, reason) = environment_state(true, &unplaced("agent_too_old"));
