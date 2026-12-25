@@ -1,11 +1,31 @@
-//! Passkeys (auth.md "Phase B: passkeys"): what they are bound to. Whether a device's answer is right is
-//! [`webauthn`](super::webauthn)'s, which knows nothing of workspaces and projects.
+//! Passkeys (auth.md "Phase B: passkeys"): what they are bound to, the question that a device answers, and what is kept
+//! of them. Whether an answer is right is [`webauthn`](super::webauthn)'s, which knows nothing of workspaces and
+//! projects.
 
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
+use url::Url;
+use uuid::Uuid;
+
+use super::flow::{FLOW_TTL_S, Macs};
+use super::webauthn::{Kept, Place, Refused, Shown};
 use crate::config::{Config, is_domain_name};
+use crate::crypto::random_array;
+use crate::error::AppResult;
 use crate::names::below;
+use crate::params;
+
+/// How a session says that a passkey opened it (`amr`, GoTrue's word).
+pub const PASSKEY: &str = "passkey";
+/// Seconds that a device may take to answer. A question of a project's API counts for no longer.
+pub const ANSWER_S: i64 = 300;
 
 /// They answer every name below them with the address that stands in it.
 const OF_ADDRESSES: [&str; 2] = ["nip.io", "sslip.io"];
+
+// ------------------------------------------------------------------ what they are bound to
 
 /// Whether passkeys can be bound to `name`: a name of its own, not an address. One that is made from an address goes
 /// with the server's first real domain, and every passkey with it.
@@ -20,8 +40,183 @@ pub fn on_pages(config: &Config) -> bool {
     config.auth.domain.as_deref().is_some_and(bindable)
 }
 
+/// Where passkeys sign somebody in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    /// The project whose accounts they open; none: the workspace's pages.
+    pub project: Option<Uuid>,
+    /// The name that they are bound to.
+    pub name: String,
+    /// The origins whose pages may ask for one.
+    pub origins: Vec<String>,
+}
+
+impl Site {
+    /// The sign-in pages at `issuer`: the whole name of their host, and no other page.
+    pub fn pages(issuer: &str) -> Option<Self> {
+        let url = Url::parse(issuer).ok()?;
+        let origins = vec![url.origin().ascii_serialization()];
+        Some(Self { project: None, name: url.host_str()?.to_owned(), origins })
+    }
+
+    /// On the pages a passkey is both steps, so there the device has to check who holds it.
+    pub fn place(&self) -> Place<'_> {
+        Place { name: &self.name, origins: &self.origins, verified: self.project.is_none() }
+    }
+
+    /// Seconds for which a question counts. One of the pages stands in the page and is for one browser only, so it
+    /// counts for as long as the page: nobody has touched the device for nothing.
+    fn lasts(&self) -> i64 {
+        if self.project.is_none() { FLOW_TTL_S } else { ANSWER_S }
+    }
+}
+
+// ------------------------------------------------------------------ the question
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    SignIn,
+    Add,
+}
+
+/// What a device is asked. Anybody may ask, so nothing is stored: the challenge says itself until when it counts, with
+/// a MAC over that and over everything that it is for. It works once, because its random part is written down with
+/// what the answer does ([`Used`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Question<'a> {
+    pub site: &'a Site,
+    pub purpose: Purpose,
+    /// Who is asked: the browser on the pages, or the session that adds a passkey. Empty at an app's sign-in, where
+    /// nobody is known yet.
+    pub whom: &'a [u8],
+}
+
+/// Why an answer is to no question of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// Made up, or asked for something else.
+    Unknown,
+    /// It took too long.
+    Over,
+}
+
+#[derive(Clone, Debug)]
+pub struct Challenge {
+    /// Its random part.
+    pub id: Uuid,
+    /// In seconds since 1970.
+    pub ends_at: i64,
+    bytes: Vec<u8>,
+}
+
+impl Question<'_> {
+    pub fn ask(&self, macs: &Macs, now: OffsetDateTime) -> AppResult<Challenge> {
+        let id = uuid::Builder::from_random_bytes(random_array()?).into_uuid();
+        Ok(self.challenge(macs, id, now.unix_timestamp() + self.site.lasts()))
+    }
+
+    fn challenge(&self, macs: &Macs, id: Uuid, ends_at: i64) -> Challenge {
+        let purpose: &[u8] = match self.purpose {
+            Purpose::SignIn => b"passkey/sign-in/v1/",
+            Purpose::Add => b"passkey/add/v1/",
+        };
+        let project = self.site.project.as_ref().map_or(&[][..], |project| &project.as_bytes()[..]);
+        let mut bytes = [&id.as_bytes()[..], &ends_at.to_be_bytes()].concat();
+        let mac = macs.mac(purpose, &[project, self.site.name.as_bytes(), self.whom, &bytes]);
+        bytes.extend_from_slice(&mac);
+        Challenge { id, ends_at, bytes }
+    }
+
+    /// The id of `challenge`, if it was asked just this and lasts.
+    pub fn answered(&self, macs: &Macs, challenge: &[u8], now: OffsetDateTime) -> Result<Uuid, Unasked> {
+        let (id, rest) = challenge.split_first_chunk::<16>().ok_or(Unasked::Unknown)?;
+        let (ends_at, _) = rest.split_first_chunk::<8>().ok_or(Unasked::Unknown)?;
+        let (id, ends_at) = (Uuid::from_bytes(*id), i64::from_be_bytes(*ends_at));
+        if !bool::from(self.challenge(macs, id, ends_at).bytes.as_slice().ct_eq(challenge)) {
+            return Err(Unasked::Unknown);
+        }
+        if ends_at <= now.unix_timestamp() { Err(Unasked::Over) } else { Ok(id) }
+    }
+}
+
+impl Challenge {
+    pub fn text(&self) -> String {
+        BASE64URL_NOPAD.encode(&self.bytes)
+    }
+
+    /// What the browser's `get` takes. It names no passkey: whoever asks learns nothing, and the device offers what it
+    /// has for the name.
+    pub fn to_sign_in(&self, site: &Site) -> Value {
+        json!({
+            "challenge": self.text(),
+            "timeout": ANSWER_S * 1000,
+            "rpId": site.name,
+            "allowCredentials": [],
+            "userVerification": if site.place().verified { "required" } else { "preferred" },
+        })
+    }
+}
+
+// ------------------------------------------------------------------ what is kept
+
+crate::columns! {
+    /// What is kept of the passkey `f`, as a sign-in reads it.
+    pub struct Stored() {
+        pub id: Uuid = "f.id",
+        public_key: String = "encode(f.public_key, 'hex')",
+        sign_count: i64 = "f.sign_count",
+        backup_eligible: bool = "f.backup_eligible",
+        holder_checked: bool = "f.holder_checked",
+    }
+}
+
+impl Stored {
+    /// It has signed `shown`, which answers the question `asked` of `site`.
+    pub fn proven(&self, site: &Site, asked: Uuid, shown: &Shown) -> Result<Used, Refused> {
+        let public_key = HEXLOWER.decode(self.public_key.as_bytes()).map_err(|_| Refused::Key)?;
+        let proof = shown.proven(&Kept {
+            public_key: &public_key,
+            sign_count: self.sign_count,
+            backup_eligible: self.backup_eligible,
+            verified: self.holder_checked,
+        })?;
+        Ok(Used {
+            asked,
+            passkey: self.id,
+            name: site.name.clone(),
+            sign_count: proof.sign_count,
+            backed_up: proof.backed_up,
+            verified: proof.verified,
+        })
+    }
+}
+
+/// A passkey that has just proven who somebody is. [`store::enter`](super::store::enter) writes it down with the
+/// session that it opens.
+#[derive(Clone, Debug)]
+pub struct Used {
+    /// The id of the question.
+    asked: Uuid,
+    pub passkey: Uuid,
+    name: String,
+    sign_count: i64,
+    backed_up: bool,
+    /// The device has checked who holds it, now and when the passkey was added.
+    pub verified: bool,
+}
+
+impl Used {
+    /// The question, the passkey, its name, the device's counter, whether it is copied, and whether the holder was
+    /// checked.
+    pub(crate) fn params(&self) -> Vec<Option<String>> {
+        params![self.asked, self.passkey, self.name, self.sign_count, self.backed_up, self.verified]
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use time::Duration;
+
     use super::*;
 
     #[test]
@@ -45,5 +240,66 @@ mod tests {
         ] {
             assert!(!bindable(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_pages_are_one_name_and_one_origin() {
+        let site = Site::pages("https://kopi.auth.example.com").unwrap();
+        assert_eq!((site.name.as_str(), site.project), ("kopi.auth.example.com", None));
+        assert_eq!(site.origins, ["https://kopi.auth.example.com"]);
+        let ported = Site::pages("https://kopi.auth.example.com:8443").unwrap();
+        assert_eq!(ported.name, site.name, "a passkey is bound to no port");
+        assert_eq!(ported.origins, ["https://kopi.auth.example.com:8443"]);
+        assert_eq!(Site::pages("kopi"), None);
+        assert!(site.place().verified && !Site { project: Some(Uuid::nil()), ..site }.place().verified);
+    }
+
+    #[test]
+    fn a_question_is_answered_for_what_it_was_asked() {
+        let workspace = Uuid::now_v7();
+        let macs = Macs::new([7; 32], workspace);
+        let (site, now) = (Site::pages("https://kopi.auth.example.com").unwrap(), OffsetDateTime::now_utc());
+        let question = Question { site: &site, purpose: Purpose::SignIn, whom: b"a browser" };
+        let asked = question.ask(&macs, now).unwrap();
+        assert_eq!(question.answered(&macs, &asked.bytes, now), Ok(asked.id));
+        assert_ne!(question.ask(&macs, now).unwrap().id, asked.id);
+
+        let elsewhere = Site { name: "auth.example.com".to_owned(), ..site.clone() };
+        let project = |project| Site { project: Some(Uuid::from_u128(project)), ..site.clone() };
+        let (shop, blog) = (project(1), project(2));
+        let others = [
+            Question { purpose: Purpose::Add, ..question },
+            Question { whom: b"another", ..question },
+            Question { whom: b"", ..question },
+            Question { site: &elsewhere, ..question },
+            Question { site: &shop, ..question },
+        ];
+        for other in others {
+            assert_eq!(other.answered(&macs, &asked.bytes, now), Err(Unasked::Unknown), "{other:?}");
+        }
+        let of_shop = Question { site: &shop, ..question };
+        let shops = of_shop.ask(&macs, now).unwrap();
+        assert_eq!(of_shop.answered(&macs, &shops.bytes, now), Ok(shops.id));
+        assert_eq!(Question { site: &blog, ..question }.answered(&macs, &shops.bytes, now), Err(Unasked::Unknown));
+        for macs in [Macs::new([7; 32], Uuid::now_v7()), Macs::new([8; 32], workspace)] {
+            assert_eq!(question.answered(&macs, &asked.bytes, now), Err(Unasked::Unknown));
+        }
+
+        // Nothing of it can be changed, its end neither.
+        for bit in 0..asked.bytes.len() * 8 {
+            let mut bytes = asked.bytes.clone();
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(question.answered(&macs, &bytes, now), Err(Unasked::Unknown), "bit {bit}");
+        }
+        for length in 0..asked.bytes.len() {
+            assert_eq!(question.answered(&macs, &asked.bytes[..length], now), Err(Unasked::Unknown), "{length} bytes");
+        }
+        let longer = [&asked.bytes[..], &[0]].concat();
+        assert_eq!(question.answered(&macs, &longer, now), Err(Unasked::Unknown));
+
+        assert_eq!((site.lasts(), shop.lasts()), (3600, 300));
+        let last = now + Duration::seconds(site.lasts() - 1);
+        assert_eq!(question.answered(&macs, &asked.bytes, last), Ok(asked.id));
+        assert_eq!(question.answered(&macs, &asked.bytes, last + Duration::seconds(1)), Err(Unasked::Over));
     }
 }

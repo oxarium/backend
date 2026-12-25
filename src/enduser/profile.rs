@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 use time::serde::rfc3339;
 use uuid::Uuid;
 
+use super::passkeys::PASSKEY;
 use super::providers::gotrue_name;
 use super::store::PERSON_STATUS;
 use super::users::{ACCOUNT_ID, consented};
@@ -483,15 +484,16 @@ impl WayIn {
         methods
     }
 
-    /// The provider that opened the session, [`EMAIL`] for an address. None for a guest, for a session that came along
-    /// from another server, and for an app's login that was not kept: it is one of the account's own, most likely.
+    /// The provider that opened the session, [`EMAIL`] for an address. None for a guest, for a passkey, for a session
+    /// that came along from another server, and for an app's login that was not kept: it is one of the account's own,
+    /// most likely.
     fn provider(&self) -> Option<&str> {
         let came_by = |way: &str| self.amr().any(|method| method == way);
         match self.methods.0.iter().find_map(|kept| kept.provider.as_deref()) {
             Some(provider) => Some(provider),
             // From before sessions kept it, when most were Google's.
             None if came_by("fed") => Some("google"),
-            None if ["oauth", "anonymous", "import"].into_iter().any(came_by) => None,
+            None if ["oauth", "anonymous", "import", PASSKEY].into_iter().any(came_by) => None,
             None => Some(EMAIL),
         }
     }
@@ -704,6 +706,7 @@ mod tests {
         assert_eq!((&user["email"], &user["phone"], &user["is_anonymous"]), (&json!(""), &json!(""), &json!(true)));
         assert_eq!((&user["app_metadata"], way("anonymous", 5).provider()), (&json!({}), None));
         assert_eq!(way("import", 5).provider(), None);
+        assert_eq!(way("pwd,passkey", 5).provider(), None, "it says nothing of the address");
         assert!(user.get("email_confirmed_at").is_none() && user.get("confirmed_at").is_none(), "{user}");
     }
 
@@ -760,5 +763,11 @@ mod tests {
             json!([{ "method": "password", "timestamp": time }, { "method": "oauth", "timestamp": time - 9 }])
         );
         assert!(way("", 5).amr().next().is_none());
+        // Of a passkey also which one it was: that is nobody else's to know.
+        let kept = json!([{ "method": "passkey", "factor": Uuid::nil(), "timestamp": time }]);
+        assert_eq!(
+            methods(&WayIn { methods: stored_as(&kept.to_string()), ..way("passkey", 5) }),
+            json!([{ "method": "passkey", "timestamp": time }])
+        );
     }
 }

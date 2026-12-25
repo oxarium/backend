@@ -82,7 +82,7 @@ impl Macs {
         Self { key, workspace_id }
     }
 
-    fn mac(&self, purpose: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
+    pub(super) fn mac(&self, purpose: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
         let mut out = [0u8; MAC_LEN];
         out.copy_from_slice(&self.full_mac(purpose, parts)[..MAC_LEN]);
         out

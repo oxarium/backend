@@ -605,6 +605,12 @@ impl FromColumn for u64 {
     }
 }
 
+impl FromColumn for i64 {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        text?.parse().ok()
+    }
+}
+
 impl FromColumn for Box<RawValue> {
     fn from_column(text: Option<String>) -> Option<Self> {
         RawValue::from_string(text?).ok()

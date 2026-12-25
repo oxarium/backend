@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
 use crate::enduser::factors::{Passed, Proof, Writes, pages_gate, project_gate};
+use crate::enduser::passkeys::{PASSKEY, Used};
 use crate::enduser::profile::{self, Metadata, Method, Profile, WayIn, account_of};
 use crate::enduser::token::{AAL1, AAL2};
 use crate::enduser::users::ACCOUNT_ID;
@@ -488,26 +489,32 @@ pub async fn set_password(
 /// How somebody came in, as their session keeps it ([`WayIn`] reads it).
 #[derive(Clone, Copy)]
 pub struct Way<'a> {
-    /// `pwd`, `otp`, `recovery`, `admin_link`, `anonymous`, `fed` (a provider at the pages) or `oauth` (one that an
-    /// app asked for).
+    /// `pwd`, `otp`, `recovery`, `admin_link`, `anonymous`, `passkey`, `fed` (a provider at the pages) or `oauth` (one
+    /// that an app asked for).
     pub amr: &'a str,
     /// The key of that provider.
     pub provider: Option<&'a str>,
+    /// What that passkey has signed, which opens one session.
+    pub passkey: Option<&'a Used>,
 }
 
 impl<'a> Way<'a> {
     pub fn fed(provider: &'a str) -> Self {
-        Self { amr: "fed", provider: Some(provider) }
+        Self { provider: Some(provider), ..Self::from("fed") }
     }
 
     pub fn oauth(provider: &'a str) -> Self {
-        Self { amr: "oauth", provider: Some(provider) }
+        Self { provider: Some(provider), ..Self::from("oauth") }
+    }
+
+    pub fn passkey(used: &'a Used) -> Self {
+        Self { passkey: Some(used), ..Self::from(PASSKEY) }
     }
 }
 
 impl<'a> From<&'a str> for Way<'a> {
     fn from(amr: &'a str) -> Self {
-        Self { amr, provider: None }
+        Self { amr, provider: None, passkey: None }
     }
 }
 
@@ -615,21 +622,29 @@ pub struct NewSession<'a> {
 }
 
 /// Adds the statements that open session `s`, in this order: with a password
-/// and on the pages the user's row held ([`USER_HELD`]), the session, the
+/// or a passkey and on the pages the user's row held ([`USER_HELD`]; whoever
+/// removes a passkey holds it too, before the passkey), the session, the
 /// replaced one ended (only when there is one: a statement whose key is
 /// mostly NULL would never get a generic plan), the user's `last_seen_at`.
 /// Returns the place of the session's own: it writes nothing when the
-/// [`Attempt`] is over, nor on the pages for a person whose second step is
-/// not passed ([`pages_gate`]), and then no later statement does anything.
+/// [`Attempt`] is over or the passkey's answer was used before, nor on the
+/// pages for a person whose second step is not passed ([`pages_gate`]), and
+/// then no later statement does anything.
 pub(crate) fn enter(writes: &mut Writes, s: &NewSession<'_>) -> usize {
-    let Way { amr, provider } = s.way;
-    if s.attempt.is_some() || s.project_id.is_none() {
+    let Way { amr, provider, passkey } = s.way;
+    if s.attempt.is_some() || passkey.is_some() || s.project_id.is_none() {
         writes.add(USER_HELD, params![s.user_id]);
     }
-    let mut session = params![s.id, s.user_id, s.token_hash, amr, s.ip, s.user_agent, s.project_id, provider];
-    session.extend(Attempt::params(s.attempt));
-    session.extend(params![s.step.map(|step| step.factor), s.step.map(|step| step.kind.method())]);
-    let opened = writes.add(SESSION_INSERT.as_str(), session);
+    let mut session = params![s.id, s.user_id, s.token_hash, amr, s.ip, s.user_agent, s.project_id];
+    let opened = if let Some(used) = passkey {
+        session.extend(used.params());
+        writes.add(PASSKEY_SESSION_INSERT.as_str(), session)
+    } else {
+        session.extend(params![provider]);
+        session.extend(Attempt::params(s.attempt));
+        session.extend(params![s.step.map(|step| step.factor), s.step.map(|step| step.kind.method())]);
+        writes.add(SESSION_INSERT.as_str(), session)
+    };
     if let Some(replaces) = s.replaces {
         writes.ends(SESSION_REPLACED.as_str(), params![replaces, s.id]);
     }
@@ -637,22 +652,58 @@ pub(crate) fn enter(writes: &mut Writes, s: &NewSession<'_>) -> usize {
     opened
 }
 
-/// The session of [`enter`].
-static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
+/// The session of [`enter`], whose columns up to the project are `$1` to `$7`. The rest is SQL: its `methods`, the
+/// second step's factor, method and time, and what all of it hangs on.
+fn session_insert(methods: &str, step: &str, from: &str) -> String {
     let days = super::flow::SSO_MAX_AGE / 86_400;
     format!(
         "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id, \
                                             methods, step_factor, step_method, step_at) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), string_to_array($4, ','), $5::text, left($6, 300), \
-                now() + interval '{days} days', $7::uuid, \
-                CASE WHEN $8::text IS NULL THEN '[]'::jsonb \
-                     ELSE jsonb_build_array(jsonb_build_object( \
-                              'method', 'oauth', 'provider', $8::text, \
-                              'timestamp', floor(extract(epoch FROM now()))::bigint)) END, \
-                $13::uuid, $14::text, CASE WHEN $13::uuid IS NOT NULL THEN now() END \
-          WHERE {good} AND ($7::uuid IS NOT NULL OR {gate})",
-        good = Attempt::good_sql("$2::uuid", 9),
-        gate = pages_gate("$2::uuid", "$13::uuid"),
+                now() + interval '{days} days', $7::uuid, {methods}, {step} {from}"
+    )
+}
+
+/// `$8` the key of a provider, `$9` to `$12` the [`Attempt`], `$13` and `$14` the second step's factor and method.
+static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
+    session_insert(
+        "CASE WHEN $8::text IS NULL THEN '[]'::jsonb \
+              ELSE jsonb_build_array(jsonb_build_object('method', 'oauth', 'provider', $8::text, \
+                                                        'timestamp', floor(extract(epoch FROM now()))::bigint)) END",
+        "$13::uuid, $14::text, CASE WHEN $13::uuid IS NOT NULL THEN now() END",
+        &format!(
+            "WHERE {good} AND ($7::uuid IS NOT NULL OR {gate})",
+            good = Attempt::good_sql("$2::uuid", 9),
+            gate = pages_gate("$2::uuid", "$13::uuid"),
+        ),
+    )
+});
+
+/// The session that a passkey opens; `$8` to `$13` are [`Used::params`]. What its device has signed counts once: the
+/// random part of the question is written down as the id of a row, and of two such calls, also at the same moment, the
+/// second finds it there. The row stays for two hours ([`purge_expired`]), and no question counts for that long.
+/// The passkey has to be there still, under the name that was asked for, with a counter that goes up where it has one.
+/// On the pages it is both steps, and only when the device has checked who holds it.
+static PASSKEY_SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
+    let insert = session_insert(
+        "jsonb_build_array(jsonb_build_object('method', 'passkey', 'factor', used.id, \
+                                              'timestamp', floor(extract(epoch FROM now()))::bigint))",
+        "CASE WHEN $7::uuid IS NULL THEN used.id END, CASE WHEN $7::uuid IS NULL THEN 'passkey' END, \
+         CASE WHEN $7::uuid IS NULL THEN now() END",
+        &format!("FROM used WHERE $7::uuid IS NOT NULL OR ($13::boolean AND {})", pages_gate("$2::uuid", "$9::uuid")),
+    );
+    format!(
+        "WITH asked AS (INSERT INTO auth_private.challenges (id, kind, expires_at) \
+                        VALUES ($8::uuid, 'webauthn', now() + interval '1 hour') \
+                        ON CONFLICT DO NOTHING RETURNING id), \
+              used AS (UPDATE auth_private.factors f \
+                          SET sign_count = $11::bigint, backed_up = $12::boolean, last_used_at = now() \
+                         FROM asked \
+                        WHERE f.id = $9::uuid AND f.user_id = $2::uuid AND f.kind = 'passkey' \
+                          AND f.project_id IS NOT DISTINCT FROM $7::uuid AND f.rp_id = $10::text \
+                          AND (f.sign_count < $11::bigint OR (f.sign_count = 0 AND $11::bigint = 0)) \
+                       RETURNING f.id) \
+         {insert}"
     )
 });
 
@@ -747,7 +798,7 @@ pub struct Session {
     #[serde(with = "time::serde::rfc3339")]
     pub auth_time: OffsetDateTime,
     /// When the person passed their second step here; none when they have
-    /// none.
+    /// none, also after a passkey: nobody could pass it again.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub step_at: Option<OffsetDateTime>,
     pub amr: Vec<String>,
@@ -778,7 +829,8 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
             statement(
                 &format!(
                     "SELECT jsonb_build_object('id', s.id, 'user', {USER_JSON}, 'auth_time', s.auth_time, \
-                            'step_at', s.step_at, 'amr', s.amr, \
+                            'step_at', CASE WHEN s.step_method = 'passkey' AND {no_step} THEN NULL \
+                                            ELSE s.step_at END, 'amr', s.amr, \
                             'account', (SELECT {ACCOUNT_ID} FROM auth.consents c \
                                          WHERE c.user_id = u.id AND c.project_id = $2 AND {consented}), \
                             'project_banned', {banned}) \
@@ -788,6 +840,7 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
                     banned = project_banned("$2::uuid"),
                     consented = super::users::consented("c"),
                     gate = pages_gate("s.user_id", "s.step_factor"),
+                    no_step = pages_gate("s.user_id", "NULL::uuid"),
                 ),
                 params![token_hash, project],
             ),
@@ -1621,21 +1674,29 @@ impl Granted {
         if self.step.counts { AAL2 } else { AAL1 }
     }
 
-    /// The `amr` claim of an access token: the second step first, then how the session was opened.
+    /// The `amr` claim of an access token: the second step first, then how the session was opened. A passkey is both.
     pub fn methods(&self) -> Vec<Method<'_>> {
         let mut methods = self.way.methods();
-        if let (true, Some(method), Some(at)) = (self.step.counts, &self.step.method, self.step.at) {
+        if let (true, Some(method), Some(at)) = (self.step.counts, &self.step.method, self.step.at)
+            && !self.way.amr().any(|opened| opened == method)
+        {
             methods.insert(0, Method::new(method, at));
         }
         methods
     }
 
-    /// The `amr` claim of an ID token (RFC 8176): a second step adds `otp`, and `mfa` for the two together.
+    /// The `amr` claim of an ID token (RFC 8176): a second step adds `otp`, and `mfa` for the two together. A passkey
+    /// is `pop`, the proof that somebody has a key; where it is the second step too, there was no code.
     pub fn references(&self) -> Vec<&str> {
-        let opened: Vec<&str> = self.way.amr().collect();
-        let second = ["otp", "mfa"].into_iter().filter(|name| self.step.counts && !opened.contains(name));
-        let second: Vec<&str> = second.collect();
-        [opened, second].concat()
+        let mut names: Vec<&str> =
+            self.way.amr().map(|method| if method == PASSKEY { "pop" } else { method }).collect();
+        let code = self.step.method.as_deref() != Some(PASSKEY);
+        for (name, said) in [("otp", code), ("mfa", true)] {
+            if self.step.counts && said && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 
     /// GoTrue's user object, as this session sees it.

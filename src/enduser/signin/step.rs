@@ -149,7 +149,8 @@ enum Waits {
 }
 
 /// Signs `proven` in and goes on with the flow, or asks for their second step first. `None`: the attempt of their
-/// password is over ([`Attempt`]). It is counted, and the caller answers exactly like a wrong one.
+/// password is over ([`Attempt`]). It is counted, and the caller answers exactly like a wrong one. Or their passkey is
+/// gone, or what it has signed was used before: then nothing more is asked, for it was to be both steps.
 pub(super) async fn sign_in(
     state: &AppState,
     ctx: &Ctx,
@@ -165,6 +166,9 @@ pub(super) async fn sign_in(
         let written = writes.run(&mut conn).await?;
         if written.wrote(opened) {
             return Ok(Some(proven.entered(state, ctx, conn, c, &token, written).await));
+        }
+        if proven.way.passkey.is_some() {
+            return Ok(None);
         }
         match proven.wait(ctx, &mut conn, pre).await? {
             Waits::With(ticket) => return Ok(Some(see_other(&href(c, &ticket), &[]))),
@@ -235,7 +239,7 @@ impl Waiting {
             (None, Some(person)) => Then::Login(person),
             (None, None) => Then::Nothing,
         };
-        let way = Way { amr: &self.amr, provider: self.provider.as_deref() };
+        let way = Way { provider: self.provider.as_deref(), ..Way::from(self.amr.as_str()) };
         Proven { user, email, way, attempt, rehash: None, then }
     }
 }
