@@ -764,6 +764,23 @@ impl Config {
         })
     }
 
+    /// The storage that was set up on this server, in use or not: its own, with its root secret,
+    /// or the Garage of an older installer.
+    pub fn server_storage(&self) -> Option<(BackupStorage, Option<Root>)> {
+        let get = |name: &str| self.settings_env.get(name).cloned();
+        match own_storage(&get, &mut Vec::new()) {
+            Some((own, root)) => Some((own, Some(root))),
+            None if self.garage_here() => Some((backup_storage(&get, &mut Vec::new())?, None)),
+            None => None,
+        }
+    }
+
+    /// The same, once a stored bucket has taken over from it.
+    pub fn storage_left(&self) -> Option<BackupStorage> {
+        let now = self.databases.backup.as_ref()?;
+        self.server_storage().map(|(here, _)| here).filter(|here| here.endpoint != now.endpoint)
+    }
+
     /// Whether `BACKUP_S3_*` name the Garage that `oxarium-install --local-s3` set up on this
     /// server: its region and its bucket, on the instances' gateway.
     fn garage_here(&self) -> bool {
@@ -2169,18 +2186,6 @@ mod tests {
         let cfg = config(&own).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cfg.databases.backup.map(|b| b.access_key_id).as_deref(), Some("AKIA"));
         assert!(cfg.databases.storage_root.is_none());
-        // An installer's Garage on this server gives way like that, too; one elsewhere is a bucket.
-        for (endpoint, here) in
-            [("http://10.96.0.1:3900", true), ("http://192.0.2.7:3900", false), ("https://s3.example.com", false)]
-        {
-            let mut garage = base.to_vec();
-            garage.extend([("BACKUP_S3_ENDPOINT", endpoint), ("BACKUP_S3_REGION", "garage")]);
-            garage.extend([("BACKUP_S3_BUCKET", "oxarium-backups"), ("BACKUP_S3_ACCESS_KEY_ID", "GK1")]);
-            garage.push(("BACKUP_S3_SECRET_ACCESS_KEY", "secret"));
-            let cfg = config(&garage).unwrap_or_else(|e| panic!("{e}"));
-            assert!(cfg.databases.backup.is_some());
-            assert_eq!(cfg.settings_env_groups().contains(&"storage"), !here, "{endpoint}");
-        }
         for (endpoint, secret) in [("http://10.96.0.1:3900/x", secret.as_str()), ("http://10.96.0.1:3900", "07")] {
             let mut bad = base.to_vec();
             bad.extend([("STORAGE_LOCAL_ENDPOINT", endpoint), ("STORAGE_ROOT_SECRET", secret)]);
@@ -2209,6 +2214,46 @@ mod tests {
             bad.push(("ROUTER_CONTROL_ADDR", wrong));
             let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
             assert!(err.len() == 1 && err[0].contains("ROUTER_CONTROL_ADDR"), "{wrong}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn the_storage_on_the_server_gives_way_to_a_bucket() {
+        const GATEWAY: &str = "http://10.96.0.1:3900";
+        let with = |vars: &[(&str, &str)]| {
+            let mut all = vec![("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+            all.extend_from_slice(vars);
+            config(&all).unwrap_or_else(|e| panic!("{e}"))
+        };
+        // `Some(true)`: it is the server's own, with a root; `Some(false)`: Garage; `None`: a bucket.
+        let check = |mut cfg: Config, server: Option<bool>, what: &str| {
+            assert_eq!(cfg.server_storage().map(|(_, root)| root.is_some()), server, "{what}");
+            assert_eq!(cfg.settings_env_groups().contains(&"storage"), server.is_none(), "{what}");
+            assert!(cfg.storage_left().is_none(), "{what}: in use");
+            let Some(now) = cfg.databases.backup.as_mut() else { panic!("{what}: no storage") };
+            now.endpoint = "https://s3.example.net".to_owned();
+            let left = cfg.storage_left().map(|here| here.endpoint);
+            assert_eq!(left.as_deref(), server.map(|_| GATEWAY), "{what}: a stored bucket took over");
+        };
+        let root = "07".repeat(32);
+        check(with(&[("STORAGE_LOCAL_ENDPOINT", GATEWAY), ("STORAGE_ROOT_SECRET", &root)]), Some(true), "own");
+        // The installer's Garage is all three; somebody's own in their network differs in one.
+        for (endpoint, region, bucket, server) in [
+            (GATEWAY, "garage", "oxarium-backups", Some(false)),
+            ("http://192.168.1.7:3900", "garage", "oxarium-backups", None),
+            ("http://nas.lan:3900", "garage", "oxarium-backups", None),
+            ("https://10.96.0.1:3900", "garage", "oxarium-backups", None),
+            (GATEWAY, "home", "oxarium-backups", None),
+            (GATEWAY, "garage", "backups", None),
+        ] {
+            let garage = with(&[
+                ("BACKUP_S3_ENDPOINT", endpoint),
+                ("BACKUP_S3_REGION", region),
+                ("BACKUP_S3_BUCKET", bucket),
+                ("BACKUP_S3_ACCESS_KEY_ID", "GK1"),
+                ("BACKUP_S3_SECRET_ACCESS_KEY", "secret"),
+            ]);
+            check(garage, server, &format!("{endpoint} {region} {bucket}"));
         }
     }
 

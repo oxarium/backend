@@ -202,6 +202,23 @@ impl S3Client {
         Err(err(format_args!("list {prefix}: more than {max_pages} pages")))
     }
 
+    /// The names of the folders right under `prefix`; the first 1 000.
+    pub async fn folders(&self, prefix: &str) -> Result<Vec<String>, S3Error> {
+        let full = &self.full(prefix);
+        let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
+        list.with_prefix(full);
+        list.with_delimiter("/");
+        list.with_max_keys(DELETE_BATCH);
+        let (status, body) = self.send(hyper::Method::GET, &list.sign(SIGN_FOR), None).await?;
+        if !status.is_success() {
+            return Err(err(format_args!("list {prefix}: HTTP {status}")));
+        }
+        let text = std::str::from_utf8(&body).map_err(err)?;
+        let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
+        let name = |folder: &str| Some(folder.strip_prefix(full)?.strip_suffix('/')?.to_owned());
+        Ok(listing.common_prefixes.iter().filter_map(|p| name(&p.prefix)).collect())
+    }
+
     /// Deletes the given objects (missing ones count as deleted).
     pub async fn delete_keys(&self, keys: &[String]) -> Result<(), S3Error> {
         for batch in keys.chunks(DELETE_BATCH) {

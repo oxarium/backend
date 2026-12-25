@@ -1437,6 +1437,29 @@ pub async fn backed_up_elsewhere(
     .await
 }
 
+/// Of the databases with backups in a storage that a bucket replaced (`held`), those that no
+/// longer need them: with the name of its first backup in the bucket, four days old by now; and
+/// without one when the database is purged. An id nobody knows is not among them.
+pub async fn no_longer_backed_up_here(
+    db: impl PgExecutor<'_>,
+    held: &[Uuid],
+) -> Result<Vec<(Uuid, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, b.name FROM databases d CROSS JOIN LATERAL ( \
+           SELECT name, finished_at FROM database_backups \
+            WHERE database_id = d.id AND started_at >= d.backup_since ORDER BY finished_at LIMIT 1) b \
+          WHERE d.id = ANY($1) AND b.finished_at < now() - interval '4 days' \
+         UNION ALL \
+         SELECT h.id, NULL FROM UNNEST($1) AS h(id) \
+          WHERE NOT EXISTS (SELECT 1 FROM databases d WHERE d.id = h.id) \
+            AND EXISTS (SELECT 1 FROM audit_events a WHERE a.workspace_id IS NULL \
+                          AND a.action = 'database.purged' AND a.resource_id = h.id::text)",
+    )
+    .bind(held)
+    .fetch_all(db)
+    .await
+}
+
 /// Its backups go to another place from now on.
 pub async fn backup_place_changed(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE databases SET backup_since = now() WHERE id = $1").bind(id).execute(db).await?;

@@ -5083,6 +5083,72 @@ async fn databases_follow_the_bucket_that_comes_later() {
     c.drop_test_databases().await;
 }
 
+/// After a bucket took over from the storage on the server, a database's backups there go four days
+/// after its first one in the bucket.
+#[tokio::test]
+async fn backups_a_bucket_replaced_on_the_server_go_four_days_later() {
+    use oxarium_backend::db::storage::clear_left;
+    let here = FakeS3::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), here.endpoint.clone());
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let (_, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "moved").await;
+    let id = uuid_at(&c.ready_db(&c.owner.auth, prod).await, "/id");
+    let (purged, unknown) = (Uuid::now_v7(), Uuid::now_v7());
+    for held in [id, purged, unknown] {
+        backed_up(&here, held);
+    }
+    backed_up(&c.s3, id);
+    let in_the_bucket = c.s3.keys();
+    sqlx::query(
+        "INSERT INTO audit_events (actor_type, actor_name, action, resource_type, resource_id) \
+         VALUES ('system', 'system', 'database.purged', 'database', $1)",
+    )
+    .bind(purged.to_string())
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    // What each still has there after a look; every time a control plane that has just started (one
+    // that runs looks once an hour).
+    let look = || async {
+        let passwords = PasswordService::with_params(4, 64, 1, 1).await.unwrap();
+        clear_left(&AppState::new(app.state.config.clone(), app.db.clone(), passwords).await.unwrap()).await;
+        let keys = here.keys();
+        [id, purged, unknown].map(|held| keys.iter().filter(|k| k.starts_with(&format!("databases/{held}/"))).count())
+    };
+    let backups = async |rows: &[(&str, &str)]| {
+        sqlx::query("DELETE FROM database_backups").execute(&app.owner_db).await.unwrap();
+        for (name, age) in rows {
+            sqlx::query(
+                "INSERT INTO database_backups (database_id, name, started_at, finished_at, size_bytes) \
+                 VALUES ($1, $2, now() - $3::interval, now() - $3::interval, 1)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(age)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+        }
+    };
+
+    sqlx::query("UPDATE databases SET backup_since = now() - interval '6 days'").execute(&app.owner_db).await.unwrap();
+    backups(&[("base_A", "7 days")]).await;
+    assert_eq!(look().await, [2, 0, 2], "none in the bucket yet; what is purged has none anywhere");
+    backups(&[("base_B", "95 hours"), ("base_C", "1 hour")]).await;
+    assert_eq!(look().await, [2, 0, 2], "the first one there is not four days old");
+    backups(&[("base_000000010000000000000002", "5 days")]).await;
+    assert_eq!(look().await, [2, 0, 2], "it is on the server: its agent has not moved");
+    backups(&[("base_B", "97 hours"), ("base_C", "1 hour")]).await;
+    assert_eq!(look().await, [0, 0, 2], "an id nobody knows is left alone");
+    assert_eq!(c.s3.keys(), in_the_bucket);
+    c.drop_test_databases().await;
+}
+
 /// Backup downloads (database.md "Retention by plan"): a throwaway restore of
 /// the backup dumps it to a presigned URL; the link is handed out only from
 /// the download itself, admin+ only, one at a time and three a day.
