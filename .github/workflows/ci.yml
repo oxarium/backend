@@ -204,8 +204,10 @@ jobs:
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: ["5432:5432"]
+        # The attack test makes errors of 15 MB, and the job's end prints the log that has them.
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+          --log-opt max-size=1m --log-opt max-file=1
     defaults:
       run:
         working-directory: data
