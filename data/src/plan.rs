@@ -107,6 +107,20 @@ pub struct Plan {
     pub params: Vec<Param>,
 }
 
+impl Plan {
+    /// What it takes in memory while it runs, without the request's body.
+    pub fn weight(&self) -> usize {
+        // Each parameter, and its places in the lists of types and of values that are sent.
+        let each = size_of::<Param>() + size_of::<u32>() + size_of::<Option<&[u8]>>();
+        self.sql.capacity() + self.params.iter().map(|p| each + p.value.own()).sum::<usize>()
+    }
+
+    /// Whether a parameter is a piece of the request's body, which then stays whole.
+    pub fn holds_body(&self) -> bool {
+        self.params.iter().any(|p| matches!(p.value, Text::Body(_)))
+    }
+}
+
 /// A refusal, as PostgREST answers it. Like [`crate::parse::ParseError`], its message may repeat
 /// names from the request: send it, never log it.
 #[derive(Clone, Debug, PartialEq, Eq)]
