@@ -310,13 +310,38 @@ impl Staged {
 }
 
 /// Whether the target has tables in the schemas `cat` restores: after a
-/// stored `committing`, the commit went through (the database had none
-/// before: a fresh preview, or a production checked by `target_not_empty`).
+/// stored `committing`, the commit went through (the fresh preview had none
+/// before).
 async fn committed_before(state: &AppState, lease: &Lease, database_id: Uuid, cat: &Catalog) -> Result<bool, JobError> {
     let mut dst = open_ready(state, lease, database_id, "target database").await?;
     let found = restore::existing_tables(&mut dst, &restore::restored_schemas(cat)).await?;
     dst.close().await;
     Ok(found > 0)
+}
+
+/// Whether the restore went through that `step` tells of, as the cutover stored it just before the commit: `committing` is
+/// its transaction, and the database knows what became of it. One that is deleted has kept nothing.
+async fn committed(state: &AppState, lease: &Lease, step: &Value) -> Result<bool, JobError> {
+    let database = step["database_id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+    let (Some(database), Some(transaction)) = (database, step["committing"].as_str()) else { return Ok(false) };
+    if repo::databases::get(&state.db, database).await?.is_none_or(|d| d.status == "deleting") {
+        return Ok(false);
+    }
+    let mut dst = open_ready(state, lease, database, "target database").await?;
+    let deadline = Instant::now() + OPEN_WAIT;
+    let committed = loop {
+        match restore::was_committed(&mut dst, transaction).await? {
+            Some(committed) => break committed,
+            None if Instant::now() >= deadline => {
+                let text = "The restore before this one still runs in the target database.";
+                return Err(JobError::new("database_not_ready", text));
+            }
+            None => tokio::time::sleep(POLL).await,
+        }
+        lease.check()?;
+    };
+    dst.close().await;
+    Ok(committed)
 }
 
 /// One restore: what, and where to.
@@ -544,8 +569,11 @@ async fn cutover_supabase(
     let cat = catalog::read(&mut src).await?;
     if !cut.database_done() {
         let database_id = ensure_database(state, row, prod).await?;
-        let committed = cut.database.is_some() && committed_before(state, lease, database_id, &cat).await?;
-        let mut done = match cut.database.take().filter(|_| committed) {
+        let went_through = match &cut.database {
+            Some(step) => committed(state, lease, step).await?,
+            None => false,
+        };
+        let mut done = match cut.database.take().filter(|_| went_through) {
             // By the worker before, which stopped before recording it.
             Some(done) => done,
             None => {
@@ -553,14 +581,15 @@ async fn cutover_supabase(
                 // Whatever refuses the restore does so here, before anything of the source is written.
                 open_target(state, row, lease, &order).await?.0.close().await;
                 write_users(state, row, lease, &source, &mut src, report, cut).await?;
-                let staged = restore_into(state, row, lease, &mut src, &order).await?;
+                let mut staged = restore_into(state, row, lease, &mut src, &order).await?;
+                let transaction = restore::transaction(&mut staged.dst).await?;
                 let restored = &staged.report;
                 let summary = json!({
                     "database_id": database_id,
                     "tables": restored.tables.iter().filter(|t| t.status == "imported").count(),
                     "rows": restored.tables.iter().filter_map(|t| t.rows_written).sum::<u64>(),
                     "failed": restored.failed.len() + restored.tables.iter().filter(|t| t.status != "imported").count(),
-                    "committing": true,
+                    "committing": transaction,
                 });
                 cut.database = Some(summary.clone());
                 report.cutover = Some(cut.clone());
