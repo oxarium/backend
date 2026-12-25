@@ -96,8 +96,9 @@ inner = pg.ask(query("SELECT pg_backend_pid()"))[0][6:].decode()
 pid = host_pid(inner)
 PREPARED = {"c_reset": "RESET ALL", "c_close": "CLOSE ALL", "c_temp": "DISCARD TEMP", "c_seq": "DISCARD SEQUENCES",
             "c_unlock": "SELECT pg_catalog.pg_advisory_unlock_all()", "c_unlisten": "UNLISTEN *", "c_listen": "LISTEN pgrst"}
-pg.ask(parse("settings", SETTINGS, [25] * 11) + parse("read", READ, [20])
-       + b"".join(parse(k, v) for k, v in PREPARED.items()) + SYNC)
+pg.ask(parse("settings", SETTINGS, [25] * 11) + b"".join(parse(k, v) for k, v in PREPARED.items()) + SYNC)
+# As the service does: the statement is prepared by the role that runs it.
+pg.ask(bind("settings", VALUES) + EXECUTE + parse("read", READ, [20]) + SYNC)
 pg.ask(query("LISTEN pgrst"))
 A = bind("settings", VALUES) + EXECUTE + bind("read", ["4242"]) + EXECUTE
 

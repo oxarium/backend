@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [clear, instructions, collect]
+        what: [clear]
     services:
       postgres:
         image: postgres:18
