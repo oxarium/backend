@@ -173,3 +173,51 @@ async fn no_more_rows_change_than_the_request_allows() {
     let end = "(4,1,d) (5,2,) (6,2,) (7,2,) (8,2,) (9,2,) noted: 7";
     assert_eq!(state(&mut admin, schema).await, end);
 }
+
+#[tokio::test]
+async fn a_write_says_how_many_rows_it_had() {
+    let schema = "row_count";
+    let Some((mut admin, service)) = project(schema, &tables(schema), 2).await else { return };
+    let change = r#"{"title":"x"}"#;
+    let nine = r#"[{"id":9,"team":7},{"id":10,"team":7}]"#;
+    for (method, path, prefer, body, status, range) in [
+        ("POST", "tasks", "", r#"{"id":5}"#, 201, "*/*"),
+        ("POST", "tasks", "count=exact", r#"[{"id":6},{"id":7}]"#, 201, "*/2"),
+        ("POST", "tasks?select=id", "count=exact, return=representation", r#"{"id":8}"#, 201, "*/1"),
+        ("POST", "tasks", "count=exact, resolution=merge-duplicates", nine, 201, "*/2"),
+        ("POST", "tasks", "count=exact, resolution=merge-duplicates", nine, 200, "*/2"),
+        ("POST", "tasks", "resolution=merge-duplicates", nine, 200, "*/*"),
+        ("POST", "tasks", "count=exact, resolution=ignore-duplicates", r#"[{"id":9},{"id":11}]"#, 201, "*/1"),
+        ("POST", "tasks?columns=id,team", "count=exact, missing=default", r#"[{"id":12},{"id":13}]"#, 201, "*/2"),
+        (
+            "POST",
+            "tasks?columns=id,team",
+            "count=exact, missing=default",
+            r#"[{"id":14},{"id":15,"team":1}]"#,
+            201,
+            "*/2",
+        ),
+        ("POST", "tasks?columns=id,team", "missing=default", r#"[{"id":16},{"id":17,"team":1}]"#, 201, "*/*"),
+        ("PATCH", "tasks?team=eq.7", "", change, 204, "0-4/*"),
+        ("PATCH", "tasks?team=eq.7", "count=exact", change, 204, "0-4/5"),
+        ("PATCH", "tasks?team=eq.7", "count=exact, handling=strict, max-affected=5", change, 204, "0-4/5"),
+        ("PATCH", "tasks?team=eq.7&select=id", "count=exact, return=representation", change, 200, "0-4/5"),
+        ("PATCH", "tasks?id=eq.99", "", change, 204, "*/*"),
+        ("PATCH", "tasks?id=eq.99", "count=exact", change, 204, "*/0"),
+        ("PATCH", "tasks?id=eq.1", "count=exact", "{}", 204, "*/0"),
+        ("DELETE", "tasks?id=eq.1", "", "", 204, "*/*"),
+        ("DELETE", "tasks?id=in.(2,3)", "count=exact", "", 204, "*/2"),
+        ("DELETE", "tasks?id=in.(4,5)&select=id", "count=exact, return=representation", "", 200, "*/2"),
+        ("DELETE", "tasks?id=eq.99", "count=exact", "", 204, "*/0"),
+    ] {
+        let headers = [("prefer", prefer)];
+        let (said, head, answer) = ask(&service, "a", method, &format!("/rest/v1/{path}"), &headers, body).await;
+        let said = (said, head.get("content-range").and_then(|v| v.to_str().ok()));
+        assert_eq!(said, (status, Some(range)), "{method} {path} {prefer}: {}", value(&answer));
+    }
+    let object = [OBJECT, ("prefer", "count=exact")];
+    let (status, head, _) = ask(&service, "a", "PATCH", "/rest/v1/tasks?id=eq.6", &object, change).await;
+    assert_eq!((status, head["content-range"].to_str().unwrap()), (204, "0-0/1"));
+    let left = state(&mut admin, schema).await;
+    assert!(left.starts_with("(6,2,x) (7,2,) (8,2,) (9,7,x) (10,7,x) (11,2,) (12,2,)"), "{left}");
+}

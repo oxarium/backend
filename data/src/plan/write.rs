@@ -9,7 +9,8 @@
 //!   of the columns it needs (only those the caller may read, so `RETURNING` needs no privilege the
 //!   caller lacks). Without it nothing is returned: no `RETURNING`, so a table that a visitor may
 //!   insert into but not read takes the insert (Postgres applies the `SELECT` policies to rows
-//!   that `RETURNING` reads). To count the rows it returns `1` for each, which reads nothing of them.
+//!   that `RETURNING` reads), and the statement's command tag has the number of rows. Where the
+//!   statement must know the number itself it returns `1` for each, which reads nothing of them.
 //! - `missing=default`: the objects are grouped by the keys they have, an `INSERT` a group, each
 //!   writing only its keys, so that Postgres gives the others their defaults. The rows come back
 //!   group by group.
@@ -58,6 +59,8 @@ pub struct Write<'a> {
     /// `Prefer: missing=default`: with `columns`, a key an object lacks takes the column's default,
     /// not null.
     pub missing_default: bool,
+    /// `Prefer: count=exact`: the answer says how many rows were written.
+    pub count: bool,
     pub expected: Expected,
 }
 
@@ -220,12 +223,21 @@ impl<'q> Writer<'_, 'q> {
         } else {
             "NULL::pg_catalog.int8".to_owned()
         };
+        if !write.representation && !merges && actions.len() == 1 && write.expected.is_any() {
+            return Ok(actions.concat());
+        }
         let guard = self.unless(write.expected, COUNT_W);
         if !write.representation {
             // Run to completion though nothing reads it; RETURNING only what is counted.
-            let counted = if merges { Some(inserted.as_str()) } else { (!guard.is_empty()).then_some("1 AS one") };
+            let counts = write.count || !guard.is_empty();
+            let counted = if merges { Some(inserted.as_str()) } else { counts.then_some("1 AS one") };
+            let number = if counts {
+                "pg_catalog.to_json((SELECT pg_catalog.count(*) FROM w))"
+            } else {
+                "NULL::pg_catalog.json"
+            };
             let head = with_w(&actions, counted);
-            return Ok(format!("{head} {guard}SELECT {total} AS total, NULL::pg_catalog.json AS j"));
+            return Ok(format!("{head} {guard}SELECT {total} AS total, {number} AS j"));
         }
         let a = self.alias("a");
         let mut row = Row::new(&a);
