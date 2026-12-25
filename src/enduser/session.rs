@@ -112,6 +112,7 @@ pub async fn complete(
             replaces: None,
             attempt: proof.attempt.as_ref(),
             project_id: Some(app.client.row.project_id),
+            step: None,
         },
         refresh: NewRefresh {
             id: Uuid::now_v7(),

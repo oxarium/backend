@@ -17,8 +17,8 @@ use uuid::Uuid;
 use super::{Error, SCOPE, bearer, body, env_of, gotrue_session, reply};
 use crate::enduser::clients::Client;
 use crate::enduser::factors::{
-    self, Ask, Check, Enrolment, Factor, Kind, Look, MAX_FACTORS, MAX_NAME, Outcome, Owner, RecoveryCodes, Verdict,
-    Writes, Written,
+    self, Answers, Ask, Check, Enrolment, Factor, Kind, Look, MAX_NAME, Outcome, Owner, RecoveryCodes, Verdict, Writes,
+    Written,
 };
 use crate::enduser::flow::new_token;
 use crate::enduser::store::{Granted, NewRefresh};
@@ -106,7 +106,7 @@ impl<'a> Call<'a> {
             session: Some(token.session_id),
             preview: ctx.preview(),
             address: ctx.ip,
-            challenge: None,
+            answers: None,
         };
         Ok(Self { state, ctx, client, token, ask })
     }
@@ -146,14 +146,14 @@ impl<'a> Call<'a> {
         match outcome {
             Outcome::Written(done, mut written) => {
                 if let Some((to, change)) = &written.notice {
-                    notices::second_step(self.state, tenant, lang, to, app, *change);
+                    notices::second_step(self.state, tenant, lang, to, Some(app), *change);
                 }
                 std::mem::take(&mut written.ended).tell(self.state, self.workspace()).await;
                 Ok((done, written))
             }
             Outcome::Wrong(kind, locked) => {
                 if let Some(to) = locked {
-                    notices::codes_locked(self.state, tenant, lang, &to, app);
+                    notices::codes_locked(self.state, tenant, lang, &to, Some(app));
                 }
                 Err(wrong_code(kind))
             }
@@ -276,13 +276,11 @@ fn room_for(look: &Look, name: &str) -> Result<(), Error> {
         let msg = "Anonymous user not allowed to perform these actions";
         return Err(Error::new(StatusCode::FORBIDDEN, "no_authorization", msg));
     }
-    // Those that nobody verified in time go as this one comes.
-    let mut others = look.factors.iter().filter(|factor| !factor.stale);
-    if others.clone().any(|factor| factor.name == name) {
+    if look.named(name) {
         let msg = format!("A factor with the friendly name {name:?} for this user already exists");
         return Err(Error { msg: msg.into(), ..unprocessable("mfa_factor_name_conflict", "") });
     }
-    if others.by_ref().count() >= MAX_FACTORS {
+    if look.full() {
         let msg = "Maximum number of verified factors reached, unenroll to continue";
         return Err(unprocessable("too_many_enrolled_mfa_factors", msg));
     }
@@ -328,7 +326,7 @@ async fn verify(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String>,
         let b: VerifyBody = body(&raw)?;
         let code = b.code.filter(|code| !code.is_empty()).ok_or(empty_code())?;
         let answered = b.challenge_id.unwrap_or_default();
-        call.ask.challenge = Some((answered, factor));
+        call.ask.answers = Some(Answers::Challenge(answered, factor));
         call.pass(Kind::Totp, |look| {
             let found = look.factor(factor).ok_or(no_factor())?;
             if found.kind != Kind::Totp {

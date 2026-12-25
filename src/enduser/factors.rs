@@ -20,7 +20,7 @@ use super::ended::{Ended, ended_row, held_sql, sessions_sql};
 use super::limits::{
     self, ADDRESS_FAILURES, CODE_ATTEMPTS, FAILURE_WINDOW_MIN, STEP_FAILURES, STEP_FAILURES_DAY, USER_FAILURES,
 };
-use super::store::{NewRefresh, OPENING_ANSWER, PERSON_STATUS, REFRESH_DAYS, add_event};
+use super::store::{Attempt, NewRefresh, OPENING_ANSWER, PERSON_STATUS, REFRESH_DAYS, add_event};
 use super::users::{ACCOUNT_ID, consented, may_act};
 use crate::crypto::{self, Aad, Keyring};
 use crate::db::pgwire::{DEADLOCK_DETECTED, StatementResult};
@@ -28,7 +28,7 @@ use crate::domain::EnvironmentKind;
 use crate::error::{AppError, AppResult};
 use crate::params;
 use crate::totp::{self, SECRET_LEN};
-use crate::wsdb::{Conn, DbResult, affected, epoch, rows, statement};
+use crate::wsdb::{Conn, DbError, DbResult, affected, epoch, rows, statement};
 
 /// Factors that one account or person may have, verified or not.
 pub const MAX_FACTORS: usize = 10;
@@ -38,7 +38,9 @@ pub const MAX_NAME: usize = 120;
 pub const RECOVERY_CODES: usize = 10;
 /// Seconds for which a challenge can be answered.
 pub const CHALLENGE_S: i64 = 300;
-/// Challenges of one session at a time; the oldest goes.
+/// Seconds for which a ticket can be answered.
+const TICKET_S: i64 = 600;
+/// Challenges of one session at a time, and tickets of one person; the oldest goes.
 const CHALLENGES: i64 = 10;
 /// Minutes after which the next enrolment removes a factor that nobody verified.
 const ENROLMENT_MIN: i64 = 5;
@@ -58,8 +60,9 @@ fn part(sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) -> Part 
 }
 
 /// Runs `parts` in one round trip.
-async fn run(conn: &mut Conn, parts: &[Part]) -> DbResult<Vec<StatementResult>> {
-    let statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
+async fn run(conn: &mut Conn, parts: Vec<Part>) -> DbResult<Vec<StatementResult>> {
+    let (texts, params): (Vec<Cow<'static, str>>, Vec<Vec<Option<String>>>) = parts.into_iter().unzip();
+    let statements: Vec<_> = texts.iter().zip(params).map(|(sql, params)| statement(sql, params)).collect();
     conn.run(&statements).await
 }
 
@@ -131,14 +134,25 @@ pub struct Ask {
     pub preview: Option<Uuid>,
     /// Where the call comes from, as the limits count it ([`limits::address_key`]).
     pub address: IpAddr,
-    /// The challenge that a code answers, and the factor it is for.
-    pub challenge: Option<(Uuid, Uuid)>,
+    pub answers: Option<Answers>,
+}
+
+/// What a code answers. After five wrong ones it is over.
+#[derive(Clone, Copy, Debug)]
+pub enum Answers {
+    /// The challenge of a project's API, and the factor it is for.
+    Challenge(Uuid, Uuid),
+    /// The ticket of somebody who has passed the first step on the pages: a row of `challenges`, kind `second_step`.
+    Ticket(Uuid),
+    /// A field for this account in a form of `/account`, of the person whose it is. Also when they have withdrawn their
+    /// consent: the account, its address and its second step are there when they come back.
+    Form,
 }
 
 impl Ask {
     /// An admin asks, who has no session here and types no code.
     pub fn of_an_admin(owner: Owner) -> Self {
-        Self { owner, session: None, preview: None, address: Ipv4Addr::UNSPECIFIED.into(), challenge: None }
+        Self { owner, session: None, preview: None, address: Ipv4Addr::UNSPECIFIED.into(), answers: None }
     }
 
     /// The kind of environment whose tokens the call is about.
@@ -161,9 +175,14 @@ impl Ask {
         json!({ "factor": factor, "session": self.session, "preview": self.preview })
     }
 
-    /// The challenge that the code answers, with the data it must have.
-    fn answered(&self) -> Option<(Uuid, Value)> {
-        self.challenge.map(|(id, factor)| (id, self.challenge_data(factor)))
+    /// The row that the code answers, and the data that it must have where a client says which row it is. That of a
+    /// ticket comes from a page's own seal.
+    fn answered(&self) -> (Option<Uuid>, Option<Value>) {
+        match self.answers {
+            Some(Answers::Challenge(id, factor)) => (Some(id), Some(self.challenge_data(factor))),
+            Some(Answers::Ticket(id)) => (Some(id), None),
+            Some(Answers::Form) | None => (None, None),
+        }
     }
 }
 
@@ -267,11 +286,14 @@ pub struct Step {
     age: f64,
 }
 
-/// A challenge of this factor for this session, not answered yet.
+/// What the code answers ([`Answers`]), when it is still there.
 #[derive(Debug, Deserialize)]
 pub struct Challenge {
     pub expired: bool,
     attempts: i64,
+    /// What waits with a ticket.
+    #[serde(default)]
+    pub data: Value,
 }
 
 impl Challenge {
@@ -354,6 +376,26 @@ impl Look {
         self.codes.len()
     }
 
+    /// Seconds until a code of an authenticator is looked at again; 0: now.
+    pub fn wait(&self) -> i64 {
+        self.owner_wait.max(self.address_wait)
+    }
+
+    /// The factors that stay when a new one comes.
+    fn staying(&self) -> impl Iterator<Item = &Factor> {
+        self.factors.iter().filter(|factor| !factor.stale)
+    }
+
+    /// One of them has this name.
+    pub fn named(&self, name: &str) -> bool {
+        self.staying().any(|factor| factor.name == name)
+    }
+
+    /// They are as many as somebody may have.
+    pub fn full(&self) -> bool {
+        self.staying().count() >= MAX_FACTORS
+    }
+
     /// The kinds of `factors`, each once: what the audit log says of them.
     pub fn kinds(&self, factors: &[Uuid]) -> Vec<&'static str> {
         let named =
@@ -412,6 +454,26 @@ pub(crate) fn passed_here(t: &str) -> String {
     )
 }
 
+/// SQL: whoever has passed `factor` (SQL of a uuid, null: none) gets past the second step that is set in one place,
+/// whose factors `gf` are `own` (SQL): there is none, or this is one of them (docs/auth-parity.md rule 9).
+fn gate(own: &str, factor: &str) -> String {
+    format!(
+        "(SELECT coalesce(bool_or(gf.id IS NOT DISTINCT FROM {factor}), true) \
+            FROM auth_private.factors gf WHERE {own} AND gf.verified_at IS NOT NULL)"
+    )
+}
+
+/// [`gate`] of the workspace's pages, which guards what the person `user` set there.
+pub(crate) fn pages_gate(user: &str, factor: &str) -> String {
+    gate(&format!("gf.user_id = {user} AND gf.project_id IS NULL"), factor)
+}
+
+/// [`gate`] of the project `project`, for the account of `user` there. An app's own sign-in does not come through here:
+/// it opens at `aal1`, and what that may do is the app's to say.
+pub(crate) fn project_gate(user: &str, project: &str, factor: &str) -> String {
+    gate(&format!("gf.user_id = {user} AND gf.project_id = {project}"), factor)
+}
+
 /// SQL: the session `s` may change how its account `c` signs in (auth.md "What needs `aal2`"). The account has no
 /// second step, or the session passed it here and `aal2` (SQL of a boolean) says that the call's token is of after
 /// that.
@@ -452,27 +514,33 @@ fn owner_wait_sql(key: &str) -> String {
 }
 
 /// The query of [`look`]: `$1` project, `$2` id, `$3` session, `$4` kind of environment, `$5` and `$6` the keys of the
-/// owner's and the address's wrong codes, `$7` and `$8` a challenge and its data.
+/// owner's and the address's wrong codes, `$7` and `$8` what the code answers and its data; of an account `$9` whether
+/// one without the person's consent counts too.
 fn look_sql(person: bool) -> String {
     let minutes = format!("{FAILURE_WINDOW_MIN} minutes");
-    let (from, own, banned, shown, step) = if person {
+    let (from, own, late, banned, shown, step, answers) = if person {
         (
             format!("auth.users u WHERE $1::uuid IS NULL AND u.id = $2 AND {PERSON_STATUS} <> 'deleted'"),
             "f.user_id = u.id AND f.project_id IS NULL",
+            // Its secret was on one page, which nobody finds again: whoever adds another one begins anew.
+            "true".to_owned(),
             format!("{PERSON_STATUS} = 'banned'"),
             "'email', u.email, 'anonymous', false",
             // Only production's pages open single sign-ons.
             "SELECT f.kind, s.step_at AS at FROM auth_private.factors f \
               WHERE f.id = s.step_factor AND $4::text = 'production'",
+            "ch.kind = 'second_step' AND ch.user_id = u.id AND $8::jsonb IS NULL",
         )
     } else {
         (
             format!(
                 "auth.consents c JOIN auth.users u ON u.id = c.user_id \
-                  WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' AND {}",
+                  WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' \
+                    AND ({} OR $9::boolean)",
                 consented("c")
             ),
             "f.user_id = u.id AND f.project_id = $1",
+            format!("f.created_at < now() - interval '{ENROLMENT_MIN} minutes'"),
             format!("{PERSON_STATUS} = 'banned' OR NOT ({})", may_act(Some("$2"))),
             "'email', coalesce(c.email, u.email), 'anonymous', c.is_anonymous, \
              'pages_password', $3::uuid IS NULL \
@@ -483,6 +551,7 @@ fn look_sql(person: bool) -> String {
                FROM auth_private.refresh_tokens t JOIN auth_private.factors f ON f.id = t.step_factor \
               WHERE t.session_id = s.id AND t.project_id = $1 AND t.env = $4::text \
                 AND t.rotated_at IS NULL AND t.expires_at > now()",
+            "ch.kind = 'factor' AND ch.data = $8::jsonb",
         )
     };
     format!(
@@ -499,8 +568,7 @@ fn look_sql(person: bool) -> String {
            'factors', coalesce((SELECT jsonb_agg(jsonb_build_object( \
                                          'id', f.id, 'kind', f.kind, 'name', f.name, \
                                          'verified', f.verified_at IS NOT NULL, \
-                                         'stale', f.verified_at IS NULL \
-                                                  AND f.created_at < now() - interval '{ENROLMENT_MIN} minutes', \
+                                         'stale', f.verified_at IS NULL AND {late}, \
                                          'key_id', f.key_id, 'sealed', encode(f.sealed, 'hex'), \
                                          'last_step', f.last_step) ORDER BY f.created_at, f.id) \
                                   FROM auth_private.factors f WHERE {own}), '[]'), \
@@ -511,9 +579,9 @@ fn look_sql(person: bool) -> String {
                             FROM auth_private.recovery_codes rc JOIN auth_private.factors f ON f.id = rc.factor_id \
                            WHERE {own}), \
            'owner_wait', {owner_wait}, 'address_wait', {address_wait}, 'codes_wait', {codes_wait}, \
-           'challenge', (SELECT jsonb_build_object('expired', ch.expires_at <= now(), 'attempts', ch.attempts) \
-                           FROM auth_private.challenges ch \
-                          WHERE ch.id = $7 AND ch.kind = 'factor' AND ch.data = $8::jsonb)) \
+           'challenge', (SELECT jsonb_build_object('expired', ch.expires_at <= now(), 'attempts', ch.attempts, \
+                                                   'data', ch.data) \
+                           FROM auth_private.challenges ch WHERE ch.id = $7 AND {answers})) \
            FROM {from}",
         owner_wait = owner_wait_sql("decode($5, 'hex')"),
         address_wait = wait_sql("mfa_address", "decode($6, 'hex')", &[(ADDRESS_FAILURES, &minutes)]),
@@ -531,7 +599,7 @@ pub async fn look(conn: &mut Conn, ask: &Ask) -> DbResult<Option<Look>> {
     let mut parts = vec![part("BEGIN", Vec::new())];
     parts.extend(ask.owner.locks());
     parts.push(read_part(ask));
-    let found = run(conn, &parts).await?.last().map(rows).transpose()?.and_then(|found| found.into_iter().next());
+    let found = run(conn, parts).await?.last().map(rows).transpose()?.and_then(|found| found.into_iter().next());
     if found.is_none() {
         conn.rollback().await?;
     }
@@ -601,13 +669,55 @@ pub async fn read(conn: &mut Conn, ask: &Ask) -> DbResult<Option<Look>> {
 
 fn read_part(ask: &Ask) -> Part {
     let (project, id) = ask.owner.ids();
-    let (challenge, data) = ask.answered().unzip();
-    let sql = match ask.owner {
-        Owner::Account { .. } => ACCOUNT_LOOK.as_str(),
-        Owner::Person(_) => PERSON_LOOK.as_str(),
-    };
+    let (answered, data) = ask.answered();
     let keys = (ask.owner_key(), ask.address_key());
-    part(sql, params![project, id, ask.session, ask.env(), keys.0, keys.1, challenge, data])
+    let mut values = params![project, id, ask.session, ask.env(), keys.0, keys.1, answered, data];
+    match ask.owner {
+        Owner::Account { .. } => {
+            values.extend(params![matches!(ask.answers, Some(Answers::Form))]);
+            part(ACCOUNT_LOOK.as_str(), values)
+        }
+        Owner::Person(_) => part(PERSON_LOOK.as_str(), values),
+    }
+}
+
+/// The accounts of the person `user` that have a second step of their own, each as the forms on `/account` ask for its
+/// code ([`Answers::Form`]) and with its [`Look`]. Opens a transaction that holds the person and these accounts; the
+/// caller ends it.
+pub async fn look_at_accounts(
+    conn: &mut Conn,
+    user: Uuid,
+    session: Uuid,
+    address: IpAddr,
+) -> DbResult<Vec<(Ask, Look)>> {
+    #[derive(Deserialize)]
+    struct Guarded {
+        project: Uuid,
+        id: Uuid,
+    }
+    let guarded = format!(
+        "SELECT jsonb_build_object('project', c.project_id, 'id', {ACCOUNT_ID}) FROM auth.consents c \
+          WHERE c.user_id = $1 \
+            AND EXISTS (SELECT 1 FROM auth_private.factors f \
+                         WHERE f.user_id = c.user_id AND f.project_id = c.project_id AND f.verified_at IS NOT NULL) \
+          ORDER BY c.project_id FOR NO KEY UPDATE OF c"
+    );
+    let mut parts = vec![part("BEGIN", Vec::new())];
+    parts.extend(Owner::Person(user).locks());
+    parts.push(part(guarded, params![user]));
+    let accounts: Vec<Guarded> = run(conn, parts).await?.last().map(rows).transpose()?.unwrap_or_default();
+    let asks = accounts.into_iter().map(|Guarded { project, id }| {
+        let owner = Owner::Account { project, id };
+        Ask { owner, session: Some(session), preview: None, address, answers: Some(Answers::Form) }
+    });
+    let asks: Vec<Ask> = asks.collect();
+    if asks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let looks = run(conn, asks.iter().map(read_part).collect()).await?;
+    let look = |look| rows::<Look>(look)?.pop().ok_or_else(|| DbError::Decode("a held account has no look".into()));
+    let looks = looks.iter().map(look).collect::<DbResult<Vec<_>>>()?;
+    Ok(asks.into_iter().zip(looks).collect())
 }
 
 // ------------------------------------------------------------------ codes
@@ -693,12 +803,12 @@ fn recovery_hash(factor: Uuid, code: &str) -> Option<String> {
     Some(HEXLOWER.encode(&crypto::sha256(&[factor.as_bytes(), code.as_bytes()].concat())))
 }
 
-/// Writes a wrong code down and commits: one of an authenticator for the owner and at its challenge, a recovery code
-/// for the session (before there is one the page counts them itself), both for the address. `true` when no further code
-/// of the owner is looked at from now on and they have not heard of it today: somebody has their password.
+/// Writes a wrong code down and commits: one of an authenticator for the owner, a recovery code for the session, both
+/// for the address and at what they answer. `true` when no further code of the owner is looked at from now on and they
+/// have not heard of it today: somebody has their password.
 pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
     let recovery = kind == Kind::RecoveryCode;
-    let (challenge, data) = ask.answered().unzip();
+    let (answered, data) = ask.answered();
     let (counted, key) = if recovery {
         ("mfa_recovery", ask.session.map(|session| session.simple().to_string()))
     } else {
@@ -706,7 +816,7 @@ pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
     };
     let results = run(
         conn,
-        &[
+        vec![
             part(
                 "INSERT INTO auth_private.attempts (kind, key) \
                  SELECT v.kind, decode(v.key, 'hex') \
@@ -716,8 +826,8 @@ pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
             ),
             part(
                 "UPDATE auth_private.challenges SET attempts = attempts + 1 \
-                  WHERE id = $1 AND kind = 'factor' AND data = $2::jsonb",
-                params![challenge, data],
+                  WHERE id = $1 AND kind IN ('factor', 'second_step') AND data = coalesce($2::jsonb, data)",
+                params![answered, data],
             ),
             part(LOCKOUT_NOTICE.as_str(), params![ask.owner_key(), ask.owner.key(false), !recovery]),
             part("COMMIT", Vec::new()),
@@ -741,7 +851,7 @@ static LOCKOUT_NOTICE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The statements of one change after a [`look`]. The caller adds its own and commits all of them in one round trip.
+/// The statements of one round trip, as after a [`look`]: the caller adds its own and commits all of them together.
 #[derive(Debug, Default)]
 pub struct Writes {
     parts: Vec<Part>,
@@ -751,7 +861,7 @@ pub struct Writes {
     notice: Option<(usize, String, Change)>,
 }
 
-/// What a change did ([`Writes::commit`]).
+/// What they did.
 pub struct Written {
     pub results: Vec<StatementResult>,
     /// Sessions that ended, for the Data API.
@@ -760,8 +870,15 @@ pub struct Written {
     pub notice: Option<(String, Change)>,
 }
 
+impl Written {
+    /// The statement at this place wrote something.
+    pub fn wrote(&self, at: usize) -> bool {
+        self.results.get(at).is_some_and(|result| affected(result) > 0)
+    }
+}
+
 impl Writes {
-    /// Adds a statement and returns its place in the results of [`Self::commit`].
+    /// Adds a statement and returns its place in the results.
     pub fn add(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) -> usize {
         self.parts.push(part(sql, params));
         self.parts.len() - 1
@@ -770,7 +887,12 @@ impl Writes {
     /// Runs them all, and commits.
     pub async fn commit(mut self, conn: &mut Conn) -> DbResult<Written> {
         self.add("COMMIT", Vec::new());
-        let results = run(conn, &self.parts).await?;
+        self.run(conn).await
+    }
+
+    /// Runs them all: where no transaction is open they are one of their own.
+    pub async fn run(self, conn: &mut Conn) -> DbResult<Written> {
+        let results = run(conn, self.parts).await?;
         let mut ended = Ended::default();
         for at in self.ended {
             ended.add(Ended::of(results.get(at))?);
@@ -823,7 +945,7 @@ impl Writes {
     }
 
     /// Adds a statement that ends sessions and says which ([`Ended::of`]).
-    fn ends(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) {
+    pub fn ends(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) {
         let at = self.add(sql, params);
         self.ended.push(at);
     }
@@ -851,8 +973,8 @@ pub fn passed(ask: &Ask, look: &Look, proof: &Proof) -> Writes {
             None
         }
     };
-    if let Some((challenge, _)) = ask.challenge {
-        writes.add("DELETE FROM auth_private.challenges WHERE id = $1", params![challenge]);
+    if let (Some(answered), _) = ask.answered() {
+        writes.add("DELETE FROM auth_private.challenges WHERE id = $1", params![answered]);
     }
     let preview = ask.preview.is_some();
     if !preview {
@@ -917,6 +1039,15 @@ pub(crate) fn raise(writes: &mut Writes, r: &NewRefresh<'_>, proof: &Proof) -> u
         ],
     );
     writes.add(OPENING_ANSWER.as_str(), params![r.id])
+}
+
+/// The person whose single sign-on `session` is passed their own second step in it with `proof`.
+pub(crate) fn stepped(writes: &mut Writes, session: Uuid, proof: &Proof) {
+    writes.add(
+        "UPDATE auth_private.sessions SET step_factor = $2::uuid, step_method = $3, step_at = now() \
+          WHERE id = $1 AND project_id IS NULL",
+        params![session, proof.factor, proof.kind.method()],
+    );
 }
 
 /// Gives the new refresh token `$1` the step that the session `$2` passed in the same project and kind of environment,
@@ -994,17 +1125,39 @@ static ALL_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|_| "true".to
 
 /// Removes `factor`, and with the last one the recovery codes ([`Look::go_with`]). Whoever waits at the question for a
 /// code must not gain from that: then every session of the account that never passed a step ends, except the one that
-/// asks.
+/// asks. Of a person every other single sign-on ends that did not pass a factor which is left.
 pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
     let mut writes = Writes::default();
     let gone = look.go_with(factor);
-    let guarded = look.factors.iter().any(|f| f.verified && !gone.contains(&f.id));
+    let left: Vec<Uuid> = look.factors.iter().filter(|f| f.verified && !gone.contains(&f.id)).map(|f| f.id).collect();
+    let guarded = !left.is_empty();
     writes.add("DELETE FROM auth_private.factors WHERE id = ANY($1::uuid[])", params![array(&gone)]);
     if let Some(factor) = look.factor(factor).filter(|factor| factor.verified) {
         writes.tell(ask.owner, look, Change::Removed { kind: factor.kind, last: !guarded });
     }
-    if let (Some(project), true, false) = (ask.owner.ids().0, look.guarded(), guarded) {
-        writes.end(&STEPLESS_ENDS, look.user, project, ask.session);
+    match ask.owner.ids().0 {
+        Some(project) if look.guarded() && !guarded => {
+            writes.end(&STEPLESS_ENDS, look.user, project, ask.session);
+        }
+        None if look.guarded() => {
+            // The one that asks goes on with another device of theirs, or without a step as everybody then does.
+            let next = look.devices().map(|device| device.id).find(|id| left.contains(id));
+            writes.add(
+                "UPDATE auth_private.sessions \
+                    SET step_factor = $2::uuid, step_method = CASE WHEN $2::uuid IS NOT NULL THEN step_method END, \
+                        step_at = CASE WHEN $2::uuid IS NOT NULL THEN step_at END \
+                  WHERE id = $1 AND NOT coalesce(step_factor = ANY($3::uuid[]), false)",
+                params![ask.session, next, array(&left)],
+            );
+            writes.ends(
+                sessions_sql(
+                    "user_id = $1 AND project_id IS NULL AND id IS DISTINCT FROM $2::uuid \
+                     AND NOT coalesce(step_factor = ANY($3::uuid[]), false)",
+                ),
+                params![look.user, ask.session, array(&left)],
+            );
+        }
+        _ => {}
     }
     writes
 }
@@ -1102,8 +1255,13 @@ pub fn forgive(owner: Owner) -> Part {
         Owner::Account { project, id } => {
             part(forgive_account_sql("$1::uuid", "$2::uuid", "true"), params![project, id])
         }
-        Owner::Person(id) => part(forgive_sql("uuid_send($1::uuid)", "true"), params![id]),
+        Owner::Person(id) => part(forgive_person_sql("$1::uuid", "true"), params![id]),
     }
+}
+
+/// [`forgive`] of a person, `id` as SQL, while `guard` holds.
+pub(crate) fn forgive_person_sql(id: &str, guard: &str) -> String {
+    forgive_sql(&format!("uuid_send({id})"), guard)
 }
 
 /// [`forgive`] of an account, `project` and `id` as SQL, while `guard` holds.
@@ -1162,7 +1320,7 @@ pub async fn challenge(conn: &mut Conn, ask: &Ask, factor: Uuid, id: Uuid) -> Db
             params![factor, id],
         ));
     }
-    let results = run(conn, &parts).await?;
+    let results = run(conn, parts).await?;
     Ok(results.get(answer).map(rows).transpose()?.and_then(|found| found.into_iter().next()))
 }
 
@@ -1192,6 +1350,40 @@ static CHALLENGE: LazyLock<String> = LazyLock::new(|| {
         consented = consented("c"),
     )
 });
+
+/// Adds the ticket `id` of the person `user`, who has passed the first step on the pages and is asked for a code now:
+/// only that person's codes answer it, and `data` waits with it. Returns the place of its row. There is none when they
+/// have no second step, or when the `attempt` of their password is over.
+pub(crate) fn ticket(writes: &mut Writes, id: Uuid, user: Uuid, data: Value, attempt: Option<&Attempt>) -> usize {
+    let mut values = params![id, user, data];
+    values.extend(Attempt::params(attempt));
+    let made = writes.add(TICKET.as_str(), values);
+    writes.add(
+        format!(
+            "DELETE FROM auth_private.challenges WHERE id IN ( \
+               SELECT id FROM auth_private.challenges WHERE user_id = $1 AND kind = 'second_step' \
+                ORDER BY created_at DESC, id DESC OFFSET {CHALLENGES})"
+        ),
+        params![user],
+    );
+    made
+}
+
+static TICKET: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO auth_private.challenges (id, kind, user_id, data, expires_at) \
+         SELECT $1::uuid, 'second_step', $2::uuid, $3::jsonb, now() + interval '{TICKET_S} seconds' \
+          WHERE {good} AND NOT {gate}",
+        good = Attempt::good_sql("$2::uuid", 4),
+        gate = pages_gate("$2::uuid", "NULL::uuid"),
+    )
+});
+
+/// The key of the one mail a day to the person `id` whose right password somebody typed at a project's API, where it
+/// opens nothing because of their second step.
+pub(crate) fn typed_key(id: Uuid) -> String {
+    format!("{}06", Owner::Person(id).key(false))
+}
 
 // ------------------------------------------------------------------ new factors
 
@@ -1252,11 +1444,18 @@ impl RecoveryCodes {
     /// id, and its old codes end.
     pub fn new(owner: Owner, look: &Look, name: &str) -> AppResult<(Self, Writes)> {
         let mut writes = Writes::default();
+        let set = Self::add(&mut writes, owner, look, name)?;
+        let first = look.recovery().is_none();
+        writes.tell(owner, look, if first { Change::Added(Kind::RecoveryCode) } else { Change::NewCodes });
+        Ok((set, writes))
+    }
+
+    /// [`Self::new`] among other `writes`, whose mail to the owner is enough.
+    pub fn add(writes: &mut Writes, owner: Owner, look: &Look, name: &str) -> AppResult<Self> {
         let factor = match look.recovery() {
             Some(factor) => {
                 writes.add("DELETE FROM auth_private.recovery_codes WHERE factor_id = $1", params![factor.id]);
                 writes.add("UPDATE auth_private.factors SET updated_at = now() WHERE id = $1", params![factor.id]);
-                writes.tell(owner, look, Change::NewCodes);
                 factor.id
             }
             None => {
@@ -1266,7 +1465,6 @@ impl RecoveryCodes {
                      VALUES ($1, $2, $3, 'recovery_code', $4, now())",
                     params![id, look.user, owner.ids().0, name],
                 );
-                writes.tell(owner, look, Change::Added(Kind::RecoveryCode));
                 id
             }
         };
@@ -1276,7 +1474,7 @@ impl RecoveryCodes {
             "INSERT INTO auth_private.recovery_codes (factor_id, hash) SELECT $1, unnest($2::text[])",
             params![factor, array(&hashes)],
         );
-        Ok((Self { factor, codes }, writes))
+        Ok(Self { factor, codes })
     }
 }
 

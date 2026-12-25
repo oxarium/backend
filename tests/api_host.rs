@@ -26,7 +26,9 @@ use oxarium_backend::wsdb::Conn;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
-use two_projects::{Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, issuer, site, site_with};
+use two_projects::{
+    Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, github_site, issuer, site, site_with,
+};
 use uuid::Uuid;
 
 /// Test 1: one person with an account in A and in B. A's token at B's host is `403 bad_jwt`, also
@@ -653,7 +655,7 @@ async fn a_project_api_takes_the_account_password_first() {
     assert_eq!(try_password(&site.b, own).await, StatusCode::BAD_REQUEST);
 
     // A rehash whose password changed after the check writes nothing.
-    use oxarium_backend::enduser::store::{self, PasswordCheck};
+    use oxarium_backend::enduser::store::PasswordCheck;
     let state = &site.stack.app.state;
     let person: Uuid = serde_json::from_value(json!(
         site.stack.text(format!("SELECT id::text FROM auth.users WHERE email = '{EMAIL}'")).await
@@ -672,7 +674,8 @@ async fn a_project_api_takes_the_account_password_first() {
         .unwrap();
     admin.close().await.ok();
     let mut conn = oxarium_backend::enduser::connect(state, site.stack.owner.workspace_id).await.unwrap();
-    store::rehash(&mut conn, person, &rehash).await.unwrap();
+    let (sql, params) = rehash.statement(person, None);
+    conn.execute(&sql, params).await.unwrap();
     drop(conn);
     assert_eq!(person_hash().await, "changed meanwhile");
     site.stack.teardown().await;
@@ -4685,7 +4688,8 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
     for way in ["updateUser", "the key", "the pages", "the first proof"] {
         let signed = site.sign_in(&site.a, "").await;
         let access = signed.body["access_token"].as_str().unwrap();
-        let person = claims_of(access)["sub"].as_str().unwrap().to_owned();
+        let claims = claims_of(access);
+        let (person, session) = (claims["sub"].as_str().unwrap(), claims["sid"].as_str().unwrap().parse().unwrap());
         let mut code = String::new();
         if way == "the first proof" {
             sqlx::raw_sql("UPDATE auth.users SET email_verified = false").execute(&mut admin).await.unwrap();
@@ -4707,7 +4711,7 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
                 }
                 "the pages" => {
                     let mut conn = connect(state, site.stack.owner.workspace_id).await.unwrap();
-                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, None).await;
+                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, session).await;
                     assert!(set.unwrap().is_some_and(|ended| !ended.is_empty()));
                     return;
                 }
@@ -5480,23 +5484,6 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
     assert_eq!(claims["amr"], json!([{ "method": "oauth", "timestamp": claims["amr"][0]["timestamp"] }]));
 }
 
-/// A site whose workspace has GitHub on (the stub, client `gh-client`), and the stub.
-async fn github_site() -> (Site, common::github::GitHub) {
-    let github = common::github::GitHub::start().await;
-    let (origin, host) = (github.base.clone(), github.host().to_owned());
-    let site = site_with(move |vars| {
-        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
-        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
-    })
-    .await;
-    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
-    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
-                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
-                                       "client_secret": "gh-secret" }] });
-    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
-    (site, github)
-}
-
 /// A hidden field of a page.
 fn field(html: &str, name: &str) -> String {
     let marker = format!("name=\"{name}\" value=\"");
@@ -6205,67 +6192,6 @@ async fn an_id_token_links_a_login_to_the_account_whose_token_asks() {
     assert!(site.account_identities(EMAIL).await.contains(&"google:g-11".to_owned()));
 }
 
-/// Every log line of this test binary from the first call on, at TRACE level.
-fn captured_logs() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
-    #[derive(Clone)]
-    struct Writer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Writer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
-        type Writer = Writer;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-    static LOGS: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
-    LOGS.get_or_init(|| {
-        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(Writer(buffer.clone()))
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
-        buffer
-    })
-    .clone()
-}
-
-/// The tables of the Workspace DB and of the control database whose rows hold `needle` as text.
-async fn tables_holding(site: &Site, needle: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut admin = site.stack.admin().await;
-    let mut owner = site.stack.app.owner_db.acquire().await.unwrap();
-    for (db, conn) in [("workspace", &mut admin), ("control", &mut *owner)] {
-        let tables: Vec<(String, String)> = sqlx::query_as(
-            "SELECT table_schema, table_name FROM information_schema.tables \
-              WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')",
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .unwrap();
-        for (schema, table) in tables {
-            let sql = format!("SELECT count(*) FROM \"{schema}\".\"{table}\" x WHERE x::text LIKE '%' || $1 || '%'");
-            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-                .bind(needle)
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap_or_else(|e| panic!("{db} {schema}.{table}: {e}"));
-            if n > 0 {
-                found.push(format!("{db} {schema}.{table}"));
-            }
-        }
-    }
-    found
-}
-
 /// `app_tokens` (auth.md "Scopes and tokens of the provider"): GitHub's token comes once, with the exchange
 /// (PKCE) or in the fragment, and is nowhere afterwards: no table of either database and no log line holds it
 /// or its first 8 characters. A refresh does not give it again.
@@ -6328,7 +6254,7 @@ async fn the_providers_token_comes_once_and_is_kept_nowhere() {
     let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
     for given in [&token, &second] {
         for needle in [given.as_str(), &given[..8]] {
-            assert_eq!(tables_holding(&site, needle).await, Vec::<String>::new(), "{needle} in a table");
+            assert_eq!(site.tables_holding(&[needle]).await, Vec::<String>::new(), "{needle} in a table");
             assert!(!logged.contains(needle), "{needle} in the log");
         }
     }

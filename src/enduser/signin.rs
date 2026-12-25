@@ -21,22 +21,24 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::crypto::{random_array, sha256};
-use crate::enduser::authorize::{continue_flow, csrf_ok};
+use crate::enduser::authorize::csrf_ok;
 use crate::enduser::clients::Client;
-use crate::enduser::connect;
 use crate::enduser::flow::{self, Flow, Ticket, token_hash};
 use crate::enduser::limits::{ADDRESS_FAILURES, Guess, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::mail::{self, Purpose};
 use crate::enduser::pages::{Lang, Page, T, form_target, html_to};
 use crate::enduser::store;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
+use crate::enduser::{clients, connect, factors, notices};
 use crate::error::AppResult;
 use crate::mailer::Priority;
 use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
-use crate::wsdb::Conn;
 
 pub mod provider;
+pub mod step;
+
+use step::{Proven, Then};
 
 /// auth.md "Sign-in methods": 10–128 characters.
 pub const PASSWORD_MIN: usize = 10;
@@ -373,69 +375,6 @@ async fn post(state: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Post, Response
     Ok(Post { form, c, pre })
 }
 
-/// Opens an SSO session for `user` in this browser and continues the flow;
-/// a browser new to the user may get the new-device notice.
-async fn signed_in(
-    state: &AppState,
-    ctx: &Ctx,
-    conn: &mut Conn,
-    c: &Context,
-    user: &store::User,
-    way: store::Way<'_>,
-) -> Response {
-    match open_session(state, ctx, conn, c, user, way, None).await {
-        Some(page) => page,
-        None => failure_page(ctx, c.lang, crate::error::AppError::internal("sign-in session not opened")),
-    }
-}
-
-/// [`signed_in`]; with a password's `attempt`, `None` means that it is over
-/// ([`store::Attempt`]): nothing was written, and the caller answers exactly
-/// like a wrong password.
-async fn open_session(
-    state: &AppState,
-    ctx: &Ctx,
-    conn: &mut Conn,
-    c: &Context,
-    user: &store::User,
-    way: store::Way<'_>,
-    attempt: Option<&store::Attempt>,
-) -> Option<Response> {
-    let user_id = user.id;
-    let opened = async {
-        let token = flow::new_token()?;
-        let replaced = ctx.sso_token().map(|t| token_hash(&t));
-        let (opened, replaced) = store::create_session(
-            conn,
-            &store::NewSession {
-                id: Uuid::now_v7(),
-                user_id,
-                token_hash: &token_hash(&token),
-                way,
-                ip: ctx.raw_ip.map(|ip| ip.to_string()),
-                user_agent: ctx.user_agent(),
-                replaces: replaced.as_deref(),
-                attempt,
-                project_id: None,
-            },
-        )
-        .await?;
-        // The browser's previous session went with this commit; the
-        // connection stays with the flow, so it is told from a task.
-        replaced.tell_later(state, ctx.tenant.workspace_id);
-        AppResult::Ok(opened.then_some(token))
-    };
-    match opened.await {
-        Ok(Some(token)) => {
-            let device = crate::enduser::notices::device_seen(state, ctx, conn, user_id, &user.email, c.lang).await;
-            let cookies = [flow::sso_cookie(&token), device];
-            Some(continue_flow(state, ctx, conn, c.flow.as_ref(), &token, &cookies).await)
-        }
-        Ok(None) => None,
-        Err(err) => Some(failure_page(ctx, c.lang, err)),
-    }
-}
-
 /// Where the limits and the password are checked again after the hash, for
 /// what was written meanwhile.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -486,6 +425,11 @@ pub(crate) enum PasswordOutcome {
 /// With `project`, that project's ban makes the user [`PasswordOutcome::Inactive`]
 /// too, read in the same query.
 ///
+/// At a project's API the password of a person who has a second step on the
+/// workspace's pages is a wrong one, all the way (docs/auth-parity.md section
+/// 4, rule 4): the same hashes, count, statements and answer. They hear of it
+/// by mail, once a day.
+///
 /// [`Limits::guess`]: crate::enduser::limits::Limits::guess
 pub(crate) async fn check_password(
     state: &AppState,
@@ -519,12 +463,13 @@ pub(crate) async fn check_password(
     let stored = check.user.as_ref().and(check.hash.clone());
     let (source, set_at) = (check.source(), check.set_at.clone());
     let verified = state.passwords.verify_in(project, password.clone(), stored).await?;
+    let valid = verified.valid && !check.guarded;
     // At a project's API a failed attempt costs a second hash: the newest
     // waiting sign-up's password, else a dummy, so its time tells nothing
     // (rule 6). One that gets in costs one hash (auth.md "Cost per
     // operation"). The person's password went first: a stranger's sign-up
     // does not lock them out (rule 5).
-    if !verified.valid && way != store::PasswordWay::Pages {
+    if !valid && way != store::PasswordWay::Pages {
         let waiting = state.passwords.verify_in(project, password.clone(), check.waiting_hash.clone()).await?.valid;
         if waiting {
             return Ok(PasswordOutcome::NotConfirmed);
@@ -532,16 +477,30 @@ pub(crate) async fn check_password(
     }
     let known = check.user.is_some();
     let mut over = false;
-    if verified.valid && limits == Recheck::Here {
-        // While it hashed, failures may have been written (another replica)
-        // or a new password set: then a right one counts like a wrong one.
+    if valid && limits == Recheck::Here {
+        // While it hashed, failures may have been written (another replica),
+        // a new password set or a second step: then a right one counts like
+        // a wrong one.
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         let now = store::password_check(&mut conn, email, &user_key, &address_key, project, way).await?;
-        over = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES || now.set_at != set_at;
+        let failed = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES;
+        over = failed || now.guarded || now.set_at != set_at;
     }
-    let Some(user) = check.user.filter(|_| verified.valid && !over) else {
+    let elsewhere = check.user.as_ref().filter(|_| verified.valid && check.guarded);
+    let elsewhere = elsewhere.map(|user| factors::typed_key(user.id));
+    let Some(user) = check.user.filter(|_| valid && !over) else {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        store::password_failed(&mut conn, &user_key, &address_key).await?;
+        let tell = store::password_failed(&mut conn, &user_key, &address_key, elsewhere.as_deref()).await?;
+        if tell && let Some(api) = &ctx.api {
+            let (state, tenant, project) = (state.clone(), ctx.tenant.clone(), api.project.project_ref.clone());
+            let (lang, to) = (ctx.lang(None), email.to_owned());
+            // The answer does not wait for it: how long it takes tells nothing.
+            tokio::spawn(async move {
+                if let Ok(Some(client)) = clients::find(&state, tenant.workspace_id, &project).await {
+                    notices::password_elsewhere(&state, &tenant, lang, &to, &client.branding.app_name);
+                }
+            });
+        }
         // The failure that locks the user out: one "was this you?" a day.
         // Guesses sent together all read the same count before their hash,
         // so those in flight count too.
@@ -549,7 +508,7 @@ pub(crate) async fn check_password(
             && check.user_failures + ahead + 1 >= USER_FAILURES
             && store::lockout_notice_claim(&mut conn, &user_key).await.unwrap_or(false)
         {
-            crate::enduser::notices::locked_out(state, &ctx.tenant, ctx.lang(None), email);
+            notices::locked_out(state, &ctx.tenant, ctx.lang(None), email);
         }
         return Ok(PasswordOutcome::Wrong);
     };
@@ -616,25 +575,17 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
             Err(CodeError::App(err)) => failure_page(&ctx, c.lang, err),
         };
     }
-    let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
+    let conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    match open_session(&state, &ctx, &mut conn, &c, &user, "pwd".into(), Some(&attempt)).await {
-        Some(page) => {
-            if let Some(rehash) = rehash
-                && let Err(err) = store::rehash(&mut conn, user.id, &rehash).await
-            {
-                tracing::warn!(error = %err, "password rehash failed");
-            }
-            page
-        }
+    let proven = Proven { attempt: Some(&attempt), rehash: rehash.as_ref(), ..Proven::of(&user, "pwd") };
+    match step::sign_in(&state, &ctx, conn, (&c, pre.as_str()), &proven).await {
+        Ok(Some(page)) => page,
         // Right password, but while it hashed the limits were reached or
-        // somebody set a new one: counted and answered like a wrong one.
-        None => match attempt.failed(&mut conn).await {
-            Ok(()) => again(T::BadCredentials, StatusCode::UNAUTHORIZED),
-            Err(err) => failure_page(&ctx, c.lang, err.into()),
-        },
+        // somebody set a new one.
+        Ok(None) => again(T::BadCredentials, StatusCode::UNAUTHORIZED),
+        Err(err) => failure_page(&ctx, c.lang, err),
     }
 }
 
@@ -865,7 +816,9 @@ async fn code_verified(state: &AppState, ctx: &Ctx, pre: &str, row: store::CodeR
             match store::user_by_verified_email(&mut conn, &ctx.macs, &row.email, c.signup_open(ctx), "email", None)
                 .await
             {
-                Ok(Some(user)) if user.active() => signed_in(state, ctx, &mut conn, &c, &user, amr.into()).await,
+                Ok(Some(user)) if user.active() => {
+                    step::signed_in(state, ctx, conn, (&c, pre), &Proven::of(&user, amr)).await
+                }
                 Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
                 Err(err) => failure_page(ctx, c.lang, err.into()),
             }
@@ -1031,7 +984,8 @@ pub async fn link(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Respo
 
 /// `POST /signin/password/set`: the new password after a verified code
 /// (sign-up creates the user; reset changes the password and ends every
-/// other session).
+/// other session). It is stored with the session that opens, so for whoever
+/// has a second step only after that one.
 pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let Post { form, c, pre } = match post(&state, &ctx, &body).await {
         Ok(post) => post,
@@ -1062,17 +1016,9 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Ok(_) => return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => return failure_page(&ctx, c.lang, err.into()),
     };
-    let ended = match store::set_password(&mut conn, user.id, &hash, &ticket.email, None).await {
-        Ok(ended) => ended.unwrap_or_default(),
-        Err(err) => return failure_page(&ctx, c.lang, err.into()),
-    };
-    if ticket.intent == "reset" {
-        crate::enduser::notices::password_changed(&state, &ctx.tenant, c.lang, &user.email);
-    }
-    let page = signed_in(&state, &ctx, &mut conn, &c, &user, "pwd".into()).await;
-    drop(conn);
-    ended.tell(&state, ctx.tenant.workspace_id).await;
-    page
+    let then = Then::Password { hash: &hash, reset: ticket.intent == "reset" };
+    let proven = Proven { then, ..Proven::of(&user, "pwd") };
+    step::signed_in(&state, &ctx, conn, (&c, pre.as_str()), &proven).await
 }
 
 #[cfg(test)]

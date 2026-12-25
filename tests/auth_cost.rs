@@ -1,18 +1,24 @@
 //! What a sign-in costs the Workspace DB (auth.md "Cost per operation",
 //! docs/auth-parity.md rules 3.1 and 3.4): round trips and commits of a
 //! password sign-in, a refresh and `getUser` through `/auth/v1`, and of the
-//! hosted sign-in's calls at both hosts; no connection waits on a password
-//! hash; and parallel guesses cannot pass the failure limit while their
-//! hashes run without a connection.
+//! hosted sign-in's calls at both hosts; what the second step costs, and that
+//! it costs nothing without one; no connection waits on a password hash; and
+//! parallel guesses cannot pass the failure limit while their hashes run
+//! without a connection.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/browser.rs"]
+mod browser;
 mod common;
+#[path = "common/two_projects.rs"]
+mod two_projects;
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
+use browser::Browser;
 use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
 use oxarium_backend::enduser::connect;
@@ -20,6 +26,7 @@ use oxarium_backend::enduser::flow::{new_token, token_hash};
 use oxarium_backend::enduser::store::{NewGrant, create_grant};
 use oxarium_backend::http::extract::PeerAddr;
 use oxarium_backend::state::AppState;
+use oxarium_backend::totp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -205,6 +212,135 @@ async fn a_reset_of_the_second_step_stays_within_its_round_trips() {
     stack.teardown().await;
 }
 
+/// The code that the authenticator app with `secret` shows so many seconds from now.
+fn shown(secret: &str, seconds: i64) -> String {
+    let at = totp::now_unix().checked_add_signed(seconds).unwrap();
+    totp::generate(totp::decode_secret(secret).unwrap(), at).unwrap()
+}
+
+/// Asking for a second step and answering with a code, the first one of a device, a wrong one and a right one: the
+/// account is held and read, then one write.
+#[tokio::test]
+async fn a_second_step_stays_within_its_round_trips() {
+    let (stack, key, email) = site(&[]).await;
+    let state = stack.app.state.clone();
+    let peer = "203.0.113.7:40000";
+    let mut admin = stack.admin().await;
+    let mut cost = [("challenge", NONE_YET), ("first", NONE_YET), ("wrong", NONE_YET), ("right", NONE_YET)];
+    for _ in 0..3 {
+        let (status, session) = sign_in(&state, peer, &key, &email, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let mut access = session["access_token"].as_str().unwrap().to_owned();
+        let new = json!({ "factor_type": "totp", "friendly_name": "phone" });
+        let (status, device) =
+            call(&state, peer, Method::POST, "/auth/v1/factors", &key, Some(&access), Some(new)).await;
+        assert_eq!(status, StatusCode::OK, "{device}");
+        let (factor, secret) = (device["id"].as_str().unwrap(), device["totp"]["secret"].as_str().unwrap());
+        for (at, seconds, expected) in [(1, 0, 200), (2, -3600, 422), (3, 0, 200)] {
+            // The same code passes once, and all this may fall into its 30 seconds.
+            sqlx::query("UPDATE auth_private.factors SET last_step = 0").execute(&mut admin).await.unwrap();
+            let path = format!("/auth/v1/factors/{factor}/challenge");
+            let before = state.wsdb.counts();
+            let (status, challenge) =
+                call(&state, peer, Method::POST, &path, &key, Some(&access), Some(json!({}))).await;
+            cost[0].1 = fewest(cost[0].1, before, state.wsdb.counts());
+            assert_eq!(status, StatusCode::OK, "{challenge}");
+            let path = format!("/auth/v1/factors/{factor}/verify");
+            let answer = json!({ "challenge_id": challenge["id"], "code": shown(secret, seconds) });
+            let before = state.wsdb.counts();
+            let (status, answered) = call(&state, peer, Method::POST, &path, &key, Some(&access), Some(answer)).await;
+            cost[at].1 = fewest(cost[at].1, before, state.wsdb.counts());
+            assert_eq!(status, expected, "{answered}");
+            if let Some(raised) = answered["access_token"].as_str() {
+                access = raised.to_owned();
+            }
+        }
+        sqlx::query("DELETE FROM auth_private.factors").execute(&mut admin).await.unwrap();
+    }
+    let budget = [("challenge", (1, 1)), ("first", (2, 1)), ("wrong", (2, 1)), ("right", (2, 1))];
+    assert_eq!(cost, budget, "a second step (round trips, commits)");
+    stack.teardown().await;
+}
+
+/// How often a statement has looked into the table of the factors. A connection hands in what it counted when it ends,
+/// so all the others end first.
+async fn looks_at_factors(stack: &Stack) -> i64 {
+    let left = "SELECT count(*) FILTER (WHERE NOT pg_terminate_backend(pid, 5000)) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'";
+    assert_eq!(stack.scalar(left).await, 0, "connections that did not end");
+    let looks = "SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_all_tables \
+                  WHERE relid = 'auth_private.factors'::regclass";
+    stack.scalar(looks).await
+}
+
+/// Who has no second step pays nothing for it: neither the sign-in with a password of the account's own nor a refresh
+/// nor `getUser` looks into the table of the factors. The password of the workspace's pages opens a project's API only
+/// as long as its person has no second step there, so that check looks once.
+#[tokio::test]
+async fn without_a_second_step_nobody_looks_for_one() {
+    const TIMES: i64 = 100;
+    let (stack, key, email) = site(&[]).await;
+    let state = stack.app.state.clone();
+    let peer = "203.0.113.7:40000";
+    let (status, first) = sign_in(&state, peer, &key, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let mut admin = stack.admin().await;
+    let own = "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+               SELECT project_id, user_id, hash FROM auth.consents JOIN auth_private.passwords USING (user_id)";
+    sqlx::query(own).execute(&mut admin).await.unwrap();
+    drop(admin);
+
+    let before = looks_at_factors(&stack).await;
+    let mut session = first;
+    for _ in 0..TIMES {
+        let (status, new) = sign_in(&state, peer, &key, &email, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{new}");
+        session = new;
+    }
+    for _ in 0..TIMES {
+        let (status, next) = refresh(&state, peer, &key, session["refresh_token"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        session = next;
+    }
+    for _ in 0..TIMES {
+        let (status, user) = get_user(&state, peer, &key, session["access_token"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{user}");
+    }
+    assert_eq!(looks_at_factors(&stack).await - before, 0, "an account with a password of its own");
+
+    let mut admin = stack.admin().await;
+    sqlx::query("DELETE FROM auth_private.project_passwords").execute(&mut admin).await.unwrap();
+    drop(admin);
+    let before = looks_at_factors(&stack).await;
+    for _ in 0..TIMES {
+        let (status, new) = sign_in(&state, peer, &key, &email, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{new}");
+    }
+    assert_eq!(looks_at_factors(&stack).await - before, TIMES, "the password of the workspace's pages");
+    stack.teardown().await;
+}
+
+/// The way over the workspace's pages from the password to the app's code: the check, the session with the code's
+/// project, the browser, the code. A second step adds the page that asks for it.
+#[tokio::test]
+async fn the_pages_sign_in_within_their_round_trips() {
+    let site = two_projects::site().await;
+    let state = site.stack.app.state.clone();
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.password().await.onward().await.expect("the first sign-in");
+
+    let mut plain = NONE_YET;
+    for _ in 0..3 {
+        let mut browser = Browser::at(&site, &site.a).await;
+        let before = state.wsdb.counts();
+        browser.password().await;
+        plain = fewest(plain, before, state.wsdb.counts());
+        assert!(browser.code().is_some(), "{}", browser.page.text);
+    }
+    println!("password on the pages, up to the app's code (round trips, commits): {plain:?}");
+    site.stack.teardown().await;
+}
+
 /// One call of an app that uses the hosted sign-in: a form, or without one a read.
 async fn app_call(state: &AppState, address: &str, authorization: &str, asked: &[(&str, &str)]) -> (StatusCode, Value) {
     let method = if asked.is_empty() { Method::GET } else { Method::POST };
@@ -262,9 +398,10 @@ async fn the_hosted_sign_ins_calls_cost_the_same_at_both_hosts() {
                 scope: "openid email profile offline_access",
                 nonce: None,
                 env: "production",
+                step: None,
             };
             let mut conn = connect(&state, ws).await.unwrap();
-            create_grant(&mut conn, &grant).await.unwrap();
+            assert!(create_grant(&mut conn, &grant).await.unwrap());
             drop(conn);
             let mut tokens = Value::Null;
             for (what, spent) in &mut cost {

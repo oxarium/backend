@@ -184,6 +184,15 @@ fn stored_under<'a>(metadata: &'a Metadata, ours: impl IntoIterator<Item = (&'a 
     fields
 }
 
+/// A verified factor of an account, as its access token names it.
+#[derive(Serialize, Deserialize)]
+pub struct Factor<'a> {
+    id: Uuid,
+    factor_type: &'a str,
+    #[serde(skip_serializing)]
+    status: &'a str,
+}
+
 /// GoTrue's user object. What an account does not have is `""` (`email`, `phone`) or left out, as there.
 #[derive(Serialize)]
 pub struct User<'a> {
@@ -277,6 +286,15 @@ impl Profile {
     /// An account that the project's key made, nobody by signing up.
     fn by_key(&self) -> bool {
         matches!(self.made_by.as_deref(), Some("key" | "admin"))
+    }
+
+    /// The account's second step: the factors that are verified, `None` without one. A policy asks by it for `aal2`
+    /// from whoever has one, so factors that cannot be read are an error and not none.
+    pub fn second_step(&self) -> AppResult<Option<Vec<Factor<'_>>>> {
+        let Some(Json(factors)) = &self.factors else { return Ok(None) };
+        let mut factors: Vec<Factor> = serde_json::from_str(factors.0.get()).map_err(AppError::internal)?;
+        factors.retain(|factor| factor.status == "verified");
+        Ok(Some(factors).filter(|factors| !factors.is_empty()))
     }
 
     /// GoTrue's user object, as the session that `way` opened sees it.
@@ -703,6 +721,22 @@ mod tests {
         assert_eq!(user["factors"], json!([{ "id": "f", "status": "verified", "phone": null }]));
         assert_eq!(ana.listed(None).value().unwrap().get("factors"), None);
         assert_eq!(self::ana().user(None).value().unwrap().get("factors"), None, "no key without any");
+    }
+
+    #[test]
+    fn the_second_step_is_what_is_verified() {
+        let [phone, tablet] = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let of = |stored: String| Profile { factors: Some(stored_as(&stored)), ..ana() };
+        let factor = |id: Uuid, kind: &str, status: &str| {
+            let name = "a \"name\"";
+            json!({ "id": id, "factor_type": kind, "status": status, "friendly_name": name, "phone": null })
+        };
+        let both = of(json!([factor(phone, "totp", "verified"), factor(tablet, "totp", "unverified")]).to_string());
+        let named = serde_json::to_value(both.second_step().unwrap()).unwrap();
+        assert_eq!(named, json!([{ "id": phone, "factor_type": "totp" }]));
+        assert!(of(json!([factor(tablet, "totp", "unverified")]).to_string()).second_step().unwrap().is_none());
+        assert!(ana().second_step().unwrap().is_none());
+        assert!(of("[{}]".to_owned()).second_step().is_err(), "one that cannot be read is not none");
     }
 
     #[test]

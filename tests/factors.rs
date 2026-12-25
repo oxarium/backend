@@ -10,10 +10,10 @@ mod common;
 mod two_projects;
 
 use browser::Browser;
-use common::stack::{Stack, api_host};
+use common::stack::{HOST, Stack, api_host};
 use futures_util::future::join_all;
 use http::{Method, StatusCode};
-use oxarium_backend::enduser::factors::{self, Ask, Check, Enrolment, Kind, Look, Owner, RecoveryCodes};
+use oxarium_backend::enduser::factors::{self, Answers, Ask, Check, Enrolment, Kind, Look, Owner, RecoveryCodes};
 use oxarium_backend::enduser::flow::token_hash;
 use oxarium_backend::enduser::relay::relay_workspace;
 use oxarium_backend::enduser::{connect, store};
@@ -21,7 +21,7 @@ use oxarium_backend::totp;
 use oxarium_backend::wsdb::{Conn, rows};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
-use two_projects::{Answer, EMAIL, Site, claims_of, site};
+use two_projects::{Answer, EMAIL, Site, captured_logs, claims_of, github_site, site};
 use uuid::Uuid;
 
 /// An authenticator in somebody's hand.
@@ -45,7 +45,7 @@ impl Device {
 }
 
 fn ask(owner: Owner, session: Option<Uuid>) -> Ask {
-    Ask { owner, session, preview: None, address: "192.0.2.1".parse().unwrap(), challenge: None }
+    Ask { owner, session, preview: None, address: "192.0.2.1".parse().unwrap(), answers: None }
 }
 
 async fn conn(stack: &Stack) -> Conn {
@@ -520,7 +520,7 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
     let shown = "SELECT count(*) FROM auth.consents WHERE factors -> 0 ->> 'last_challenged_at' IS NOT NULL";
     assert_eq!(stack.scalar(shown).await, 1);
     let found = async |conn: &mut Conn, ask: Ask, factor: Uuid| -> Option<(bool, bool)> {
-        let ask = Ask { challenge: Some((challenge, factor)), ..ask };
+        let ask = Ask { answers: Some(Answers::Challenge(challenge, factor)), ..ask };
         let look = factors::look(conn, &ask).await.unwrap().unwrap();
         conn.rollback().await.unwrap();
         look.challenge.map(|c| (c.expired, c.over()))
@@ -529,8 +529,8 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
     assert_eq!(found(&mut conn, second, phone.id).await, None, "another session");
     assert_eq!(found(&mut conn, first, tablet.id).await, None, "another factor");
     assert_eq!(found(&mut conn, preview, phone.id).await, None, "at a preview");
-    let answer = Ask { challenge: Some((challenge, phone.id)), ..first };
-    let elsewhere = Ask { challenge: Some((challenge, phone.id)), ..second };
+    let answers = Some(Answers::Challenge(challenge, phone.id));
+    let (answer, elsewhere) = (Ask { answers, ..first }, Ask { answers, ..second });
     factors::look(&mut conn, &elsewhere).await.unwrap().unwrap();
     factors::wrong(&mut conn, &elsewhere, Kind::Totp).await.unwrap();
     for n in 1..=5 {
@@ -850,6 +850,8 @@ async fn an_app_adds_passes_and_removes_a_second_step() {
     let mut session = Session::new(&site).await;
     assert_eq!(session.level(), "aal1 password");
     assert_eq!(session.user().await.get("factors"), None, "without any the key is missing");
+    let claim = |session: &Session<'_>| claims_of(&session.access).get("factors").cloned();
+    assert_eq!(claim(&session), None);
 
     let r = session.post("/factors", json!({ "factor_type": "totp", "friendly_name": "phone" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -887,11 +889,14 @@ async fn an_app_adds_passes_and_removes_a_second_step() {
     // A token that was used a moment ago, the one after it, and the access token of before.
     let used = session.refresh.clone();
     assert_eq!(session.refresh().await.status, StatusCode::OK);
-    assert_eq!(session.level(), "aal1 password");
+    assert_eq!((session.level(), claim(&session)), ("aal1 password".to_owned(), None), "it guards nothing yet");
     let (latest, access) = (session.refresh.clone(), session.access.clone());
     let r = session.answer(&phone, &phone.code(0)).await;
     assert_eq!(keys(&r.body), ["access_token", "expires_at", "expires_in", "refresh_token", "token_type", "user"]);
     assert_eq!(session.level(), "aal2 totp password");
+    // For policies that ask for `aal2` only from those who have a second step: also a session that did not pass it.
+    let named = Some(json!([{ "id": phone.id, "factor_type": "totp" }]));
+    assert_eq!((claim(&session), claim(&Session::new(&site).await)), (named.clone(), named));
     let factors = r.body["user"]["factors"].as_array().unwrap();
     assert_eq!(factors.len(), 1, "one that is not verified goes: {factors:?}");
     assert_eq!((&factors[0]["id"], &factors[0]["status"]), (&json!(phone.id), &json!("verified")));
@@ -925,7 +930,7 @@ async fn an_app_adds_passes_and_removes_a_second_step() {
     assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({ "id": phone.id })), "{}", r.text);
     assert_eq!(session.user().await.get("factors"), None);
     assert_eq!(session.refresh().await.status, StatusCode::OK);
-    assert_eq!(session.level(), "aal1 password");
+    assert_eq!((session.level(), claim(&session)), ("aal1 password".to_owned(), None));
     site.stack.teardown().await;
 }
 
@@ -946,6 +951,8 @@ async fn ways_in_change_only_after_the_second_step() {
     owner.pass(&phone).await;
     let r = owner.call(Method::DELETE, &format!("/factors/{}", tablet.id), None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (plain, mailed) = (Session::new(&site).await, Session::by_mail(&site).await);
+    assert_eq!((plain.level(), mailed.level()), ("aal1 password".into(), "aal1 otp".into()));
     // The other passed the person's own step, and in another app of the same sign-on the one of the account there.
     let mut persons = Session::new(&site).await;
     let claims = claims_of(&persons.access);
@@ -974,8 +981,6 @@ async fn ways_in_change_only_after_the_second_step() {
     .await;
     assert_eq!(persons.refresh().await.status, StatusCode::OK);
     assert_eq!((removed.level(), persons.level()), ("aal2 totp password".into(), "aal2 totp password".into()));
-    let (plain, mailed) = (Session::new(&site).await, Session::by_mail(&site).await);
-    assert_eq!((plain.level(), mailed.level()), ("aal1 password".into(), "aal1 otp".into()));
 
     let open = owner.enroll("open").await;
     let identity = owner.user().await["identities"][0]["identity_id"].as_str().unwrap().to_owned();
@@ -1825,23 +1830,16 @@ async fn a_reset_closes_the_way_through_the_pages_too() {
     assert!(last().contains(pages), "{}", last());
 
     // A new password there, and a second step of the person's own: whoever knows the password is not in with it.
-    let id: Uuid = person.parse().unwrap();
-    let mut conn = conn(&site.stack).await;
-    let hash = site.stack.app.state.passwords.hash(NEW_PASSWORD.to_owned()).await.unwrap();
-    let _ = store::set_password(&mut conn, id, &hash, EMAIL, None).await.unwrap().unwrap();
     let mut ana = Session::by_mail(&site).await;
     let phone = ana.enroll("phone").await;
     ana.pass(&phone).await;
-    let asking = ask(Owner::Person(id), None);
-    let tablet = enrol(&site.stack, &mut conn, &asking, "tablet").await;
-    let (check, _) = typed(&site.stack, &mut conn, &asking, &tablet, &tablet.code(0)).await;
-    assert!(matches!(check, Check::Right(_)), "{check:?}");
-    site.sql(
-        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, expires_at) \
-         SELECT uuidv7(), user_id, sha256(convert_to(hash, 'UTF8')), '{pwd}', now() + interval '1 day' \
-           FROM auth_private.passwords",
-    )
-    .await;
+    again.follow("view=forgot").await.send("/signin/email", &[("email", EMAIL)]).await;
+    again.type_code("/signin/code").await.send("/signin/password/set", &[("password", NEW_PASSWORD)]).await;
+    assert!(again.sso().is_some(), "{}", again.page.text);
+    let tablet = site.of_the_person("tablet").await;
+    let mut thief = Browser::at(&site, &site.b).await;
+    thief.send("/signin/password", &[("email", EMAIL), ("password", NEW_PASSWORD)]).await;
+    assert!(thief.step(&tablet.code(0)).await.sso().is_some(), "{}", thief.page.text);
     let on_the_pages = || {
         site.stack.text(
             "SELECT concat((SELECT string_agg(to_jsonb(p)::text, ' ') FROM auth_private.passwords p), ' ', \
@@ -1994,5 +1992,913 @@ async fn whatever_meets_a_second_step_leaves_no_token_that_did_not_pass() {
         owner.pass(&phone).await;
         passed.insert(owner.id());
     }
+    site.stack.teardown().await;
+}
+
+/// Whoever only reads the mail of an account signs in with a code and gets no further, whoever confirmed the address
+/// before: nobody, a mail of ours, a provider, the project's key or an import. The account joins its person with that
+/// sign-in. What nobody vouched for ends then, but not the second step: the mailbox would be a way to get rid of it.
+/// The console shows that it is older than the proof, until somebody passes it.
+#[tokio::test]
+async fn the_mailbox_alone_does_not_get_past_a_second_step() {
+    let site = site().await;
+    site.set(json!({ "manual_linking": true })).await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let post = async |path: &str, body: Value| site.call(&host, Method::POST, path, &key, Some(body)).await;
+    let hash = app.state.passwords.hash(NEW_PASSWORD.to_owned()).await.unwrap();
+    for by in ["nobody", "outside", "inside", "provider", "key", "source"] {
+        let (id, email) = (Uuid::now_v7(), format!("{by}@example.test"));
+        site.sql(&format!(
+            "INSERT INTO auth.users (id, email, email_verified) VALUES ('{id}', NULL, false); \
+             INSERT INTO auth.consents (user_id, project_id, email, confirmed_by, email_confirmed_at) \
+             SELECT '{id}', '{project}', '{email}', c, CASE WHEN c IS NOT NULL THEN now() END \
+               FROM (SELECT nullif('{by}', 'nobody') AS c) confirmed; \
+             INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+             VALUES ('{project}', '{id}', '{hash}')",
+            project = site.a_id
+        ))
+        .await;
+        let phone = site.set_up(Owner::Account { project: site.a_id, id }, "phone").await;
+        let r = post("/auth/v1/otp", json!({ "email": email })).await;
+        assert_eq!(r.status, StatusCode::OK, "{by}: {}", r.text);
+        let body = json!({ "email": email, "token": site.mail(&email).0, "type": "email" });
+        let mut reader = Session::of(&site, "", &post("/auth/v1/verify", body).await);
+        assert_eq!((&claims_of(&reader.access)["sub"], reader.level()), (&json!(id), "aal1 otp".to_owned()), "{by}");
+        let factor = reader.user().await["factors"][0].clone();
+        assert_eq!((&factor["id"], &factor["status"]), (&json!(phone.id), &json!("verified")), "{by}");
+
+        let login = "/user/identities/authorize?provider=github&skip_http_redirect=true";
+        let factor = json!({ "factor_type": "totp", "friendly_name": "mine" });
+        for (method, path, body, refusal) in [
+            (Method::PUT, "/user".to_owned(), Some(json!({ "password": "a password of theirs" })), "401"),
+            (Method::PUT, "/user".to_owned(), Some(json!({ "email": "theirs@example.test" })), "401"),
+            (Method::POST, "/factors".to_owned(), Some(factor), "403"),
+            (Method::POST, CODES.to_owned(), Some(json!({})), "403"),
+            (Method::GET, login.to_owned(), None, "403"),
+            (Method::DELETE, format!("/factors/{}", phone.id), None, "422"),
+        ] {
+            let r = reader.call(method.clone(), &path, body).await;
+            assert_eq!(refused(&r), format!("{refusal} insufficient_aal"), "{by}: {method} {path}: {}", r.text);
+        }
+
+        // The password of an account that nobody vouched for is gone: whoever signed up could have set it.
+        let vouched = !["nobody", "outside"].contains(&by);
+        let r = post("/auth/v1/token?grant_type=password", json!({ "email": email, "password": NEW_PASSWORD })).await;
+        assert_eq!(r.status == StatusCode::OK, vouched, "{by}: {}", r.text);
+        let page = format!("/v1/projects/{}/users/{id}", site.a_id);
+        let marked = async || app.get(&page, &admin.auth).await.body["factors"][0]["before_proof"].clone();
+        assert_eq!(marked().await, !vouched, "{by}");
+        reader.pass(&phone).await;
+        assert_eq!(marked().await, false, "{by}");
+        let r = reader.call(Method::PUT, "/user", Some(json!({ "password": "the owner's new password" }))).await;
+        assert_eq!(r.status, StatusCode::OK, "{by}: {}", r.text);
+    }
+    site.stack.teardown().await;
+}
+
+/// The other way around: a stranger signed up with the address of somebody else, where a project confirms none, and set
+/// a second step up. Once the owner of the address signs in with a mailed code, nothing that the stranger has opens the
+/// account. The owner sees whom to ask, and the reset leaves nothing of the stranger's.
+#[tokio::test]
+async fn a_second_step_left_by_a_stranger_opens_nothing_for_them() {
+    const LEE: &str = "lee@example.test";
+    let site = site().await;
+    site.set(json!({ "confirm_email": false })).await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
+    let post = async |path: &str, body: Value| site.call(&host, Method::POST, path, &key, Some(body)).await;
+    let password =
+        async || post("/auth/v1/token?grant_type=password", json!({ "email": LEE, "password": NEW_PASSWORD })).await;
+    let by_code = async |ask: &str, kind: &str| {
+        let r = post(ask, json!({ "email": LEE })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        post("/auth/v1/verify", json!({ "email": LEE, "token": site.mail(LEE).0, "type": kind })).await
+    };
+    let r = post("/auth/v1/signup", json!({ "email": LEE, "password": NEW_PASSWORD })).await;
+    let mut stranger = Session::of(&site, "", &r);
+    let id = claims_of(&stranger.access)["sub"].clone();
+    let phone = stranger.enroll("phone").await;
+    stranger.pass(&phone).await;
+    let codes = stranger.codes().await;
+    let mut beside = Session::of(&site, "", &password().await);
+    let waits = beside.challenge(&phone).await;
+
+    let owner = Session::of(&site, "", &by_code("/auth/v1/otp", "email").await);
+    assert_eq!((&claims_of(&owner.access)["sub"], owner.level()), (&id, "aal1 otp".to_owned()));
+    for session in [&mut stranger, &mut beside] {
+        assert_eq!(refused(&site.get_user(&site.a, "", &session.access).await), "403 session_not_found");
+        assert_eq!(refused(&session.refresh().await), "400 refresh_token_not_found");
+        site.forget_steps().await;
+        assert_eq!(refused(&session.verify(&phone, waits, &phone.code(0)).await), "403 session_not_found");
+        let r = session.post(&format!("{CODES}/verify"), json!({ "code": codes[0] })).await;
+        assert_eq!(refused(&r), "403 session_not_found");
+    }
+    assert_eq!(refused(&password().await), "400 invalid_credentials");
+    let r = owner.call(Method::PUT, "/user", Some(json!({ "password": "copper meadow drum nine" }))).await;
+    assert_eq!(refused(&r), "401 insufficient_aal");
+    site.sql("UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'").await;
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.send("/signin/email", &[("email", LEE)]).await;
+    browser.send("/signin/code", &[("code", &site.mailed_code(LEE))]).await.onward().await;
+    assert!(browser.asks("/signin/step"), "{}", browser.page.text);
+    assert!(browser.page.text.contains("If you did not set this up, ask"), "{}", browser.page.text);
+
+    let page = format!("/v1/projects/{}/users/{}", site.a_id, id.as_str().unwrap());
+    let r = app.get(&page, &admin.auth).await;
+    let factors = r.body["factors"].as_array().unwrap();
+    assert_eq!(factors.len(), 2, "{}", r.text);
+    assert!(factors.iter().all(|factor| factor["before_proof"] == true), "{}", r.text);
+    app.post(&format!("{page}/second-step/reset"), &admin.auth, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    let owner = Session::of(&site, "", &by_code("/auth/v1/recover", "recovery").await);
+    let r = owner.call(Method::PUT, "/user", Some(json!({ "password": "copper meadow drum nine" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body.get("factors"), None, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A secret is in the answer that gives it, and the recovery codes in theirs. Afterwards they are in no answer, page,
+/// file or mail, in no log line and in no row of either database, however they are written.
+#[tokio::test]
+async fn secrets_and_recovery_codes_are_shown_once_and_kept_nowhere() {
+    fn text(r: Answer) -> String {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.text
+    }
+    let logs = captured_logs();
+    let site = site().await;
+    let (app, admin) = (&site.stack.app, &site.stack.owner);
+    let mut later = Vec::new();
+    // Of an account, at its project's API. The second one is never verified.
+    let mut owner = Session::new(&site).await;
+    let (phone, open) = (owner.enroll("phone").await, owner.enroll("open").await);
+    later.push(owner.answer(&phone, &phone.no_code()).await.text);
+    later.push(text(owner.answer(&phone, &phone.code(0)).await));
+    let codes = owner.codes().await;
+    let r = owner.post(&format!("{CODES}/verify"), json!({ "code": codes[0] })).await;
+    let mut owner = Session::of(&site, "", &r);
+    later.extend([text(r), text(owner.refresh().await)]);
+    for path in ["/user", CODES] {
+        later.push(text(owner.call(Method::GET, path, None).await));
+    }
+    let person = site.person().await;
+    for path in [person.to_string(), format!("{person}/factors")] {
+        later.push(text(site.by_key(Method::GET, &path).await));
+    }
+
+    // Of the person, on the pages.
+    let mut browser = Browser::new(&site);
+    browser.open("/account").await.mailed().await.open("/account").await;
+    browser.send("/account/step", &[("name", "tablet")]).await;
+    let tablet = scanned(&browser);
+    browser.send("/account/step/verify", &[("code", &tablet.no_code())]).await;
+    later.push(browser.page.text.clone());
+    browser.send("/account/step/verify", &[("code", &tablet.code(0))]).await;
+    let persons = shown_codes(&browser);
+    later.push(browser.open("/account").await.page.text.clone());
+    site.forget_steps().await;
+    let at_a = format!("code_{}", site.a_id.simple());
+    browser.send("/account/export", &[(&at_a, &phone.code(0))]).await;
+    assert_eq!(browser.page.body["left_out"], Value::Null, "{}", browser.page.text);
+    later.push(browser.page.text.clone());
+    let mut second = Browser::new(&site);
+    second.open("/account").await.password().await.follow("recovery=1").await;
+    later.push(second.page.text.clone());
+    second.step(&persons[0]).await.open("/account").await;
+    assert_eq!(second.at, "/account", "{}", second.page.text);
+    later.push(second.page.text.clone());
+
+    let ws = admin.workspace_id;
+    for page in [format!("/v1/projects/{}/users/{person}", site.a_id), format!("/v1/workspaces/{ws}/users/{person}")] {
+        for path in [page.clone(), format!("{page}/export")] {
+            let r = app.get(&path, &admin.auth).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+            later.push(r.text);
+        }
+    }
+    relay_workspace(&app.state, ws).await.unwrap();
+    later.extend(app.state.mailer.captured().into_iter().map(|mail| format!("{mail:?}")));
+
+    let mut clear = Vec::new();
+    for device in [&phone, &open, &tablet] {
+        let base32 = totp::encode_secret(&device.secret);
+        clear.extend([base32.to_lowercase(), base32]);
+        clear.push(data_encoding::HEXLOWER.encode(&device.secret));
+        clear.push(data_encoding::BASE64_NOPAD.encode(&device.secret));
+        clear.push(data_encoding::BASE64URL_NOPAD.encode(&device.secret));
+    }
+    for code in codes.iter().chain(&persons) {
+        clear.extend([code.clone(), code.replace('-', "")]);
+    }
+    let clear: Vec<&str> = clear.iter().map(String::as_str).collect();
+    assert_eq!(site.tables_holding(&clear).await, Vec::<String>::new());
+    let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    for clear in clear {
+        assert!(!logged.contains(clear), "{clear} in the log");
+        assert!(!later.iter().any(|text| text.contains(clear)), "{clear} in an answer or a mail");
+    }
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ the sign-in pages
+
+impl Site {
+    /// The id of the person, and of their accounts.
+    async fn person(&self) -> Uuid {
+        self.stack.text(format!("SELECT id::text FROM auth.users WHERE email = '{EMAIL}'")).await.parse().unwrap()
+    }
+
+    /// An authenticator that the person set up for themselves, for the pages of the workspace.
+    async fn of_the_person(&self, name: &str) -> Device {
+        self.set_up(Owner::Person(self.person().await), name).await
+    }
+
+    /// An authenticator that guards `owner`.
+    async fn set_up(&self, owner: Owner, name: &str) -> Device {
+        let mut conn = conn(&self.stack).await;
+        let asking = ask(owner, None);
+        let device = enrol(&self.stack, &mut conn, &asking, name).await;
+        let (check, _) = typed(&self.stack, &mut conn, &asking, &device, &device.code(0)).await;
+        assert!(matches!(check, Check::Right(_)), "{check:?}");
+        self.forget_steps().await;
+        device
+    }
+
+    /// As if nobody had signed in or guessed for a while.
+    async fn later(&self) {
+        self.sql(
+            "DELETE FROM auth_private.sessions; DELETE FROM auth_private.attempts; \
+             UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'",
+        )
+        .await;
+        self.forget_steps().await;
+    }
+
+    async fn signed_in(&self) -> i64 {
+        self.stack.scalar("SELECT count(*) FROM auth_private.sessions WHERE project_id IS NULL").await
+    }
+}
+
+/// The browser has no cookie, and the page is at an end: its form is gone and it says `text`.
+fn shut(browser: &Browser<'_>, status: StatusCode, text: &str) {
+    assert_eq!((browser.page.status, browser.sso()), (status, None), "{}", browser.page.text);
+    assert!(!browser.asks("/signin/step") && browser.page.text.contains(text), "{}", browser.page.text);
+}
+
+const EXPIRED: &str = "This page has expired.";
+
+/// Every way in on the pages comes to the same question once the person has a second step of their own. Before the
+/// right code there is no cookie and no session, the page is of no use in another browser, and nothing is done of what
+/// waits for the code: no new password is stored and no login connected.
+#[tokio::test]
+async fn every_way_in_on_the_pages_asks_for_the_persons_second_step() {
+    let (site, github) = github_site().await;
+    let tablet = site.of_the_person("tablet").await;
+
+    /// Asked for the code, somebody who came in with `method` gets a session with the right one, and the app its own.
+    async fn passes(site: &Site, browser: &mut Browser<'_>, tablet: &Device, method: &str) {
+        assert!(browser.asks("/signin/step"), "{method}: {}", browser.page.text);
+        assert!(browser.page.text.contains("shows for Acme."), "{method}: {}", browser.page.text);
+        let (at, mut form) = (browser.at.clone(), browser.fields("/signin/step"));
+        let mut other = Browser::at(site, &site.a).await;
+        form.insert("csrf".to_owned(), other.fields("/signin/password")["csrf"].clone());
+        form.insert("code".to_owned(), tablet.code(0));
+        other.post("/signin/step", form).await;
+        shut(&other, StatusCode::BAD_REQUEST, EXPIRED);
+        other.open(&at).await;
+        shut(&other, StatusCode::BAD_REQUEST, EXPIRED);
+        browser.step(&tablet.no_code()).await;
+        assert_eq!((browser.page.status, browser.sso()), (StatusCode::UNAUTHORIZED, None), "{}", browser.page.text);
+        assert_eq!(site.signed_in().await, 0, "{method}");
+        browser.step(&tablet.code(0)).await;
+        assert!(browser.sso().is_some(), "{method}: {}", browser.page.text);
+        assert!(browser.onward().await.is_some(), "{method}: {}", browser.page.text);
+        let r = browser.redeem(&site.a, &site.a_secret).await;
+        assert_eq!(r.status, StatusCode::OK, "{method}: {}", r.text);
+        // Their step counts in every project that they enter from here.
+        assert_eq!(level(r.body["access_token"].as_str().unwrap()), format!("aal2 totp {method}"));
+        let step = "SELECT step_factor::text FROM auth_private.sessions".to_owned();
+        assert_eq!(site.stack.text(step).await, tablet.id.to_string());
+        site.later().await;
+    }
+
+    let mut browser = Browser::at(&site, &site.a).await;
+    passes(&site, browser.password().await, &tablet, "password").await;
+    let mut browser = Browser::at(&site, &site.a).await;
+    passes(&site, browser.mailed().await, &tablet, "otp").await;
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.send("/signin/email", &[("email", EMAIL)]).await.open(&site.mail(EMAIL).1).await;
+    passes(&site, browser.send("/signin/link", &[]).await, &tablet, "otp").await;
+
+    let logins = || site.stack.scalar("SELECT count(*) FROM auth.identities WHERE provider = 'github'");
+    let mut browser = Browser::at(&site, &site.a).await;
+    let github = async |browser: &mut Browser<'_>, id: u64| {
+        browser.send("/signin/github", &[]).await;
+        let back = github.approve(&browser.onto(), id, EMAIL, true);
+        browser.open(&format!("/signin/github/callback?{back}")).await;
+    };
+    github(&mut browser, 7).await;
+    browser.send("/signin/provider/link/code", &[]).await.type_code("/signin/provider/link/verify").await;
+    assert_eq!(logins().await, 0, "not before the code");
+    passes(&site, &mut browser, &tablet, "otp").await;
+    assert_eq!(logins().await, 1);
+    let mut browser = Browser::at(&site, &site.a).await;
+    github(&mut browser, 8).await;
+    browser.send("/signin/provider/link", &[("password", two_projects::PASSWORD)]).await;
+    assert_eq!(logins().await, 1, "not before the code");
+    passes(&site, &mut browser, &tablet, "password").await;
+    assert_eq!(logins().await, 2);
+    let mut browser = Browser::at(&site, &site.a).await;
+    github(&mut browser, 8).await;
+    passes(&site, &mut browser, &tablet, "oauth").await;
+
+    let kept = || site.stack.text("SELECT hash FROM auth_private.passwords".to_owned());
+    let (before, mut browser) = (kept().await, Browser::at(&site, &site.a).await);
+    browser.follow("view=forgot").await.send("/signin/email", &[("email", EMAIL)]).await;
+    browser.type_code("/signin/code").await.send("/signin/password/set", &[("password", NEW_PASSWORD)]).await;
+    assert_eq!(kept().await, before, "not before the code");
+    passes(&site, &mut browser, &tablet, "password").await;
+    assert_ne!(kept().await, before);
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.password().await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+
+    // Whatever comes between the two steps counts.
+    let ban = "UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day'";
+    let between = [
+        (ban, StatusCode::FORBIDDEN, "This account cannot sign in."),
+        ("UPDATE auth_private.passwords SET updated_at = now()", StatusCode::BAD_REQUEST, EXPIRED),
+        ("UPDATE auth_private.challenges SET expires_at = now()", StatusCode::BAD_REQUEST, EXPIRED),
+        ("DELETE FROM auth_private.factors", StatusCode::BAD_REQUEST, EXPIRED),
+    ];
+    for (event, status, text) in between {
+        let mut browser = Browser::at(&site, &site.a).await;
+        browser.send("/signin/password", &[("email", EMAIL), ("password", NEW_PASSWORD)]).await;
+        assert!(browser.asks("/signin/step"), "{event}: {}", browser.page.text);
+        site.sql(event).await;
+        shut(browser.step(&tablet.code(0)).await, status, text);
+        assert_eq!(site.signed_in().await, 0, "{event}");
+        site.sql("UPDATE auth.users SET status = 'active', banned_until = NULL").await;
+        site.forget_steps().await;
+    }
+    // Without a second step there is no question.
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.send("/signin/password", &[("email", EMAIL), ("password", NEW_PASSWORD)]).await;
+    assert!(browser.sso().is_some() && browser.onward().await.is_some(), "{}", browser.page.text);
+    site.stack.teardown().await;
+}
+
+/// A project whose account has a second step asks for that one, every time and whatever step of their own somebody
+/// passed on the pages. Until then no code for its app leaves them, not with `prompt=none` either.
+#[tokio::test]
+async fn an_app_gets_no_code_before_the_step_of_its_account() {
+    let site = site().await;
+    let mut ana = Session::new(&site).await;
+    let phone = ana.enroll("phone").await;
+    ana.pass(&phone).await;
+    site.forget_steps().await;
+    // Somebody has the mailbox, and set up a second step of their own for the pages.
+    let own = site.of_the_person("own").await;
+    let mut thief = Browser::at(&site, &site.b).await;
+    thief.mailed().await.step(&own.code(0)).await;
+    assert!(thief.onward().await.is_some(), "B's account has none: {}", thief.page.text);
+    site.forget_steps().await;
+    let codes = "SELECT count(*) FROM auth_private.grants";
+    let before = site.stack.scalar(codes).await;
+    assert_eq!(thief.enter(&site.a).await.onward().await, None, "{}", thief.page.text);
+    let text = thief.page.text.clone();
+    assert!(thief.asks("/signin/step") && text.contains("shows for Shop."), "{text}");
+    assert!(text.contains("If you did not set this up, ask the app&#39;s support."), "{text}");
+    thief.step(&own.code(0)).await;
+    assert_eq!(thief.page.status, StatusCode::UNAUTHORIZED, "another secret: {}", thief.page.text);
+    thief.send("/signin/step", &[("factor", &own.id.to_string()), ("code", &own.code(0))]).await;
+    assert!(thief.asks("/signin/step") && thief.page.status == StatusCode::OK, "none of its: {}", thief.page.text);
+    thief.asked(&site.a, "&prompt=none").await;
+    assert_eq!((thief.answer("error").as_deref(), thief.code()), (Some("interaction_required"), None), "{}", thief.at);
+    assert_eq!(site.stack.scalar(codes).await, before);
+
+    // With the code the app has its own, and the tokens carry that step. The next time it is asked for again.
+    thief.enter(&site.a).await.step(&phone.code(0)).await;
+    let r = thief.redeem(&site.a, &site.a_secret).await;
+    assert_eq!(level(r.body["access_token"].as_str().unwrap()), "aal2 totp otp");
+    let steps = "SELECT string_agg(DISTINCT step_factor::text, ' ') FROM auth_private.refresh_tokens \
+                  WHERE project_id = '{a}'";
+    assert_eq!(site.stack.text(steps.replace("{a}", &site.a_id.to_string())).await, phone.id.to_string());
+    site.forget_steps().await;
+    assert!(thief.enter(&site.a).await.asks("/signin/step"), "{}", thief.page.text);
+    assert!(thief.enter(&site.b).await.code().is_some(), "{}", thief.page.text);
+    // Somebody else at this browser signs in from the beginning.
+    thief.enter(&site.a).await.follow("/signin?flow=").await;
+    assert!(thief.asks("/signin/password"), "{}", thief.page.text);
+
+    // A ban of the project is told in place of the question. Without the factor there is none any more, and without
+    // the session they sign in.
+    let ban = "UPDATE auth.consents SET banned_until = 'infinity' WHERE project_id = '{a}'";
+    let factors = "DELETE FROM auth_private.factors WHERE project_id = '{a}'";
+    thief.enter(&site.a).await;
+    site.sql(&ban.replace("{a}", &site.a_id.to_string())).await;
+    thief.step(&phone.code(0)).await;
+    assert_eq!(thief.page.status, StatusCode::FORBIDDEN, "{}", thief.page.text);
+    site.sql("UPDATE auth.consents SET banned_until = NULL").await;
+    thief.enter(&site.a).await;
+    let mut late = Browser::at(&site, &site.a).await;
+    late.password().await.step(&own.code(0)).await;
+    assert!(late.asks("/signin/step") && late.page.text.contains("shows for Shop."), "{}", late.page.text);
+    site.sql(&factors.replace("{a}", &site.a_id.to_string())).await;
+    assert!(thief.step("000000").await.code().is_some(), "{}", thief.page.text);
+    site.sql("DELETE FROM auth_private.sessions").await;
+    assert!(late.step("000000").await.asks("/signin/password"), "{}", late.page.text);
+    site.stack.teardown().await;
+}
+
+/// Once the person has a second step, their password is a wrong one in a project's own form: the same answer after as
+/// many hashes, counted in the same way and refused without a hash after five. They hear of it once. A password of the
+/// account's own works.
+#[tokio::test]
+async fn a_password_behind_a_second_step_is_a_wrong_one_at_an_api() {
+    let site = site().await;
+    let person = site.person().await;
+    assert_eq!(Session::new(&site).await.level(), "aal1 password");
+    site.of_the_person("tablet").await;
+    let tried = async |password: &str| {
+        let hashes = || site.stack.app.state.passwords.hashes();
+        let counted = "SELECT count(*) FROM auth_private.attempts WHERE kind LIKE 'password%'";
+        let (hashed, before) = (hashes(), site.stack.scalar(counted).await);
+        let (path, key) = ("/auth/v1/token?grant_type=password", [("apikey", site.a.as_str())]);
+        let body = json!({ "email": EMAIL, "password": password });
+        let r = site.call(&api_host(&site.a), Method::POST, path, &key, Some(body)).await;
+        (refused(&r), r.body, hashes() - hashed, site.stack.scalar(counted).await - before)
+    };
+    let wrong = tried("not the password").await;
+    assert_eq!((wrong.0.as_str(), wrong.2, wrong.3), ("400 invalid_credentials", 2, 2), "{}", wrong.1);
+    for _ in 0..4 {
+        assert_eq!(tried(two_projects::PASSWORD).await, wrong);
+    }
+    let sixth = tried(two_projects::PASSWORD).await;
+    assert_eq!((&sixth.0, &sixth.1, sixth.2), (&wrong.0, &wrong.1, 0));
+    let told = || {
+        let mails = site.stack.app.state.mailer.captured().into_iter();
+        mails.filter(|mail| mail.subject == "Your Acme password does not work in Shop's own form").count()
+    };
+    for _ in 0..500 {
+        if told() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(told(), 1);
+    // That mail, and the one about too many attempts.
+    let claimed = "SELECT count(*) FROM auth_private.attempts WHERE kind = 'lockout_notice'";
+    assert_eq!(site.stack.scalar(claimed).await, 2);
+
+    // As the proof of a call it is a wrong one too. On the pages it is right, and the step is asked for.
+    site.later().await;
+    let ana = Session::by_mail(&site).await;
+    let change = json!({ "password": NEW_PASSWORD, "current_password": two_projects::PASSWORD });
+    assert_eq!(refused(&ana.call(Method::PUT, "/user", Some(change)).await), "400 current_password_mismatch");
+    assert!(Browser::at(&site, &site.a).await.password().await.asks("/signin/step"));
+    let (path, key) = (format!("/auth/v1/admin/users/{person}"), [("apikey", site.a_secret.as_str())]);
+    let own = Some(json!({ "password": NEW_PASSWORD }));
+    let r = site.call(&api_host(&site.a), Method::PUT, &path, &key, own).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(Session::with(&site, NEW_PASSWORD).await.level(), "aal1 password");
+    site.stack.teardown().await;
+}
+
+/// Codes typed on the pages count as at the API, together with those: five wrong ones in a quarter of an hour, then a
+/// right one waits too. A code passes once, whoever types it where. A recovery code goes past the wait, and once.
+#[tokio::test]
+async fn codes_on_the_pages_are_counted_as_at_the_api() {
+    let site = site().await;
+    let mut ana = Session::new(&site).await;
+    let phone = ana.enroll("phone").await;
+    ana.pass(&phone).await;
+    let codes = ana.codes().await;
+    let mut browser = Browser::at(&site, &site.a).await;
+    assert_eq!(browser.password().await.onward().await, None, "{}", browser.page.text);
+    // The last step that passed is a little ahead, so that every code of now is an old one.
+    site.sql("UPDATE auth_private.factors SET last_step = last_step + 2").await;
+    browser.step(&phone.code(0)).await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+    let counted = "SELECT count(*) FROM auth_private.attempts WHERE kind = 'mfa_user'";
+    assert_eq!(site.stack.scalar(counted).await, 0, "a used one is no guess");
+
+    site.forget_steps().await;
+    for _ in 0..3 {
+        assert_eq!(refused(&ana.answer(&phone, &phone.no_code()).await), "422 mfa_verification_failed");
+    }
+    for _ in 0..2 {
+        assert_eq!(browser.step(&phone.no_code()).await.page.status, StatusCode::UNAUTHORIZED);
+    }
+    browser.step(&phone.code(0)).await;
+    assert_eq!(browser.page.status, StatusCode::TOO_MANY_REQUESTS, "{}", browser.page.text);
+    let wait: i64 = browser.page.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=900).contains(&wait), "{wait}");
+    assert!(browser.page.text.contains("Too many wrong codes."), "{}", browser.page.text);
+    assert_eq!(refused(&ana.answer(&phone, &phone.code(0)).await), "429 over_request_rate_limit");
+    let locked = |mails: Vec<String>| mails.iter().filter(|subject| subject.contains("Wrong codes")).count();
+    assert_eq!(locked(site.told()), 1);
+
+    browser.follow("recovery=1").await.step("aaaa-aaaa-aaaa-aaaa").await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED);
+    assert!(browser.page.text.contains("This recovery code is not right"), "{}", browser.page.text);
+    assert!(browser.step(&codes[0]).await.onward().await.is_some(), "{}", browser.page.text);
+    let r = browser.redeem(&site.a, &site.a_secret).await;
+    assert_eq!(level(r.body["access_token"].as_str().unwrap()), "aal2 mfa/recovery_code password");
+    assert!(site.told().last().unwrap().contains("ecovery code"), "{:?}", site.told());
+    browser.enter(&site.a).await.follow("recovery=1").await.step(&codes[0]).await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+
+    // Many at once: five are looked at, and of one right code sent often one passes.
+    site.sql("DELETE FROM auth_private.attempts").await;
+    browser.enter(&site.a).await;
+    let burst = async |code: &str, times: usize| {
+        let form = [("code", code)];
+        let sent = (0..times).map(|_| browser.once("/signin/step", &form));
+        let answers = join_all(sent).await.into_iter().map(|r| r.status.as_u16());
+        let answers = sorted(answers);
+        let mut counted: Vec<(u16, usize)> = Vec::new();
+        for status in answers {
+            match counted.last_mut() {
+                Some((last, times)) if *last == status => *times += 1,
+                _ => counted.push((status, 1)),
+            }
+        }
+        counted
+    };
+    assert_eq!(burst(&phone.no_code(), 40).await, [(401, 5), (429, 35)]);
+    assert_eq!(burst(&phone.code(0), 1).await, [(429, 1)]);
+    site.sql("DELETE FROM auth_private.attempts").await;
+    assert_eq!(burst(&phone.code(0), 6).await, [(303, 1), (401, 5)]);
+    site.stack.teardown().await;
+}
+
+/// Whoever has several devices says which one shows the code, and the choice stays after a wrong one. What waits for a
+/// code of the person's ends with five wrong ones, and at most ten wait.
+#[tokio::test]
+async fn the_pages_ask_which_device_shows_the_code() {
+    let site = site().await;
+    let person = site.person().await;
+    let (tablet, phone) = (site.of_the_person("tablet").await, site.of_the_person("").await);
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.password().await;
+    let named = |device: &Device, name: &str| (device.id.to_string(), name.to_owned());
+    assert_eq!(browser.choices(), [named(&tablet, "tablet"), named(&phone, "Authenticator app 2")]);
+    assert_eq!(browser.fields("/signin/step")["factor"], tablet.id.to_string());
+    browser.send("/signin/step", &[("factor", &phone.id.to_string()), ("code", &tablet.code(0))]).await;
+    assert_eq!((browser.page.status, browser.sso()), (StatusCode::UNAUTHORIZED, None), "{}", browser.page.text);
+    assert_eq!(browser.fields("/signin/step")["factor"], phone.id.to_string());
+    assert!(!browser.page.text.contains("recovery code</a>"), "there are none: {}", browser.page.text);
+    assert!(browser.step(&phone.code(0)).await.sso().is_some(), "{}", browser.page.text);
+
+    // Recovery codes of the person's own, in their language.
+    let (mut conn, asking) = (conn(&site.stack).await, ask(Owner::Person(person), None));
+    let look = factors::look(&mut conn, &asking).await.unwrap().unwrap();
+    let (set, writes) = RecoveryCodes::new(asking.owner, &look, "Recovery codes").unwrap();
+    let _ = writes.commit(&mut conn).await.unwrap();
+    drop(conn);
+    let recovering = async |codes: &[&str]| {
+        let mut browser = Browser::new(&site);
+        browser.asked(&site.a, "&ui_locales=id").await.password().await;
+        assert!(browser.page.text.contains("Pastikan ini Anda"), "{}", browser.page.text);
+        browser.follow("recovery=1").await;
+        for code in codes {
+            browser.step(code).await;
+        }
+        browser
+    };
+    let four = ["aaaa-aaaa-aaaa-aaaa"; 4];
+    let [first, second, ..] = set.codes.as_slice() else { panic!("ten codes") };
+    let browser = recovering(&[&four[..], &[first.as_str()]].concat()).await;
+    assert!(browser.sso().is_some(), "{}", browser.page.text);
+    let left = "SELECT count(*) FROM auth_private.recovery_codes WHERE used_at IS NULL";
+    assert_eq!(site.stack.scalar(left).await, 9);
+    let mut browser = recovering(&[&four[..], &four[..1]].concat()).await;
+    shut(&browser, StatusCode::BAD_REQUEST, "Halaman ini sudah kedaluwarsa.");
+    assert!(browser.follow("/signin?view=signin").await.asks("/signin/password"), "{}", browser.page.text);
+    let browser = recovering(&[second.as_str()]).await;
+    assert!(browser.sso().is_some(), "{}", browser.page.text);
+
+    // Five wrong codes of a device lock the person, and the page that waits is at its end.
+    site.later().await;
+    let mut browser = Browser::at(&site, &site.a).await;
+    browser.password().await;
+    for _ in 0..5 {
+        browser.step(&tablet.no_code()).await;
+    }
+    shut(&browser, StatusCode::TOO_MANY_REQUESTS, "Too many attempts.");
+    browser.enter(&site.a).await.password().await.step(&tablet.code(0)).await;
+    assert_eq!((browser.page.status, browser.sso()), (StatusCode::TOO_MANY_REQUESTS, None), "{}", browser.page.text);
+    assert!(browser.asks("/signin/step") && browser.page.headers.contains_key("retry-after"));
+
+    // The first of eleven that wait is let go.
+    site.later().await;
+    browser.enter(&site.a).await.password().await;
+    for _ in 0..10 {
+        assert!(Browser::at(&site, &site.a).await.password().await.asks("/signin/step"));
+    }
+    shut(browser.step(&tablet.code(0)).await, StatusCode::BAD_REQUEST, EXPIRED);
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ the account page
+
+impl<'a> Browser<'a> {
+    /// A new one on the person's own page, signed in with their password and with `code` where that is asked for.
+    async fn home(site: &'a Site, code: Option<&str>) -> Self {
+        let mut browser = Self::new(site);
+        browser.open("/account").await.password().await;
+        if let Some(code) = code {
+            browser.step(code).await;
+        }
+        browser.open("/account").await;
+        assert_eq!((browser.page.status, browser.at.as_str()), (StatusCode::OK, "/account"), "{}", browser.page.text);
+        browser
+    }
+
+    /// Whoever used it is signed out.
+    async fn is_out(&mut self) -> bool {
+        self.open("/account").await.asks("/signin/password")
+    }
+}
+
+/// The authenticator whose secret is on the page, this once.
+fn scanned(browser: &Browser<'_>) -> Device {
+    let html = &browser.page.text;
+    let secret = html.split_once("<p class=\"key\">").unwrap_or_else(|| panic!("no secret: {html}")).1;
+    let secret = totp::decode_secret(secret.split('<').next().unwrap()).unwrap();
+    assert!(html.contains("<svg "), "{html}");
+    Device { id: browser.fields("/account/step/verify")["factor"].parse().unwrap(), secret }
+}
+
+/// The recovery codes that are on the page, this once.
+fn shown_codes(browser: &Browser<'_>) -> Vec<String> {
+    let html = &browser.page.text;
+    let list = html.split_once("<ul class=\"key\">").unwrap_or_else(|| panic!("no codes: {html}")).1;
+    let items = list.split("</ul>").next().unwrap().split("<li>").skip(1);
+    items.map(|item| item.split('<').next().unwrap().to_owned()).collect()
+}
+
+/// A person sets up a second step of their own, renews the recovery codes and removes it again: what is shown once,
+/// what they are told before, and who is signed out by which change.
+#[tokio::test]
+async fn a_person_manages_their_own_second_step() {
+    let site = site().await;
+    let (mut other, mut ana) = (Browser::home(&site, None).await, Session::new(&site).await);
+    // With the password alone nobody adds the first one: it would lock out whoever has the mailbox.
+    let mut browser = Browser::home(&site, None).await;
+    assert!(browser.page.text.contains("So nobody who only knows your password"), "{}", browser.page.text);
+    assert!(!browser.asks("/account/step"), "{}", browser.page.text);
+    let form = browser.fields("/account/reauth/code");
+    browser.post("/account/step", form).await;
+    assert_eq!(browser.page.status, StatusCode::FORBIDDEN, "{}", browser.page.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.factors").await, 0);
+    browser.send("/account/reauth/code", &[]).await.type_code("/account/reauth/verify").await;
+    let before = browser.page.text.split("Add an authenticator app</button>").next().unwrap();
+    assert!(
+        before.contains("Apps that ask for your password in a form of their own will then want a code"),
+        "{before}"
+    );
+
+    browser.send("/account/step", &[("name", "phone")]).await;
+    assert_eq!(browser.page.status, StatusCode::OK, "{}", browser.page.text);
+    assert_eq!(browser.page.headers["cache-control"], "no-store");
+    let phone = scanned(&browser);
+    browser.send("/account/step/verify", &[("code", &phone.no_code())]).await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+    let once = ["<svg", "class=\"key\""];
+    assert!(!once.iter().any(|shown| browser.page.text.contains(shown)), "{}", browser.page.text);
+    assert_eq!(other.open("/account").await.at, "/account", "it guards nothing yet");
+
+    browser.send("/account/step/verify", &[("code", &phone.code(0))]).await;
+    let codes = shown_codes(&browser);
+    assert_eq!((browser.page.status, codes.len()), (StatusCode::OK, 10));
+    assert!(other.is_out().await, "{}", other.page.text);
+    assert_eq!(refused(&ana.refresh().await), "400 refresh_token_not_found");
+    let mail = site.stack.app.state.mailer.captured().pop().unwrap();
+    assert_eq!(mail.subject, "An authenticator app was added to your Acme account");
+    assert!(mail.text.contains(&format!("https://{HOST}/account")), "{}", mail.text);
+    browser.follow("/account").await;
+    for shown in ["phone, added", "Recovery codes left: 10"] {
+        assert!(browser.page.text.contains(shown), "{shown}: {}", browser.page.text);
+    }
+
+    // One more has a name of its own or none. One whose page was lost makes way when they begin again.
+    site.forget_steps().await;
+    let mut second = Browser::home(&site, Some(&phone.code(0))).await;
+    browser.send("/account/step", &[("name", "phone")]).await;
+    assert_eq!(browser.page.status, StatusCode::CONFLICT, "{}", browser.page.text);
+    assert!(browser.page.text.contains("You already have a device with this name."), "{}", browser.page.text);
+    let mut added = Vec::new();
+    for _ in 0..2 {
+        browser.open("/account").await.send("/account/step", &[]).await;
+        let (device, mut form) = (scanned(&browser), browser.fields("/account/step/verify"));
+        form.insert("code".to_owned(), device.code(0));
+        added.push((device, form));
+    }
+    let (tablet, form) = added.pop().unwrap();
+    browser.post("/account/step/verify", added.pop().unwrap().1).await;
+    assert_eq!(browser.page.status, StatusCode::BAD_REQUEST, "{}", browser.page.text);
+    browser.post("/account/step/verify", form).await;
+    assert_eq!(browser.at, "/account?done=step", "{}", browser.page.text);
+    assert!(browser.page.text.contains("Authenticator app 2, added"), "{}", browser.page.text);
+    assert!(!second.is_out().await, "a further one signs nobody out");
+
+    browser.send("/account/step/codes", &[]).await;
+    let newer = shown_codes(&browser);
+    assert_eq!(newer.len(), 10);
+    let mut third = Browser::new(&site);
+    third.open("/account").await.password().await.follow("recovery=1").await.step(&codes[0]).await;
+    assert_eq!((third.page.status, third.sso()), (StatusCode::UNAUTHORIZED, None), "{}", third.page.text);
+    assert!(!third.step(&newer[0]).await.is_out().await, "{}", third.page.text);
+
+    // Out goes who passed with the one that goes. With the last device the recovery codes go too.
+    browser.open("/account").await.send("/account/step/remove", &[("factor", &phone.id.to_string())]).await;
+    assert_eq!(browser.at, "/account?done=step", "{}", browser.page.text);
+    assert_eq!((second.is_out().await, third.is_out().await), (true, false));
+    browser.send("/account/step/remove", &[("factor", &tablet.id.to_string())]).await;
+    assert!(third.is_out().await && browser.asks("/account/step"), "{}", browser.page.text);
+    assert!(!browser.page.text.contains("Recovery codes left"), "{}", browser.page.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.factors").await, 0);
+    let _ = Browser::home(&site, None).await;
+    let told = [
+        "An authenticator app was added to your Acme account",
+        "An authenticator app was added to your Acme account",
+        "New recovery codes for your Acme account",
+        "A recovery code was used for your Acme account",
+        "An authenticator app was removed from your Acme account",
+        "An authenticator app was removed from your Acme account",
+    ];
+    assert_eq!(site.told(), told);
+    site.stack.teardown().await;
+}
+
+/// What counts as a recent sign-in on `/account` has the second step in it: both are at most ten minutes old. The page
+/// asks for the one that is too old.
+#[tokio::test]
+async fn changes_on_the_account_page_want_a_recent_second_step() {
+    let site = site().await;
+    let tablet = site.of_the_person("tablet").await;
+    let mut browser = Browser::home(&site, Some(&tablet.code(0))).await;
+    let ages = async |at: &str| {
+        let sql = "UPDATE auth_private.sessions SET {at} = {at} - interval '11 minutes'";
+        site.sql(&sql.replace("{at}", at)).await
+    };
+    let changes = ["password", "step", "step/remove", "step/codes", "export", "delete"];
+    let forms = changes.map(|change| format!("/account/{change}")).map(|path| (browser.fields(&path), path));
+    ages("step_at").await;
+    for (mut form, path) in forms {
+        form.extend([("password", NEW_PASSWORD), ("confirm_email", EMAIL)].map(|(n, v)| (n.to_owned(), v.to_owned())));
+        browser.post(&path, form).await;
+        assert_eq!(browser.page.status, StatusCode::FORBIDDEN, "{path}: {}", browser.page.text);
+        assert!(!browser.asks(&path), "{path}: {}", browser.page.text);
+    }
+    let guards = "SELECT count(*) FROM auth_private.factors WHERE verified_at IS NOT NULL";
+    assert_eq!(site.stack.scalar(guards).await, 1);
+
+    site.forget_steps().await;
+    browser.follow("for=account").await;
+    assert!(browser.page.text.contains("shows for Acme."), "{}", browser.page.text);
+    browser.step(&tablet.no_code()).await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+    browser.step(&tablet.code(0)).await;
+    assert!(browser.at == "/account" && browser.asks("/account/password"), "{}", browser.page.text);
+    // Who passed the step sets the wrong codes back with a new password.
+    let wrong = "SELECT count(*) FROM auth_private.attempts WHERE kind = 'mfa_user'";
+    assert_eq!(site.stack.scalar(wrong).await, 1);
+    browser.send("/account/password", &[("password", NEW_PASSWORD)]).await;
+    assert_eq!(browser.at, "/account?done=password", "{}", browser.page.text);
+    assert_eq!(site.stack.scalar(wrong).await, 0);
+
+    ages("auth_time").await;
+    browser.open("/account").await;
+    assert!(browser.asks("/account/reauth") && !browser.asks("/account/password"), "{}", browser.page.text);
+    browser.send("/account/reauth", &[("password", NEW_PASSWORD)]).await;
+    assert!(browser.asks("/account/password"), "{}", browser.page.text);
+
+    // Where there is nothing to ask for, or nobody to ask.
+    site.sql("DELETE FROM auth_private.factors").await;
+    browser.open("/signin/step?for=account").await;
+    assert_eq!(browser.at, "/account", "{}", browser.page.text);
+    let mut nobody = Browser::new(&site);
+    assert!(nobody.open("/signin/step?for=account").await.asks("/signin/password"), "{}", nobody.page.text);
+    site.stack.teardown().await;
+}
+
+/// An account with a second step of its own moves to another address, goes and is shown on `/account` only with a code
+/// of that one. Without it, or with one wrong of two, nothing changes for any account of the person, and no code is
+/// used up. Disconnecting the app first is no way around.
+#[tokio::test]
+async fn the_account_page_is_no_way_around_the_step_of_an_account() {
+    const MOVED: &str = "ana@new.test";
+    const VERIFY: &str = "/account/email/verify";
+    let site = site().await;
+    let person = site.person().await;
+    let account = |project: Uuid| Owner::Account { project, id: person };
+    let phone = site.set_up(account(site.a_id), "phone").await;
+    let mut ana = Session::new(&site).await;
+    ana.pass(&phone).await;
+    let codes = ana.codes().await;
+    let mut beside = Session::new(&site).await;
+    site.forget_steps().await;
+    let (at_a, at_b) = (format!("code_{}", site.a_id.simple()), format!("code_{}", site.b_id.simple()));
+    let addresses = || {
+        let all = "SELECT string_agg(DISTINCT e, ' ') FROM (SELECT email AS e FROM auth.users UNION ALL \
+                     SELECT email FROM auth.consents) a WHERE e <> 'taken@example.test'";
+        site.stack.text(all.to_owned())
+    };
+
+    // The page for an address that somebody has is the same one.
+    site.stack.user("taken@example.test").await;
+    let mut browser = Browser::new(&site);
+    browser.open("/account").await.mailed().await.open("/account").await;
+    let asked = |browser: &Browser<'_>| browser.page.text.replace(&browser.fields(VERIFY)["code_id"], "");
+    browser.send("/account/email", &[("email", "taken@example.test")]).await;
+    let taken = asked(&browser);
+    browser.open("/account").await.send("/account/email", &[("email", MOVED)]).await;
+    assert_eq!(asked(&browser), taken);
+    assert!(browser.page.text.contains("Shop has a second step of its own."), "{}", browser.page.text);
+    assert!(!browser.fields(VERIFY).contains_key(&at_b), "Blog has none: {}", browser.page.text);
+
+    let mailed = site.mailed_code(MOVED);
+    browser.send(VERIFY, &[("code", &mailed)]).await;
+    assert_eq!(browser.page.status, StatusCode::BAD_REQUEST, "{}", browser.page.text);
+    assert!(browser.page.text.contains("Enter the code for Shop."), "{}", browser.page.text);
+    browser.send(VERIFY, &[("code", &mailed), (&at_a, &phone.no_code())]).await;
+    assert_eq!(browser.page.status, StatusCode::UNAUTHORIZED, "{}", browser.page.text);
+    assert!(browser.page.text.contains("The code for Shop is not right"), "{}", browser.page.text);
+    assert_eq!(addresses().await, EMAIL);
+    browser.send(VERIFY, &[("code", &mailed), (&at_a, &phone.code(0))]).await;
+    assert_eq!(browser.at, "/account?done=email", "{}", browser.page.text);
+    assert_eq!(addresses().await, MOVED);
+    // A right code is one here too: who got into that project without one is out.
+    assert_eq!(refused(&beside.refresh().await), "400 refresh_token_not_found");
+    assert_eq!(ana.refresh().await.status, StatusCode::OK);
+
+    let tablet = site.set_up(account(site.b_id), "tablet").await;
+    let laptop = site.set_up(account(site.b_id), "laptop").await;
+    site.sql("DELETE FROM auth_private.attempts").await;
+    let (missing, wrong) = (StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED);
+    let tries = [
+        (phone.code(0), tablet.no_code(), wrong, "The code for Blog is not right"),
+        (phone.no_code(), tablet.code(0), wrong, "The code for Shop is not right"),
+        (phone.code(0), laptop.code(0), wrong, "The code for Blog is not right"),
+        (phone.code(0), String::new(), missing, "Enter the code for Blog."),
+    ];
+    for (a, b, status, said) in tries {
+        let form = [("confirm_email", MOVED), (at_a.as_str(), a.as_str()), (at_b.as_str(), b.as_str())];
+        browser.open("/account").await.send("/account/delete", &form).await;
+        assert_eq!(browser.page.status, status, "{said}: {}", browser.page.text);
+        assert!(browser.page.text.contains(said), "{said}: {}", browser.page.text);
+    }
+    let accounts = "SELECT count(*) FROM auth.consents";
+    let used = "SELECT count(*) FROM auth_private.factors WHERE last_step > 0";
+    assert_eq!((site.stack.scalar(accounts).await, site.stack.scalar(used).await), (2, 0));
+    let counted = "SELECT string_agg(n::text, ' ' ORDER BY n) \
+                     FROM (SELECT count(*) AS n FROM auth_private.attempts WHERE kind = 'mfa_user' GROUP BY key) a";
+    assert_eq!(site.stack.text(counted.to_owned()).await, "1 2", "Shop's one, Blog's two");
+
+    // The file has what a code was given for, and names the others.
+    let shown = |file: &Value, list: &str| {
+        let projects = file[list].as_array().unwrap().iter().map(|item| item["project_id"].as_str().unwrap());
+        sorted(projects.map(|id| if id == site.a_id.to_string() { "Shop" } else { "Blog" })).join(" ")
+    };
+    browser.open("/account").await;
+    assert!(browser.page.text.contains("Without the code for Shop the file has nothing"), "{}", browser.page.text);
+    let file = browser.send("/account/export", &[]).await.page.body.clone();
+    assert_eq!((shown(&file, "consents"), shown(&file, "factors")), (String::new(), String::new()));
+    assert_eq!(file["left_out"][0]["name"], "Shop");
+    assert_eq!((shown(&file, "left_out"), &file["user"]["email"]), ("Blog Shop".to_owned(), &json!(MOVED)));
+    browser.open("/account").await.send("/account/export", &[(&at_a, &phone.code(0))]).await;
+    let file = &browser.page.body;
+    assert_eq!((shown(file, "consents"), shown(file, "factors")), ("Shop".to_owned(), "Shop Shop".to_owned()));
+    assert_eq!(shown(file, "left_out"), "Blog");
+
+    site.forget_steps().await;
+    browser.open("/account").await;
+    browser.send("/account/consents/withdraw", &[("project_id", &site.a_id.to_string())]).await;
+    browser.send("/account/delete", &[("confirm_email", MOVED), (&at_b, &tablet.code(0))]).await;
+    assert_eq!(browser.page.status, StatusCode::BAD_REQUEST, "{}", browser.page.text);
+    assert!(browser.page.text.contains("Enter the code for Shop."), "{}", browser.page.text);
+
+    // Many at once: five are looked at, those from before included.
+    let guess = phone.no_code();
+    let form = [(at_a.as_str(), guess.as_str())];
+    let answers = join_all((0..12).map(|_| browser.once("/account/export", &form))).await;
+    let answers = sorted(answers.iter().map(|r| r.status.as_u16()));
+    assert_eq!(answers, [[401_u16; 4].as_slice(), &[429; 8]].concat());
+    browser.send("/account/export", &[(&at_a, &phone.code(0))]).await;
+    assert_eq!(browser.page.status, StatusCode::TOO_MANY_REQUESTS, "{}", browser.page.text);
+    assert!(browser.page.headers.contains_key("retry-after"));
+    assert!(browser.page.text.contains("Too many wrong codes for Shop."), "{}", browser.page.text);
+    let mails = site.stack.app.state.mailer.captured();
+    assert_eq!(mails.iter().filter(|m| m.to == MOVED && m.subject.contains("Wrong codes")).count(), 1);
+
+    let (list, laptop_id) = (format!("factor_{}", site.b_id.simple()), laptop.id.to_string());
+    let (code, laptop) = (codes[0].as_str(), laptop.code(0));
+    let form: [(&str, &str); 4] = [("confirm_email", MOVED), (&at_a, code), (&list, &laptop_id), (&at_b, &laptop)];
+    browser.open("/account").await.send("/account/delete", &form).await;
+    assert!(browser.page.text.contains("Your account was deleted."), "{}", browser.page.text);
+    assert_eq!(site.stack.text("SELECT string_agg(email, ' ') FROM auth.users".to_owned()).await, "taken@example.test");
     site.stack.teardown().await;
 }
