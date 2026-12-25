@@ -2465,6 +2465,9 @@ async fn whoever_goes_on_at_the_source_after_the_cutover_stays_signed_in() {
     assert_eq!(w.i64("SELECT count(*) FROM audit_events WHERE action = 'migration.source_erased'").await, 1);
     at_source(&source, &again(later, "ffffffff6666", "ffffffff7777")).await;
     follow::look(&app.state, &begun).await;
+    at_source(&source, &format!("DELETE FROM auth.sessions WHERE id = '{later}'")).await;
+    let nothing_newer = oxarium_backend::repo::imports::Follow { after_id: i64::from(i32::MAX), ..begun };
+    follow::look(&app.state, &nothing_newer).await;
     assert_eq!(w.look().await, 0);
     assert_eq!(w.api_refresh("ffffffff7777").await.unwrap_err(), "refresh_token_not_found");
     assert!(w.api_refresh("ffffffff6666").await.is_ok());

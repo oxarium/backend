@@ -120,9 +120,10 @@ async fn catch_up(state: &AppState, follow: &Follow) -> Result<bool, JobError> {
     let aad = Aad::FollowedSource { workspace_id: row.workspace_id, import_id: row.id };
     let (source, _) = job::unseal(state, &follow.source_key_id, &follow.source_sealed, aad)?;
     let mut writer = Writer::new(state, &row, Limits::LOOK.all as u64).await?;
-    // Nothing is asked for that could not be written.
-    if writer.target.database().await? != Some(true) {
-        return Ok(true);
+    // Nothing is asked for that could not be written. Without a database no session is left.
+    match writer.target.database().await? {
+        Some(true) => {}
+        away => return Ok(away.is_some()),
     }
     let mut src = source::connect(state, &source).await?;
     src.stream_mut().wait_for(SILENCE);
@@ -131,14 +132,17 @@ async fn catch_up(state: &AppState, follow: &Follow) -> Result<bool, JobError> {
     if reader.report.unread {
         return Err(unreadable());
     }
-    // Whether the looks go on: somebody may end them at any time.
+    // Somebody may end the looks at any time: it is asked before each batch of accounts.
+    let goes_on = || repo::imports::follow_goes_on(&state.db, row.id);
     let mut wanted = true;
     let (mut after, mut round_after) = (follow.after_id, follow.round_after);
     while wanted && began.elapsed() < ENOUGH / 2 {
         let newer = Newer::read(&mut src, after).await?;
-        wanted = repo::imports::follow_goes_on(&state.db, row.id).await?;
-        let Some(upto) = newer.upto.filter(|_| wanted) else { break };
+        let Some(upto) = newer.upto else { break };
         for users in newer.users.chunks(BATCH) {
+            if !goes_on().await? {
+                break;
+            }
             let owners = writer.waiting_of(users).await?;
             writer.renew(&mut src, &mut reader, owners).await?;
         }
@@ -149,6 +153,7 @@ async fn catch_up(state: &AppState, follow: &Follow) -> Result<bool, JobError> {
         }
     }
     let mut waits = true;
+    wanted = wanted && goes_on().await?;
     for _ in 0..ROUND {
         if !wanted || began.elapsed() > ENOUGH {
             break;
