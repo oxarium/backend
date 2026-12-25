@@ -710,18 +710,54 @@ pub async fn delete_retired_signing_keys(db: impl PgExecutor<'_>, before: Offset
 
 // ------------------------------------------------------------------ secret keys
 
-/// Environments of a workspace (or of one project): (environment id, project id, project ref).
-pub async fn environments(
+/// An environment with what its addresses are made of.
+#[derive(Clone, Debug, FromRow)]
+pub struct Addressed {
+    pub environment_id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_ref: String,
+    /// The first label of the project's API host.
+    pub api_label: String,
+    /// A preview's name.
+    pub preview: Option<String>,
+    /// The first label of the workspace's sign-in host.
+    pub slug: String,
+}
+
+macro_rules! addressed {
+    ($rest:literal) => {
+        concat!(
+            "SELECT e.id AS environment_id, p.id AS project_id, w.id AS workspace_id, p.ref AS project_ref, \
+                    COALESCE(p.api_label, p.ref) AS api_label, \
+                    CASE e.kind WHEN 'preview' THEN e.name END AS preview, w.slug \
+               FROM environments e JOIN projects p ON p.id = e.project_id \
+               JOIN workspaces w ON w.id = p.workspace_id ",
+            $rest
+        )
+    };
+}
+
+/// The environments of a workspace, or one of them.
+pub async fn addressed(
     db: impl PgExecutor<'_>,
     workspace_id: Uuid,
-    project_id: Option<Uuid>,
-) -> Result<Vec<(Uuid, Uuid, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT e.id, p.id, p.ref FROM environments e JOIN projects p ON p.id = e.project_id \
-          WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR p.id = $2) ORDER BY e.id",
-    )
-    .bind(workspace_id)
-    .bind(project_id)
+    environment_id: Option<Uuid>,
+) -> Result<Vec<Addressed>, sqlx::Error> {
+    sqlx::query_as(addressed!("WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR e.id = $2) ORDER BY e.id"))
+        .bind(workspace_id)
+        .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+/// Every environment that has the managed variable `key`.
+pub async fn addressed_with(db: impl PgExecutor<'_>, key: &str) -> Result<Vec<Addressed>, sqlx::Error> {
+    sqlx::query_as(addressed!(
+        "WHERE EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
+         ORDER BY e.id"
+    ))
+    .bind(key)
     .fetch_all(db)
     .await
 }

@@ -18,7 +18,7 @@ use crate::enduser::{self, Method};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
-use crate::repo::enduser::{ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow};
+use crate::repo::enduser::{Addressed, ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::enduser_providers::{self, ProviderUpdate};
@@ -35,6 +35,9 @@ const URIS_MAX: usize = 20;
 pub const VAR_SECRET_KEY: &str = "OXARIUM_SECRET_KEY";
 pub const VAR_ISSUER: &str = "OXARIUM_AUTH_ISSUER";
 pub const VAR_CLIENT_ID: &str = "OXARIUM_CLIENT_ID";
+pub const VAR_API_URL: &str = "OXARIUM_API_URL";
+pub const VAR_PUBLISHABLE_KEY: &str = "OXARIUM_PUBLISHABLE_KEY";
+pub const VAR_SIGN_IN_URL: &str = "OXARIUM_SIGN_IN_URL";
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct Methods {
@@ -548,21 +551,56 @@ async fn issue_secret_key(
     Ok(key)
 }
 
-/// The three managed variables of an environment (auth.md "Server API for
-/// project backends"); the secret key is created when there is none.
-async fn provision_environment(
+/// What an environment's apps are told of its sign-in (auth.md "The project's API host"): its
+/// managed variables without the secret key, those that the server has an address for.
+fn addresses(config: &Config, env: &Addressed) -> Vec<(&'static str, String)> {
+    let sign_in = enduser::issuer(config, &env.slug);
+    let api = enduser::environment_url(config, &env.api_label, env.preview.as_deref());
+    let all = [
+        (VAR_API_URL, api),
+        (VAR_PUBLISHABLE_KEY, Some(env.project_ref.clone())),
+        (VAR_SIGN_IN_URL, sign_in.clone()),
+        (VAR_CLIENT_ID, Some(env.project_ref.clone())),
+        // The project's issuer from 0.1.0 on.
+        (VAR_ISSUER, sign_in),
+    ];
+    all.into_iter().filter_map(|(key, value)| Some((key, value?))).collect()
+}
+
+/// Writes the environment's addresses: all of them when sign-in is new there, else those of its
+/// variables that say another one. What is right stays untouched, because every variable that is
+/// written shows the environment's apps as behind. Returns what was written.
+async fn put_addresses(
     conn: &mut PgConnection,
-    state: &AppState,
-    workspace_id: Uuid,
-    project_id: Uuid,
-    project_ref: &str,
-    environment_id: Uuid,
-    issuer: &str,
-) -> AppResult<()> {
-    write_managed(conn, &state.keyring, environment_id, VAR_ISSUER, issuer).await?;
-    write_managed(conn, &state.keyring, environment_id, VAR_CLIENT_ID, project_ref).await?;
-    if !repo::enduser::has_secret_key(&mut *conn, environment_id).await? {
-        issue_secret_key(conn, state, workspace_id, project_id, environment_id).await?;
+    config: &Config,
+    keyring: &Keyring,
+    env: &Addressed,
+) -> AppResult<Vec<(&'static str, String)>> {
+    let environment_id = env.environment_id;
+    let has = repo::compute::sealed_managed_variables(&mut *conn, environment_id).await?;
+    let new_here = !has.iter().any(|(key, ..)| key == VAR_ISSUER);
+    let mut written = Vec::new();
+    for (key, value) in addresses(config, env) {
+        let right = match has.iter().find(|(name, ..)| name == key) {
+            Some((_, key_id, blob)) => {
+                keyring.open(key_id, blob, Aad::Variable { environment_id, key })? == value.as_bytes()
+            }
+            None => !new_here,
+        };
+        if !right {
+            write_managed(conn, keyring, environment_id, key, &value).await?;
+            written.push((key, value));
+        }
+    }
+    Ok(written)
+}
+
+/// The managed variables of an environment (auth.md "Server API for project backends"): its
+/// addresses, and a secret key when it has none.
+async fn provision_environment(conn: &mut PgConnection, state: &AppState, env: &Addressed) -> AppResult<()> {
+    put_addresses(conn, &state.config, &state.keyring, env).await?;
+    if !repo::enduser::has_secret_key(&mut *conn, env.environment_id).await? {
+        issue_secret_key(conn, state, env.workspace_id, env.project_id, env.environment_id).await?;
     }
     Ok(())
 }
@@ -577,8 +615,8 @@ pub enum Running {
     StartsAgain,
 }
 
-/// The server's names changed: `OXARIUM_AUTH_ISSUER` names the sign-in pages' new address in every
-/// environment. Returns how many environments changed.
+/// The server's names changed: the variables of every environment say its new addresses. Returns
+/// how many environments changed.
 pub async fn rename_issuers(
     conn: &mut PgConnection,
     config: &Config,
@@ -586,12 +624,12 @@ pub async fn rename_issuers(
     running: Running,
 ) -> AppResult<usize> {
     let mut renamed = 0;
-    for (environment_id, key_id, blob, slug) in repo::variables::managed_everywhere(&mut *conn, VAR_ISSUER).await? {
-        let Some(issuer) = enduser::issuer(config, &slug) else { continue };
-        if keyring.open(&key_id, &blob, Aad::Variable { environment_id, key: VAR_ISSUER })? == issuer.as_bytes() {
+    for env in repo::enduser::addressed_with(&mut *conn, VAR_ISSUER).await? {
+        let environment_id = env.environment_id;
+        let written = put_addresses(&mut *conn, config, keyring, &env).await?;
+        if written.is_empty() {
             continue;
         }
-        write_managed(conn, keyring, environment_id, VAR_ISSUER, &issuer).await?;
         renamed += 1;
         if running == Running::StartsAgain {
             continue;
@@ -600,14 +638,20 @@ pub async fn rename_issuers(
             let mut plain = keyring.open(&key_id, &blob, Aad::DeploymentEnv { deployment_id })?;
             let taken = serde_json::from_slice::<BTreeMap<String, String>>(&plain);
             plain.fill(0);
-            let mut env = taken.map_err(AppError::internal)?;
-            if let Some(value) = env.get_mut(VAR_ISSUER) {
-                value.clone_from(&issuer);
-                let sealed = spec::seal_env(keyring, deployment_id, &env)?;
+            let mut taken = taken.map_err(AppError::internal)?;
+            let mut changed = false;
+            for (key, value) in &written {
+                if let Some(was) = taken.get_mut(*key) {
+                    was.clone_from(value);
+                    changed = true;
+                }
+            }
+            if changed {
+                let sealed = spec::seal_env(keyring, deployment_id, &taken)?;
                 repo::compute::put_deployment_env(&mut *conn, deployment_id, &sealed).await?;
             }
         }
-        repo::compute::variable_followed(&mut *conn, environment_id).await?;
+        repo::compute::variables_followed(&mut *conn, environment_id, written.len()).await?;
     }
     Ok(renamed)
 }
@@ -753,7 +797,6 @@ pub async fn put_workspace(
 
     let mut effects = Effects::default();
     if row.enabled {
-        let issuer = enduser::issuer(&state.config, &slug).ok_or_else(AppError::auth_not_ready)?;
         enduser::keys::ensure(&mut tx, &state.keyring, workspace_id).await?;
         let database_id = match repo::databases::lock_workspace_database(&mut tx, workspace_id).await? {
             Some(id) => id,
@@ -767,11 +810,8 @@ pub async fn put_workspace(
             effects.routes_changed = true;
         }
         effects.routes_changed |= effects.kick;
-        for (environment_id, project_id, project_ref) in
-            repo::enduser::environments(&mut *tx, workspace_id, None).await?
-        {
-            provision_environment(&mut tx, state, workspace_id, project_id, &project_ref, environment_id, &issuer)
-                .await?;
+        for env in repo::enduser::addressed(&mut *tx, workspace_id, None).await? {
+            provision_environment(&mut tx, state, &env).await?;
         }
     }
     let provider_keys: Vec<Value> = providers.iter().map(|p| json!({ "key": p.key, "enabled": p.enabled })).collect();
@@ -810,16 +850,16 @@ pub async fn on_environment_created(
     conn: &mut PgConnection,
     state: &AppState,
     workspace_id: Uuid,
-    project_id: Uuid,
+    _project_id: Uuid,
     environment_id: Uuid,
 ) -> AppResult<()> {
     if !state.config.auth_enabled() || !repo::enduser::is_enabled(&mut *conn, workspace_id).await? {
         return Ok(());
     }
-    let Some(workspace) = repo::workspaces::get(&mut *conn, workspace_id).await? else { return Ok(()) };
-    let Some(issuer) = enduser::issuer(&state.config, &workspace.slug) else { return Ok(()) };
-    let Some(project) = repo::projects::get(&mut *conn, project_id).await? else { return Ok(()) };
-    provision_environment(conn, state, workspace_id, project_id, &project.project_ref, environment_id, &issuer).await
+    for env in repo::enduser::addressed(&mut *conn, workspace_id, Some(environment_id)).await? {
+        provision_environment(&mut *conn, state, &env).await?;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ projects

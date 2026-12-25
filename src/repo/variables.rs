@@ -130,23 +130,6 @@ pub async fn upsert_managed(
     .map(|_| ())
 }
 
-/// The managed variable `key` of every environment that has it: the environment, the sealed value
-/// and the workspace's slug.
-pub async fn managed_everywhere(
-    db: impl PgExecutor<'_>,
-    key: &str,
-) -> Result<Vec<(Uuid, String, Vec<u8>, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT v.environment_id, v.value_key_id, v.value_sealed, w.slug FROM variables v \
-           JOIN environments e ON e.id = v.environment_id JOIN projects p ON p.id = e.project_id \
-           JOIN workspaces w ON w.id = p.workspace_id \
-          WHERE v.key = $1 AND v.managed ORDER BY v.environment_id",
-    )
-    .bind(key)
-    .fetch_all(db)
-    .await
-}
-
 /// Removes managed variables `keys` from the environments.
 pub async fn delete_managed(
     db: impl PgExecutor<'_>,

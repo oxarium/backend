@@ -1185,7 +1185,6 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     use oxarium_backend::crypto::Aad;
     use oxarium_backend::domain::EnvironmentKind;
     use oxarium_backend::{enduser, repo};
-    const ISSUER: &str = "OXARIUM_AUTH_ISSUER";
     let mut c = Cluster::start_with(at_an_address).await;
     let by_address = c.app.state.config.clone();
     let by_domain = at_domain(&by_address, "example.com");
@@ -1200,10 +1199,20 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
         .fetch_one(&c.app.owner_db)
         .await
         .unwrap();
-    let issuer = |config: &Config| enduser::issuer(config, &slug).unwrap();
-    let variable = Aad::Variable { environment_id: prod, key: ISSUER };
-    let sealed = c.app.state.keyring.seal(issuer(&by_address).as_bytes(), variable).unwrap();
-    repo::variables::upsert_managed(&c.app.owner_db, prod, ISSUER, &sealed).await.unwrap();
+    let preview = c.app.create_environment(&owner, project, "pr-7").await;
+    let addresses = |domain: &str, below: &str| {
+        [
+            ("OXARIUM_API_URL", format!("https://{project_ref}.apps.{domain}{below}")),
+            ("OXARIUM_AUTH_ISSUER", format!("https://{slug}.auth.{domain}")),
+            ("OXARIUM_SIGN_IN_URL", format!("https://{slug}.auth.{domain}")),
+        ]
+    };
+    for (environment_id, below) in [(prod, ""), (preview, "/preview/pr-7")] {
+        for (key, value) in addresses("203-0-113-5.nip.io", below) {
+            let sealed = c.app.state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key }).unwrap();
+            repo::variables::upsert_managed(&c.app.owner_db, environment_id, key, &sealed).await.unwrap();
+        }
+    }
     let web_was = format!("web-{project_ref}.apps.203-0-113-5.nip.io");
     let web_now = format!("web-{project_ref}.apps.example.com");
     let elsewhere = "http://localhost:3000/auth/callback";
@@ -1251,8 +1260,11 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     );
     assert_eq!(
         (&told[0]["variables"], &told[0]["addresses"], &told[0]["environments"]),
-        (&json!(1), &json!(2), &json!(1))
+        (&json!(2), &json!(2), &json!(1))
     );
+    for (key, value) in addresses("example.com", "/preview/pr-7") {
+        assert_eq!(variable(&c.app, preview, key).await, value, "{key}");
+    }
     assert_eq!(c.runtime(prod, "web").await["image"], image("console.example.com"));
     let hook: String =
         sqlx::query_scalar("SELECT url FROM webhook_endpoints").fetch_one(&c.app.owner_db).await.unwrap();
@@ -1305,7 +1317,9 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     let spec = &after[0]["spec"];
     assert_eq!(spec["image"], image("console.example.com"));
     assert_eq!(spec["env"]["OXARIUM_URL"], format!("https://{web_now}"));
-    assert_eq!(spec["secret_env"][ISSUER], issuer(&by_domain));
+    for (key, value) in addresses("example.com", "") {
+        assert_eq!(spec["secret_env"][key], value);
+    }
     // The server's names lead to the server, also those an app may have written down.
     for name in [web_now.as_str(), &web_was, "console.example.com"] {
         assert_eq!(spec["hosts"][name], "192.0.2.10", "{name}: {spec}");
@@ -2569,14 +2583,19 @@ async fn with_database() -> (Cluster, common::s3::FakeS3, Uuid, Uuid) {
 
 /// The environment's `DATABASE_URL` as stored now.
 async fn database_url(app: &TestApp, environment_id: Uuid) -> String {
-    let (key_id, blob): (String, Vec<u8>) = sqlx::query_as(
-        "SELECT value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND key = 'DATABASE_URL'",
-    )
-    .bind(environment_id)
-    .fetch_one(&app.owner_db)
-    .await
-    .unwrap();
-    let aad = oxarium_backend::crypto::Aad::Variable { environment_id, key: "DATABASE_URL" };
+    variable(app, environment_id, "DATABASE_URL").await
+}
+
+/// The value of an environment's variable as stored now.
+async fn variable(app: &TestApp, environment_id: Uuid, key: &str) -> String {
+    let (key_id, blob): (String, Vec<u8>) =
+        sqlx::query_as("SELECT value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND key = $2")
+            .bind(environment_id)
+            .bind(key)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    let aad = oxarium_backend::crypto::Aad::Variable { environment_id, key };
     String::from_utf8(app.state.keyring.open(&key_id, &blob, aad).unwrap()).unwrap()
 }
 

@@ -6,8 +6,11 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{Auth, TestApp, User};
 use http::StatusCode;
+use oxarium_backend::repo;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -70,7 +73,26 @@ async fn managed_keys(app: &TestApp, auth: &Auth, env: Uuid) -> Vec<(String, boo
 }
 
 fn oxarium_vars() -> Vec<(String, bool)> {
-    ["OXARIUM_AUTH_ISSUER", "OXARIUM_CLIENT_ID", "OXARIUM_SECRET_KEY"].iter().map(|k| ((*k).to_owned(), true)).collect()
+    [
+        "OXARIUM_API_URL",
+        "OXARIUM_AUTH_ISSUER",
+        "OXARIUM_CLIENT_ID",
+        "OXARIUM_PUBLISHABLE_KEY",
+        "OXARIUM_SECRET_KEY",
+        "OXARIUM_SIGN_IN_URL",
+    ]
+    .iter()
+    .map(|k| ((*k).to_owned(), true))
+    .collect()
+}
+
+/// What an environment's apps are told of its sign-in, and how often its variables changed so far.
+async fn told(app: &TestApp, env: Uuid) -> (BTreeMap<String, String>, i64) {
+    let sealed = repo::compute::sealed_managed_variables(&app.owner_db, env).await.unwrap();
+    let count = repo::compute::variables_version(&app.owner_db, env).await.unwrap();
+    let mut vars = oxarium_backend::compute::spec::open_variables(&app.state, env, sealed).unwrap();
+    vars.retain(|key, _| key.starts_with("OXARIUM_"));
+    (vars, count)
 }
 
 async fn current_key_hash(app: &TestApp, env: Uuid) -> Vec<u8> {
@@ -378,6 +400,61 @@ async fn workspace_settings_are_validated() {
         .assert(StatusCode::CONFLICT, "issuer_in_use");
     let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi-two" })).await;
     assert_eq!(r.status, StatusCode::OK, "the same slug is no change: {}", r.text);
+}
+
+/// auth.md "The project's API host": the variables of an environment name its own addresses, a
+/// preview's its own API address. What is right is not written again, because every variable that
+/// is written shows the environment's apps as behind.
+#[tokio::test]
+async fn an_environment_is_told_its_addresses() {
+    let app = spawn(true).await;
+    let owner = app.setup_owner().await;
+    let path = auth_path(owner.workspace_id);
+    let (project, production) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    enable(&app, &owner).await;
+    let preview = app.create_environment(&owner.auth, project, "pr-7").await;
+    let project_ref = app.get(&format!("/v1/projects/{project}"), &owner.auth).await.body["ref"].clone();
+    let project_ref = project_ref.as_str().unwrap();
+    let addresses = |label: &str, below: &str, slug: &str| -> BTreeMap<String, String> {
+        [
+            ("OXARIUM_API_URL", format!("https://{label}.apps.example.test{below}")),
+            ("OXARIUM_AUTH_ISSUER", format!("https://{slug}.{AUTH_DOMAIN}")),
+            ("OXARIUM_CLIENT_ID", project_ref.to_owned()),
+            ("OXARIUM_PUBLISHABLE_KEY", project_ref.to_owned()),
+            ("OXARIUM_SIGN_IN_URL", format!("https://{slug}.{AUTH_DOMAIN}")),
+        ]
+        .map(|(key, value)| (key.to_owned(), value))
+        .into()
+    };
+    let without_the_key = async |env: Uuid| {
+        let (mut vars, count) = told(&app, env).await;
+        assert!(vars.remove("OXARIUM_SECRET_KEY").unwrap().starts_with("oxs_"));
+        (vars, count)
+    };
+    let (vars, at_first) = without_the_key(production).await;
+    assert_eq!(vars, addresses(project_ref, "", "kopi"));
+    assert_eq!(without_the_key(preview).await.0, addresses(project_ref, "/preview/pr-7", "kopi"));
+
+    // Another setting changes no address.
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi", "signup": "invite_only" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(told(&app, production).await.1, at_first);
+    // Another slug moves the sign-in host, and only that.
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi-two" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(without_the_key(production).await, (addresses(project_ref, "", "kopi-two"), at_first + 2));
+    assert_eq!(without_the_key(preview).await.0, addresses(project_ref, "/preview/pr-7", "kopi-two"));
+
+    // A project that kept the API host's name it had elsewhere.
+    let label = "abcdefghijklmnopqrst";
+    sqlx::query("UPDATE projects SET api_label = $2 WHERE id = $1")
+        .bind(project)
+        .bind(label)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let another = app.create_environment(&owner.auth, project, "pr-8").await;
+    assert_eq!(without_the_key(another).await.0, addresses(label, "/preview/pr-8", "kopi-two"));
 }
 
 /// auth.md "Sign-in providers", "Settings": `providers` is a list the PUT replaces; Google's entry is the old
