@@ -138,6 +138,13 @@ impl From<DbError> for AppError {
                 tracing::warn!(sqlstate = %e.code, error = %e.message, "workspace database busy");
                 AppError::database_unavailable()
             }
+            // Its disk is full (the agent makes it read-only a little before that): its state, and no fault of the
+            // statement. It takes changes again when there is room.
+            DbError::Server(e) if matches!(e.code.as_str(), "25006" | "53100") => {
+                tracing::warn!(sqlstate = %e.code, error = %e.message, "workspace database takes no changes");
+                AppError::database_unavailable()
+                    .with_detail("The workspace database is read-only because its disk is full.")
+            }
             other => AppError::internal(other),
         }
     }
@@ -803,6 +810,7 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorCode;
 
     #[test]
     fn parameters_are_text_and_null() {
@@ -822,6 +830,21 @@ mod tests {
         );
         let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).ok();
         assert_eq!(params![at], vec![Some("2027-01-15T08:00:00Z".to_owned())]);
+    }
+
+    /// What the database's state causes is worth another try; anything else is a fault of ours.
+    #[test]
+    fn the_databases_state_is_no_fault_of_ours() {
+        let answer = |code: &str| {
+            let error = ServerError { code: code.to_owned(), ..ServerError::default() };
+            AppError::from(DbError::Server(Box::new(error))).code()
+        };
+        for code in ["55P03", "57014", "53300", "57P03", "25006", "53100"] {
+            assert_eq!(answer(code), ErrorCode::DatabaseUnavailable, "{code}");
+        }
+        for code in ["42601", "23505", "25P02"] {
+            assert_eq!(answer(code), ErrorCode::Internal, "{code}");
+        }
     }
 
     /// Until a replaced router has stopped to listen, nobody knows which one took a connection.
