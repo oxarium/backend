@@ -1,5 +1,5 @@
-//! The second step on `/account` (auth.md "Account page"): the person's own, which guards the pages and every app that is
-//! opened from them. And the codes of their accounts that have one of their own: a form that changes what it guards
+//! The second step on `/account` (auth.md "Account page"): the person's own, which guards the pages and every app that
+//! is opened from them. And the codes of their accounts that have one of their own: a form that changes what it guards
 //! there asks for that code too, so that this page is no way around it (docs/auth-parity.md, rule 9).
 
 use std::collections::HashMap;
@@ -65,8 +65,8 @@ fn s(lang: Lang, key: S) -> &'static str {
         (Lang::En, Title) => "Second step",
         (Lang::Id, Title) => "Langkah kedua",
         (Lang::En, Help) => {
-            "With a second step you also enter a code from an authenticator app when you sign in. It protects this page \
-             and every app that you open from here."
+            "With a second step you also enter a code from an authenticator app when you sign in. It protects this \
+             page and every app that you open from here."
         }
         (Lang::Id, Help) => {
             "Dengan langkah kedua, Anda juga memasukkan kode dari aplikasi autentikator saat masuk. Ini melindungi \
@@ -111,8 +111,8 @@ fn s(lang: Lang, key: S) -> &'static str {
         (Lang::En, CodesTitle) => "Your recovery codes",
         (Lang::Id, CodesTitle) => "Kode pemulihan Anda",
         (Lang::En, CodesHelp) => {
-            "Each of them works once in place of a code from your authenticator app. They are shown only now: keep them \
-             where only you can find them."
+            "Each of them works once in place of a code from your authenticator app. They are shown only now: keep \
+             them where only you can find them."
         }
         (Lang::Id, CodesHelp) => {
             "Setiap kode bisa dipakai sekali sebagai pengganti kode dari aplikasi autentikator Anda. Kode ini hanya \
@@ -125,8 +125,8 @@ fn s(lang: Lang, key: S) -> &'static str {
         (Lang::En, Full) => "You have as many devices as you can have. Remove one first.",
         (Lang::Id, Full) => "Jumlah perangkat Anda sudah penuh. Hapus salah satu dulu.",
         (Lang::En, AccountAsks) => {
-            "{name} has a second step of its own. Enter the code that your authenticator app shows for {name}, or one of \
-             its recovery codes."
+            "{name} has a second step of its own. Enter the code that your authenticator app shows for {name}, or one \
+             of its recovery codes."
         }
         (Lang::Id, AccountAsks) => {
             "{name} punya langkah kedua sendiri. Masukkan kode yang ditampilkan aplikasi autentikator Anda untuk \
@@ -494,8 +494,8 @@ struct Device {
 pub(super) const GUARDED: &str = "(SELECT coalesce(jsonb_agg(jsonb_build_object('project_id', g.project_id, \
                                                                'devices', coalesce(g.devices, '[]')) \
                                              ORDER BY g.project_id), '[]') \
-       FROM (SELECT f.project_id, jsonb_agg(jsonb_build_object('id', f.id, 'name', f.name) ORDER BY f.created_at, f.id) \
-                                    FILTER (WHERE f.kind = 'totp') AS devices \
+       FROM (SELECT f.project_id, jsonb_agg(jsonb_build_object('id', f.id, 'name', f.name) \
+                                            ORDER BY f.created_at, f.id) FILTER (WHERE f.kind = 'totp') AS devices \
                FROM auth_private.factors f \
               WHERE f.user_id = $1 AND f.project_id IS NOT NULL AND f.verified_at IS NOT NULL \
               GROUP BY f.project_id) g)";
