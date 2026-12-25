@@ -39,6 +39,8 @@ struct SourceUser {
     banned: bool,
     deleted: bool,
     anonymous: bool,
+    /// A second step (a verified factor) guards the account at the source.
+    second_step: bool,
     #[serde(default)]
     identities: Vec<Identity>,
 }
@@ -74,6 +76,11 @@ macro_rules! confirmed {
     };
 }
 
+/// A factor that was only begun (`unverified`) guards nothing.
+const SECOND_STEP: &str =
+    "EXISTS (SELECT 1 FROM auth.mfa_factors f WHERE f.user_id = u.id AND f.status::text = 'verified')";
+
+/// `{second_step}` is [`SECOND_STEP`], or `false` without that table.
 const QUERY: &str = concat!(
     "SELECT jsonb_build_object('id', u.id, 'email', u.email, 'hash', u.encrypted_password, \
        'confirmed', ",
@@ -84,6 +91,7 @@ const QUERY: &str = concat!(
        'banned', coalesce((to_jsonb(u)->>'banned_until')::timestamptz > now(), false), \
        'deleted', to_jsonb(u)->>'deleted_at' IS NOT NULL, \
        'anonymous', coalesce((to_jsonb(u)->>'is_anonymous')::boolean, false), \
+       'second_step', {second_step}, \
        'identities', (SELECT coalesce(jsonb_agg(jsonb_build_object('provider', i.provider, \
                                                                    'sub', i.identity_data->>'sub')), '[]'::jsonb) \
                       FROM auth.identities i WHERE i.user_id = u.id)) \
@@ -94,6 +102,7 @@ const QUERY: &str = concat!(
 /// snapshot) and keeps the counts.
 pub struct Reader {
     pub report: AuthReport,
+    query: String,
     seen: HashSet<String>,
     after: Uuid,
     done: bool,
@@ -103,16 +112,22 @@ impl Reader {
     /// Without `auth.users` (not a Supabase project) there is nothing to
     /// read and the counts stay zero.
     pub async fn new(conn: &mut SourceConn) -> Result<Self, JobError> {
-        let exists: Vec<bool> = catalog::rows(
+        let found: Vec<(bool, bool)> = catalog::rows(
             conn,
-            "SELECT to_jsonb(to_regclass('auth.users') IS NOT NULL AND to_regclass('auth.identities') IS NOT NULL)",
+            "SELECT jsonb_build_array(to_regclass('auth.users') IS NOT NULL \
+                                        AND to_regclass('auth.identities') IS NOT NULL, \
+                                      to_regclass('auth.mfa_factors') IS NOT NULL)",
         )
         .await?;
+        let (users, factors) = found.first().copied().unwrap_or_default();
+        // A source from before second steps has no table of them.
+        let second_step = if factors { SECOND_STEP } else { "false" };
         Ok(Self {
             report: AuthReport::default(),
+            query: QUERY.replace("{second_step}", second_step),
             seen: HashSet::new(),
             after: Uuid::nil(),
-            done: exists.first() != Some(&true),
+            done: !users,
         })
     }
 
@@ -122,7 +137,7 @@ impl Reader {
         if self.done {
             return Ok(None);
         }
-        let batch: Vec<SourceUser> = catalog::rows_with(conn, QUERY, vec![Some(self.after.to_string())]).await?;
+        let batch: Vec<SourceUser> = catalog::rows_with(conn, &self.query, vec![Some(self.after.to_string())]).await?;
         self.done = batch.len() < BATCH;
         let Some(last) = batch.last() else { return Ok(None) };
         self.after = last.id;
@@ -187,9 +202,17 @@ fn check(user: SourceUser, report: &mut AuthReport, seen: &mut HashSet<String>) 
             None
         }
     };
+    if !user.confirmed {
+        report.unconfirmed += 1;
+    }
+    if user.second_step {
+        report.with_second_step += 1;
+    }
     // An address nobody proved comes bare: whoever typed it at the source
     // may not own it, so neither their password nor their identity comes.
-    let (hash, google) = if user.confirmed {
+    // Nor do those of an account with a second step: it stays behind, and
+    // what it guarded there would open the account here on its own.
+    let (hash, google) = if user.confirmed && !user.second_step {
         let google = user
             .identities
             .iter()
@@ -198,7 +221,6 @@ fn check(user: SourceUser, report: &mut AuthReport, seen: &mut HashSet<String>) 
             .filter(|s| !s.is_empty() && s.len() <= 255);
         (hash, google)
     } else {
-        report.unconfirmed += 1;
         (None, None)
     };
     if hash.is_some() {
@@ -296,6 +318,7 @@ mod tests {
             banned: false,
             deleted: false,
             anonymous: false,
+            second_step: false,
             identities: providers
                 .iter()
                 .map(|p| Identity { provider: (*p).to_owned(), sub: Some("1".to_owned()) })
@@ -316,12 +339,17 @@ mod tests {
         assert!(check(user(Some("no-at-sign"), None, &[]), &mut report, &mut seen).is_none());
         let md5 = check(user(Some("bob@example.com"), Some("md5abc"), &["google"]), &mut report, &mut seen);
         assert!(md5.is_some_and(|u| u.hash.is_none() && u.google.as_deref() == Some("1")));
-        assert_eq!((report.users, report.importable, report.with_password, report.unsupported_hash), (5, 2, 1, 1));
+        let mut guarded = user(Some("eve@example.com"), Some(bcrypt), &["google"]);
+        guarded.second_step = true;
+        let guarded = check(guarded, &mut report, &mut seen);
+        assert!(guarded.is_some_and(|u| u.email_verified && u.hash.is_none() && u.google.is_none()));
+        assert_eq!((report.with_second_step, report.unconfirmed), (1, 0));
+        assert_eq!((report.users, report.importable, report.with_password, report.unsupported_hash), (6, 3, 1, 1));
         assert_eq!(report.skipped.get("duplicate_email"), Some(&1));
         assert_eq!(report.skipped.get("no_email"), Some(&1));
         assert_eq!(report.skipped.get("invalid_email"), Some(&1));
         assert_eq!(report.unsupported_providers.get("github"), Some(&1));
         assert_eq!(report.unsupported_providers.get("phone"), Some(&1));
-        assert_eq!(report.providers.get("google"), Some(&1));
+        assert_eq!(report.providers.get("google"), Some(&2));
     }
 }

@@ -160,6 +160,10 @@ pub struct AuthReport {
     /// proved the address (docs/auth-parity.md section 7).
     #[serde(default)]
     pub unconfirmed: u64,
+    /// Imported without password and identity: a second step guards the
+    /// account at the source, and that does not come along.
+    #[serde(default)]
+    pub with_second_step: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

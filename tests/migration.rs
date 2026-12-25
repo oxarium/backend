@@ -165,7 +165,7 @@ async fn start_vercel() -> (Vercel, String) {
 struct Source {
     name: String,
     url: String,
-    users: [Uuid; 5],
+    users: [Uuid; 6],
     hash: String,
 }
 
@@ -196,11 +196,11 @@ async fn seed_source_with(extra: &str) -> Source {
         .await
         .unwrap();
     admin.close().await.ok();
-    let users = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    let users = [(); 6].map(|()| Uuid::now_v7());
     // Supabase writes `$2a$`; the crate writes `$2b$` (same algorithm).
     let hash = bcrypt::hash(OLD_PASSWORD, 4).unwrap().replacen("$2b$", "$2a$", 1);
     let mut db = PgConnection::connect(&pg.url_for(&name)).await.unwrap();
-    let [u1, u2, u3, u4, u5] = users;
+    let [u1, u2, u3, u4, u5, u6] = users;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         r#"
         CREATE SCHEMA auth; CREATE SCHEMA extensions;
@@ -213,6 +213,9 @@ async fn seed_source_with(extra: &str) -> Source {
             is_anonymous boolean DEFAULT false);
         CREATE TABLE auth.identities (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid REFERENCES auth.users,
             provider text NOT NULL, identity_data jsonb);
+        CREATE TYPE auth.factor_status AS ENUM ('unverified', 'verified');
+        CREATE TABLE auth.mfa_factors (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid REFERENCES auth.users,
+            factor_type text NOT NULL, status auth.factor_status NOT NULL, secret text);
         CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$;
         INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, confirmation_sent_at,
                                 raw_user_meta_data) VALUES
@@ -220,13 +223,18 @@ async fn seed_source_with(extra: &str) -> Source {
           ('{u2}', 'grace@example.com', '', now(), NULL, '{{}}'),
           ('{u3}', 'linus@example.com', NULL, NULL, NULL, '{{}}'),
           ('{u4}', NULL, NULL, NULL, NULL, '{{}}'),
-          ('{u5}', 'old@example.com', '{hash}', now(), NULL, '{{}}');
-        -- u1: a mail before the date; u2: Google verified the same address; u5: a date and nothing else.
+          ('{u5}', 'old@example.com', '{hash}', now(), NULL, '{{}}'),
+          ('{u6}', 'rosa@example.com', '{hash}', now(), now() - interval '1 minute', '{{}}');
+        -- u1: a mail before the date; u2: Google verified the same address; u5: a date and nothing else;
+        -- u6: proven, with a second step (u1 only began to set one up).
         INSERT INTO auth.identities (user_id, provider, identity_data) VALUES
           ('{u1}', 'email', '{{"sub": "{u1}"}}'),
           ('{u2}', 'google', '{{"sub": "google-sub-42", "email": "Grace@example.com", "email_verified": true}}'),
           ('{u3}', 'github', '{{"sub": "77"}}'),
-          ('{u5}', 'google', '{{"sub": "google-sub-55"}}');
+          ('{u5}', 'google', '{{"sub": "google-sub-55"}}'),
+          ('{u6}', 'google', '{{"sub": "google-sub-66", "email": "rosa@example.com", "email_verified": true}}');
+        INSERT INTO auth.mfa_factors (user_id, factor_type, status, secret) VALUES
+          ('{u1}', 'totp', 'unverified', 'JBSWY3DPEHPK3PXP'), ('{u6}', 'totp', 'verified', 'JBSWY3DPEHPK3PXP');
 
         CREATE TYPE public.mood AS ENUM ('happy', 'sad');
         CREATE TABLE public.profiles (id uuid PRIMARY KEY REFERENCES auth.users (id), name text NOT NULL,
@@ -564,14 +572,18 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert!(skipped.contains("language internal"), "{skipped}");
     assert!(db["failed"].as_array().unwrap().is_empty(), "{:#}", db["failed"]);
     let auth = &report["auth"];
-    assert_eq!(auth["users"], 5, "{auth:#}");
-    assert_eq!(auth["importable"], 4);
-    assert_eq!(auth["with_password"], 1);
+    assert_eq!(auth["users"], 6, "{auth:#}");
+    assert_eq!(auth["importable"], 5);
+    assert_eq!(auth["with_password"], 1, "ada's; rosa's stays behind with her second step: {auth:#}");
+    assert_eq!(auth["with_second_step"], 1, "{auth:#}");
     assert_eq!(auth["unsupported_hash"], 0);
     assert_eq!(auth["unconfirmed"], 2, "linus (no date) and old (a date, no mail): {auth:#}");
     assert_eq!(auth["skipped"], json!({ "no_email": 1 }));
     assert_eq!(auth["unsupported_providers"], json!({ "github": 1 }));
-    assert_eq!(auth["providers"]["google"], 2);
+    assert_eq!(auth["providers"]["google"], 3);
+    let told = entry(&report["verification"]["checks"], "name", "users");
+    assert_eq!(told["status"], "warning");
+    assert!(told["detail"].as_str().unwrap().contains("1 with a second step"), "{told}");
     let vercel = &report["vercel"];
     assert_eq!(entry(&vercel["variables"], "key", "API_KEY")["status"], json!(["preview", "staged"]), "{vercel:#}");
     assert_eq!(entry(&vercel["variables"], "key", "PREVIEW_ONLY")["status"], json!(["preview"]));
@@ -681,7 +693,7 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert_eq!(imp["state"], "completed", "{imp:#}");
     let cut = &imp["report"]["cutover"];
     assert_eq!(cut["database"]["rows"], 6, "{cut:#}");
-    assert_eq!(cut["users"]["inserted"], 4, "{cut:#}");
+    assert_eq!(cut["users"]["inserted"], 5, "{cut:#}");
     assert_eq!(cut["variables"]["written"], json!(["API_KEY"]));
     assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]));
     let prod_ref = w.db_ref_of(w.prod).await.unwrap();
@@ -713,6 +725,17 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
               + (SELECT count(*) FROM auth.users WHERE id = '{old}' AND email_verified)"
     );
     assert_eq!(w.ws_scalar(&bare).await, 0);
+    // Nor does what a second step guarded at the source: the address is proven, a mailed code lets rosa in.
+    let rosa = source.users[5];
+    let guarded = format!(
+        "SELECT (SELECT count(*) FROM auth_private.passwords WHERE user_id = '{rosa}') \
+              + (SELECT count(*) FROM auth.identities WHERE user_id = '{rosa}')"
+    );
+    assert_eq!(w.ws_scalar(&guarded).await, 0);
+    let proven =
+        format!("SELECT count(*) FROM auth.users WHERE id = '{rosa}' AND email_verified AND status = 'active'");
+    assert_eq!(w.ws_scalar(&proven).await, 1);
+    assert_eq!(w.password_signin("rosa@example.com", OLD_PASSWORD).await, StatusCode::UNAUTHORIZED);
     assert_eq!(w.password_signin("ada@example.com", "wrong password").await, StatusCode::UNAUTHORIZED);
     assert_eq!(w.password_signin("ada@example.com", OLD_PASSWORD).await, StatusCode::SEE_OTHER);
     let upgraded = w
@@ -993,7 +1016,7 @@ async fn a_lost_lease_is_taken_over_and_three_stops_are_interrupted() {
     assert!(db.get("committing").is_none(), "{db:#}");
     assert!(db["failed"].as_array().unwrap().is_empty(), "nothing restored twice: {:#}", db["failed"]);
     assert_eq!(entry(&db["tables"], "name", "notes")["rows_written"], 3);
-    assert_eq!(imp["report"]["auth"]["importable"], 4);
+    assert_eq!(imp["report"]["auth"]["importable"], 5);
     assert_eq!(imp["report"]["verification"]["passed"], true);
     assert_eq!(w.rows(&preview_ref, "SELECT count(*) FROM public.notes").await, 3);
     assert_ne!(imp["approval_id"].as_str().unwrap(), approval, "a new approval was filed");
@@ -1146,7 +1169,8 @@ async fn agent_mode_asks_for_nothing_when_verification_fails() {
 #[tokio::test]
 async fn a_failed_cutover_resumes_where_it_stopped() {
     let w = World::start().await;
-    let source = seed_source().await;
+    // A source from before second steps: it has no table of them.
+    let source = seed_source_with("DROP TABLE auth.mfa_factors;").await;
     let app = &w.stack.app;
     let owner = &w.stack.owner.auth;
     let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
@@ -1154,7 +1178,10 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     let id = r.id_at("/id");
     w.converge().await;
     assert_eq!(w.run().await, 1);
-    assert_eq!(w.import(id).await["state"], "ready");
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "ready", "{imp:#}");
+    let auth = &imp["report"]["auth"];
+    assert_eq!((&auth["with_password"], &auth["with_second_step"]), (&json!(2), &json!(0)), "{auth:#}");
 
     // The staged production value is damaged: the variables step fails.
     let original: Vec<u8> = sqlx::query_scalar("SELECT value_sealed FROM import_variables WHERE import_id = $1")
@@ -1180,13 +1207,13 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert_eq!(imp["error"]["code"], "internal");
     let cut = &imp["report"]["cutover"];
     assert_eq!(cut["database"]["rows"], 6, "{cut:#}");
-    assert_eq!(cut["users"]["inserted"], 4, "{cut:#}");
+    assert_eq!(cut["users"]["inserted"], 5, "{cut:#}");
     assert!(cut.get("variables").is_none() && cut.get("domains").is_none(), "{cut:#}");
     let prod_ref = w.db_ref_of(w.prod).await.unwrap();
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
     let users = "SELECT count(*) FROM auth.users WHERE email IN \
-                 ('ada@example.com', 'grace@example.com', 'linus@example.com', 'old@example.com')";
-    assert_eq!(w.ws_scalar(users).await, 4);
+                 ('ada@example.com', 'grace@example.com', 'linus@example.com', 'old@example.com', 'rosa@example.com')";
+    assert_eq!(w.ws_scalar(users).await, 5);
     let hook = w.text("SELECT body FROM webhook_events WHERE type = 'migration.failed' LIMIT 1").await.unwrap();
     assert!(hook.contains("\"stage\":\"cutover\""), "{hook}");
 
@@ -1198,7 +1225,7 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     let imp = w.import(id).await;
     assert_eq!(imp["state"], "ready", "{imp:#}");
     assert_eq!(imp["error"]["code"], "interrupted");
-    assert_eq!(imp["report"]["cutover"]["users"]["inserted"], 4);
+    assert_eq!(imp["report"]["cutover"]["users"]["inserted"], 5);
 
     // An earlier attempt already put one domain on production.
     let service: Uuid = imp["report"]["vercel"]["service"]["id"].as_str().unwrap().parse().unwrap();
@@ -1226,7 +1253,7 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert_eq!(imp["state"], "completed", "{imp:#}");
     assert_eq!(imp["error"], Value::Null);
     let cut = &imp["report"]["cutover"];
-    assert_eq!(cut["users"]["inserted"], 4, "the users step was not run again: {cut:#}");
+    assert_eq!(cut["users"]["inserted"], 5, "the users step was not run again: {cut:#}");
     assert_eq!(cut["variables"]["written"], json!(["API_KEY"]));
     assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]), "{cut:#}");
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
