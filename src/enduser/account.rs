@@ -31,7 +31,7 @@ use crate::enduser::ended::{self, Ended};
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::pages::{Lang, Page, T, esc, html};
 use crate::enduser::signin::{PasswordOutcome, Recheck, check_password};
-use crate::enduser::store::{self, Session};
+use crate::enduser::store::{self, Attempt, Session, USER_HELD};
 use crate::enduser::users;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, device, mail, relay};
@@ -39,7 +39,7 @@ use crate::error::{AppError, AppResult};
 use crate::mailer::Priority;
 use crate::params;
 use crate::state::AppState;
-use crate::wsdb::{Conn, statement};
+use crate::wsdb::{Conn, affected, statement};
 
 /// A sign-in at most this old counts as recent.
 pub const RECENT_S: i64 = 600;
@@ -215,16 +215,20 @@ async fn overview(conn: &mut Conn, user_id: Uuid) -> AppResult<Overview> {
     Ok(conn.query_one(&sql, params![user_id]).await?)
 }
 
-/// A sign-in proved again: the session's `auth_time` is now, and `amr`
-/// begins with this proof ([`Me::by_mail`] reads it there).
-async fn reauthenticated(conn: &mut Conn, session_id: Uuid, amr: &str) -> AppResult<()> {
-    conn.execute(
+/// A sign-in proved again: the `auth_time` of `session` is now, and its
+/// `amr` begins with this proof ([`Me::by_mail`] reads it there). `false`,
+/// and nothing written, when the `attempt` of the password that proved it is
+/// over, or the session is.
+async fn reauthenticated(conn: &mut Conn, session: &Session, amr: &str, attempt: Option<&Attempt>) -> AppResult<bool> {
+    let sql = format!(
         "UPDATE auth_private.sessions SET auth_time = now(), amr = $2::text || array_remove(amr, $2::text) \
-          WHERE id = $1",
-        params![session_id, amr],
-    )
-    .await?;
-    Ok(())
+          WHERE id = $1 AND {}",
+        Attempt::good_sql("$3::uuid", 4)
+    );
+    let mut written = params![session.id, amr, session.user.id];
+    written.extend(Attempt::params(attempt));
+    let results = conn.run(&[statement(USER_HELD, params![session.user.id]), statement(&sql, written)]).await?;
+    Ok(results.last().is_some_and(|result| affected(result) == 1))
 }
 
 // ------------------------------------------------------------------ context
@@ -655,8 +659,8 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         Ok(conn) => Me { conn, session, lang },
         Err(err) => return failure_page(&ctx, lang, err),
     };
-    match outcome {
-        Ok(PasswordOutcome::Valid { .. }) => {}
+    let attempt = match outcome {
+        Ok(PasswordOutcome::Valid { attempt, .. }) => attempt,
         Ok(PasswordOutcome::TooMany) => {
             let text = crate::enduser::pages::t(lang, T::TooMany);
             return again(&state, &ctx, &mut me, text, StatusCode::TOO_MANY_REQUESTS).await;
@@ -665,9 +669,13 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
             return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
         }
         Err(err) => return failure_page(&ctx, lang, err),
-    }
-    match reauthenticated(&mut me.conn, me.session.id, "pwd").await {
-        Ok(()) => see_other("/account", &[]),
+    };
+    match reauthenticated(&mut me.conn, &me.session, "pwd", Some(&attempt)).await {
+        Ok(true) => see_other("/account", &[]),
+        Ok(false) => match attempt.failed(&mut me.conn).await {
+            Ok(()) => again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await,
+            Err(err) => failure_page(&ctx, lang, err.into()),
+        },
         Err(err) => failure_page(&ctx, lang, err),
     }
 }
@@ -715,8 +723,8 @@ pub async fn reauth_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes)
     };
     let expected = format!("reauth|{}", me.session.id);
     match take_code(&ctx, &mut me, &pre, &form).await {
-        Ok(Some(flow)) if flow == expected => match reauthenticated(&mut me.conn, me.session.id, "otp").await {
-            Ok(()) => see_other("/account", &[]),
+        Ok(Some(flow)) if flow == expected => match reauthenticated(&mut me.conn, &me.session, "otp", None).await {
+            Ok(_) => see_other("/account", &[]),
             Err(err) => failure_page(&ctx, me.lang, err),
         },
         Ok(_) => {
@@ -888,37 +896,19 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(hash) => hash,
         Err(err) => return failure_page(&ctx, lang, err),
     };
-    let mut me = match connect(&state, ctx.tenant.workspace_id).await {
-        Ok(conn) => Me { conn, session, lang },
+    let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
+        Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, lang, err),
     };
-    let user_id = me.session.user.id;
-    let others = ended::sessions_sql("user_id = $1 AND id <> $2");
-    let result = me
-        .conn
-        .run(&[
-            statement(
-                "INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2) \
-                 ON CONFLICT (user_id) DO UPDATE SET hash = EXCLUDED.hash, updated_at = now()",
-                params![user_id, hash],
-            ),
-            statement(
-                "INSERT INTO auth.identities (user_id, provider, subject, set_by) VALUES ($1, 'password', $2, 'user') \
-                 ON CONFLICT DO NOTHING",
-                params![user_id, email],
-            ),
-            statement(&crate::enduser::store::person_event("password_set", "user", None), params![user_id]),
-            statement(&others, params![user_id, me.session.id]),
-        ])
-        .await;
-    let lang = me.lang;
-    drop(me);
-    match result.and_then(|results| Ended::of(results.last())) {
-        Ok(ended) => {
+    let result = store::set_password(&mut conn, session.user.id, &hash, &email, Some(session.id)).await;
+    drop(conn);
+    match result {
+        Ok(Some(ended)) => {
             ended.tell(&state, ctx.tenant.workspace_id).await;
             crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email);
             back("password")
         }
+        Ok(None) => see_other("/signin", &[flow::clear_sso_cookie()]),
         Err(err) => failure_page(&ctx, lang, err.into()),
     }
 }

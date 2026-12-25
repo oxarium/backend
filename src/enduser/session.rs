@@ -24,8 +24,8 @@ pub struct Proof<'a> {
     pub user: &'a User,
     pub way: Way<'a>,
     /// A password was checked without a connection: the session opens only
-    /// while the attempt's keys are still under the failure limits.
-    pub limits: Option<crate::enduser::signin::FailureKeys>,
+    /// while the attempt is good.
+    pub attempt: Option<store::Attempt>,
     /// A new hash of the checked password, made with the current parameters.
     pub rehash: Option<crate::enduser::store::Rehash>,
 }
@@ -48,9 +48,9 @@ pub struct Completed {
 
 /// Why no session was opened.
 pub enum Refused {
-    /// A password sign-in reached the failure limits while it hashed: it
-    /// answers like a wrong password.
-    OverLimits,
+    /// While a password sign-in hashed, the failure limits were reached or
+    /// somebody set a new password: it answers like a wrong one.
+    Password,
     /// The project bans the user: the session just opened is ended again.
     Banned,
     /// The project takes no new accounts and the user has none there:
@@ -85,7 +85,6 @@ pub async fn complete(
     if !app.open && !store::has_account(conn, user.id, app.client.row.project_id).await? {
         return Err(Refused::Closed);
     }
-    let limits = proof.limits.as_ref().map(|k| (k.user.as_str(), k.address.as_str()));
     // The session's own token is never handed out: no cookie on this path.
     let session_token = new_token()?;
     let refresh_token = new_token()?;
@@ -101,7 +100,7 @@ pub async fn complete(
             ip: ctx.raw_ip.map(|ip| ip.to_string()),
             user_agent: ctx.user_agent(),
             replaces: None,
-            under_limits: limits,
+            attempt: proof.attempt.as_ref(),
             project_id: Some(app.client.row.project_id),
         },
         refresh: NewRefresh {
@@ -121,11 +120,11 @@ pub async fn complete(
         open: app.open,
     };
     let Some(granted) = store::open_session(conn, &opening).await? else {
-        // Right password over the limit: counted and answered like a wrong one.
-        if let Some((user_key, address_key)) = limits {
-            store::password_failed(conn, user_key, address_key).await?;
+        // Counted like a wrong one, too.
+        if let Some(attempt) = &proof.attempt {
+            attempt.failed(conn).await?;
         }
-        return Err(Refused::OverLimits);
+        return Err(Refused::Password);
     };
     if granted.project_banned {
         // Found in the write's own answer; only a banned sign-in pays the
