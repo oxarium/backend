@@ -18,6 +18,8 @@ pub struct Meta {
     pub setup_required: bool,
     /// Host of the instance's image registry; `None` while there is none.
     pub registry_host: Option<String>,
+    /// Where the console is (`PUBLIC_DASHBOARD_URL`), for a program that sends a person to one of its pages.
+    pub console_url: String,
     pub features: Vec<&'static str>,
 }
 

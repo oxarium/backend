@@ -107,8 +107,8 @@ const DATABASE_ROUTES: u8 = 2;
 const HTTP_ROUTES: u8 = 4;
 /// Whether the DB routers our own connections go through are still there.
 const ROUTERS: u8 = 8;
-/// Which projects have the Data API on: only on a NOTIFY and after a lost connection, never on the
-/// timer (no query while nothing changes).
+/// Which projects have the Data API on, and what `oxa-data`'s held long-polls wait for: only on a NOTIFY
+/// and after a lost connection, never on the timer (no query while nothing changes).
 const DATA_PROJECTS: u8 = 16;
 const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES | ROUTERS;
 
@@ -152,6 +152,7 @@ impl Rereads {
             }
             if what & DATA_PROJECTS != 0 {
                 crate::service::data_revocations::refresh(state).await;
+                crate::service::data_revocations::catch_up(state).await;
             }
         }
     }
@@ -200,6 +201,8 @@ pub async fn run_listener(state: AppState) {
             repo::compute::HTTP_ROUTES_CHANNEL,
             repo::webhooks::WEBHOOKS_CHANNEL,
             crate::service::data_revocations::PROJECTS_CHANNEL,
+            crate::service::data_revocations::REVOCATIONS_CHANNEL,
+            crate::repo::data_api::GENERATION_CHANNEL,
         ];
         if let Err(err) = listener.listen_all(channels).await {
             tracing::warn!(error = %err, "LISTEN failed; retrying");
@@ -221,6 +224,16 @@ pub async fn run_listener(state: AppState) {
                             state.webhooks.kick();
                         } else if notification.channel() == crate::service::data_revocations::PROJECTS_CHANNEL {
                             rereads.ask(DATA_PROJECTS);
+                        } else if notification.channel() == crate::repo::data_api::GENERATION_CHANNEL {
+                            if let Ok(generation) = notification.payload().parse::<i64>() {
+                                state.data_snapshots.heard(generation);
+                            }
+                        } else if notification.channel() == crate::service::data_revocations::REVOCATIONS_CHANNEL {
+                            // Held revocation long-polls answer (a bad payload wakes nobody: they
+                            // still answer at their deadline).
+                            if let Ok(seq) = notification.payload().parse::<i64>() {
+                                state.data_on.heard(seq);
+                            }
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.databases.routes.publish(generation),
@@ -239,13 +252,17 @@ pub async fn run_listener(state: AppState) {
                         }
                     }
                     Ok(None) => {
-                        // The connection dropped; sqlx reconnects on the next call.
+                        // Reconnected below, where everything is read again once LISTEN is back
+                        // (not sqlx's own reconnect: nothing would say when it is listening again).
+                        // Until then a sign-out asks the database whether its project has the
+                        // Data API on.
                         tracing::warn!("LISTEN connection lost; reconnecting");
-                        rereads.ask(ALL | DATA_PROJECTS);
-                        state.fleet.kick_scheduler();
+                        state.data_on.forget();
+                        break;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "LISTEN failed; reconnecting");
+                        state.data_on.forget();
                         break;
                     }
                 },

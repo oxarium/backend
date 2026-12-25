@@ -11,6 +11,40 @@ description = "Data API (/rest/v1): PostgREST's dialect, planned into SQL with e
 [workspace]
 
 [dependencies]
+# A message is taken out of the read buffer whole; rows go on as slices of it.
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+# Access tokens (ES256), secret keys' SHA-256; the backend's versions.
+ring = { version = "0.17.14", default-features = false, features = ["std"] }
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+# `raw_value`: a body's values are passed on as they were written (`src/body.rs`).
+serde_json = { version = "1", default-features = false, features = ["std", "raw_value"] }
+# TLS 1.3 to the DB routers and the control plane, ring as everywhere in the fleet (the version the
+# backend and the router pin: later ones deprecate the ring provider).
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["ring", "std"] }
+x509-parser = { version = "0.18.1", default-features = false }
+# HTTP/1.1: the server that strangers' requests reach (a well-worn parser, not our own), and the
+# long-polls to the control plane; the backend's versions.
+hyper = { version = "1.13.1", default-features = false, features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+http-body-util = { version = "0.1.5", default-features = false }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# JSON log lines, as the other services write them.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+
+# As the other services' static builds; `no_thp`: without it the idle heap is resident in 2 MiB steps.
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -26,7 +26,7 @@ use crate::compute::hostnames;
 use crate::config::Config;
 use crate::crypto::Aad;
 use crate::db::routes::Snapshot;
-use crate::domain::{EnvironmentKind, ServiceTier};
+use crate::domain::ServiceTier;
 use crate::error::{AppError, AppResult};
 use crate::names::Names;
 use crate::repo;
@@ -103,13 +103,16 @@ struct HostEntry {
     certificate_id: Option<Uuid>,
     redirect_to: Option<String>,
     moved_to: Option<String>,
+    /// Path routes of this host alone (the Data API's on a project's API host); else those of
+    /// its service.
+    paths: Vec<PathRoute>,
 }
 
 impl HostEntry {
     /// One of the platform's own names.
     fn own(hostname: String, service_id: Uuid, certificates: &[(Uuid, Vec<String>)]) -> Self {
         let certificate_id = certificate_for(certificates, &hostname);
-        Self { hostname, service_id, certificate_id, redirect_to: None, moved_to: None }
+        Self { hostname, service_id, certificate_id, redirect_to: None, moved_to: None, paths: Vec::new() }
     }
 }
 
@@ -127,6 +130,7 @@ fn former_hosts(config: &Config, hosts: &[HostEntry], certificates: &[(Uuid, Vec
                 continue;
             }
             let mut entry = HostEntry::own(hostname, host.service_id, certificates);
+            entry.paths.clone_from(&host.paths);
             if crate::enduser::api_label_of_host(config, &host.hostname).is_none() {
                 entry.moved_to = Some(config.edge_url(&host.hostname));
             }
@@ -216,6 +220,70 @@ fn platform_service(
             .map(|a| PlatformUpstream { address: a.ip().to_string(), port: a.port(), state: "running", wake_url: None })
             .collect(),
     }
+}
+
+/// The id of the Data API's platform service (`oxa-data`).
+pub const DATA_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_6461_7461_0001);
+/// fleet-protocol.md "Data API service": 1 MiB, and 30 s because the database may have to wake.
+const DATA_MAX_BODY_BYTES: u64 = 1024 * 1024;
+const DATA_RESPONSE_HEAD_TIMEOUT_S: u32 = 30;
+
+fn data_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
+    platform_service(DATA_SERVICE_ID, "data", upstreams, DATA_MAX_BODY_BYTES, DATA_RESPONSE_HEAD_TIMEOUT_S)
+}
+
+/// The running instances of the workload `data`, at their HTTP port.
+async fn data_upstreams(conn: &mut sqlx::PgConnection) -> Result<Vec<std::net::SocketAddr>, sqlx::Error> {
+    let addresses: Vec<String> = sqlx::query_scalar(
+        "SELECT i.address FROM instances i JOIN system_workloads w ON w.id = i.workload_id \
+          WHERE w.name = $1 AND i.state = 'running' AND i.address IS NOT NULL ORDER BY i.id",
+    )
+    .bind(crate::service::data_workload::WORKLOAD)
+    .fetch_all(conn)
+    .await?;
+    Ok(addresses
+        .iter()
+        .filter_map(|a| a.split('/').next()?.parse::<std::net::IpAddr>().ok())
+        .map(|ip| std::net::SocketAddr::new(ip, crate::service::data_workload::PORT))
+        .collect())
+}
+
+/// `<label>.<apps_domain>` → its Data API paths, for every project that has the API on and whose
+/// host is served (sign-in on, not suspended): `/rest/v1`, and `/preview/<name>/rest/v1` of each
+/// preview (not suspended) with a database.
+async fn data_api_paths(
+    conn: &mut sqlx::PgConnection,
+    apps_domain: &str,
+) -> Result<std::collections::HashMap<String, Vec<PathRoute>>, sqlx::Error> {
+    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT l.label, coalesce((SELECT array_agg(e.name ORDER BY e.name) FROM environments e \
+                  WHERE e.project_id = p.id AND e.kind = 'preview' AND e.suspended_at IS NULL \
+                    AND EXISTS (SELECT 1 FROM databases d WHERE d.environment_id = e.id \
+                                   AND d.kind = 'project' AND d.deleted_at IS NULL)), '{}') \
+           FROM projects p \
+           JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
+           JOIN project_data_api s ON s.project_id = p.id AND s.enabled \
+          CROSS JOIN LATERAL (VALUES (p.ref), (p.api_label)) AS l(label) \
+          WHERE p.suspended_at IS NULL AND l.label IS NOT NULL",
+    )
+    .fetch_all(conn)
+    .await?;
+    let mut out = std::collections::HashMap::new();
+    for (label, previews) in rows {
+        if !crate::enduser::is_api_label(&label) {
+            continue;
+        }
+        let mut paths = vec![PathRoute { prefix: "/rest/v1".to_owned(), service_id: DATA_SERVICE_ID }];
+        // A name the API host would not resolve gets no path (enduser::api_preview).
+        paths.extend(
+            previews
+                .into_iter()
+                .filter(|n| n.len() <= 63 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+                .map(|name| PathRoute { prefix: format!("/preview/{name}/rest/v1"), service_id: DATA_SERVICE_ID }),
+        );
+        out.insert(format!("{label}.{apps_domain}"), paths);
+    }
+    Ok(out)
 }
 
 /// A service as the mount rules see it.
@@ -365,13 +433,7 @@ impl Writer {
         self.body.extend_from_slice(b"\":[");
     }
 
-    fn push_service(
-        &mut self,
-        service: &Service,
-        row_public: bool,
-        env: (&str, &str),
-        project_ref: &str,
-    ) -> AppResult<()> {
+    fn push_service(&mut self, service: &Service, row_public: bool, label: &str) -> AppResult<()> {
         if self.services > 0 {
             self.body.push(b',');
         }
@@ -379,9 +441,7 @@ impl Writer {
         self.services += 1;
         if row_public {
             self.public.insert(service.id);
-            let kind = EnvironmentKind::parse(env.1).unwrap_or(EnvironmentKind::Preview);
-            let hostname = hostnames::hostname(&service.name, env.0, kind, project_ref, &self.apps_domain);
-            self.push_host(hostname, service.id);
+            self.push_host(hostnames::hostname(label, &self.apps_domain), service.id);
         }
         Ok(())
     }
@@ -418,9 +478,7 @@ struct Current {
     serving: usize,
     on_healthy_node: bool,
     public: bool,
-    environment_name: String,
-    environment_kind: String,
-    project_ref: String,
+    label: String,
     mount: Option<(String, String)>,
 }
 
@@ -453,9 +511,7 @@ fn start(row: &RouteRow, config: &Config) -> Current {
         serving: 0,
         on_healthy_node: false,
         public: row.public,
-        environment_name: row.environment_name.clone(),
-        environment_kind: row.environment_kind.clone(),
-        project_ref: row.project_ref.clone(),
+        label: row.label.clone(),
         mount: row.mount_service.clone().zip(row.mount_path.clone()),
     }
 }
@@ -537,12 +593,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             if let Some((target, path)) = done.mount.take() {
                 mounts.push((done.service.environment_id, target, path, done.service.id));
             }
-            out.push_service(
-                &done.service,
-                done.public,
-                (&done.environment_name, &done.environment_kind),
-                &done.project_ref,
-            )
+            out.push_service(&done.service, done.public, &done.label)
         };
         while let Some(row) = rows.try_next().await? {
             if current.as_ref().is_none_or(|c| c.service.id != row.runtime_id) {
@@ -567,6 +618,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     }
     // The auth runtime behind the sign-in hosts, when sign-in is usable.
     let mut comma = out.services > 0;
+    let mut data_paths: std::collections::HashMap<String, Vec<PathRoute>> = std::collections::HashMap::new();
     let sign_in = match (state.config.auth_enabled(), state.config.auth.domain.as_deref()) {
         (true, Some(domain)) if !state.config.auth.upstreams.is_empty() => {
             if std::mem::replace(&mut comma, true) {
@@ -585,6 +637,14 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
                         .filter(|label| crate::enduser::is_api_label(label))
                         .map(|label| format!("{label}.{apps_domain}")),
                 );
+                // The Data API under the API hosts of projects that have it on, served by the
+                // `data` instances (fleet-protocol.md "Data API service").
+                data_paths = data_api_paths(&mut tx, apps_domain).await?;
+                if !data_paths.is_empty() {
+                    out.body.push(b',');
+                    let upstreams = data_upstreams(&mut tx).await?;
+                    serde_json::to_writer(&mut out.body, &data_service(&upstreams)).map_err(AppError::internal)?;
+                }
             }
             hosts
         }
@@ -607,7 +667,11 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     }
     out.body.extend_from_slice(b"]");
     for hostname in sign_in {
+        let paths = data_paths.remove(&hostname).unwrap_or_default();
         out.push_host(hostname, AUTH_SERVICE_ID);
+        if let Some(host) = out.hosts.last_mut() {
+            host.paths = paths;
+        }
     }
     if let Some(hostname) = console {
         out.push_host(hostname, CONSOLE_SERVICE_ID);
@@ -619,7 +683,14 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         if !out.public.contains(&runtime_id) {
             continue;
         }
-        out.hosts.push(HostEntry { hostname, service_id: runtime_id, certificate_id, redirect_to, moved_to: None });
+        out.hosts.push(HostEntry {
+            hostname,
+            service_id: runtime_id,
+            certificate_id,
+            redirect_to,
+            moved_to: None,
+            paths: Vec::new(),
+        });
     }
     let mut paths = path_routes(&routed, &mounts);
     if registry.is_some() {
@@ -635,6 +706,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         }
         // A redirecting host never serves, so it carries no path routes.
         let routes = match host.redirect_to {
+            None if !host.paths.is_empty() => host.paths.as_slice(),
             None => paths.get(&host.service_id).map_or(&[][..], Vec::as_slice),
             Some(_) => &[][..],
         };
@@ -687,6 +759,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         databases: out.services,
         build_time: started.elapsed(),
         platform: false,
+        data: false,
     })
 }
 

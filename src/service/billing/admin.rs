@@ -433,8 +433,7 @@ pub async fn proof_in(
         return Err(AppError::not_found());
     }
     let storage = crate::compute::logs::storage(state).ok_or_else(storage_unavailable)?;
-    let bytes = storage
-        .get(&proof.key)
+    let bytes = crate::db::storage::get(state, &storage, &proof.key)
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, "proof download failed");

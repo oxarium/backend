@@ -43,6 +43,7 @@ pub async fn run_once(state: &AppState) {
     })
     .await;
     step(state, "db::maintenance", crate::db::maintenance(state)).await;
+    step(state, "data_workload::maintenance", crate::service::data_workload::maintenance(state)).await;
     // Multi-server: only in cloud mode (a self-hosted install is one server).
     if state.config.cloud() {
         step(state, "fleet::autoscale::maintenance", crate::fleet::autoscale::maintenance(state)).await;
@@ -73,6 +74,7 @@ pub async fn run_once(state: &AppState) {
     step(state, "platform::maintenance", crate::platform::maintenance(state)).await;
     // A bucket that came later or changed, or a server recovered elsewhere (its databases stop archiving).
     step(state, "db::storage::follow", crate::db::storage::follow(state)).await;
+    step(state, "db::storage::clear_left", crate::db::storage::clear_left(state)).await;
     state.limits.prune();
     state.sessions.purge_expired();
     state.tokens.purge_expired();

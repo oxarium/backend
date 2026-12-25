@@ -24,6 +24,7 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("http_service_stats", "router counters: fill up again"),
     ("router_reports", "DB router reports: fill up again"),
     ("database_router_stats", "DB router counters: fill up again"),
+    ("data_api_errors", "what the Data API reported in the last minute: fills up again"),
     ("instance_mail_hours", "mail sent per hour: fills up again"),
     ("autoscale_pools", "since when a pool signals: fills up again"),
     ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),

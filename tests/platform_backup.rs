@@ -602,8 +602,9 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
     .unwrap();
     for image in ["registry.example.com/p/web@sha256:aa", "ghcr.io/someone/web:1", "203.0.113.5/p/web@sha256:bb"] {
         sqlx::query(
-            "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, image) \
-             VALUES (uuidv7(), uuidv7(), uuidv7(), uuidv7(), 250, 268435456, $1)",
+            "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, image, \
+                                           label) \
+             VALUES (uuidv7(), uuidv7(), uuidv7(), uuidv7(), 250, 268435456, $1, uuidv7()::text)",
         )
         .bind(image)
         .execute(&mut *tx)
@@ -706,9 +707,9 @@ async fn a_restore_under_other_names_gives_apps_the_new_sign_in_address() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, \
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, label, \
                                        deployment_id, variables_version) \
-         SELECT uuidv7(), uuidv7(), environment_id, uuidv7(), 250, 268435456, $2, variables \
+         SELECT uuidv7(), uuidv7(), environment_id, uuidv7(), 250, 268435456, 'web', $2, variables \
            FROM environment_versions WHERE environment_id = $1",
     )
     .bind(prod)
@@ -762,6 +763,17 @@ async fn a_backup_is_read_whole_before_it_is_extracted_and_extracted_only_whole(
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(dir.join(bundle::DB_DUMP)).unwrap().permissions().mode() & 0o777, 0o600);
     }
+
+    // The same as an object, read from the disk of the storage that holds it.
+    let store = oxarium_backend::objects::store::Store::open(&scratch.0, &["b"]).unwrap();
+    let mut writer = store.writer(None, false).unwrap();
+    writer.write(&std::fs::read(&object).unwrap()).unwrap();
+    store.commit("b", "platform/x.oxp", writer, None, false).unwrap();
+    let on_disk = scratch.0.join("objects/b/platform~/x.oxp");
+    assert_eq!(open::check(&on_disk, &key, None).unwrap().entries, checked.entries);
+    let again = scratch.0.join("again");
+    open::extract(&on_disk, &key, &again).unwrap();
+    assert_eq!(std::fs::read(again.join(bundle::DB_DUMP)).unwrap(), std::fs::read(dir.join(bundle::DB_DUMP)).unwrap());
 
     // One changed byte in the middle of the dump: refused by the check, and nothing extracted.
     let mut bytes = std::fs::read(&object).unwrap();

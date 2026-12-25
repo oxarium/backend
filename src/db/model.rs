@@ -117,6 +117,9 @@ struct ReportedPostgres {
     last_archived_wal_at: Option<OffsetDateTime>,
     #[serde(default)]
     archive_failing: bool,
+    /// The storage on the server's disk had no room for the last base backup.
+    #[serde(default)]
+    backup_no_room: bool,
     #[serde(default)]
     over_quota: bool,
     #[serde(default)]
@@ -265,6 +268,7 @@ pub fn present(row: &DatabaseRow, config: &crate::config::Config) -> Database {
     let recent = |t: Option<OffsetDateTime>| t.is_some_and(|t| t > now - time::Duration::hours(36));
     let healthy = config.databases.backup.is_some()
         && !pg.archive_failing
+        && !pg.backup_no_room
         && pg.retention_failures < 2
         && (recent(row.last_backup_at) || recent(Some(row.created_at)));
     Database {

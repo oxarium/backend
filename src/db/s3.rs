@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use rusty_s3::actions::ObjectIdentifier;
+use rusty_s3::actions::{ListObjectsV2, ListObjectsV2Response, ObjectIdentifier};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -24,6 +26,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_MAX: usize = 8 << 20;
 /// S3 deletes at most 1 000 keys per request.
 const DELETE_BATCH: usize = 1000;
+/// The most of an object that waits here between two pieces of [`S3Client::read`].
+const PIECE_MAX: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct S3Error(String);
@@ -148,9 +152,8 @@ impl S3Client {
     ) -> Result<(), S3Error> {
         let url = self.bucket.put_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
         const STALL: Duration = Duration::from_secs(60);
-        let start = tokio::time::Instant::now();
-        let moved = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let body = ChannelBody { parts, left: len, start, moved: moved.clone() };
+        let body = ChannelBody::new(parts, len);
+        let (start, moved) = (body.start, body.moved.clone());
         let request = Self::builder(hyper::Method::PUT, &url)?
             .header(hyper::header::CONTENT_LENGTH, len)
             .body(body)
@@ -171,35 +174,76 @@ impl S3Client {
         if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
     }
 
+    /// One page of what is under `prefix` and nothing else, after the page that gave `token`; with a
+    /// `delimiter` the folders right under it apart from the keys.
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: Option<&'static str>,
+        token: Option<String>,
+    ) -> Result<ListObjectsV2Response, S3Error> {
+        let full = self.full(prefix);
+        let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
+        list.with_prefix(&full);
+        list.with_max_keys(DELETE_BATCH);
+        if let Some(delimiter) = delimiter {
+            list.with_delimiter(delimiter);
+        }
+        if let Some(token) = token {
+            list.with_continuation_token(token);
+        }
+        let (status, body) = self.send(hyper::Method::GET, &list.sign(SIGN_FOR), None).await?;
+        if !status.is_success() {
+            return Err(err(format_args!("list {prefix}: HTTP {status}")));
+        }
+        let mut page = ListObjectsV2::parse_response(std::str::from_utf8(&body).map_err(err)?).map_err(err)?;
+        page.contents.retain(|o| o.key.starts_with(&full));
+        Ok(page)
+    }
+
+    /// The object keys of a page as callers name them.
+    fn keys(&self, page: ListObjectsV2Response) -> impl Iterator<Item = String> {
+        page.contents.into_iter().filter_map(|o| o.key.strip_prefix(&self.prefix).map(str::to_owned))
+    }
+
     /// The keys under `prefix` (without `BACKUP_S3_PREFIX`), at most `max_pages` pages of 1 000;
     /// an error when there are more.
     pub async fn list_keys(&self, prefix: &str, max_pages: usize) -> Result<Vec<String>, S3Error> {
-        let full = &self.full(prefix);
         let mut keys = Vec::new();
-        let mut token: Option<String> = None;
+        let mut token = None;
         for _ in 0..max_pages {
-            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-            list.with_prefix(full);
-            list.with_max_keys(DELETE_BATCH);
-            if let Some(token) = &token {
-                list.with_continuation_token(token.clone());
-            }
-            let url = list.sign(SIGN_FOR);
-            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("list {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&body).map_err(err)?;
-            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
-            keys.extend(
-                listing.contents.into_iter().filter_map(|o| o.key.strip_prefix(&self.prefix).map(str::to_owned)),
-            );
-            match listing.next_continuation_token {
-                Some(next) => token = Some(next),
-                None => return Ok(keys),
+            let mut page = self.page(prefix, None, token).await?;
+            token = page.next_continuation_token.take();
+            keys.extend(self.keys(page));
+            if token.is_none() {
+                return Ok(keys);
             }
         }
         Err(err(format_args!("list {prefix}: more than {max_pages} pages")))
+    }
+
+    /// The names of the folders right under `prefix`; the first 1 000.
+    pub async fn folders(&self, prefix: &str) -> Result<Vec<String>, S3Error> {
+        let full = &self.full(prefix);
+        let page = self.page(prefix, Some("/"), None).await?;
+        let name = |folder: &str| Some(folder.strip_prefix(full)?.strip_suffix('/')?.to_owned());
+        Ok(page.common_prefixes.iter().filter_map(|p| name(&p.prefix)).collect())
+    }
+
+    /// Whether anything under `prefix` was written after `at`; what does not say when, was.
+    pub async fn written_since(&self, prefix: &str, at: OffsetDateTime) -> Result<bool, S3Error> {
+        let mut token = None;
+        loop {
+            let page = self.page(prefix, None, token).await?;
+            let old = |time: &String| OffsetDateTime::parse(time, &Rfc3339).is_ok_and(|time| time <= at);
+            if !page.contents.iter().all(|o| o.last_modified.as_ref().is_some_and(old)) {
+                return Ok(true);
+            }
+            token = page.next_continuation_token;
+            if token.is_none() {
+                return Ok(false);
+            }
+        }
     }
 
     /// Deletes the given objects (missing ones count as deleted).
@@ -223,78 +267,33 @@ impl S3Client {
         Ok(())
     }
 
-    /// Deletes every object under `prefix`; returns how many were deleted.
     /// Bytes of every object under `prefix` (pages of 1 000 keys; at most
     /// `max_pages` pages, `None` when there are more).
     pub async fn prefix_bytes(&self, prefix: &str, max_pages: usize) -> Result<Option<u64>, S3Error> {
-        let prefix = &self.full(prefix);
         let mut total = 0u64;
-        let mut token: Option<String> = None;
+        let mut token = None;
         for _ in 0..max_pages {
-            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-            list.with_prefix(prefix);
-            list.with_max_keys(DELETE_BATCH);
-            if let Some(token) = &token {
-                list.with_continuation_token(token.clone());
-            }
-            let url = list.sign(SIGN_FOR);
-            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("list {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&body).map_err(err)?;
-            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
-            total += listing.contents.iter().filter(|o| o.key.starts_with(prefix)).filter_map(|o| o.size).sum::<u64>();
-            match listing.next_continuation_token {
-                Some(next) => token = Some(next),
-                None => return Ok(Some(total)),
+            let page = self.page(prefix, None, token).await?;
+            total += page.contents.iter().filter_map(|o| o.size).sum::<u64>();
+            token = page.next_continuation_token;
+            if token.is_none() {
+                return Ok(Some(total));
             }
         }
         Ok(None)
     }
 
+    /// Deletes every object under `prefix`; returns how many were deleted.
     pub async fn delete_prefix(&self, prefix: &str) -> Result<usize, S3Error> {
-        let prefix = &self.full(prefix);
         let mut deleted = 0;
         loop {
             // Always list from the start: deleted keys are gone.
-            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-            list.with_prefix(prefix);
-            list.with_max_keys(DELETE_BATCH);
-            let url = list.sign(SIGN_FOR);
-            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("list {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&body).map_err(err)?;
-            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
-            if listing.contents.is_empty() {
-                return Ok(deleted);
-            }
-            let keys: Vec<ObjectIdentifier> = listing
-                .contents
-                .into_iter()
-                .filter(|o| o.key.starts_with(prefix))
-                .map(|o| ObjectIdentifier::new(o.key))
-                .collect();
+            let keys: Vec<String> = self.keys(self.page(prefix, None, None).await?).collect();
             if keys.is_empty() {
                 return Ok(deleted);
             }
-            let count = keys.len();
-            let mut action = self.bucket.delete_objects(Some(&self.credentials), keys.iter());
-            action.set_quiet(true);
-            let url = action.sign(SIGN_FOR);
-            let (body, md5) = action.body_with_md5();
-            let (status, response) = self.send(hyper::Method::POST, &url, Some((body, md5))).await?;
-            if !status.is_success() {
-                return Err(err(format_args!("delete under {prefix}: HTTP {status}")));
-            }
-            let text = std::str::from_utf8(&response).map_err(err)?;
-            let result = rusty_s3::actions::DeleteObjectsResponse::parse(text).map_err(err)?;
-            if let Some(first) = result.errors.first() {
-                return Err(err(format_args!("delete {}: {}", first.key, first.code)));
-            }
-            deleted += count;
+            self.delete_keys(&keys).await?;
+            deleted += keys.len();
         }
     }
 
@@ -375,6 +374,33 @@ impl S3Client {
         }
     }
 
+    /// Opens the object at `key` (`None`: no such object): its length, and its bytes, which come
+    /// only as fast as they are taken.
+    pub async fn read(&self, key: &str) -> Result<Option<(u64, Arriving)>, S3Error> {
+        tokio::time::timeout(TIMEOUT, self.open(key)).await.map_err(|_| err("S3 request timed out"))?
+    }
+
+    async fn open(&self, key: &str) -> Result<Option<(u64, Arriving)>, S3Error> {
+        let url = self.bucket.get_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
+        let request = Self::builder(hyper::Method::GET, &url)?.body(Full::new(Bytes::new())).map_err(err)?;
+        let io = hyper_util::rt::TokioIo::new(self.connect(&url).await?);
+        let mut http = hyper::client::conn::http1::Builder::new();
+        let (mut sender, conn) = http.max_buf_size(PIECE_MAX).handshake(io).await.map_err(err)?;
+        let connection = Connection(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let response = sender.send_request(request).await.map_err(err)?;
+        match response.status() {
+            hyper::StatusCode::NOT_FOUND => return Ok(None),
+            s if s.is_success() => {}
+            s => return Err(err(format_args!("get {key}: HTTP {s}"))),
+        }
+        let length = response.headers().get(hyper::header::CONTENT_LENGTH);
+        let length = length.and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        let length = length.ok_or_else(|| err(format_args!("get {key}: no length")))?;
+        Ok(Some((length, Arriving { body: response.into_body(), _sender: sender, _connection: connection })))
+    }
+
     /// Writes the object at `key` into `file` as it arrives (never whole in memory); its length,
     /// `None`: no such object. Nothing arriving for 60 s ends it.
     pub async fn get_to_file(&self, key: &str, file: &mut tokio::fs::File) -> Result<Option<u64>, S3Error> {
@@ -391,6 +417,42 @@ impl S3Client {
             }
             s => Err(err(format_args!("get {key}: HTTP {s}"))),
         }
+    }
+}
+
+/// The bytes of an object as they are asked for ([`S3Client::read`]); its connection ends with it.
+pub struct Arriving {
+    body: hyper::body::Incoming,
+    _sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    _connection: Connection,
+}
+
+/// The task of a connection.
+struct Connection(tokio::task::JoinHandle<()>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl hyper::body::Body for Arriving {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -413,13 +475,19 @@ enum Payload {
 
 type Answer = (hyper::StatusCode, hyper::HeaderMap, Bytes);
 
-/// Exactly `left` bytes from a channel as a request body; the channel closing early is an error.
-struct ChannelBody {
+/// Exactly `left` bytes from a channel as a body; the channel closing early is an error.
+pub struct ChannelBody {
     parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
     left: u64,
     start: tokio::time::Instant,
-    /// When the upload last moved, in ms after `start` (its end counts too).
+    /// When it last moved, in ms after `start` (its end counts too).
     moved: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ChannelBody {
+    pub fn new(parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>, length: u64) -> Self {
+        Self { parts, left: length, start: tokio::time::Instant::now(), moved: Arc::default() }
+    }
 }
 
 impl hyper::body::Body for ChannelBody {
@@ -438,11 +506,9 @@ impl hyper::body::Body for ChannelBody {
         let fail = |text: &str| Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text))));
         match this.parts.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => fail("the upload ended before its length"),
+            Poll::Ready(None) => fail("the data ended before its length"),
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-            Poll::Ready(Some(Ok(data))) if data.len() as u64 > this.left => {
-                fail("the upload is longer than its length")
-            }
+            Poll::Ready(Some(Ok(data))) if data.len() as u64 > this.left => fail("the data is longer than its length"),
             Poll::Ready(Some(Ok(data))) => {
                 this.left -= data.len() as u64;
                 let at = u64::try_from(this.start.elapsed().as_millis()).unwrap_or(u64::MAX);

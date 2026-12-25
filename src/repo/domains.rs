@@ -26,10 +26,9 @@ pub struct DomainRow {
     pub certificate_expires_at: Option<OffsetDateTime>,
     pub checked_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
-    pub environment_name: String,
     pub environment_kind: String,
-    pub project_ref: String,
-    pub service_name: String,
+    /// The first label of the service's default hostname.
+    pub label: String,
 }
 
 macro_rules! domain_select {
@@ -37,12 +36,11 @@ macro_rules! domain_select {
         "SELECT d.id, d.workspace_id, d.project_id, d.environment_id, d.service_id, d.hostname, d.status, \
                 d.status_message, d.redirect_to, d.verification_token, d.txt_found, d.routing_found, \
                 d.certificate_id, c.not_after AS certificate_expires_at, d.checked_at, d.created_at, \
-                e.name AS environment_name, e.kind AS environment_kind, p.ref AS project_ref, \
-                s.name AS service_name \
+                e.kind AS environment_kind, \
+                coalesce(r.label, free_app_label(d.service_id, d.environment_id, 0)) AS label \
            FROM domains d \
            JOIN environments e ON e.id = d.environment_id \
-           JOIN projects p ON p.id = d.project_id \
-           JOIN services s ON s.id = d.service_id \
+           LEFT JOIN service_runtimes r ON r.environment_id = d.environment_id AND r.service_id = d.service_id \
            LEFT JOIN certificates c ON c.id = d.certificate_id "
     };
 }
@@ -300,9 +298,10 @@ pub async fn service_in_environment(
     service_id: Uuid,
 ) -> Result<Option<(String, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.name, s.kind FROM services s \
-          WHERE s.id = $3 AND s.project_id = $1 \
-            AND EXISTS (SELECT 1 FROM environments e WHERE e.id = $2 AND e.project_id = $1)",
+        "SELECT coalesce(r.label, free_app_label(s.id, e.id, 0)), s.kind \
+           FROM services s JOIN environments e ON e.id = $2 AND e.project_id = $1 \
+           LEFT JOIN service_runtimes r ON r.environment_id = e.id AND r.service_id = s.id \
+          WHERE s.id = $3 AND s.project_id = $1",
     )
     .bind(project_id)
     .bind(environment_id)
@@ -311,13 +310,13 @@ pub async fn service_in_environment(
     .await
 }
 
-/// Public routed services running in an environment: (runtime id, service id, name).
+/// Public routed services running in an environment: (runtime id, service id, label, since).
 pub async fn default_hosts(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
 ) -> Result<Vec<(Uuid, Uuid, String, OffsetDateTime)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT r.id, s.id, s.name, r.created_at FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+        "SELECT r.id, s.id, r.label, r.created_at FROM service_runtimes r JOIN services s ON s.id = r.service_id \
           WHERE r.environment_id = $1 AND r.public AND s.kind IN ('web', 'api') ORDER BY s.name",
     )
     .bind(environment_id)

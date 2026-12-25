@@ -422,7 +422,7 @@ pub async fn scan(state: &AppState, scan: Scan) -> AppResult<Page> {
                 break 'chunks;
             }
             let done = Cursor { ts: key, chunk: row.id, line: None };
-            let packed = match client.get(&row.object_key).await {
+            let packed = match crate::db::storage::get(state, &client, &row.object_key).await {
                 Ok(Some(bytes)) => bytes,
                 // Pruned under us.
                 Ok(None) => {

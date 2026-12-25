@@ -57,6 +57,7 @@ pub struct Databases {
     pub bumper: crate::coalesce::Coalescer,
     /// Every database's spec named the configured backup storage.
     pub storage_agreed: storage::Agreed,
+    pub left_look: storage::NextLook,
 }
 
 impl Databases {
@@ -75,6 +76,7 @@ impl Databases {
             routes_dirty: controller::RoutesDirty::default(),
             bumper: crate::coalesce::Coalescer::default(),
             storage_agreed: storage::Agreed::default(),
+            left_look: storage::NextLook::default(),
         })
     }
 }
@@ -93,6 +95,8 @@ async fn load_or_create_scram_mock(db: &crate::pool::Db, keyring: &Keyring) -> A
 
 /// The built-in DB router workload's name.
 pub const ROUTER_WORKLOAD: &str = "db-router";
+/// The Data API's workload (`oxa-data`), also its service identity.
+pub const DATA_WORKLOAD: &str = "data";
 /// Where the router listens for `control`; the control plane dials `ROUTER_CONTROL_PORT`, the same
 /// unless a port mapping sits between them.
 const ROUTER_CONTROL_PORT: u16 = 7432;
@@ -168,6 +172,7 @@ fn router_spec_with(ipam: Ipam, control: ControlListener, memory_mb: u32, image:
             HostPort { port: ROUTER_CONTROL_PORT, interface: control.interface().to_owned(), allow_from: Vec::new() },
             HostPort { port: ROUTER_HEALTH_PORT, interface: "loopback".to_owned(), allow_from: Vec::new() },
         ],
+        egress_to: None,
     }
 }
 

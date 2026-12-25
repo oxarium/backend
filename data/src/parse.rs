@@ -93,6 +93,10 @@ pub struct Query {
     pub order: Vec<Scoped<Vec<OrderTerm>>>,
     pub limit: Vec<Scoped<u64>>,
     pub offset: Vec<Scoped<u64>>,
+    /// `columns` of a write: the keys of the body that are written (the others are not read).
+    pub columns: Option<Vec<String>>,
+    /// `on_conflict` of an upsert: the columns of the unique key it merges on.
+    pub on_conflict: Option<Vec<String>>,
 }
 
 /// A value that applies to an embedded resource (`path` of aliases or names; empty: the top level).
@@ -276,6 +280,46 @@ pub struct OrderTerm {
 /// Parses a query string (without the `?`). Keys and values are percent-decoded, and `+` is a
 /// space (`URLSearchParams` writes a space as `+`, a plus as `%2B`). A key without `=` is ignored;
 /// the first `select` wins.
+/// `a,b,"c d"`: names, each plain or in double quotes (`""` inside is one quote); at most `max`.
+fn column_list(value: &str, max: usize) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start();
+        let name = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut name = String::new();
+            let mut chars = quoted.char_indices();
+            let end = loop {
+                match chars.next()? {
+                    (i, '"') if quoted[i + 1..].starts_with('"') => {
+                        name.push('"');
+                        chars.next();
+                    }
+                    (i, '"') => break i + 1,
+                    (_, c) => name.push(c),
+                }
+            };
+            rest = &quoted[end..];
+            name
+        } else {
+            let end = rest.find(',').unwrap_or(rest.len());
+            let name = rest[..end].trim();
+            rest = &rest[end..];
+            name.to_owned()
+        };
+        if name.is_empty() || names.len() == max {
+            return None;
+        }
+        names.push(name);
+        rest = rest.trim_start();
+        match rest.strip_prefix(',') {
+            Some(more) => rest = more,
+            None if rest.is_empty() => return Some(names),
+            None => return None,
+        }
+    }
+}
+
 pub fn parse_query(query: &str, limits: &Limits) -> Result<Query, ParseError> {
     let mut q = Query::default();
     let mut budget = Budget { limits, filters: 0, select_items: 0, order_terms: 0 };
@@ -296,7 +340,17 @@ pub fn parse_query(query: &str, limits: &Limits) -> Result<Query, ParseError> {
             continue;
         }
         if matches!(key.as_str(), "columns" | "on_conflict") {
-            // Parameters of writes; the planner of a read refuses nothing for them.
+            // Parameters of writes; a read ignores them.
+            let names = column_list(&value, limits.max_select_items).ok_or_else(|| ParseError {
+                code: "PGRST100",
+                message: format!("\"failed to parse {key} parameter ({value})\""),
+                details: Some("expecting a list of column names".to_owned()),
+            })?;
+            if key == "columns" {
+                q.columns = Some(names)
+            } else {
+                q.on_conflict = Some(names)
+            }
             continue;
         }
         // As in PostgREST, the text after the key's last `.` says what the parameter is.
@@ -309,7 +363,7 @@ pub fn parse_query(query: &str, limits: &Limits) -> Result<Query, ParseError> {
             }
             "limit" | "offset" => {
                 let (path, _) = tree_path(&key, limits)?;
-                let n = parse_count(last, &value)?;
+                let Some(n) = parse_count(last, &value)? else { continue };
                 let list = if last == "limit" { &mut q.limit } else { &mut q.offset };
                 list.push(Scoped { path, value: n });
             }
@@ -386,7 +440,7 @@ impl Stop {
 
 /// Percent-decoding, with `+` as a space (`parseQueryReplacePlus True`). A `%` that does not
 /// start a valid escape stays as it is.
-fn decode(text: &str) -> Result<String, ParseError> {
+pub fn decode(text: &str) -> Result<String, ParseError> {
     if !text.bytes().any(|b| b == b'%' || b == b'+') {
         return Ok(text.to_owned());
     }
@@ -423,12 +477,26 @@ fn hex(b: &u8) -> Option<u8> {
     }
 }
 
-fn parse_count(param: &str, value: &str) -> Result<u64, ParseError> {
-    let what = format!("{param} parameter");
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(failed(&what, value, 1, "expecting a non-negative integer"));
+/// `limit` and `offset` as PostgREST reads them (`readMaybe`): a value that is not an integer is no
+/// limit at all; a negative limit is a range that cannot be given (`PGRST103`, 416); a negative
+/// offset is none. A number past `u64` is the largest.
+fn parse_count(param: &str, value: &str) -> Result<Option<u64>, ParseError> {
+    let (negative, digits) = value.strip_prefix('-').map_or((false, value), |d| (true, d));
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
     }
-    value.parse().map_err(|_| failed(&what, value, 1, "the number is too large"))
+    let zero = digits.bytes().all(|b| b == b'0');
+    if negative && !zero {
+        if param == "limit" {
+            return Err(ParseError {
+                code: "PGRST103",
+                message: "Requested range not satisfiable".to_owned(),
+                details: Some("Limit should be greater than or equal to zero.".to_owned()),
+            });
+        }
+        return Ok(Some(0));
+    }
+    Ok(Some(digits.parse().unwrap_or(u64::MAX)))
 }
 
 struct Cursor<'a> {
@@ -930,12 +998,13 @@ fn list_value(c: &mut Cursor<'_>) -> Result<Vec<String>, At> {
 fn parse_logic_param(op: &str, negate: bool, value: &str, budget: &mut Budget<'_>) -> Result<Condition, ParseError> {
     // As PostgREST: the operator is put before the value, `or=(…)` is read as `or(…)`, and
     // columns count in that text.
+    // The message repeats the value only.
     let text = format!("{}{op}{value}", if negate { "not." } else { "" });
     let mut c = Cursor::new(&text);
-    let tree = logic_root(&mut c, budget).map_err(|e| failed("logic tree", &text, e.column, e.details))?;
+    let tree = logic_root(&mut c, budget).map_err(|e| failed("logic tree", value, e.column, e.details))?;
     c.ws();
     if !c.done() {
-        return Err(failed("logic tree", &text, c.column(), "unexpected text after the closing ')'"));
+        return Err(failed("logic tree", value, c.column(), "unexpected text after the closing ')'"));
     }
     Ok(tree)
 }
@@ -1030,7 +1099,13 @@ fn order_terms(c: &mut Cursor<'_>, budget: &mut Budget<'_>) -> Result<Vec<OrderT
             (None, Field { name: first, json: json_path(c, budget.limits)? })
         };
         c.ws();
-        let descending = if c.eat(".asc") { false } else { c.eat(".desc") };
+        let (direction, descending) = if c.eat(".asc") {
+            (true, false)
+        } else if c.eat(".desc") {
+            (true, true)
+        } else {
+            (false, false)
+        };
         let nulls_first = if c.eat(".nullsfirst") {
             Some(true)
         } else if c.eat(".nullslast") {
@@ -1038,6 +1113,17 @@ fn order_terms(c: &mut Cursor<'_>, budget: &mut Budget<'_>) -> Result<Vec<OrderT
         } else {
             None
         };
+        if nulls_first.is_none() && c.peek() == Some('.') {
+            // A word after the dot that is none of them: where PostgREST's parser stops.
+            c.bump();
+            let expected = if direction {
+                "\"nullsfirst\" or \"nullslast\""
+            } else {
+                "\"asc\", \"desc\", \"nullsfirst\" or \"nullslast\""
+            };
+            let found = c.peek().map_or_else(|| "end of input".to_owned(), |ch| format!("\"{ch}\""));
+            return Err(c.error(format!("unexpected {found} expecting {expected}")).into());
+        }
         terms.push(OrderTerm { relation, field: term_field, descending, nulls_first });
         c.ws();
         if !c.eat(",") {

@@ -72,11 +72,52 @@ pub struct ForeignKey {
     pub to_columns: Vec<String>,
 }
 
+/// A function the role may call by `rpc` (switched on for it: an `EXECUTE` grant of its own).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Function {
+    pub schema: String,
+    pub name: String,
+    /// Its input arguments in order (`IN`, `INOUT`, `VARIADIC`); an unnamed one has `""`.
+    pub args: Vec<Arg>,
+    /// How many of the last arguments have defaults.
+    pub defaults: usize,
+    /// `VOLATILE`: it may write, so it runs in a transaction that may (`POST` only).
+    pub volatile: bool,
+    /// `RETURNS SETOF` / `TABLE`.
+    pub set: bool,
+    pub returns: Returns,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arg {
+    pub name: String,
+    pub type_oid: u32,
+    /// Its type is an array (or a domain over one).
+    pub array: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Returns {
+    Void,
+    /// One value (or a set of them) of this type.
+    Scalar {
+        type_oid: u32,
+    },
+    /// Rows: of a relation the caller reads (its foreign keys embed), or of a shape of their own
+    /// (`RETURNS TABLE`, `OUT` arguments, a composite type), which no name finds.
+    Rows {
+        relation: RelationId,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Schema {
     relations: Vec<Relation>,
     foreign_keys: Vec<ForeignKey>,
     by_name: HashMap<(String, String), RelationId>,
+    functions: Vec<Function>,
+    /// The most columns that one of the relations has.
+    widest: usize,
 }
 
 impl Schema {
@@ -90,8 +131,7 @@ impl Schema {
         if self.by_name.contains_key(&key) {
             return None;
         }
-        let id = RelationId(self.relations.len());
-        self.relations.push(relation);
+        let id = self.add_shape(relation);
         self.by_name.insert(key, id);
         Some(id)
     }
@@ -122,7 +162,28 @@ impl Schema {
         &self.relations[id.0]
     }
 
+    pub fn widest(&self) -> usize {
+        self.widest
+    }
+
     pub fn foreign_keys(&self) -> &[ForeignKey] {
         &self.foreign_keys
+    }
+
+    /// The rows of a function that are no relation of the schema: a relation that no name finds.
+    pub fn add_shape(&mut self, relation: Relation) -> RelationId {
+        let id = RelationId(self.relations.len());
+        self.widest = self.widest.max(relation.columns.len());
+        self.relations.push(relation);
+        id
+    }
+
+    pub fn add_function(&mut self, function: Function) {
+        self.functions.push(function);
+    }
+
+    /// The functions of a schema with a name (overloads).
+    pub fn functions(&self, schema: &str, name: &str) -> impl Iterator<Item = &Function> {
+        self.functions.iter().filter(move |f| f.schema == schema && f.name == name)
     }
 }

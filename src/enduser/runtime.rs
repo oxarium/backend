@@ -151,6 +151,7 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
         return match found {
             ApiLookup::Found(api) => on_api_host(&state, *api, req, next).await,
             ApiLookup::Preflight => StatusCode::NO_CONTENT.into_response(),
+            ApiLookup::DataApiOff => data_api_off(),
             ApiLookup::Unknown => AppError::not_found().into_response(),
             ApiLookup::Failed(what) => AppError::internal(what).into_response(),
         };
@@ -218,6 +219,31 @@ fn split_preview(path: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// The Data API's paths, production's and a preview's (docs/data-api.md):
+/// `oxa-data` serves them while a project has it on. The HTTP router sends
+/// one here only while it is off, or for an environment without a database
+/// (compute/routes.rs `data_api_paths`).
+fn is_data_api(path: &str) -> bool {
+    let rest = split_preview(path).1;
+    rest == "/rest/v1" || rest.starts_with("/rest/v1/")
+}
+
+/// The `404` of [`is_data_api`]'s paths, in PostgREST's shape, so an app
+/// shows what is wrong. It is the same for every project, preview and key,
+/// there or not: nothing is looked up. [`api_route`] lets a page read it,
+/// like every answer of an API host.
+fn data_api_off() -> Response {
+    let body = serde_json::json!({
+        "code": "PGRST125",
+        "message": "There is no Data API at this address",
+        "details": "It is switched off for this project, or this environment has no database.",
+        "hint": "An admin of the workspace switches it on in the project's settings.",
+    });
+    let mut response = (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
+    response.extensions_mut().insert(crate::http::middleware::ProtocolError);
+    response
+}
+
 /// What [`api_route`] found for a request to a project's API host; answered
 /// by [`resolve_tenant`], inside the access log and the problem documents.
 #[derive(Clone)]
@@ -225,6 +251,9 @@ enum ApiLookup {
     Found(Box<ApiHost>),
     /// A page asks whether it may call: always, so nothing is looked up.
     Preflight,
+    /// A path of the Data API while nothing serves it: its own `404`
+    /// ([`data_api_off`]).
+    DataApiOff,
     /// No such project, environment or path: `404`.
     Unknown,
     /// The lookup failed (logged).
@@ -253,6 +282,8 @@ async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) 
     let preflight = open && req.method() == http::Method::OPTIONS;
     let found = if preflight {
         ApiLookup::Preflight
+    } else if is_data_api(&path) {
+        ApiLookup::DataApiOff
     } else {
         match api_lookup(&state, &label, &path, query.as_deref()).await {
             Ok(Some((api, uri))) => {

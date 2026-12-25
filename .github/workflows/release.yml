@@ -9,6 +9,8 @@
 # `docker build` make the same binary. amd64 only: the installer accepts x86_64.
 # Job `analytics` builds oxa-analytics the same way from analytics/Dockerfile (analytics v2,
 # contract/insights.md); on a tag it adds its binary to the release and pushes <image>/oxa-analytics.
+# Job `data` builds oxa-data (the Data API's service) from data/Dockerfile; servers run its image,
+# <image>/oxa-data, whose digest the release names in IMAGE-oxa-data.
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used.
 name: release
 
@@ -240,4 +242,94 @@ jobs:
           set -euo pipefail
           echo "$IMAGE/$ABIN@$DIGEST" > "dist/IMAGE-$ABIN"
           (cd dist && sha256sum $(ls | grep -v '^SHA256SUMS') > "SHA256SUMS-$ABIN")
+          gh release upload "$GITHUB_REF_NAME" dist/*
+
+  data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # On a tag it uploads to the release the build job makes.
+    needs: build
+    permissions:
+      contents: write
+      packages: write
+    env:
+      DBIN: oxa-data
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Version from the tag (or the commit)
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="0.0.0-edge.${GITHUB_SHA::7}"; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # oxa-data has its own Cargo.lock, so its own notices: in the image, and next to its binary.
+      - name: Third-party notices
+        working-directory: data
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-musl \
+            | python3 ../scripts/third_party.py --package "$DBIN" > THIRD-PARTY-NOTICES.md
+
+      - name: Build (release, static musl) and export the binary
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: data
+          platforms: linux/amd64
+          outputs: type=local,dest=out
+          cache-from: type=gha,scope=${{ env.DBIN }}
+          cache-to: type=gha,scope=${{ env.DBIN }},mode=max
+
+      - name: Check the binary
+        run: |
+          set -euo pipefail
+          f="out/$DBIN"
+          kind=$(file "$f"); echo "$kind"
+          [[ "$kind" == *"static-pie linked"* || "$kind" == *"statically linked"* ]]
+          if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
+          "$f" version
+          mkdir -p dist
+          cp "$f" "dist/$DBIN-${{ steps.v.outputs.version }}-linux-amd64"
+          cp data/THIRD-PARTY-NOTICES.md "dist/THIRD-PARTY-NOTICES-$DBIN.md"
+          (cd dist && sha256sum * > SHA256SUMS-$DBIN)
+          echo "$DBIN: $(stat -c %s "$f") bytes, gzip $(gzip -9c "$f" | wc -c) bytes" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ env.DBIN }}-linux-amd64
+          path: dist/
+          retention-days: 14
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the image
+        id: push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: data
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}/${{ env.DBIN }}:${{ steps.v.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+          cache-from: type=gha,scope=${{ env.DBIN }}
+
+      - name: Add it to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "$IMAGE/$DBIN@$DIGEST" > "dist/IMAGE-$DBIN"
+          (cd dist && sha256sum $(ls | grep -v '^SHA256SUMS') > "SHA256SUMS-$DBIN")
           gh release upload "$GITHUB_REF_NAME" dist/*

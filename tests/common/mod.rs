@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::body::Body;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use http::{HeaderMap, Method, Request, StatusCode};
 use oxarium_backend::config::Config;
 use oxarium_backend::http::extract::PeerAddr;
@@ -203,6 +203,8 @@ pub fn base_env(database_url: &str) -> HashMap<String, String> {
         // WS-04 has its own tests (`REQUIRE_MFA=true`); elsewhere fixtures
         // would need TOTP for every owner.
         ("REQUIRE_MFA".to_owned(), "false".to_owned()),
+        // Only read (no test binds it): without it the Data API cannot be switched on.
+        ("DATA_ADDR".to_owned(), "127.0.0.1:18444".to_owned()),
     ])
 }
 
@@ -370,6 +372,16 @@ impl TestApp {
     }
     pub async fn delete_json(&self, path: &str, auth: &Auth, body: Value) -> Resp {
         self.call(Method::DELETE, path, auth, Some(body)).await
+    }
+
+    /// Opens a link to a file that the console passes on, as a browser does, but without a session.
+    pub async fn open_link(&self, url: &str) -> Resp {
+        self.ask_for_file(Method::GET, "localhost:5180", url).await
+    }
+
+    pub async fn ask_for_file(&self, method: Method, host: &str, url: &str) -> Resp {
+        let path = url.strip_prefix(ORIGIN_OK).unwrap_or_else(|| panic!("not a link to the console: {url}"));
+        self.send(Request::builder().method(method).uri(path).header(HOST, host).body(Body::empty()).unwrap()).await
     }
 
     // ------------------------------------------------------------- fixtures

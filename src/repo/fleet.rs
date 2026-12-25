@@ -717,6 +717,13 @@ pub struct PeerRow {
     pub instance_subnet: String,
 }
 
+/// The overlay addresses of all nodes but removed ones, the first node's first.
+pub async fn overlay_addresses(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT overlay_address FROM nodes WHERE status <> 'removed' ORDER BY ipam_index")
+        .fetch_all(db)
+        .await
+}
+
 /// Every node that is part of the mesh (all but removed), with the version
 /// of the peer set read in the same statement.
 pub async fn peers(conn: &mut PgConnection) -> Result<(i64, Vec<PeerRow>), sqlx::Error> {

@@ -468,17 +468,16 @@ pub struct ServiceHostRow {
     pub environment_id: Uuid,
     pub environment_name: String,
     pub environment_kind: String,
-    pub service_name: String,
+    /// The first label of the hostname.
+    pub label: String,
     /// Paths of the services mounted on this one (`mount = { service, path }`).
     pub mount_paths: Vec<String>,
 }
 
-/// Public routed services of every environment of the project (their
-/// default hostnames are derived by the caller).
+/// Public routed services of every environment of the project.
 pub async fn service_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<ServiceHostRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.id AS environment_id, e.name AS environment_name, e.kind AS environment_kind, \
-                s.name AS service_name, \
+        "SELECT e.id AS environment_id, e.name AS environment_name, e.kind AS environment_kind, r.label, \
                 ARRAY(SELECT m.config->'mount'->>'path' FROM service_runtimes m \
                        WHERE m.environment_id = r.environment_id AND m.config->'mount'->>'service' = s.name \
                          AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) AS mount_paths \
@@ -1016,6 +1015,34 @@ pub async fn restored_with_sessions(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid
 pub async fn sessions_revoked(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE databases SET revoke_sessions = false WHERE id = $1").bind(database_id).execute(db).await?;
     Ok(())
+}
+
+/// A restored Workspace DB holds again what was deleted after its moment. The accounts of a deleted
+/// project end once more ([`crate::enduser::project_end`]), and a deleted attribute is found by its
+/// id again, to be used or deleted. Both are in the audit log, of which nothing is ever removed.
+pub async fn deleted_came_back(conn: &mut PgConnection, workspace_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO auth_project_ends (project_id, workspace_id) \
+         SELECT DISTINCT e.project_id, e.workspace_id FROM audit_events e \
+          WHERE e.workspace_id = $1 AND e.action = 'project.deleted' AND e.project_id IS NOT NULL \
+            AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = e.project_id) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(workspace_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO end_user_attributes (id, workspace_id, project_id) \
+         SELECT DISTINCT e.resource_id::uuid, e.workspace_id, p.id FROM audit_events e \
+           LEFT JOIN projects p ON p.id = (e.metadata->>'project_id')::uuid \
+          WHERE e.workspace_id = $1 AND e.action = 'attribute.deleted' AND e.resource_id IS NOT NULL \
+            AND (p.id IS NOT NULL OR e.metadata->>'project_id' IS NULL) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(workspace_id)
+    .execute(&mut *conn)
+    .await
+    .map(|_| ())
 }
 
 /// Project roles of the workspace's Workspace DB: (role, project id, the

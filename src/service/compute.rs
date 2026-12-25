@@ -371,10 +371,7 @@ fn runtime_view(
     let routed = rt.kind.routed();
     let url = (routed && rt.public).then(|| {
         let domain = compute.apps_domain.as_deref().unwrap_or_default();
-        crate::config::edge_url(
-            edge_port,
-            &hostnames::hostname(&rt.service_name, &env.name, env.kind, &env.project_ref, domain),
-        )
+        crate::config::edge_url(edge_port, &hostnames::hostname(&rt.label, domain))
     });
     let is_static = rt.runtime.as_deref() == Some(spec::STATIC_RUNTIME);
     let resources = if is_static {

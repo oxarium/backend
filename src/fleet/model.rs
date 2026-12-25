@@ -222,6 +222,14 @@ pub struct HostPort {
     pub allow_from: Vec<String>,
 }
 
+/// A destination an instance with `egress_to` may open TCP connections to (fleet-protocol.md
+/// "Data API service"). Set by the control plane only, for its own workloads.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EgressTo {
+    pub address: String,
+    pub port: u16,
+}
+
 fn is_bridge(network: &str) -> bool {
     network == "bridge"
 }
@@ -249,6 +257,9 @@ pub struct ContainerSpec {
     pub network: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_ports: Vec<HostPort>,
+    /// When present, the agent drops every other new connection of the instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_to: Option<Vec<EgressTo>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -495,7 +506,20 @@ impl ContainerSpecInput {
             host_ports.push(HostPort { port, interface, allow_from });
         }
 
-        ContainerSpec { image, command, args, env, resources, ports, sandbox, health, identity, network, host_ports }
+        ContainerSpec {
+            image,
+            command,
+            args,
+            env,
+            resources,
+            ports,
+            sandbox,
+            health,
+            identity,
+            network,
+            host_ports,
+            egress_to: None,
+        }
     }
 }
 
