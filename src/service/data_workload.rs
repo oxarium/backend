@@ -124,6 +124,7 @@ pub async fn ensure(state: &AppState) -> AppResult<()> {
     .bind(UNUSED_FOR_S as f64)
     .fetch_one(&mut *tx)
     .await?;
+    let mut told = Vec::new();
     let changed = match current {
         None if !wanted => return Ok(()),
         None => {
@@ -145,7 +146,10 @@ pub async fn ensure(state: &AppState) -> AppResult<()> {
         }
         // The first pass without a project marks the time; one 10 minutes later removes it.
         Some((id, _, _)) if !wanted && unused_long => {
-            repo::workloads::delete(&mut tx, id).await?;
+            // Its instances go with it, and nothing else tells their nodes: without a new generation an
+            // agent would leave them running until something else changes.
+            let nodes = repo::workloads::delete(&mut tx, id).await?;
+            told = repo::fleet::bump_generations(&mut tx, &nodes, false).await?;
             repo::audit::insert(
                 &mut *tx,
                 &audit
@@ -188,6 +192,7 @@ pub async fn ensure(state: &AppState) -> AppResult<()> {
         .await?;
     }
     tx.commit().await?;
+    state.fleet.hub.publish_all(&told);
     if changed {
         state.fleet.kick_scheduler();
     }

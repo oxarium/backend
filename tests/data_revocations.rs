@@ -365,7 +365,7 @@ async fn the_data_workload_goes_while_its_instance_changes() {
     switch(&app, project, true).await;
     data_workload::ensure(&app.state).await.unwrap();
     let fleet = app.start_fleet().await;
-    let _edge = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
+    let edge = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
     // The simulated agent's own version is older than the list of addresses it has to open.
     sqlx::query("UPDATE nodes SET agent_version = '0.5.0'").execute(&app.owner_db).await.unwrap();
     assert!(!scheduler::run_pass(&app.state, true).await.unwrap().skipped);
@@ -379,6 +379,10 @@ async fn the_data_workload_goes_while_its_instance_changes() {
     };
     let placed = instances().await;
     assert_eq!(placed.len(), 1, "one instance of it");
+    let holds = edge.desired(0, 0).await;
+    holds.assert(200, "");
+    assert_eq!(holds.body["instances"][0]["id"], json!(placed[0]), "{}", holds.text);
+    let since = holds.body["generation"].as_i64().unwrap();
 
     // No project uses it any more, for eleven minutes: the upkeep takes it away.
     switch(&app, project, false).await;
@@ -414,6 +418,10 @@ async fn the_data_workload_goes_while_its_instance_changes() {
     change.commit().await.expect("the change commits");
     upkeep.await.unwrap().expect("the upkeep goes on after it");
     assert!(instances().await.is_empty(), "the workload is gone with its instance");
+    // The node's agent hears of it: it stops the instance now, and not when something else changes.
+    let now = edge.desired(since, 0).await;
+    now.assert(200, "");
+    assert_eq!(now.body["instances"], json!([]), "{}", now.text);
     let marked: Option<time::OffsetDateTime> =
         sqlx::query_scalar("SELECT data_unused_since FROM fleet_state").fetch_one(&app.owner_db).await.unwrap();
     assert!(marked.is_none(), "nothing is left to take away");
