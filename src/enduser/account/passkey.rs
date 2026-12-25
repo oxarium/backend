@@ -175,7 +175,7 @@ pub async fn add(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Respon
         let id = Uuid::now_v7();
         let new = NewPasskey { id, name: first_name(new.aaguid), rp_id: &site.name, asked, device: &new };
         match factors::add_passkey(ask.owner, look, &new) {
-            Ok(writes) => Ok(Verdict::Write((), writes)),
+            Ok((_, writes)) => Ok(Verdict::Write((), writes)),
             // The same form once more.
             Err(Unfit::Used { added: true }) => Ok(Verdict::Write((), Writes::default())),
             Err(Unfit::Used { added: false }) => Err(late(lang)),

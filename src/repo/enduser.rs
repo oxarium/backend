@@ -528,6 +528,33 @@ pub async fn custom_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<V
     .await
 }
 
+/// Whether a project has passkeys that are bound to `name`, and whether `host` is a hostname of its production, by the
+/// rules of [`service_hosts`] and [`custom_hosts`]. `label`: the host's first label when it is below the apps' domain.
+pub async fn passkeys_now(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    name: &str,
+    host: &str,
+    label: Option<&str>,
+) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM project_auth WHERE project_id = $1 AND passkeys AND passkeys_rp_id = $2), \
+                EXISTS (SELECT 1 FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+                          JOIN environments e ON e.id = r.environment_id \
+                         WHERE r.label = $4 AND e.project_id = $1 AND e.kind = 'production' \
+                           AND r.public AND s.kind IN ('web', 'api')) \
+                OR EXISTS (SELECT 1 FROM domains d JOIN environments e ON e.id = d.environment_id \
+                            WHERE d.hostname = $3 AND d.project_id = $1 AND e.kind = 'production' \
+                              AND d.status = 'active' AND d.redirect_to IS NULL)",
+    )
+    .bind(project_id)
+    .bind(name)
+    .bind(host)
+    .bind(label)
+    .fetch_one(db)
+    .await
+}
+
 // ------------------------------------------------------------------ signing keys
 
 #[derive(Clone, Debug, FromRow)]

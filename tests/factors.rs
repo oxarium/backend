@@ -3,12 +3,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/app.rs"]
+mod app;
 #[path = "common/browser.rs"]
 mod browser;
 mod common;
 #[path = "common/two_projects.rs"]
 mod two_projects;
 
+use app::{Session, id_of, level, refused};
 use browser::Browser;
 use common::stack::{HOST, Stack, api_host};
 use futures_util::future::join_all;
@@ -700,83 +703,7 @@ impl Site {
     }
 }
 
-/// A session at the API of A, with the tokens that whoever opened it holds.
-struct Session<'a> {
-    site: &'a Site,
-    /// `/preview/<name>` of a preview, empty for production.
-    prefix: &'a str,
-    access: String,
-    refresh: String,
-}
-
-impl<'a> Session<'a> {
-    fn of(site: &'a Site, prefix: &'a str, answer: &Answer) -> Self {
-        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
-        let token = |name: &str| answer.body[name].as_str().unwrap().to_owned();
-        Self { site, prefix, access: token("access_token"), refresh: token("refresh_token") }
-    }
-
-    /// A sign-in with the password.
-    async fn at(site: &'a Site, prefix: &'a str) -> Self {
-        Self::of(site, prefix, &site.sign_in(&site.a, prefix).await)
-    }
-
-    async fn new(site: &'a Site) -> Self {
-        Self::at(site, "").await
-    }
-
-    /// A sign-in with a password that was set since.
-    async fn with(site: &'a Site, password: &str) -> Self {
-        let (path, key) = ("/auth/v1/token?grant_type=password", [("apikey", site.a.as_str())]);
-        let body = json!({ "email": EMAIL, "password": password });
-        Self::of(site, "", &site.call(&api_host(&site.a), Method::POST, path, &key, Some(body)).await)
-    }
-
-    /// A sign-in with a mailed code.
-    async fn by_mail(site: &'a Site) -> Self {
-        let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
-        let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": EMAIL }))).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        let body = json!({ "email": EMAIL, "token": site.mail(EMAIL).0, "type": "email" });
-        Self::of(site, "", &site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(body)).await)
-    }
-
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Answer {
-        let (key, bearer) = (self.site.a.as_str(), format!("Bearer {}", self.access));
-        let path = format!("{}/auth/v1{path}", self.prefix);
-        let headers = [("apikey", key), ("authorization", bearer.as_str())];
-        self.site.call(&api_host(key), method, &path, &headers, body).await
-    }
-
-    async fn post(&self, path: &str, body: Value) -> Answer {
-        self.call(Method::POST, path, Some(body)).await
-    }
-
-    /// The user object, asked for now.
-    async fn user(&self) -> Value {
-        let r = self.call(Method::GET, "/user", None).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        r.body
-    }
-
-    fn level(&self) -> String {
-        level(&self.access)
-    }
-
-    /// Its id.
-    fn id(&self) -> String {
-        claims_of(&self.access)["session_id"].as_str().unwrap().to_owned()
-    }
-
-    /// Goes on with the refresh token.
-    async fn refresh(&mut self) -> Answer {
-        let r = self.site.refresh(&self.site.a, self.prefix, &self.refresh).await;
-        if r.status == StatusCode::OK {
-            *self = Self::of(self.site, self.prefix, &r);
-        }
-        r
-    }
-
+impl Session<'_> {
     async fn enroll(&self, name: &str) -> Device {
         let r = self.post("/factors", json!({ "factor_type": "totp", "friendly_name": name })).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -817,22 +744,6 @@ impl<'a> Session<'a> {
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         codes_of(&r)
     }
-}
-
-/// What an access token says: the level, and the methods from the newest on.
-fn level(access: &str) -> String {
-    let claims = claims_of(access);
-    let methods = claims["amr"].as_array().unwrap().iter().map(|method| method["method"].as_str().unwrap());
-    std::iter::once(claims["aal"].as_str().unwrap()).chain(methods).collect::<Vec<_>>().join(" ")
-}
-
-/// How a call was refused: its status and its code.
-fn refused(r: &Answer) -> String {
-    format!("{} {}", r.status.as_u16(), r.body["code"].as_str().unwrap_or(&r.text))
-}
-
-fn id_of(r: &Answer) -> Uuid {
-    r.body["id"].as_str().unwrap().parse().unwrap()
 }
 
 fn codes_of(r: &Answer) -> Vec<String> {

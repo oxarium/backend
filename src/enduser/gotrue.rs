@@ -55,6 +55,7 @@ pub mod admin;
 mod factors;
 mod id_token;
 pub mod oauth;
+mod passkeys;
 mod signup;
 mod user;
 
@@ -96,6 +97,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/assets/signin.css", get(crate::enduser::runtime::stylesheet))
         .route("/auth/v1/assets/accent/{file}", get(crate::enduser::runtime::accent))
         .merge(factors::routes())
+        .merge(passkeys::routes())
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
         .layer(from_fn(error_shape))
 }
@@ -330,6 +332,18 @@ fn reply(result: Result<Value, Error>) -> Response {
     }
 }
 
+/// The answer of a call that has nothing to say: `204`.
+fn done(result: Result<(), Error>) -> Response {
+    match result {
+        Ok(()) => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 // ------------------------------------------------------------------ requests
 
 /// The project of the API host, when the `apikey` header is its
@@ -434,7 +448,7 @@ async fn settings(State(state): State<AppState>, ctx: Ctx) -> Response {
             "sms_provider": "",
             "saml_enabled": false,
             "saml_private_key_next_configured": false,
-            "passkeys_enabled": false,
+            "passkeys_enabled": passkeys::site(&state, &ctx, &client).is_ok(),
         }),
     )
 }
@@ -1748,14 +1762,7 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         Ended::of(results.last())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())
     };
-    match result.await {
-        Ok(()) => {
-            let mut response = StatusCode::NO_CONTENT.into_response();
-            response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
-        Err(err) => err.into_response(),
-    }
+    done(result.await)
 }
 
 /// `GET /auth/v1/.well-known/jwks.json`: the public keys of the address:

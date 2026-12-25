@@ -8,6 +8,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/app.rs"]
+mod app;
 #[path = "common/browser.rs"]
 mod browser;
 mod common;
@@ -21,9 +23,10 @@ mod two_projects;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use authenticator::Says;
+use app::{PAGE, Session};
 use axum::body::Body;
 use browser::Browser;
+use common::authenticator::{Passkey, Says};
 use common::stack::{HOST, Stack, api_host};
 use devices::{PAGES, shown};
 use http::{Method, Request, StatusCode};
@@ -136,6 +139,15 @@ fn fewest(best: (u64, u64), before: (u64, u64), after: (u64, u64)) -> (u64, u64)
 }
 
 const NONE_YET: (u64, u64) = (u64::MAX, u64::MAX);
+
+/// What `call` answers. Its cost is kept when it is the [`fewest`].
+async fn counted<T>(site: &Site, best: &mut (u64, u64), call: impl Future<Output = T>) -> T {
+    let counts = || site.stack.app.state.wsdb.counts();
+    let before = counts();
+    let answer = call.await;
+    *best = fewest(*best, before, counts());
+    answer
+}
 
 #[tokio::test]
 async fn sign_in_refresh_and_get_user_stay_within_their_round_trips() {
@@ -293,6 +305,35 @@ async fn a_second_step_stays_within_its_round_trips() {
     let budget = [("challenge", (1, 1)), ("first", (2, 1)), ("wrong", (2, 1)), ("right", (2, 1))];
     assert_eq!(cost, budget, "a second step (round trips, commits)");
     stack.teardown().await;
+}
+
+/// What an app does with the passkeys of an account: to add or remove one the account is held and read, then one write.
+/// A new name is one statement, whose commit does not show here (`WITH … SELECT`).
+#[tokio::test]
+async fn passkeys_of_an_account_stay_within_their_round_trips() {
+    let site = Site::with_passkeys().await;
+    let session = Session::new(&site).await;
+    let [mut asking, mut adding, mut listing, mut naming, mut removing] = [NONE_YET; 5];
+    for _ in 0..3 {
+        let ask = session.post("/passkeys/registration/options", json!({}));
+        let asked = counted(&site, &mut asking, ask).await.body;
+        let made = Passkey::create(&asked["options"], &Says::at(PAGE)).1;
+        let made = json!({ "challenge_id": asked["challenge_id"], "credential": made });
+        let add = session.post("/passkeys/registration/verify", made);
+        let added = counted(&site, &mut adding, add).await;
+        assert_eq!(added.status, StatusCode::OK, "{}", added.text);
+        let listed = counted(&site, &mut listing, session.call(Method::GET, "/passkeys", None)).await;
+        assert_eq!(listed.body, json!([added.body]));
+        let path = format!("/passkeys/{}", added.body["id"].as_str().unwrap());
+        let name = session.call(Method::PATCH, &path, Some(json!({ "friendly_name": "phone" })));
+        let named = counted(&site, &mut naming, name).await;
+        assert_eq!(named.body["friendly_name"], "phone", "{}", named.text);
+        let removed = counted(&site, &mut removing, session.call(Method::DELETE, &path, None)).await;
+        assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text);
+    }
+    assert_eq!((asking, listing, naming), ((1, 0), (1, 0), (1, 0)), "(round trips, commits)");
+    assert_eq!((adding, removing), ((2, 1), (2, 1)), "(round trips, commits)");
+    site.stack.teardown().await;
 }
 
 /// How often a statement has looked into the table of the factors. A connection hands in what it counted when it ends,

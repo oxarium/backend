@@ -10,13 +10,14 @@ use url::Url;
 use uuid::Uuid;
 
 use super::Tenant;
+use super::clients::Client;
 use super::factors::Passkey;
 use super::flow::{FLOW_TTL_S, Macs};
 use super::store::{USER_JSON, User};
 use super::webauthn::{ALGORITHMS, Kept, Place, Refused, Shown};
 use crate::config::{Config, is_domain_name};
 use crate::crypto::random_array;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::names::below;
 use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
@@ -84,6 +85,30 @@ pub async fn on_now(state: &AppState, workspace_id: Uuid) -> AppResult<bool> {
     Ok(settings.is_some_and(|row| Methods::of(&state.config, &row).passkey))
 }
 
+/// Whether a page of a project's app may ask for passkeys at this moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Still {
+    Here,
+    /// They are off, or bound to another name.
+    Off,
+    /// Its hostname is not production's any more.
+    Left,
+}
+
+/// Asks the settings of `project`, whose passkeys are bound to `name`, about a page of `origin`. This process remembers
+/// them for a while, and what somebody has just taken away must open nothing: whoever gets the hostname next could let
+/// a device sign there.
+pub async fn still(state: &AppState, project: Uuid, name: &str, origin: &str) -> AppResult<Still> {
+    let page = Url::parse(origin).map_err(AppError::internal)?;
+    let host = page.host_str().unwrap_or_default();
+    let label = state.config.compute.apps_domain.as_deref().and_then(|apps| below(host, apps));
+    Ok(match repo::enduser::passkeys_now(&state.db, project, name, host, label).await? {
+        (false, _) => Still::Off,
+        (true, false) => Still::Left,
+        (true, true) => Still::Here,
+    })
+}
+
 /// Where passkeys sign somebody in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Site {
@@ -101,6 +126,15 @@ impl Site {
         let url = Url::parse(issuer).ok()?;
         let origins = vec![url.origin().ascii_serialization()];
         Some(Self { project: None, name: url.host_str()?.to_owned(), origins })
+    }
+
+    /// The pages of a project's app that may ask for the passkeys of its accounts: those on a hostname of production
+    /// that is their name or below it. None while they are off, or when there is no such page.
+    pub fn project(config: &Config, client: &Client) -> Option<Self> {
+        let name = client.row.passkeys_rp_id.clone().filter(|name| client.row.passkeys && bindable(name))?;
+        let hosts = client.automatic.production().filter(|host| covers(&name, host));
+        let origins: Vec<String> = hosts.map(|host| config.edge_url(host)).collect();
+        (!origins.is_empty()).then_some(Self { project: Some(client.row.project_id), name, origins })
     }
 
     /// On the pages a passkey is both steps, so there the device has to check who holds it.

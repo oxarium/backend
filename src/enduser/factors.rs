@@ -336,6 +336,9 @@ pub struct Look {
     pub banned: bool,
     /// Where they hear of changes.
     pub email: Option<String>,
+    /// What an account calls itself (`user_metadata.name`).
+    #[serde(default)]
+    pub called: Option<String>,
     pub anonymous: bool,
     /// To an admin of an account: its user has a password of the workspace's pages, and no second step there that would
     /// ask for more.
@@ -489,14 +492,15 @@ crate::columns! {
     }
 }
 
-/// SQL: the passkeys `f` that are `own` (SQL of a boolean), the oldest first ([`Passkey`]).
+/// SQL: the passkey `f` ([`Passkey`]).
+const PASSKEY: &str = "jsonb_build_object( \
+    'id', f.id, 'name', f.name, 'rp_id', f.rp_id, 'credential_id', encode(f.credential_id, 'hex'), \
+    'transports', f.transports, 'created_at', f.created_at, 'last_used_at', f.last_used_at)";
+
+/// SQL: the passkeys `f` that are `own` (SQL of a boolean), the oldest first.
 pub(crate) fn passkeys_sql(own: &str) -> String {
     format!(
-        "coalesce((SELECT jsonb_agg(jsonb_build_object( \
-                                      'id', f.id, 'name', f.name, 'rp_id', f.rp_id, 'transports', f.transports, \
-                                      'credential_id', encode(f.credential_id, 'hex'), \
-                                      'created_at', f.created_at, 'last_used_at', f.last_used_at) \
-                                    ORDER BY f.created_at, f.id) \
+        "coalesce((SELECT jsonb_agg({PASSKEY} ORDER BY f.created_at, f.id) \
                      FROM auth_private.factors f WHERE {own} AND f.kind = 'passkey'), '[]'::jsonb)"
     )
 }
@@ -602,6 +606,7 @@ fn look_sql(person: bool) -> String {
             format!("f.created_at < now() - interval '{ENROLMENT_MIN} minutes'"),
             format!("{PERSON_STATUS} = 'banned' OR NOT ({})", may_act(Some("$2"))),
             "'email', coalesce(c.email, u.email), 'anonymous', c.is_anonymous, \
+             'called', CASE jsonb_typeof(c.user_metadata -> 'name') WHEN 'string' THEN c.user_metadata ->> 'name' END, \
              'pages_password', $3::uuid IS NULL \
                 AND EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = u.id) \
                 AND NOT EXISTS (SELECT 1 FROM auth_private.factors p \
@@ -1511,15 +1516,25 @@ pub async fn challenge(conn: &mut Conn, ask: &Ask, factor: Uuid, id: Uuid) -> Db
     Ok(results.get(answer).map(rows).transpose()?.and_then(|found| found.into_iter().next()))
 }
 
+/// `account`: whose session `$3` asks, the account `$2` of project `$1`; whether a ban keeps it out, and whether the
+/// session lasts.
+static ASKING: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "account AS ( \
+           SELECT u.id AS user_id, {PERSON_STATUS} = 'banned' OR NOT ({act}) AS banned, \
+                  EXISTS (SELECT 1 FROM auth_private.sessions s \
+                           WHERE s.id = $3 AND s.user_id = u.id AND s.expires_at > now()) AS live \
+             FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+            WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' AND {consented})",
+        act = may_act(Some("$2")),
+        consented = consented("c"),
+    )
+});
+
 /// `$1` project, `$2` account, `$3` session, `$4` factor, `$5` the challenge's id, `$6` its data, `$7` at a preview.
 static CHALLENGE: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH account AS ( \
-                SELECT u.id AS user_id, {PERSON_STATUS} = 'banned' OR NOT ({act}) AS banned, \
-                       EXISTS (SELECT 1 FROM auth_private.sessions s \
-                                WHERE s.id = $3 AND s.user_id = u.id AND s.expires_at > now()) AS live \
-                  FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-                 WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {PERSON_STATUS} <> 'deleted' AND {consented}), \
+        "WITH {asking}, \
               factor AS ( \
                 SELECT f.id, f.kind, f.verified_at IS NOT NULL AS verified \
                   FROM auth_private.factors f JOIN account a ON a.user_id = f.user_id \
@@ -1533,8 +1548,7 @@ static CHALLENGE: LazyLock<String> = LazyLock::new(|| {
          SELECT jsonb_build_object('banned', a.banned, 'live', a.live, 'kind', f.kind, 'verified', f.verified, \
                                    'expires_at', (SELECT at FROM made)) \
            FROM account a LEFT JOIN factor f ON true",
-        act = may_act(Some("$2")),
-        consented = consented("c"),
+        asking = *ASKING,
     )
 });
 
@@ -1699,7 +1713,8 @@ pub fn enough(passkeys: &[Passkey], rp_id: &str) -> bool {
 
 /// Adds a passkey for `owner`, whose [`look`] this is and says of [`Answers::Question`] whether it was answered
 /// before. When somebody else has it, the change comes to [`Outcome::Taken`]. No session ends: it guards nothing.
-pub fn add_passkey(owner: Owner, look: &Look, new: &NewPasskey<'_>) -> Result<Writes, Unfit> {
+/// Returns the place of the new [`Passkey`] in the results.
+pub fn add_passkey(owner: Owner, look: &Look, new: &NewPasskey<'_>) -> Result<(usize, Writes), Unfit> {
     let device = new.device;
     let credential_id = HEXLOWER.encode(&device.credential_id);
     let known = look.passkeys.iter().any(|passkey| passkey.credential_id == credential_id);
@@ -1714,12 +1729,14 @@ pub fn add_passkey(owner: Owner, look: &Look, new: &NewPasskey<'_>) -> Result<Wr
     }
     let mut writes = Writes::default();
     writes.add(answered_sql("$1::uuid"), params![new.asked]);
-    writes.add(
-        "INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, verified_at, credential_id, \
-                                           public_key, rp_id, sign_count, transports, aaguid, backup_eligible, \
-                                           backed_up, holder_checked) \
-         VALUES ($1, $2, $3, 'passkey', $4, now(), decode($5, 'hex'), decode($6, 'hex'), $7, $8, $9, $10, $11, $12, \
-                 $13)",
+    let made = writes.add(
+        format!(
+            "INSERT INTO auth_private.factors AS f (id, user_id, project_id, kind, name, verified_at, credential_id, \
+                                                    public_key, rp_id, sign_count, transports, aaguid, \
+                                                    backup_eligible, backed_up, holder_checked) \
+             VALUES ($1, $2, $3, 'passkey', $4, now(), decode($5, 'hex'), decode($6, 'hex'), $7, $8, $9, $10, $11, \
+                     $12, $13) RETURNING {PASSKEY}"
+        ),
         params![
             new.id,
             look.user,
@@ -1737,8 +1754,39 @@ pub fn add_passkey(owner: Owner, look: &Look, new: &NewPasskey<'_>) -> Result<Wr
         ],
     );
     writes.tell(owner, look, Change::Added(Kind::Passkey));
-    Ok(writes)
+    Ok((made, writes))
 }
+
+/// What [`rename_passkey`] found.
+#[derive(Debug, Deserialize)]
+pub struct Renamed {
+    pub banned: bool,
+    /// The session lasts.
+    pub live: bool,
+    /// The passkey, when the account has it.
+    pub passkey: Option<Passkey>,
+}
+
+/// Gives a passkey of the account another name, in one round trip. None when the account is gone.
+pub async fn rename_passkey(conn: &mut Conn, ask: &Ask, passkey: Uuid, name: &str) -> DbResult<Option<Renamed>> {
+    let (project, account) = ask.owner.ids();
+    conn.query_opt(&RENAME, params![project, account, ask.session, passkey, name]).await
+}
+
+/// `$1` project, `$2` account, `$3` session, `$4` passkey, `$5` its new name.
+static RENAME: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH {asking}, \
+              named AS ( \
+                UPDATE auth_private.factors f SET name = $5, updated_at = now() FROM account a \
+                 WHERE f.id = $4 AND f.user_id = a.user_id AND f.project_id = $1 AND f.kind = 'passkey' \
+                   AND a.live AND NOT a.banned \
+                RETURNING {PASSKEY} AS passkey) \
+         SELECT jsonb_build_object('banned', a.banned, 'live', a.live, 'passkey', (SELECT passkey FROM named)) \
+           FROM account a",
+        asking = *ASKING,
+    )
+});
 
 #[cfg(test)]
 mod tests {
@@ -1763,6 +1811,7 @@ mod tests {
             user: Uuid::from_u128(1),
             banned: false,
             email: None,
+            called: None,
             anonymous: false,
             pages_password: false,
             session: None,

@@ -120,6 +120,8 @@ struct Parts {
 pub struct Added {
     /// What the browser says that it was asked. Whoever asked has to know it again.
     pub challenge: Vec<u8>,
+    /// Of the page that asked: one of [`Place::origins`].
+    pub origin: String,
     pub credential_id: Vec<u8>,
     /// As the device wrote it (COSE).
     pub public_key: Vec<u8>,
@@ -137,6 +139,8 @@ pub struct Added {
 pub struct Shown {
     /// What the browser says that it was asked. Whoever asked has to know it again.
     pub challenge: Vec<u8>,
+    /// Of the page that asked: one of [`Place::origins`].
+    pub origin: String,
     pub credential_id: Vec<u8>,
     /// Whose passkey it is, as the device keeps it.
     pub handle: Vec<u8>,
@@ -171,7 +175,7 @@ impl Place<'_> {
     pub fn added(&self, answer: &Answer) -> Result<Added, Refused> {
         let id = answer.id()?;
         let parts = &answer.response;
-        let challenge = self.asked("webauthn.create", &bytes(&parts.client_data, "clientDataJSON")?)?;
+        let (challenge, origin) = self.asked("webauthn.create", &bytes(&parts.client_data, "clientDataJSON")?)?;
         let object = part(parts.attestation_object.as_deref(), "attestationObject")?;
         let said = device_data(&object).and_then(Said::parse).ok_or(Refused::Shape("attestationObject"))?;
         self.takes(&said)?;
@@ -184,6 +188,7 @@ impl Place<'_> {
         }
         Ok(Added {
             challenge,
+            origin,
             credential_id: id,
             public_key: new.key.to_vec(),
             aaguid: new.aaguid,
@@ -199,7 +204,7 @@ impl Place<'_> {
         let credential_id = answer.id()?;
         let parts = &answer.response;
         let client_data = bytes(&parts.client_data, "clientDataJSON")?;
-        let challenge = self.asked("webauthn.get", &client_data)?;
+        let (challenge, origin) = self.asked("webauthn.get", &client_data)?;
         let mut signed = part(parts.authenticator_data.as_deref(), "authenticatorData")?;
         let said = Said::parse(&signed).ok_or(Refused::Shape("authenticatorData"))?;
         self.takes(&said)?;
@@ -210,6 +215,7 @@ impl Place<'_> {
         signed.extend_from_slice(&sha256(&client_data));
         Ok(Shown {
             challenge,
+            origin,
             credential_id,
             handle: part(parts.user_handle.as_deref(), "userHandle")?,
             flags,
@@ -219,8 +225,8 @@ impl Place<'_> {
         })
     }
 
-    /// What the browser says about the page that asked, and the challenge that it was given.
-    fn asked(&self, purpose: &str, client_data: &[u8]) -> Result<Vec<u8>, Refused> {
+    /// What the browser says about the page that asked: the challenge that it was given, and its origin.
+    fn asked(&self, purpose: &str, client_data: &[u8]) -> Result<(Vec<u8>, String), Refused> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct ClientData {
@@ -242,7 +248,7 @@ impl Place<'_> {
         if said.cross_origin == Some(true) || said.top_origin.is_some() {
             return Err(Refused::Frame);
         }
-        bytes(&said.challenge, "challenge")
+        Ok((bytes(&said.challenge, "challenge")?, said.origin))
     }
 
     fn takes(&self, said: &Said) -> Result<(), Refused> {
@@ -660,7 +666,10 @@ mod tests {
         // And a browser puts a mark before its words, or does not.
         let words = r#"{"type":"webauthn.get","challenge":"AAE","origin":"https://shop.example"}"#;
         for mark in ["", "\u{feff}"] {
-            assert_eq!(place.asked("webauthn.get", format!("{mark}{words}").as_bytes()), Ok(vec![0, 1]));
+            assert_eq!(
+                place.asked("webauthn.get", format!("{mark}{words}").as_bytes()),
+                Ok((vec![0, 1], "https://shop.example".to_owned()))
+            );
         }
         let twice = words.replace("}", r#","origin":"https://evil.example"}"#);
         assert_eq!(place.asked("webauthn.get", twice.as_bytes()), Err(Refused::Shape("clientDataJSON")));

@@ -75,6 +75,10 @@ pub(super) fn factor_id(id: &str) -> Result<Uuid, Error> {
     Uuid::try_parse(id).map_err(|_| refused)
 }
 
+pub(super) const fn no_guests() -> Error {
+    Error::new(StatusCode::FORBIDDEN, "no_authorization", "Anonymous user not allowed to perform these actions")
+}
+
 /// A name that somebody gives: what their mails and pages can show as it is.
 fn name_of(given: Option<String>, what: &str) -> Result<String, Error> {
     let name = given.unwrap_or_default();
@@ -90,16 +94,16 @@ fn name_of(given: Option<String>, what: &str) -> Result<String, Error> {
 // ------------------------------------------------------------------ a call
 
 /// A call, of a session of the account that its token names.
-struct Call<'a> {
+pub(super) struct Call<'a> {
     state: &'a AppState,
     ctx: &'a Ctx,
-    client: Arc<Client>,
-    token: token::AccessToken,
-    ask: Ask,
+    pub client: Arc<Client>,
+    pub token: token::AccessToken,
+    pub ask: Ask,
 }
 
 impl<'a> Call<'a> {
-    async fn of(state: &'a AppState, ctx: &'a Ctx) -> Result<Self, Error> {
+    pub async fn of(state: &'a AppState, ctx: &'a Ctx) -> Result<Self, Error> {
         let (client, token) = bearer(state, ctx).await?;
         let ask = Ask {
             owner: Owner::Account { project: client.row.project_id, id: token.user_id },
@@ -121,7 +125,7 @@ impl<'a> Call<'a> {
         self.ctx.tenant.workspace_id
     }
 
-    async fn connect(&self) -> Result<Conn, Error> {
+    pub async fn connect(&self) -> Result<Conn, Error> {
         Ok(connect(self.state, self.workspace()).await?)
     }
 
@@ -135,9 +139,21 @@ impl<'a> Call<'a> {
         self.raised(look) && (!self.client.row.secure_password_change || look.passed_recently())
     }
 
+    /// The session may add or remove what the account signs in with: it is [`Self::proven`], or there is no second step
+    /// and where the project asks for a recent proof it began lately. The two messages say what is missing.
+    pub fn may_change(&self, look: &Look, step: &'static str, sign_in: &'static str) -> Result<(), Error> {
+        if look.guarded() && !self.proven(look) {
+            return Err(Error::needs_step(step));
+        }
+        if !look.guarded() && self.client.row.secure_password_change && !look.signed_in_recently() {
+            return Err(Error::new(StatusCode::BAD_REQUEST, "reauthentication_needed", sign_in));
+        }
+        Ok(())
+    }
+
     /// Decides on the account's second step while the account is locked, writes that ([`factors::settle`]) and tells
     /// it: the Data API which sessions ended, and the owner by mail.
-    async fn settle<T>(&self, decide: impl Fn(&Look) -> Result<Verdict<T>, Error>) -> Result<(T, Written), Error> {
+    pub async fn settle<T>(&self, decide: impl Fn(&Look) -> Result<Verdict<T>, Error>) -> Result<(T, Written), Error> {
         let mut conn = self.connect().await?;
         let decide = |look: &Look| admitted(look).and_then(|()| decide(look));
         let outcome = factors::settle(self.state, self.workspace(), &mut conn, &self.ask, decide).await?;
@@ -158,12 +174,13 @@ impl<'a> Call<'a> {
                 Err(wrong_code(kind))
             }
             Outcome::Refused(refused) => Err(refused),
-            Outcome::Gone | Outcome::Taken => Err(Error::session_not_found()),
+            Outcome::Gone => Err(Error::session_not_found()),
+            Outcome::Taken => Err(super::passkeys::taken()),
         }
     }
 
     /// [`Self::settle`] for a change of what factors there are.
-    async fn change<T>(&self, decide: impl Fn(&Look) -> Result<(T, Writes), Error>) -> Result<T, Error> {
+    pub async fn change<T>(&self, decide: impl Fn(&Look) -> Result<(T, Writes), Error>) -> Result<T, Error> {
         let decide = |look: &Look| decide(look).map(|(done, writes)| Verdict::Write(done, writes));
         Ok(self.settle(decide).await?.0)
     }
@@ -212,7 +229,7 @@ impl<'a> Call<'a> {
 }
 
 /// Who may ask at all.
-fn admitted(look: &Look) -> Result<(), Error> {
+pub(super) fn admitted(look: &Look) -> Result<(), Error> {
     if look.banned {
         return Err(Error::banned_bearer());
     }
@@ -251,14 +268,9 @@ async fn enroll(State(state): State<AppState>, ctx: Ctx, raw: Bytes) -> Response
         let issuer = if issuer.is_empty() { &call.client.branding.app_name } else { &issuer };
         call.change(|look| {
             room_for(look, &name)?;
-            if look.guarded() && !call.proven(look) {
-                return Err(Error::needs_step("AAL2 required to enroll a new factor"));
-            }
             // Whoever enrols first keeps everybody else out of the calls that need the step.
-            if !look.guarded() && call.client.row.secure_password_change && !look.signed_in_recently() {
-                let msg = "Enrolling a factor requires reauthentication";
-                return Err(Error::new(StatusCode::BAD_REQUEST, "reauthentication_needed", msg));
-            }
+            let sign_in = "Enrolling a factor requires reauthentication";
+            call.may_change(look, "AAL2 required to enroll a new factor", sign_in)?;
             let new = Enrolment::new()?;
             let uri = new.uri(issuer, look.email.as_deref().unwrap_or("account"));
             let picture = crate::qr::svg(&uri, "QR code").ok_or_else(|| AppError::internal("no QR code"))?;
@@ -274,8 +286,7 @@ async fn enroll(State(state): State<AppState>, ctx: Ctx, raw: Bytes) -> Response
 /// Whether the account may have one more factor, with this name.
 fn room_for(look: &Look, name: &str) -> Result<(), Error> {
     if look.anonymous {
-        let msg = "Anonymous user not allowed to perform these actions";
-        return Err(Error::new(StatusCode::FORBIDDEN, "no_authorization", msg));
+        return Err(no_guests());
     }
     if look.named(name) {
         let msg = format!("A factor with the friendly name {name:?} for this user already exists");
