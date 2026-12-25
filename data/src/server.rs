@@ -60,6 +60,8 @@ const PLACES: usize = 640;
 const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 /// A database found not set up for the API is looked at again after this long.
 const SETUP_AGAIN: Duration = Duration::from_secs(5);
+/// One whose schemas are too large after this long: looking costs it the whole answer.
+const TOO_LARGE_AGAIN: Duration = Duration::from_secs(30);
 /// Connections per database, both logins together, when the snapshot carries no `pool_data`.
 pub const POOL_DATA: usize = 6;
 /// The largest answer.
@@ -105,8 +107,8 @@ struct Db<D: Dial> {
     loading: tokio::sync::Mutex<()>,
     /// A new connection read another version, or `NOTIFY pgrst` came.
     stale: AtomicBool,
-    /// The database is not set up for the API (`LoadError::Setup`): when it was seen, and why.
-    /// Requests answer `503` until [`SETUP_AGAIN`] has passed, without a catalogue read each.
+    /// The database cannot be served (`LoadError::Setup`): when it was seen, and why. Requests answer
+    /// `503` for a while ([`look_again`]), without a catalogue read each.
     unset: Mutex<Option<(Instant, &'static str)>>,
 }
 
@@ -295,10 +297,10 @@ impl<C: Connect> Service<C> {
     async fn cache(&self, db: &Db<C::D>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
         let unset = *db.unset.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, code)) = unset
-            && at.elapsed() < SETUP_AGAIN
+            && at.elapsed() < look_again(code)
         {
             self.report.error(db_ref, code);
-            return Err(not_set_up());
+            return Err(not_set_up(code));
         }
         let stale = db.stale.load(Ordering::Acquire) || db.user.take_stale() || db.service.take_stale();
         if stale {
@@ -316,19 +318,24 @@ impl<C: Connect> Service<C> {
             return Ok(c);
         }
         db.stale.store(false, Ordering::Release);
-        let loaded = cache::load(&db.user, &*self.connect.canceller(), schemas, Instant::now() + LOAD_WITHIN)
-            .await
-            .map_err(|e| {
-                db.stale.store(true, Ordering::Release);
-                if let cache::LoadError::Setup(code) = e {
-                    tracing::warn!(db = db_ref, error = code, "the database is not set up for the Data API");
-                    self.report.error(db_ref, code);
-                    *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
-                    return not_set_up();
-                }
-                tracing::warn!(error = ?e, "the schema cache could not be loaded");
-                unavailable(2)
-            })?;
+        let room = budget::Room {
+            budget: &self.budget,
+            project: &db.bytes,
+            wait: QUEUE_WAIT,
+            by: Instant::now() + LOAD_WITHIN,
+            max: cache::ANSWER_MAX,
+        };
+        let loaded = cache::load(&db.user, &*self.connect.canceller(), schemas, room).await.map_err(|e| {
+            db.stale.store(true, Ordering::Release);
+            if let cache::LoadError::Setup(code) = e {
+                tracing::warn!(db = db_ref, error = code, "the database cannot be served by the Data API");
+                self.report.error(db_ref, code);
+                *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
+                return not_set_up(code);
+            }
+            tracing::warn!(error = ?e, "the schema cache could not be loaded");
+            if matches!(e, cache::LoadError::NoRoom) { busy() } else { unavailable(2) }
+        })?;
         *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.report.cleared(db_ref);
         let loaded = Arc::new(loaded);
@@ -1187,15 +1194,21 @@ fn refused(e: PlanError) -> Answer {
     error_full(StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), e.code, e.message, e.details, e.hint)
 }
 
+/// When a database that could not be served is looked at again.
+fn look_again(code: &str) -> Duration {
+    if code == cache::SCHEMA_TOO_LARGE { TOO_LARGE_AGAIN } else { SETUP_AGAIN }
+}
+
 /// The database lacks what the platform sets up with the API (the project's state shows it, and
-/// the node puts it back at its next start or update).
-fn not_set_up() -> Answer {
-    let mut a = error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "PGRST002",
-        "The Data API is not set up on this database yet. Retrying.".to_owned(),
-    );
-    a.headers_mut().insert("retry-after", HeaderValue::from(SETUP_AGAIN.as_secs()));
+/// the node puts it back at its next start or update), or its schemas are too large.
+fn not_set_up(code: &str) -> Answer {
+    let message = if code == cache::SCHEMA_TOO_LARGE {
+        "The schemas that this Data API exposes are too large for it"
+    } else {
+        "The Data API is not set up on this database yet. Retrying."
+    };
+    let mut a = error(StatusCode::SERVICE_UNAVAILABLE, "PGRST002", message.to_owned());
+    a.headers_mut().insert("retry-after", HeaderValue::from(look_again(code).as_secs()));
     a
 }
 
