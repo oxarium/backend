@@ -354,6 +354,20 @@ fn stars_embeds_and_parameters_are_bounded() {
 }
 
 #[test]
+fn a_long_statement_is_known_by_its_query() {
+    // The widest relation has 60 columns, so eight stars are fewer than 500 values and nine are more.
+    let schema = fixture();
+    for short in ["", "select=*", "select=*,users(*),comments(*)&title=like.*a*&id=in.(1,2,3)", "%2", "%"] {
+        assert!(!long(short, &schema), "{short}");
+    }
+    let many = |what: &str, n: usize| format!("select=id{}", what.repeat(n));
+    assert!(!long(&many(",*", 8), &schema));
+    for (what, n) in [(",*", 9), ("%2C%2A", 9), ("%2c%2a", 9), (",id", 501), ("%%2A", 9), ("%*", 9)] {
+        assert!(long(&many(what, n), &schema), "{what}");
+    }
+}
+
+#[test]
 fn stored_sizes_are_checked_before_a_row_is_built() {
     let p = plan("select=name,data,posts(title)");
     assert!(

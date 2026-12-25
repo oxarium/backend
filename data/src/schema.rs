@@ -116,6 +116,8 @@ pub struct Schema {
     foreign_keys: Vec<ForeignKey>,
     by_name: HashMap<(String, String), RelationId>,
     functions: Vec<Function>,
+    /// The most columns that one of the relations has.
+    widest: usize,
 }
 
 impl Schema {
@@ -129,8 +131,7 @@ impl Schema {
         if self.by_name.contains_key(&key) {
             return None;
         }
-        let id = RelationId(self.relations.len());
-        self.relations.push(relation);
+        let id = self.add_shape(relation);
         self.by_name.insert(key, id);
         Some(id)
     }
@@ -161,6 +162,10 @@ impl Schema {
         &self.relations[id.0]
     }
 
+    pub fn widest(&self) -> usize {
+        self.widest
+    }
+
     pub fn foreign_keys(&self) -> &[ForeignKey] {
         &self.foreign_keys
     }
@@ -168,6 +173,7 @@ impl Schema {
     /// The rows of a function that are no relation of the schema: a relation that no name finds.
     pub fn add_shape(&mut self, relation: Relation) -> RelationId {
         let id = RelationId(self.relations.len());
+        self.widest = self.widest.max(relation.columns.len());
         self.relations.push(relation);
         id
     }

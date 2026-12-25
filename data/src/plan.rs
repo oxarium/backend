@@ -175,6 +175,33 @@ GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated
 /// The arguments of one `json_build_object` (Postgres takes at most 100).
 const PAIRS_PER_OBJECT: usize = 50;
 
+/// From so many values on a statement is long ([`long`]).
+const LONG: usize = 500;
+
+/// Whether the statement of a request may be a long one, which takes milliseconds of the processor to write:
+/// by its query as it came, before anything is made of it. A `*` counts as the columns of the widest relation,
+/// an embed for the foreign keys that are looked through.
+pub fn long(query: &str, schema: &Schema) -> bool {
+    let (star, embed) = (schema.widest(), 1 + schema.foreign_keys().len() / 8);
+    let bytes = query.as_bytes();
+    let read = |i: usize| match bytes[i] {
+        b'%' => match bytes.get(i + 1..i + 3) {
+            Some(b"2A" | b"2a") => b'*',
+            Some(b"2C" | b"2c") => b',',
+            Some(b"28") => b'(',
+            _ => 0,
+        },
+        b => b,
+    };
+    let values = (0..bytes.len()).map(|i| match read(i) {
+        b'*' => star,
+        b',' => 1,
+        b'(' => embed,
+        _ => 0,
+    });
+    values.sum::<usize>() > LONG
+}
+
 pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Result<Plan, PlanError> {
     let Some(root) = schema.find(read.schema, read.relation) else {
         return Err(refuse(
