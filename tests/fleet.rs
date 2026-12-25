@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::agent::{SimAgent, cert_der, csr_pem, new_key};
 use common::{Resp, TestApp, User};
+use futures_util::FutureExt;
 use http::StatusCode;
 use oxarium_backend::effects::Effects;
 use oxarium_backend::fleet::pki::NodeCsr;
@@ -969,8 +970,8 @@ async fn a_request_cancelled_mid_commit_still_bumps_routes_and_peers() {
     let effects = Effects { routes_changed: true, peers_changed: true, ..Effects::default() };
     // The request is dropped after the first poll, while its COMMIT is in
     // flight (a client that went away, a request timeout).
-    let cancelled = tokio::time::timeout(Duration::ZERO, effects.commit(&app.state, tx)).await;
-    assert!(cancelled.is_err(), "the commit finished within its first poll");
+    let finished = effects.commit(&app.state, tx).now_or_never();
+    assert!(finished.is_none(), "the commit finished within its first poll");
 
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
