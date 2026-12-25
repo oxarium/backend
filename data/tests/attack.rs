@@ -4,22 +4,23 @@
 //! heads and tokens, errors without end and a schema without end. The process stays under 48 MiB, project B
 //! answers all the while, and the budget is whole again afterwards.
 //!
-//! One test, the phases in turn: the process's peak memory is the measure, and nothing else may run beside
-//! it in this binary. The attackers live in the same process, so they share what they send.
+//! The service runs in a process of its own (this binary again, [`attacked`]), and that process's peak memory
+//! is the measure: what the attackers hold here is not the service's. One test, the phases in turn.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr, clippy::print_stdout)]
 
 mod common;
 
 use std::future::Future;
+use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use common::{Signer, Straight};
+use common::Signer;
 use oxa_data::budget::{BYTES, UNREAD};
-use oxa_data::server::Service;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::Instant;
@@ -35,16 +36,105 @@ const ATTACKERS: usize = 1000;
 /// Connections of each project to the database.
 const POOL: usize = 8;
 
-fn status_mib(field: &str) -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let line = status.lines().find(|l| l.starts_with(field)).unwrap();
-    let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-    kib / 1024
+/// Set for the service's process: the Postgres it uses.
+const ATTACKED: &str = "OXA_DATA_ATTACKED";
+/// Stands before what that process says to the test; the harness writes lines of its own.
+const SAYS: &str = "service: ";
+
+/// The variables of the allocator, as the image sets them (`Dockerfile`).
+fn allocator() -> Vec<(&'static str, &'static str)> {
+    let words = include_str!("../Dockerfile").lines().filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace);
+    let set: Vec<_> = words.filter(|w| w.starts_with("MIMALLOC_")).filter_map(|w| w.split_once('=')).collect();
+    assert!(!set.is_empty());
+    set
 }
 
-/// The peak counts from here (`5`: reset VmHWM to VmRSS).
-fn new_peak() {
-    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+/// The service in its process.
+struct Target {
+    process: Child,
+    says: BufReader<ChildStdout>,
+    addr: SocketAddr,
+    /// Of a signed-in user of project A, as large as a token may be.
+    token: String,
+}
+
+impl Target {
+    fn start(pg: &str) -> Self {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_thousand_connections_do_not_take_the_memory", "--nocapture"])
+            .env(ATTACKED, pg)
+            .envs(allocator())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut says = BufReader::new(process.stdout.take().unwrap());
+        let first = next_line(&mut says);
+        let (addr, token) = first.split_once(' ').unwrap();
+        Self { addr: addr.parse().unwrap(), token: token.to_owned(), process, says }
+    }
+
+    /// Bytes free in the service's budget now.
+    fn bytes_free(&mut self) -> usize {
+        writeln!(self.process.stdin.as_mut().unwrap(), "free").unwrap();
+        next_line(&mut self.says).parse().unwrap()
+    }
+
+    fn mib(&self, field: &str) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.process.id())).unwrap();
+        let line = status.lines().find(|l| l.starts_with(field)).unwrap();
+        let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        kib / 1024
+    }
+
+    /// The peak counts from here (`5`: reset VmHWM to VmRSS).
+    fn new_peak(&self) {
+        std::fs::write(format!("/proc/{}/clear_refs", self.process.id()), "5").unwrap();
+    }
+
+    /// The processor time it has had, in ticks of 10 ms.
+    fn ticks(&self) -> u64 {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.process.id())).unwrap();
+        let fields: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn next_line(says: &mut BufReader<ChildStdout>) -> String {
+    loop {
+        let mut line = String::new();
+        assert!(says.read_line(&mut line).unwrap() > 0, "the service's process has ended");
+        if let Some((_, said)) = line.trim_end().split_once(SAYS) {
+            return said.to_owned();
+        }
+    }
+}
+
+/// The service's process: serves until the test is gone, and says how much of its budget is free when asked.
+async fn attacked(pg: &str) {
+    let signer = Signer::new();
+    let service = common::service(pg, "atk", &["a", "b"], POOL, &signer);
+    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut objects = String::from("[");
+    while objects.len() < 5700 {
+        objects.push_str(r#"{"a":1},"#);
+    }
+    objects.push_str("{}]");
+    println!("{SAYS}{} {}", listener.local_addr().unwrap(), signer.token("a", &objects));
+    tokio::spawn(oxa_data::listener::serve(listener, service.clone(), std::future::pending()));
+    let asked = move || {
+        for _ in std::io::stdin().lines() {
+            println!("{SAYS}{}", service.bytes_free());
+        }
+    };
+    tokio::task::spawn_blocking(asked).await.unwrap();
 }
 
 fn open_files_limit() -> usize {
@@ -270,7 +360,7 @@ fn tally(statuses: &[u16]) -> String {
 /// The service under attack and what the phases found.
 struct Range {
     addr: SocketAddr,
-    service: Arc<Service<Straight>>,
+    target: Target,
     attackers: usize,
     /// What was not as it should be, of every phase.
     found: Vec<String>,
@@ -286,10 +376,10 @@ impl Range {
 
     async fn whole_again(&mut self, what: &str) {
         let until = Instant::now() + Duration::from_secs(5);
-        while self.service.bytes_free() < BYTES && Instant::now() < until {
+        while self.target.bytes_free() < BYTES && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let free = self.service.bytes_free();
+        let free = self.target.bytes_free();
         self.expect(free == BYTES, format!("{what}: {free} of {BYTES} bytes are free afterwards"));
     }
 
@@ -300,7 +390,8 @@ impl Range {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        new_peak();
+        self.target.new_peak();
+        let ticks = self.target.ticks();
         let stop = Arc::new(AtomicBool::new(false));
         let b = b_too.then(|| keep_asking_b(self.addr, stop.clone()));
         let mut clients = tokio::task::JoinSet::new();
@@ -319,9 +410,11 @@ impl Range {
             Some(b) => Some(b.await.unwrap()),
             None => None,
         };
-        let peak = status_mib("VmHWM:");
+        let peak = self.target.mib("VmHWM:");
+        let ticks = self.target.ticks() - ticks;
         self.whole_again(what).await;
-        eprintln!("{what}: VmHWM {peak} MiB, VmRSS {} MiB afterwards", status_mib("VmRSS:"));
+        let rss = self.target.mib("VmRSS:");
+        eprintln!("{what}: VmHWM {peak} MiB, VmRSS {rss} MiB afterwards, {} ms of the processor", ticks * 10);
         self.expect(peak < limit, format!("{what}: a peak of {peak} MiB"));
         if let Some(asked) = asked {
             let slowest = asked.iter().map(|a| a.1).max().unwrap_or_default();
@@ -349,9 +442,12 @@ const SETUP: &str = "CREATE TABLE notes (id int8 PRIMARY KEY, body text); INSERT
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thousand_connections_do_not_take_the_memory() {
+    if let Ok(pg) = std::env::var(ATTACKED) {
+        return attacked(&pg).await;
+    }
     let Some(pg) = common::pg() else { return };
-    // Each attacker is two open files here (its end and the server's).
-    let attackers = ATTACKERS.min(open_files_limit().saturating_sub(200) / 2);
+    // An attacker is an open file on each side.
+    let attackers = ATTACKERS.min(open_files_limit().saturating_sub(200));
     eprintln!("attackers: {attackers} (open files limit {})", open_files_limit());
 
     let mut admin = common::admin(&pg).await;
@@ -366,18 +462,15 @@ async fn a_thousand_connections_do_not_take_the_memory() {
         common::run_sql(&mut admin, &open).await;
     }
 
-    let signer = Signer::new();
-    let service = common::service(&pg, "atk", &["a", "b"], POOL, &signer);
-    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(oxa_data::listener::serve(listener, service.clone(), std::future::pending()));
+    let target = Target::start(&pg);
+    let addr = target.addr;
     // Both projects loaded before the attacks: B's first answer is not a cold one.
     assert_eq!(ask_b(addr).await.0, 200);
     let (status, _) = reads_nothing(addr, "a", Duration::ZERO).await;
     assert_eq!(status, 200, "a large page answers");
-    let mut range = Range { addr, service, attackers, found: Vec::new() };
+    let mut range = Range { addr, target, attackers, found: Vec::new() };
     range.whole_again("before").await;
-    eprintln!("before: VmRSS {} MiB, VmHWM {} MiB", status_mib("VmRSS:"), status_mib("VmHWM:"));
+    eprintln!("before: VmRSS {} MiB, VmHWM {} MiB", range.target.mib("VmRSS:"), range.target.mib("VmHWM:"));
 
     // A client that sends its whole body gets its answer, however early it was refused.
     let mut prompt = tokio::task::JoinSet::new();
@@ -481,12 +574,7 @@ async fn a_thousand_connections_do_not_take_the_memory() {
     eprintln!("errors of 15 MB: answers {}", tally(&statuses));
 
     // Signed-in users with the largest tokens, full of small objects, all waiting for a connection.
-    let mut objects = String::from("[");
-    while objects.len() < 5700 {
-        objects.push_str(r#"{"a":1},"#);
-    }
-    objects.push_str("{}]");
-    let token = signer.token("a", &objects);
+    let token = range.target.token.clone();
     assert!(token.len() <= oxa_data::jws::MAX_JWT_LEN, "{}", token.len());
     let token: &'static str = Box::leak(token.into_boxed_str());
     let user = |_| {
@@ -498,6 +586,7 @@ async fn a_thousand_connections_do_not_take_the_memory() {
     range.expect(statuses.contains(&200), format!("the largest tokens: none is answered: {}", tally(&statuses)));
 
     assert!(range.found.is_empty(), "{:#?}", range.found);
+    drop(range);
     common::run_sql(&mut admin, "DROP SCHEMA atk CASCADE").await;
     admin.close().await.unwrap();
 }
