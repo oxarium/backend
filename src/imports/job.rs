@@ -423,6 +423,7 @@ async fn restore_into(
     restore::begin(&mut dst).await?;
     let mut restorer = Restorer::new(src, &mut dst, restore::describe(order.cat, &installed, order.api));
     restorer.run(order.cat).await?;
+    restorer.unmet(order.cat).await?;
     if order.api.enabled {
         restorer.rules(order.cat, order.api).await?;
     }

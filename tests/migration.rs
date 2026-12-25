@@ -676,6 +676,7 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert!(policy["using"].as_str().unwrap().contains("auth.uid()"), "{policy}");
     let role = entry(&db["roles"], "source", "authenticated");
     assert_eq!((&role["grants"], &role["mapped_to"]), (&json!(1), &json!("app")));
+    assert_eq!(db["unmet"], json!([]));
     let skipped = db["skipped"].to_string();
     assert!(skipped.contains("profiles_id_fkey") && skipped.contains("auth"), "{skipped}");
     assert!(skipped.contains("language internal"), "{skipped}");
@@ -1815,6 +1816,10 @@ async fn the_rules_for_visitors_come_along_as_the_preview_showed_them() {
     assert_eq!(rls["policy_counts"], counts, "{rls:#}");
     assert_eq!(entry(&db["roles"], "source", "anon")["mapped_to"], "anon");
     assert_eq!(db["failed"], json!([]));
+    let trigger = json!({ "kind": "auth_trigger", "name": "on_auth_user_created", "calls": "public.handle_new_user()",
+                          "names": ["auth.users"] });
+    let function = json!({ "kind": "function", "name": "public.my_address()", "names": ["auth.users"] });
+    assert_eq!(db["unmet"], json!([trigger, function]));
     let first = &imp["report"]["verification"]["checks"][0];
     let said = "1 table and 2 functions that visitors reached at the source are closed here; 2 of 2 policies";
     assert_eq!((&first["name"], &first["detail"]), (&json!("rls"), &json!(said)));
