@@ -28,7 +28,7 @@ const DATABASE_PREFIX: &str = "db-";
 const SOURCE_MARK: &str = ".from-";
 
 /// Who a key id belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Principal {
     /// The control plane: the whole bucket.
     Control,

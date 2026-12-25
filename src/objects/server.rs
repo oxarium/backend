@@ -4,8 +4,9 @@
 //! a small pool of threads of its own ([`FILE_THREADS`]), never on the one that serves the
 //! connections. A thread does a piece of work, at most [`PIECE`] bytes of a transfer: a client that
 //! is slow, or stops, holds a connection and two pieces, and no thread. At most [`CONNECTIONS`]
-//! connections; a body that stops coming, or an answer nobody takes, for [`STALLED`] ends its
-//! connection.
+//! connections, [`PEER_CONNECTIONS`] of them from one address, and [`KEY_REQUESTS`] requests of one
+//! key id at a time: a database that was taken over does not stop the others' archiving. A body
+//! that stops coming, or an answer nobody takes, for [`STALLED`] ends its connection.
 //!
 //! Started by its socket (systemd), it exits after [`IDLE_EXIT`] without a connection, and the
 //! socket starts it again. A connection is accepted only to be served: one that comes as the
@@ -22,9 +23,11 @@
 //! in [`SWEEP_EVERY`], whatever the number of starts. Without a count from the process before (the
 //! first start, a crash) WAL segments go at once and the rest waits for the count.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::hash::Hash;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -62,6 +65,11 @@ pub const FILE_THREADS: usize = 4;
 /// The bytes of a transfer a thread reads or writes at a time.
 pub const PIECE: usize = 256 * 1024;
 pub const CONNECTIONS: usize = 64;
+/// One more from the same address is closed.
+pub const PEER_CONNECTIONS: usize = 24;
+/// One more of the same key id is answered `503 SlowDown`, which the AWS SDKs wait on and repeat.
+/// WAL-G has at most 12 (4 parts of a backup, 4 of a segment, 4 reads).
+pub const KEY_REQUESTS: usize = 16;
 /// How long a client may leave its body, or our answer, standing.
 pub const STALLED: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT: Duration = Duration::from_secs(60);
@@ -211,7 +219,52 @@ impl Drop for Coming {
     }
 }
 
+/// The places each `K` holds of something, at most `most`.
+struct Places<K> {
+    most: usize,
+    held: Mutex<HashMap<K, usize>>,
+}
+
+impl<K: Copy + Eq + Hash> Places<K> {
+    fn new(most: usize) -> Arc<Self> {
+        Arc::new(Self { most, held: Mutex::default() })
+    }
+
+    /// A place for `key`, unless it holds the most already.
+    fn take(self: &Arc<Self>, key: K) -> Option<Place<K>> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = held.entry(key).or_insert(0);
+        if *count >= self.most {
+            return None;
+        }
+        *count += 1;
+        Some(Place { places: self.clone(), key })
+    }
+}
+
+/// Given back when dropped.
+struct Place<K: Copy + Eq + Hash> {
+    places: Arc<Places<K>>,
+    key: K,
+}
+
+impl<K: Copy + Eq + Hash> Drop for Place<K> {
+    fn drop(&mut self) {
+        let mut held = self.places.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
 struct Shared {
+    /// Requests in flight, by key id.
+    requests: Arc<Places<Principal>>,
+    /// Connections, by address.
+    peers: Arc<Places<IpAddr>>,
     store: Store,
     room: Room,
     bucket: String,
@@ -231,6 +284,8 @@ impl Shared {
             .map_err(|e| format!("cannot open {}: {e}", settings.data.display()))?;
         let swept = store.resume();
         Ok(Self {
+            requests: Places::new(KEY_REQUESTS),
+            peers: Places::new(PEER_CONNECTIONS),
             store,
             count_after: settings.tuning.count_after,
             counted: watch::Sender::new(swept.is_some()),
@@ -361,9 +416,12 @@ async fn serve(
             }
         };
         match accepted {
-            Ok((stream, _peer)) => {
-                open.spawn(connection(shared.clone(), stream, stopping.subscribe()));
-            }
+            Ok((stream, peer)) => match shared.peers.take(peer.ip().to_canonical()) {
+                Some(place) => {
+                    open.spawn(connection(shared.clone(), stream, place, stopping.subscribe()));
+                }
+                None => tracing::debug!(peer = %peer.ip(), "too many connections from one address: closed"),
+            },
             Err(e) => {
                 tracing::warn!(error = %e, "accept failed");
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -415,7 +473,7 @@ async fn accept_now(listeners: &[TcpListener]) -> Option<Accepted> {
 }
 
 /// Serves one connection, until its client ends it or, when stopping, its request is answered.
-async fn connection(shared: Arc<Shared>, stream: TcpStream, mut stopping: watch::Receiver<()>) {
+async fn connection(shared: Arc<Shared>, stream: TcpStream, _place: Place<IpAddr>, mut stopping: watch::Receiver<()>) {
     let _ = stream.set_nodelay(true);
     let io = TokioIo::new(Taken::new(stream, shared.stalled));
     let asked = Arc::new(Notify::new());
@@ -520,6 +578,8 @@ pub enum Out {
 
 /// An object on its way out: the next piece is read while the one before is sent.
 pub struct Reading {
+    /// The request is in flight until its answer is out.
+    _place: Place<Principal>,
     /// For the log, when a read stops.
     key: String,
     here: Option<Bytes>,
@@ -530,10 +590,10 @@ pub struct Reading {
 
 impl Reading {
     /// The object `reader` reads, whose first piece was read already.
-    fn new(key: String, reader: Reader, first: Bytes) -> Self {
+    fn new(place: Place<Principal>, key: String, reader: Reader, first: Bytes) -> Self {
         let left = reader.meta().len;
         let coming = read_on(reader, left - first.len() as u64);
-        Self { key, here: Some(first), coming, left }
+        Self { _place: place, key, here: Some(first), coming, left }
     }
 
     fn poll_piece(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, S3Error>>> {
@@ -682,6 +742,10 @@ async fn answer_request(
 ) -> Result<Response<Out>, S3Error> {
     let Verified { principal, payload, chunks } =
         sigv4::verify(&shared.root, &parts.method, &parts.uri, &parts.headers, store::now() + shared.clock_skew)?;
+    let place = shared
+        .requests
+        .take(principal)
+        .ok_or_else(|| S3Error::new(Code::SlowDown, "too many requests of this key id at once"))?;
     let parsed = request::parse(&parts.method, &parts.uri, &parts.headers)?;
     if parsed.bucket != shared.bucket {
         return Err(S3Error::new(Code::NoSuchBucket, "there is no such bucket"));
@@ -697,7 +761,7 @@ async fn answer_request(
             let meta = on_file_thread(move || s.store.head(&bucket, &key)).await?;
             Ok(respond(StatusCode::OK, object_headers(&meta), Out::Empty, id))
         }
-        Operation::GetObject { key } => get(s, bucket, key, id).await,
+        Operation::GetObject { key } => get(s, place, bucket, key, id).await,
         Operation::DeleteObject { key } => {
             on_file_thread(move || s.store.delete(&bucket, &key)).await?;
             Ok(respond(StatusCode::NO_CONTENT, Vec::new(), Out::Empty, id))
@@ -801,7 +865,13 @@ fn object_headers(meta: &store::Meta) -> Vec<(HeaderName, HeaderValue)> {
     .collect()
 }
 
-async fn get(s: Arc<Shared>, bucket: String, key: String, id: &str) -> Result<Response<Out>, S3Error> {
+async fn get(
+    s: Arc<Shared>,
+    place: Place<Principal>,
+    bucket: String,
+    key: String,
+    id: &str,
+) -> Result<Response<Out>, S3Error> {
     let name = key.clone();
     // The first piece with the header: an object that small is whole, and checked, before the answer.
     let (reader, first) = on_file_thread(move || {
@@ -812,7 +882,7 @@ async fn get(s: Arc<Shared>, bucket: String, key: String, id: &str) -> Result<Re
     })
     .await?;
     let headers = object_headers(reader.meta());
-    let body = if first.is_empty() { Out::Empty } else { Out::Object(Reading::new(name, reader, first)) };
+    let body = if first.is_empty() { Out::Empty } else { Out::Object(Reading::new(place, name, reader, first)) };
     Ok(respond(StatusCode::OK, headers, body, id))
 }
 
@@ -1596,6 +1666,52 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(1), "a segment took {:?}", began.elapsed());
         assert_eq!(database.ask("PUT", &format!("{prefix}/basebackups_005/part"), b"part").status, 200);
         assert!(began.elapsed() >= Duration::from_secs(2), "a backup waits for the count");
+    }
+
+    /// A connection from another address of this machine.
+    fn connect_from(ip: &str, addr: SocketAddr) -> TcpStream {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stream = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(format!("{ip}:0").parse().unwrap()).unwrap();
+            socket.connect(addr).await.unwrap().into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+    }
+
+    // One database with all its requests in flight, or one address with all its connections, leaves
+    // the others theirs.
+    #[test]
+    fn one_key_id_and_one_address_have_their_share() {
+        const OTHER: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e90";
+        let server = start(0);
+        let greedy = As::new(server.addr, &format!("db-{}", golden::DB));
+        let other = As::new(server.addr, &format!("db-{OTHER}"));
+        let key = |n: usize| format!("databases/{}/basebackups_005/part_{n}", golden::DB);
+        let segment = format!("databases/{OTHER}/wal_005/000000010000000000000003.lz4");
+        let mut writes: Vec<TcpStream> = (0..KEY_REQUESTS).map(|n| greedy.begin_put(&key(n), 10)).collect();
+        let refused = greedy.ask("GET", &key(0), &[]);
+        assert_eq!(refused.status, 503);
+        assert!(String::from_utf8_lossy(&refused.body).contains("<Code>SlowDown</Code>"));
+        assert_eq!(other.ask("PUT", &segment, b"wal").status, 200);
+        // One ends: there is a place again, also after an answer with a body.
+        let mut write = writes.pop().unwrap();
+        write.write_all(&[0; 10]).unwrap();
+        assert_eq!(answer(&mut write, "PUT").status, 200);
+        for _ in 0..3 {
+            assert_eq!(greedy.ask("GET", &key(KEY_REQUESTS - 1), &[]).status, 200);
+        }
+        drop(writes);
+        // Connections that ask nothing, all that one address may hold: one more is closed.
+        let mut held: Vec<TcpStream> = (0..PEER_CONNECTIONS).map(|_| connect_from("127.0.0.2", server.addr)).collect();
+        assert_eq!(read_to_the_end(&mut connect_from("127.0.0.2", server.addr)), 0);
+        assert_eq!(other.ask("HEAD", &segment, &[]).status, 200, "another address");
+        let url = other.url("HEAD", &segment);
+        let head = format!("HEAD {} HTTP/1.1\r\nHost: {}\r\n\r\n", &url[url::Position::BeforePath..], server.addr);
+        held[0].write_all(head.as_bytes()).unwrap();
+        assert_eq!(answer(&mut held[0], "HEAD").status, 200, "those it holds are served");
     }
 
     #[test]
