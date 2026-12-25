@@ -1668,6 +1668,153 @@ mod tests {
         assert!(began.elapsed() >= Duration::from_secs(2), "a backup waits for the count");
     }
 
+    /// Tests that fill a disk: `TEST_SMALL_DISK` is the mount point of an ext4 of 8 GiB with
+    /// nothing else on it, which CI makes (ci.yml "The storage on a full disk").
+    mod disk {
+        use super::*;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        fn folder() -> Arc<Scratch> {
+            let mount = std::env::var("TEST_SMALL_DISK").expect("TEST_SMALL_DISK: an ext4 of 8 GiB");
+            let path = PathBuf::from(mount).join(request_id());
+            std::fs::create_dir(&path).unwrap();
+            Arc::new(Scratch(path))
+        }
+
+        fn free(path: &std::path::Path) -> u64 {
+            let st = rustix::fs::statvfs(path).unwrap();
+            st.f_bavail * st.f_frsize
+        }
+
+        /// Makes `file` as large as it takes to leave `left` bytes free (never written, so at once).
+        fn fill(file: &std::path::Path, left: u64) {
+            let _ = std::fs::remove_file(file);
+            let ballast = std::fs::File::create(file).unwrap();
+            for _ in 0..8 {
+                let more = free(file).saturating_sub(left);
+                if more == 0 {
+                    break;
+                }
+                let size = ballast.metadata().unwrap().len();
+                let _ = rustix::fs::fallocate(&ballast, rustix::fs::FallocateFlags::empty(), size, more);
+            }
+            assert!(free(file).abs_diff(left) < 64 * 1024, "{} free, not {left}", free(file));
+        }
+
+        fn refused(answer: Answer) {
+            let text = String::from_utf8_lossy(&answer.body).into_owned();
+            assert_eq!(answer.status, 507, "{text}");
+            assert!(text.contains("<Code>InsufficientStorage</Code>"), "{text}");
+        }
+
+        // The disk fills while an object is written: the client hears it, the object that was there
+        // stays, nothing is left behind, and everything but writing goes on.
+        #[test]
+        #[ignore = "needs TEST_SMALL_DISK"]
+        fn a_disk_that_fills_refuses_and_recovers() {
+            use rusty_s3::S3Action;
+            let data = folder();
+            let ballast = data.0.join("ballast");
+            let server = Server::on(data.clone(), tuning());
+            let control = As::new(server.addr, CONTROL_ID);
+            let before = vec![1u8; MIB as usize];
+            assert_eq!(control.ask("PUT", "platform/a", &before).status, 200);
+            assert_eq!(control.ask("PUT", "platform/b", &before).status, 200);
+            // A multipart upload with its part there, still to be completed.
+            let (who, valid) = (Some(&control.credentials), Duration::from_secs(300));
+            let host = [("Host".to_owned(), server.addr.to_string())];
+            let ask = |method: &str, url: url::Url, body: &[u8]| {
+                let mut headers = host.to_vec();
+                headers.push(("Content-Length".to_owned(), body.len().to_string()));
+                send(server.addr, method, &url[url::Position::BeforePath..], &headers, body)
+            };
+            let created = ask("POST", control.bucket.create_multipart_upload(who, "platform/big").sign(valid), &[]);
+            let text = String::from_utf8(created.body).unwrap();
+            let id = text.split("<UploadId>").nth(1).unwrap().split('<').next().unwrap().to_owned();
+            let part = vec![2u8; 6 * MIB as usize];
+            let sent = ask("PUT", control.bucket.upload_part(who, "platform/big", 1, &id).sign(valid), &part);
+            let etag = sent.header("etag").unwrap().to_owned();
+            let complete = || {
+                let action =
+                    control.bucket.complete_multipart_upload(who, "platform/big", &id, [etag.as_str()].into_iter());
+                let url = action.sign(valid);
+                ask("POST", url, action.body().as_bytes())
+            };
+
+            fill(&ballast, 6 * MIB);
+            refused(control.ask("PUT", "platform/a", &vec![3u8; 16 * MIB as usize]));
+            let nothing_left = || {
+                let since = Instant::now();
+                while std::fs::read_dir(data.0.join("tmp")).unwrap().count() > 0 {
+                    assert!(since.elapsed() < Duration::from_secs(2), "a write given up is still there");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            nothing_left();
+            assert!(control.ask("GET", "platform/a", &[]).body == before, "what was there is what is there");
+
+            fill(&ballast, 0);
+            refused(control.ask("PUT", "platform/c", b"one byte would do"));
+            refused(complete());
+            nothing_left();
+            assert_eq!(control.ask("HEAD", "platform/a", &[]).status, 200);
+            let mut list = control.bucket.list_objects_v2(who);
+            list.with_prefix("platform/");
+            let listed = ask("GET", list.sign(valid), &[]);
+            assert!(String::from_utf8_lossy(&listed.body).contains("<KeyCount>2</KeyCount>"));
+            assert_eq!(control.ask("DELETE", "platform/b", &[]).status, 204, "a delete makes room");
+            assert_eq!(control.ask("PUT", "platform/c", b"one byte would do").status, 200);
+            assert_eq!(complete().status, 200, "the upload was still open");
+            assert!(control.ask("GET", "platform/big", &[]).body == part);
+        }
+
+        // The lines of a real disk, from its size: a backup leaves twice the reserve, a segment the
+        // reserve, and the storage takes its share.
+        #[test]
+        #[ignore = "needs TEST_SMALL_DISK"]
+        fn the_lines_of_a_real_disk() {
+            let data = folder();
+            let ballast = data.0.join("ballast");
+            let real = || Tuning { limits: None, ..tuning() };
+            let mut server = Server::on(data.clone(), real());
+            let database = As::new(server.addr, &format!("db-{}", golden::DB));
+            let backup = |n: u8| format!("databases/{}/basebackups_005/part_{n}", golden::DB);
+            let segment = |n: u8| format!("databases/{}/wal_005/{n:024X}.lz4", golden::DB);
+            let body = vec![1u8; 8 * MIB as usize];
+            fill(&ballast, 2 * GIB + 12 * MIB);
+            assert_eq!(database.ask("PUT", &backup(1), &body).status, 200);
+            refused(database.ask("PUT", &backup(2), &body));
+            assert_eq!(database.ask("PUT", &segment(1), &body).status, 200);
+            refused(database.ask("PUT", &backup(2), b"x"));
+            fill(&ballast, GIB + 12 * MIB);
+            assert_eq!(database.ask("PUT", &segment(2), &body).status, 200);
+            refused(database.ask("PUT", &segment(3), &body));
+            std::fs::remove_file(&ballast).unwrap();
+            assert_eq!(database.ask("PUT", &backup(2), &body).status, 200);
+
+            // An object as large as what is left of the share, found by the count of a start.
+            server.end();
+            let _ = std::fs::remove_file(data.0.join("count"));
+            let st = rustix::fs::statvfs(&data.0).unwrap();
+            let share = st.f_blocks * st.f_frsize / 100 * CAP_PERCENT;
+            let large = data.0.join(format!("objects/oxarium-backups/databases~/{}~/large", golden::DB));
+            let file = std::fs::File::create(&large).unwrap();
+            let size = share - 5 * 8 * MIB;
+            rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, size).unwrap();
+            let server = Server::on(data.clone(), real());
+            let database = As::new(server.addr, &format!("db-{}", golden::DB));
+            // 32 MiB are there in objects: 8 more fill the share but for the headers.
+            refused(database.ask("PUT", &backup(3), &body));
+            assert_eq!(database.ask("PUT", &backup(3), &body[..7 * MIB as usize]).status, 200);
+            refused(database.ask("PUT", &backup(4), &body[..MIB as usize]));
+            assert_eq!(database.ask("PUT", &segment(4), &body).status, 200, "WAL has no share");
+            assert_eq!(database.ask("DELETE", &format!("databases/{}/large", golden::DB), &[]).status, 204);
+            assert_eq!(database.ask("PUT", &backup(4), &body).status, 200);
+        }
+    }
+
     /// A connection from another address of this machine.
     fn connect_from(ip: &str, addr: SocketAddr) -> TcpStream {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

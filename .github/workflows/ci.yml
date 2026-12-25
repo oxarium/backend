@@ -122,6 +122,20 @@ jobs:
       # The cloud journey has its own workflow (journey.yml).
       - name: Tests
         run: cargo test --locked --all-targets --no-fail-fast -- --skip cloud_journey
+      # The storage's tests that fill a disk (objects/server.rs), on an ext4 of their own: 8 GiB,
+      # sparse, since the lines they test start at 1 GiB.
+      - name: The storage on a full disk
+        run: |
+          set -euo pipefail
+          truncate -s 8G "$RUNNER_TEMP/disk.img"
+          mkfs.ext4 -q "$RUNNER_TEMP/disk.img"
+          sudo mkdir /mnt/small
+          sudo mount -o loop "$RUNNER_TEMP/disk.img" /mnt/small
+          sudo chown "$(id -u):$(id -g)" /mnt/small
+          TEST_SMALL_DISK=/mnt/small cargo test --locked --lib objects::server::tests::disk \
+            -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/disk.txt"
+          grep -q "test result: ok. 2 passed" "$RUNNER_TEMP/disk.txt"
+          sudo umount /mnt/small
       - name: What Pebble said
         if: failure()
         run: docker logs --tail 60 pebble

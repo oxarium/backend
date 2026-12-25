@@ -590,16 +590,18 @@ impl Store {
     /// sent `Content-MD5`.
     pub fn writer(&self, algorithm: Option<Algorithm>, md5: bool) -> Result<Writer, S3Error> {
         let name = random_hex(16)?;
-        let mut file = create_file(&self.tmp, &name).map_err(io_error)?;
-        file.write_all(&[0u8; HEADER]).map_err(|e| std_error(&e))?;
         let tmp = self.tmp.try_clone().map_err(|e| std_error(&e))?;
-        Ok(Writer {
+        let mut file = create_file(&self.tmp, &name).map_err(io_error)?;
+        let header = file.write_all(&[0u8; HEADER]).map_err(|e| std_error(&e));
+        // Its file goes with it from here on, also when there is no room for the header.
+        let writer = Writer {
             file: Some(file),
             tmp,
             name,
             hasher: Hasher::new(algorithm, md5),
             sha256_named: algorithm == Some(Algorithm::Sha256),
-        })
+        };
+        header.map(|()| writer)
     }
 
     /// The parent directory of a key, made as needed (each new one synced into its parent).
