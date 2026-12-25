@@ -946,6 +946,8 @@ async fn ways_in_change_only_after_the_second_step() {
     owner.pass(&phone).await;
     let r = owner.call(Method::DELETE, &format!("/factors/{}", tablet.id), None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (plain, mailed) = (Session::new(&site).await, Session::by_mail(&site).await);
+    assert_eq!((plain.level(), mailed.level()), ("aal1 password".into(), "aal1 otp".into()));
     // The other passed the person's own step, and in another app of the same sign-on the one of the account there.
     let mut persons = Session::new(&site).await;
     let claims = claims_of(&persons.access);
@@ -974,8 +976,6 @@ async fn ways_in_change_only_after_the_second_step() {
     .await;
     assert_eq!(persons.refresh().await.status, StatusCode::OK);
     assert_eq!((removed.level(), persons.level()), ("aal2 totp password".into(), "aal2 totp password".into()));
-    let (plain, mailed) = (Session::new(&site).await, Session::by_mail(&site).await);
-    assert_eq!((plain.level(), mailed.level()), ("aal1 password".into(), "aal1 otp".into()));
 
     let open = owner.enroll("open").await;
     let identity = owner.user().await["identities"][0]["identity_id"].as_str().unwrap().to_owned();

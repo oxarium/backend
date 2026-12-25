@@ -117,7 +117,7 @@ impl<'a> Browser<'a> {
 
     /// Types the code of the newest mail into the form for `path`.
     pub async fn type_code(&mut self, path: &str) -> &mut Self {
-        let code = self.site.mail(EMAIL).0;
+        let code = self.site.mailed_code(EMAIL);
         self.send(path, &[("code", &code)]).await
     }
 

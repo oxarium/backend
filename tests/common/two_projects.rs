@@ -197,19 +197,20 @@ impl Site {
     /// The code and the link of the newest mail to `to` that has them: a notice after it (a changed password)
     /// is passed over.
     pub fn mail(&self, to: &str) -> (String, String) {
-        let mail = self
-            .stack
-            .app
-            .state
-            .mailer
-            .captured()
-            .into_iter()
-            .rev()
-            .find(|m| m.to == to && code_of(&m.text).is_some())
-            .expect("a mail with a code");
-        let code = code_of(&mail.text).expect("a code").to_owned();
-        let link = mail.text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
+        let (code, text) = self.coded(to);
+        let link = text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
         (code, link.expect("a link").to_owned())
+    }
+
+    /// The code of the newest mail to `to` that has one.
+    pub fn mailed_code(&self, to: &str) -> String {
+        self.coded(to).0
+    }
+
+    fn coded(&self, to: &str) -> (String, String) {
+        let mails = self.stack.app.state.mailer.captured().into_iter().rev().filter(|mail| mail.to == to);
+        let mut coded = mails.filter_map(|mail| Some((code_of(&mail.text)?.to_owned(), mail.text)));
+        coded.next().expect("a mail with a code")
     }
 }
 
