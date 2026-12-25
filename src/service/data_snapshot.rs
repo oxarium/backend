@@ -131,7 +131,8 @@ struct DatabaseRow {
 
 /// The snapshot of `generation`: the databases whose agent reports the Data API on, of projects
 /// whose host is served (sign-in on, not suspended), production and the previews that are not
-/// suspended; an entry per host label.
+/// suspended; an entry per host: the project's labels under the apps' domain, and under the ones
+/// this server had before ([`crate::names`]), where programs are served as before.
 async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
     let routers: Vec<(Uuid, Option<String>)> = sqlx::query_as(
         "SELECT i.id, n.overlay_address FROM instances i \
@@ -201,12 +202,18 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
         if let Some(own) = row.api_label.as_deref().filter(|own| *own != row.project_ref) {
             labels.push(own);
         }
-        for host_label in labels {
+        let hosts = labels.into_iter().flat_map(|host_label| {
+            let host = format!("{host_label}.{apps_domain}");
+            let mut hosts = crate::names::former_hosts(&state.config, &host);
+            hosts.insert(0, host);
+            hosts
+        });
+        for host in hosts {
             databases.push(json!({
                 "ref": row.db_ref,
                 "project_id": row.project_id,
                 "environment_id": row.environment_id,
-                "host": format!("{host_label}.{apps_domain}"),
+                "host": host,
                 "path": path,
                 "issuer": issuer,
                 "publishable_key": row.project_ref,

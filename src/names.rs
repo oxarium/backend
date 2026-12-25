@@ -117,6 +117,21 @@ impl Names {
     }
 }
 
+/// What `host`, one of the server's names, was called before.
+pub fn former_hosts(config: &Config, host: &str) -> Vec<String> {
+    let Some(now) = Names::of(config) else { return Vec::new() };
+    let mut hosts: Vec<String> = Vec::new();
+    for was in config.former() {
+        if let Some(old) = now.host_among(was, host)
+            && old != host
+            && !hosts.contains(&old)
+        {
+            hosts.push(old);
+        }
+    }
+    hosts
+}
+
 /// Whether `issuer`, from a token of ours, is `now`'s, or was before the names changed.
 pub fn is_issuer(config: &Config, issuer: &str, now: &str) -> bool {
     issuer == now
@@ -195,6 +210,8 @@ async fn carry(config: &Config, db: &Db, now: &Names) -> AppResult<Vec<Former>> 
     )
     .await?;
     repo::compute::bump_http_routes(&mut tx).await?;
+    // The Data API's hosts and issuers.
+    repo::data_api::bump_generation(&mut *tx).await?;
     tx.commit().await?;
     tracing::info!(
         was = was.console,

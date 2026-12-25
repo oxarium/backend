@@ -1240,7 +1240,12 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     sqlx::query("DROP TRIGGER refuse ON platform_installation").execute(&c.app.owner_db).await.unwrap();
 
     // It starts again, with a domain. Every part of the data has the new names at once.
+    let data_generation = "SELECT data_generation FROM fleet_state";
+    let data_was: i64 = sqlx::query_scalar(data_generation).fetch_one(&c.app.owner_db).await.unwrap();
     let config = names::settle(by_domain.clone(), &c.app.db).await;
+    let data_now: i64 = sqlx::query_scalar(data_generation).fetch_one(&c.app.owner_db).await.unwrap();
+    assert!(data_now > data_was, "the Data API hears of the new names");
+    assert_eq!(names::former_hosts(&config, &web_now), [web_was.clone()], "and goes on under the old ones");
     c.start_again(config).await;
     let changes = "SELECT metadata FROM audit_events WHERE action = 'platform.names_changed' ORDER BY id";
     let told: Vec<Value> = sqlx::query_scalar(changes).fetch_all(&c.app.owner_db).await.unwrap();
