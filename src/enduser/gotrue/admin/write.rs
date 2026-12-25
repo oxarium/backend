@@ -443,7 +443,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
         merged(&current.user_metadata, b.user_metadata.as_ref(), &[]).ok_or(bad("user_metadata must be an object"))?;
     let app_metadata = merged(&current.app_metadata, b.app_metadata.as_ref(), &["provider", "providers"])
         .ok_or(bad("app_metadata must be an object"))?;
-    if !token::user_metadata_fits(&user_metadata) {
+    if !token::user_metadata_may_become(&current.user_metadata, &user_metadata) {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
     }
     if app_metadata.to_string().len() > APP_METADATA_MAX_BYTES {

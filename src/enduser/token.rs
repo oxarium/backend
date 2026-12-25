@@ -363,7 +363,8 @@ pub(crate) fn mint(
 pub const TOKEN_MAX_BYTES: usize = 4096;
 
 /// What a user's own `user_metadata` may hold, as compact JSON (auth.md
-/// "`updateUser`"); past it a write is refused (`422 validation_failed`).
+/// "`updateUser`"); past it a write is refused (`422 validation_failed`),
+/// unless the account had more ([`user_metadata_may_become`]).
 /// The token carries it only while the whole token fits
 /// [`TOKEN_MAX_BYTES`] (`mint`), and `{}` otherwise.
 pub const USER_METADATA_MAX_BYTES: usize = 16 * 1024;
@@ -373,6 +374,13 @@ pub const USER_METADATA_MAX_BYTES: usize = 16 * 1024;
 /// sign-in, `updateUser`.
 pub fn user_metadata_fits(metadata: &Value) -> bool {
     metadata.to_string().len() <= USER_METADATA_MAX_BYTES
+}
+
+/// Whether an account's `user_metadata` may go from `old` to `new`. An import
+/// brings more along than [`USER_METADATA_MAX_BYTES`]: that may shrink, and
+/// stands in the way of no change of anything else.
+pub fn user_metadata_may_become(old: &Value, new: &Value) -> bool {
+    user_metadata_fits(new) || new.to_string().len() <= old.to_string().len()
 }
 
 // ------------------------------------------------------------------ client authentication

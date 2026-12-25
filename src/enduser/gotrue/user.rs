@@ -17,6 +17,7 @@ use crate::enduser::limits::Guess;
 use crate::enduser::pages::Lang;
 use crate::enduser::signin::{self, PasswordOutcome, Recheck};
 use crate::enduser::store;
+use crate::enduser::token::user_metadata_may_become;
 use crate::enduser::web::Ctx;
 use crate::enduser::{connect, mail};
 use crate::error::AppError;
@@ -97,7 +98,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     // Every refusal comes before the hash; the hash is made without a
     // connection held, and written with the rest in one transaction.
     if let Some(changes) = &changes
-        && !crate::enduser::token::user_metadata_fits(&merge(look.metadata.clone(), changes.clone()))
+        && !user_metadata_may_become(&look.metadata, &merge(look.metadata.clone(), changes.clone()))
     {
         return Err(too_large());
     }
@@ -130,7 +131,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     for _ in 0..2 {
         let read = changes.as_ref().map(|_| look.metadata.clone());
         let merged = changes.as_ref().map(|c| merge(look.metadata.clone(), c.clone()));
-        if merged.as_ref().is_some_and(|m| !crate::enduser::token::user_metadata_fits(m)) {
+        if merged.as_ref().is_some_and(|m| !user_metadata_may_become(&look.metadata, m)) {
             return Err(too_large());
         }
         let read_text = read.as_ref().map(Value::to_string);

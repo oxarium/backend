@@ -1821,6 +1821,48 @@ async fn update_user_merges_data() {
     site.stack.teardown().await;
 }
 
+/// An import brings more `user_metadata` along than 16 KiB. It may shrink and not grow, for the user and for the
+/// project's key, and is in the way of nothing else.
+#[tokio::test]
+async fn more_metadata_than_allowed_only_shrinks() {
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let bearer = format!("Bearer {}", r.body["access_token"].as_str().unwrap());
+    let key = format!("Bearer {}", site.a_secret);
+    let host = api_host(&site.a);
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let user = |body: Value| site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(body));
+    let path = format!("/auth/v1/admin/users/{}", r.body["user"]["id"].as_str().unwrap());
+    let by_key = [("authorization", key.as_str())];
+    let admin = |body: Value| site.call(&host, Method::PUT, &path, &by_key, Some(body));
+
+    let mut db = site.stack.admin().await;
+    sqlx::query("UPDATE auth.consents SET user_metadata = jsonb_build_object('picture', repeat('x', 100000))")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let grow = json!({ "theme": "dark" });
+    let refused = (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed"));
+    let r = user(json!({ "data": grow.clone() })).await;
+    assert_eq!((r.status, r.body["code"].clone()), refused, "{}", r.text);
+    let r = admin(json!({ "user_metadata": grow.clone() })).await;
+    assert_eq!((r.status, r.body["code"].clone()), refused, "{}", r.text);
+
+    let picture = |r: &Answer| r.body["user_metadata"]["picture"].as_str().map(str::len);
+    let r = admin(json!({ "ban_duration": "24h" })).await;
+    assert!(r.body["banned_until"].is_string() && picture(&r) == Some(100_000), "{}", r.status);
+    let r = admin(json!({ "ban_duration": "none", "user_metadata": { "picture": "x".repeat(20_000) } })).await;
+    assert_eq!((r.status, picture(&r)), (StatusCode::OK, Some(20_000)));
+    let r = user(json!({ "data": { "picture": "x".repeat(18_000), "theme": "dark" } })).await;
+    assert_eq!((r.status, picture(&r)), (StatusCode::OK, Some(18_000)), "still past 16 KiB");
+    let r = user(json!({ "data": { "picture": "x".repeat(18_001) } })).await;
+    assert_eq!((r.status, r.body["code"].clone()), refused, "{}", r.text);
+    let r = user(json!({ "data": { "picture": null } })).await;
+    assert_eq!((r.status, picture(&r), &r.body["user_metadata"]["theme"]), (StatusCode::OK, None, &json!("dark")));
+    site.stack.teardown().await;
+}
+
 /// auth.md "Changing a password": the account's own password; weak and same are refused; it ends the other sessions and
 /// keeps the caller's; with `secure_password_change` it needs a recent sign-in or the right `current_password`.
 #[tokio::test]
