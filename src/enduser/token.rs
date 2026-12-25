@@ -286,7 +286,7 @@ pub(crate) fn mint(
     let iat = OffsetDateTime::now_utc().unix_timestamp();
     let exp = iat + TOKEN_TTL_S;
     let (account, scope) = (&g.profile, g.scope.as_str());
-    let email = account.email().unwrap_or("");
+    let email = account.email();
     let mut access = AccessClaims {
         iss: ctx.issuer(),
         sub: account.id,

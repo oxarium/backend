@@ -160,7 +160,7 @@ pub type Fields<'a> = BTreeMap<&'a str, Field<'a>>;
 #[serde(untagged)]
 pub enum Field<'a> {
     Stored(&'a Stored),
-    Text(Option<&'a str>),
+    Text(&'a str),
     Id(Uuid),
     Flag(bool),
     Names(Vec<&'a str>),
@@ -178,19 +178,19 @@ fn stored_under<'a>(metadata: &'a Metadata, ours: impl IntoIterator<Item = (&'a 
     fields
 }
 
-/// GoTrue's user object.
+/// GoTrue's user object. What an account does not have is `""` (`email`, `phone`) or left out, as there.
 #[derive(Serialize)]
 pub struct User<'a> {
     pub id: Uuid,
     aud: &'static str,
     role: &'static str,
-    pub email: Option<&'a str>,
-    #[serde(with = "rfc3339::option")]
+    email: &'a str,
+    #[serde(with = "rfc3339::option", skip_serializing_if = "Option::is_none")]
     email_confirmed_at: Option<OffsetDateTime>,
     #[serde(with = "rfc3339::option", skip_serializing_if = "Option::is_none")]
     pub invited_at: Option<OffsetDateTime>,
-    pub phone: &'a str,
-    #[serde(with = "rfc3339::option")]
+    phone: &'a str,
+    #[serde(with = "rfc3339::option", skip_serializing_if = "Option::is_none")]
     confirmed_at: Option<OffsetDateTime>,
     /// An address that waits for its confirmation: apps show "waiting for …" from it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,12 +229,13 @@ pub struct UserIdentity<'a> {
     user_id: Uuid,
     identity_data: Fields<'a>,
     pub provider: &'a str,
-    #[serde(with = "rfc3339::option")]
+    #[serde(with = "rfc3339::option", skip_serializing_if = "Option::is_none")]
     last_sign_in_at: Option<OffsetDateTime>,
     #[serde(with = "rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "rfc3339")]
     updated_at: OffsetDateTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
     email: Option<&'a str>,
 }
 
@@ -252,8 +253,9 @@ impl Profile {
         self.status == "active"
     }
 
-    pub fn email(&self) -> Option<&str> {
-        self.email.as_deref()
+    /// The address, `""` without one.
+    pub fn email(&self) -> &str {
+        self.email.as_deref().unwrap_or("")
     }
 
     pub fn confirmed(&self) -> bool {
@@ -320,7 +322,7 @@ impl Profile {
         }
         for (key, value) in [("name", &self.name), ("picture", &self.picture)] {
             if let Some(value) = value {
-                fields.insert(key, Field::Text(Some(value)));
+                fields.insert(key, Field::Text(value));
             }
         }
         fields.extend(stored(&self.user_metadata.0));
@@ -353,7 +355,7 @@ impl Profile {
         if names.is_empty() {
             names.push(EMAIL);
         }
-        let first = Field::Text(names.first().copied());
+        let first = Field::Text(names.first().copied().unwrap_or(EMAIL));
         stored_under(&self.app_metadata.0, [("provider", first), ("providers", Field::Names(names))])
     }
 
@@ -372,15 +374,19 @@ impl Profile {
             last_sign_in_at: Some(self.last_seen_at),
             created_at: self.created_at,
             updated_at: self.updated_at,
-            email: self.email(),
+            email: self.email.as_deref(),
         });
         let provided = self.rows().filter(|row| provider_name(&row.provider) != EMAIL).map(|row| {
-            let at_provider = [("sub", Field::Text(Some(&row.subject))), ("email", Field::Text(row.email.as_deref()))];
+            let mut identity_data = stored_under(&row.data, [("sub", Field::Text(&row.subject))]);
+            match &row.email {
+                Some(email) => identity_data.insert("email", Field::Text(email)),
+                None => identity_data.remove("email"),
+            };
             UserIdentity {
                 identity_id: row.id,
-                id: Field::Text(Some(&row.subject)),
+                id: Field::Text(&row.subject),
                 user_id: self.id,
-                identity_data: stored_under(&row.data, at_provider),
+                identity_data,
                 provider: &row.provider,
                 last_sign_in_at: row.last_sign_in_at.map(|at| at.0),
                 created_at: row.created_at.0,
@@ -475,7 +481,7 @@ mod tests {
             .map(|(provider, minute)| {
                 let seconds = at(*minute).unix_timestamp().to_string();
                 let subject = format!("{provider}-1");
-                let data = json!({ "sub": "old", "full_name": "Ana" });
+                let data = json!({ "sub": "old", "full_name": "Ana", "email": "not proven" });
                 json!([Uuid::from_u128(9), provider, subject, null, data, null, seconds, seconds])
             })
             .collect();
@@ -598,8 +604,8 @@ mod tests {
             user["identities"][1],
             json!({
                 "identity_id": Uuid::from_u128(9), "id": "google-1", "user_id": ana.id, "provider": "google",
-                "identity_data": { "sub": "google-1", "email": null, "full_name": "Ana" }, "email": null,
-                "last_sign_in_at": null, "created_at": "2026-12-13T00:03:00Z", "updated_at": "2026-12-13T00:03:00Z",
+                "identity_data": { "sub": "google-1", "full_name": "Ana" },
+                "created_at": "2026-12-13T00:03:00Z", "updated_at": "2026-12-13T00:03:00Z",
             })
         );
         let guest = Profile {
@@ -612,7 +618,8 @@ mod tests {
         };
         let user = guest.user(None).value().unwrap();
         assert_eq!((&user["identities"], &user["user_metadata"]), (&json!([]), &json!({})));
-        assert_eq!((&user["email"], &user["is_anonymous"]), (&Value::Null, &json!(true)));
+        assert_eq!((&user["email"], &user["phone"], &user["is_anonymous"]), (&json!(""), &json!(""), &json!(true)));
+        assert!(user.get("email_confirmed_at").is_none() && user.get("confirmed_at").is_none(), "{user}");
     }
 
     #[test]

@@ -1279,6 +1279,7 @@ async fn an_anonymous_sign_in_follows_the_projects_setting() {
     let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["user"]["is_anonymous"], true, "{}", r.text);
+    assert_eq!((&r.body["user"]["email"], r.body["user"].get("confirmed_at")), (&json!(""), None), "{}", r.text);
     assert_eq!(r.body["user"]["user_metadata"]["theme"], "dark", "{}", r.text);
     let access = r.body["access_token"].as_str().unwrap().to_owned();
     assert_eq!(claims_of(&access)["is_anonymous"], true);
