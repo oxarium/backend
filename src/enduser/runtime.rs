@@ -417,6 +417,8 @@ pub struct Unread {
     ip: std::net::IpAddr,
     workspace_id: Uuid,
     project_id: Option<Uuid>,
+    /// Bytes of its head, which stays with it until its answer.
+    head: usize,
 }
 
 impl Unread {
@@ -435,8 +437,8 @@ impl Unread {
         limit: usize,
         deadline: std::time::Duration,
     ) -> Result<(axum::body::Bytes, Landed), Response> {
-        let (bytes, held) =
-            state.enduser.bodies.read(body, limit, self.ip, deadline).await.map_err(IntoResponse::into_response)?;
+        let read = state.enduser.bodies.read_beside(self.head, body, limit, self.ip, deadline).await;
+        let (bytes, held) = read.map_err(IntoResponse::into_response)?;
         let flight = fly(state, self.workspace_id, self.project_id)?;
         Ok((bytes, Landed { _flight: flight, _held: held }))
     }
@@ -467,7 +469,9 @@ async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next)
         },
     };
     let ip = crate::enduser::limits::address_key(crate::http::extract::client_ip(&parts, &state));
-    let unread = Unread { ip, workspace_id, project_id };
+    let path = parts.uri.path_and_query().map_or(0, |p| p.as_str().len());
+    let head = path + parts.headers.iter().map(|(name, value)| name.as_str().len() + value.len()).sum::<usize>();
+    let unread = Unread { ip, workspace_id, project_id, head };
     if parts.extensions.get::<axum::extract::MatchedPath>().is_some_and(|m| reads_later(m.as_str())) {
         parts.extensions.insert(unread);
         let rest = next.run(Request::from_parts(parts, body));

@@ -205,6 +205,19 @@ impl Bodies {
         ip: IpAddr,
         deadline: Duration,
     ) -> Result<(Bytes, Option<Held>), Refused> {
+        self.read_beside(0, body, limit, ip, deadline).await
+    }
+
+    /// The same where the request's head is kept until its answer: its `head`
+    /// bytes count as the body's do.
+    pub async fn read_beside(
+        &self,
+        head: usize,
+        body: Body,
+        limit: usize,
+        ip: IpAddr,
+        deadline: Duration,
+    ) -> Result<(Bytes, Option<Held>), Refused> {
         let large = limit > SMALL_MAX;
         let mut stream = body.into_data_stream();
         // What came with the head: a small whole body ends here, uncounted.
@@ -234,11 +247,11 @@ impl Bodies {
                             1 => ready.pop().unwrap_or_default(),
                             _ => Bytes::from(ready.concat()),
                         };
-                        if whole.len() <= UNCOUNTED_MAX {
+                        if head + whole.len() <= UNCOUNTED_MAX {
                             return Ok((whole, None));
                         }
                         let mut held = self.hold(ip, large, false)?;
-                        held.add(whole.len())?;
+                        held.add(head + whole.len())?;
                         return Ok((whole, Some(held)));
                     }
                     Poll::Ready(Some(Err(_))) => return Err(Refused::Broken),
@@ -247,7 +260,7 @@ impl Bodies {
             }
         }
         let mut held = self.hold(ip, large, true)?;
-        held.add(ready.iter().map(Bytes::len).sum())?;
+        held.add(head + ready.iter().map(Bytes::len).sum::<usize>())?;
         let rest = async {
             let mut whole = ready.concat();
             while let Some(chunk) = stream.next().await {
@@ -405,6 +418,26 @@ pub(crate) mod tests {
         assert!(large.len() * 3 * 1024 * 1024 <= BYTES_MAX / 2, "large bodies take at most half");
         let mut small = bodies.hold(ip(70), false, true).ok();
         assert_eq!(small.as_mut().map(|p| p.add(SMALL_MAX)), Some(Ok(())), "and leave the rest to the others");
+    }
+
+    #[tokio::test]
+    async fn a_large_head_counts_with_its_body() {
+        let bodies = Bodies::default();
+        let head = 30 * 1024;
+        let whole = bodies.read_beside(head, Body::from("whole"), 64, ip(50), DEADLINE).await;
+        assert_eq!((whole.is_ok(), bodies.arriving()), (true, (0, head + 5)));
+        drop(whole);
+        let slow = Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let reading = {
+            let bodies = bodies.clone();
+            tokio::spawn(async move { bodies.read_beside(head, slow, 64, ip(50), Duration::from_millis(200)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bodies.arriving(), (1, head));
+        assert!(matches!(reading.await, Ok(Err(Refused::Timeout))));
+        let small = bodies.read_beside(1_024, Body::from("whole"), 64, ip(50), DEADLINE).await;
+        assert!(matches!(small, Ok((_, None))));
+        assert_eq!(bodies.arriving(), (0, 0));
     }
 
     #[tokio::test]

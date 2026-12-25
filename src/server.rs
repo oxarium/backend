@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -78,6 +78,22 @@ impl AsyncWrite for Evenly {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(self.0.get_mut()).poll_shutdown(cx)
+    }
+}
+
+/// From this length on, the values of a request's head get bytes of their own ([`own_values`]).
+const LONG_HEAD: usize = 4 * 1024;
+
+/// hyper gives a head's values as slices of the buffer it read the head into, so whoever keeps one of them keeps the
+/// whole head: the `Origin` that a CORS answer repeats did, for as long as the request's body took to arrive.
+fn own_values(headers: &mut HeaderMap) {
+    if headers.values().map(HeaderValue::len).sum::<usize>() < LONG_HEAD {
+        return;
+    }
+    for value in headers.values_mut() {
+        if let Ok(own) = HeaderValue::from_bytes(value.as_bytes()) {
+            *value = own;
+        }
     }
 }
 
@@ -168,6 +184,7 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                 let service = tower::service_fn(move |mut req: http::Request<Incoming>| {
                     asks.store(true, Ordering::Relaxed);
                     req.extensions_mut().insert(PeerAddr(peer));
+                    own_values(req.headers_mut());
                     let (answer, leaving) = (app.clone().oneshot(req), leaving.clone());
                     async move {
                         let mut answer = answer.await?;
@@ -249,5 +266,25 @@ pub async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn a_value_that_is_kept_does_not_keep_its_head() {
+        for (length, own) in [(40_000, true), (1_000, false)] {
+            let head = Bytes::from(vec![b'x'; length]);
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, HeaderValue::from_maybe_shared(head.slice(..20)).unwrap());
+            headers.insert(header::COOKIE, HeaderValue::from_maybe_shared(head.slice(20..)).unwrap());
+            own_values(&mut headers);
+            assert_eq!(head.is_unique(), own);
+            assert_eq!((headers[header::ORIGIN].len(), headers[header::COOKIE].len()), (20, length - 20));
+        }
     }
 }

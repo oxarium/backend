@@ -139,19 +139,27 @@ pub async fn delete_link(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The longest of the header lines that a notice of GitHub's is read by: a longer one is not GitHub's.
+const HEADER_MAX: usize = 256;
+
 /// `POST /webhooks/github`: no session, no token; the signature is the
 /// authentication. Anybody can send something here: what can be refused
 /// without its body is, and the bytes of the others are counted for as long
 /// as they are held.
 pub async fn webhook(State(state): State<AppState>, req: Request) -> Result<StatusCode, Response> {
     let (parts, body) = req.into_parts();
-    let text = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let signature = text("x-hub-signature-256");
-    let secret = github::webhook_secret(&state, signature).await.map_err(IntoResponse::into_response)?;
+    let text = |name: &str| {
+        let value = parts.headers.get(name)?.to_str().ok()?;
+        (value.len() <= HEADER_MAX).then(|| value.to_owned())
+    };
+    let [event, delivery, signature] = ["x-github-event", "x-github-delivery", "x-hub-signature-256"].map(text);
+    let secret = github::webhook_secret(&state, signature.as_deref()).await.map_err(IntoResponse::into_response)?;
     let from = address_key(client_ip(&parts, &state));
+    // The rest of the head is not kept while the body arrives.
+    drop(parts);
     let read = state.bodies.read(body, github::WEBHOOK_BODY_MAX, from, bodies::DEADLINE).await;
     let (body, _held) = read.map_err(IntoResponse::into_response)?;
-    github::webhook(&state, &secret, text("x-github-event"), text("x-github-delivery"), signature, &body)
+    github::webhook(&state, &secret, event.as_deref(), delivery.as_deref(), signature.as_deref(), &body)
         .await
         .map_err(IntoResponse::into_response)?;
     Ok(StatusCode::NO_CONTENT)
