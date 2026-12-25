@@ -136,7 +136,7 @@ mod tests {
     use serde_json::json;
 
     use super::{Caller, Presented, Refused, resolve};
-    use crate::snapshot::{Database, Jwk, SecretKey, Served, Settings};
+    use crate::snapshot::{Database, Jwk, SecretKey, Served, Settings, Timeouts};
 
     const ISS: &str = "https://p4k9.apps.example.com/auth/v1";
     const NOW: i64 = 1_800_000_000;
@@ -163,7 +163,12 @@ mod tests {
                 x: BASE64URL_NOPAD.encode(&public[1..33]),
                 y: BASE64URL_NOPAD.encode(&public[33..]),
             }],
-            settings: Settings { schemas: vec!["public".to_owned()], max_rows: 1000, anon_exact_count: true },
+            settings: Settings {
+                schemas: vec!["public".to_owned()],
+                max_rows: 1000,
+                anon_exact_count: true,
+                timeouts_ms: Timeouts::default(),
+            },
             memory_bytes: 1 << 28,
             pool_data: None,
         };
