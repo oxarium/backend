@@ -40,7 +40,7 @@ const SEED: &str = r#"
     CREATE INDEX ON auth.identities (user_id);
     CREATE TYPE auth.factor_status AS ENUM ('unverified', 'verified');
     CREATE TABLE auth.mfa_factors (id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users,
-        status auth.factor_status NOT NULL, secret text);
+        factor_type text NOT NULL, status auth.factor_status NOT NULL, secret text);
     CREATE INDEX ON auth.mfa_factors (user_id);
     CREATE TYPE auth.aal_level AS ENUM ('aal1', 'aal2', 'aal3');
     CREATE TABLE auth.sessions (id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
