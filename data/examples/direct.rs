@@ -130,11 +130,11 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
         let service = service.clone();
         tokio::spawn(async move {
             // As the server serves it: the answer charged until written, 30 s for a client to take it.
-            let tcp = oxa_data::budget::Timed::new(tcp, oxa_data::budget::UNREAD);
+            let tcp = service.stream(tcp);
             let ledger = tcp.ledger();
             let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                ledger.begins(&mut req);
                 let service = service.clone();
-                req.extensions_mut().insert(ledger.clone());
                 async move { service.handle(req).await }
             });
             let _ = http1::Builder::new().serve_connection(TokioIo::new(tcp), svc).await;

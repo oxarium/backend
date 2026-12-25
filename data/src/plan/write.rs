@@ -134,7 +134,7 @@ impl<'q> Writer<'_, 'q> {
     fn written(&self, rel: RelationId, key: &str) -> Result<String, PlanError> {
         let r = self.schema.relation(rel);
         match r.column(key) {
-            Some(c) => Ok(ident(&c.name)),
+            Some(c) => Ok(ident(c.name)),
             None => Err(refuse(
                 400,
                 "PGRST204",
@@ -189,7 +189,7 @@ impl<'q> Writer<'_, 'q> {
                     body.keys.iter().map(|k| self.written(node.rel, k)).collect::<Result<_, _>>()?;
                 if columns.is_empty() {
                     // Nothing to set (`{}`): a statement that touches no row.
-                    let Some(first) = self.schema.relation(node.rel).columns.first().map(|c| ident(&c.name)) else {
+                    let Some(first) = self.schema.relation(node.rel).columns.first().map(|c| ident(c.name)) else {
                         return Err(refused(Refused::Invalid));
                     };
                     vec![format!("UPDATE {table} AS {t} SET {first} = {t}.{first} WHERE false")]
@@ -245,7 +245,7 @@ impl<'q> Writer<'_, 'q> {
         let json = self.row_json(node, &mut row, &mut joins, self.limits.answer_bytes)?;
         // Every column the caller may read, so that the order may name any of them.
         let mut returning: Vec<String> =
-            self.schema.relation(node.rel).columns.iter().map(|c| format!("{t}.{}", ident(&c.name))).collect();
+            self.schema.relation(node.rel).columns.iter().map(|c| format!("{t}.{}", ident(c.name))).collect();
         if merges {
             returning.push(inserted);
         }
@@ -291,8 +291,8 @@ impl Writer<'_, '_> {
         let r = self.schema.relation(rel);
         let target: Vec<String> = match &query.on_conflict {
             Some(names) => names.iter().map(|n| self.written(rel, n)).collect::<Result<_, _>>()?,
-            None => match r.unique.first() {
-                Some(key) => key.iter().map(|c| ident(c)).collect(),
+            None => match r.unique.iter().next() {
+                Some(key) => key.iter().map(ident).collect(),
                 None => {
                     return Err(refuse(
                         400,
