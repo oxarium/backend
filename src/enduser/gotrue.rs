@@ -41,7 +41,7 @@ use crate::enduser::pages::{T, html_to, origin_of};
 use crate::enduser::profile;
 use crate::enduser::session::{self, ForApp, Proof, Refused};
 use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
-use crate::enduser::store::{self, NewGrant, NewSession, PasswordWay, User};
+use crate::enduser::store::{self, NewGrant, NewSession, PasswordWay, User, Way};
 use crate::enduser::token::{self, Caller};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::error::AppError;
@@ -498,7 +498,7 @@ async fn open(
     conn: &mut Conn,
     client: &Client,
     user: &User,
-    amr: &str,
+    way: Way<'_>,
     env: EnvironmentKind,
     redirect_uri: &str,
     code_challenge: &str,
@@ -511,7 +511,7 @@ async fn open(
             id: session_id,
             user_id: user.id,
             token_hash: &token_hash(&new_token()?),
-            amr,
+            way,
             ip: ctx.raw_ip.map(|ip| ip.to_string()),
             user_agent: ctx.user_agent(),
             replaces: None,
@@ -566,7 +566,7 @@ async fn signed_in(
     proof: Proof<'_>,
     env: EnvironmentKind,
 ) -> Result<Value, Error> {
-    let password = proof.amr == "pwd";
+    let password = proof.way.amr == "pwd";
     let open = crate::enduser::takes_new_accounts(client);
     match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE, open }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, &done.granted.user())?),
@@ -700,7 +700,7 @@ async fn link_exchange(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { user: &user, amr: "oauth", limits: None, rehash: None };
+    let proof = Proof { user: &user, way: Way::oauth(&waiting.provider), limits: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
 }
 
@@ -766,7 +766,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
                     _ => {}
                 }
             }
-            let proof = Proof { user: &user, amr: "pwd", limits: Some(keys), rehash };
+            let proof = Proof { user: &user, way: "pwd".into(), limits: Some(keys), rehash };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
             answer
@@ -1348,7 +1348,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
-        let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
+        let proof = Proof { user: &user, way: flow.amr().into(), limits: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
@@ -1368,7 +1368,7 @@ async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str
         .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
         .ok_or(Error::otp_expired())?;
     let user = verified_user(state, &mut conn, ctx, &live, &flow, client).await?;
-    let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
+    let proof = Proof { user: &user, way: flow.amr().into(), limits: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
 
@@ -1445,7 +1445,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
             redirect: &flow.r,
             back_to: &flow.r,
             challenge: flow.ch.as_deref(),
-            amr: flow.amr(),
+            way: flow.amr().into(),
             provider_tokens: None,
         };
         app_end(&state, &ctx, &mut conn, &client, &user, &end, Some(flow.kind())).await
@@ -1474,7 +1474,7 @@ pub(crate) struct AppEnd<'a> {
     /// The app's S256 challenge: a code in the query; else the tokens in
     /// the fragment.
     pub challenge: Option<&'a str>,
-    pub amr: &'static str,
+    pub way: Way<'a>,
     /// The provider's tokens for the app (`app_tokens`): kept sealed with
     /// the code until the exchange, or in the fragment.
     pub provider_tokens: Option<&'a crate::enduser::provider::ProviderTokens>,
@@ -1494,7 +1494,7 @@ pub(crate) async fn app_end(
 ) -> Result<String, Error> {
     let location = match end.challenge {
         Some(challenge) => {
-            let code = open(ctx, conn, client, user, end.amr, env_of(ctx), end.redirect, challenge).await?;
+            let code = open(ctx, conn, client, user, end.way, env_of(ctx), end.redirect, challenge).await?;
             if let Some(tokens) = end.provider_tokens {
                 let code_hash = ctx.bound_hash(&code);
                 let plain = serde_json::to_vec(tokens).map_err(AppError::internal)?;
@@ -1505,7 +1505,7 @@ pub(crate) async fn app_end(
             web::redirect_with(end.back_to, &[("code", &code)])
         }
         None => {
-            let proof = Proof { user, amr: end.amr, limits: None, rehash: None };
+            let proof = Proof { user, way: end.way, limits: None, rehash: None };
             let mut session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
             if let Some(tokens) = end.provider_tokens {
                 with_provider_tokens(&mut session, tokens);

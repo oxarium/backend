@@ -1281,6 +1281,7 @@ async fn an_anonymous_sign_in_follows_the_projects_setting() {
     assert_eq!(r.body["user"]["is_anonymous"], true, "{}", r.text);
     assert_eq!((&r.body["user"]["email"], r.body["user"].get("confirmed_at")), (&json!(""), None), "{}", r.text);
     assert_eq!(r.body["user"]["user_metadata"]["theme"], "dark", "{}", r.text);
+    assert_eq!(r.body["user"]["app_metadata"], json!({}), "a guest came in by no provider: {}", r.text);
     let access = r.body["access_token"].as_str().unwrap().to_owned();
     assert_eq!(claims_of(&access)["is_anonymous"], true);
     let r = site.get_user(&site.a, "", &access).await;
@@ -5139,6 +5140,12 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
           WHERE i.provider = 'github' AND i.subject = '777' AND i.project_id IS NULL AND u.email = '{EMAIL}'"
     );
     assert_eq!(site.stack.scalar(&person).await, 1, "the identity is the person's");
+    // The app learns which login it was from the session, for the identity is not the account's own.
+    let github = json!({ "provider": "github", "providers": ["github"] });
+    assert_eq!(r.body["user"]["app_metadata"], github, "{}", r.text);
+    let claims = claims_of(r.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["app_metadata"], github);
+    assert_eq!(claims["amr"], json!([{ "method": "oauth", "timestamp": claims["amr"][0]["timestamp"] }]));
 }
 
 /// A site whose workspace has GitHub on (the stub, client `gh-client`), and the stub.

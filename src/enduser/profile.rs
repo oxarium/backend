@@ -68,7 +68,7 @@ crate::columns! {
         amr: String = "array_to_string(s.amr, ',')",
         pub auth_time: OffsetDateTime = epoch("s.auth_time"),
         pub aal: String = "s.aal",
-        methods: Json<Vec<Method>> = "s.methods",
+        methods: Json<Vec<Kept>> = "s.methods",
     }
 }
 
@@ -349,7 +349,8 @@ impl Profile {
     /// that of the session, oldest first. The person's others would tell about other projects.
     pub fn app_metadata<'a>(&'a self, way: Option<&'a WayIn>) -> Fields<'a> {
         let own = self.rows().map(|row| (row.created_at.0, row.provider.as_str()));
-        let mut ways: Vec<(OffsetDateTime, &str)> = own.chain(way.map(|way| (way.auth_time, way.provider()))).collect();
+        let opened = way.and_then(|way| Some((way.auth_time, way.provider()?)));
+        let mut ways: Vec<(OffsetDateTime, &str)> = own.chain(opened).collect();
         ways.sort_by_key(|(since, _)| *since);
         let mut names: Vec<Cow<'_, str>> = Vec::with_capacity(ways.len().max(1));
         for name in ways.into_iter().map(|(_, provider)| provider_name(provider)) {
@@ -357,11 +358,19 @@ impl Profile {
                 names.push(name);
             }
         }
-        if names.is_empty() {
+        if names.is_empty() && !self.is_anonymous {
             names.push(Cow::Borrowed(EMAIL));
         }
-        let first = Field::Text(names[0].clone());
-        stored_under(&self.app_metadata.0, [("provider", first), ("providers", Field::Names(names))])
+        let mut fields: Fields = stored(&self.app_metadata.0).collect();
+        if let Some(first) = names.first() {
+            fields.insert("provider", Field::Text(first.clone()));
+            fields.insert("providers", Field::Names(names));
+        } else {
+            // A guest has none, as GoTrue's.
+            fields.remove("provider");
+            fields.remove("providers");
+        }
+        fields
     }
 
     fn rows(&self) -> impl Iterator<Item = &Identity> {
@@ -403,10 +412,18 @@ impl Profile {
     }
 }
 
-/// A method of a session, as GoTrue's `amr` claim names it.
-#[derive(Clone, Deserialize, Serialize)]
-pub struct Method {
-    method: Cow<'static, str>,
+/// What a session keeps of a method besides its name in `amr`: when, and at which provider (our key).
+#[derive(Deserialize)]
+struct Kept {
+    method: String,
+    timestamp: i64,
+    provider: Option<String>,
+}
+
+/// A method of a session, as GoTrue's `amr` claim lists it.
+#[derive(Serialize)]
+pub struct Method<'a> {
+    method: &'a str,
     timestamp: i64,
 }
 
@@ -416,22 +433,37 @@ impl WayIn {
         self.amr.split(',').filter(|method| !method.is_empty())
     }
 
-    /// The methods with their times, as GoTrue's `amr` claim lists them.
-    pub fn methods(&self) -> Cow<'_, [Method]> {
-        if !self.methods.0.is_empty() {
-            return Cow::Borrowed(&self.methods.0);
-        }
+    /// The methods with their times, the newest first, as GoTrue's `amr` claim lists them. One that the session keeps
+    /// no time of has the session's own.
+    pub fn methods(&self) -> Vec<Method<'_>> {
+        let kept = self.methods.0.iter();
+        let mut methods: Vec<_> = kept.map(|kept| Method { method: &kept.method, timestamp: kept.timestamp }).collect();
         let timestamp = self.auth_time.unix_timestamp();
-        let named = |method: &str| match method {
-            "pwd" => Cow::Borrowed("password"),
-            "fed" => Cow::Borrowed("oauth"),
-            other => Cow::Owned(other.to_owned()),
-        };
-        self.amr().map(|method| Method { method: named(method), timestamp }).collect()
+        for method in self.amr() {
+            let method = match method {
+                "pwd" => "password",
+                "fed" => "oauth",
+                other => other,
+            };
+            if methods.iter().all(|listed| listed.method != method) {
+                methods.push(Method { method, timestamp });
+            }
+        }
+        methods.sort_by_key(|method| std::cmp::Reverse(method.timestamp));
+        methods
     }
 
-    fn provider(&self) -> &'static str {
-        if self.amr().any(|method| method == "fed") { "google" } else { EMAIL }
+    /// The provider that opened the session, [`EMAIL`] for an address. None for a guest, and for an app's login that
+    /// was not kept: it is one of the account's own, most likely.
+    fn provider(&self) -> Option<&str> {
+        let came_by = |way: &str| self.amr().any(|method| method == way);
+        match self.methods.0.iter().find_map(|kept| kept.provider.as_deref()) {
+            Some(provider) => Some(provider),
+            // From before sessions kept it, when most were Google's.
+            None if came_by("fed") => Some("google"),
+            None if came_by("oauth") || came_by("anonymous") => None,
+            None => Some(EMAIL),
+        }
     }
 }
 
@@ -589,8 +621,17 @@ mod tests {
             assert_eq!((&app["provider"], &app["role"]), (&app["providers"][0], &json!("editor")));
             app["providers"].clone()
         };
+        let kept = |amr: &str, provider: &str| {
+            let method = json!([{ "method": "oauth", "provider": provider, "timestamp": at(5).unix_timestamp() }]);
+            WayIn { methods: stored_as(&method.to_string()), ..way(amr, 5) }
+        };
         assert_eq!(providers(&[], None), json!(["email"]));
+        assert_eq!(providers(&[], Some(&kept("fed", "microsoft"))), json!(["azure"]));
+        assert_eq!(providers(&[("google", 3)], Some(&kept("oauth", "github"))), json!(["google", "github"]));
+        assert_eq!(providers(&[("github", 3)], Some(&kept("oauth", "github"))), json!(["github"]));
+        // From before the provider was kept.
         assert_eq!(providers(&[], Some(&way("fed", 5))), json!(["google"]));
+        assert_eq!(providers(&[("github", 3)], Some(&way("oauth", 5))), json!(["github"]));
         assert_eq!(providers(&[("google", 3), ("password", 1)], None), json!(["email", "google"]));
         assert_eq!(providers(&[("google", 3)], Some(&way("pwd", 5))), json!(["google", "email"]));
         assert_eq!(
@@ -629,6 +670,7 @@ mod tests {
         let user = guest.user(None).value().unwrap();
         assert_eq!((&user["identities"], &user["user_metadata"]), (&json!([]), &json!({})));
         assert_eq!((&user["email"], &user["phone"], &user["is_anonymous"]), (&json!(""), &json!(""), &json!(true)));
+        assert_eq!((&user["app_metadata"], way("anonymous", 5).provider()), (&json!({}), None));
         assert!(user.get("email_confirmed_at").is_none() && user.get("confirmed_at").is_none(), "{user}");
     }
 
@@ -652,8 +694,12 @@ mod tests {
             json!([{ "method": "otp", "timestamp": time }, { "method": "anonymous", "timestamp": time }])
         );
         assert_eq!(methods(&way("", 5)), json!([]));
-        let kept = json!([{ "method": "totp", "timestamp": time + 9 }, { "method": "password", "timestamp": time }]);
-        assert_eq!(methods(&WayIn { methods: stored_as(&kept.to_string()), ..way("pwd", 5) }), kept);
+        // One that the session keeps has its own time; its provider stays out of the claim.
+        let kept = json!([{ "method": "oauth", "provider": "github", "timestamp": time - 9 }]);
+        assert_eq!(
+            methods(&WayIn { methods: stored_as(&kept.to_string()), ..way("fed,pwd", 5) }),
+            json!([{ "method": "password", "timestamp": time }, { "method": "oauth", "timestamp": time - 9 }])
+        );
         assert!(way("", 5).amr().next().is_none());
     }
 }

@@ -381,9 +381,9 @@ async fn signed_in(
     conn: &mut Conn,
     c: &Context,
     user: &store::User,
-    amr: &str,
+    way: store::Way<'_>,
 ) -> Response {
-    match open_session(state, ctx, conn, c, user, amr, None).await {
+    match open_session(state, ctx, conn, c, user, way, None).await {
         Some(page) => page,
         None => failure_page(ctx, c.lang, crate::error::AppError::internal("sign-in session not opened")),
     }
@@ -399,7 +399,7 @@ async fn open_session(
     conn: &mut Conn,
     c: &Context,
     user: &store::User,
-    amr: &str,
+    way: store::Way<'_>,
     under_limits: Option<(&str, &str)>,
 ) -> Option<Response> {
     let user_id = user.id;
@@ -412,7 +412,7 @@ async fn open_session(
                 id: Uuid::now_v7(),
                 user_id,
                 token_hash: &token_hash(&token),
-                amr,
+                way,
                 ip: ctx.raw_ip.map(|ip| ip.to_string()),
                 user_agent: ctx.user_agent(),
                 replaces: replaced.as_deref(),
@@ -631,7 +631,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
     let keys = Some((failure.user.as_str(), failure.address.as_str()));
-    match open_session(&state, &ctx, &mut conn, &c, &user, "pwd", keys).await {
+    match open_session(&state, &ctx, &mut conn, &c, &user, "pwd".into(), keys).await {
         Some(page) => {
             if let Some(rehash) = rehash
                 && let Err(err) = store::rehash(&mut conn, user.id, &rehash).await
@@ -876,7 +876,7 @@ async fn code_verified(state: &AppState, ctx: &Ctx, pre: &str, row: store::CodeR
             match store::user_by_verified_email(&mut conn, &ctx.macs, &row.email, c.signup_open(ctx), "email", None)
                 .await
             {
-                Ok(Some(user)) if user.active() => signed_in(state, ctx, &mut conn, &c, &user, amr).await,
+                Ok(Some(user)) if user.active() => signed_in(state, ctx, &mut conn, &c, &user, amr.into()).await,
                 Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
                 Err(err) => failure_page(ctx, c.lang, err.into()),
             }
@@ -1080,7 +1080,7 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     if ticket.intent == "reset" {
         crate::enduser::notices::password_changed(&state, &ctx.tenant, c.lang, &user.email);
     }
-    let page = signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await;
+    let page = signed_in(&state, &ctx, &mut conn, &c, &user, "pwd".into()).await;
     drop(conn);
     ended.tell(&state, ctx.tenant.workspace_id).await;
     page

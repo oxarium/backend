@@ -431,11 +431,37 @@ pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &st
 
 // ------------------------------------------------------------------ sessions
 
+/// How somebody came in, as their session keeps it ([`WayIn`] reads it).
+#[derive(Clone, Copy)]
+pub struct Way<'a> {
+    /// `pwd`, `otp`, `recovery`, `admin_link`, `anonymous`, `fed` (a provider at the pages) or `oauth` (one that an
+    /// app asked for).
+    pub amr: &'a str,
+    /// The key of that provider.
+    pub provider: Option<&'a str>,
+}
+
+impl<'a> Way<'a> {
+    pub fn fed(provider: &'a str) -> Self {
+        Self { amr: "fed", provider: Some(provider) }
+    }
+
+    pub fn oauth(provider: &'a str) -> Self {
+        Self { amr: "oauth", provider: Some(provider) }
+    }
+}
+
+impl<'a> From<&'a str> for Way<'a> {
+    fn from(amr: &'a str) -> Self {
+        Self { amr, provider: None }
+    }
+}
+
 pub struct NewSession<'a> {
     pub id: Uuid,
     pub user_id: Uuid,
     pub token_hash: &'a str,
-    pub amr: &'a str,
+    pub way: Way<'a>,
     pub ip: Option<String>,
     pub user_agent: Option<&'a str>,
     /// The session this browser had before (replaced: a new token on every
@@ -458,9 +484,10 @@ pub struct NewSession<'a> {
 /// the session did not open.
 fn session_statements(s: &NewSession<'_>) -> Vec<(&'static str, Vec<Option<String>>)> {
     let (user_key, address_key) = s.under_limits.unzip();
+    let Way { amr, provider } = s.way;
     let mut statements = vec![(
         SESSION_INSERT.as_str(),
-        params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key, s.project_id],
+        params![s.id, s.user_id, s.token_hash, amr, s.ip, s.user_agent, user_key, address_key, s.project_id, provider],
     )];
     if let Some(replaces) = s.replaces {
         statements.push((SESSION_REPLACED.as_str(), params![replaces, s.id]));
@@ -476,9 +503,14 @@ static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let (user_failures, address_failures) = (super::limits::USER_FAILURES, super::limits::ADDRESS_FAILURES);
     format!(
-        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id) \
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id, \
+                                            methods) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), string_to_array($4, ','), $5::text, left($6, 300), \
-                now() + interval '{days} days', $9::uuid \
+                now() + interval '{days} days', $9::uuid, \
+                CASE WHEN $10::text IS NULL THEN '[]'::jsonb \
+                     ELSE jsonb_build_array(jsonb_build_object( \
+                              'method', 'oauth', 'provider', $10::text, \
+                              'timestamp', floor(extract(epoch FROM now()))::bigint)) END \
           WHERE (SELECT count(*) FROM auth_private.attempts \
                   WHERE kind = 'password_user' AND key = decode($7, 'hex') \
                     AND at > now() - interval '{window} minutes') < {user_failures} \

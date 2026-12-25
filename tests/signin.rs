@@ -2814,6 +2814,12 @@ async fn github_signs_in_after_a_code_proves_the_address() {
             .await,
         1
     );
+    // The app learns which provider it was.
+    let back = site.consent(&mut again, &r).await;
+    let tokens = site.exchange(&back.redirect_query()["code"], VERIFIER).await.json();
+    let claims = site.claims(tokens["access_token"].as_str().unwrap()).await;
+    assert_eq!(claims["app_metadata"], json!({ "provider": "github", "providers": ["github"] }));
+    assert_eq!(claims["amr"][0]["method"], "oauth");
 }
 
 /// Apple, end to end against a stub under `AUTH_PROVIDER_ORIGIN`: the client secret is an ES256

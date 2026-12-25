@@ -10,7 +10,6 @@
 //! time. Every failure answers after the same minimum delay, so
 //! `invalid_client` and `invalid_grant` look alike in timing.
 
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -215,7 +214,7 @@ struct AccessClaims<'a> {
     attrs: Option<&'a Metadata>,
     role: &'static str,
     aal: &'a str,
-    amr: Cow<'a, [Method]>,
+    amr: Vec<Method<'a>>,
     session_id: Uuid,
     email: &'a str,
     phone: &'a str,
