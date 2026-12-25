@@ -612,10 +612,42 @@ async fn a_secret_key_from_a_browser_opens_nothing() {
     let (site, app, peer) = (&hosted.site, &hosted.shop, "198.51.100.71:40000");
     let mut browser = Browser::new(site, peer);
     let tokens = browser.tokens(app).await;
-    let refresh = text(&tokens, "refresh_token");
+    let (refresh, asks) = (text(&tokens, "refresh_token"), bearer(text(&tokens, "access_token")));
     let address = app.at("/oauth/token");
     let (its_key, key) = (Some((app.client.as_str(), app.secret.as_str())), bearer(&app.secret));
+    // Whatever is called with it, the workspace's admins hear of it, once a day.
+    let told = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = 'auth.key_in_browser'")
+            .fetch_one(&site.stack.app.db)
+            .await
+            .unwrap()
+    };
+    let headers = [("authorization", key.as_str()), ("origin", "https://shop.example")];
+    let r = get(site, peer, &app.server_api("/v1/me"), &headers).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    for _ in 0..50 {
+        if told().await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(told().await, 1);
     for page in [("origin", "https://shop.example"), ("sec-fetch-site", "cross-site")] {
+        // In a header, next to what would do without it.
+        for address in [app.at("/oauth/userinfo"), app.at("/user"), app.server_api("/v1/me")] {
+            for (apikey, authorization) in [(&app.secret, &asks), (&app.client, &key)] {
+                let headers = [("apikey", apikey.as_str()), ("authorization", authorization.as_str()), page];
+                let r = get(site, peer, &address, &headers).await;
+                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{page:?} at {address}: {}", r.text);
+            }
+        }
+        let public = [("client_id", app.client.as_str()), ("token", refresh), ("refresh_token", refresh)];
+        for path in ["/oauth/token", "/oauth/revoke"] {
+            let mut asked = vec![("grant_type", "refresh_token")];
+            asked.extend(public);
+            let r = post(site, peer, &app.at(path), None, &[("apikey", app.secret.as_str()), page], &asked).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{page:?} at {path}: {}", r.text);
+        }
         let asked = refreshing(refresh);
         let basic = post(site, peer, &address, its_key, &[page], &asked).await;
         let mut asked = asked.to_vec();
@@ -634,6 +666,7 @@ async fn a_secret_key_from_a_browser_opens_nothing() {
     }
     let r = app.token(site, peer, &refreshing(refresh)).await;
     assert_eq!(r.status, StatusCode::OK, "from the app's server: {}", r.text);
+    assert_eq!(told().await, 1);
 
     let back = browser.sign_in(app).await;
     let mut asked = app.redeeming(&back["code"]).to_vec();

@@ -1,18 +1,22 @@
 //! A secret key that came from a browser (auth.md "The project's API
 //! host"): whoever finds it in a page's source holds it, so the call is
-//! refused and the workspace's admins are told.
+//! refused and the workspace's admins are told. One in a header is found
+//! before a route is chosen ([`sent`]), one in HTTP Basic or in a form by
+//! the token endpoint.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use http::HeaderMap;
-use http::header::ORIGIN;
+use http::header::{AUTHORIZATION, ORIGIN};
+use http::request::Parts;
 use serde_json::json;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::crypto::looks_like_secret_key;
+use crate::enduser::limits::address_key;
 use crate::enduser::{ApiHost, api as secret_keys, pages};
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
@@ -21,6 +25,23 @@ use crate::state::AppState;
 /// carry one of these headers, a server's call neither.
 pub fn from_browser(headers: &HeaderMap) -> bool {
     headers.contains_key(ORIGIN) || headers.contains_key("sec-fetch-site")
+}
+
+/// Whether a page in a browser sent a secret key as `apikey` or in
+/// `Authorization`. The caller then refuses the request, whatever it is for,
+/// and the admins are told ([`tell`]).
+pub fn sent(state: &AppState, api: &ApiHost, parts: &Parts) -> bool {
+    if !from_browser(&parts.headers) {
+        return false;
+    }
+    let last_word = |name| parts.headers.get(name)?.to_str().ok()?.split_whitespace().next_back();
+    let keys = [last_word("apikey"), last_word(AUTHORIZATION.as_str())];
+    let mut found = false;
+    for key in keys.into_iter().flatten().filter(|key| looks_like_secret_key(key)) {
+        tell(state, api, key, address_key(crate::http::extract::client_ip(parts, state)));
+        found = true;
+    }
+    found
 }
 
 /// The day a workspace's admins were last told that a key came from a

@@ -20,7 +20,7 @@ use crate::enduser::flow::{self, Flow, Macs};
 use crate::enduser::keys::KeySet;
 use crate::enduser::limits::address_key;
 use crate::enduser::pages::{Brand, Lang, Page, T, html};
-use crate::enduser::{ApiHost, Tenant, browser_key, clients};
+use crate::enduser::{ApiHost, Tenant, clients};
 use crate::error::{AppError, AppResult};
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
@@ -101,9 +101,10 @@ impl FromRequestParts<AppState> for Ctx {
 }
 
 /// The owner of `apikey` when it is the secret key of the API host's project
-/// and of the environment its path named, and no browser sent it. At a
-/// blocked address only a key found valid in the last hour is looked up;
-/// an unknown secret key is a failure of the address.
+/// and of the environment its path named. One that a page sent never gets
+/// here ([`browser_key::sent`](crate::enduser::browser_key::sent)). At a
+/// blocked address only a key found valid in the last hour is looked up; an
+/// unknown secret key is a failure of the address.
 async fn server_key(
     state: &AppState,
     api: &ApiHost,
@@ -113,10 +114,6 @@ async fn server_key(
     let Some(key) = headers.get("apikey").and_then(|v| v.to_str().ok()).filter(|k| looks_like_secret_key(k)) else {
         return Ok(None);
     };
-    if browser_key::from_browser(headers) {
-        browser_key::tell(state, api, key, ip);
-        return Ok(None);
-    }
     let owner = if state.enduser.limits.token_blocked(ip) {
         crate::enduser::api::owner_at_blocked(state, key).await.map_err(IntoResponse::into_response)?
     } else {

@@ -22,7 +22,9 @@ use http::header::{CACHE_CONTROL, HOST};
 use http::{HeaderValue, StatusCode};
 use tower_http::catch_panic::CatchPanicLayer;
 
-use crate::enduser::{ApiHost, Tenant, api_label_of_host, api_preview, api_project, key_set, slug_of_host, tenant};
+use crate::enduser::{
+    ApiHost, Tenant, api_label_of_host, api_preview, api_project, browser_key, key_set, slug_of_host, tenant,
+};
 use uuid::Uuid;
 
 use crate::enduser::limits::Flight;
@@ -143,7 +145,7 @@ async fn track_event(
 async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
         return match found {
-            ApiLookup::Found(api) => on_api_host(*api, req, next).await,
+            ApiLookup::Found(api) => on_api_host(&state, *api, req, next).await,
             ApiLookup::Unknown => AppError::not_found().into_response(),
             ApiLookup::Failed(what) => AppError::internal(what).into_response(),
         };
@@ -263,14 +265,24 @@ pub(crate) async fn api_lookup(
 }
 
 /// A request [`api_route`] found a project for. No cookie is read or set
-/// here. A preview's calls of the server API see only the accounts that
-/// signed in at a preview.
-async fn on_api_host(api: ApiHost, mut req: Request, next: Next) -> Response {
-    req.headers_mut().remove(http::header::COOKIE);
-    let previews_only = api.preview.is_some() && below_server_api(req.uri().path());
-    req.extensions_mut().insert(api.project.tenant.clone());
-    req.extensions_mut().insert(api);
-    let rest = next.run(req);
+/// here, and a page that sends a secret key opens nothing with it. A
+/// preview's calls of the server API see only the accounts that signed in at
+/// a preview.
+async fn on_api_host(state: &AppState, api: ApiHost, req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let server_api = below_server_api(parts.uri.path());
+    if browser_key::sent(state, &api, &parts) {
+        return if server_api {
+            AppError::unauthenticated().into_response()
+        } else {
+            crate::enduser::gotrue::key_from_a_browser(&parts.headers)
+        };
+    }
+    parts.headers.remove(http::header::COOKIE);
+    let previews_only = api.preview.is_some() && server_api;
+    parts.extensions.insert(api.project.tenant.clone());
+    parts.extensions.insert(api);
+    let rest = next.run(Request::from_parts(parts, body));
     let mut response = if previews_only { crate::wsdb::preview_accounts_only(rest).await } else { rest.await };
     response.headers_mut().remove(http::header::SET_COOKIE);
     response

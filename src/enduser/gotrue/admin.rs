@@ -122,14 +122,10 @@ async fn admit(state: &AppState, ctx: &Ctx) -> Result<AdminKey, Error> {
         },
         None => (header("apikey").unwrap_or("").trim(), false),
     };
-    // A browser's call: refused before anything is read. Whether it carried
-    // this project's secret key is found out in a task of its own, and only
-    // then are the workspace's admins told.
+    // A browser's call: refused before anything is read, as one with a
+    // secret key was already.
     if browser_key::from_browser(&ctx.headers) {
-        if let Some(api) = &ctx.api {
-            browser_key::tell(state, api, credential, ctx.ip);
-        }
-        return Err(Error::new(StatusCode::UNAUTHORIZED, "no_authorization", "Admin calls come from a server"));
+        return Err(Error::from_a_browser());
     }
     if authorization.is_some() && !bearer {
         return Err(invalid_api_key());

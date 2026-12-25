@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use data_encoding::HEXLOWER;
 use http::header::{CACHE_CONTROL, RETRY_AFTER};
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -149,6 +149,11 @@ impl Error {
         Self::new(StatusCode::FORBIDDEN, "user_banned", "User is banned")
     }
 
+    /// What a page may not send at all: a secret key, or an admin call.
+    const fn from_a_browser() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "no_authorization", "Secret keys and admin calls are for servers only")
+    }
+
     const fn session_not_found() -> Self {
         Self::new(StatusCode::FORBIDDEN, "session_not_found", "Session from session_id claim in JWT does not exist")
     }
@@ -219,6 +224,11 @@ pub(crate) fn invalid_forwarded_for() -> Response {
     Error::validation("Sb-Forwarded-For must be one IP address").into_response()
 }
 
+/// The answer to a page that sent a secret key, whatever it called.
+pub(crate) fn key_from_a_browser(headers: &HeaderMap) -> Response {
+    shaped(Error::from_a_browser().into_response(), dated(headers))
+}
+
 /// A JSON answer that the envelope leaves as it is, never cached.
 fn answer(status: StatusCode, body: &Value) -> Response {
     let mut response = (status, axum::Json(body)).into_response();
@@ -253,8 +263,8 @@ fn error_answer(status: StatusCode, code: &'static str, msg: String, extra: Opti
 /// Whether a request's `X-Supabase-Api-Version` is `2024-01-01` or later:
 /// then errors are `{code, message}` (GoTrue `DetermineClosestAPIVersion`;
 /// a value that is no date counts as none).
-fn dated(req: &Request) -> bool {
-    let Some(v) = req.headers().get("x-supabase-api-version").and_then(|v| v.to_str().ok()) else { return false };
+fn dated(headers: &HeaderMap) -> bool {
+    let Some(v) = headers.get("x-supabase-api-version").and_then(|v| v.to_str().ok()) else { return false };
     let v = v.trim();
     let part = |range: std::ops::Range<usize>| v.get(range).filter(|p| p.bytes().all(|b| b.is_ascii_digit()));
     let date = match (v.len(), part(0..4), v.get(4..5), part(5..7), v.get(7..8), part(8..10)) {
@@ -269,8 +279,11 @@ fn dated(req: &Request) -> bool {
 
 /// Writes an error's body in the shape the request's version asks for.
 pub(crate) async fn error_shape(req: Request, next: Next) -> Response {
-    let dated = dated(&req);
-    let response = next.run(req).await;
+    let dated = dated(req.headers());
+    shaped(next.run(req).await, dated)
+}
+
+fn shaped(response: Response, dated: bool) -> Response {
     let Some(shape) = response.extensions().get::<Shape>().cloned().filter(|_| dated) else { return response };
     let mut body = json!({ "code": shape.code, "message": shape.msg });
     if let (Some(Value::Object(more)), Some(map)) = (shape.extra, body.as_object_mut()) {

@@ -71,10 +71,9 @@ impl FromRequestParts<AppState> for ServerKey {
         let ip = address_key(crate::http::extract::client_ip(parts, state));
         let key =
             crate::http::extract::bearer(&parts.headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key));
-        if let Some(api) = &api
-            && browser_key::from_browser(&parts.headers)
-        {
-            browser_key::tell(state, api, key.unwrap_or(""), ip);
+        // A page has no key to send (one it did send never gets here): it
+        // guesses nothing, so nothing is counted.
+        if api.is_some() && browser_key::from_browser(&parts.headers) {
             return Err(AppError::unauthenticated());
         }
         let blocked = state.enduser.limits.token_blocked(ip);
