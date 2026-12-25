@@ -47,8 +47,8 @@ async fn the_ways_over_the_pages() {
         let secret = device(&site, project).await;
         let [mut password, mut mailed, mut again, mut step] = [NONE_YET; 4];
         for _ in 0..5 {
-            let fresh = "UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'; \
-                         UPDATE auth_private.factors SET last_step = 0; DELETE FROM auth_private.attempts";
+            let fresh = "DELETE FROM auth_private.codes; DELETE FROM auth_private.attempts; \
+                         UPDATE auth_private.factors SET last_step = 0";
             sqlx::raw_sql(fresh).execute(&mut admin).await.unwrap();
             let mut browser = Browser::at(&site, &site.a).await;
             let before = state.wsdb.counts();
