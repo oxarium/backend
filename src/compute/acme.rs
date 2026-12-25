@@ -2,8 +2,8 @@
 //!
 //! Each [`Issuer::issue`] call is one step for one hostname, under an advisory lock so that
 //! replicas do not race. The first step makes an order and publishes its challenges. The next
-//! tells the CA to validate, because the routers have had a snapshot with the challenges since
-//! the step before. Later steps poll the order, finalize it with a CSR, and download the chain.
+//! tells the CA to validate, once the routers have had a snapshot with the challenges for
+//! [`OUT_FOR`]. Later steps poll the order, finalize it with a CSR, and download the chain.
 //! The account (made on first use) and the order's certificate key are sealed in the database.
 //! A transport error or a busy CA is logged and tried again at the next step.
 
@@ -32,6 +32,9 @@ const DETAIL_MAX: usize = 500;
 /// How often a request is sent again whose nonce the CA refused. The refusal brings a new one, which another of the
 /// CA's servers may not know yet either.
 const NONCE_RETRIES: usize = 3;
+/// How long the routers have had the challenges before the CA is told to look, which it does at once. A change
+/// reaches them within a second, and the next step comes later than this (`domains::ROUND_GAP`).
+const OUT_FOR: Duration = Duration::from_secs(3);
 /// How long a step may hold a hostname; a crashed replica's lease ends by itself.
 const LEASE: std::time::Duration = std::time::Duration::from_secs(300);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -270,7 +273,11 @@ impl AcmeIssuer {
         };
         let challenges = published(&order.challenges);
         if !order.answered {
-            // The routers have had the challenges since the step before: the CA may look now.
+            // An order can outlive its challenges (the control plane was replaced between the two): they go out first.
+            let tokens: Vec<String> = challenges.iter().map(|c| c.token.clone()).collect();
+            if !repo::acme::published_for(&state.db, hostname, &tokens, OUT_FOR).await? {
+                return Ok(Issued::Pending(challenges));
+            }
             for url in order.challenges.as_array().into_iter().flatten().filter_map(|c| c["url"].as_str()) {
                 self.post(state, &dir, url, Some(&json!({})), &Signer::Kid(&account)).await?;
             }

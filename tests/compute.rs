@@ -5574,6 +5574,19 @@ async fn platform_hosts_get_their_own_certificates() {
     let asked = issuer.asked.lock().unwrap().get(&host).copied();
     sweep().await;
     assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), asked);
+
+    // A name that went away takes the order under way along: should it come back, it starts anew.
+    let gone = format!("gone-{project_ref}.{APPS_DOMAIN}");
+    for sql in [
+        "INSERT INTO platform_hosts (hostname) VALUES ($1)",
+        "INSERT INTO acme_orders (hostname, directory_url, order_url, finalize_url, challenges, key_key_id, key_sealed) \
+         VALUES ($1, 'https://ca.example/dir', 'o', 'f', '[]', 'k1', '\\x00')",
+    ] {
+        sqlx::query(sql).bind(&gone).execute(&app.owner_db).await.unwrap();
+    }
+    sweep().await;
+    let orders: i64 = sqlx::query_scalar("SELECT count(*) FROM acme_orders").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(orders, 0);
 }
 
 /// The sweep takes a step the CA is waiting on again within the same minute: one sweep takes a

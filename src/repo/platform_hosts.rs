@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use crate::crypto::Sealed;
 
-/// Adds the names that are new; drops the rows of names that went away and returns their
-/// certificates' chains (deleted with them, to be revoked).
+/// Adds the names that are new; drops the rows of names that went away, with an order under way, and
+/// returns their certificates' chains (deleted with them, to be revoked).
 pub async fn sync(conn: &mut PgConnection, names: &[String]) -> Result<(u64, Vec<String>), sqlx::Error> {
     let added = sqlx::query("INSERT INTO platform_hosts (hostname) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING")
         .bind(names)
@@ -25,6 +25,7 @@ pub async fn sync(conn: &mut PgConnection, names: &[String]) -> Result<(u64, Vec
             .bind(&hostname)
             .execute(&mut *conn)
             .await?;
+        super::acme::delete_order(&mut *conn, &hostname).await?;
         if let Some(id) = certificate_id {
             let chain: Option<String> =
                 sqlx::query_scalar("DELETE FROM certificates WHERE id = $1 AND origin = 'acme' RETURNING chain_pem")

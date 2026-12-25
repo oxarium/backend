@@ -59,6 +59,25 @@ fn describe(issued: &Issued) -> String {
     }
 }
 
+/// What a check does with a step's challenges: the routers get them, here `seconds` ago.
+async fn publish(app: &TestApp, hostname: &str, issued: &Issued, seconds: f64) {
+    let Issued::Pending(challenges) = issued else { return };
+    for c in challenges {
+        sqlx::query(
+            "INSERT INTO acme_challenges (hostname, token, key_authorization, created_at) \
+             VALUES ($1, $2, $3, now() - make_interval(secs => $4)) \
+             ON CONFLICT (token) DO UPDATE SET created_at = EXCLUDED.created_at",
+        )
+        .bind(hostname)
+        .bind(&c.token)
+        .bind(&c.key_authorization)
+        .bind(seconds)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    }
+}
+
 /// Steps the way the domain check does, until the order ends.
 async fn finish(app: &TestApp, issuer: &AcmeIssuer, hostname: &str) -> Issued {
     let mut seen = Vec::new();
@@ -68,6 +87,7 @@ async fn finish(app: &TestApp, issuer: &AcmeIssuer, hostname: &str) -> Issued {
         if !matches!(issued, Issued::Pending(_) | Issued::Later) {
             return issued;
         }
+        publish(app, hostname, &issued, 5.0).await;
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     panic!("{hostname}: no certificate after 40 steps: {seen:?}");
@@ -179,16 +199,23 @@ async fn a_certificate_is_issued_step_by_step_and_revoked() {
     let issuer = AcmeIssuer::from_config(&app.state.config.compute).unwrap().expect("ACME_DIRECTORY_URL is set");
     let hostname = format!("shop-{}.example.com", uuid::Uuid::now_v7().simple());
 
-    // The first step makes the order and publishes the challenge; the CA is told
-    // only at the next step, once the routers have had it.
-    let Issued::Pending(first) = issuer.issue(&app.state, &hostname).await else { panic!("not pending") };
-    assert_eq!(first.len(), 1);
-    assert!(first[0].key_authorization.starts_with(&format!("{}.", first[0].token)));
+    // The first step makes the order and its challenge. The CA is told at a later one, and only when the routers have
+    // had the challenge for a while: not while it is out nowhere, not when it came out just now (dated ahead here,
+    // so that a slow machine does not make it old).
+    let first = issuer.issue(&app.state, &hostname).await;
+    let Issued::Pending(challenges) = &first else { panic!("not pending") };
+    let [challenge] = challenges.as_slice() else { panic!("{} challenges", challenges.len()) };
+    assert!(challenge.key_authorization.starts_with(&format!("{}.", challenge.token)));
     assert_eq!(answered(&app, &hostname).await, Some(false));
-    let Issued::Pending(again) = issuer.issue(&app.state, &hostname).await else { panic!("not pending") };
-    assert_eq!(again.len(), 1, "the same challenge stays published");
-    assert_eq!(again[0].token, first[0].token);
-    assert_eq!(answered(&app, &hostname).await, Some(true));
+    for (out_for, told) in [(None, false), (Some(-30.0), false), (Some(5.0), true)] {
+        if let Some(seconds) = out_for {
+            publish(&app, &hostname, &first, seconds).await;
+        }
+        let Issued::Pending(again) = issuer.issue(&app.state, &hostname).await else { panic!("not pending") };
+        assert_eq!(again.len(), 1, "the same challenge stays published");
+        assert_eq!(again[0].token, challenge.token);
+        assert_eq!(answered(&app, &hostname).await, Some(told), "out for {out_for:?} s");
+    }
 
     let Issued::Ready { chain_pem, key_pem, not_after } = finish(&app, &issuer, &hostname).await else {
         panic!("not issued")

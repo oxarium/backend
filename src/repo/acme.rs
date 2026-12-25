@@ -106,6 +106,24 @@ pub async fn put_order(db: impl PgExecutor<'_>, o: &NewOrder<'_>) -> Result<(), 
     .map(|_| ())
 }
 
+/// Whether the routes have held every one of `tokens` for `hostname` for at least `this_long`.
+pub async fn published_for(
+    db: impl PgExecutor<'_>,
+    hostname: &str,
+    tokens: &[String],
+    this_long: std::time::Duration,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) = cardinality($2::text[]) FROM acme_challenges \
+         WHERE hostname = $1 AND token = ANY($2) AND created_at <= now() - make_interval(secs => $3)",
+    )
+    .bind(hostname)
+    .bind(tokens)
+    .bind(this_long.as_secs_f64())
+    .fetch_one(db)
+    .await
+}
+
 pub async fn set_answered(db: impl PgExecutor<'_>, hostname: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE acme_orders SET answered = true, updated_at = now() WHERE hostname = $1")
         .bind(hostname)
