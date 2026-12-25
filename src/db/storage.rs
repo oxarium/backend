@@ -2,16 +2,20 @@
 //! up without a bucket, to one that came later (`oxa settings storage`, `BACKUP_S3_*`), or to
 //! another one. A database's spec names the place, so its spec is built again when the
 //! configuration names another; its agent then archives there and begins with a base backup. What a
-//! bucket replaced on this server is deleted some days later ([`clear_left`]).
+//! bucket replaced on this server is read as before ([`get`]) and deleted some days later
+//! ([`clear_left`]).
 
+use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use hyper::body::Bytes;
 use sqlx::PgConnection;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::config::BackupStorage;
-use crate::db::s3::S3Client;
+use crate::db::s3::{S3Client, S3Error};
 use crate::db::{controller, spec};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
@@ -24,6 +28,14 @@ const BATCH: i64 = 50;
 /// Specs that all agreed are compared again after this long: during a rolling update a replica with
 /// the old settings may still have written one.
 const LOOK_AGAIN: Duration = Duration::from_secs(3600);
+/// What a bucket replaced on this server is kept this long after the last database's first backup
+/// in the bucket: as long as the link to an export opens.
+const LEFT_FOR: time::Duration = time::Duration::days(7);
+/// Proofs of payment; at most a million.
+const PROOFS: &str = "billing/";
+const PROOF_PAGES: usize = 1000;
+/// What the platform keeps in its storage beside the databases' backups.
+const OTHERS: [&str; 7] = ["artifacts/", PROOFS, "dumps/", "exports/", "logs/", "platform/", "sources/"];
 
 /// When every spec agreed, and whether the databases archived then.
 #[derive(Debug, Default)]
@@ -91,11 +103,27 @@ async fn follow_batch(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
+/// The object at `key`: one from before a bucket took over is still on this server. `bucket` is the
+/// storage in use.
+pub async fn get(state: &AppState, bucket: &S3Client, key: &str) -> Result<Option<Bytes>, S3Error> {
+    if let Some(bytes) = bucket.get(key).await? {
+        return Ok(Some(bytes));
+    }
+    let Some(left) = state.config.storage_left() else { return Ok(None) };
+    let found = S3Client::new(&left, state.fleet.provider.clone())?.get(key).await;
+    // Whoever has a bucket may have turned the other one off.
+    Ok(found.unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "the storage a bucket replaced on this server does not answer");
+        None
+    }))
+}
+
 /// Maintenance, hourly: a bucket took over from the storage on this server
-/// ([`crate::config::Config::storage_left`]), and the backups there are of no use after a while. A
-/// database's go four days after its first one in the bucket; a purged database's at once.
+/// ([`crate::config::Config::storage_left`]), and what is there is of no use after a while.
 pub async fn clear_left(state: &AppState) {
-    let Some(left) = state.config.storage_left() else { return };
+    if state.config.storage_left().is_none() {
+        return;
+    }
     {
         let mut next = state.databases.left_look.0.lock().unwrap_or_else(PoisonError::into_inner);
         if next.is_some_and(|at| at > Instant::now()) {
@@ -103,29 +131,67 @@ pub async fn clear_left(state: &AppState) {
         }
         *next = Some(Instant::now() + LOOK_AGAIN);
     }
-    if let Err(err) = clear_left_in(state, &left).await {
-        tracing::warn!(error = ?err, "deleting the backups a bucket replaced on this server failed; in an hour again");
+    if let Err(err) = clear_left_at(state, OffsetDateTime::now_utc()).await {
+        tracing::warn!(error = ?err, "deleting what a bucket replaced on this server failed; in an hour again");
     }
 }
 
-async fn clear_left_in(state: &AppState, left: &BackupStorage) -> AppResult<()> {
-    let client = S3Client::new(left, state.fleet.provider.clone()).map_err(AppError::internal)?;
-    let held = client.folders(&spec::databases_prefix("")).await.map_err(AppError::internal)?;
+/// All of it goes at once, [`LEFT_FOR`] after the last database's first backup in the bucket; as
+/// long as one has none there, all of it stays, and nothing younger than that goes. A purged
+/// database's backups do not wait, and those of a database that nobody here knows stay: they are
+/// all there is of it. Proofs of payment are kept as long as their payment: the bucket gets them.
+pub async fn clear_left_at(state: &AppState, now: OffsetDateTime) -> AppResult<()> {
+    let (Some(left), Some(bucket)) = (state.config.storage_left(), &state.config.databases.backup) else {
+        return Ok(());
+    };
+    let client = |storage| S3Client::new(storage, state.fleet.provider.clone()).map_err(AppError::internal);
+    let here = client(&left)?;
+    copy_proofs(&here, &client(bucket)?).await.map_err(AppError::internal)?;
+
+    let before = now - LEFT_FOR;
+    let held = here.folders(&spec::databases_prefix("")).await.map_err(AppError::internal)?;
     let held: Vec<Uuid> = held.iter().filter_map(|name| Uuid::try_parse(name).ok()).collect();
-    if held.is_empty() {
+    let (mut moved, mut needed) = (Vec::new(), false);
+    for db in repo::databases::backed_up_here(&state.db, &held).await? {
+        let prefix = spec::backup_prefix(db.id);
+        if db.purged {
+            let objects = here.delete_prefix(&prefix).await.map_err(AppError::internal)?;
+            tracing::info!(database_id = %db.id, objects, "deleted a purged database's backups on this server");
+            continue;
+        }
+        needed |= match (db.first, db.first_at) {
+            (Some(name), Some(at)) if at <= before => {
+                // Here, too: its agent has not moved yet, or the bucket is this storage by another name.
+                let same = here.prefix_bytes(&format!("{prefix}basebackups_005/{name}"), 1).await;
+                same.map_err(AppError::internal)? != Some(0)
+            }
+            _ => true,
+        };
+        moved.push(prefix);
+    }
+    if needed || here.written_since("", before).await.map_err(AppError::internal)? {
         return Ok(());
     }
-    for (id, first) in repo::databases::no_longer_backed_up_here(&state.db, &held).await? {
-        let prefix = spec::backup_prefix(id);
-        if let Some(first) = first {
-            // Here, too: its agent has not moved yet, or the bucket is this storage by another name.
-            let same = client.prefix_bytes(&format!("{prefix}basebackups_005/{first}"), 1).await;
-            if same.map_err(AppError::internal)? != Some(0) {
-                continue;
-            }
+    let mut objects = 0;
+    for prefix in moved.iter().map(String::as_str).chain(OTHERS) {
+        objects += here.delete_prefix(prefix).await.map_err(AppError::internal)?;
+    }
+    if objects > 0 {
+        tracing::info!(objects, "deleted what a bucket replaced on this server");
+    }
+    Ok(())
+}
+
+async fn copy_proofs(here: &S3Client, bucket: &S3Client) -> Result<(), S3Error> {
+    let proofs = here.list_keys(PROOFS, PROOF_PAGES).await?;
+    if proofs.is_empty() {
+        return Ok(());
+    }
+    let there: HashSet<String> = bucket.list_keys(PROOFS, PROOF_PAGES).await?.into_iter().collect();
+    for key in proofs.iter().filter(|key| !there.contains(*key)) {
+        if let Some(proof) = here.get(key).await? {
+            bucket.put(key, proof).await?;
         }
-        let objects = client.delete_prefix(&prefix).await.map_err(AppError::internal)?;
-        tracing::info!(database_id = %id, objects, "deleted a database's backups on this server");
     }
     Ok(())
 }
