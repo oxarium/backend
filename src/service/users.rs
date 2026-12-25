@@ -267,11 +267,10 @@ pub(crate) async fn end_second_step(
     let keep_password = req.keep_password.unwrap_or(false);
     let mut conn = open(state, workspace_id).await?;
     let outcome = factors::settle(state, workspace_id, &mut conn, &Ask::of_an_admin(owner), |look| {
-        if !look.guarded() {
+        if !look.guarded() && look.passkeys.is_empty() {
             return Err(AppError::conflict(ErrorCode::Conflict, "There is no second step to reset."));
         }
-        let all: Vec<Uuid> = look.factors.iter().map(|factor| factor.id).collect();
-        let meta = json!({ "kinds": look.kinds(&all), "keep_password": keep_password });
+        let meta = json!({ "kinds": look.kinds(&look.all()), "keep_password": keep_password });
         let person = (look.pages_password && !keep_password).then_some(look.user);
         Ok(Verdict::Write((meta, person), factors::reset(owner, look, keep_password)))
     })

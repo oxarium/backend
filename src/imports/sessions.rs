@@ -444,7 +444,7 @@ fn owners(who: &str) -> String {
         "SELECT jsonb_build_object('id', coalesce(c.subject, c.user_id), 'holder', c.user_id, \
                                    'step', EXISTS (SELECT 1 FROM auth_private.factors f \
                                                     WHERE f.user_id = c.user_id AND f.project_id = c.project_id \
-                                                      AND f.verified_at IS NOT NULL)) \
+                                                      AND f.verified_at IS NOT NULL AND f.kind <> 'passkey')) \
            FROM auth.consents c WHERE c.project_id = $1::uuid AND {who}"
     )
 }

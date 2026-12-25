@@ -140,7 +140,8 @@ fn detail_object(project: &str) -> String {
                                                   'second_step', EXISTS ( \
                                                       SELECT 1 FROM auth_private.factors pf \
                                                        WHERE pf.user_id = u.id AND pf.project_id IS NULL \
-                                                         AND pf.verified_at IS NOT NULL)) END)",
+                                                         AND pf.verified_at IS NOT NULL \
+                                                         AND pf.kind <> 'passkey')) END)",
         account = account_object(project),
         ways = ways_in(project),
         factors = factors_of(project),

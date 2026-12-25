@@ -271,6 +271,17 @@ pub struct Factor {
     last_step: i64,
 }
 
+/// A passkey: a way in, which passes the second step by itself. Nobody is ever asked for one.
+#[derive(Debug, Deserialize)]
+pub struct Passkey {
+    pub id: Uuid,
+    /// The name of the site that it was added under.
+    pub rp_id: String,
+    /// The id that its device gave it, in hex.
+    pub credential_id: String,
+    pub transports: Vec<String>,
+}
+
 /// The session that asks.
 #[derive(Debug, Deserialize)]
 pub struct Asking {
@@ -321,8 +332,10 @@ pub struct Look {
     pub pages_password: bool,
     /// None when it has ended.
     pub session: Option<Asking>,
-    /// Oldest first.
+    /// Oldest first, and no passkeys: having one asks for nothing.
     pub factors: Vec<Factor>,
+    /// Oldest first.
+    pub passkeys: Vec<Passkey>,
     /// Hashes of the recovery codes that nobody has used, and how many there were.
     codes: Vec<String>,
     pub codes_made: usize,
@@ -402,10 +415,19 @@ impl Look {
         self.staying().count() >= MAX_FACTORS
     }
 
-    /// The kinds of `factors`, each once: what the audit log says of them.
-    pub fn kinds(&self, factors: &[Uuid]) -> Vec<&'static str> {
-        let named =
-            self.factors.iter().filter(|factor| factors.contains(&factor.id)).map(|factor| factor.kind.as_str());
+    /// Everything of the second step, and the passkeys.
+    pub fn all(&self) -> Vec<Uuid> {
+        self.owned().map(|(id, _)| id).collect()
+    }
+
+    fn owned(&self) -> impl Iterator<Item = (Uuid, Kind)> {
+        let factors = self.factors.iter().map(|factor| (factor.id, factor.kind));
+        factors.chain(self.passkeys.iter().map(|passkey| (passkey.id, Kind::Passkey)))
+    }
+
+    /// The kinds of `gone`, each once: what the audit log says of them.
+    pub fn kinds(&self, gone: &[Uuid]) -> Vec<&'static str> {
+        let named = self.owned().filter(|(id, _)| gone.contains(id)).map(|(_, kind)| kind.as_str());
         named.collect::<BTreeSet<_>>().into_iter().collect()
     }
 
@@ -419,7 +441,8 @@ impl Look {
 }
 
 /// SQL: the factors `f` that are verified and `own` (SQL of a boolean), the oldest first, as the console shows them
-/// (openapi `EndUserFactor`), each with the fields `more` too. Never a secret or a code.
+/// (openapi `EndUserFactor`), each with the fields `more` too. Never a secret or a code. Passkeys are ways in and stand
+/// among those.
 pub(crate) fn listed_sql(own: &str, more: &str) -> String {
     format!(
         "coalesce((SELECT jsonb_agg(jsonb_build_object( \
@@ -429,7 +452,8 @@ pub(crate) fn listed_sql(own: &str, more: &str) -> String {
                                          (SELECT count(*) FROM auth_private.recovery_codes r \
                                            WHERE r.factor_id = f.id AND r.used_at IS NULL) END, \
                                       'before_proof', f.before_proof{more}) ORDER BY f.created_at, f.id) \
-                     FROM auth_private.factors f WHERE f.verified_at IS NOT NULL AND {own}), '[]'::jsonb)"
+                     FROM auth_private.factors f \
+                    WHERE f.verified_at IS NOT NULL AND f.kind <> 'passkey' AND {own}), '[]'::jsonb)"
     )
 }
 
@@ -461,11 +485,13 @@ pub(crate) fn passed_here(t: &str) -> String {
 }
 
 /// SQL: whoever has passed `factor` (SQL of a uuid, null: none) gets past the second step that is set in one place,
-/// whose factors `gf` are `own` (SQL): there is none, or this is one of them (docs/auth-parity.md rule 9).
+/// whose factors `gf` are `own` (SQL): there is none, or this is one of them (docs/auth-parity.md rule 9). A passkey
+/// guards nothing, and is counted only for whom it let in.
 fn gate(own: &str, factor: &str) -> String {
     format!(
         "(SELECT coalesce(bool_or(gf.id IS NOT DISTINCT FROM {factor}), true) \
-            FROM auth_private.factors gf WHERE {own} AND gf.verified_at IS NOT NULL)"
+            FROM auth_private.factors gf \
+           WHERE {own} AND gf.verified_at IS NOT NULL AND (gf.kind <> 'passkey' OR gf.id = {factor}))"
     )
 }
 
@@ -487,7 +513,7 @@ pub(crate) fn may_change(s: &str, c: &str, aal2: &str) -> String {
     format!(
         "(NOT EXISTS (SELECT 1 FROM auth_private.factors mf \
                        WHERE mf.user_id = {c}.user_id AND mf.project_id = {c}.project_id \
-                         AND mf.verified_at IS NOT NULL) \
+                         AND mf.verified_at IS NOT NULL AND mf.kind <> 'passkey') \
           OR ({aal2} AND EXISTS (SELECT 1 FROM auth_private.refresh_tokens mt \
                                   WHERE mt.session_id = {s}.id AND mt.project_id = {c}.project_id \
                                     AND mt.env = 'production' AND mt.rotated_at IS NULL AND mt.expires_at > now() \
@@ -552,7 +578,8 @@ fn look_sql(person: bool) -> String {
              'pages_password', $3::uuid IS NULL \
                 AND EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = u.id) \
                 AND NOT EXISTS (SELECT 1 FROM auth_private.factors p \
-                                 WHERE p.user_id = u.id AND p.project_id IS NULL AND p.verified_at IS NOT NULL)",
+                                 WHERE p.user_id = u.id AND p.project_id IS NULL AND p.verified_at IS NOT NULL \
+                                   AND p.kind <> 'passkey')",
             "SELECT f.kind, t.step_at AS at \
                FROM auth_private.refresh_tokens t JOIN auth_private.factors f ON f.id = t.step_factor \
               WHERE t.session_id = s.id AND t.project_id = $1 AND t.env = $4::text \
@@ -577,7 +604,12 @@ fn look_sql(person: bool) -> String {
                                          'stale', f.verified_at IS NULL AND {late}, \
                                          'key_id', f.key_id, 'sealed', encode(f.sealed, 'hex'), \
                                          'last_step', f.last_step) ORDER BY f.created_at, f.id) \
-                                  FROM auth_private.factors f WHERE {own}), '[]'), \
+                                  FROM auth_private.factors f WHERE {own} AND f.kind <> 'passkey'), '[]'), \
+           'passkeys', coalesce((SELECT jsonb_agg(jsonb_build_object( \
+                                          'id', f.id, 'rp_id', f.rp_id, 'transports', f.transports, \
+                                          'credential_id', encode(f.credential_id, 'hex')) \
+                                        ORDER BY f.created_at, f.id) \
+                                   FROM auth_private.factors f WHERE {own} AND f.kind = 'passkey'), '[]'), \
            'codes', coalesce((SELECT jsonb_agg(rc.hash) \
                                 FROM auth_private.recovery_codes rc JOIN auth_private.factors f ON f.id = rc.factor_id \
                                WHERE {own} AND rc.used_at IS NULL), '[]'), \
@@ -723,7 +755,8 @@ pub async fn look_at_accounts(
         "SELECT jsonb_build_object('project', c.project_id, 'id', {ACCOUNT_ID}) FROM auth.consents c \
           WHERE c.user_id = $1 \
             AND EXISTS (SELECT 1 FROM auth_private.factors f \
-                         WHERE f.user_id = c.user_id AND f.project_id = c.project_id AND f.verified_at IS NOT NULL) \
+                         WHERE f.user_id = c.user_id AND f.project_id = c.project_id AND f.verified_at IS NOT NULL \
+                           AND f.kind <> 'passkey') \
           ORDER BY c.project_id FOR NO KEY UPDATE OF c"
     );
     let mut parts = vec![part("BEGIN", Vec::new())];
@@ -1210,12 +1243,14 @@ static ALL_ENDS: LazyLock<String> = LazyLock::new(|| weak_ends_sql(|_| "true".to
 
 /// Removes `factor`, and with the last one the recovery codes ([`Look::go_with`]). Whoever waits at the question for a
 /// code must not gain from that: then every session of the account that never passed a step ends, except the one that
-/// asks. Of a person every other single sign-on ends that did not pass a factor which is left.
+/// asks. Of a person every other single sign-on ends that did not pass a factor which is left, or a passkey.
 pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
     let mut writes = Writes::default();
     let gone = look.go_with(factor);
-    let left: Vec<Uuid> = look.factors.iter().filter(|f| f.verified && !gone.contains(&f.id)).map(|f| f.id).collect();
+    let stay = look.factors.iter().filter(|f| f.verified && !gone.contains(&f.id));
+    let mut left: Vec<Uuid> = stay.map(|f| f.id).collect();
     let guarded = !left.is_empty();
+    left.extend(look.passkeys.iter().map(|passkey| passkey.id));
     writes.add("DELETE FROM auth_private.factors WHERE id = ANY($1::uuid[])", params![array(&gone)]);
     if let Some(factor) = look.factor(factor).filter(|factor| factor.verified) {
         writes.tell(ask.owner, look, Change::Removed { kind: factor.kind, last: !guarded });
@@ -1247,21 +1282,22 @@ pub fn remove(ask: &Ask, look: &Look, factor: Uuid) -> Writes {
     writes
 }
 
-/// Takes `gone` away for an admin (`by`: `key` or `admin`) from the `owner` whose [`look`] this is. With one that was
-/// verified every session of theirs ends and a change of address that waits goes: nobody proves to an admin which of
-/// them are the owner's. Without a verified one left, the wrong codes that were counted were for secrets that are
-/// gone. The caller adds the mail.
+/// Takes `gone` away for an admin (`by`: `key` or `admin`) from the `owner` whose [`look`] this is. With a passkey or
+/// a factor that was verified every session of theirs ends and a change of address that waits goes: nobody proves to an
+/// admin which of them are the owner's. Without a second step left, the wrong codes that were counted were for secrets
+/// that are gone. The caller adds the mail.
 pub fn take_away(writes: &mut Writes, owner: Owner, look: &Look, gone: &[Uuid], by: &'static str) {
     writes.add("DELETE FROM auth_private.factors WHERE id = ANY($1::uuid[])", params![array(gone)]);
-    let verified = look.factors.iter().filter(|factor| factor.verified);
-    let (went, stay): (Vec<&Factor>, Vec<&Factor>) = verified.partition(|factor| gone.contains(&factor.id));
+    let unproven = |id: Uuid| look.factor(id).is_some_and(|factor| !factor.verified);
+    let went: Vec<Kind> =
+        look.owned().filter(|(id, _)| gone.contains(id) && !unproven(*id)).map(|(_, kind)| kind).collect();
     if went.is_empty() {
         return;
     }
-    for factor in went {
-        writes.event(owner, look, "way_removed", factor.kind, by);
+    for kind in went {
+        writes.event(owner, look, "way_removed", kind, by);
     }
-    if stay.is_empty() {
+    if !look.factors.iter().any(|factor| factor.verified && !gone.contains(&factor.id)) {
         let (sql, params) = forgive(owner);
         writes.add(sql, params);
     }
@@ -1275,14 +1311,14 @@ pub fn take_away(writes: &mut Writes, owner: Owner, look: &Look, gone: &[Uuid], 
     }
 }
 
-/// Takes the whole second step of `owner` away in the console, and unless `keep_password` their password too, which
-/// they set again by mail: whoever knows it and talks the support into this is not in with it alone. That holds for the
-/// password of the workspace's pages as well, and for the sessions there: with either somebody enters this project. A
-/// second step that the person set there guards both, and then they stay ([`Look::pages_password`]).
+/// Takes the whole second step of `owner` away in the console, with the passkeys, which pass it, and unless
+/// `keep_password` with their password, which they set again by mail: whoever knows it and talks the support into this
+/// is not in with it alone. That holds for the password of the workspace's pages as well, and for the sessions there:
+/// with either somebody enters this project. A second step that the person set there guards both, and then they stay
+/// ([`Look::pages_password`]).
 pub fn reset(owner: Owner, look: &Look, keep_password: bool) -> Writes {
     let mut writes = Writes::default();
-    let all: Vec<Uuid> = look.factors.iter().map(|factor| factor.id).collect();
-    take_away(&mut writes, owner, look, &all, "admin");
+    take_away(&mut writes, owner, look, &look.all(), "admin");
     let password = !keep_password;
     let pages = password && look.pages_password;
     let project = owner.ids().0;
@@ -1590,6 +1626,7 @@ mod tests {
             pages_password: false,
             session: None,
             factors,
+            passkeys: Vec::new(),
             codes: Vec::new(),
             codes_made: 0,
             owner_wait: 0,

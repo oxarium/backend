@@ -514,6 +514,7 @@ pub(super) const GUARDED: &str = "(SELECT coalesce(jsonb_agg(jsonb_build_object(
                                             ORDER BY f.created_at, f.id) FILTER (WHERE f.kind = 'totp') AS devices \
                FROM auth_private.factors f \
               WHERE f.user_id = $1 AND f.project_id IS NOT NULL AND f.verified_at IS NOT NULL \
+                AND f.kind <> 'passkey' \
               GROUP BY f.project_id) g)";
 
 /// The accounts of `me` that have a second step of their own.

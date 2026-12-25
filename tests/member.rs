@@ -229,7 +229,6 @@ async fn second_steps(admin: &mut sqlx::PgConnection, user: Uuid, project: Optio
         (ids[0], "totp", "phone", true),
         (ids[1], "recovery_code", "Recovery codes", true),
         (ids[2], "totp", "", false),
-        (ids[3], "passkey", "laptop", true),
     ] {
         sqlx::query(
             "INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, verified_at, key_id, sealed) \
@@ -250,6 +249,12 @@ async fn second_steps(admin: &mut sqlx::PgConnection, user: Uuid, project: Optio
         .execute(&mut *admin)
         .await
         .unwrap();
+    let passkey = "INSERT INTO auth_private.factors (id, user_id, project_id, kind, name, verified_at, credential_id, \
+                                                     public_key, rp_id, sign_count, transports, backup_eligible, \
+                                                     backed_up, holder_checked) \
+                   VALUES ($1, $2, $3, 'passkey', 'laptop', now(), uuid_send($1), '\\x00', 'shop.test', 0, '[]', \
+                           false, false, true)";
+    sqlx::query(passkey).bind(ids[3]).bind(user).bind(project).execute(&mut *admin).await.unwrap();
     ids
 }
 

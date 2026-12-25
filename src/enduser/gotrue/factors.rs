@@ -331,7 +331,7 @@ async fn verify(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String>,
         call.pass(Kind::Totp, |look| {
             let found = look.factor(factor).ok_or(no_factor())?;
             if found.kind != Kind::Totp {
-                return Err(if found.kind == Kind::Passkey { no_factor() } else { other_kind() });
+                return Err(other_kind());
             }
             may_verify(&call, look, found)?;
             match &look.challenge {
@@ -387,7 +387,7 @@ async fn unenroll(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String
         let call = Call::changing(&state, &ctx).await?;
         let factor = factor_id(&id)?;
         call.change(|look| {
-            let found = look.factor(factor).filter(|factor| factor.kind != Kind::Passkey).ok_or(no_factor())?;
+            let found = look.factor(factor).ok_or(no_factor())?;
             if found.kind == Kind::RecoveryCode {
                 let msg = "Recovery codes cannot be unenrolled with this endpoint, use DELETE /factors/recovery-codes";
                 return Err(unprocessable("validation_failed", msg));

@@ -370,8 +370,9 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// calls every way in asks `auth_0009`'s `deleted_at`; since rule 8 is
 /// enforced, a write waits for `auth_0010`'s writers; joining and leaving
 /// move the factors of `auth_0011`; a refresh token of another server is
-/// looked for in `auth_0012`'s columns.
-pub const LATEST: &str = MOVED;
+/// looked for in `auth_0012`'s columns; the pages read `auth_0013`'s
+/// passkeys.
+pub const LATEST: &str = PASSKEYS;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -950,6 +951,48 @@ RESET ROLE;
 
 /// Name of [`MOVED_SQL`].
 pub const MOVED: &str = "auth_0012_moved_sessions";
+
+/// Passkeys (auth.md "Phase B: passkeys"), only additions: what a factor of
+/// that kind is made of, null for every other. A passkey is there once in a
+/// project, and once on the pages of the workspace. It is called after the
+/// app or device that keeps it, so two may have the same name.
+///
+/// `rp_id` is the name of the site that it was added under, and
+/// `holder_checked` says that the device had checked who holds it by then:
+/// only so is its check at a sign-in the second step.
+pub const PASSKEYS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth_private.factors
+    ADD COLUMN IF NOT EXISTS credential_id   bytea,
+    ADD COLUMN IF NOT EXISTS public_key      bytea,
+    ADD COLUMN IF NOT EXISTS rp_id           text,
+    ADD COLUMN IF NOT EXISTS sign_count      bigint,
+    ADD COLUMN IF NOT EXISTS transports      jsonb,
+    ADD COLUMN IF NOT EXISTS aaguid          uuid,
+    ADD COLUMN IF NOT EXISTS backup_eligible boolean,
+    ADD COLUMN IF NOT EXISTS backed_up       boolean,
+    ADD COLUMN IF NOT EXISTS holder_checked  boolean;
+ALTER TABLE auth_private.factors DROP CONSTRAINT IF EXISTS factors_passkey_check;
+ALTER TABLE auth_private.factors ADD CONSTRAINT factors_passkey_check CHECK (
+    kind <> 'passkey'
+    OR (num_nulls(credential_id, public_key, rp_id, sign_count, transports, backup_eligible, backed_up,
+                  holder_checked, verified_at) = 0
+        AND octet_length(credential_id) BETWEEN 1 AND 1023
+        AND char_length(rp_id) <= 253
+        AND jsonb_typeof(transports) = 'array'));
+CREATE UNIQUE INDEX IF NOT EXISTS factors_credential_key
+    ON auth_private.factors (credential_id, coalesce(project_id, '00000000-0000-0000-0000-000000000000'))
+    WHERE kind = 'passkey';
+DROP INDEX IF EXISTS auth_private.factors_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS factors_name_key
+    ON auth_private.factors (user_id, coalesce(project_id, user_id), name) WHERE name <> '' AND kind <> 'passkey';
+
+RESET ROLE;
+"#;
+
+/// Name of [`PASSKEYS_SQL`].
+pub const PASSKEYS: &str = "auth_0013_passkeys";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).

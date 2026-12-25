@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::super::factors::{factor_id, no_factor};
 use super::super::{Error, reply};
 use super::{AdminKey, audit, invalid_api_key, no_user, project_of, user_id};
-use crate::enduser::factors::{self, Ask, Change, Kind, Look, Outcome, Owner, Verdict, Writes};
+use crate::enduser::factors::{self, Ask, Change, Look, Outcome, Owner, Verdict, Writes};
 use crate::enduser::users::{ACCOUNT_ID, consented};
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{connect, notices, relay};
@@ -66,7 +66,7 @@ pub(super) async fn delete(
         let client = web::client_of(&state, &ctx, &key.owner.project_ref).await?.ok_or(invalid_api_key())?;
         let owner = Owner::Account { project, id };
         let decide = |look: &Look| {
-            let found = look.factor(factor).filter(|factor| factor.kind != Kind::Passkey).ok_or(no_factor())?;
+            let found = look.factor(factor).ok_or(no_factor())?;
             let gone = look.go_with(factor);
             let mut writes = Writes::default();
             let shown = writes.add(SHOWN, params![project, look.user, factor]);
