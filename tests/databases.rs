@@ -6903,6 +6903,117 @@ async fn the_data_api_switch_reaches_the_spec() {
     c.drop_test_databases().await;
 }
 
+/// An API token asks for a change of the Data API, and an admin decides (docs/data-api.md section 3).
+#[tokio::test]
+async fn a_tokens_change_of_the_data_api_waits_for_an_admin() {
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(auth, ws, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE nodes SET agent_version = '0.4.0'").execute(&app.owner_db).await.unwrap();
+    for sql in
+        ["CREATE TABLE notes (id int)", "ALTER TABLE notes ENABLE ROW LEVEL SECURITY", "CREATE TABLE plain (id int)"]
+    {
+        c.query(auth, id, json!({ "sql": sql, "read_only": false })).await.assert(StatusCode::OK, "");
+    }
+    let path = format!("/v1/projects/{project}/data-api");
+    let admin = app.add_member(auth, ws, "admin@example.com", "admin").await;
+    let dev = app.add_member(auth, ws, "dev@example.com", "developer").await;
+    let (_, token) = app.create_token(auth, ws, &["databases:write"], None).await;
+    let (_, reader) = app.create_token(auth, ws, &["databases:read"], None).await;
+    let decide = |approval: Uuid, what: &str| format!("/v1/approvals/{approval}/{what}");
+
+    // What is wrong with a request the agent reads itself, and nothing is decided for it.
+    app.patch(&path, &reader, json!({ "enabled": true })).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let r = app.patch(&path, &token, json!({ "enabled": true })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0], json!({ "field": "server_bypasses_rls", "code": "required" }), "{}", r.text);
+    app.patch(&path, &token, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+
+    let asked = app.patch(&path, &token, json!({ "enabled": true, "server_bypasses_rls": false })).await;
+    asked.assert(StatusCode::ACCEPTED, "");
+    assert_eq!((&asked.body["action"], &asked.body["status"]), (&json!("data_api.update"), &json!("pending")));
+    assert_eq!(
+        asked.body["resource"]["detail"],
+        "switch the Data API on; in production 0 tables open, 1 without a policy, 1 stay closed; \
+         the app's server obeys RLS; schemas public"
+    );
+    assert_eq!(
+        asked.body["resource"]["data_api"],
+        json!({ "enabled": true, "schemas": ["public"], "auto_rls": true, "server_bypasses_rls": false,
+                "max_rows": 1000, "anon_exact_count": true, "anon_timeout_ms": 3000, "user_timeout_ms": 8000,
+                "server_timeout_ms": 8000 })
+    );
+    assert_eq!(app.get(&path, auth).await.body["enabled"], false);
+    assert!(project_spec(&c, &db_ref).await.get("data_api").is_none());
+
+    // Somebody who may switch it on decides, with a recent sign-in.
+    let first = asked.id_at("/id");
+    app.post_empty(&decide(first, "approve"), &dev.auth).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post_empty(&decide(first, "approve"), &token).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    for (minutes, status, code) in [(11, StatusCode::FORBIDDEN, "recent_sign_in_required"), (0, StatusCode::OK, "")] {
+        sqlx::query("UPDATE sessions SET confirmed_at = now() - make_interval(mins => $2) WHERE account_id = $1")
+            .bind(admin.account_id)
+            .bind(minutes)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+        app.state.sessions.remove_where(|_| true);
+        app.post_empty(&decide(first, "approve"), &admin.auth).await.assert(status, code);
+    }
+    let r = app.get(&path, auth).await;
+    assert_eq!((&r.body["enabled"], &r.body["server_bypasses_rls"]), (&json!(true), &json!(false)), "{}", r.text);
+    assert_eq!(r.body["enabled_by"]["type"], "token", "{}", r.text);
+    assert_eq!(project_spec(&c, &db_ref).await["data_api"]["schemas"], json!(["public"]));
+
+    // It is for the setting that it was asked for: after another change it applies to nothing.
+    let asked = app.patch(&path, &token, json!({ "max_rows": 50, "schemas": ["public", "api"] })).await;
+    asked.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(
+        asked.body["resource"]["detail"],
+        "change the Data API; in production 0 tables open, 0 without a policy, 0 stay closed; 50 rows an answer; \
+         schemas public, api"
+    );
+    app.patch(&path, auth, json!({ "anon_timeout_ms": 1000 })).await.assert(StatusCode::OK, "");
+    let late = asked.id_at("/id");
+    app.post_empty(&decide(late, "approve"), &admin.auth).await.assert(StatusCode::CONFLICT, "data_api_changed");
+    let r = app.get(&format!("/v1/approvals/{late}"), auth).await;
+    assert_eq!((&r.body["status"], &r.body["resource"]["data_api"]["max_rows"]), (&json!("pending"), &json!(50)));
+    app.post(&decide(late, "reject"), &admin.auth, json!({})).await.assert(StatusCode::OK, "");
+    let r = app.get(&path, auth).await;
+    assert_eq!((&r.body["max_rows"], &r.body["schemas"]), (&json!(1000), &json!(["public"])), "{}", r.text);
+
+    // Switching off waits too: it stops an app.
+    let asked = app.patch(&path, &token, json!({ "enabled": false })).await;
+    asked.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(asked.body["resource"]["detail"], "switch the Data API off");
+    assert_eq!(app.get(&path, auth).await.body["enabled"], true);
+    app.post_empty(&decide(asked.id_at("/id"), "approve"), &admin.auth).await.assert(StatusCode::OK, "");
+    assert_eq!(app.get(&path, auth).await.body["enabled"], false);
+    assert!(project_spec(&c, &db_ref).await.get("data_api").is_none());
+
+    let events: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT action, actor_type, metadata -> 'requested_by' ->> 'type' FROM audit_events \
+          WHERE action LIKE 'data_api.%' AND project_id = $1 ORDER BY id",
+    )
+    .bind(project)
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    let of =
+        |action: &str, asked_by: Option<&str>| (action.to_owned(), "account".to_owned(), asked_by.map(str::to_owned));
+    let agent = Some("token");
+    assert_eq!(events, [of("data_api.enabled", agent), of("data_api.updated", None), of("data_api.disabled", agent)]);
+    c.drop_test_databases().await;
+}
+
 // ----------------------------------------------------- a server brought back from its backup
 
 /// What `recover` finds in the bucket for a database: one whole base backup (WAL-G writes the

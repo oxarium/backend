@@ -312,6 +312,7 @@ text_enum!(
         BillingEntitlement => "billing.entitlement",
         LedgerAdjust => "ledger.adjust",
         MigrationCutover => "migration.cutover",
+        DataApiUpdate => "data_api.update",
     }
 );
 
@@ -328,9 +329,9 @@ impl ApprovalAction {
     }
 
     /// Approving these outlives the approver's session (README "Recent sign-in"): a credential
-    /// that stays valid.
+    /// that stays valid, data that opens.
     pub fn needs_recent_sign_in(self) -> bool {
-        matches!(self, ApprovalAction::DatabaseCredentialsRotate)
+        matches!(self, ApprovalAction::DatabaseCredentialsRotate | ApprovalAction::DataApiUpdate)
     }
 
     /// Approving these runs nothing: the requester retries with `X-Approval-Id`.
