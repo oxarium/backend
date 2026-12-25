@@ -1555,6 +1555,91 @@ async fn a_second_run_writes_what_the_source_says_now() {
     w.cleanup().await;
 }
 
+impl World {
+    /// An import that waits for its cutover, and the production database that it goes to.
+    async fn ready_import(&self, source: &Source) -> (Uuid, String) {
+        let app = &self.stack.app;
+        let owner = &self.stack.owner.auth;
+        let create = format!("/v1/environments/{}/database", self.prod);
+        app.post_empty(&create, owner).await.assert(StatusCode::CREATED, "");
+        let ask = json!({ "supabase": { "database_url": source.url }, "request_cutover": false });
+        let r = app.post(&format!("/v1/projects/{}/imports", self.project), owner, ask).await;
+        r.assert(StatusCode::CREATED, "");
+        let id = r.id_at("/id");
+        self.converge().await;
+        assert_eq!(self.run().await, 1);
+        assert_eq!(self.import(id).await["state"], "ready");
+        (id, self.db_ref_of(self.prod).await.unwrap())
+    }
+
+    /// A cutover that does not come through: the import with its error.
+    async fn refused_cutover(&self, id: Uuid, code: &str) -> Value {
+        assert_eq!(self.run_cutover().await, 1);
+        let imp = self.import(id).await;
+        assert_eq!((&imp["state"], &imp["error"]["code"]), (&json!("ready"), &json!(code)), "{imp:#}");
+        imp
+    }
+
+    /// Statements in one of the databases, as its superuser.
+    async fn in_database(&self, db_ref: &str, sql: &str) {
+        let mut db = self.target(db_ref).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&mut db).await.unwrap();
+        db.close().await.ok();
+    }
+}
+
+/// No row is there whose owner is not: whatever refuses the restore does so before a user is written, the users come
+/// before the database, and a run after one that failed writes them again.
+#[tokio::test]
+async fn a_cutover_writes_the_users_before_their_rows() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (id, prod_ref) = w.ready_import(&source).await;
+
+    // Somebody's table in production: refused before a user is written.
+    w.in_database(&prod_ref, "CREATE TABLE public.mine (id int)").await;
+    let approval = w.approve_cutover(id).await;
+    let detail = w.text(&format!("SELECT detail FROM approvals WHERE id = '{approval}'")).await.unwrap();
+    assert!(detail.contains("import 6 users with 0 sessions, restore 2 tables (6 rows) into production"), "{detail}");
+    w.refused_cutover(id, "target_not_empty").await;
+    assert_eq!(w.ws_scalar(IMPORTED).await, 0, "nobody was written");
+
+    // The restore's commit fails: the users are there, and no row is.
+    let late = "DROP TABLE public.mine; CREATE SCHEMA late; \
+                CREATE TABLE late.once (id int UNIQUE DEFERRABLE INITIALLY DEFERRED); \
+                CREATE FUNCTION late.twice() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER \
+                    AS $$ BEGIN INSERT INTO late.once VALUES (1); END $$; \
+                CREATE EVENT TRIGGER late ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION late.twice()";
+    w.in_database(&prod_ref, late).await;
+    w.approve_cutover(id).await;
+    let imp = w.refused_cutover(id, "restore_failed").await;
+    let cut = &imp["report"]["cutover"];
+    assert_eq!((&cut["users"]["inserted"], &cut["database"]["committing"]), (&json!(6), &json!(true)), "{cut:#}");
+    assert_eq!(w.ws_scalar(IMPORTED).await, 6);
+    let tables = "SELECT count(*) FROM pg_class WHERE relname IN ('profiles', 'notes')";
+    assert_eq!(w.rows(&prod_ref, tables).await, 0);
+
+    // Somebody signs up at the source, and gets a row there. The next run brings both.
+    let new = Uuid::now_v7();
+    let sql = format!(
+        "INSERT INTO auth.users (id, email) VALUES ('{new}', 'new@example.com'); \
+         INSERT INTO public.profiles (id, name) VALUES ('{new}', 'New')"
+    );
+    at_source(&source, &sql).await;
+    w.in_database(&prod_ref, "DROP EVENT TRIGGER late; DROP SCHEMA late CASCADE").await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!((&cut["users"]["users"], &cut["database"]["rows"]), (&json!(7), &json!(7)), "{cut:#}");
+    assert!(cut["database"].get("committing").is_none(), "{cut:#}");
+    assert_ne!(w.account(new).await, Value::Null);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
 /// Users of the workspace whom no account names.
 const WITHOUT_ACCOUNT: &str =
     "SELECT count(*) FROM auth.users u WHERE NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id)";

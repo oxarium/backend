@@ -783,10 +783,6 @@ async fn end(
 /// What the approval says will be written, with the users' sessions or without.
 fn cutover_detail(report: &Report, with_sessions: bool) -> String {
     let mut parts = Vec::new();
-    if let Some(db) = &report.database {
-        let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
-        parts.push(format!("restore {} tables ({rows} rows) into production", db.tables.len()));
-    }
     if let Some(auth) = &report.auth {
         let less =
             [(auth.not_imported, "do not come"), (auth.app_metadata_left, "come closed (app_metadata over 1 KiB)")];
@@ -801,6 +797,10 @@ fn cutover_detail(report: &Report, with_sessions: bool) -> String {
         if with_sessions && auth.sessions.as_ref().is_some_and(|sessions| sessions.random_tokens > 0) {
             parts.push("keep the sealed connection to the source for up to 24 hours for newer tokens".to_owned());
         }
+    }
+    if let Some(db) = &report.database {
+        let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
+        parts.push(format!("restore {} tables ({rows} rows) into production", db.tables.len()));
     }
     if let Some(b) = &report.biome {
         parts.push(format!(
