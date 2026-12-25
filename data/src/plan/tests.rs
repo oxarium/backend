@@ -423,9 +423,9 @@ fn a_repeated_filter_reuses_its_parameter() {
     let mut q = format!("select=id,posts(title)&posts.title=eq.{}", "v".repeat(30_000));
     q.push_str(&"&posts=not.is.null".repeat(99));
     let p = run("users", &q, Role::Anon, Count::Exact).unwrap_or_else(|e| panic!("{e:?}"));
-    let bytes: usize = p.params.iter().map(|x| x.value.len()).sum();
+    let bytes: usize = p.params.iter().map(|x| x.value.as_bytes().len()).sum();
     assert!(bytes <= q.len(), "{bytes} bytes of parameters from a request of {}", q.len());
-    assert_eq!(p.params.iter().filter(|x| x.value.len() == 30_000).count(), 1);
+    assert_eq!(p.params.iter().filter(|x| x.value.as_bytes().len() == 30_000).count(), 1);
     // A JSON key in a repeated filter too.
     let p = plan("select=id,posts(title)&posts.tags->>0=eq.a&posts=not.is.null&posts=not.is.null");
     assert_eq!(p.params.iter().filter(|x| x.value == "0").count(), 1, "{:?}", p.params);
@@ -454,6 +454,10 @@ fn an_embed_of_empty_embeds_is_not_in_the_answer() {
     assert!(p.sql.contains("EXISTS (SELECT 1 FROM \"public\".\"comments\""), "{}", p.sql);
 }
 
+fn body(json: &str, columns: Option<&[String]>, array_allowed: bool) -> Result<Body, PlanError> {
+    read_body(&bytes::Bytes::copy_from_slice(json.as_bytes()), columns, array_allowed)
+}
+
 fn write_plan(
     relation: &str,
     q: &str,
@@ -468,25 +472,27 @@ fn write_plan(
 
 #[test]
 fn a_body_is_one_object_or_objects_with_the_same_keys() {
-    let one = read_body(br#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
+    let one = body(r#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
     assert_eq!((one.keys.clone(), one.array), (vec!["email".to_owned(), "name".to_owned()], false), "sorted");
-    let many = read_body(br#"[{"name":"Ann","id":1},{"id":2,"name":"Bo"}]"#, None, true).unwrap();
+    let many = body(r#"[{"name":"Ann","id":1},{"id":2,"name":"Bo"}]"#, None, true).unwrap();
     assert_eq!((many.keys.len(), many.array), (2, true));
-    let e = read_body(br#"[{"name":"Ann"},{"id":2}]"#, None, true).unwrap_err();
+    let e = body(r#"[{"name":"Ann"},{"id":2}]"#, None, true).unwrap_err();
     assert_eq!((e.code, e.message.as_str()), ("PGRST102", "All object keys must match"));
-    let named = read_body(br#"[{"name":"Ann"},{"id":2}]"#, Some(&["name".to_owned()]), true).unwrap();
+    let named = body(r#"[{"name":"Ann"},{"id":2}]"#, Some(&["name".to_owned()]), true).unwrap();
     assert_eq!(named.keys, ["name"], "columns names what is read");
-    for bad in [&b""[..], b"nope", b"1", b"[1]", b"\"x\""] {
-        assert_eq!(read_body(bad, None, true).unwrap_err().code, "PGRST102");
+    for bad in ["", "nope", "1", "[1]", "\"x\""] {
+        assert_eq!(body(bad, None, true).unwrap_err().code, "PGRST102");
     }
-    assert_eq!(read_body(b"[]", None, false).unwrap_err().code, "PGRST102", "an update takes one object");
-    assert!(read_body(b"[]", None, true).unwrap().keys.is_empty());
+    let twice = body("{}", Some(&["b".to_owned(), "a".to_owned(), "b".to_owned()]), true).unwrap();
+    assert_eq!(twice.keys, ["a", "b"], "a column is written once");
+    assert_eq!(body("[]", None, false).unwrap_err().code, "PGRST102", "an update takes one object");
+    assert!(body("[]", None, true).unwrap().keys.is_empty());
 }
 
 #[test]
 fn an_insert_reads_the_body_into_the_row_type() {
-    let body = read_body(br#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
-    let p = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &body, conflict: None }, false).unwrap();
+    let ann = body(r#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
+    let p = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &ann, conflict: None }, false).unwrap();
     assert!(
         p.sql.starts_with(
             "WITH w AS (INSERT INTO \"public\".\"users\" AS t1 (\"email\", \"name\") SELECT x2.\"email\", x2.\"name\" \
@@ -496,7 +502,7 @@ fn an_insert_reads_the_body_into_the_row_type() {
         p.sql
     );
     assert!(!p.sql.contains("RETURNING"), "without the rows nothing is returned: {}", p.sql);
-    assert_eq!(p.params, [Param { value: body.json.clone(), type_oid: oid::JSON }]);
+    assert_eq!(p.params, [Param { value: Text::Body(ann.json.clone()), type_oid: oid::JSON }]);
     assert!(!p.sql.contains("Ann"), "no byte of the body in the SQL");
 
     // The rows back: RETURNING what the answer reads, and the embed reads its own table.
@@ -504,7 +510,7 @@ fn an_insert_reads_the_body_into_the_row_type() {
         "posts",
         "select=id,title,users(name)",
         Role::Authenticated,
-        WriteKind::Insert { body: &read_body(br#"[{"title":"a","user_id":1}]"#, None, true).unwrap(), conflict: None },
+        WriteKind::Insert { body: &body(r#"[{"title":"a","user_id":1}]"#, None, true).unwrap(), conflict: None },
         true,
     )
     .unwrap();
@@ -517,17 +523,24 @@ fn an_insert_reads_the_body_into_the_row_type() {
     assert!(p.sql.contains("FROM \"public\".\"users\""), "{}", p.sql);
 
     // A key that is not a column the caller may read.
-    let body = read_body(br#"{"nope":1}"#, None, true).unwrap();
-    let e = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &body, conflict: None }, false).unwrap_err();
+    let refused = |json: &str| {
+        let body = body(json, None, true).unwrap();
+        write_plan("users", "", Role::Anon, WriteKind::Insert { body: &body, conflict: None }, false).unwrap_err()
+    };
+    let e = refused(r#"{"nope":1}"#);
     assert_eq!((e.status, e.code), (400, "PGRST204"));
     assert_eq!(e.message, "Could not find the 'nope' column of 'users' in the schema cache");
+    assert!(
+        refused(&format!(r#"{{"{}":1}}"#, "k".repeat(100_000))).message.len() < 256,
+        "a name is not repeated whole"
+    );
 }
 
 #[test]
 fn an_upsert_merges_on_the_primary_key_or_on_conflict() {
-    let body = read_body(br#"{"id":1,"name":"Ann"}"#, None, true).unwrap();
+    let ann = body(r#"{"id":1,"name":"Ann"}"#, None, true).unwrap();
     let merge =
-        |q: &str, c| write_plan("users", q, Role::Service, WriteKind::Insert { body: &body, conflict: Some(c) }, false);
+        |q: &str, c| write_plan("users", q, Role::Service, WriteKind::Insert { body: &ann, conflict: Some(c) }, false);
     let p = merge("", Conflict::Merge).unwrap();
     assert!(
         p.sql.contains(
@@ -544,7 +557,7 @@ fn an_upsert_merges_on_the_primary_key_or_on_conflict() {
         "wide",
         "",
         Role::Service,
-        WriteKind::Insert { body: &read_body(b"{}", None, true).unwrap(), conflict: Some(Conflict::Merge) },
+        WriteKind::Insert { body: &body("{}", None, true).unwrap(), conflict: Some(Conflict::Merge) },
         false,
     )
     .unwrap_err();
@@ -553,8 +566,8 @@ fn an_upsert_merges_on_the_primary_key_or_on_conflict() {
 
 #[test]
 fn updates_and_deletes_need_a_filter_from_visitors() {
-    let body = read_body(br#"{"name":"Bo"}"#, None, false).unwrap();
-    let update = |q: &str, role| write_plan("users", q, role, WriteKind::Update { body: &body }, false);
+    let bo = body(r#"{"name":"Bo"}"#, None, false).unwrap();
+    let update = |q: &str, role| write_plan("users", q, role, WriteKind::Update { body: &bo }, false);
     let p = update("id=eq.1", Role::Anon).unwrap();
     assert!(
         p.sql.starts_with(
@@ -586,7 +599,7 @@ fn updates_and_deletes_need_a_filter_from_visitors() {
         "users",
         "id=eq.1",
         Role::Anon,
-        WriteKind::Update { body: &read_body(b"{}", None, false).unwrap() },
+        WriteKind::Update { body: &body("{}", None, false).unwrap() },
         false,
     )
     .unwrap();
@@ -595,19 +608,16 @@ fn updates_and_deletes_need_a_filter_from_visitors() {
 
 #[test]
 fn missing_default_writes_each_group_of_objects_with_its_own_keys() {
-    let body = read_body(
-        br#"[{"id":1,"name":"Ann"},{"id":2},{"id":3,"name":"Cy"}]"#,
-        Some(&["id".into(), "name".into()]),
-        true,
-    )
-    .unwrap();
+    let rows =
+        body(r#"[{"id":1,"name":"Ann"},{"id":2},{"id":3,"name":"Cy"}]"#, Some(&["id".into(), "name".into()]), true)
+            .unwrap();
     let query = parse_query("columns=id,name", &Limits::default()).unwrap();
     let write = |missing_default| Write {
         schema: "public",
         relation: "users",
         query: &query,
         role: Role::Service,
-        kind: WriteKind::Insert { body: &body, conflict: None },
+        kind: WriteKind::Insert { body: &rows, conflict: None },
         representation: true,
         missing_default,
     };
@@ -623,12 +633,47 @@ fn missing_default_writes_each_group_of_objects_with_its_own_keys() {
         p.sql
     );
     assert!(p.sql.contains("w AS (SELECT * FROM w0 UNION ALL SELECT * FROM w1)"), "{}", p.sql);
-    let values: Vec<&str> = p.params.iter().map(|p| p.value.as_str()).collect();
     // The two bodies; the answer's objects are the rows themselves.
-    assert_eq!(values, [r#"[{"id":1,"name":"Ann"},{"id":3,"name":"Cy"}]"#, r#"[{"id":2}]"#]);
+    let values: Vec<&Text> = p.params.iter().map(|p| &p.value).collect();
+    assert_eq!(values.len(), 2);
+    assert_eq!(*values[0], r#"[{"id":1,"name":"Ann"},{"id":3,"name":"Cy"}]"#);
+    assert_eq!(*values[1], r#"[{"id":2}]"#);
     // Without it, one statement, the missing name null.
     let p = plan_write(&fixture(), &write(false), &PlanLimits::default()).unwrap();
     assert!(p.sql.starts_with("WITH w AS (INSERT"), "{}", p.sql);
-    assert_eq!(p.params[0].value, body.json);
-    assert!(p.params[1..].iter().all(|p| !p.value.starts_with('[')));
+    assert_eq!(p.params[0].value, Text::Body(rows.json.clone()));
+    assert!(p.params[1..].iter().all(|p| !p.value.as_bytes().starts_with(b"[")));
+    // A column that the table does not have, whether an object has it or not.
+    let query = parse_query("columns=id,nope", &Limits::default()).unwrap();
+    let rows = body(r#"[{"id":1},{"id":2}]"#, query.columns.as_deref(), true).unwrap();
+    let kind = WriteKind::Insert { body: &rows, conflict: None };
+    let e = plan_write(&fixture(), &Write { query: &query, kind, ..write(true) }, &PlanLimits::default()).unwrap_err();
+    assert_eq!(e.code, "PGRST204");
+}
+
+#[test]
+fn a_statement_has_a_longest_text() {
+    let few = PlanLimits { max_sql: 1000, ..PlanLimits::default() };
+    let query = parse_query(&format!("select={}", vec!["name"; 100].join(",")), &Limits::default()).unwrap();
+    let read = Read { schema: "public", relation: "users", query: &query, count: Count::None, role: Role::Anon };
+    assert!(plan_read(&fixture(), &read, &PlanLimits::default()).is_ok());
+    let e = plan_read(&fixture(), &read, &few).unwrap_err();
+    assert_eq!((e.status, e.code), (400, "PGRST100"), "{}", e.message);
+    // Each set of keys repeats the columns, written and returned.
+    let query = parse_query("columns=id,name,email,data", &Limits::default()).unwrap();
+    let rows = body(r#"[{"id":1},{"name":"a"},{"email":"b"},{"data":1},{}]"#, query.columns.as_deref(), true).unwrap();
+    for representation in [false, true] {
+        let write = Write {
+            schema: "public",
+            relation: "users",
+            query: &query,
+            role: Role::Service,
+            kind: WriteKind::Insert { body: &rows, conflict: None },
+            representation,
+            missing_default: true,
+        };
+        assert!(plan_write(&fixture(), &write, &PlanLimits::default()).is_ok());
+        let short = PlanLimits { max_sql: 600, ..few };
+        assert_eq!(plan_write(&fixture(), &write, &short).unwrap_err().code, "PGRST100");
+    }
 }
