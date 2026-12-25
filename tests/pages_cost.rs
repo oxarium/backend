@@ -64,7 +64,8 @@ async fn the_ways_over_the_pages() {
             let before = state.wsdb.counts();
             browser.enter(&site.a).await;
             again = fewest(again, before, state.wsdb.counts());
-            assert!(browser.code().is_some(), "{}", browser.page.text);
+            // The account's step counts for one code, the person's for as long as they are signed in.
+            assert_eq!(browser.asks("/signin/step"), project.is_some(), "{}", browser.page.text);
 
             let mut browser = Browser::at(&site, &site.a).await;
             browser.send("/signin/email", &[("email", EMAIL)]).await;
