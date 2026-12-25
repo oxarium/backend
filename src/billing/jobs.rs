@@ -22,6 +22,7 @@ use crate::repo::audit::Resource;
 use crate::service::AuditCtx;
 use crate::service::billing::checkout;
 use crate::state::AppState;
+use crate::wsdb::{self, statement};
 
 /// Workspaces one pass visits.
 const WORKSPACES: i64 = 20;
@@ -282,17 +283,23 @@ pub async fn send_mail(state: &AppState, workspace_id: Uuid) -> AppResult<usize>
     let Some(sender) = crate::enduser::mail::sender_for(state, workspace_id, settings.as_ref()) else {
         return Ok(0);
     };
-    let rows: Vec<MailRow> = conn
-        .query(
-            "UPDATE billing.mail_queue m SET sent_at = now() \
-              WHERE m.id IN (SELECT id FROM billing.mail_queue \
-                              WHERE sent_at IS NULL AND created_at >= now() - interval '3 days' \
-                              ORDER BY created_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) \
-             RETURNING jsonb_build_object('id', m.id, 'recipient', m.recipient, \
-                                          'subject', m.subject, 'body_text', m.body_text)",
-            params![MAIL_BATCH],
-        )
+    // The claim counts only once its answer is here: when that never comes, the mail waits for the next pass.
+    let claimed = conn
+        .run(&[
+            statement("BEGIN", Vec::new()),
+            statement(
+                "UPDATE billing.mail_queue m SET sent_at = now() \
+                  WHERE m.id IN (SELECT id FROM billing.mail_queue \
+                                  WHERE sent_at IS NULL AND created_at >= now() - interval '3 days' \
+                                  ORDER BY created_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) \
+                 RETURNING jsonb_build_object('id', m.id, 'recipient', m.recipient, \
+                                              'subject', m.subject, 'body_text', m.body_text)",
+                params![MAIL_BATCH],
+            ),
+        ])
         .await?;
+    conn.commit().await?;
+    let rows: Vec<MailRow> = claimed.last().map(wsdb::rows).transpose()?.unwrap_or_default();
     let limits = &state.enduser.limits;
     let mut released = Vec::new();
     let mut sent = 0;

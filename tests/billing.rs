@@ -761,6 +761,50 @@ fn multipart(name: &str, content_type: &str, bytes: &[u8]) -> (String, Vec<u8>) 
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
+/// Mail is claimed before it leaves, so that it leaves at most once. A claim whose answer nobody got is
+/// none: the mail leaves with the next pass.
+#[tokio::test]
+async fn mail_leaves_after_a_claim_that_was_cut() {
+    let shop = Shop::open().await;
+    let (state, ws) = (&shop.stack.app.state, shop.stack.owner.workspace_id);
+    let send = || oxarium_backend::billing::jobs::send_mail(state, ws);
+    // The claim waits for a lock that another session has.
+    shop.exec(
+        "INSERT INTO billing.mail_queue (id, project_id, kind, recipient, subject, body_text) \
+         VALUES (gen_random_uuid(), gen_random_uuid(), 'receipt', 'ana@example.com', 'Paid', 'Paid'); \
+         CREATE FUNCTION billing.held() RETURNS trigger LANGUAGE plpgsql AS \
+             'BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NEW; END'; \
+         CREATE TRIGGER held BEFORE UPDATE ON billing.mail_queue FOR EACH ROW EXECUTE FUNCTION billing.held()",
+    )
+    .await;
+    let mut other = shop.stack.admin().await;
+    sqlx::raw_sql("SELECT pg_advisory_lock(1)").execute(&mut other).await.unwrap();
+    let waits = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+    let claiming = async {
+        while shop.count(waits).await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        sent = send() => panic!("nothing held the claim: {sent:?}"),
+        () = claiming => {}
+    }
+    sqlx::raw_sql("SELECT pg_advisory_unlock(1)").execute(&mut other).await.unwrap();
+
+    let mut sent = 0;
+    for _ in 0..100 {
+        sent = send().await.unwrap();
+        if sent > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mails = state.mailer.captured().into_iter().filter(|m| m.to == "ana@example.com").count();
+    assert_eq!((sent, mails), (1, 1), "sent by a later pass, and captured");
+    shop.close().await;
+}
+
 #[tokio::test]
 async fn manual_transfer_is_reviewed_by_an_admin() {
     let shop = Shop::open().await;
