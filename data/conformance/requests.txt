@@ -268,5 +268,27 @@ POST /rpc/echo ## body: [{"k":1},{"k":2}]
 POST /notes?columns=id,body,created&select=id,body,created ## Prefer: return=representation,missing=default ## body: [{"id":30,"body":"with date","created":"2026-06-01T00:00:00Z"},{"id":31,"body":"default date"}]
 POST /notes?columns=id,body,created&select=id,body,created ## Prefer: return=representation ## body: [{"id":32,"body":"null date"}]
 GET /notes?select=id,author_id,body,tag,created&order=id
+# --- One object: a write or a call with another number of rows changes nothing
+PATCH /tasks?team=eq.7&select=id,title ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+PATCH /tasks?team=eq.7 ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+PATCH /tasks?id=eq.99&select=id ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: {"title":"none"}
+GET /tasks?order=id
+DELETE /tasks?team=eq.7 ## Accept: application/vnd.pgrst.object+json
+DELETE /tasks?id=eq.99&select=id ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json
+POST /tasks ## Accept: application/vnd.pgrst.object+json ## body: [{"id":5},{"id":6}]
+POST /tasks?select=id ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: [{"id":5},{"id":6}]
+POST /tasks?select=id ## Prefer: return=representation,resolution=merge-duplicates ## Accept: application/vnd.pgrst.object+json ## body: [{"id":1,"team":8},{"id":6,"team":8}]
+POST /tasks?select=id ## Prefer: return=representation,resolution=ignore-duplicates ## Accept: application/vnd.pgrst.object+json ## body: {"id":1,"team":8}
+POST /rpc/add_tasks ## Accept: application/vnd.pgrst.object+json ## body: {"n":2}
+POST /rpc/add_tasks ## Accept: application/vnd.pgrst.object+json ## body: {"n":0}
+GET /rpc/of_team?n=7 ## Accept: application/vnd.pgrst.object+json
+GET /tasks?order=id
+PATCH /tasks?id=eq.4&select=id,title ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: {"title":"one"}
+POST /rpc/add_tasks?select=id ## Accept: application/vnd.pgrst.object+json ## body: {"n":1}
+POST /rpc/add_task?select=id ## Accept: application/vnd.pgrst.object+json
+GET /rpc/of_team?n=1&select=title ## Accept: application/vnd.pgrst.object+json
+GET /rpc/first_author?select=id,name ## Accept: application/vnd.pgrst.object+json
+GET /rpc/add?a=1&b=2 ## Accept: application/vnd.pgrst.object+json
+GET /tasks?order=id
 # Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
 DELETE /notes
