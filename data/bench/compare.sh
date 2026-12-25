@@ -6,7 +6,7 @@
 # compare.sh <oxa-data url> <postgrest url> <oxa-data pid> <postgrest pid>
 # FIRST, SECOND: the servers' names in the output; every one but "postgrest" is called as oxa-data is
 # (two builds of it beside each other: `data-versions.yml`).
-# SETS: "reads", "writes" or both. PGURI: the database, to count what a delete run deleted.
+# SETS: "reads", "writes" or both; ONLY: the names of the rows to run. PGURI: the database, to count what a delete run deleted.
 set -euo pipefail
 OXA=$1 PGRST=$2 OXA_PID=$3 PGRST_PID=$4
 FIRST=${FIRST:-oxa-data} SECOND=${SECOND:-postgrest}
@@ -104,6 +104,7 @@ run() { # server url pid query-name query connections [write kind]
 
 echo "# server query connections answers/s p50 p95 p99 non-2xx socket-errors cpu-us/answer pg-cpu-us/answer"
 both() { # round name path connections [kind]
+  if [ -n "${ONLY:-}" ] && [[ " $ONLY " != *" $2 "* ]]; then return 0; fi
   if [ $(($1 % 2)) = 1 ]; then
     run "$FIRST" "$OXA" "$OXA_PID" "$2" "$3" "$4" "${5:-}"; run "$SECOND" "$PGRST" "$PGRST_PID" "$2" "$3" "$4" "${5:-}"
   else

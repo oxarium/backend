@@ -27,6 +27,7 @@ jobs:
     env:
       BEFORE: ${{ inputs.before }}
       ROUNDS: ${{ inputs.rounds || '3' }}
+      ONLY: one rpc_value insert_one
     services:
       postgres:
         image: postgres:18
