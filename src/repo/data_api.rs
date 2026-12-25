@@ -19,6 +19,10 @@ pub struct DataApiRow {
     pub server_bypasses_rls: Option<bool>,
     pub max_rows: i32,
     pub anon_exact_count: bool,
+    /// How long a statement of a visitor, of a signed-in user and with the secret key may run.
+    pub anon_timeout_ms: i32,
+    pub user_timeout_ms: i32,
+    pub server_timeout_ms: i32,
 }
 
 impl DataApiRow {
@@ -35,12 +39,16 @@ impl DataApiRow {
             server_bypasses_rls: None,
             max_rows: 1000,
             anon_exact_count: true,
+            anon_timeout_ms: 3000,
+            user_timeout_ms: 8000,
+            server_timeout_ms: 8000,
         }
     }
 }
 
 const COLUMNS: &str = "project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, schemas, \
-                       auto_rls, server_bypasses_rls, max_rows, anon_exact_count";
+                       auto_rls, server_bypasses_rls, max_rows, anon_exact_count, anon_timeout_ms, user_timeout_ms, \
+                       server_timeout_ms";
 
 /// NOTIFY channel of `GET /agent/v1/data/projects` (payload: the new generation).
 pub const GENERATION_CHANNEL: &str = "oxarium_data_generation";
@@ -72,14 +80,17 @@ pub async fn get_or_default(db: impl PgExecutor<'_>, project_id: Uuid) -> Result
 pub async fn put(conn: &mut PgConnection, row: &DataApiRow) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO project_data_api (project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, \
-                                       schemas, auto_rls, server_bypasses_rls, max_rows, anon_exact_count) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                                       schemas, auto_rls, server_bypasses_rls, max_rows, anon_exact_count, \
+                                       anon_timeout_ms, user_timeout_ms, server_timeout_ms) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
          ON CONFLICT (project_id) DO UPDATE SET \
            enabled = EXCLUDED.enabled, enabled_at = EXCLUDED.enabled_at, enabled_by_type = EXCLUDED.enabled_by_type, \
            enabled_by_id = EXCLUDED.enabled_by_id, enabled_by_name = EXCLUDED.enabled_by_name, \
            schemas = EXCLUDED.schemas, auto_rls = EXCLUDED.auto_rls, \
            server_bypasses_rls = EXCLUDED.server_bypasses_rls, max_rows = EXCLUDED.max_rows, \
-           anon_exact_count = EXCLUDED.anon_exact_count, updated_at = now()",
+           anon_exact_count = EXCLUDED.anon_exact_count, anon_timeout_ms = EXCLUDED.anon_timeout_ms, \
+           user_timeout_ms = EXCLUDED.user_timeout_ms, server_timeout_ms = EXCLUDED.server_timeout_ms, \
+           updated_at = now()",
     )
     .bind(row.project_id)
     .bind(row.enabled)
@@ -92,6 +103,9 @@ pub async fn put(conn: &mut PgConnection, row: &DataApiRow) -> Result<(), sqlx::
     .bind(row.server_bypasses_rls)
     .bind(row.max_rows)
     .bind(row.anon_exact_count)
+    .bind(row.anon_timeout_ms)
+    .bind(row.user_timeout_ms)
+    .bind(row.server_timeout_ms)
     .execute(conn)
     .await
     .map(|_| ())
@@ -153,6 +167,12 @@ pub struct EnvironmentState {
     /// Why no node runs the Data API's service: its workload's `unschedulable_reason` while it has
     /// no instance.
     pub unplaced: Option<String>,
+    /// A preview that is suspended: its address is not served.
+    pub suspended: bool,
+    /// A running instance of the Data API's service has the database: the snapshot it serves with
+    /// (0117) is the newest, which holds every database that is served, or at least the first one
+    /// that holds this database.
+    pub held: bool,
 }
 
 pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<EnvironmentState>, sqlx::Error> {
@@ -161,7 +181,13 @@ pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<V
                 i.postgres -> 'data_api' ->> 'state' AS state, i.postgres -> 'data_api' ->> 'error' AS error, \
                 coalesce(d.status = 'ready' AND i.state = 'sleeping', false) AS asleep, x.error AS serve_error, \
                 (SELECT w.unschedulable_reason FROM system_workloads w WHERE w.name = $2 \
-                    AND NOT EXISTS (SELECT 1 FROM instances p WHERE p.workload_id = w.id)) AS unplaced \
+                    AND NOT EXISTS (SELECT 1 FROM instances p WHERE p.workload_id = w.id)) AS unplaced, \
+                e.suspended_at IS NOT NULL AS suspended, \
+                EXISTS (SELECT 1 FROM data_api_holders h JOIN instances p ON p.id = h.instance_id \
+                          CROSS JOIN fleet_state f LEFT JOIN data_api_served s ON s.database_id = d.id \
+                         WHERE p.state = 'running' AND p.address IS NOT NULL \
+                           AND h.generation BETWEEN LEAST(s.generation, f.data_generation) AND f.data_generation) \
+                    AS held \
            FROM environments e \
            LEFT JOIN databases d ON d.environment_id = e.id AND d.kind = 'project' AND d.deleted_at IS NULL \
            LEFT JOIN instances i ON i.id = d.instance_id \
@@ -173,6 +199,36 @@ pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<V
     .bind(crate::db::DATA_WORKLOAD)
     .fetch_all(db)
     .await
+}
+
+/// Notes which databases the snapshot of `generation` holds, each with the first one that did
+/// ([`EnvironmentState::held`]). A snapshot that was built late takes nothing from a newer one.
+pub async fn note_served(db: impl PgExecutor<'_>, databases: &[Uuid], generation: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH gone AS (DELETE FROM data_api_served WHERE database_id <> ALL($1) AND generation < $2) \
+         INSERT INTO data_api_served (database_id, generation) SELECT d, $2 FROM unnest($1) AS d \
+         ON CONFLICT (database_id) DO NOTHING",
+    )
+    .bind(databases)
+    .bind(generation)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Notes the generation of the snapshot that a `data` instance serves with (0: none yet). Nothing
+/// is written while that stays the same, not even a lock: each asks about once a minute.
+pub async fn note_holder(db: impl PgExecutor<'_>, instance_id: Uuid, generation: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO data_api_holders (instance_id, generation) SELECT $1, $2 \
+          WHERE NOT EXISTS (SELECT 1 FROM data_api_holders WHERE instance_id = $1 AND generation = $2) \
+         ON CONFLICT (instance_id) DO UPDATE SET generation = EXCLUDED.generation",
+    )
+    .bind(instance_id)
+    .bind(generation)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// The project's API host label while its host is served (the workspace's sign-in is on, the

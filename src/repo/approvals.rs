@@ -29,6 +29,7 @@ struct ApprovalRow {
     database_ref: Option<String>,
     deployment_id: Option<Uuid>,
     service_id: Option<Uuid>,
+    data_api: Option<Value>,
     detail: Option<String>,
     #[sqlx(try_from = "String")]
     status: ApprovalStatus,
@@ -68,6 +69,7 @@ impl From<ApprovalRow> for Approval {
                 database_ref: r.database_ref,
                 deployment_id: r.deployment_id,
                 service_id: r.service_id,
+                data_api: r.data_api,
                 detail: r.detail,
             },
             requested_by: Actor::from_columns(&r.requested_by_type, r.requested_by_id, r.requested_by_name),
@@ -101,16 +103,17 @@ pub struct NewApproval<'a> {
     pub compute: Option<ComputeTarget>,
     /// `billing.*` and `ledger.adjust` only.
     pub billing: Option<BillingTarget>,
-    /// `user.ban`, `user.unban` only.
+    /// `user.ban`, `user.unban` and `data_api.update` only.
     pub end_user: Option<EndUserTarget>,
 }
 
 /// What a `user.ban` or `user.unban` approval is about: an account of the
-/// project, by its id (never its address).
+/// project, by its id (never its address). A `data_api.update` is about the
+/// project's setting for its end users.
 pub struct EndUserTarget {
     /// Shown to approvers (≤ 300 characters).
     pub detail: String,
-    /// The account and the ban to apply on approval.
+    /// The account and the ban to apply on approval, or the setting before and after.
     pub params: Value,
 }
 
@@ -200,7 +203,8 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, 
     let row: Option<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
+                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
@@ -223,7 +227,8 @@ pub async fn list(
     let rows: Vec<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
+                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \

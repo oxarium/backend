@@ -259,6 +259,7 @@ pub async fn maintenance(state: &AppState) {
         let rolled = async {
             let mut conn = state.db.acquire().await?;
             repo::databases::roll_up_metrics(&mut conn).await?;
+            repo::data_api_metrics::roll_up(&mut conn).await?;
             conn.done();
             Ok::<(), sqlx::Error>(())
         };

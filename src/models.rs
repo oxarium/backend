@@ -241,6 +241,8 @@ pub struct ApprovalResource {
     pub deployment_id: Option<Uuid>,
     /// `service.*` only.
     pub service_id: Option<Uuid>,
+    /// `data_api.update` only: the whole setting as it was asked for.
+    pub data_api: Option<serde_json::Value>,
     pub detail: Option<String>,
 }
 

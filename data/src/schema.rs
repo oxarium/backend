@@ -86,6 +86,8 @@ pub struct Function {
     /// `RETURNS SETOF` / `TABLE`.
     pub set: bool,
     pub returns: Returns,
+    /// The `statement_timeout` that it sets for itself, in milliseconds (0: none).
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
