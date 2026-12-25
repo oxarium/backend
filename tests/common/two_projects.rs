@@ -4,6 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use data_encoding::BASE64URL_NOPAD;
@@ -212,6 +213,70 @@ impl Site {
         let mut coded = mails.filter_map(|mail| Some((code_of(&mail.text)?.to_owned(), mail.text)));
         coded.next().expect("a mail with a code")
     }
+}
+
+impl Site {
+    /// The tables of the Workspace DB and of the control database whose rows hold one of `needles` as text.
+    pub async fn tables_holding(&self, needles: &[&str]) -> Vec<String> {
+        let needles: Vec<String> = needles.iter().map(|needle| format!("%{needle}%")).collect();
+        let mut found = Vec::new();
+        let mut admin = self.stack.admin().await;
+        let mut owner = self.stack.app.owner_db.acquire().await.unwrap();
+        for (db, conn) in [("workspace", &mut admin), ("control", &mut *owner)] {
+            let tables: Vec<(String, String)> = sqlx::query_as(
+                "SELECT table_schema, table_name FROM information_schema.tables \
+                  WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            for (schema, table) in tables {
+                let sql = format!("SELECT count(*) FROM \"{schema}\".\"{table}\" x WHERE x::text LIKE ANY ($1)");
+                let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .bind(&needles)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap_or_else(|e| panic!("{db} {schema}.{table}: {e}"));
+                if n > 0 {
+                    found.push(format!("{db} {schema}.{table}"));
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Every log line of this test binary from the first call on, at TRACE level.
+pub fn captured_logs() -> Arc<Mutex<Vec<u8>>> {
+    #[derive(Clone)]
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
+        type Writer = Writer;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+    static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(Writer(buffer.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        buffer
+    })
+    .clone()
 }
 
 /// The six-digit code of a mail's text, if it has one.

@@ -697,10 +697,10 @@ mod tests {
 
     #[test]
     fn the_factors_show_at_the_user_and_not_in_a_list() {
-        let stored = r#"[{"id": "f", "status": "verified", "phone": null}]"#;
+        let stored = r#"[{"id": "f", "status": "verified", "phone": ""}]"#;
         let ana = Profile { factors: Some(stored_as(stored)), ..ana() };
         let user = ana.user(None).value().unwrap();
-        assert_eq!(user["factors"], json!([{ "id": "f", "status": "verified", "phone": null }]));
+        assert_eq!(user["factors"], json!([{ "id": "f", "status": "verified", "phone": "" }]));
         assert_eq!(ana.listed(None).value().unwrap().get("factors"), None);
         assert_eq!(self::ana().user(None).value().unwrap().get("factors"), None, "no key without any");
     }

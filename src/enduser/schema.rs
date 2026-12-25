@@ -874,7 +874,7 @@ BEGIN
                                      'id', f.id, 'factor_type', f.kind,
                                      'status', CASE WHEN f.verified_at IS NULL THEN 'unverified' ELSE 'verified' END,
                                      'created_at', f.created_at, 'updated_at', f.updated_at,
-                                     'last_challenged_at', f.last_challenged_at, 'phone', NULL)
+                                     'last_challenged_at', f.last_challenged_at, 'phone', '')
                                    || CASE WHEN f.name = '' THEN '{}'::jsonb
                                            ELSE jsonb_build_object('friendly_name', f.name) END
                                    ORDER BY f.created_at, f.id)
