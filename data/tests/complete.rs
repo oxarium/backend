@@ -16,8 +16,10 @@ use common::{Straight, ask, project, value};
 use http_body_util::BodyExt;
 use hyper::Request;
 use oxa_data::budget::BYTES;
+use oxa_data::conn::Conn;
 use oxa_data::server::Service;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
 const PATIENT: Duration = Duration::from_secs(5);
@@ -261,15 +263,22 @@ async fn a_read_far_past_the_limit_is_left() {
     assert!(started.elapsed() < Duration::from_millis(2500), "before its timeout of 3 s: {:?}", started.elapsed());
     let (status, _, body) = ask(&service, "a", "POST", "/rest/v1/rpc/add", &[], r#"{"a":1}"#).await;
     assert_eq!((status, value(&body)), (200, json!(1)), "the place is free for the next");
-    let runs = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
-        WHERE state = 'active' AND pid <> pg_catalog.pg_backend_pid() AND query LIKE '%\"endless\"%'";
+    until_running(&mut admin, r#""cpl_far"."endless""#, 0).await;
+}
+
+/// Waits until this many statements run that have this name in them.
+async fn until_running(admin: &mut Conn<TcpStream>, name: &str, count: usize) {
+    let runs = format!(
+        "SELECT count(*) = {count} FROM pg_catalog.pg_stat_activity \
+         WHERE state = 'active' AND pid <> pg_catalog.pg_backend_pid() AND query LIKE '%{name}%'"
+    );
     timeout(PATIENT, async {
-        while admin.query_value(runs).await.unwrap().unwrap().as_deref() != Some(&b"0"[..]) {
+        while admin.query_value(&runs).await.unwrap().unwrap().as_deref() != Some(&b"t"[..]) {
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("nothing of it runs any more");
+    .unwrap_or_else(|_| panic!("not {count} that run {name}"));
 }
 
 /// Waits until less than `BYTES - n` is free, or for a second; what is free then.
@@ -289,14 +298,15 @@ async fn what_a_request_holds_is_charged_until_it_is_let_go() {
         CREATE POLICY everyone ON notes USING (true); GRANT SELECT ON notes TO anon; \
         CREATE FUNCTION nap(v text) RETURNS int LANGUAGE sql AS $$SELECT length(v) FROM pg_sleep(1.5)$$; \
         GRANT EXECUTE ON FUNCTION nap(text) TO anon";
-    let Some((_admin, service)) = project("cpl_held", sql, 1).await else { return };
+    let Some((mut admin, service)) = project("cpl_held", sql, 1).await else { return };
     let half = 512 << 10;
     let body = format!(r#"{{"v":"{}"}}"#, "x".repeat(half));
     let client = tokio::spawn({
         let service = service.clone();
         async move { ask(&service, "a", "POST", "/rest/v1/rpc/nap", &[], body).await.0 }
     });
-    assert!(free_below(&service, half).await <= BYTES - half, "the body is charged while the statement runs");
+    until_running(&mut admin, r#""cpl_held"."nap""#, 1).await;
+    assert!(service.bytes_free() <= BYTES - half, "the body is charged while the statement runs");
     // The one connection is taken: this request waits, with a statement of 1,000 values.
     let waits = tokio::spawn({
         let service = service.clone();

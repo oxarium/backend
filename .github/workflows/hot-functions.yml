@@ -2,8 +2,13 @@
 # plane wrote during the one-server traffic (oxarium/oxarium, workflow one-server, input
 # profile_functions; its binary from a release dry run with profile_generate, on a branch other
 # than main). Writes release/hot-functions.txt as an artifact: the paths of the functions that ran
-# at least once, without hashes, sorted. It goes into the repo by hand, by pull request, never by
-# a release; an old list does no harm (a function that is new or gone is just not moved).
+# at least once, without hashes, in groups, each sorted: what the control plane runs on a normal
+# day from its start on; what else it runs (many requests at once, first visits, the console, new
+# sign-ups); what it runs while a server is set up; and what only the other processes of this
+# program run (the server's own storage, the platform's own backup). A page of code is in memory
+# once something on it runs, and the kernel maps those around it too: what a normal day needs lies
+# together, and nothing else between. The list goes into the repo by hand, by pull request, never
+# by a release; an old list does no harm (a function that is new or gone is just not moved).
 # By hand with the run id, or on a push to the branch profile/hot-functions/<run id> (until the
 # workflow is on main, GitHub offers no button for it; outside ci/**, so the push starts no CI).
 name: hot-functions
@@ -48,19 +53,33 @@ jobs:
           docker run --rm -v "$PWD:/w" -w /w "$image" sh -euc '
             rustup component add llvm-tools >/dev/null 2>&1
             tools=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
-            # A process that had only begun when the profile was taken leaves an empty file.
-            find profile -name "*.profraw" -size +0 -exec "$tools/llvm-profdata" merge -o /tmp/merged.profdata {} +
-            "$tools/llvm-profdata" show --all-functions --counts /tmp/merged.profdata > /tmp/functions.txt
-            # A function ran if any of its counters is above 0 (the first is not always its entry).
-            awk "/^  [^ ]/ { name = substr(\$0, 3); sub(/:\$/, \"\", name); next }
-                 /^    (Block counts|Function count): / { v = \$0; sub(/^[^:]*:/, \"\", v); if (v ~ /[1-9]/) print name }" /tmp/functions.txt |
-              release/symbol-paths | grep -v "\\.cold" | LC_ALL=C sort -u > hot-functions.txt
-            echo "$(grep -c "^  [^ ]" /tmp/functions.txt) functions in the profile, $(wc -l < hot-functions.txt) paths ran"
+            # The paths of the functions that ran in the profiles of a folder: any counter above 0 (the
+            # first is not always the entry). A process that had only begun when the profile was taken
+            # leaves an empty file.
+            ran() {
+              find "$1" -name "*.profraw" -size +0 -exec "$tools/llvm-profdata" merge -o /tmp/merged.profdata {} +
+              "$tools/llvm-profdata" show --all-functions --counts /tmp/merged.profdata > /tmp/functions.txt
+              awk "/^  [^ ]/ { name = substr(\$0, 3); sub(/:\$/, \"\", name); next }
+                   /^    (Block counts|Function count): / { v = \$0; sub(/^[^:]*:/, \"\", v); if (v ~ /[1-9]/) print name }" /tmp/functions.txt |
+                release/symbol-paths | grep -v "\\.cold" | LC_ALL=C sort -u
+            }
+            : > hot-functions.txt
+            : > groups.md
+            for group in normal rest setup others; do
+              ran "profile/$group" > /tmp/group.txt
+              LC_ALL=C sort hot-functions.txt | LC_ALL=C comm -13 - /tmp/group.txt > /tmp/new.txt
+              cat /tmp/new.txt >> hot-functions.txt
+              echo "- $group: $(wc -l < /tmp/group.txt) paths ran, $(wc -l < /tmp/new.txt) of them in no group before it" >> groups.md
+            done
+            cat groups.md
           '
           {
             echo "### release/hot-functions.txt"
             echo
-            echo "$(wc -l < hot-functions.txt) paths of functions that ran (one-server run $RUN)."
+            echo "$(wc -l < hot-functions.txt) paths of functions that ran (one-server run $RUN), by group:"
+            echo
+            cat groups.md
+            echo
             if [ -f release/hot-functions.txt ]; then
               echo "Against the list in the repo: $(comm -13 <(LC_ALL=C sort -u release/hot-functions.txt) hot-functions.txt | wc -l) new, $(comm -23 <(LC_ALL=C sort -u release/hot-functions.txt) hot-functions.txt | wc -l) gone."
             fi

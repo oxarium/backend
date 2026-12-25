@@ -1,6 +1,7 @@
 //! The control-plane pool (`src/pool.rs`): a statement is one round trip, a
 //! connection comes back at once, three stay open and nothing is closed for
-//! being surplus, a connection is replaced at its lifetime before it closes;
+//! being surplus, a connection is replaced at its lifetime before it closes
+//! and once after it was used and then rested;
 //! background work takes turns (`turns.rs`). Counted as server connections in
 //! `pg_stat_activity`.
 
@@ -8,6 +9,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -322,7 +324,15 @@ async fn an_idle_app_rests_on_three_and_the_listen_one() {
     let (mut samples, mut most) = (0, 0);
     let until = tokio::time::Instant::now() + Duration::from_secs(70);
     while tokio::time::Instant::now() < until {
-        let count = app_connections(&app).await;
+        let mut count = app_connections(&app).await;
+        // For a moment there is one more: a fresh one opens before the one that it replaces goes.
+        for _ in 0..3 {
+            if count <= resting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            count = app_connections(&app).await;
+        }
         most = most.max(count);
         samples += 1;
         if count != resting {
@@ -343,6 +353,72 @@ async fn an_idle_app_rests_on_three_and_the_listen_one() {
         task.abort();
     }
     background.analytics.abort();
+}
+
+/// The server processes behind the connections with this application name.
+async fn pids(app: &TestApp, name: &str) -> HashSet<i32> {
+    sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE application_name = $1")
+        .bind(name)
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_connection_that_was_used_and_rests_is_replaced_once() {
+    let app = TestApp::spawn().await;
+    let (name, idle) = ("pool-test-rest", Duration::from_secs(2));
+    let options = Settings { idle, keeper_every: Duration::from_millis(50), ..settings(5, 3) };
+    let db = Db::connect_with(runtime_options(&app, name), options).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while db.size() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let opened = db.opened();
+    assert_eq!((db.size(), opened), (3, 3));
+    // Nobody had them: they stay, however long they rest.
+    let new = pids(&app, name).await;
+    tokio::time::sleep(idle * 2).await;
+    assert_eq!((db.refreshed(), pids(&app, name).await), (0, new.clone()));
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut conn = db.acquire().await.unwrap();
+        sqlx::query("SELECT count(*) FROM pg_class").execute(&mut *conn).await.unwrap();
+        held.push(conn);
+    }
+    drop(held);
+    // Each comes back after a ping: a statement that does not wait for them finds none and opens a fourth.
+    while db.num_idle() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((db.num_idle(), db.opened()), (3, opened));
+    // One goes on being used, the other two rest: only those are replaced, and there are never fewer than three.
+    let (mut last, mut pause) = (Instant::now(), Duration::ZERO);
+    let mut busy = 0;
+    while db.refreshed() < 2 && Instant::now() < deadline {
+        busy = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&db).await.unwrap();
+        pause = pause.max(last.elapsed());
+        last = Instant::now();
+        assert!(db.size() >= 3, "{} open while one is replaced", db.size());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(db.refreshed() >= 2, "{} replaced", db.refreshed());
+    assert!(new.contains(&busy) || pause >= idle, "one in use was replaced (the longest pause: {pause:?})");
+    // Then that one rests as well.
+    let mut now = pids(&app, name).await;
+    while (now.len() != 3 || !now.is_disjoint(&new)) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        now = pids(&app, name).await;
+    }
+    assert!(now.len() == 3 && now.is_disjoint(&new), "{now:?} after {new:?}");
+    // The fresh ones have done nothing: they stay.
+    let refreshed = db.refreshed();
+    tokio::time::sleep(idle * 2).await;
+    assert_eq!((db.refreshed(), db.opened() - opened, db.size()), (refreshed, refreshed, 3));
+    assert_eq!(pids(&app, name).await, now);
+    db.close().await;
 }
 
 #[tokio::test]
