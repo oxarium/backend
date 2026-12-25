@@ -212,6 +212,8 @@ pub struct RuntimeRow {
     pub environment_id: Uuid,
     pub project_id: Uuid,
     pub service_name: String,
+    /// The first label of its default hostname.
+    pub label: String,
     #[sqlx(try_from = "String")]
     pub kind: ServiceKind,
     #[sqlx(try_from = "String")]
@@ -242,7 +244,7 @@ pub struct RuntimeRow {
 
 macro_rules! runtime_select {
     () => {
-        "SELECT r.id, r.service_id, r.environment_id, r.project_id, s.name AS service_name, s.kind, r.tier, \
+        "SELECT r.id, r.service_id, r.environment_id, r.project_id, s.name AS service_name, r.label, s.kind, r.tier, \
                 r.replicas, r.cpu_millis, r.memory_bytes, r.sleep_after_s, r.public, r.sandbox, r.deployment_id, \
                 r.image, r.runtime, r.config, r.route_status, r.status_message, r.variables_version, \
                 st.last_request_at, r.size, r.size_pending, r.pause_at, r.paused_at \
@@ -1644,9 +1646,8 @@ pub struct RouteRow {
     pub suspended: bool,
     pub port: Option<i32>,
     pub deployment_id: Option<Uuid>,
-    pub environment_name: String,
-    pub environment_kind: String,
-    pub project_ref: String,
+    /// The first label of its default hostname.
+    pub label: String,
     pub instance_id: Option<Uuid>,
     pub node_id: Option<Uuid>,
     pub address: Option<String>,
@@ -1673,8 +1674,8 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                  OR EXISTS (SELECT 1 FROM workspaces w WHERE w.id = p.workspace_id \
                             AND w.status IN ('suspended', 'pending_deletion'))) \
                   AS suspended, \
-                (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \
-                e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \
+                (r.config->>'port')::int AS port, r.deployment_id, r.label, i.id AS instance_id, i.node_id, \
+                i.address, i.state, \
                 i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \
                 i.draining_since IS NOT NULL AS draining, i.deployment_id AS instance_deployment_id, \
                 n.overlay_address, n.health AS node_health, \

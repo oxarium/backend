@@ -320,11 +320,7 @@ impl World {
         if let Some((_, hostname)) = self.primary.iter().find(|(id, _)| *id == rt.service_id) {
             return Some(crate::config::edge_url(self.edge_port, hostname));
         }
-        let env = &self.env;
-        Some(crate::config::edge_url(
-            self.edge_port,
-            &hostnames::hostname(&rt.service_name, &env.name, env.kind, &env.project_ref, apps_domain),
-        ))
+        Some(crate::config::edge_url(self.edge_port, &hostnames::hostname(&rt.label, apps_domain)))
     }
 
     /// `OXARIUM_URL`: the `web` service's URL, else the first public
@@ -373,10 +369,7 @@ fn own_names(config: &Config, env: &EnvRow, runtimes: &[RuntimeRow], primary: &[
     if let Some(apps_domain) = config.compute.apps_domain.as_deref() {
         names.push(format!("{}.{apps_domain}", env.project_ref));
         names.extend(
-            runtimes
-                .iter()
-                .filter(|r| r.kind.routed() && r.public)
-                .map(|r| hostnames::hostname(&r.service_name, &env.name, env.kind, &env.project_ref, apps_domain)),
+            runtimes.iter().filter(|r| r.kind.routed() && r.public).map(|r| hostnames::hostname(&r.label, apps_domain)),
         );
     }
     // What the same were called before: an app may have it written down.

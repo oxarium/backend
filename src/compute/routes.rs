@@ -26,7 +26,7 @@ use crate::compute::hostnames;
 use crate::config::Config;
 use crate::crypto::Aad;
 use crate::db::routes::Snapshot;
-use crate::domain::{EnvironmentKind, ServiceTier};
+use crate::domain::ServiceTier;
 use crate::error::{AppError, AppResult};
 use crate::names::Names;
 use crate::repo;
@@ -365,13 +365,7 @@ impl Writer {
         self.body.extend_from_slice(b"\":[");
     }
 
-    fn push_service(
-        &mut self,
-        service: &Service,
-        row_public: bool,
-        env: (&str, &str),
-        project_ref: &str,
-    ) -> AppResult<()> {
+    fn push_service(&mut self, service: &Service, row_public: bool, label: &str) -> AppResult<()> {
         if self.services > 0 {
             self.body.push(b',');
         }
@@ -379,9 +373,7 @@ impl Writer {
         self.services += 1;
         if row_public {
             self.public.insert(service.id);
-            let kind = EnvironmentKind::parse(env.1).unwrap_or(EnvironmentKind::Preview);
-            let hostname = hostnames::hostname(&service.name, env.0, kind, project_ref, &self.apps_domain);
-            self.push_host(hostname, service.id);
+            self.push_host(hostnames::hostname(label, &self.apps_domain), service.id);
         }
         Ok(())
     }
@@ -418,9 +410,7 @@ struct Current {
     serving: usize,
     on_healthy_node: bool,
     public: bool,
-    environment_name: String,
-    environment_kind: String,
-    project_ref: String,
+    label: String,
     mount: Option<(String, String)>,
 }
 
@@ -453,9 +443,7 @@ fn start(row: &RouteRow, config: &Config) -> Current {
         serving: 0,
         on_healthy_node: false,
         public: row.public,
-        environment_name: row.environment_name.clone(),
-        environment_kind: row.environment_kind.clone(),
-        project_ref: row.project_ref.clone(),
+        label: row.label.clone(),
         mount: row.mount_service.clone().zip(row.mount_path.clone()),
     }
 }
@@ -537,12 +525,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             if let Some((target, path)) = done.mount.take() {
                 mounts.push((done.service.environment_id, target, path, done.service.id));
             }
-            out.push_service(
-                &done.service,
-                done.public,
-                (&done.environment_name, &done.environment_kind),
-                &done.project_ref,
-            )
+            out.push_service(&done.service, done.public, &done.label)
         };
         while let Some(row) = rows.try_next().await? {
             if current.as_ref().is_none_or(|c| c.service.id != row.runtime_id) {

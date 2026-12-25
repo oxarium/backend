@@ -130,15 +130,14 @@ pub async fn list(state: &AppState, caller: &Caller, environment_id: Uuid) -> Ap
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
     let apps_domain = state.config.compute.apps_domain.as_deref().unwrap_or_default();
-    let project = repo::projects::get(&state.db, env.project_id).await?.ok_or_else(AppError::not_found)?;
     let mut out = Vec::new();
-    for (runtime_id, service_id, name, created_at) in repo::domains::default_hosts(&state.db, env.id).await? {
+    for (runtime_id, service_id, label, created_at) in repo::domains::default_hosts(&state.db, env.id).await? {
         out.push(Domain {
             // The service's id in this environment (also its id for the routers).
             id: runtime_id,
             environment_id: env.id,
             service_id,
-            hostname: hostnames::hostname(&name, &env.name, env.kind, &project.project_ref, apps_domain),
+            hostname: hostnames::hostname(&label, apps_domain),
             kind: "default",
             status: "active".to_owned(),
             status_message: None,
@@ -201,7 +200,7 @@ pub async fn create(
             None
         }
         Some(Ok(id)) => match repo::domains::service_in_environment(&state.db, env.project_id, env.id, id).await? {
-            Some((name, kind)) if matches!(kind.as_str(), "web" | "api") => Some((id, name)),
+            Some((label, kind)) if matches!(kind.as_str(), "web" | "api") => Some((id, label)),
             // Workers and cron services take no requests.
             Some(_) => {
                 errors.push(FieldError::new("service_id", "invalid_value"));
@@ -213,17 +212,16 @@ pub async fn create(
             }
         },
     };
-    let (Some(hostname), Some((service_id, service_name)), true) = (hostname, service, errors.is_empty()) else {
+    let (Some(hostname), Some((service_id, label)), true) = (hostname, service, errors.is_empty()) else {
         return Err(AppError::validation(errors));
     };
-    let project = repo::projects::get(&state.db, env.project_id).await?.ok_or_else(AppError::not_found)?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     // One writer per environment: the count and the redirect target hold.
     repo::compute::lock_environment(&mut tx, env.id).await?.ok_or_else(AppError::not_found)?;
     if let Some(target) = req.redirect_to.as_deref() {
         // Another hostname of the same service: one of its domains or its default one.
-        let default = hostnames::hostname(&service_name, &env.name, env.kind, &project.project_ref, apps_domain);
+        let default = hostnames::hostname(&label, apps_domain);
         let own = repo::domains::hostnames_of_service(&mut *tx, env.id, service_id).await?;
         if target == hostname || !(target == default || own.iter().any(|h| h == target)) {
             return Err(AppError::field("redirect_to", "invalid_value"));

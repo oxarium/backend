@@ -602,8 +602,9 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
     .unwrap();
     for image in ["registry.example.com/p/web@sha256:aa", "ghcr.io/someone/web:1", "203.0.113.5/p/web@sha256:bb"] {
         sqlx::query(
-            "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, image) \
-             VALUES (uuidv7(), uuidv7(), uuidv7(), uuidv7(), 250, 268435456, $1)",
+            "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, image, \
+                                           label) \
+             VALUES (uuidv7(), uuidv7(), uuidv7(), uuidv7(), 250, 268435456, $1, uuidv7()::text)",
         )
         .bind(image)
         .execute(&mut *tx)
@@ -689,9 +690,9 @@ async fn a_restore_under_other_names_gives_apps_the_new_sign_in_address() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, \
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, label, \
                                        deployment_id, variables_version) \
-         SELECT uuidv7(), uuidv7(), environment_id, uuidv7(), 250, 268435456, $2, variables \
+         SELECT uuidv7(), uuidv7(), environment_id, uuidv7(), 250, 268435456, 'web', $2, variables \
            FROM environment_versions WHERE environment_id = $1",
     )
     .bind(prod)

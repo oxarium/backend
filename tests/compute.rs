@@ -1343,6 +1343,241 @@ async fn former_names_end() {
     assert_eq!(domains(&start("d.test").await), ["apps.b.test"]);
 }
 
+/// The labels of default hostnames (compute.md "Hostnames, domains and TLS"), as the database makes them.
+#[tokio::test]
+async fn labels_of_default_hostnames() {
+    const REF: &str = "p4k9x2m7qa";
+    let app = TestApp::spawn().await;
+    let label = async |service: &str, environment: &str, kind: &str, form: i32| -> String {
+        sqlx::query_scalar("SELECT app_label($1, $2, $3, $4, $5)")
+            .bind(service)
+            .bind(environment)
+            .bind(kind)
+            .bind(REF)
+            .bind(form)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+    };
+    let preview = async |service: &str, environment: &str| label(service, environment, "preview", 0).await;
+    assert_eq!(label("web", "production", "production", 0).await, "web-p4k9x2m7qa");
+    assert_eq!(preview("api", "pr-12").await, "api-pr-12-p4k9x2m7qa");
+
+    // Up to 63 characters it is whole; a longer one is cut and says which with a hash.
+    let service = "a-twenty-char-servic";
+    assert!(preview(service, &"e".repeat(31)).await.contains(&"e".repeat(31)));
+    for environment in ["e".repeat(32), format!("{}-{}", "e".repeat(23), "f".repeat(16)), "e".repeat(40)] {
+        let cut = preview(service, &environment).await;
+        assert!(cut.len() <= 63 && !cut.contains(&environment) && !cut.contains("--"), "{cut}");
+    }
+    let long = preview(service, "feature-a-very-long-branch-name-number-4").await;
+    assert_eq!(long, "a-twenty-char-servic-feature-a-very-long-bran-acabfe-p4k9x2m7qa");
+    assert_ne!(preview(service, "feature-a-very-long-branch-name-number-5").await, long);
+
+    // One that somebody else has gets a longer hash each time.
+    let mut forms = Vec::new();
+    for form in 0..=3 {
+        forms.push(label("web", "admin", "preview", form).await);
+        assert!(label(service, &"e".repeat(40), "preview", form).await.len() <= 63);
+    }
+    let lengths: Vec<usize> = forms.iter().map(String::len).collect();
+    assert_eq!(lengths, [20, 29, 33, 37], "{forms:?}");
+    assert!(forms.iter().all(|f| f.starts_with("web-admin-") && f.ends_with("-p4k9x2m7qa")), "{forms:?}");
+
+    // The API host is `<ref>.<APPS_DOMAIN>` (or a Supabase ref): no app's ever has that shape.
+    let names = ["a", "web", "x1", "production", "pr-12", &"e".repeat(40), &"s".repeat(20), "abcdefghij"];
+    for service in names {
+        for environment in names {
+            for (kind, form) in [("production", 0), ("preview", 0), ("preview", 1), ("preview", 3)] {
+                let label = label(service, environment, kind, form).await;
+                assert!(label.contains('-') && !oxarium_backend::enduser::is_api_label(&label), "{label}");
+            }
+        }
+    }
+    assert!(oxarium_backend::enduser::is_api_label(REF));
+    assert!(oxarium_backend::enduser::is_api_label("abcdefghijklmnopqrst"));
+    assert!(!oxarium_backend::enduser::is_api_label("1bcdefghij"));
+    assert!(!oxarium_backend::enduser::is_api_label("abcdefghijklmnopqrs1"));
+}
+
+/// Production's service `web-admin` and the service `web` of a preview named `admin` make the same
+/// label. Production's has it, whichever came first, and no address leads to two apps.
+#[tokio::test]
+async fn a_preview_never_answers_at_productions_address() {
+    const ADMIN: &str = "[services.web]\nkind = \"web\"\n[services.web-admin]\nkind = \"web\"\n";
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    app.state.compute.domains.set_issuer(Arc::new(FakeIssuer::default()));
+    app.state.compute.domains.set_resolver(Arc::new(Dns));
+    let web = || json!({ "web": image("web", 1) });
+    let both = || json!({ "web": image("web", 1), "web-admin": image("admin", 1) });
+    // Which runtime each hostname leads to; no hostname is there twice.
+    let leads_to = async || -> HashMap<String, Value> {
+        let routes = c.router.snapshot().await;
+        let hosts = routes.0["hosts"].as_array().unwrap();
+        let by_name: HashMap<String, Value> =
+            hosts.iter().map(|h| (h["hostname"].as_str().unwrap().to_owned(), h["service_id"].clone())).collect();
+        assert_eq!(by_name.len(), hosts.len(), "{hosts:?}");
+        by_name
+    };
+    let runtime_id = async |environment: Uuid, service: &str| -> Value {
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT r.id FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+              WHERE r.environment_id = $1 AND s.name = $2",
+        )
+        .bind(environment)
+        .bind(service)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+        json!(id)
+    };
+
+    for production_first in [true, false] {
+        let name = if production_first { "First" } else { "Second" };
+        let (project, prod) = app.create_project(owner, c.owner.workspace_id, name).await;
+        let project_ref = c.project_ref(project).await;
+        let everyday = format!("web-admin-{project_ref}.{APPS_DOMAIN}");
+        sqlx::query("INSERT INTO project_auth (project_id, workspace_id) VALUES ($1, $2)")
+            .bind(project)
+            .bind(c.owner.workspace_id)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+        let (images, config) = if production_first { (both(), ADMIN) } else { (web(), WEB_ONLY) };
+        c.released(prod, images, Some(config)).await;
+        let preview = app.create_environment(owner, project, "admin").await;
+        c.released(preview, web(), Some(WEB_ONLY)).await;
+        if !production_first {
+            // Nobody else wants it yet.
+            assert_eq!(c.runtime(preview, "web").await["url"], format!("https://{everyday}"));
+            c.released(prod, both(), Some(ADMIN)).await;
+        }
+
+        let admin = c.runtime(prod, "web-admin").await;
+        assert_eq!(admin["url"], format!("https://{everyday}"), "{name}");
+        let theirs = c.runtime(preview, "web").await;
+        let moved = theirs["url"].as_str().unwrap().strip_prefix("https://").unwrap().to_owned();
+        assert!(
+            moved.starts_with("web-admin-") && moved.ends_with(&format!("-{project_ref}.{APPS_DOMAIN}")),
+            "{moved}"
+        );
+        assert_ne!(moved, everyday);
+        let hosts = leads_to().await;
+        assert_eq!(hosts[&everyday], runtime_id(prod, "web-admin").await, "{name}");
+        assert_eq!(hosts[&moved], runtime_id(preview, "web").await, "{name}");
+
+        // Its domains, its sign-in and, from its next release on, the app itself know the same address.
+        let domains = app.get(&format!("/v1/environments/{preview}/domains"), owner).await;
+        domains.assert(StatusCode::OK, "");
+        assert_eq!(domains.body["data"][0]["hostname"], moved, "{}", domains.text);
+        // A service that does not run there yet says the label that it would get.
+        let host = format!("{}.example.org", name.to_lowercase());
+        let body = json!({ "hostname": host, "service_id": admin["service_id"] });
+        let added = app.post(&format!("/v1/environments/{preview}/domains"), owner, body).await;
+        added.assert(StatusCode::CREATED, "");
+        let leads_there = format!("web-admin-admin-{project_ref}.{APPS_DOMAIN}");
+        assert_eq!(added.body["dns_records"][1]["value"], leads_there, "{}", added.text);
+        let client = oxarium_backend::enduser::clients::find(&app.state, c.owner.workspace_id, &project_ref);
+        let client = client.await.unwrap().unwrap();
+        for (host, kind) in [
+            (&everyday, oxarium_backend::domain::EnvironmentKind::Production),
+            (&moved, oxarium_backend::domain::EnvironmentKind::Preview),
+        ] {
+            assert_eq!(client.redirect_env(&format!("https://{host}/auth/callback")), Some(kind), "{name}: {host}");
+        }
+        c.released(preview, json!({ "web": image("web", 2) }), Some(WEB_ONLY)).await;
+        assert_eq!(c.runtime(preview, "web").await["url"], theirs["url"], "a release keeps the address");
+        let desired = c.desired(&c.node).await;
+        let ran = of_service(&desired, "web")
+            .into_iter()
+            .find(|i| i["spec"]["image"] == image("web", 2) && i["spec"]["env"]["OXARIUM_PROJECT_ID"] == json!(project))
+            .unwrap_or_else(|| panic!("the preview's app is not there: {desired}"));
+        assert_eq!(ran["spec"]["env"]["OXARIUM_URL"], theirs["url"]);
+    }
+}
+
+/// Two that want the same label at the same moment: the second waits for the first, and then both have one.
+#[tokio::test]
+async fn labels_taken_at_the_same_moment() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let (project, prod) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let mut previews = Vec::new();
+    for name in ["admin", "a-b", "b"] {
+        previews.push(app.create_environment(&owner.auth, project, name).await);
+    }
+    let mut services = HashMap::new();
+    for name in ["web", "web-admin", "web-a"] {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO services (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, $4, 'web')")
+            .bind(id)
+            .bind(project)
+            .bind(owner.workspace_id)
+            .bind(name)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+        services.insert(name, id);
+    }
+    let insert = |service: &str, environment: Uuid| {
+        sqlx::query(
+            "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes) \
+             VALUES ($1, $2, $3, $4, 250, 268435456) ON CONFLICT (environment_id, service_id) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(services[service])
+        .bind(environment)
+        .bind(project)
+    };
+    let label = async |service: &str, environment: Uuid| -> String {
+        sqlx::query_scalar("SELECT label FROM service_runtimes WHERE service_id = $1 AND environment_id = $2")
+            .bind(services[service])
+            .bind(environment)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    let [admin, a_b, b] = previews[..] else { panic!("three previews") };
+    let project_ref: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+
+    // (what begins first, what comes while that is open, the label both want)
+    for (first, second, wanted) in [
+        (("web", admin), ("web-admin", prod), "web-admin"),
+        (("web", a_b), ("web-a", b), "web-a-b"),
+        // The same runtime twice, as two deployments of a new service make it: one row, the everyday label.
+        (("web", b), ("web", b), "web-b"),
+    ] {
+        let mut begun = app.owner_db.begin().await.unwrap();
+        assert_eq!(insert(first.0, first.1).execute(&mut *begun).await.unwrap().rows_affected(), 1);
+        let mut other = app.owner_db.begin().await.unwrap();
+        let waits = {
+            let mut statement = Box::pin(insert(second.0, second.1).execute(&mut *other));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut statement).await.is_err(),
+                "{second:?} did not wait for {first:?}"
+            );
+            begun.commit().await.unwrap();
+            statement.await.unwrap().rows_affected()
+        };
+        other.commit().await.unwrap();
+        assert_eq!(waits, u64::from(first != second), "{second:?}");
+        let everyday = format!("{wanted}-{project_ref}");
+        let has_it = if second.1 == prod { second } else { first };
+        assert_eq!(label(has_it.0, has_it.1).await, everyday);
+        if first != second {
+            let has_not = if second.1 == prod { first } else { second };
+            let moved = label(has_not.0, has_not.1).await;
+            assert!(moved.starts_with(&format!("{wanted}-")) && moved.ends_with(&project_ref), "{moved}");
+            assert_eq!(moved.len(), everyday.len() + 9, "{moved}");
+        }
+    }
+}
+
 /// What a tier allows, what an operator may change, and how resource
 /// changes reach the running instances.
 #[tokio::test]
@@ -3264,26 +3499,26 @@ impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
     }
 }
 
+/// A name server that knows the console's name and no other.
+struct Dns;
+
+impl oxarium_backend::compute::domains::Resolver for Dns {
+    fn lookup<'a>(
+        &'a self,
+        _: &'a oxarium_backend::state::AppState,
+        name: &'a str,
+        kind: &'static str,
+    ) -> oxarium_backend::compute::domains::BoxFut<'a, Result<Vec<String>, String>> {
+        let known = (name, kind) == ("console.example.test", "A");
+        Box::pin(async move { if known { Ok(vec!["198.51.100.7".to_owned()]) } else { Err("SERVFAIL".to_owned()) } })
+    }
+}
+
 /// A server that knows only a private address (192.0.2.10 stands for one): an apex domain points
 /// where the console's name leads, or at the console's address.
 #[tokio::test]
 async fn behind_address_translation_an_apex_points_where_the_console_does() {
-    use oxarium_backend::compute::domains::{BoxFut, Resolver, edge_addresses};
-
-    struct Dns;
-    impl Resolver for Dns {
-        fn lookup<'a>(
-            &'a self,
-            _: &'a oxarium_backend::state::AppState,
-            name: &'a str,
-            kind: &'static str,
-        ) -> BoxFut<'a, Result<Vec<String>, String>> {
-            let known = (name, kind) == ("console.example.test", "A");
-            Box::pin(
-                async move { if known { Ok(vec!["198.51.100.7".to_owned()]) } else { Err("SERVFAIL".to_owned()) } },
-            )
-        }
-    }
+    use oxarium_backend::compute::domains::edge_addresses;
 
     for (console, leads_to) in [
         ("console.example.test", "198.51.100.7"),
