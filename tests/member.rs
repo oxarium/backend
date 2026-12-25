@@ -482,3 +482,55 @@ async fn a_person_whose_account_left_comes_back_with_a_new_id() {
     admin.close().await.ok();
     stack.teardown().await;
 }
+
+/// A restore in place brings back what was deleted after its moment: a deleted project's accounts end once more, and
+/// a deleted attribute is found by its id, so that it can be deleted again.
+#[tokio::test]
+async fn what_was_deleted_since_does_not_stay_after_a_restore() {
+    use oxarium_backend::enduser::{project_end, revoke_restored_sessions};
+    use serde_json::json;
+    let stack = Stack::start().await;
+    let (app, auth, state) = (&stack.app, &stack.owner.auth, &stack.app.state);
+    let ws = stack.owner.workspace_id;
+    let (shop, _) = app.create_project(auth, ws, "Shop").await;
+    let (blog, _) = app.create_project(auth, ws, "Blog").await;
+    let person = stack.user("both@example.test").await;
+    stack.join(shop, &[person]).await;
+    stack.join(blog, &[person]).await;
+    let mut attributes = Vec::new();
+    for path in [format!("/v1/workspaces/{ws}/attributes"), format!("/v1/projects/{blog}/attributes")] {
+        let name = format!("plan_{}", attributes.len());
+        let r = app.post(&path, auth, json!({ "name": name, "type": "string" })).await;
+        assert!(r.status.is_success(), "{}", r.text);
+        attributes.push((r.body["id"].as_str().unwrap().to_owned(), name));
+    }
+    let backup = stack.backup().await;
+
+    let r = app.delete_json(&format!("/v1/projects/{shop}"), auth, json!({ "confirm_name": "Shop" })).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    while !project_end::run_one(state, ws, shop, 100).await.unwrap() {}
+    for (id, name) in &attributes {
+        let r = app.delete_json(&format!("/v1/attributes/{id}"), auth, json!({ "confirm_name": name })).await;
+        assert!(r.status.is_success(), "{}", r.text);
+    }
+    let accounts = |project: Uuid| format!("SELECT count(*) FROM auth.consents WHERE project_id = '{project}'");
+    assert_eq!(stack.scalar(&accounts(shop)).await, 0);
+
+    stack.restore_in_place(&backup, "").await;
+    assert_eq!(stack.scalar(&accounts(shop)).await, 1, "it came back");
+    assert_eq!(stack.scalar("SELECT count(*) FROM auth.attributes").await, 2);
+    stack.run_system_migrations().await;
+    assert_eq!(revoke_restored_sessions(state).await.unwrap(), 1);
+
+    project_end::tick(state).await;
+    assert_eq!(stack.scalar(&accounts(shop)).await, 0, "a deleted project has no accounts");
+    assert_eq!(stack.scalar(&accounts(blog)).await, 1);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_project_ends").fetch_one(&app.db).await.unwrap();
+    assert_eq!(left, 0);
+    for (id, name) in &attributes {
+        let r = app.delete_json(&format!("/v1/attributes/{id}"), auth, json!({ "confirm_name": name })).await;
+        assert!(r.status.is_success(), "{name}: {}", r.text);
+    }
+    assert_eq!(stack.scalar("SELECT count(*) FROM auth.attributes").await, 0);
+    stack.teardown().await;
+}

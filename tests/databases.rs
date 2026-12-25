@@ -3422,11 +3422,11 @@ async fn count_as(conn: &mut PgConnection, role: &str, table: &str) -> Option<i6
     n.ok()
 }
 
-/// Runs the pending `postgres.system_migration` of the db node as the node
-/// agent would (twice: every script must be idempotent), reports success and
-/// returns the names in the order they were queued (one operation holds
-/// all pending ones, database.md "System migrations").
-async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
+/// Runs the pending `postgres.system_migration` of `node` as its agent would
+/// (twice: every script must be idempotent), reports success and returns the
+/// names in the order they were queued (one operation holds all pending
+/// ones, database.md "System migrations").
+async fn run_system_migrations(c: &Cluster, node: &SimAgent, db_ref: &str) -> Vec<String> {
     let rename = |sql: &str| {
         let mut sql = sql
             .replace("oxarium_admin", &format!("oxr_{db_ref}_admin"))
@@ -3443,7 +3443,7 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
     let mut names = Vec::new();
     for _ in 0..10 {
         c.pass().await;
-        let desired = c.db_node.desired(0, 0).await.body;
+        let desired = node.desired(0, 0).await.body;
         let ops: Vec<Value> = desired["operations"]
             .as_array()
             .unwrap()
@@ -3458,7 +3458,9 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
         assert!(!sql.contains("{{"), "{name}: placeholders are rendered");
         let batch: Vec<String> =
             sql.lines().filter_map(|l| l.strip_prefix("-- oxarium:system_migration ")).map(str::to_owned).collect();
-        assert_eq!(batch.last(), Some(&name), "the operation is named after the last: {batch:?}");
+        // (A restored database's with the instance behind it.)
+        let last = batch.last().map(String::as_str);
+        assert_eq!(last, name.split('.').next(), "the operation is named after the last: {batch:?}");
         let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(db_ref))).await.unwrap();
         // What the agent's bootstrap creates before any system migration.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -3471,28 +3473,151 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
         .execute(&mut admin)
         .await
         .unwrap();
-        // Each script twice, right after itself (the agent never reruns an
-        // earlier one after a later one applied).
-        for part in common::stack::batch_parts(&sql) {
-            for _ in 0..2 {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
-                    .execute(&mut admin)
-                    .await
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The agent runs nothing under a name the database has, and records the name after it ran.
+        let there: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _platform.system_migrations WHERE name = $1)")
+                .bind(&name)
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+        if !there {
+            // Each script twice, right after itself (the agent never reruns an
+            // earlier one after a later one applied).
+            for part in common::stack::batch_parts(&sql) {
+                for _ in 0..2 {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
+                        .execute(&mut admin)
+                        .await
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
             }
+            sqlx::query("INSERT INTO _platform.system_migrations (name) VALUES ($1)")
+                .bind(&name)
+                .execute(&mut admin)
+                .await
+                .unwrap();
         }
         admin.close().await.ok();
-        c.db_node
-            .report(
-                desired["generation"].as_i64().unwrap(),
-                json!([]),
-                json!([{ "id": op["id"], "state": "succeeded" }]),
-            )
-            .await
-            .assert(200, "");
+        node.report(
+            desired["generation"].as_i64().unwrap(),
+            json!([]),
+            json!([{ "id": op["id"], "state": "succeeded" }]),
+        )
+        .await
+        .assert(200, "");
         names.extend(batch);
     }
     panic!("system migrations do not end: {names:?}");
+}
+
+/// How many system migrations are recorded here for a database.
+async fn migrations_recorded(c: &Cluster, id: Uuid) -> usize {
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM database_system_migrations WHERE database_id = $1")
+        .bind(id)
+        .fetch_one(&c.app.db)
+        .await
+        .unwrap();
+    usize::try_from(n).unwrap()
+}
+
+/// Its backups may end before the system migrations of the last minutes, which are recorded here
+/// already; and one later in the list may be there while an earlier one is not (an update adds to
+/// the middle). So after a restore each is looked up in the database itself.
+#[tokio::test]
+async fn a_restored_database_gets_the_system_migrations_its_backups_lack() {
+    use oxarium_backend::enduser::schema::{ADMIN, WRITERS};
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let r = app.post_empty(&format!("/v1/workspaces/{ws}/database"), auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&r.body, "/id");
+    let db_ref = r.body["ref"].as_str().unwrap().to_owned();
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    sqlx::query("INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, true)")
+        .bind(ws)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let mut conn = app.db.acquire().await.unwrap();
+    oxarium_backend::service::databases::ensure_platform_credential(&mut conn, &app.state, id).await.unwrap();
+    drop(conn);
+    let all = run_system_migrations(&c, &c.db_node, &db_ref).await;
+    assert!(all.iter().any(|n| n == ADMIN) && all.last().is_some_and(|n| n != WRITERS), "{all:?}");
+    assert_eq!(migrations_recorded(&c, id).await, all.len());
+
+    // A move stops it cleanly first: nothing is lost, nothing goes out again.
+    let second = c.node("db-free", "db-2").await;
+    let target = json!({ "node_id": second.node_id.unwrap() });
+    app.post(&format!("/v1/admin/databases/{id}/move"), auth, target).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.converge(&second).await;
+    c.pass().await;
+    let moved = c.admin_db(id).await;
+    assert_eq!((&moved["status"], &moved["node_id"]), (&json!("ready"), &json!(second.node_id)), "{moved}");
+    assert_eq!(migrations_recorded(&c, id).await, all.len());
+
+    // Its server is lost before the last update's migrations reached the backups.
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(second.node_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    health::run_once(&app.state).await.unwrap();
+    c.pass().await;
+    let path = format!("/v1/admin/nodes/{}/restore-elsewhere", second.node_id.unwrap());
+    app.post(&path, auth, json!({})).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    sqlx::query("ALTER TABLE auth.consents DROP COLUMN made_by").execute(&mut admin).await.unwrap();
+    sqlx::query("DELETE FROM _platform.system_migrations WHERE name = ANY($1)")
+        .bind([ADMIN, WRITERS].map(str::to_owned))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let back = c.admin_db(id).await;
+    assert_eq!((&back["status"], &back["node_id"]), (&json!("ready"), &json!(c.db_node.node_id)), "{back}");
+    assert_eq!(migrations_recorded(&c, id).await, 0, "only the database knows");
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, all);
+    let there: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+          WHERE table_schema = 'auth' AND table_name = 'consents' AND column_name = 'made_by'",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(there, 1, "what the backups lacked was applied");
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM _platform.system_migrations ORDER BY name")
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
+    assert!(all.iter().all(|n| names.contains(n)), "{names:?}");
+    assert_eq!(migrations_recorded(&c, id).await, all.len(), "the operation's own name is none of them");
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, Vec::<String>::new(), "nothing more");
+
+    // Back to an earlier moment, in place: the same.
+    c.pg_block.lock().unwrap()["backups"] = json!([
+        { "name": "base_A", "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 },
+    ]);
+    c.converge(&c.db_node).await;
+    let body = json!({ "target": { "backup": "base_A" }, "confirm_name": db_ref });
+    app.post(&format!("/v1/databases/{id}/restore/in-place"), auth, body).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+    assert_eq!(migrations_recorded(&c, id).await, 0);
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, all);
+    assert_eq!(migrations_recorded(&c, id).await, all.len());
+    admin.close().await.ok();
+    c.drop_test_databases().await;
 }
 
 #[tokio::test]
@@ -3511,7 +3636,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
 
     // Without end-user sign-in only the iteration-3 schemas.
     assert_eq!(
-        run_system_migrations(&c, &db_ref).await,
+        run_system_migrations(&c, &c.db_node, &db_ref).await,
         ["0001_platform", "0002_workspace_schemas", "0003_workspace_users_view_read"]
     );
     // The table viewer lists what it can read: `auth` with only its users
@@ -3584,7 +3709,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     assert!(!listed.to_string().contains("platform"), "not a tenant role: {listed}");
 
     assert_eq!(
-        run_system_migrations(&c, &db_ref).await,
+        run_system_migrations(&c, &c.db_node, &db_ref).await,
         [
             "auth_0001_platform_role",
             oxarium_backend::enduser::schema::SCHEMA,
@@ -3606,7 +3731,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::db::migrations::ENDED_ACCOUNTS
         ]
     );
-    assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
+    assert_eq!(run_system_migrations(&c, &c.db_node, &db_ref).await, Vec::<String>::new(), "nothing more");
 
     // What each role may see.
     let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();

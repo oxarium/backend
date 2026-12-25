@@ -228,16 +228,31 @@ impl Stack {
             .execute(&mut admin)
             .await
             .unwrap();
-            // Twice: every script of the batch must be able to run again
-            // (each right after itself: the agent never runs an earlier one
-            // after a later one applied).
-            for part in batch_parts(&sql) {
-                for _ in 0..2 {
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
-                        .execute(&mut admin)
-                        .await
-                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+            // The agent runs nothing under a name the database has, and
+            // records the name after it ran.
+            let there: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _platform.system_migrations WHERE name = $1)")
+                    .bind(&name)
+                    .fetch_one(&mut admin)
+                    .await
+                    .unwrap();
+            if !there {
+                // Twice: every script of the batch must be able to run again
+                // (each right after itself: the agent never runs an earlier one
+                // after a later one applied).
+                for part in batch_parts(&sql) {
+                    for _ in 0..2 {
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
+                            .execute(&mut admin)
+                            .await
+                            .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    }
                 }
+                sqlx::query("INSERT INTO _platform.system_migrations (name) VALUES ($1)")
+                    .bind(&name)
+                    .execute(&mut admin)
+                    .await
+                    .unwrap();
             }
             admin.close().await.ok();
             self.db_node
@@ -251,6 +266,68 @@ impl Stack {
             names.push(name);
         }
         panic!("system migrations do not end: {names:?}");
+    }
+
+    /// A backup of the Workspace DB as it is now, for [`Self::restore_in_place`]: a copy.
+    pub async fn backup(&self) -> String {
+        let database = pg_database(&self.db_ref);
+        let backup = format!("{database}_backup");
+        // Postgres copies no database that is in use (it waits up to 5 s for the last session).
+        self.router.end_sessions();
+        self.on_server(format!("CREATE DATABASE {backup} TEMPLATE {database}")).await;
+        backup
+    }
+
+    async fn on_server(&self, sql: String) {
+        let mut admin = PgConnection::connect(&self.router.pg.admin_url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
+        admin.close().await.ok();
+    }
+
+    /// Restores the Workspace DB in place to `backup`, through the API and the controller. `older`
+    /// is SQL that takes from the backup what a later release brought.
+    pub async fn restore_in_place(&self, backup: &str, older: &str) {
+        self.report_with_a_backup().await;
+        let body = json!({ "target": { "backup": "base_A" }, "confirm_name": self.db_ref });
+        let path = format!("/v1/databases/{}/restore/in-place", self.db_id);
+        self.app.post(&path, &self.owner.auth, body).await.assert(StatusCode::OK, "");
+        self.pass().await;
+        // What the agent does: the old server stops, the new one has what the backup had.
+        self.router.end_sessions();
+        let database = pg_database(&self.db_ref);
+        self.on_server(format!("DROP DATABASE {database} WITH (FORCE)")).await;
+        self.on_server(format!("ALTER DATABASE {backup} RENAME TO {database}")).await;
+        if !older.is_empty() {
+            let mut admin = self.admin().await;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(older.to_owned())).execute(&mut admin).await.unwrap();
+            admin.close().await.ok();
+        }
+        // It runs: the switch.
+        self.report_with_a_backup().await;
+        self.sync_routes().await;
+        let db = self.app.get(&format!("/v1/databases/{}", self.db_id), &self.owner.auth).await;
+        assert_eq!(db.body["status"], "ready", "{}", db.text);
+    }
+
+    /// The node runs what it was asked to and has one backup of it; then a controller pass.
+    async fn report_with_a_backup(&self) {
+        let desired = self.db_node.desired(0, 0).await.body;
+        let backup = json!({ "name": "base_A", "started_at": "2026-12-01T00:00:00Z",
+                             "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 });
+        let report = |inst: &Value| {
+            let state = if inst["desired_state"] == "stopped" { "stopped" } else { "running" };
+            json!({
+                "id": inst["id"], "generation": inst["generation"], "state": state, "restarts": 0,
+                "healthy": state == "running", "started_at": "2026-01-01T00:00:00Z", "address": "127.0.0.1",
+                "postgres": { "size_bytes": 8_000_000, "connections": 1, "backups": [backup] },
+            })
+        };
+        let reports: Vec<Value> = desired["instances"].as_array().unwrap().iter().map(report).collect();
+        self.db_node
+            .report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]))
+            .await
+            .assert(200, "");
+        self.pass().await;
     }
 
     /// Fetches the routes snapshot as the router would and gives it to the
