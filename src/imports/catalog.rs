@@ -11,6 +11,7 @@
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tokio::sync::Notify;
 
 use super::JobError;
 use super::source::{SourceConn, query_error};
@@ -56,8 +57,11 @@ pub const SUPABASE_EXTENSIONS: &[&str] = &[
     "hypopg",
 ];
 
-/// Rows per catalog query (migration.md "Limits"); more fails the import.
+/// Rows and bytes of one answer of the source, and bytes of all that [`read`] reads (migration.md "Limits"); more
+/// fails the import.
 const ROWS_MAX: usize = 20_000;
+const ANSWER_MAX: usize = 16 * 1024 * 1024;
+const CATALOG_MAX: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct Extension {
@@ -266,19 +270,49 @@ pub async fn rows_with<T: DeserializeOwned>(
     sql: &str,
     params: Vec<Option<String>>,
 ) -> Result<Vec<T>, JobError> {
-    let mut results = conn.pipeline(&[Statement { sql, params }], ROWS_MAX).await.map_err(|e| match e {
-        crate::db::pgwire::PgError::Protocol(p) if p.contains("more than") => {
-            JobError::new("source_invalid", "The source's catalog is larger than an import handles.")
+    let mut left = ANSWER_MAX;
+    answer(&mut left, conn, Statement { sql, params }).await
+}
+
+/// [`rows`] of one of several answers that have `left` bytes together.
+async fn rows_of<T: DeserializeOwned>(left: &mut usize, conn: &mut SourceConn, sql: &str) -> Result<Vec<T>, JobError> {
+    answer(left, conn, Statement { sql, params: Vec::new() }).await
+}
+
+/// The first column of each row. An answer that passes a limit is left there, however much of it would still come; the
+/// connection serves nothing after that.
+async fn answer<T: DeserializeOwned>(
+    left: &mut usize,
+    conn: &mut SourceConn,
+    ask: Statement<'_>,
+) -> Result<Vec<T>, JobError> {
+    let most = ANSWER_MAX.min(*left);
+    let (mut texts, mut rows, mut bytes) = (Vec::new(), 0, 0);
+    let full = Notify::new();
+    let mut take = |row: Vec<Option<String>>| {
+        let text = row.into_iter().next().flatten().unwrap_or_else(|| "null".to_owned());
+        (rows, bytes) = (rows + 1, bytes + text.len());
+        if rows > ROWS_MAX || bytes > most {
+            full.notify_one();
+        } else {
+            texts.push(text);
         }
-        other => query_error(&other),
-    })?;
-    let result = results.pop().unwrap_or_default();
-    result
-        .rows
-        .into_iter()
-        .map(|row| {
-            let text = row.into_iter().next().flatten().unwrap_or_else(|| "null".to_owned());
-            serde_json::from_str(&text).map_err(|e| {
+    };
+    let asked = [ask];
+    let answered = tokio::select! {
+        biased;
+        () = full.notified() => Ok(Vec::new()),
+        answered = conn.pipeline_into(&asked, 0, Some(&mut take)) => answered,
+    };
+    if rows > ROWS_MAX || bytes > most {
+        return Err(JobError::new("source_invalid", "The source's catalog is larger than an import handles."));
+    }
+    answered.map_err(|e| query_error(&e))?;
+    *left -= bytes;
+    texts
+        .iter()
+        .map(|text| {
+            serde_json::from_str(text).map_err(|e| {
                 tracing::warn!(error = %e, "import catalog row did not decode");
                 JobError::new("source_invalid", "The source's catalog has an unexpected shape.")
             })
@@ -305,8 +339,10 @@ pub async fn optional<T: DeserializeOwned>(conn: &mut SourceConn, sql: &str) -> 
 /// Opens the snapshot and reads everything the restore needs.
 pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
     conn.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.map_err(|e| query_error(&e))?;
+    let mut left = CATALOG_MAX;
     let mut c = Catalog {
-        extensions: rows(
+        extensions: rows_of(
+            &mut left,
             conn,
             "SELECT jsonb_build_object('name', e.extname, 'version', e.extversion, 'schema', n.nspname) \
              FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace ORDER BY e.extname",
@@ -315,9 +351,14 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ..Catalog::default()
     };
     let filter = schema_filter();
-    c.schemas =
-        rows(conn, &format!("SELECT to_jsonb(n.nspname::text) FROM pg_namespace n WHERE {filter} ORDER BY 1")).await?;
-    c.supabase_schemas = rows(
+    c.schemas = rows_of(
+        &mut left,
+        conn,
+        &format!("SELECT to_jsonb(n.nspname::text) FROM pg_namespace n WHERE {filter} ORDER BY 1"),
+    )
+    .await?;
+    c.supabase_schemas = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT to_jsonb(n.nspname::text) FROM pg_namespace n WHERE n.nspname = ANY ({}) ORDER BY 1",
@@ -335,7 +376,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
     let path: Vec<String> = path.iter().map(|s| ident(s)).collect();
     conn.simple(&format!("SET LOCAL search_path TO {}", path.join(", "))).await.map_err(|e| query_error(&e))?;
 
-    c.types = rows(
+    c.types = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', t.typname, 'kind', t.typtype::text, \
@@ -349,7 +391,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.tables = rows(
+    c.tables = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'kind', c.relkind::text, \
@@ -371,7 +414,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.sequences = rows(
+    c.sequences = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'type', format_type(s.seqtypid, NULL), \
@@ -391,7 +435,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.constraints = rows(
+    c.constraints = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'table', c.relname, 'name', con.conname, \
@@ -405,7 +450,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.indexes = rows(
+    c.indexes = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'table', c.relname, 'name', ic.relname, \
@@ -419,7 +465,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.views = rows(
+    c.views = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'materialized', c.relkind = 'm', \
@@ -430,7 +477,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.functions = rows(
+    c.functions = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', p.proname, \
@@ -443,7 +491,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.triggers = rows(
+    c.triggers = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'table', c.relname, 'name', t.tgname, \
@@ -453,7 +502,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.policies = rows(
+    c.policies = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', p.schemaname, 'table', p.tablename, 'name', p.policyname, \
@@ -464,7 +514,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.grants = rows(
+    c.grants = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('grantee', r.rolname, 'grants', count(*)) \
@@ -476,7 +527,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         ),
     )
     .await?;
-    c.unsupported = rows(
+    c.unsupported = rows_of(
+        &mut left,
         conn,
         &format!(
             "SELECT jsonb_build_object('kind', 'publication', 'name', p.pubname, \
@@ -532,4 +584,78 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
 /// Ends the snapshot.
 pub async fn finish(conn: &mut SourceConn) {
     let _ = conn.simple("COMMIT").await;
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::db::pgwire::PgConn;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(body.len() + 4).unwrap_or(0);
+        [&[tag][..], &len.to_be_bytes(), body].concat()
+    }
+
+    /// A source that answers each request with `rows` JSON strings of `len` bytes. The task ends with its connection
+    /// and says how many rows went out.
+    fn source(rows: usize, len: usize) -> (SourceConn, tokio::task::JoinHandle<usize>) {
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let text = format!("\"{}\"", "x".repeat(len - 2));
+        let size = u32::try_from(len).unwrap_or(0);
+        let row = message(b'D', &[&[0, 1][..], &size.to_be_bytes(), text.as_bytes()].concat());
+        let served = tokio::spawn(async move {
+            let (mut sent, mut request) = (0, Vec::new());
+            loop {
+                while !request.ends_with(&message(b'S', b"")) {
+                    if !theirs.read_buf(&mut request).await.is_ok_and(|n| n > 0) {
+                        return sent;
+                    }
+                }
+                request.clear();
+                for _ in 0..rows {
+                    if theirs.write_all(&row).await.is_err() {
+                        return sent;
+                    }
+                    sent += 1;
+                }
+                let end = [message(b'C', b"SELECT\0"), message(b'Z', b"T")].concat();
+                if theirs.write_all(&end).await.is_err() {
+                    return sent;
+                }
+            }
+        });
+        (PgConn::new(Box::new(ours)), served)
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_left_where_it_passes_a_limit() {
+        let count = |answer: Result<Vec<String>, JobError>| answer.map(|found| found.len()).map_err(|e| e.code);
+        let (mut conn, _) = source(ROWS_MAX, 10);
+        assert_eq!(count(rows(&mut conn, "SELECT").await), Ok(ROWS_MAX));
+        let (mut conn, _) = source(16, MIB);
+        assert_eq!(count(rows(&mut conn, "SELECT").await), Ok(16));
+        assert_eq!(count(rows(&mut conn, "SELECT").await), Ok(16), "each for itself");
+
+        let (mut conn, _) = source(ROWS_MAX + 1, 10);
+        assert_eq!(count(rows(&mut conn, "SELECT").await), Err("source_invalid"));
+        // No end in sight: nothing is read long after the limit, and no other answer is taken from there.
+        for len in [10, MIB] {
+            let (mut conn, served) = source(usize::MAX, len);
+            assert_eq!(count(rows(&mut conn, "SELECT").await), Err("source_invalid"));
+            assert!(count(rows(&mut conn, "SELECT").await).is_err());
+            drop(conn);
+            let sent = served.await.unwrap_or(usize::MAX);
+            assert!(sent <= ROWS_MAX * 2 && sent.saturating_mul(len) <= ANSWER_MAX * 2, "{sent} rows of {len} bytes");
+        }
+
+        let (mut conn, _) = source(12, MIB);
+        let mut left = CATALOG_MAX;
+        for of_both in [Ok(12), Ok(12), Err("source_invalid")] {
+            assert_eq!(count(rows_of(&mut left, &mut conn, "SELECT").await), of_both);
+        }
+    }
 }

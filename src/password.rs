@@ -551,20 +551,20 @@ mod tests {
         let service = Arc::new(PasswordService::with_params(1, 64, 1, 1).await.unwrap());
         let held = service.hold_slot().await.unwrap();
         let s = service.clone();
-        let sign_in = tokio::spawn(async move { s.hash("first".into()).await.map(|_| Instant::now()) });
-        while service.waiting.load(Ordering::Acquire) == 0 {
-            tokio::task::yield_now().await;
-        }
+        let sign_in = tokio::spawn(async move { s.admit().await });
+        others_run().await;
+        assert_eq!(service.waiting.load(Ordering::Acquire), 1);
         let s = service.clone();
-        let behind =
-            tokio::spawn(async move { s.hash_behind("second".into(), Uuid::nil()).await.map(|_| Instant::now()) });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!behind.is_finished(), "no slot while the sign-in waits");
+        let behind = tokio::spawn(async move { s.hash_behind("second".into(), Uuid::nil()).await });
+        others_run().await;
         drop(held);
-        let (sign_in, behind) = (sign_in.await.unwrap().unwrap(), behind.await.unwrap().unwrap());
-        assert!(sign_in <= behind, "the sign-in went first");
-        assert_eq!(service.waiting.load(Ordering::Acquire), 0);
-        assert_eq!(service.queued(), 0);
+        // The sign-in has the one slot now: had the other gone first, its hash would be counted.
+        let first = sign_in.await.unwrap().unwrap();
+        others_run().await;
+        assert_eq!(service.hashes(), 0, "the sign-in went first");
+        drop(first);
+        behind.await.unwrap().unwrap();
+        assert_eq!((service.hashes(), service.queued(), service.waiting.load(Ordering::Acquire)), (1, 0, 0));
     }
 
     /// An Argon2id hash of "pw" just above [`ALONE_KIB`].
