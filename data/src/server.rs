@@ -116,6 +116,8 @@ struct Db<D: Dial> {
     /// The database cannot be served (`LoadError::Setup`): when it was seen, and why. Requests answer
     /// `503` for a while ([`look_again`]), without a catalogue read each.
     unset: Mutex<Option<(Instant, &'static str)>>,
+    /// When a load of the schema cache failed last, for a reason that may be gone the next time.
+    failed: Mutex<Option<Instant>>,
 }
 
 pub struct Service<C: Connect> {
@@ -309,18 +311,26 @@ impl<C: Connect> Service<C> {
                     loading: tokio::sync::Mutex::new(()),
                     stale: AtomicBool::new(false),
                     unset: Mutex::new(None),
+                    failed: Mutex::new(None),
                 })
             })
             .clone()
     }
 
-    async fn cache(&self, db: &Db<C::D>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
-        let unset = *db.unset.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, code)) = unset
-            && at.elapsed() < look_again(code)
-        {
+    /// The answer while it is known that the database cannot be served ([`look_again`]).
+    fn unset(&self, db: &Db<C::D>, db_ref: &str) -> Option<Answer> {
+        let (at, code) = (*db.unset.lock().unwrap_or_else(PoisonError::into_inner))?;
+        (at.elapsed() < look_again(code)).then(|| {
             self.report.error(db_ref, code);
-            return Err(not_set_up(code));
+            not_set_up(code)
+        })
+    }
+
+    /// The schema cache, loaded when there is none or an old one. One request loads it and the others wait. What
+    /// that load finds out holds for all of them, also that it failed: none waits for longer than one load takes.
+    async fn cache(&self, db: &Db<C::D>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
+        if let Some(answer) = self.unset(db, db_ref) {
+            return Err(answer);
         }
         let stale = db.stale.load(Ordering::Acquire) || db.user.take_stale() || db.service.take_stale();
         if stale {
@@ -331,11 +341,18 @@ impl<C: Connect> Service<C> {
         if !stale && let Some(c) = current(db) {
             return Ok(c);
         }
+        let asked = Instant::now();
         let _one = db.loading.lock().await;
         if !db.stale.load(Ordering::Acquire)
             && let Some(c) = current(db)
         {
             return Ok(c);
+        }
+        if let Some(answer) = self.unset(db, db_ref) {
+            return Err(answer);
+        }
+        if db.failed.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at >= asked) {
+            return Err(unavailable(2));
         }
         db.stale.store(false, Ordering::Release);
         let room = budget::Room {
@@ -354,6 +371,7 @@ impl<C: Connect> Service<C> {
                 return not_set_up(code);
             }
             tracing::warn!(error = ?e, "the schema cache could not be loaded");
+            *db.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             if matches!(e, cache::LoadError::NoRoom) { busy() } else { unavailable(2) }
         })?;
         *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -1347,14 +1365,80 @@ fn server_error(e: &ServerError, role: Role) -> Answer {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+
     use bytes::{BufMut, Bytes, BytesMut};
     use hyper::StatusCode;
     use hyper::header::{HeaderMap, HeaderValue};
+    use tokio::time::Instant;
 
     use super::{
-        Media, Role, apply_range, error_status, host_of, media, prefer, range_header, relation_of, request_cookies,
-        request_headers, rows_body, search_path,
+        Connect, Login, Media, Role, Service, apply_range, error_status, host_of, media, prefer, range_header,
+        relation_of, request_cookies, request_headers, rows_body, search_path,
     };
+    use crate::cache::SCHEMA_TOO_LARGE;
+    use crate::conn::{Conn, ConnError};
+    use crate::pool::Dial;
+    use crate::revocations::Revocations;
+    use crate::run::Cancel;
+
+    /// A database that cannot be reached, which takes a moment to find out; how often that was tried.
+    #[derive(Clone, Default)]
+    struct Gone(Arc<AtomicUsize>);
+
+    impl Dial for Gone {
+        type Stream = tokio::net::TcpStream;
+
+        async fn dial(&self) -> Result<Conn<Self::Stream>, ConnError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err(ConnError::Timeout)
+        }
+    }
+
+    impl Cancel for Gone {
+        async fn cancel(&self, _key: Bytes, _origin: Option<SocketAddr>) {}
+    }
+
+    impl Connect for Gone {
+        type D = Self;
+        type C = Self;
+
+        fn dialer(&self, _db_ref: &str, _login: Login) -> Self {
+            self.clone()
+        }
+
+        fn canceller(&self) -> Arc<Self> {
+            Arc::new(self.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_load_finds_out_holds_for_all_who_waited_for_it() {
+        let gone = Gone::default();
+        let service = Service::new(gone.clone(), Arc::new(RwLock::new(Revocations::new())));
+        let (db, schemas) = (service.db("gone", None), ["public".to_owned()]);
+        let ask = || async { service.cache(&db, "gone", &schemas).await.map(|_| ()).unwrap_err() };
+        let (a, b, c) = tokio::join!(ask(), ask(), ask());
+        assert_eq!([a.status(), b.status(), c.status()], [StatusCode::SERVICE_UNAVAILABLE; 3]);
+        assert_eq!(gone.0.load(Ordering::Relaxed), 1, "one load for the three");
+        assert_eq!(ask().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(gone.0.load(Ordering::Relaxed), 2, "who comes later looks again");
+
+        // Found meanwhile: its schemas are too large.
+        let loads = db.loading.lock().await;
+        let finds = async {
+            tokio::task::yield_now().await;
+            *db.unset.lock().unwrap() = Some((Instant::now(), SCHEMA_TOO_LARGE));
+            drop(loads);
+        };
+        let (answer, ()) = tokio::join!(ask(), finds);
+        assert_eq!(answer.headers()["retry-after"], "30");
+        assert_eq!(gone.0.load(Ordering::Relaxed), 2, "nobody looks again so soon");
+    }
 
     fn row(values: &[Option<&str>]) -> Bytes {
         let mut b = BytesMut::new();
