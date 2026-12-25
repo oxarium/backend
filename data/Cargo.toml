@@ -40,6 +40,11 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"]
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+
 [lints.rust]
 unsafe_code = "forbid"
 

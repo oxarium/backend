@@ -37,6 +37,10 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: u32 = 1024;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("version") {
+        println!("oxa-data {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     tracing_subscriber::fmt().json().with_current_span(false).init();
     if let Err(e) = start() {
         tracing::error!(error = %e, "oxa-data stopped");
