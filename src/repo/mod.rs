@@ -46,6 +46,7 @@ pub mod billing;
 pub mod builds;
 pub mod compute;
 pub mod data_api;
+pub mod data_api_metrics;
 pub mod databases;
 pub mod domains;
 pub mod enduser;

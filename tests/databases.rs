@@ -6377,6 +6377,101 @@ async fn the_data_api_is_on_once_its_service_has_the_database() {
     c.drop_test_databases().await;
 }
 
+/// What the Data API's service counts (insights.md "The Data API, as built"): every report adds to its minute,
+/// the minutes add up to hours, and the console reads both.
+#[tokio::test]
+async fn the_data_apis_numbers_add_up() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let db_ref = db["ref"].as_str().unwrap();
+    let path = format!("/v1/projects/{project}/data-api/metrics");
+    let counted = |db: &str, requests: u64, errors_4xx: u64, errors_5xx: u64, latency: &[u64]| {
+        json!({ "ref": db, "requests": requests, "status_2xx": requests - errors_4xx - errors_5xx,
+                "status_4xx": errors_4xx, "status_5xx": errors_5xx, "latency": latency, "queued": 0, "shed": 0,
+                "connections": 1 })
+    };
+    let report = async |databases: Value| {
+        let report = serde_json::from_value(json!({ "version": "0.1.0", "databases": databases })).unwrap();
+        oxarium_backend::service::data_report::record(&app.state, report).await.unwrap();
+    };
+    let read = async |query: String| {
+        let r = app.get(&format!("{path}?{query}"), auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    };
+    let sum = |m: &Value, k: &str| m[k].as_array().unwrap().iter().filter_map(Value::as_i64).sum::<i64>();
+    let sums = |m: &Value| ["requests", "errors_4xx", "errors_5xx"].map(|k| sum(m, k));
+
+    // Two instances: 94 quick answers and 6 that took up to a second. A database that nobody knows and a second
+    // entry of the same one are passed over.
+    let twice = counted(db_ref, 7, 0, 0, &[7]);
+    let unknown = counted("aaaaaaaaaaaaaa", 5, 0, 0, &[5]);
+    report(json!([counted(db_ref, 94, 2, 0, &[90, 4]), unknown, twice])).await;
+    let mut slow = [0; 18];
+    slow[17] = 6;
+    report(json!([counted(db_ref, 6, 0, 3, &slow)])).await;
+    let m = read(format!("environment_id={prod}&range=1h")).await;
+    assert_eq!((&m["environment_id"], &m["range"], &m["step_s"]), (&json!(prod), &json!("1h"), &json!(60)));
+    assert_eq!(m["at"].as_array().unwrap().len(), 60);
+    assert_eq!(sums(&m), [100, 2, 3], "{m}");
+    assert_eq!((&m["requests"][0], &m["latency_p95_ms"][0]), (&Value::Null, &Value::Null), "nothing came then");
+    let totals = |requests: i64| json!({ "requests": requests, "errors_4xx": 2, "errors_5xx": 3, "latency_p50_ms": 1, "latency_p95_ms": 1000 });
+    assert_eq!(m["totals"], totals(100), "counted from all answers");
+
+    // Two hours later they are hours too, and a week shows those with the minutes of now.
+    let roll_up = async || {
+        let mut conn = app.db.acquire().await.unwrap();
+        oxarium_backend::repo::data_api_metrics::roll_up(&mut conn).await.unwrap();
+    };
+    let rows = async |step_s: i32| -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM data_api_metrics WHERE step_s = $1")
+            .bind(step_s)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+    };
+    let shift = async |by: &str| {
+        let sql = format!("UPDATE data_api_metrics SET bucket = bucket - CASE step_s WHEN 60 THEN {by} END");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&app.db).await.unwrap();
+    };
+    shift("interval '2 hours'").await;
+    roll_up().await;
+    roll_up().await;
+    assert!(rows(3600).await > 0);
+    report(json!([counted(db_ref, 1, 0, 0, &[1])])).await;
+    for (range, step, points) in [("24h", 600, 144), ("7d", 3600, 168), ("30d", 3600, 720)] {
+        let m = read(format!("environment_id={prod}&range={range}")).await;
+        assert_eq!((&m["step_s"], m["at"].as_array().unwrap().len()), (&json!(step), points), "{range}");
+        assert_eq!((sums(&m), &m["totals"]), ([101, 2, 3], &totals(101)), "{range}: {m}");
+    }
+
+    // Minutes are kept a day, hours 30 days.
+    shift("interval '1 day' ELSE interval '30 days'").await;
+    roll_up().await;
+    assert_eq!((rows(60).await, rows(3600).await), (0, 0));
+
+    // Who reads them, and of which environment. One without a database has no numbers.
+    let (_, token) = app.create_token(auth, c.owner.workspace_id, &["metrics:read"], None).await;
+    let (_, other) = app.create_token(auth, c.owner.workspace_id, &["databases:read"], None).await;
+    let of_prod = format!("{path}?environment_id={prod}");
+    app.get(&of_prod, &token).await.assert(StatusCode::OK, "");
+    app.get(&of_prod, &other).await.assert(StatusCode::FORBIDDEN, "");
+    let preview = app.create_environment(auth, project, "pr-1").await;
+    let m = read(format!("environment_id={preview}")).await;
+    let nothing =
+        json!({ "requests": 0, "errors_4xx": 0, "errors_5xx": 0, "latency_p50_ms": null, "latency_p95_ms": null });
+    assert_eq!((&m["range"], &m["totals"]), (&json!("24h"), &nothing), "{m}");
+    let (_, foreign) = app.create_project(auth, c.owner.workspace_id, "blog").await;
+    app.get(&format!("{path}?environment_id={foreign}"), auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+    for bad in [path.clone(), format!("{path}?environment_id=x"), format!("{of_prod}&range=2h")] {
+        app.get(&bad, auth).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn the_data_api_switch_reaches_the_spec() {
     let c = Cluster::start_with(|env| {

@@ -8,6 +8,7 @@ use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
 use crate::http::handlers::path_id;
 use crate::service::data_api::{self as service, DataApiUpdate, ObjectsQuery};
+use crate::service::data_api_metrics::{self, MetricsQuery};
 use crate::state::AppState;
 
 pub async fn get(
@@ -45,4 +46,13 @@ pub async fn advice(
     Query(query): Query<ObjectsQuery>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::advice(&state, &caller, path_id(&project_id)?, query).await?))
+}
+
+pub async fn metrics(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+    Query(query): Query<MetricsQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(data_api_metrics::metrics(&state, &caller, path_id(&project_id)?, query).await?))
 }

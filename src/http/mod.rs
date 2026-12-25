@@ -254,6 +254,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/data-api", get(data_api::get).patch(data_api::patch))
         .route("/v1/projects/{project_id}/data-api/objects", get(data_api::objects))
         .route("/v1/projects/{project_id}/data-api/advice", get(data_api::advice))
+        .route("/v1/projects/{project_id}/data-api/metrics", get(data_api::metrics))
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
         .route("/v1/projects/{project_id}/users", get(users::list_project).post(users::create_account))
         .route("/v1/projects/{project_id}/users/{user_id}", get(users::account).delete(users::delete_account))
