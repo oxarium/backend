@@ -2024,6 +2024,10 @@ pub async fn live_of_environment(db: impl PgExecutor<'_>, environment_id: Uuid) 
 
 /// Keeps the latest client connection the agents report, per database
 /// (`connections > 0` counts as now): a move or restore does not reset it.
+///
+/// A report holds its node's row by now, and a change of a database holds the database's while it
+/// waits for the node's (the lock order of migration 0004): a database that is being changed is
+/// passed over, or the two would wait for each other. The next report brings its time again.
 pub async fn record_client_activity(
     conn: &mut PgConnection,
     node_id: Uuid,
@@ -2034,11 +2038,14 @@ pub async fn record_client_activity(
     }
     let (ids, times): (Vec<Uuid>, Vec<OffsetDateTime>) = activity.iter().copied().unzip();
     sqlx::query(
-        "UPDATE databases d SET last_client_at = a.at \
-           FROM unnest($1::uuid[], $2::timestamptz[]) AS a(instance_id, at), instances i \
-          WHERE i.id = a.instance_id AND i.database_id = d.id AND i.node_id = $3 \
-            AND a.at <= now() + interval '5 minutes' \
-            AND (d.last_client_at IS NULL OR d.last_client_at < a.at)",
+        "WITH seen AS ( \
+             SELECT d.id, a.at FROM unnest($1::uuid[], $2::timestamptz[]) AS a(instance_id, at) \
+               JOIN instances i ON i.id = a.instance_id AND i.node_id = $3 \
+               JOIN databases d ON d.id = i.database_id \
+              WHERE a.at <= now() + interval '5 minutes' \
+                AND (d.last_client_at IS NULL OR d.last_client_at < a.at) \
+                FOR NO KEY UPDATE OF d SKIP LOCKED) \
+         UPDATE databases d SET last_client_at = seen.at FROM seen WHERE d.id = seen.id",
     )
     .bind(&ids)
     .bind(&times)

@@ -303,10 +303,12 @@ fn reply(result: Result<Value, Error>) -> Response {
     }
 }
 
-/// Any origin may call (no cookie is read or set on the API host);
-/// supabase-js sends its key and version headers, and reads the version
-/// header of errors. A preflight is good for two hours, so a page pays for
-/// one and not for one per call.
+/// Any origin may call (no cookie is read or set on the API host), with
+/// every method a route here has and any header: what supabase-js sends
+/// today is named for browsers that do not know `*`, and `*` covers an
+/// app's own (`global.headers`) and the next version's. supabase-js reads
+/// the version header of errors. A preflight is good for two hours, so a
+/// page pays for one and not for one per call.
 async fn cors(req: Request, next: Next) -> Response {
     use http::header::{
         ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -318,10 +320,13 @@ async fn cors(req: Request, next: Next) -> Response {
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-supabase-api-version"));
     if preflight {
-        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE"));
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("apikey, authorization, content-type, x-client-info, x-supabase-api-version"),
+            HeaderValue::from_static(
+                "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-retry-count, \
+                 traceparent, tracestate, baggage, *",
+            ),
         );
         headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
     }
