@@ -11,6 +11,11 @@
 //! change is committed and no connection of the Workspace DB is held: a
 //! refresh beside the sign-out can issue a token until the commit. For a
 //! project without the Data API that costs nothing: no query, no round trip.
+//!
+//! A refresh locks its user, its session and then its token
+//! ([`super::store::lock_refresh`]), in the order in which these go. So
+//! whoever holds the session has waited for every refresh that had begun and
+//! sees the tokens that they left, and no other begins before the commit.
 
 use serde::Deserialize;
 use uuid::Uuid;
@@ -28,6 +33,18 @@ pub fn ended_row(id: &str, project: &str, env: &str) -> String {
     format!("jsonb_build_object('id', {id}, 'project', {project}, 'env', {env})")
 }
 
+/// Locks the sessions of the refresh tokens matching `condition` (SQL over
+/// the tokens) that can still be used. It stands in front of whatever deletes
+/// tokens without their session, as a statement of its own: only a later one
+/// sees what a refresh left that this one waited for.
+pub fn held_sql(condition: &str) -> String {
+    format!(
+        "SELECT 1 FROM auth_private.sessions \
+          WHERE id IN (SELECT session_id FROM auth_private.refresh_tokens WHERE {condition} AND rotated_at IS NULL) \
+          ORDER BY id FOR UPDATE"
+    )
+}
+
 /// Ends the sessions matching `condition` (SQL over the sessions) and
 /// returns them; a session's refresh tokens go with it.
 pub fn sessions_sql(condition: &str) -> String {
@@ -39,7 +56,7 @@ pub fn sessions_sql(condition: &str) -> String {
 }
 
 /// Deletes the refresh tokens matching `condition` (SQL over the tokens)
-/// and returns their sessions in the tokens' projects.
+/// and returns their sessions in the tokens' projects. After [`held_sql`].
 pub fn tokens_sql(condition: &str) -> String {
     format!(
         "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE {condition} RETURNING session_id, project_id) \
@@ -50,7 +67,7 @@ pub fn tokens_sql(condition: &str) -> String {
 
 /// Deletes the refresh tokens of one family (`family`: SQL of its id) and
 /// returns its session in its project, for the kind of environment it was
-/// made for: what else hangs on the session goes on.
+/// made for: what else hangs on the session goes on. After [`held_sql`].
 pub fn family_sql(family: &str) -> String {
     format!(
         "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = {family} \

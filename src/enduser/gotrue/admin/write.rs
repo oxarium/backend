@@ -18,7 +18,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::signup::{Refused, refused_answer};
-use super::super::{Error, LinkFlow, answer, body, env_of, project_sign_out_sql, query, redirect_of};
+use super::super::{
+    Error, LinkFlow, answer, body, env_of, project_sign_out_sql, query, redirect_of, sign_out_held_sql,
+};
 use super::AdminKey;
 use super::audit;
 use super::{Account, USER_BY_ID, project_of};
@@ -505,7 +507,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
                             OR app_metadata IS DISTINCT FROM (app_metadata || $5::jsonb) - $6::text[])";
     let set_ban = "UPDATE auth.consents SET banned_until = $3::timestamptz, updated_at = now() \
                     WHERE project_id = $1 AND user_id = $2";
-    let sign_out = project_sign_out_sql();
+    let (held, sign_out) = (sign_out_held_sql(), project_sign_out_sql());
     let event = events_sql("user.updated", "c.project_id = $1 AND c.user_id = $2 AND c.updated_at = now()", false);
     let answer = format!(
         "SELECT {account} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -546,6 +548,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
         }
         if let Some(hash) = &hash {
             statements.push(statement(set_password, params![project, holder, hash.as_str()]));
+            statements.push(statement(&held, params![id, project, None::<&str>]));
             sign_out_at = Some(statements.len());
             statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
             statements.push(statement(END_WAITING, params![project, holder]));
@@ -559,6 +562,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
         if let Some(until) = ban {
             statements.push(statement(set_ban, params![project, holder, until]));
             if until.is_some() && hash.is_none() {
+                statements.push(statement(&held, params![id, project, None::<&str>]));
                 sign_out_at = Some(statements.len());
                 statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
             }

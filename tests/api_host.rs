@@ -16,9 +16,12 @@ use axum::body::Body;
 use common::stack::{HOST, api_host};
 use data_encoding::BASE64URL_NOPAD;
 use http::{HeaderMap, Method, Request, StatusCode};
+use oxarium_backend::enduser::flow::{new_token, token_hash};
 use oxarium_backend::enduser::keys::{KeyKind, Signer};
 use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
+use oxarium_backend::enduser::{connect, store, users};
 use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::wsdb::Conn;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
@@ -4495,6 +4498,212 @@ async fn the_console_mails_a_password_link_writes_attributes_and_exports() {
         actions,
         ["user.password_link_sent", "user.attributes_updated", "user.attributes_updated", "user.exported"]
     );
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// How many wait for a lock in the workspace's database.
+async fn waiting(site: &Site) -> i64 {
+    let sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    site.stack.scalar(sql).await
+}
+
+/// A moment, between two looks at who waits.
+async fn moment() {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+/// The refresh token of hash `hash` that follows `presented`.
+fn following<'a>(presented: &'a store::Presented, hash: &'a str) -> store::NewRefresh<'a> {
+    let g = &presented.granted;
+    store::NewRefresh {
+        id: Uuid::now_v7(),
+        family_id: g.family_id,
+        token_hash: hash,
+        user_id: g.profile.holder,
+        session_id: g.session_id,
+        client_id: &g.client_id,
+        project_id: g.project_id,
+        scope: &g.scope,
+        env: &g.env,
+        confidential: presented.confidential,
+    }
+}
+
+/// A refresh in its two halves: the token is locked and read, then the next one is written and committed.
+struct Refreshing {
+    conn: Conn,
+    /// Its connection, as Postgres names it.
+    pid: i64,
+    presented: store::Presented,
+}
+
+impl Refreshing {
+    /// None when there is no such token (any more).
+    async fn begin(site: &Site, token: &str) -> Option<Self> {
+        let mut conn = connect(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
+        let pid = conn.query_one("SELECT to_jsonb(pg_backend_pid())", Vec::new()).await.unwrap();
+        let presented = store::lock_refresh(&mut conn, &token_hash(token), None).await.unwrap()?;
+        Some(Self { conn, pid, presented })
+    }
+
+    /// Returns the next token.
+    async fn end(mut self) -> String {
+        let next = new_token().unwrap();
+        let hash = token_hash(&next);
+        let new = following(&self.presented, &hash);
+        store::rotate(&mut self.conn, self.presented.id, &new, "k1", b"sealed").await.unwrap();
+        next
+    }
+
+    /// Returns once somebody waits for it.
+    async fn waited_for(&self, site: &Site) {
+        let sql = format!("SELECT count(*) FROM pg_stat_activity WHERE {} = ANY(pg_blocking_pids(pid))", self.pid);
+        while site.stack.scalar(&sql).await == 0 {
+            moment().await;
+        }
+    }
+}
+
+/// Whoever is signed out while their apps refresh is signed out, also of a single sign-on that stays for other
+/// projects, and also when one app refreshes twice while the sign-out waits for another one.
+#[tokio::test]
+async fn a_refresh_that_has_begun_ends_with_the_sign_out() {
+    let site = site().await;
+    let (host, secret) = (api_host(&site.a), format!("Bearer {}", site.a_secret));
+    let mut admin = site.stack.admin().await;
+    for way in ["signOut", "a password from the key", "the person's sessions", "the token revoked"] {
+        // Two single sign-ons, each with a token of the other project too.
+        let (first, second) = (site.sign_in(&site.a, "").await, site.sign_in(&site.a, "").await);
+        let [one, two] = [&first, &second].map(|signed| signed.body["refresh_token"].as_str().unwrap());
+        let shared = format!(
+            "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
+                                                      project_id, scope, env, confidential, expires_at) \
+             SELECT uuidv7(), uuidv7(), sha256('b'::bytea || token_hash), user_id, session_id, '{}', '{}', scope, env, \
+                    confidential, expires_at FROM auth_private.refresh_tokens; \
+             UPDATE auth_private.sessions SET project_id = NULL",
+            site.b, site.b_id
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(shared)).execute(&mut admin).await.unwrap();
+        let access = second.body["access_token"].as_str().unwrap();
+        let claims = claims_of(access);
+        let way_out = async {
+            let r = match way {
+                "signOut" => {
+                    let bearer = format!("Bearer {access}");
+                    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+                    site.call(&host, Method::POST, "/auth/v1/logout?scope=global", &headers, None).await
+                }
+                "a password from the key" => {
+                    let path = format!("/auth/v1/admin/users/{}", claims["sub"].as_str().unwrap());
+                    let headers = [("authorization", secret.as_str())];
+                    site.call(&host, Method::PUT, &path, &headers, Some(json!({ "password": PASSWORD }))).await
+                }
+                "the token revoked" => {
+                    let headers = [("content-type", "application/x-www-form-urlencoded")];
+                    let form = format!("token={one}&client_id={}", site.a);
+                    let path = "/auth/v1/oauth/revoke";
+                    site.call_from("203.0.113.7:40000", &host, Method::POST, path, &headers, Some(form)).await
+                }
+                _ => {
+                    let (state, workspace) = (&site.stack.app.state, site.stack.owner.workspace_id);
+                    let person = "SELECT DISTINCT user_id::text FROM auth_private.sessions".to_owned();
+                    let person = site.stack.text(person).await.parse().unwrap();
+                    let mut conn = connect(state, workspace).await.unwrap();
+                    let ended = users::revoke_sessions(&mut conn, person).await.unwrap();
+                    assert!(ended.is_some_and(|ended| !ended.is_empty()));
+                    return;
+                }
+            };
+            assert!(r.status.is_success(), "{way}: {}", r.text);
+        };
+        let first = Refreshing::begin(&site, one).await.unwrap();
+        let refreshes = async {
+            first.waited_for(&site).await;
+            if way == "the token revoked" {
+                first.end().await;
+                return;
+            }
+            let second = Refreshing::begin(&site, two).await.unwrap();
+            let next = first.end().await;
+            second.waited_for(&site).await;
+            // The first app at once again: it waits for the sign-out too, and then there is no token.
+            let again = Refreshing::begin(&site, &next);
+            tokio::pin!(again);
+            let mut begun = None;
+            while begun.is_none() && waiting(&site).await < 2 {
+                begun = tokio::time::timeout(std::time::Duration::from_millis(5), &mut again).await.ok();
+            }
+            second.end().await;
+            let begun = match begun {
+                Some(begun) => begun,
+                None => again.await,
+            };
+            if let Some(again) = begun {
+                again.end().await;
+            }
+        };
+        tokio::join!(way_out, refreshes);
+        let left = async |project: Uuid| {
+            let sql = "SELECT count(*) FROM auth_private.refresh_tokens WHERE rotated_at IS NULL AND project_id =";
+            site.stack.scalar(&format!("{sql} '{project}'")).await
+        };
+        let expected = match way {
+            "the token revoked" => (1, 2),
+            "the person's sessions" => (0, 0),
+            _ => (0, 2),
+        };
+        assert_eq!((left(site.a_id).await, left(site.b_id).await), expected, "{way}");
+        sqlx::raw_sql("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+    }
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// An account that joins its person locks the user, the sessions and the tokens, and so does a refresh: the second of
+/// the two waits, and Postgres need not end one of them.
+#[tokio::test]
+async fn a_refresh_and_a_joining_account_do_not_wait_for_each_other() {
+    let site = site().await;
+    let signed = site.sign_in(&site.a, "").await;
+    let token = signed.body["refresh_token"].as_str().unwrap();
+    let mut join = site.stack.admin().await;
+    sqlx::raw_sql("BEGIN; SELECT 1 FROM auth.users FOR UPDATE").execute(&mut join).await.unwrap();
+    let (refreshed, ()) = tokio::join!(site.refresh(&site.a, "", token), async {
+        while waiting(&site).await == 0 {
+            moment().await;
+        }
+        let rest = "UPDATE auth_private.sessions SET last_seen_at = now(); \
+                    UPDATE auth_private.refresh_tokens SET scope = scope; COMMIT";
+        sqlx::raw_sql(rest).execute(&mut join).await.unwrap();
+    });
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.text);
+    let again = site.refresh(&site.a, "", refreshed.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text);
+    join.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// A code redeemed while its session ends stores no token: it is a code that is not known, and no error of ours.
+#[tokio::test]
+async fn a_code_redeemed_while_its_session_ends_stores_no_token() {
+    let site = site().await;
+    let signed = site.sign_in(&site.a, "").await;
+    let token = signed.body["refresh_token"].as_str().unwrap();
+    let Refreshing { mut conn, presented, .. } = Refreshing::begin(&site, token).await.unwrap();
+    conn.rollback().await.unwrap();
+    let new = following(&presented, "00");
+    let mut admin = site.stack.admin().await;
+    sqlx::raw_sql("BEGIN; DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+    let (stored, ()) = tokio::join!(store::create_refresh(&mut conn, &new), async {
+        while waiting(&site).await == 0 {
+            moment().await;
+        }
+        sqlx::raw_sql("COMMIT").execute(&mut admin).await.unwrap();
+    });
+    assert!(!stored.unwrap(), "it ended meanwhile");
+    assert!(!store::create_refresh(&mut conn, &new).await.unwrap(), "it has ended");
+    drop(conn);
     admin.close().await.ok();
     site.stack.teardown().await;
 }

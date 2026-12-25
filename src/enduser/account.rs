@@ -921,10 +921,8 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     };
     let user_id = me.session.user.id;
     let announce = users::events_sql("user.disconnected", "c.user_id = $1 AND c.project_id = $2", false);
-    let (tokens, sessions) = (
-        ended::tokens_sql("user_id = $1 AND project_id = $2"),
-        ended::sessions_sql("user_id = $1 AND project_id = $2"),
-    );
+    let theirs = "user_id = $1 AND project_id = $2";
+    let (held, tokens, sessions) = (ended::held_sql(theirs), ended::tokens_sql(theirs), ended::sessions_sql(theirs));
     let result = me
         .conn
         .run(&[
@@ -934,6 +932,7 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
                   WHERE user_id = $1 AND project_id = $2 AND withdrawn_at IS NULL",
                 params![user_id, project_id],
             ),
+            statement(&held, params![user_id, project_id]),
             statement(&tokens, params![user_id, project_id]),
             statement(&sessions, params![user_id, project_id]),
             statement(
@@ -949,8 +948,8 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     let lang = me.lang;
     drop(me);
     let ended = result.and_then(|results| {
-        let mut ended = Ended::of(results.get(2))?;
-        ended.add(Ended::of(results.get(3))?);
+        let mut ended = Ended::of(results.get(3))?;
+        ended.add(Ended::of(results.get(4))?);
         Ok(ended)
     });
     match ended {
