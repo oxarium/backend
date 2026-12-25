@@ -1296,8 +1296,12 @@ impl<'q> Writer<'_, 'q> {
     /// `LIMIT` inline (few values, and Postgres plans with it); `OFFSET` a parameter, so the pages
     /// of a pager share one statement.
     fn limit_offset(&mut self, node: &Node<'q>) -> Result<String, PlanError> {
-        let limit = node.limit.map_or(self.limits.max_rows, |l| l.min(self.limits.max_rows));
-        let offset = node.offset.unwrap_or(0);
+        self.cut(node.limit, node.offset)
+    }
+
+    fn cut(&mut self, limit: Option<u64>, offset: Option<u64>) -> Result<String, PlanError> {
+        let limit = limit.map_or(self.limits.max_rows, |l| l.min(self.limits.max_rows));
+        let offset = offset.unwrap_or(0);
         if self.role != Role::Service && offset > self.limits.max_offset {
             return Err(refuse(416, "PGRST103", format!("offset is at most {}", self.limits.max_offset)));
         }

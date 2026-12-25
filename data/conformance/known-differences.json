@@ -92,6 +92,11 @@
     {
       "request": "POST /rpc/add ## body: [{\"a\":1,\"b\":2},{\"a\":3,\"b\":4}]",
       "reason": "By design: PostgREST calls the function once, with the first object of the list, and drops the others without saying so. oxa-data refuses a list of more than one object of arguments (400 PGRST102). A function with one unnamed json/jsonb argument takes the whole list, as with PostgREST."
+    },
+    {
+      "request": "GET /rpc/numbers?n=1 ## Accept: application/vnd.pgrst.object+json",
+      "field": "body",
+      "reason": "The one value of a set of values: PostgREST puts it into an object under a name of its own statement ({\"pgrst_scalar\":1}), oxa-data gives the value, as it does for a function that returns one."
     }
   ]
 }

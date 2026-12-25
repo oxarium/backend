@@ -172,10 +172,12 @@ CREATE FUNCTION api.add_task() RETURNS api.tasks LANGUAGE sql VOLATILE
     AS $$ INSERT INTO api.tasks SELECT max(id) + 1 FROM api.tasks RETURNING * $$;
 CREATE FUNCTION api.of_team(n int) RETURNS SETOF api.tasks LANGUAGE sql STABLE
     AS $$ SELECT * FROM api.tasks WHERE team = n $$;
+CREATE FUNCTION api.numbers(n int) RETURNS SETOF int LANGUAGE sql IMMUTABLE
+    AS $$ SELECT generate_series(1, n) $$;
 CREATE FUNCTION api.hidden() RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA api FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION api.add, api.authors_named, api.first_author, api.pairs, api.ping, api.echo, api.sum_all,
-    api.add_note, api.add_tasks, api.add_task, api.of_team TO anon, authenticated, service_role;
+    api.add_note, api.add_tasks, api.add_task, api.of_team, api.numbers TO anon, authenticated, service_role;
 
 -- What the platform gives every database with the API on (plan::EMBED_TOO_LARGE_SQL).
 CREATE SCHEMA auth;
