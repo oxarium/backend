@@ -9,6 +9,7 @@ mod common;
 mod two_projects;
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use common::stack::{APPS_DOMAIN, HOST};
 use data_encoding::{BASE64, BASE64URL_NOPAD};
@@ -726,6 +727,31 @@ async fn another_client_uses_no_code_up() {
     for asked in [&asked[..], &refreshing(&refresh)[..]] {
         let r = post(site, peer, &address, own, &[], asked).await;
         assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "{asked:?}: {}", r.text);
+    }
+    hosted.site.stack.teardown().await;
+}
+
+/// An address that guessed too often is told so at once, wherever it authenticates. An answer that waits holds a place
+/// among the project's requests in flight, and those are for the people who sign in.
+#[tokio::test]
+async fn a_blocked_address_is_told_at_once() {
+    let hosted = hosted().await;
+    let (site, app, peer) = (&hosted.site, &hosted.shop, "198.51.100.79:40000");
+    let limits = &site.stack.app.state.enduser.limits;
+    let address = "198.51.100.79".parse().unwrap();
+    while !limits.token_blocked(address) {
+        limits.token_failed(address);
+    }
+    for path in ["/oauth/token", "/oauth/revoke"] {
+        let mut quickest = Duration::MAX;
+        for _ in 0..10 {
+            let started = Instant::now();
+            let r = post(site, peer, &app.at(path), None, &[], &[("client_id", app.client.as_str())]).await;
+            assert_eq!((r.status.as_u16(), text(&r.body, "error")), (429, "slow_down"), "{path}: {}", r.text);
+            quickest = quickest.min(started.elapsed());
+        }
+        // Every other refusal takes that long at least, however fast the machine.
+        assert!(quickest < Duration::from_millis(250), "{path}: {quickest:?}");
     }
     hosted.site.stack.teardown().await;
 }

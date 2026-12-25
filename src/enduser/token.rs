@@ -397,6 +397,16 @@ async fn authenticate(
     }
 }
 
+/// Answers a failure no sooner than [`FAILURE_FLOOR`] after its request
+/// arrived. A blocked address is told at once: an answer that waits holds a
+/// place in flight.
+async fn refuse(started: Instant, err: OAuthError) -> Response {
+    if err.status != StatusCode::TOO_MANY_REQUESTS {
+        tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
+    }
+    err.into_response()
+}
+
 // ------------------------------------------------------------------ /token
 
 fn success(answer: Value) -> Response {
@@ -415,12 +425,7 @@ pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Resp
     let started = Instant::now();
     match token_inner(&state, &ctx, &body).await {
         Ok(answer) => success(answer),
-        // A blocked address is told at once: it holds nothing in flight.
-        Err(err) if err.status == StatusCode::TOO_MANY_REQUESTS => err.into_response(),
-        Err(err) => {
-            tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
-            err.into_response()
-        }
+        Err(err) => refuse(started, err).await,
     }
 }
 
@@ -653,10 +658,7 @@ pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
             no_store(response.headers_mut());
             response
         }
-        Err(err) => {
-            tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
-            err.into_response()
-        }
+        Err(err) => refuse(started, err).await,
     }
 }
 
