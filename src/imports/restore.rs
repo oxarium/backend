@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use super::JobError;
+use super::access::{self, Api};
 use super::catalog::{self, Catalog, Function, Table, View, ident, literal, qualified, valid_name};
 use super::report::{DatabaseReport, ExtensionReport, Policy, RoleReport, TableReport, clip, push};
 use super::source::{self, SESSION_SETTINGS, Stream};
@@ -29,12 +30,16 @@ fn source_lost(err: PgError) -> JobError {
     source::lost(&err)
 }
 
-/// Session settings on the target, then the transaction.
+/// Session settings on the target, then the transaction. The Data API's triggers give nothing by themselves in this
+/// session (docs/data-api.md section 2), and what they say to each command is not read.
 pub async fn begin<T: Stream>(dst: &mut PgConn<T>) -> Result<(), JobError> {
     dst.simple(SESSION_SETTINGS).await.map_err(lost)?;
-    dst.simple("SET lock_timeout = '30s'; SET check_function_bodies = off; SET client_min_messages = warning")
-        .await
-        .map_err(lost)?;
+    dst.simple(
+        "SET lock_timeout = '30s'; SET check_function_bodies = off; SET client_min_messages = error; \
+         SET oxarium.data_api_defaults = off",
+    )
+    .await
+    .map_err(lost)?;
     dst.simple("BEGIN").await.map_err(lost)
 }
 
@@ -66,9 +71,10 @@ pub fn restored_schemas(cat: &Catalog) -> Vec<String> {
     cat.schemas.iter().filter(|s| !LOCKED_SCHEMAS.contains(&s.as_str()) && valid_name(s)).cloned().collect()
 }
 
-/// The parts of the report that come from the catalog alone: extensions,
-/// RLS, roles, and what is not carried over.
-pub fn describe(cat: &Catalog, installed: &[String]) -> DatabaseReport {
+/// The parts of the report that come from the catalog alone: extensions, roles, what is not carried over, and the rules
+/// for visitors as they are at the source. With the Data API off they stay there, and all that visitors reached is
+/// closed.
+pub fn describe(cat: &Catalog, installed: &[String], api: &Api) -> DatabaseReport {
     let mut r = DatabaseReport { schemas: restored_schemas(cat), ..DatabaseReport::default() };
     for ext in &cat.extensions {
         let status = if ext.name == "plpgsql" {
@@ -94,9 +100,14 @@ pub fn describe(cat: &Catalog, installed: &[String]) -> DatabaseReport {
     for schema in &cat.supabase_schemas {
         r.skip("schema", schema.clone(), "managed by Supabase");
     }
+    r.rls.exposed = api.schemas.clone();
+    r.rls.policy_counts.total = cat.policies.len() as u64;
     for t in &cat.tables {
+        let name = format!("{}.{}", t.schema, t.name);
+        if t.force {
+            push(&mut r.rls.forced, &mut r.truncated, name.clone());
+        }
         if t.rls {
-            let name = format!("{}.{}", t.schema, t.name);
             push(&mut r.rls.tables, &mut r.truncated, name);
         }
     }
@@ -110,13 +121,21 @@ pub fn describe(cat: &Catalog, installed: &[String]) -> DatabaseReport {
             roles: p.roles.clone(),
             using: p.using.as_deref().map(clip),
             with_check: p.with_check.as_deref().map(clip),
+            status: None,
+            error: None,
         };
         push(&mut r.rls.policies, &mut r.truncated, item);
     }
+    if !api.enabled {
+        access::describe_closed(&mut r.rls, &mut r.truncated, &cat.access, api);
+    }
     r.roles.push(RoleReport { source: "postgres".to_owned(), mapped_to: "migration".to_owned(), grants: 0 });
-    for (source, mapped) in
-        [("authenticated", "app"), ("anon", "app"), ("service_role", "app"), ("supabase_read_only_user", "readonly")]
-    {
+    for source in ["authenticated", "anon", "service_role", "supabase_read_only_user"] {
+        let mapped = match source {
+            "supabase_read_only_user" => "readonly",
+            _ if api.enabled => source,
+            _ => "app",
+        };
         let grants = cat.grants.iter().find(|g| g.grantee == source).map_or(0, |g| g.grants);
         r.roles.push(RoleReport { source: source.to_owned(), mapped_to: mapped.to_owned(), grants });
     }
@@ -252,7 +271,7 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
 
     /// One statement under a savepoint: `Ok(Ok(()))`, or the server's
     /// message after rolling it back.
-    async fn exec(&mut self, sql: &str) -> Result<Result<(), String>, JobError> {
+    pub(super) async fn exec(&mut self, sql: &str) -> Result<Result<(), String>, JobError> {
         match self.dst.run(&["SAVEPOINT oxa_step", sql, "RELEASE SAVEPOINT oxa_step"], 0, 0, 0).await {
             Ok(_) => Ok(Ok(())),
             Err(PgError::Server(e)) => {
@@ -281,7 +300,7 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
         self.schemas.contains(schema) && valid_name(name)
     }
 
-    fn table_exists(&self, schema: &str, table: &str) -> bool {
+    pub(super) fn table_exists(&self, schema: &str, table: &str) -> bool {
         self.created.contains(&(schema.to_owned(), table.to_owned()))
     }
 
@@ -665,6 +684,7 @@ mod tests {
             kind: "r".to_owned(),
             persistence: "u".to_owned(),
             rls: true,
+            force: false,
             partition: false,
             columns: vec![id, total],
         };
