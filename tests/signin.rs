@@ -984,12 +984,12 @@ async fn sign_in_works_after_a_restore_to_before_an_update() {
     let columns = "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'auth' \
                       AND table_name = 'consents' AND column_name IN ('invited_at', 'deleted_at', 'made_by')";
     assert_eq!(site.stack.scalar(columns).await, 3);
-    site.stack
-        .restore_in_place(&format!(
-            "ALTER TABLE auth.consents DROP COLUMN invited_at, DROP COLUMN deleted_at, DROP COLUMN made_by; \
-             DELETE FROM _platform.system_migrations WHERE name IN ('{ADMIN}', '{WRITERS}')"
-        ))
-        .await;
+    let backup = site.stack.backup().await;
+    let before_the_update = format!(
+        "ALTER TABLE auth.consents DROP COLUMN invited_at, DROP COLUMN deleted_at, DROP COLUMN made_by; \
+         DELETE FROM _platform.system_migrations WHERE name IN ('{ADMIN}', '{WRITERS}')"
+    );
+    site.stack.restore_in_place(&backup, &before_the_update).await;
     assert_eq!(site.stack.scalar(columns).await, 0, "the database of before the update");
     let r = site.get(&mut b, &site.authorize_path("")).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);

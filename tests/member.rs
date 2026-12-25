@@ -504,6 +504,7 @@ async fn what_was_deleted_since_does_not_stay_after_a_restore() {
         assert!(r.status.is_success(), "{}", r.text);
         attributes.push((r.body["id"].as_str().unwrap().to_owned(), name));
     }
+    let backup = stack.backup().await;
 
     let r = app.delete_json(&format!("/v1/projects/{shop}"), auth, json!({ "confirm_name": "Shop" })).await;
     assert!(r.status.is_success(), "{}", r.text);
@@ -515,15 +516,9 @@ async fn what_was_deleted_since_does_not_stay_after_a_restore() {
     let accounts = |project: Uuid| format!("SELECT count(*) FROM auth.consents WHERE project_id = '{project}'");
     assert_eq!(stack.scalar(&accounts(shop)).await, 0);
 
-    let [(first, _), (second, _)] = &attributes[..] else { panic!("two attributes") };
-    stack
-        .restore_in_place(&format!(
-            "INSERT INTO auth.consents (user_id, project_id) VALUES ('{person}', '{shop}'); \
-             INSERT INTO auth.attributes (id, name, type, scope, project_id) \
-             VALUES ('{first}', 'plan_0', 'string', 'workspace', NULL), ('{second}', 'plan_1', 'string', 'project', '{blog}')"
-        ))
-        .await;
+    stack.restore_in_place(&backup, "").await;
     assert_eq!(stack.scalar(&accounts(shop)).await, 1, "it came back");
+    assert_eq!(stack.scalar("SELECT count(*) FROM auth.attributes").await, 2);
     stack.run_system_migrations().await;
     assert_eq!(revoke_restored_sessions(state).await.unwrap(), 1);
 

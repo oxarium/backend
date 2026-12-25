@@ -268,19 +268,41 @@ impl Stack {
         panic!("system migrations do not end: {names:?}");
     }
 
-    /// Restores the Workspace DB in place, through the API and the controller. `then` is the SQL
-    /// that makes the test's database what its backup held: no agent restores it here.
-    pub async fn restore_in_place(&self, then: &str) {
+    /// A backup of the Workspace DB as it is now, for [`Self::restore_in_place`]: a copy.
+    pub async fn backup(&self) -> String {
+        let database = pg_database(&self.db_ref);
+        let backup = format!("{database}_backup");
+        // Postgres copies no database that is in use (it waits up to 5 s for the last session).
+        self.router.end_sessions();
+        self.on_server(format!("CREATE DATABASE {backup} TEMPLATE {database}")).await;
+        backup
+    }
+
+    async fn on_server(&self, sql: String) {
+        let mut admin = PgConnection::connect(&self.router.pg.admin_url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
+        admin.close().await.ok();
+    }
+
+    /// Restores the Workspace DB in place to `backup`, through the API and the controller. `older`
+    /// is SQL that takes from the backup what a later release brought.
+    pub async fn restore_in_place(&self, backup: &str, older: &str) {
         self.report_with_a_backup().await;
         let body = json!({ "target": { "backup": "base_A" }, "confirm_name": self.db_ref });
         let path = format!("/v1/databases/{}/restore/in-place", self.db_id);
         self.app.post(&path, &self.owner.auth, body).await.assert(StatusCode::OK, "");
         self.pass().await;
-        let mut admin = self.admin().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(then.to_owned())).execute(&mut admin).await.unwrap();
-        admin.close().await.ok();
-        // The restored instance runs: the switch; its connections went with the one before.
+        // What the agent does: the old server stops, the new one has what the backup had.
         self.router.end_sessions();
+        let database = pg_database(&self.db_ref);
+        self.on_server(format!("DROP DATABASE {database} WITH (FORCE)")).await;
+        self.on_server(format!("ALTER DATABASE {backup} RENAME TO {database}")).await;
+        if !older.is_empty() {
+            let mut admin = self.admin().await;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(older.to_owned())).execute(&mut admin).await.unwrap();
+            admin.close().await.ok();
+        }
+        // It runs: the switch.
         self.report_with_a_backup().await;
         self.sync_routes().await;
         let db = self.app.get(&format!("/v1/databases/{}", self.db_id), &self.owner.auth).await;
