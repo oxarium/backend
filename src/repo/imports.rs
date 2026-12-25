@@ -376,7 +376,6 @@ pub async fn follow(
     .bind(brought)
     .fetch_one(db)
     .await
-    .map(|_| ())
 }
 
 /// Takes the look that has been due for the longest time; the next one of its import is due in a minute.
