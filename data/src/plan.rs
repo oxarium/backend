@@ -26,6 +26,7 @@
 //! cap a platform function raises `54000`.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 
@@ -175,10 +176,10 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
         schema,
         limits,
         role: read.role,
-        params: Vec::new(),
+        params: Vec::with_capacity(counts.values),
         aliases: 0,
         conditions: 0,
-        placed: Vec::new(),
+        placed: HashMap::new(),
         source: None,
     };
     let sql = w.statement(&node, read.count)?;
@@ -287,7 +288,8 @@ fn build<'q>(
     counts: &mut Counts<'_>,
 ) -> Result<Node<'q>, PlanError> {
     let relation = schema.relation(rel);
-    let mut items = Vec::new();
+    let named = select.iter().map(|i| if matches!(i, SelectItem::Star) { relation.columns.len() } else { 1 });
+    let mut items = Vec::with_capacity(named.sum::<usize>().min(counts.limits.max_values - counts.values));
     for item in select {
         match item {
             SelectItem::Star => {
@@ -612,7 +614,27 @@ fn count_key(node: &Node<'_>) -> Option<String> {
 // SQL.
 
 pub(crate) fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    let mut out = String::with_capacity(name.len() + 2);
+    push_ident(&mut out, name);
+    out
+}
+
+fn push_ident(out: &mut String, name: &str) {
+    out.push('"');
+    for (i, part) in name.split('"').enumerate() {
+        out.push_str(if i > 0 { "\"\"" } else { "" });
+        out.push_str(part);
+    }
+    out.push('"');
+}
+
+/// `table."column"`.
+fn column_of(table: &str, name: &str) -> String {
+    let mut out = String::with_capacity(table.len() + name.len() + 3);
+    out.push_str(table);
+    out.push('.');
+    push_ident(&mut out, name);
+    out
 }
 
 /// `{"a","b\"c"}`: every element quoted, so Postgres reads none of them as NULL or as syntax.
@@ -696,47 +718,68 @@ fn checked(json: String, sizes: &[String], cap: u64) -> String {
     }
 }
 
-/// One JSON object from (key parameter, value) pairs, in their order. Past 50 pairs the objects
-/// are joined as text.
+/// A JSON object of keys and values. `json_build_object` takes 50 pairs: more are several objects, whose texts
+/// are joined once, so a wide row costs what it is long.
 fn object(pairs: &[(String, String)]) -> String {
-    let chunks: Vec<String> = pairs
-        .chunks(PAIRS_PER_OBJECT)
-        .map(|c| {
-            let args: Vec<String> = c.iter().map(|(k, v)| format!("{k}, {v}")).collect();
-            format!("pg_catalog.json_build_object({})", args.join(", "))
-        })
-        .collect();
-    match chunks.split_first() {
-        None => "pg_catalog.json_build_object()".to_owned(),
-        Some((first, rest)) => rest.iter().fold(first.clone(), |acc, c| {
-            format!(
-                "(pg_catalog.left(({acc})::pg_catalog.text, -1) || ',' || pg_catalog.substr(({c})::pg_catalog.text, 2))::pg_catalog.json"
-            )
-        }),
+    let mut sql = String::with_capacity(pairs.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() + 256);
+    let build = |sql: &mut String, pairs: &[(String, String)]| {
+        sql.push_str("pg_catalog.json_build_object(");
+        for (i, (key, value)) in pairs.iter().enumerate() {
+            sql.push_str(if i > 0 { ", " } else { "" });
+            sql.push_str(key);
+            sql.push_str(", ");
+            sql.push_str(value);
+        }
+        sql.push(')');
+    };
+    if pairs.len() <= PAIRS_PER_OBJECT {
+        build(&mut sql, pairs);
+        return sql;
     }
+    sql.push_str("('{' || pg_catalog.array_to_string(ARRAY[");
+    for (i, some) in pairs.chunks(PAIRS_PER_OBJECT).enumerate() {
+        sql.push_str(if i > 0 { ", " } else { "" });
+        sql.push_str("pg_catalog.left(pg_catalog.substr((");
+        build(&mut sql, some);
+        sql.push_str(")::pg_catalog.text, 2), -1)");
+    }
+    sql.push_str("], ',') || '}')::pg_catalog.json");
+    sql
 }
 
 /// The columns a level's JSON reads from its page, each once: `alias."name"`.
 struct Row {
     alias: String,
     columns: Vec<String>,
+    /// The same names, once there are more than [`FEW`].
+    known: HashSet<String>,
 }
+
+/// Up to so many names are compared one by one.
+const FEW: usize = 32;
 
 impl Row {
     fn new(alias: &str) -> Self {
-        Self { alias: alias.to_owned(), columns: Vec::new() }
+        Self { alias: alias.to_owned(), columns: Vec::new(), known: HashSet::new() }
     }
 
     fn col(&mut self, name: &str) -> String {
-        if !self.columns.iter().any(|c| c == name) {
+        let known =
+            if self.known.is_empty() { self.columns.iter().any(|c| c == name) } else { self.known.contains(name) };
+        if !known {
             self.columns.push(name.to_owned());
+            if self.columns.len() == FEW {
+                self.known.extend(self.columns.iter().cloned());
+            } else if self.columns.len() > FEW {
+                self.known.insert(name.to_owned());
+            }
         }
-        format!("{}.{}", self.alias, ident(name))
+        column_of(&self.alias, name)
     }
 
     /// The page's select list, on the table alias `t`.
     fn projection(&self, t: &str) -> String {
-        let columns: Vec<String> = self.columns.iter().map(|c| format!("{t}.{}", ident(c))).collect();
+        let columns: Vec<String> = self.columns.iter().map(|c| column_of(t, c)).collect();
         columns.join(", ")
     }
 }
@@ -751,7 +794,7 @@ impl Parent<'_> {
     fn col(&mut self, name: &str) -> String {
         match self {
             Self::Row(r) => r.col(name),
-            Self::Table(t) => format!("{t}.{}", ident(name)),
+            Self::Table(t) => column_of(t, name),
         }
     }
 }
@@ -774,7 +817,7 @@ struct Writer<'s, 'q> {
     /// an `EXISTS` repeats an embed's filters, and each repeat reuses the parameter, so the
     /// parameters never hold more bytes than the request. By place, not by value: `a=eq.1&b=eq.1`
     /// and `a=eq.1&b=eq.2` stay one statement text.
-    placed: Vec<(Place<'q>, String)>,
+    placed: HashMap<Place<'q>, String>,
     /// What the top level reads instead of its relation: a function's call (`rpc`).
     source: Option<String>,
 }
@@ -782,14 +825,14 @@ struct Writer<'s, 'q> {
 /// Where a parameter's value stands in the request: the address of the parsed value and which
 /// part of it. The lifetime holds it to the request: a temporary value could reuse an address, and
 /// a filter would get another one's parameter.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Place<'q> {
     at: usize,
     part: Part,
     request: PhantomData<&'q ()>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
     Value,
     Config,
@@ -808,11 +851,11 @@ impl<'q> Writer<'_, 'q> {
 
     /// The parameter of a value from the request, written once however often it is used.
     fn param_at(&mut self, at: Place<'q>, value: impl FnOnce() -> String, type_oid: u32) -> String {
-        if let Some((_, p)) = self.placed.iter().find(|(x, _)| *x == at) {
+        if let Some(p) = self.placed.get(&at) {
             return p.clone();
         }
         let p = self.param(value(), type_oid);
-        self.placed.push((at, p.clone()));
+        self.placed.insert(at, p.clone());
         p
     }
 
@@ -895,7 +938,7 @@ impl<'q> Writer<'_, 'q> {
 
     /// The JSON of a node's items read from `row`; the lateral joins they need go to `joins`.
     fn row_object(&mut self, node: &Node<'q>, row: &mut Row, joins: &mut String) -> Result<Object, PlanError> {
-        let mut out = Object { pairs: Vec::new(), sizes: Vec::new() };
+        let mut out = Object { pairs: Vec::with_capacity(node.items.len()), sizes: Vec::new() };
         for item in &node.items {
             match item {
                 Item::Column { key, name, type_oid, json, cast, size } => {

@@ -97,7 +97,7 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
         params: Vec::new(),
         aliases: 0,
         conditions: 0,
-        placed: Vec::new(),
+        placed: HashMap::new(),
         source: None,
     };
     let args = if single {
