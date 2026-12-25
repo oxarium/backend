@@ -99,6 +99,11 @@ pub struct PasswordCheck {
     /// address, other than `user`'s (it joins them on a right password).
     #[serde(default)]
     pub waits: bool,
+    /// At a project's API: it is the person's password, and they have a
+    /// second step. So it counts as wrong, all the way
+    /// (docs/auth-parity.md section 4, rule 4).
+    #[serde(default)]
+    pub guarded: bool,
 }
 
 impl PasswordCheck {
@@ -171,15 +176,19 @@ pub enum PasswordWay {
 
 /// SQL of the one password that opens something for the user `user`: at the
 /// API of `project` the account's own, else the person's, and with a null
-/// `project`, on the workspace's pages, the person's.
+/// `project`, on the workspace's pages, the person's. The person's is
+/// `guarded` at an API once they have a second step on the pages.
 fn password_sql(user: &str, project: &str) -> String {
     format!(
-        "(SELECT hash, project_id, updated_at FROM ( \
-            SELECT pp.hash, pp.project_id, pp.updated_at, 0 AS o FROM auth_private.project_passwords pp \
-             WHERE pp.project_id = {project} AND pp.user_id = {user} \
-            UNION ALL \
-            SELECT p.hash, NULL::uuid, p.updated_at, 1 FROM auth_private.passwords p \
-             WHERE p.user_id = {user}) h ORDER BY o LIMIT 1)"
+        "(SELECT h.hash, h.project_id, h.updated_at, \
+                 CASE WHEN h.project_id IS NULL AND {project} IS NOT NULL THEN NOT {gate} ELSE false END AS guarded \
+            FROM (SELECT * FROM ( \
+                    SELECT pp.hash, pp.project_id, pp.updated_at, 0 AS o FROM auth_private.project_passwords pp \
+                     WHERE pp.project_id = {project} AND pp.user_id = {user} \
+                    UNION ALL \
+                    SELECT p.hash, NULL::uuid, p.updated_at, 1 FROM auth_private.passwords p \
+                     WHERE p.user_id = {user}) b ORDER BY o LIMIT 1) h)",
+        gate = pages_gate(user, "NULL::uuid"),
     )
 }
 
@@ -214,7 +223,7 @@ pub async fn password_check(
          SELECT jsonb_build_object( \
            'user', (SELECT {user} FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
            'hash', (SELECT hash FROM pw), 'hash_project', (SELECT project_id FROM pw), \
-           'set_at', (SELECT updated_at FROM pw), \
+           'set_at', (SELECT updated_at FROM pw), 'guarded', coalesce((SELECT guarded FROM pw), false), \
            'waits', $5::boolean AND EXISTS (SELECT 1 FROM auth.consents w JOIN auth.users h ON h.id = w.user_id \
                                              WHERE w.project_id = $4::uuid AND w.email = $1 AND h.email IS NULL \
                                                AND w.user_id IS DISTINCT FROM (SELECT id FROM who)), \
@@ -234,34 +243,47 @@ pub async fn password_check(
     conn.query_one(&sql, params![email, user_key, address_key, project, api, closed]).await
 }
 
-/// Counts a failed password attempt for the user (by email) and the address.
-pub async fn password_failed(conn: &mut Conn, user_key: &str, address_key: &str) -> DbResult<()> {
-    conn.execute(
+/// Counts a failed password attempt for the user (by email) and the
+/// address. `told` is the key of a mail that this failure sends at most once
+/// a day: `true` when it does now. Without one the same statements run, so
+/// the time it takes tells nothing.
+pub async fn password_failed(
+    conn: &mut Conn,
+    user_key: &str,
+    address_key: &str,
+    told: Option<&str>,
+) -> DbResult<bool> {
+    let mut writes = Writes::default();
+    writes.add(
         "INSERT INTO auth_private.attempts (kind, key) VALUES ('password_user', decode($1, 'hex')), \
                                                              ('password_address', decode($2, 'hex'))",
         params![user_key, address_key],
-    )
-    .await
-    .map(|_| ())
+    );
+    let claimed = claim_notice(&mut writes, told);
+    Ok(writes.run(conn).await?.wrote(claimed))
 }
 
 /// Claims the user's "was this you?" email of the day (auth.md "Limits"):
-/// `true` when none was sent in the last 24 h. Guesses sent together may
-/// claim at once: a lock on the key, held to the end of this one round
-/// trip's transaction, lets the second see the first one's row.
+/// `true` when none was sent in the last 24 h.
 pub async fn lockout_notice_claim(conn: &mut Conn, user_key: &str) -> DbResult<bool> {
-    let results = conn
-        .run(&[
-            statement("SELECT pg_advisory_xact_lock(hashtextextended('lockout_notice:' || $1, 0))", params![user_key]),
-            statement(
-                "INSERT INTO auth_private.attempts (kind, key) SELECT 'lockout_notice', decode($1, 'hex') \
-                  WHERE NOT EXISTS (SELECT 1 FROM auth_private.attempts WHERE kind = 'lockout_notice' \
-                                      AND key = decode($1, 'hex') AND at > now() - interval '1 day')",
-                params![user_key],
-            ),
-        ])
-        .await?;
-    Ok(results.last().is_some_and(|r| affected(r) == 1))
+    let mut writes = Writes::default();
+    let claimed = claim_notice(&mut writes, Some(user_key));
+    Ok(writes.run(conn).await?.wrote(claimed))
+}
+
+/// Adds the claim of the one mail a day under `key`, and returns its place:
+/// it writes a row when none was sent in the last 24 h. Guesses sent together
+/// may claim at once: a lock on the key, held to the end of the transaction,
+/// lets the second see the first one's row.
+fn claim_notice(writes: &mut Writes, key: Option<&str>) -> usize {
+    writes.add("SELECT pg_advisory_xact_lock(hashtextextended('lockout_notice:' || $1, 0))", params![key]);
+    writes.add(
+        "INSERT INTO auth_private.attempts (kind, key) SELECT 'lockout_notice', decode($1, 'hex') \
+          WHERE $1 IS NOT NULL \
+            AND NOT EXISTS (SELECT 1 FROM auth_private.attempts WHERE kind = 'lockout_notice' \
+                               AND key = decode($1, 'hex') AND at > now() - interval '1 day')",
+        params![key],
+    )
 }
 
 /// Replaces a hash made with older parameters, in its own row, unless the
@@ -425,23 +447,17 @@ pub(crate) fn add_event(
 /// new password ([`Attempt`]).
 pub(crate) const USER_HELD: &str = "SELECT 1 FROM auth.users WHERE id = $1 FOR NO KEY UPDATE";
 
-/// Sets the person's password; every session of theirs ends (auth.md
-/// "Recovery": a new password signs the user out everywhere else) but
-/// `session`, the one that asks. `None`, and nothing written, when that one
-/// has ended meanwhile: whoever set a new password first signed it out.
-/// Without one the caller opens a new session afterwards.
-pub async fn set_password(
-    conn: &mut Conn,
-    user_id: Uuid,
-    hash: &str,
-    email: &str,
-    session: Option<Uuid>,
-) -> DbResult<Option<super::ended::Ended>> {
+/// Adds the new password `hash` of the person `user` with the address
+/// `email`: every session of theirs ends (auth.md "Recovery": a new password
+/// signs the user out everywhere else) but `session`, the one that asks for
+/// it or opens with it. Without that one nothing is written: it did not open,
+/// or whoever set a new password first signed it out. The person's row is
+/// held before ([`USER_HELD`]).
+pub(crate) fn new_password(writes: &mut Writes, user: Uuid, hash: &str, email: &str, session: Uuid) {
     let set = add_event(
         "pw AS (INSERT INTO auth_private.passwords (user_id, hash) \
                 SELECT $1::uuid, $2::text \
-                 WHERE $4::uuid IS NULL \
-                    OR EXISTS (SELECT 1 FROM auth_private.sessions \
+                 WHERE EXISTS (SELECT 1 FROM auth_private.sessions \
                                 WHERE id = $4::uuid AND user_id = $1::uuid AND expires_at > now()) \
                 ON CONFLICT (user_id) DO UPDATE SET hash = EXCLUDED.hash, updated_at = now() RETURNING user_id), \
          way AS (INSERT INTO auth.identities (user_id, provider, subject, set_by) \
@@ -451,19 +467,30 @@ pub async fn set_password(
         "user",
         None,
     );
-    let is_set = "EXISTS (SELECT 1 FROM auth_private.passwords WHERE user_id = $1 AND hash = $2)";
-    let sign_out = super::ended::sessions_sql(&format!("user_id = $1 AND id IS DISTINCT FROM $3::uuid AND {is_set}"));
-    let answer = format!("SELECT to_jsonb({is_set})");
-    let results = conn
-        .run(&[
-            statement(USER_HELD, params![user_id]),
-            statement(&set, params![user_id, hash, email, session]),
-            statement(&sign_out, params![user_id, hash, session]),
-            statement(&answer, params![user_id, hash]),
-        ])
-        .await?;
-    let is_set = results.last().map(rows::<bool>).transpose()?.is_some_and(|is_set| is_set == [true]);
-    is_set.then(|| super::ended::Ended::of(results.get(2))).transpose()
+    writes.add(set, params![user, hash, email, session]);
+    let others = format!("user_id = $1 AND id <> $3::uuid AND {PASSWORD_IS_SET}");
+    writes.ends(super::ended::sessions_sql(&others), params![user, hash, session]);
+}
+
+/// `$2` is the hash of the person `$1`'s password.
+const PASSWORD_IS_SET: &str = "EXISTS (SELECT 1 FROM auth_private.passwords WHERE user_id = $1 AND hash = $2)";
+
+/// [`new_password`] for somebody who is signed in; `None` when `session` has
+/// ended meanwhile.
+pub async fn set_password(
+    conn: &mut Conn,
+    user: Uuid,
+    hash: &str,
+    email: &str,
+    session: Uuid,
+) -> DbResult<Option<super::ended::Ended>> {
+    let mut writes = Writes::default();
+    writes.add(USER_HELD, params![user]);
+    new_password(&mut writes, user, hash, email, session);
+    let answer = writes.add(format!("SELECT to_jsonb({PASSWORD_IS_SET})"), params![user, hash]);
+    let written = writes.run(conn).await?;
+    let is_set = written.results.get(answer).map(rows::<bool>).transpose()?.is_some_and(|is_set| is_set == [true]);
+    Ok(is_set.then_some(written.ended))
 }
 
 // ------------------------------------------------------------------ sessions
@@ -528,12 +555,19 @@ impl Attempt {
             )
         };
         format!(
-            "{} AND {} AND (${at}::text IS NULL OR ${set_at}::timestamptz = (SELECT updated_at FROM {password} p))",
+            "{} AND {} AND (${at}::text IS NULL \
+                           OR ${set_at}::timestamptz = (SELECT p.updated_at FROM {password} p WHERE NOT p.guarded))",
             under("password_user", at, super::limits::USER_FAILURES),
             under("password_address", at + 1, super::limits::ADDRESS_FAILURES),
             set_at = at + 2,
             password = password_sql(user, &format!("${}::uuid", at + 3)),
         )
+    }
+
+    /// What is left of one on the workspace's pages that was good, once its
+    /// person has passed their second step: `set_at` still counts.
+    pub(crate) fn waited(set_at: String) -> Self {
+        Self { user_key: String::new(), address_key: String::new(), set_at: Some(set_at), project: None }
     }
 
     pub(crate) fn params(attempt: Option<&Self>) -> [Option<String>; 4] {
@@ -547,19 +581,10 @@ impl Attempt {
         })
     }
 
-    /// Whether the attempt of the user `user` is good. A write that wrote
-    /// nothing asks this when it has other reasons, too.
-    pub(crate) async fn good(&self, conn: &mut Conn, user: Uuid) -> DbResult<bool> {
-        let sql = format!("SELECT to_jsonb({})", Self::good_sql("$1::uuid", 2));
-        let mut asked = params![user];
-        asked.extend(Self::params(Some(self)));
-        conn.query_one(&sql, asked).await
-    }
-
     /// Counts the attempt as a failure: a wrong password, or a right one
     /// that is over, which is answered like a wrong one.
     pub(crate) async fn failed(&self, conn: &mut Conn) -> DbResult<()> {
-        password_failed(conn, &self.user_key, &self.address_key).await
+        password_failed(conn, &self.user_key, &self.address_key, None).await.map(|_| ())
     }
 }
 
@@ -578,44 +603,49 @@ pub struct NewSession<'a> {
     /// The project of a session opened at its API: no cookie of the pages
     /// finds it. `None`: the person's single sign-on of the pages.
     pub project_id: Option<Uuid>,
+    /// The person's second step, passed on the pages.
+    pub step: Option<&'a Proof>,
 }
 
-/// The statements that open session `s`, in this order: with a password the
-/// user's row held ([`USER_HELD`]), the session (only while its [`Attempt`]
-/// is good), the replaced one ended (only when there is one: a statement
-/// whose key is mostly NULL would never get a generic plan), the user's
-/// `last_seen_at`. Each later statement does nothing when the session did
-/// not open.
-fn session_statements(s: &NewSession<'_>) -> Vec<(&'static str, Vec<Option<String>>)> {
+/// Adds the statements that open session `s`, in this order: with a password
+/// and on the pages the user's row held ([`USER_HELD`]), the session, the
+/// replaced one ended (only when there is one: a statement whose key is
+/// mostly NULL would never get a generic plan), the user's `last_seen_at`.
+/// Returns the place of the session's own: it writes nothing when the
+/// [`Attempt`] is over, nor on the pages for a person whose second step is
+/// not passed ([`pages_gate`]), and then no later statement does anything.
+pub(crate) fn enter(writes: &mut Writes, s: &NewSession<'_>) -> usize {
     let Way { amr, provider } = s.way;
-    let mut statements = Vec::with_capacity(4);
-    if s.attempt.is_some() {
-        statements.push((USER_HELD, params![s.user_id]));
+    if s.attempt.is_some() || s.project_id.is_none() {
+        writes.add(USER_HELD, params![s.user_id]);
     }
     let mut session = params![s.id, s.user_id, s.token_hash, amr, s.ip, s.user_agent, s.project_id, provider];
     session.extend(Attempt::params(s.attempt));
-    statements.push((SESSION_INSERT.as_str(), session));
+    session.extend(params![s.step.map(|step| step.factor), s.step.map(|step| step.kind.method())]);
+    let opened = writes.add(SESSION_INSERT.as_str(), session);
     if let Some(replaces) = s.replaces {
-        statements.push((SESSION_REPLACED.as_str(), params![replaces, s.id]));
+        writes.ends(SESSION_REPLACED.as_str(), params![replaces, s.id]);
     }
-    statements.push((SESSION_USER_SEEN.as_str(), params![s.user_id, s.id]));
-    statements
+    writes.add(SESSION_USER_SEEN.as_str(), params![s.user_id, s.id]);
+    opened
 }
 
-/// The session of [`session_statements`].
+/// The session of [`enter`].
 static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     let days = super::flow::SSO_MAX_AGE / 86_400;
     format!(
         "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id, \
-                                            methods) \
+                                            methods, step_factor, step_method, step_at) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), string_to_array($4, ','), $5::text, left($6, 300), \
                 now() + interval '{days} days', $7::uuid, \
                 CASE WHEN $8::text IS NULL THEN '[]'::jsonb \
                      ELSE jsonb_build_array(jsonb_build_object( \
                               'method', 'oauth', 'provider', $8::text, \
-                              'timestamp', floor(extract(epoch FROM now()))::bigint)) END \
-          WHERE {good}",
+                              'timestamp', floor(extract(epoch FROM now()))::bigint)) END, \
+                $13::uuid, $14::text, CASE WHEN $13::uuid IS NOT NULL THEN now() END \
+          WHERE {good} AND ($7::uuid IS NOT NULL OR {gate})",
         good = Attempt::good_sql("$2::uuid", 9),
+        gate = pages_gate("$2::uuid", "$13::uuid"),
     )
 });
 
@@ -638,17 +668,6 @@ fn preview_seen(env: &str) -> String {
 /// The session `$2` exists (it opened in this transaction).
 const OPENED: &str = "EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $2::uuid)";
 
-/// Opens a browser's session; `false` when its [`Attempt`] is over (nothing
-/// written). With the session it replaced, ended.
-pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<(bool, super::ended::Ended)> {
-    let parts = session_statements(s);
-    let statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
-    let results = conn.run(&statements).await?;
-    let at = usize::from(s.attempt.is_some());
-    let replaced = s.replaces.and_then(|_| results.get(at + 1));
-    Ok((results.get(at).is_some_and(|r| affected(r) == 1), super::ended::Ended::of(replaced)?))
-}
-
 /// A sign-in that opens a session for a project's app (docs/auth-parity.md
 /// rule 3.1): everything it writes, in one round trip and one transaction.
 pub struct Opening<'a> {
@@ -664,31 +683,27 @@ pub struct Opening<'a> {
     pub open: bool,
 }
 
-/// Opens a session ([`create_session`]) with the user's consent to the
+/// Opens a session ([`enter`]) with the user's consent to the
 /// project (the first one queues `user.created`) and its first refresh
 /// token, stores a rehash, and answers what the tokens need. `None`: its
 /// [`Attempt`] is over and nothing was written.
 pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<Granted>> {
     let (s, r) = (&o.session, &o.refresh);
-    let parts = session_statements(s);
-    let consent: &str = if o.open { &OPENING_CONSENT_OPEN } else { &OPENING_CONSENT };
-    let (refresh, refresh_params) = insert_refresh(r);
-    let rehash = o.rehash.map(|rehash| rehash.statement(s.user_id, Some(s.id)));
-    let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
-    statements.extend([
-        statement(consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
-        statement(&o.give_back.0, o.give_back.1.clone()),
-        statement(&OPENING_SEEN, params![s.user_id, s.id, r.project_id, r.env]),
-        statement(refresh, refresh_params),
-    ]);
-    if let Some((sql, params)) = &rehash {
-        statements.push(statement(sql, params.clone()));
+    let mut writes = Writes::default();
+    enter(&mut writes, s);
+    let consent = if o.open { OPENING_CONSENT_OPEN.as_str() } else { OPENING_CONSENT.as_str() };
+    writes.add(consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]);
+    writes.add(o.give_back.0.clone(), o.give_back.1.clone());
+    writes.add(OPENING_SEEN.as_str(), params![s.user_id, s.id, r.project_id, r.env]);
+    writes.add(REFRESH_INSERT.as_str(), insert_refresh(r, false));
+    if let Some((sql, params)) = o.rehash.map(|rehash| rehash.statement(s.user_id, Some(s.id))) {
+        writes.add(sql, params);
     }
     if let Some(asked) = o.step_of {
-        statements.push(statement(&super::factors::STEP_TAKEN, params![r.id, asked]));
+        writes.add(super::factors::STEP_TAKEN.as_str(), params![r.id, asked]);
     }
-    statements.push(statement(&OPENING_ANSWER, params![r.id]));
-    first(conn.run(&statements).await?.pop())
+    writes.add(OPENING_ANSWER.as_str(), params![r.id]);
+    first(writes.run(conn).await?.results.pop())
 }
 
 /// The consent of [`open_session`], for a project that takes new accounts
@@ -725,15 +740,17 @@ pub struct Session {
     #[serde(with = "time::serde::rfc3339")]
     pub auth_time: OffsetDateTime,
     pub amr: Vec<String>,
-    /// Whether the user consented to the project asked about.
+    /// The id of the user's account in the project asked about, when they
+    /// consented to it.
     #[serde(default)]
-    pub consented: bool,
+    pub account: Option<Uuid>,
     /// Whether the project asked about bans the user now.
     #[serde(default)]
     pub project_banned: bool,
 }
 
-/// The session of a cookie (and whether its user consented to `project`).
+/// The session of a cookie (and its user's account in `project`). One that
+/// passed no second step, of a person who has one, is none ([`pages_gate`]).
 /// A session seen again after an hour slides its 30 days forward.
 pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -> DbResult<Option<Session>> {
     let days = super::flow::SSO_MAX_AGE / 86_400;
@@ -750,13 +767,15 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
             statement(
                 &format!(
                     "SELECT jsonb_build_object('id', s.id, 'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, \
-                            'consented', EXISTS (SELECT 1 FROM auth.consents c \
-                                                  WHERE c.user_id = u.id AND c.project_id = $2 AND {consented}), \
+                            'account', (SELECT {ACCOUNT_ID} FROM auth.consents c \
+                                         WHERE c.user_id = u.id AND c.project_id = $2 AND {consented}), \
                             'project_banned', {banned}) \
                        FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-                      WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now() AND s.project_id IS NULL",
+                      WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now() AND s.project_id IS NULL \
+                        AND {gate}",
                     banned = project_banned("$2::uuid"),
                     consented = super::users::consented("c"),
+                    gate = pages_gate("s.user_id", "s.step_factor"),
                 ),
                 params![token_hash, project],
             ),
@@ -1497,40 +1516,71 @@ pub struct NewGrant<'a> {
     pub scope: &'a str,
     pub nonce: Option<&'a str>,
     pub env: &'a str,
+    /// The account's own second step, passed on the pages.
+    pub step: Option<&'a Proof>,
 }
 
-/// Stores an authorization code (60 s, single use).
-pub async fn create_grant(conn: &mut Conn, g: &NewGrant<'_>) -> DbResult<()> {
-    conn.run(&[
-        statement(
-            "INSERT INTO auth_private.grants (code_hash, family_id, client_id, project_id, redirect_uri, code_challenge, \
-                                              user_id, session_id, scope, nonce, env, expires_at) \
-             VALUES (decode($1, 'hex'), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + interval '60 seconds')",
-            params![
-                g.code_hash,
-                g.family_id,
-                g.client_id,
-                g.project_id,
-                g.redirect_uri,
-                g.code_challenge,
-                g.user_id,
-                g.session_id,
-                g.scope,
-                g.nonce,
-                g.env
-            ],
-        ),
-        statement(
-            &format!(
-                "UPDATE auth.consents SET last_seen_at = now(), {} WHERE user_id = $1 AND project_id = $2",
-                preview_seen("$3")
-            ),
-            params![g.user_id, g.project_id, g.env],
-        ),
-    ])
-    .await
-    .map(|_| ())
+/// Stores an authorization code (60 s, single use); `false` when there is
+/// none ([`grant`]).
+pub async fn create_grant(conn: &mut Conn, g: &NewGrant<'_>) -> DbResult<bool> {
+    let mut writes = Writes::default();
+    let made = grant(&mut writes, g);
+    Ok(writes.run(conn).await?.wrote(made))
 }
+
+/// Adds the authorization code `g` and returns the place of its row. None is
+/// written when its session has ended, nor from the pages for an account with
+/// a second step of its own in the project that `g.step` is not
+/// ([`project_gate`]). The user's row is held first: whoever adds a second
+/// step holds it too, so that one of the two sees what the other did. The
+/// tokens of the code carry the account's step, else the person's.
+pub(crate) fn grant(writes: &mut Writes, g: &NewGrant<'_>) -> usize {
+    writes.add(USER_HELD, params![g.user_id]);
+    let made = writes.add(
+        GRANT_INSERT.as_str(),
+        params![
+            g.code_hash,
+            g.family_id,
+            g.client_id,
+            g.project_id,
+            g.redirect_uri,
+            g.code_challenge,
+            g.user_id,
+            g.session_id,
+            g.scope,
+            g.nonce,
+            g.env,
+            g.step.map(|step| step.factor),
+            g.step.map(|step| step.kind.method())
+        ],
+    );
+    writes.add(GRANT_SEEN.as_str(), params![g.user_id, g.project_id, g.env, g.code_hash]);
+    made
+}
+
+static GRANT_INSERT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO auth_private.grants (code_hash, family_id, client_id, project_id, redirect_uri, code_challenge, \
+                                          user_id, session_id, scope, nonce, env, step_factor, step_method, step_at, \
+                                          expires_at) \
+         SELECT decode($1, 'hex'), $2::uuid, $3::text, $4::uuid, $5::text, $6::text, $7::uuid, s.id, $9::text, \
+                $10::text, $11::text, coalesce($12::uuid, s.step_factor), coalesce($13::text, s.step_method), \
+                CASE WHEN $12::uuid IS NULL THEN s.step_at ELSE now() END, now() + interval '60 seconds' \
+           FROM auth_private.sessions s \
+          WHERE s.id = $8::uuid AND s.user_id = $7::uuid AND s.expires_at > now() \
+            AND (s.project_id IS NOT NULL OR ({pages} AND {project}))",
+        pages = pages_gate("s.user_id", "s.step_factor"),
+        project = project_gate("$7::uuid", "$4::uuid", "$12::uuid"),
+    )
+});
+
+static GRANT_SEEN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE auth.consents SET last_seen_at = now(), {preview} WHERE user_id = $1 AND project_id = $2 \
+            AND EXISTS (SELECT 1 FROM auth_private.grants WHERE code_hash = decode($4, 'hex'))",
+        preview = preview_seen("$3"),
+    )
+});
 
 crate::columns! {
     /// Everything the token endpoint needs about a grant or refresh token `t` of the user `u`, with its session `s`
@@ -1683,29 +1733,30 @@ pub struct NewRefresh<'a> {
 /// Days a refresh token lives (sliding: each rotation starts anew).
 pub const REFRESH_DAYS: i64 = 30;
 
-/// Inserts a refresh token while its session exists (a sign-in whose
-/// session was not opened writes nothing: [`open_session`]).
-fn insert_refresh(r: &NewRefresh<'_>) -> (&'static str, Vec<Option<String>>) {
-    (
-        &REFRESH_INSERT,
-        params![
-            r.id,
-            r.family_id,
-            r.token_hash,
-            r.user_id,
-            r.session_id,
-            r.client_id,
-            r.project_id,
-            r.scope,
-            r.env,
-            r.confidential,
-            r.step.and_then(|step| step.factor),
-            r.step.and_then(|step| step.method.as_deref()),
-            r.step.and_then(|step| step.at)
-        ],
-    )
+/// What [`REFRESH_INSERT`] takes; `code`: the token comes from a code.
+fn insert_refresh(r: &NewRefresh<'_>, code: bool) -> Vec<Option<String>> {
+    params![
+        r.id,
+        r.family_id,
+        r.token_hash,
+        r.user_id,
+        r.session_id,
+        r.client_id,
+        r.project_id,
+        r.scope,
+        r.env,
+        r.confidential,
+        r.step.and_then(|step| step.factor),
+        r.step.and_then(|step| step.method.as_deref()),
+        r.step.and_then(|step| step.at),
+        code
+    ]
 }
 
+/// Inserts a refresh token while its session exists (a sign-in whose
+/// session was not opened writes nothing: [`open_session`]). A code of the
+/// pages that is used at the moment in which the account gets a second step
+/// begins nothing without it ([`project_gate`]).
 static REFRESH_INSERT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
@@ -1714,18 +1765,23 @@ static REFRESH_INSERT: LazyLock<String> = LazyLock::new(|| {
                                                   expires_at) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), $4::uuid, $5::uuid, $6::text, $7::uuid, $8::text, $9::text, \
                 $10::boolean, $11::uuid, $12::text, $13::timestamptz, now() + interval '{REFRESH_DAYS} days' \
-          WHERE EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)"
+          WHERE EXISTS (SELECT 1 FROM auth_private.sessions s \
+                         WHERE s.id = $5::uuid AND (NOT $14::boolean OR s.project_id IS NOT NULL OR {gate}))",
+        gate = project_gate("$4::uuid", "$7::uuid", "$11::uuid"),
     )
 });
 
 /// Stores the first refresh token of a code; `false` when its session has
-/// ended meanwhile.
+/// ended meanwhile, or no longer gets in without another second step. The
+/// user's row is held first, as in [`grant`].
 pub async fn create_refresh(conn: &mut Conn, r: &NewRefresh<'_>) -> DbResult<bool> {
-    let (sql, params) = insert_refresh(r);
-    match conn.execute(sql, params).await {
+    let mut writes = Writes::default();
+    writes.add(USER_HELD, params![r.user_id]);
+    let stored = writes.add(REFRESH_INSERT.as_str(), insert_refresh(r, true));
+    match writes.run(conn).await {
         // It ended while this statement ran.
         Err(err) if err.sqlstate() == Some("23503") => Ok(false),
-        stored => Ok(stored? == 1),
+        written => Ok(written?.wrote(stored)),
     }
 }
 
@@ -1783,9 +1839,8 @@ pub async fn rotate(
     reply_key_id: &str,
     reply_sealed: &[u8],
 ) -> DbResult<()> {
-    let (insert, insert_params) = insert_refresh(new);
     conn.run(&[
-        statement(insert, insert_params),
+        statement(&REFRESH_INSERT, insert_refresh(new, false)),
         statement(
             "UPDATE auth_private.refresh_tokens SET rotated_at = now(), reply_key_id = $2, reply_sealed = decode($3, 'base64') \
               WHERE id = $1",

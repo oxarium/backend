@@ -58,8 +58,9 @@ fn part(sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) -> Part 
 }
 
 /// Runs `parts` in one round trip.
-async fn run(conn: &mut Conn, parts: &[Part]) -> DbResult<Vec<StatementResult>> {
-    let statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
+async fn run(conn: &mut Conn, parts: Vec<Part>) -> DbResult<Vec<StatementResult>> {
+    let (texts, params): (Vec<Cow<'static, str>>, Vec<Vec<Option<String>>>) = parts.into_iter().unzip();
+    let statements: Vec<_> = texts.iter().zip(params).map(|(sql, params)| statement(sql, params)).collect();
     conn.run(&statements).await
 }
 
@@ -131,14 +132,22 @@ pub struct Ask {
     pub preview: Option<Uuid>,
     /// Where the call comes from, as the limits count it ([`limits::address_key`]).
     pub address: IpAddr,
-    /// The challenge that a code answers, and the factor it is for.
-    pub challenge: Option<(Uuid, Uuid)>,
+    pub answers: Option<Answers>,
+}
+
+/// What a code answers. After five wrong ones it is over.
+#[derive(Clone, Copy, Debug)]
+pub enum Answers {
+    /// The challenge of a project's API, and the factor it is for.
+    Challenge(Uuid, Uuid),
+    /// The ticket of somebody who has passed the first step on the pages: a row of `challenges`, kind `second_step`.
+    Ticket(Uuid),
 }
 
 impl Ask {
     /// An admin asks, who has no session here and types no code.
     pub fn of_an_admin(owner: Owner) -> Self {
-        Self { owner, session: None, preview: None, address: Ipv4Addr::UNSPECIFIED.into(), challenge: None }
+        Self { owner, session: None, preview: None, address: Ipv4Addr::UNSPECIFIED.into(), answers: None }
     }
 
     /// The kind of environment whose tokens the call is about.
@@ -161,9 +170,14 @@ impl Ask {
         json!({ "factor": factor, "session": self.session, "preview": self.preview })
     }
 
-    /// The challenge that the code answers, with the data it must have.
-    fn answered(&self) -> Option<(Uuid, Value)> {
-        self.challenge.map(|(id, factor)| (id, self.challenge_data(factor)))
+    /// The row that the code answers, and the data that it must have where a client says which row it is. That of a
+    /// ticket comes from a page's own seal.
+    fn answered(&self) -> (Option<Uuid>, Option<Value>) {
+        match self.answers {
+            Some(Answers::Challenge(id, factor)) => (Some(id), Some(self.challenge_data(factor))),
+            Some(Answers::Ticket(id)) => (Some(id), None),
+            None => (None, None),
+        }
     }
 }
 
@@ -267,11 +281,14 @@ pub struct Step {
     age: f64,
 }
 
-/// A challenge of this factor for this session, not answered yet.
+/// What the code answers ([`Answers`]), when it is still there.
 #[derive(Debug, Deserialize)]
 pub struct Challenge {
     pub expired: bool,
     attempts: i64,
+    /// What waits with a ticket.
+    #[serde(default)]
+    pub data: Value,
 }
 
 impl Challenge {
@@ -412,6 +429,26 @@ pub(crate) fn passed_here(t: &str) -> String {
     )
 }
 
+/// SQL: whoever has passed `factor` (SQL of a uuid, null: none) gets past the second step that is set in one place, with
+/// its factors `gf` there as `own` (SQL): there is none, or this is one of them (docs/auth-parity.md rule 9).
+fn gate(own: &str, factor: &str) -> String {
+    format!(
+        "(SELECT coalesce(bool_or(gf.id IS NOT DISTINCT FROM {factor}), true) \
+            FROM auth_private.factors gf WHERE {own} AND gf.verified_at IS NOT NULL)"
+    )
+}
+
+/// [`gate`] of the workspace's pages, which guards what the person `user` set there.
+pub(crate) fn pages_gate(user: &str, factor: &str) -> String {
+    gate(&format!("gf.user_id = {user} AND gf.project_id IS NULL"), factor)
+}
+
+/// [`gate`] of the project `project`, for the account of `user` there. An app's own sign-in does not come through here:
+/// it opens at `aal1`, and what that may do is the app's to say.
+pub(crate) fn project_gate(user: &str, project: &str, factor: &str) -> String {
+    gate(&format!("gf.user_id = {user} AND gf.project_id = {project}"), factor)
+}
+
 /// SQL: the session `s` may change how its account `c` signs in (auth.md "What needs `aal2`"). The account has no
 /// second step, or the session passed it here and `aal2` (SQL of a boolean) says that the call's token is of after
 /// that.
@@ -452,10 +489,10 @@ fn owner_wait_sql(key: &str) -> String {
 }
 
 /// The query of [`look`]: `$1` project, `$2` id, `$3` session, `$4` kind of environment, `$5` and `$6` the keys of the
-/// owner's and the address's wrong codes, `$7` and `$8` a challenge and its data.
+/// owner's and the address's wrong codes, `$7` and `$8` what the code answers and its data.
 fn look_sql(person: bool) -> String {
     let minutes = format!("{FAILURE_WINDOW_MIN} minutes");
-    let (from, own, banned, shown, step) = if person {
+    let (from, own, banned, shown, step, answers) = if person {
         (
             format!("auth.users u WHERE $1::uuid IS NULL AND u.id = $2 AND {PERSON_STATUS} <> 'deleted'"),
             "f.user_id = u.id AND f.project_id IS NULL",
@@ -464,6 +501,7 @@ fn look_sql(person: bool) -> String {
             // Only production's pages open single sign-ons.
             "SELECT f.kind, s.step_at AS at FROM auth_private.factors f \
               WHERE f.id = s.step_factor AND $4::text = 'production'",
+            "ch.kind = 'second_step' AND ch.user_id = u.id AND $8::jsonb IS NULL",
         )
     } else {
         (
@@ -483,6 +521,7 @@ fn look_sql(person: bool) -> String {
                FROM auth_private.refresh_tokens t JOIN auth_private.factors f ON f.id = t.step_factor \
               WHERE t.session_id = s.id AND t.project_id = $1 AND t.env = $4::text \
                 AND t.rotated_at IS NULL AND t.expires_at > now()",
+            "ch.kind = 'factor' AND ch.data = $8::jsonb",
         )
     };
     format!(
@@ -511,9 +550,9 @@ fn look_sql(person: bool) -> String {
                             FROM auth_private.recovery_codes rc JOIN auth_private.factors f ON f.id = rc.factor_id \
                            WHERE {own}), \
            'owner_wait', {owner_wait}, 'address_wait', {address_wait}, 'codes_wait', {codes_wait}, \
-           'challenge', (SELECT jsonb_build_object('expired', ch.expires_at <= now(), 'attempts', ch.attempts) \
-                           FROM auth_private.challenges ch \
-                          WHERE ch.id = $7 AND ch.kind = 'factor' AND ch.data = $8::jsonb)) \
+           'challenge', (SELECT jsonb_build_object('expired', ch.expires_at <= now(), 'attempts', ch.attempts, \
+                                                   'data', ch.data) \
+                           FROM auth_private.challenges ch WHERE ch.id = $7 AND {answers})) \
            FROM {from}",
         owner_wait = owner_wait_sql("decode($5, 'hex')"),
         address_wait = wait_sql("mfa_address", "decode($6, 'hex')", &[(ADDRESS_FAILURES, &minutes)]),
@@ -531,7 +570,7 @@ pub async fn look(conn: &mut Conn, ask: &Ask) -> DbResult<Option<Look>> {
     let mut parts = vec![part("BEGIN", Vec::new())];
     parts.extend(ask.owner.locks());
     parts.push(read_part(ask));
-    let found = run(conn, &parts).await?.last().map(rows).transpose()?.and_then(|found| found.into_iter().next());
+    let found = run(conn, parts).await?.last().map(rows).transpose()?.and_then(|found| found.into_iter().next());
     if found.is_none() {
         conn.rollback().await?;
     }
@@ -601,13 +640,13 @@ pub async fn read(conn: &mut Conn, ask: &Ask) -> DbResult<Option<Look>> {
 
 fn read_part(ask: &Ask) -> Part {
     let (project, id) = ask.owner.ids();
-    let (challenge, data) = ask.answered().unzip();
+    let (answered, data) = ask.answered();
     let sql = match ask.owner {
         Owner::Account { .. } => ACCOUNT_LOOK.as_str(),
         Owner::Person(_) => PERSON_LOOK.as_str(),
     };
     let keys = (ask.owner_key(), ask.address_key());
-    part(sql, params![project, id, ask.session, ask.env(), keys.0, keys.1, challenge, data])
+    part(sql, params![project, id, ask.session, ask.env(), keys.0, keys.1, answered, data])
 }
 
 // ------------------------------------------------------------------ codes
@@ -693,12 +732,12 @@ fn recovery_hash(factor: Uuid, code: &str) -> Option<String> {
     Some(HEXLOWER.encode(&crypto::sha256(&[factor.as_bytes(), code.as_bytes()].concat())))
 }
 
-/// Writes a wrong code down and commits: one of an authenticator for the owner and at its challenge, a recovery code
-/// for the session (before there is one the page counts them itself), both for the address. `true` when no further code
-/// of the owner is looked at from now on and they have not heard of it today: somebody has their password.
+/// Writes a wrong code down and commits: one of an authenticator for the owner, a recovery code for the session, both
+/// for the address and at what they answer. `true` when no further code of the owner is looked at from now on and they
+/// have not heard of it today: somebody has their password.
 pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
     let recovery = kind == Kind::RecoveryCode;
-    let (challenge, data) = ask.answered().unzip();
+    let (answered, data) = ask.answered();
     let (counted, key) = if recovery {
         ("mfa_recovery", ask.session.map(|session| session.simple().to_string()))
     } else {
@@ -706,7 +745,7 @@ pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
     };
     let results = run(
         conn,
-        &[
+        vec![
             part(
                 "INSERT INTO auth_private.attempts (kind, key) \
                  SELECT v.kind, decode(v.key, 'hex') \
@@ -716,8 +755,8 @@ pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
             ),
             part(
                 "UPDATE auth_private.challenges SET attempts = attempts + 1 \
-                  WHERE id = $1 AND kind = 'factor' AND data = $2::jsonb",
-                params![challenge, data],
+                  WHERE id = $1 AND kind IN ('factor', 'second_step') AND data = coalesce($2::jsonb, data)",
+                params![answered, data],
             ),
             part(LOCKOUT_NOTICE.as_str(), params![ask.owner_key(), ask.owner.key(false), !recovery]),
             part("COMMIT", Vec::new()),
@@ -741,7 +780,7 @@ static LOCKOUT_NOTICE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The statements of one change after a [`look`]. The caller adds its own and commits all of them in one round trip.
+/// The statements of one round trip, as after a [`look`]: the caller adds its own and commits all of them together.
 #[derive(Debug, Default)]
 pub struct Writes {
     parts: Vec<Part>,
@@ -751,7 +790,7 @@ pub struct Writes {
     notice: Option<(usize, String, Change)>,
 }
 
-/// What a change did ([`Writes::commit`]).
+/// What they did.
 pub struct Written {
     pub results: Vec<StatementResult>,
     /// Sessions that ended, for the Data API.
@@ -760,8 +799,15 @@ pub struct Written {
     pub notice: Option<(String, Change)>,
 }
 
+impl Written {
+    /// The statement at this place wrote something.
+    pub fn wrote(&self, at: usize) -> bool {
+        self.results.get(at).is_some_and(|result| affected(result) > 0)
+    }
+}
+
 impl Writes {
-    /// Adds a statement and returns its place in the results of [`Self::commit`].
+    /// Adds a statement and returns its place in the results.
     pub fn add(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) -> usize {
         self.parts.push(part(sql, params));
         self.parts.len() - 1
@@ -770,7 +816,12 @@ impl Writes {
     /// Runs them all, and commits.
     pub async fn commit(mut self, conn: &mut Conn) -> DbResult<Written> {
         self.add("COMMIT", Vec::new());
-        let results = run(conn, &self.parts).await?;
+        self.run(conn).await
+    }
+
+    /// Runs them all: where no transaction is open they are one of their own.
+    pub async fn run(self, conn: &mut Conn) -> DbResult<Written> {
+        let results = run(conn, self.parts).await?;
         let mut ended = Ended::default();
         for at in self.ended {
             ended.add(Ended::of(results.get(at))?);
@@ -823,7 +874,7 @@ impl Writes {
     }
 
     /// Adds a statement that ends sessions and says which ([`Ended::of`]).
-    fn ends(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) {
+    pub fn ends(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) {
         let at = self.add(sql, params);
         self.ended.push(at);
     }
@@ -851,8 +902,8 @@ pub fn passed(ask: &Ask, look: &Look, proof: &Proof) -> Writes {
             None
         }
     };
-    if let Some((challenge, _)) = ask.challenge {
-        writes.add("DELETE FROM auth_private.challenges WHERE id = $1", params![challenge]);
+    if let (Some(answered), _) = ask.answered() {
+        writes.add("DELETE FROM auth_private.challenges WHERE id = $1", params![answered]);
     }
     let preview = ask.preview.is_some();
     if !preview {
@@ -1162,7 +1213,7 @@ pub async fn challenge(conn: &mut Conn, ask: &Ask, factor: Uuid, id: Uuid) -> Db
             params![factor, id],
         ));
     }
-    let results = run(conn, &parts).await?;
+    let results = run(conn, parts).await?;
     Ok(results.get(answer).map(rows).transpose()?.and_then(|found| found.into_iter().next()))
 }
 
