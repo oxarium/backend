@@ -296,12 +296,25 @@ pub async fn backup_key(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<(Str
         .await
 }
 
-/// Sealed backup encryption keys of several databases.
-pub async fn backup_keys(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<(Uuid, String, Vec<u8>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, backup_key_id, backup_key_sealed FROM databases WHERE id = ANY($1)")
-        .bind(ids)
-        .fetch_all(db)
-        .await
+/// A database's sealed backup encryption key.
+#[derive(FromRow)]
+pub struct BackupKey {
+    pub id: Uuid,
+    pub backup_key_id: String,
+    pub backup_key_sealed: Vec<u8>,
+    /// Whether it has a base backup of its own.
+    pub backed_up: bool,
+}
+
+pub async fn backup_keys(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<BackupKey>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, backup_key_id, backup_key_sealed, \
+                EXISTS (SELECT 1 FROM database_backups b WHERE b.database_id = d.id) AS backed_up \
+           FROM databases d WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
 }
 
 pub async fn set_status(
@@ -1445,6 +1458,32 @@ pub async fn backed_up_elsewhere(
     .await
 }
 
+/// A database with backups in the storage that a bucket replaced on this server.
+#[derive(Debug, FromRow)]
+pub struct BackedUpHere {
+    pub id: Uuid,
+    /// Deleted for good.
+    pub purged: bool,
+    /// Its first backup in the bucket.
+    pub first: Option<String>,
+    pub first_at: Option<OffsetDateTime>,
+}
+
+/// What is known of the databases `held`; one that nobody here knows is not among them.
+pub async fn backed_up_here(db: impl PgExecutor<'_>, held: &[Uuid]) -> Result<Vec<BackedUpHere>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT h.id, d.id IS NULL AS purged, b.name AS first, b.finished_at AS first_at \
+           FROM UNNEST($1) AS h(id) LEFT JOIN databases d ON d.id = h.id LEFT JOIN LATERAL ( \
+             SELECT name, finished_at FROM database_backups \
+              WHERE database_id = d.id AND started_at >= d.backup_since ORDER BY finished_at LIMIT 1) b ON true \
+          WHERE d.id IS NOT NULL OR EXISTS (SELECT 1 FROM audit_events a WHERE a.workspace_id IS NULL \
+                  AND a.action = 'database.purged' AND a.resource_id = h.id::text)",
+    )
+    .bind(held)
+    .fetch_all(db)
+    .await
+}
+
 /// Its backups go to another place from now on.
 pub async fn backup_place_changed(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE databases SET backup_since = now() WHERE id = $1").bind(id).execute(db).await?;
@@ -1711,34 +1750,40 @@ pub struct BackupEntry<'a> {
 /// Replaces the backup catalogues of the databases served by `instances`
 /// (on `node_id`) with what they reported, in one statement. Instances that
 /// serve no database (a restore target, a stopped source) are ignored;
-/// unchanged rows are not rewritten.
+/// unchanged rows are not rewritten. Returns whether a database made from
+/// another's backups now has its first of its own.
 pub async fn replace_backups(
     conn: &mut PgConnection,
     node_id: Uuid,
     instances: &[Uuid],
     backups: &[BackupEntry<'_>],
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if instances.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let owners: Vec<Uuid> = backups.iter().map(|b| b.instance_id).collect();
     let names: Vec<&str> = backups.iter().map(|b| b.name).collect();
     let started: Vec<OffsetDateTime> = backups.iter().map(|b| b.started_at).collect();
     let finished: Vec<OffsetDateTime> = backups.iter().map(|b| b.finished_at).collect();
     let sizes: Vec<i64> = backups.iter().map(|b| b.size_bytes).collect();
-    sqlx::query(
-        "WITH d AS (SELECT d.id AS database_id, i.id AS instance_id FROM databases d \
+    sqlx::query_scalar(
+        "WITH d AS (SELECT d.id AS database_id, i.id AS instance_id, \
+                           i.spec#>>'{init,from_prefix}' NOT LIKE '%' || d.id || '/' AS from_another \
+                      FROM databases d \
                     JOIN instances i ON i.id = d.instance_id WHERE i.id = ANY($1) AND i.node_id = $2), \
               r AS (SELECT * FROM UNNEST($3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[], $7::bigint[]) \
                     AS t(instance_id, name, started_at, finished_at, size_bytes)), \
               gone AS (DELETE FROM database_backups b USING d WHERE b.database_id = d.database_id \
-                       AND NOT EXISTS (SELECT 1 FROM r WHERE r.instance_id = d.instance_id AND r.name = b.name)) \
-         INSERT INTO database_backups AS b (database_id, name, started_at, finished_at, size_bytes) \
-         SELECT d.database_id, r.name, r.started_at, r.finished_at, r.size_bytes FROM r JOIN d USING (instance_id) \
-         ON CONFLICT (database_id, name) DO UPDATE SET started_at = EXCLUDED.started_at, \
-           finished_at = EXCLUDED.finished_at, size_bytes = EXCLUDED.size_bytes \
-         WHERE (b.started_at, b.finished_at, b.size_bytes) \
-           IS DISTINCT FROM (EXCLUDED.started_at, EXCLUDED.finished_at, EXCLUDED.size_bytes)",
+                       AND NOT EXISTS (SELECT 1 FROM r WHERE r.instance_id = d.instance_id AND r.name = b.name)), \
+              kept AS (INSERT INTO database_backups AS b (database_id, name, started_at, finished_at, size_bytes) \
+                       SELECT d.database_id, r.name, r.started_at, r.finished_at, r.size_bytes \
+                         FROM r JOIN d USING (instance_id) \
+                       ON CONFLICT (database_id, name) DO UPDATE SET started_at = EXCLUDED.started_at, \
+                         finished_at = EXCLUDED.finished_at, size_bytes = EXCLUDED.size_bytes \
+                       WHERE (b.started_at, b.finished_at, b.size_bytes) \
+                         IS DISTINCT FROM (EXCLUDED.started_at, EXCLUDED.finished_at, EXCLUDED.size_bytes)) \
+         SELECT EXISTS (SELECT 1 FROM r JOIN d USING (instance_id) WHERE d.from_another \
+                           AND NOT EXISTS (SELECT 1 FROM database_backups b WHERE b.database_id = d.database_id))",
     )
     .bind(instances)
     .bind(node_id)
@@ -1747,9 +1792,8 @@ pub async fn replace_backups(
     .bind(&started)
     .bind(&finished)
     .bind(&sizes)
-    .execute(conn)
+    .fetch_one(conn)
     .await
-    .map(|_| ())
 }
 
 #[derive(Clone, Debug, FromRow)]

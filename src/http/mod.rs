@@ -219,6 +219,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/databases/{database_id}", get(databases::get).patch(databases::update).delete(databases::delete))
         .route("/v1/databases/{database_id}/backups", get(databases::backups).post(databases::backup_now))
         .route("/v1/databases/{database_id}/backups/{backup}/download", post(databases::request_download))
+        .route("/v1/files/{token}", get(handlers::files::file))
         .route("/v1/databases/{database_id}/downloads", get(databases::downloads))
         .route("/v1/databases/{database_id}/downloads/{download_id}", get(databases::download))
         .route("/v1/databases/{database_id}/restore", post(databases::restore_new))

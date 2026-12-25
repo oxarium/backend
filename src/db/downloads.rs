@@ -68,30 +68,32 @@ pub struct Download {
     pub expires_at: Option<OffsetDateTime>,
 }
 
-/// The view; `link` (the GET of one download) signs a URL for a ready one.
-pub fn view(state: &AppState, row: &DownloadRow, link: bool) -> AppResult<Download> {
-    let mut url = None;
-    let mut url_expires_at = None;
-    if link && row.status == "ready" {
-        let storage = state.config.databases.backup.as_ref().ok_or_else(AppError::not_found)?;
-        let client = s3::S3Client::new(storage, state.fleet.provider.clone()).map_err(AppError::internal)?;
-        let valid = std::time::Duration::from_secs(LINK.whole_seconds().unsigned_abs());
-        url = Some(client.presign_get(&row.object_key, valid).to_string());
-        url_expires_at = Some(OffsetDateTime::now_utc() + LINK);
-    }
-    Ok(Download {
+/// The view, without a link.
+pub fn view(row: &DownloadRow) -> Download {
+    Download {
         id: row.id,
         database_id: row.database_id,
         backup: row.backup.clone(),
         status: row.status.clone(),
         size_bytes: row.size_bytes,
-        url,
-        url_expires_at,
+        url: None,
+        url_expires_at: None,
         error: row.error.clone(),
         requested_at: row.requested_at,
         ready_at: row.ready_at,
         expires_at: row.expires_at,
-    })
+    }
+}
+
+/// The view with a link to the file of a ready one (the GET of one download).
+pub async fn view_with_link(state: &AppState, row: &DownloadRow, db_ref: &str) -> AppResult<Download> {
+    let mut download = view(row);
+    if row.status == "ready" {
+        let links = crate::files::Links::of(state).await?.ok_or_else(AppError::not_found)?;
+        download.url = Some(links.to(&row.object_key, &format!("{db_ref}.dump"), LINK.unsigned_abs()));
+        download.url_expires_at = Some(OffsetDateTime::now_utc() + LINK);
+    }
+    Ok(download)
 }
 
 /// The object key of a download's dump (outside the database's WAL-G prefix,

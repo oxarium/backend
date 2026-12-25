@@ -8,7 +8,7 @@ use chacha20poly1305::aead::Payload;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use uuid::Uuid;
 
 use crate::config::KeyMaterial;
@@ -480,6 +480,9 @@ pub struct Keyring {
     ciphers: HashMap<String, XChaCha20Poly1305>,
     /// HMAC key of `X-Oxarium-Source` (compute.md "The HTTP router").
     internal_source_key: [u8; 32],
+    /// MAC key of the links to files (`files.rs`), and those of the previous encryption keys.
+    file_link_key: [u8; 32],
+    previous_file_link_keys: Vec<[u8; 32]>,
 }
 
 impl Keyring {
@@ -488,11 +491,26 @@ impl Keyring {
         for material in previous.iter().chain(std::iter::once(current)) {
             ciphers.insert(material.id.clone(), XChaCha20Poly1305::new(&material.key.into()));
         }
+        let file_link = |material: &KeyMaterial| derive(&material.key, b"file-link/v1");
         Self {
             current_id: current.id.clone(),
             ciphers,
             internal_source_key: derive(&current.key, b"http-router-internal-source/v1"),
+            file_link_key: file_link(current),
+            previous_file_link_keys: previous.iter().map(file_link).collect(),
         }
+    }
+
+    /// The MAC of what a link to a file says.
+    pub fn file_link_mac(&self, said: &[u8]) -> [u8; 32] {
+        derive(&self.file_link_key, said)
+    }
+
+    /// Whether `mac` is ours for `said`. A link that was mailed outlives a change of the encryption
+    /// key.
+    pub fn is_file_link_mac(&self, said: &[u8], mac: &[u8]) -> bool {
+        let keys = std::iter::once(&self.file_link_key).chain(&self.previous_file_link_keys);
+        bool::from(keys.fold(Choice::from(0), |ours, key| ours | derive(key, said).as_slice().ct_eq(mac)))
     }
 
     /// The key the HTTP routers verify `X-Oxarium-Source` with: derived from

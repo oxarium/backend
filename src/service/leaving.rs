@@ -466,12 +466,11 @@ pub struct ExportFile {
 async fn view(state: &AppState, row: &ExportRow) -> AppResult<WorkspaceExport> {
     let now = OffsetDateTime::now_utc();
     let live = row.status == "ready" && row.expires_at.is_some_and(|at| at > now);
-    let client = if live { storage(state) } else { None };
-    let sign = |key: &str| -> Option<String> {
-        let client = client.as_ref()?;
+    let links = if live { crate::files::Links::of(state).await? } else { None };
+    let link = |key: &str, name: &str| -> Option<String> {
         let left = row.expires_at? - now;
         let valid = std::time::Duration::from_secs(left.whole_seconds().clamp(1, EXPORT_FOR.whole_seconds()) as u64);
-        Some(client.presign_get(key, valid).to_string())
+        Some(links.as_ref()?.to(key, name, valid))
     };
     let mut files = Vec::new();
     if let Some(key) = &row.metadata_key {
@@ -479,7 +478,7 @@ async fn view(state: &AppState, row: &ExportRow) -> AppResult<WorkspaceExport> {
             name: "workspace.json".into(),
             kind: "metadata",
             database_id: None,
-            url: sign(key),
+            url: link(key, "workspace.json"),
             size_bytes: row.metadata_size,
             error: None,
         });
@@ -492,11 +491,12 @@ async fn view(state: &AppState, row: &ExportRow) -> AppResult<WorkspaceExport> {
     .fetch_all(&state.db)
     .await?;
     for (database_id, db_ref, status, key, size, error) in dumps {
+        let name = format!("{db_ref}.dump");
         files.push(ExportFile {
-            name: format!("{db_ref}.dump"),
             kind: "database",
             database_id: Some(database_id),
-            url: if status == "ready" { sign(&key) } else { None },
+            url: if status == "ready" { link(&key, &name) } else { None },
+            name,
             size_bytes: size,
             error: if status == "failed" { error.or_else(|| Some("The dump failed.".into())) } else { None },
         });

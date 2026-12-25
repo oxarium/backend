@@ -243,3 +243,42 @@ async fn a_group_the_environment_sets_is_read_only() {
     assert_eq!(r.body["detail"], format!("the bot @{BOT} answered"));
     assert!(!app.state.restart_requested());
 }
+
+/// Backups on the server's own disk are nobody's setting: the group says where they are and for how
+/// long, and takes a bucket.
+#[tokio::test]
+async fn storage_on_the_server_is_a_source_of_its_own_until_a_bucket_is_stored() {
+    const STORAGE: &str = "/v1/instance/settings/storage";
+    const HERE: &str = "http://10.96.0.1:3900";
+    let (_bot, host) = bot().await;
+    let bucket = common::s3::FakeS3::start().await;
+    let root = "5a".repeat(32);
+    let own = [("STORAGE_LOCAL_ENDPOINT", HERE), ("STORAGE_ROOT_SECRET", root.as_str())];
+    let garage = [
+        ("BACKUP_S3_ENDPOINT", HERE),
+        ("BACKUP_S3_REGION", "garage"),
+        ("BACKUP_S3_BUCKET", "oxarium-backups"),
+        ("BACKUP_S3_ACCESS_KEY_ID", "GK1"),
+        ("BACKUP_S3_SECRET_ACCESS_KEY", "garage-secret"),
+    ];
+    for (vars, pitr_days) in [(&own[..], 3), (&garage[..], 7)] {
+        let app = spawn(&host, vars).await;
+        let owner = app.setup_owner().await;
+        let r = app.call(Method::GET, STORAGE, &owner.auth, None).await;
+        assert_eq!((&r.body["source"], &r.body["applied"]), (&json!("server"), &json!(true)), "{}", r.text);
+        let values = &r.body["values"];
+        assert_eq!((&values["endpoint"], &values["bucket"]), (&json!(HERE), &json!("oxarium-backups")), "{}", r.text);
+        assert_eq!((&values["pitr_days"], &values["access_key_id"]), (&json!(pitr_days), &Value::Null), "{}", r.text);
+        assert_eq!(r.body["secrets"]["secret_access_key"], "unset");
+
+        let elsewhere = json!({
+            "endpoint": bucket.endpoint, "bucket": common::s3::BUCKET, "access_key_id": "id", "secret_access_key": "secret",
+        });
+        let r = app.call(Method::PUT, STORAGE, &owner.auth, Some(elsewhere)).await;
+        assert_eq!((r.status, &r.body["source"]), (StatusCode::OK, &json!("api")), "{}", r.text);
+        assert_eq!(r.body["values"]["endpoint"], bucket.endpoint);
+        let started = instance_settings::apply(app.state.config.clone(), &app.state.db).await;
+        assert_eq!(started.databases.backup.as_ref().map(|b| &b.endpoint), Some(&bucket.endpoint));
+        assert_eq!(started.storage_left().map(|here| here.endpoint).as_deref(), Some(HERE));
+    }
+}

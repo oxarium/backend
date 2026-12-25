@@ -764,6 +764,17 @@ async fn a_backup_is_read_whole_before_it_is_extracted_and_extracted_only_whole(
         assert_eq!(std::fs::metadata(dir.join(bundle::DB_DUMP)).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
+    // The same as an object, read from the disk of the storage that holds it.
+    let store = oxarium_backend::objects::store::Store::open(&scratch.0, &["b"]).unwrap();
+    let mut writer = store.writer(None, false).unwrap();
+    writer.write(&std::fs::read(&object).unwrap()).unwrap();
+    store.commit("b", "platform/x.oxp", writer, None, false).unwrap();
+    let on_disk = scratch.0.join("objects/b/platform~/x.oxp");
+    assert_eq!(open::check(&on_disk, &key, None).unwrap().entries, checked.entries);
+    let again = scratch.0.join("again");
+    open::extract(&on_disk, &key, &again).unwrap();
+    assert_eq!(std::fs::read(again.join(bundle::DB_DUMP)).unwrap(), std::fs::read(dir.join(bundle::DB_DUMP)).unwrap());
+
     // One changed byte in the middle of the dump: refused by the check, and nothing extracted.
     let mut bytes = std::fs::read(&object).unwrap();
     let middle = bytes.len() / 2;

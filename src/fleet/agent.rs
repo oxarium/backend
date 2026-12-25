@@ -611,14 +611,35 @@ fn inject_database_memory(
 fn inject_backup_secrets(
     state: &AppState,
     instances: &mut [DesiredInstance],
-    keys: &[(Uuid, String, Vec<u8>)],
+    keys: &[repo::databases::BackupKey],
 ) -> AppResult<()> {
-    let Some(storage) = state.config.databases.backup.as_ref() else { return Ok(()) };
+    let Some(in_use) = state.config.databases.backup.as_ref() else { return Ok(()) };
     for inst in instances.iter_mut().filter(|i| i.kind == "postgres") {
         let Some(database_id) = spec::database_id(&inst.spec) else { continue };
-        let Some((_, key_id, blob)) = keys.iter().find(|(id, _, _)| *id == database_id) else { continue };
-        let key = state.keyring.open(key_id, blob, Aad::DbBackupKey { database_id })?;
-        spec::inject_secrets(&mut inst.spec, &storage.secret_access_key, &key);
+        let Some(row) = keys.iter().find(|k| k.id == database_id) else { continue };
+        let key = state.keyring.open(&row.backup_key_id, &row.backup_key_sealed, Aad::DbBackupKey { database_id })?;
+        // Its spec may still name the storage that a bucket replaced on this server.
+        let named = inst.spec.pointer("/backup/storage/endpoint").and_then(Value::as_str);
+        let left = if named == Some(in_use.endpoint.as_str()) {
+            None
+        } else {
+            state.config.server_storage().filter(|(left, _)| named == Some(left.endpoint.as_str()))
+        };
+        let (storage, root) = match &left {
+            Some((left, root)) => (left, root.as_ref()),
+            None => (in_use, state.config.databases.storage_root.as_ref()),
+        };
+        // The server's own storage: a key of this database's, never the installation's.
+        let own = root.map(|root| {
+            let key_id = spec::storage_principal(&inst.spec, database_id, row.backed_up).key_id();
+            let secret = root.secret_for(&key_id);
+            (key_id, secret)
+        });
+        if let Some((key_id, _)) = &own {
+            spec::set_access_key(&mut inst.spec, key_id);
+        }
+        let secret = own.as_ref().map_or(storage.secret_access_key.as_str(), |(_, secret)| secret.as_str());
+        spec::inject_secrets(&mut inst.spec, secret, &key);
     }
     Ok(())
 }
@@ -822,7 +843,8 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         .collect();
     repo::service_metrics::record_app_reports(&mut tx, &apps_before, &apps_after).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
-    let pools_changed = record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
+    let (pools_changed, on_its_own) =
+        record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
     let mut builds_changed = false;
     for i in report.instances.iter().filter(|i| i.build.is_some()) {
@@ -836,7 +858,8 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         repo::logs::confirm(&mut *tx, node_id, &ids).await?;
     }
 
-    let mut bump = finished > 0;
+    // Backed up on its own, a restored database is given a key that reads nobody else's backups.
+    let mut bump = finished > 0 || (on_its_own && state.config.databases.storage_root.is_some());
     // Database operations and postgres state changes are the controller's.
     let mut schedule =
         changed.moved || changed.postgres_changed || changed.apps_changed || (finished > 0 && !postgres.is_empty());
@@ -904,15 +927,15 @@ fn unique_names(backups: &[crate::fleet::model::BackupReport]) -> bool {
 }
 
 /// Postgres report blocks, the serving instances' backup catalogues, and
-/// volume usage. `true` when a running server's `max_connections` changed: its route's pool
-/// follows it.
+/// volume usage. Returns whether a running server's `max_connections` changed (its route's pool
+/// follows it), and whether a database made from another's backups now has one of its own.
 async fn record_database_reports(
     conn: &mut sqlx::PgConnection,
     node_id: Uuid,
     postgres: &[(Uuid, Value, PostgresReport)],
     volumes: &[VolumeReport],
     usage: &Value,
-) -> AppResult<bool> {
+) -> AppResult<(bool, bool)> {
     let blocks: Vec<repo::databases::PostgresReport<'_>> = postgres
         .iter()
         .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
@@ -1075,7 +1098,7 @@ async fn record_database_reports(
             })
         })
         .collect();
-    repo::databases::replace_backups(conn, node_id, &ids, &entries).await?;
+    let on_its_own = repo::databases::replace_backups(conn, node_id, &ids, &entries).await?;
     let volumes: Vec<repo::databases::VolumeReport<'_>> = volumes
         .iter()
         .map(|v| repo::databases::VolumeReport {
@@ -1085,7 +1108,7 @@ async fn record_database_reports(
         })
         .collect();
     repo::databases::record_volume_reports(conn, node_id, &volumes).await?;
-    Ok(changes.iter().any(|c| c.max_connections_before != c.max_connections_after))
+    Ok((changes.iter().any(|c| c.max_connections_before != c.max_connections_after), on_its_own))
 }
 
 #[cfg(test)]

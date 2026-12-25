@@ -880,8 +880,8 @@ async fn permission_rows_for_humans_and_tokens() {
     c.drop_test_databases().await;
 }
 
-/// Leaving (leaving.md): an export gives the workspace's metadata behind a signed link, and
-/// a purge deletes its databases with their backups and WAL in storage, then the workspace.
+/// Leaving (leaving.md): an export gives the workspace's metadata behind a link, and a purge
+/// deletes its databases with their backups and WAL in storage, then the workspace.
 #[tokio::test]
 async fn leaving_exports_metadata_then_purges_backups() {
     use oxarium_backend::service::leaving;
@@ -910,7 +910,8 @@ async fn leaving_exports_metadata_then_purges_backups() {
         list.text
     );
     let key = format!("exports/{ws}/{export_id}/workspace.json");
-    assert!(export["files"][0]["url"].as_str().unwrap().contains(&key), "{export}");
+    let file = app.open_link(export["files"][0]["url"].as_str().unwrap()).await;
+    assert_eq!(file.headers["content-disposition"], "attachment; filename=\"workspace.json\"");
     // One lock: a second one inside the same statement would wait on the first forever.
     let stored = c.s3.bodies.lock().unwrap().iter().find(|(k, _)| k.ends_with(&key)).map(|(_, v)| v.clone());
     let body = String::from_utf8(stored.expect("the metadata object")).unwrap();
@@ -918,6 +919,7 @@ async fn leaving_exports_metadata_then_purges_backups() {
         body.contains("oxarium.workspace-export.v1") && body.contains("\"shop\"") && body.contains("DATABASE_URL"),
         "{body}"
     );
+    assert_eq!((file.status, &file.text), (StatusCode::OK, &body));
     assert!(!body.contains("postgres://"), "no variable value: {body}");
 
     // Scheduled, then past its date: the databases go first (storage included), then the rest.
@@ -1302,6 +1304,65 @@ async fn restore_into_a_new_database_leaves_the_source_alone() {
     restore(json!({ "target": { "backup": "base_A" }, "environment_name": name }))
         .await
         .assert(StatusCode::CONFLICT, "name_taken");
+    c.drop_test_databases().await;
+}
+
+/// Backups on the server itself: a database's key id reaches its own backups only. One made from
+/// another's backups reads those too, until it has one of its own; its node hears of that at once.
+#[tokio::test]
+async fn on_the_servers_own_storage_a_key_id_reaches_one_database() {
+    let c = Cluster::start_with(|env| {
+        let endpoint = env["BACKUP_S3_ENDPOINT"].clone();
+        env.retain(|name, _| !name.starts_with("BACKUP_S3_"));
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), endpoint);
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    let source = uuid_at(&c.admin_db(id).await, "/instance_id");
+    let backup_of = |desired: &Value, instance: Uuid| {
+        let all = postgres_instances(desired);
+        let found = all.iter().find(|i| i["id"] == instance.to_string());
+        found.unwrap_or_else(|| panic!("{instance} not in {desired}"))["spec"]["backup"].clone()
+    };
+    let root = app.state.config.databases.storage_root.as_ref().unwrap();
+    let is_key = |storage: &Value, key_id: String| {
+        assert_eq!(storage["access_key_id"], json!(key_id));
+        assert_eq!(storage["secret_access_key"], json!(root.secret_for(&key_id)));
+    };
+    let base = |name: &str| json!([{ "name": name, "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 }]);
+
+    c.pg_block.lock().unwrap()["backups"] = base("base_A");
+    let desired = c.converge(&c.db_node).await;
+    let backup = backup_of(&desired, source);
+    assert_eq!((&backup["retain_full"], &backup["storage"]["prefix"]), (&json!(4), &json!(format!("databases/{id}/"))));
+    is_key(&backup["storage"], format!("db-{id}"));
+
+    let made =
+        app.post(&format!("/v1/databases/{id}/restore"), auth, json!({ "target": { "backup": "base_A" } })).await;
+    made.assert(StatusCode::CREATED, "");
+    let fork = uuid_at(&made.body, "/id");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let instance = postgres_instances(&desired).iter().map(|i| uuid_at(i, "/id")).find(|i| *i != source).unwrap();
+    c.pg_block.lock().unwrap()["backups"] = json!([]);
+    c.report_one(&c.db_node, instance, "running").await;
+    c.pass().await;
+    assert_eq!(c.get_db(fork).await["status"], "ready");
+    let desired = c.db_node.desired(0, 0).await.body;
+    is_key(&backup_of(&desired, instance)["storage"], format!("db-{fork}.from-{id}"));
+
+    c.pg_block.lock().unwrap()["backups"] = base("base_B");
+    c.report_one(&c.db_node, instance, "running").await;
+    let next = c.db_node.desired(0, 0).await.body;
+    assert!(next["generation"].as_i64() > desired["generation"].as_i64(), "its node hears of it");
+    is_key(&backup_of(&next, instance)["storage"], format!("db-{fork}"));
+    c.report_one(&c.db_node, instance, "running").await;
+    assert_eq!(c.db_node.desired(0, 0).await.body["generation"], next["generation"], "once");
     c.drop_test_databases().await;
 }
 
@@ -1731,6 +1792,19 @@ async fn a_backup_storage_that_takes_nothing_alerts_on_a_one_server_install() {
     assert_eq!(firing().await, [format!("Database {db_ref} cannot write its changes to the backup storage")]);
     archived(0, false);
     assert!(firing().await.is_empty(), "resolved with the next upload");
+
+    // The server's own storage has no room for the next base backup: said at once, with the last good one.
+    let base = json!({ "name": "base_A", "started_at": "2026-12-24T03:05:00Z", "finished_at": "2026-12-24T03:10:42Z", "size_bytes": 1000 });
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(true);
+    let no_room = format!("The server's disk has no room for a backup of database {db_ref}; ");
+    assert_eq!(firing().await, [format!("{no_room}it has none yet")]);
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], false);
+    archived(0, false);
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(false);
+    assert!(firing().await.is_empty(), "resolved with the next backup");
+    c.pg_block.lock().unwrap()["backup_no_room"] = json!(true);
+    c.pg_block.lock().unwrap()["backups"] = json!([base]);
+    assert_eq!(firing().await, [format!("{no_room}the last good one is from 2026-12-24 03:10 UTC")]);
     c.drop_test_databases().await;
 }
 
@@ -5046,9 +5120,158 @@ async fn databases_follow_the_bucket_that_comes_later() {
     c.drop_test_databases().await;
 }
 
+/// After a bucket took over from the storage on the server, everything there goes at once: seven
+/// days after the last database's first backup in the bucket, and nothing younger than that.
+#[tokio::test]
+async fn what_a_bucket_replaced_on_the_server_goes_a_week_later() {
+    use oxarium_backend::db::storage::{clear_left_at, get};
+    // The objects of the fake storage are from this day, and here every clock is a parameter.
+    let day = |n: i64| time::macros::datetime!(2026-01-01 0:00 UTC) + time::Duration::days(n);
+    let second = time::Duration::seconds(1);
+    let here = FakeS3::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), here.endpoint.clone());
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let mut databases = Vec::new();
+    for name in ["first", "last"] {
+        let (_, prod) = app.create_project(auth, c.owner.workspace_id, name).await;
+        databases.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
+    }
+    let (first, last, purged, unknown) = (databases[0], databases[1], Uuid::now_v7(), Uuid::now_v7());
+    for held in [first, last, purged, unknown] {
+        backed_up(&here, held);
+    }
+    backed_up(&c.s3, first);
+    let (log, proof) = (format!("logs/{first}/_/{unknown}.ndjson.zst"), format!("billing/{first}/proofs/{last}/1.png"));
+    for key in [log.as_str(), &proof, "dumps/1.dump", "exports/1/workspace.json", "platform/20260101T000000Z.oxp"] {
+        here.put(key);
+        here.bodies.lock().unwrap().insert(key.to_owned(), key.as_bytes().to_vec());
+    }
+    sqlx::query(
+        "INSERT INTO audit_events (actor_type, actor_name, action, resource_type, resource_id) \
+         VALUES ('system', 'system', 'database.purged', 'database', $1)",
+    )
+    .bind(purged.to_string())
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    // They moved on day 1; since then the bucket has these, each done on its day.
+    sqlx::query("UPDATE databases SET backup_since = $1").bind(day(1)).execute(&app.owner_db).await.unwrap();
+    let backups = async |rows: &[(Uuid, &str, i64)]| {
+        sqlx::query("DELETE FROM database_backups").execute(&app.owner_db).await.unwrap();
+        for (id, name, on) in rows {
+            sqlx::query("INSERT INTO database_backups VALUES ($1, $2, $3, $3, 1)")
+                .bind(id)
+                .bind(name)
+                .bind(day(*on))
+                .execute(&app.owner_db)
+                .await
+                .unwrap();
+        }
+    };
+    let look = async |at: time::OffsetDateTime| {
+        clear_left_at(&app.state, at).await.unwrap();
+        here.keys()
+    };
+    let bucket = oxarium_backend::compute::logs::storage(&app.state).unwrap();
+    let read = async |key: &str| get(&app.state, &bucket, key).await.unwrap();
+
+    // A purged database's do not wait, and what is still to be read stays readable.
+    let all = here.keys();
+    let kept: Vec<String> = all.into_iter().filter(|k| !k.contains(&purged.to_string())).collect();
+    backups(&[(first, "base_A", 0), (last, "base_A", 0)]).await;
+    assert_eq!(look(day(100)).await, kept, "none in the bucket yet: these are from before");
+    assert_eq!(read(&log).await.as_deref(), Some(log.as_bytes()));
+    // A proof of payment is kept as long as its payment: the bucket has it now.
+    assert_eq!(c.s3.bodies.lock().unwrap().get(&proof).map(Vec::as_slice), Some(proof.as_bytes()));
+    let in_the_bucket = c.s3.keys();
+
+    backups(&[(first, "base_B", 2)]).await;
+    assert_eq!(look(day(100)).await, kept, "one of them has none in the bucket yet");
+    backups(&[(first, "base_B", 2), (last, "base_000000010000000000000002", 3)]).await;
+    assert_eq!(look(day(100)).await, kept, "its first one is here: its agent has not moved");
+    backups(&[(first, "base_B", 2), (last, "base_B", 3), (last, "base_C", 9)]).await;
+    assert_eq!(look(day(10) - second).await, kept, "the last one's first is not seven days old");
+    let left = look(day(10)).await;
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.iter().all(|k| k.contains(&unknown.to_string())), "a database nobody knows is left alone: {left:?}");
+    assert_eq!(read(&log).await, None);
+    assert_eq!(read(&proof).await.as_deref(), Some(proof.as_bytes()));
+
+    // Without a database: as long as the link to an export opens.
+    here.put("exports/2/workspace.json");
+    assert_eq!(look(day(7) - second).await.len(), 3, "not seven days old");
+    assert_eq!(look(day(7)).await, left);
+    assert_eq!(c.s3.keys(), in_the_bucket, "nothing in the bucket is touched");
+    c.drop_test_databases().await;
+}
+
+/// A database that was archived before a bucket took over from the storage on the server comes back
+/// from there, and goes to the bucket once it runs.
+#[tokio::test]
+async fn a_database_archived_before_the_bucket_came_is_woken_from_the_server() {
+    use oxarium_backend::db::storage::follow;
+    let here = FakeS3::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), here.endpoint.clone());
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), "5a".repeat(32));
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "quiet").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    app.post_empty(&format!("/v1/databases/{id}/archive"), auth).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let last = desired["operations"].as_array().unwrap().iter().find(|o| o["kind"] == "postgres.backup").unwrap();
+    let done =
+        json!([{ "id": last["id"], "state": "succeeded", "result": { "backup": "base_000000010000000000000002" } }]);
+    c.db_node.report(desired["generation"].as_i64().unwrap(), json!([]), done).await.assert(200, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "archived");
+    backed_up(&here, id);
+    sqlx::query("INSERT INTO database_backups VALUES ($1, 'base_000000010000000000000002', now(), now(), 1)")
+        .bind(id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+
+    app.post_empty(&format!("/v1/databases/{id}/unarchive"), auth).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    // Its node reads there with this database's own key, and nothing moves it before it is back.
+    let told = async || {
+        let woken = postgres_instances(&c.db_node.desired(0, 0).await.body);
+        woken.into_iter().find(|i| i["spec"]["database_id"] == id.to_string()).unwrap()["spec"].clone()
+    };
+    let spec = told().await;
+    let root = app.state.config.server_storage().unwrap().1.unwrap();
+    assert_eq!(spec["init"]["from_prefix"], format!("databases/{id}/"));
+    let from = &spec["backup"]["storage"];
+    assert_eq!((&from["endpoint"], &from["access_key_id"]), (&json!(here.endpoint), &json!(format!("db-{id}"))));
+    assert_eq!(from["secret_access_key"], json!(root.secret_for(&format!("db-{id}"))));
+    follow(&app.state).await;
+    assert_eq!(told().await, spec, "it is still being restored");
+
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+    follow(&app.state).await;
+    let to = &told().await["backup"]["storage"];
+    assert_eq!((&to["endpoint"], &to["access_key_id"]), (&json!(c.s3.endpoint), &json!("test-access-key")));
+    c.drop_test_databases().await;
+}
+
 /// Backup downloads (database.md "Retention by plan"): a throwaway restore of
 /// the backup dumps it to a presigned URL; the link is handed out only from
-/// the download itself, admin+ only, one at a time and three a day.
+/// the download itself, admin+ only, one at a time and three a day. The storage
+/// here is no address for people (plain HTTP): the console passes the file on.
 #[tokio::test]
 async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
     let c = Cluster::start().await;
@@ -5119,8 +5342,12 @@ async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
         "{}",
         ready.text
     );
-    let url = ready.body["url"].as_str().unwrap();
-    assert!(url.contains(&format!("dumps/{id}/{download}.dump")) && url.contains("X-Amz-Signature"), "{url}");
+    c.s3.put(&format!("dumps/{id}/{download}.dump"));
+    c.s3.bodies.lock().unwrap().insert(format!("dumps/{id}/{download}.dump"), b"PGDMP".to_vec());
+    let file = app.open_link(ready.body["url"].as_str().unwrap()).await;
+    assert_eq!((file.status, file.text.as_str()), (StatusCode::OK, "PGDMP"));
+    let saved_as = format!("attachment; filename=\"{}.dump\"", db["ref"].as_str().unwrap());
+    assert_eq!(file.headers["content-disposition"], saved_as.as_str());
     assert!(ready.body["expires_at"].is_string() && ready.body["url_expires_at"].is_string());
     let list = app.get(&format!("/v1/databases/{id}/downloads"), auth).await;
     assert_eq!(list.body["data"][0]["id"], download.to_string());

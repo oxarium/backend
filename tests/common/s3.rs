@@ -74,11 +74,20 @@ impl FakeS3 {
         if method == hyper::Method::GET && param("list-type").as_deref() == Some("2") {
             let prefix = param("prefix").unwrap_or_default();
             let max: usize = param("max-keys").and_then(|v| v.parse().ok()).unwrap_or(1000);
-            let keys: Vec<String> =
-                self.objects.lock().unwrap().iter().filter(|k| k.starts_with(&prefix)).take(max).cloned().collect();
+            let under: Vec<String> =
+                self.objects.lock().unwrap().iter().filter(|k| k.starts_with(&prefix)).cloned().collect();
+            let folder = |key: &String| {
+                let rest = param("delimiter").and_then(|d| key[prefix.len()..].split_once(&d).map(|(name, _)| name));
+                rest.map(|name| format!("{prefix}{name}/"))
+            };
+            let folders: BTreeSet<String> = under.iter().filter_map(folder).collect();
+            let keys: Vec<String> = under.into_iter().filter(|k| folder(k).is_none()).take(max).collect();
             let mut xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"{NS}\">");
             xml.push_str(&format!("<Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount>", keys.len()));
             xml.push_str(&format!("<MaxKeys>{max}</MaxKeys><IsTruncated>false</IsTruncated>"));
+            for folder in folders {
+                xml.push_str(&format!("<CommonPrefixes><Prefix>{folder}</Prefix></CommonPrefixes>"));
+            }
             for key in keys {
                 xml.push_str(&format!(
                     "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>\

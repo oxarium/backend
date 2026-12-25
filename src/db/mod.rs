@@ -57,6 +57,7 @@ pub struct Databases {
     pub bumper: crate::coalesce::Coalescer,
     /// Every database's spec named the configured backup storage.
     pub storage_agreed: storage::Agreed,
+    pub left_look: storage::NextLook,
 }
 
 impl Databases {
@@ -75,6 +76,7 @@ impl Databases {
             routes_dirty: controller::RoutesDirty::default(),
             bumper: crate::coalesce::Coalescer::default(),
             storage_agreed: storage::Agreed::default(),
+            left_look: storage::NextLook::default(),
         })
     }
 }

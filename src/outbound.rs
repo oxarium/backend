@@ -176,6 +176,24 @@ pub async fn stays_private(url: &str) -> bool {
     }
 }
 
+/// Whether `url` is no address to send a person's browser to: it is not encrypted, or every address
+/// of its host is a private one. A name that has no address now is left as it is.
+pub async fn only_inside(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else { return false };
+    if url.scheme() != "https" {
+        return true;
+    }
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else { return false };
+    let found = tokio::net::lookup_host((host.trim_matches(['[', ']']), port));
+    match tokio::time::timeout(CONNECT_TIMEOUT, found).await {
+        Ok(Ok(addresses)) => {
+            let addresses: Vec<SocketAddr> = addresses.collect();
+            !addresses.is_empty() && addresses.iter().all(|a| !is_public(a.ip()))
+        }
+        _ => false,
+    }
+}
+
 fn tls() -> Result<TlsConnector, FetchError> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     if let Some(config) = CONFIG.get() {
@@ -525,6 +543,16 @@ mod tests {
         }
         for url in ["http://1.1.1.1:9000", "http://[2606:4700::1111]:9000", "no address"] {
             assert!(!stays_private(url).await, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn people_are_not_sent_inside() {
+        for url in ["http://1.1.1.1:9000", "http://10.0.0.5:3900", "https://10.0.0.5:9000", "https://[fd00::5]"] {
+            assert!(only_inside(url).await, "{url}");
+        }
+        for url in ["https://1.1.1.1", "https://[2606:4700::1111]:9000", "https://no-such-name.invalid", "no address"] {
+            assert!(!only_inside(url).await, "{url}");
         }
     }
 

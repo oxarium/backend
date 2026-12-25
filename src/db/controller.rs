@@ -73,25 +73,31 @@ pub fn placed(row: &DatabaseRow) -> Placed {
 
 /// The backup windows of a database: its workspace's plan with platform
 /// billing on (database.md "Retention by plan"); on a self-hosted server
-/// [`super::windows::SELF_HOST`]; else none (the tier rules).
+/// [`self_host_windows`]; else none (the tier rules).
 pub async fn plan_windows(state: &AppState, row: &DatabaseRow) -> AppResult<Option<super::windows::Windows>> {
     if !state.config.cloud() {
-        return Ok(Some(super::windows::SELF_HOST));
+        return Ok(Some(self_host_windows(state)));
     }
     let Some(workspace_id) = row.workspace_id.filter(|_| state.config.platform.enabled) else { return Ok(None) };
     let periods = crate::platform::usage::periods(&state.db, workspace_id).await?;
     Ok(Some(super::windows::at(&periods, time::OffsetDateTime::now_utc())))
 }
 
+/// A self-hosted server's windows: shorter with the backups on its own disk.
+fn self_host_windows(state: &AppState) -> super::windows::Windows {
+    super::windows::self_hosted(state.config.databases.storage_root.is_some())
+}
+
 /// A self-hosted server gives its databases made before the window existed
-/// (an upgrade) [`super::windows::SELF_HOST`] at startup; new and respecced
-/// databases get it from [`plan_windows`]. Their specs keep
-/// [`spec::RETAIN_FULL`], which is that window, so no respec is needed.
+/// (an upgrade) [`self_host_windows`] at startup; new and respecced
+/// databases get it from [`plan_windows`]. With a bucket their specs keep
+/// [`spec::RETAIN_FULL`], which is that window; a move to or from the server's
+/// own storage builds them again ([`super::storage::follow`]). So no respec is needed.
 pub async fn apply_self_host_windows(state: &AppState) -> AppResult<u64> {
     if state.config.cloud() {
         return Ok(0);
     }
-    Ok(repo::databases::set_all_windows(&state.db, super::windows::SELF_HOST).await?)
+    Ok(repo::databases::set_all_windows(&state.db, self_host_windows(state)).await?)
 }
 
 fn retain_full_of(windows: Option<super::windows::Windows>) -> u32 {
@@ -256,7 +262,11 @@ pub(super) async fn create_instance(
     let windows = plan_windows(state, row).await?;
     repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let versions = repo::fleet::agent_versions(&mut *conn, &[node_id]).await?;
-    let storage = crate::db::storage::of(&mut *conn, state).await?;
+    let left = crate::db::storage::woken_from(state, row);
+    let storage = match &left {
+        Some(left) => Some(left),
+        None => crate::db::storage::of(&mut *conn, state).await?,
+    };
     let spec = spec::build(&spec::SpecInput {
         db: row,
         credentials: &credentials,
@@ -1001,8 +1011,9 @@ async fn move_step(
             if let Some(arch) = row.archived_arch.as_deref() {
                 exclude.extend(cap.arch.iter().filter(|(_, a)| a.as_str() != arch).map(|(id, _)| *id));
             }
-            let init =
-                spec::init_restore(spec::key_prefix(state.config.databases.backup.as_ref()), row.id, json!("latest"));
+            let left = crate::db::storage::woken_from(state, row);
+            let from = left.as_ref().or(state.config.databases.backup.as_ref());
+            let init = spec::init_restore(spec::key_prefix(from), row.id, json!("latest"));
             if let Some(id) = place_new(conn, state, cap, row, preferred, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
             }
@@ -1015,6 +1026,9 @@ async fn move_step(
             finish_op(conn, row.id, "ready", None).await?;
             if reason == UNARCHIVE {
                 repo::databases::set_unarchived(&mut *conn, row.id).await?;
+                if crate::db::storage::woken_from(state, row).is_some() {
+                    crate::db::storage::look_again(state);
+                }
                 audit(conn, row, "database.unarchived", json!({ "node_id": t.node_id })).await?;
                 *routes = true;
                 return Ok(());

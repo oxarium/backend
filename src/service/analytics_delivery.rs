@@ -609,6 +609,7 @@ async fn prepare(state: &AppState, export: &ExportRow) -> AppResult<()> {
         return Err(AppError::internal(format!("listing the files: {}", listed.status)));
     }
     let listed: Value = serde_json::from_slice(&listed.body).map_err(AppError::internal)?;
+    let links = if export.destination == "storage" { crate::files::Links::of(state).await? } else { None };
     let mut files = Vec::new();
     for f in listed["files"].as_array().into_iter().flatten() {
         let key = f["path"].as_str().unwrap_or_default();
@@ -623,8 +624,8 @@ async fn prepare(state: &AppState, export: &ExportRow) -> AppResult<()> {
         client.put(&full, got.body).await.map_err(AppError::internal)?;
         let name = key.rsplit('/').next().unwrap_or(key);
         let mut entry = json!({ "day": f["day"], "name": name, "size_bytes": size });
-        if export.destination == "storage" {
-            entry["url"] = json!(client.presign_get(&full, SIGNED_FOR).to_string());
+        if let Some(links) = &links {
+            entry["url"] = json!(links.to(&full, name, SIGNED_FOR));
         }
         files.push(entry);
     }
