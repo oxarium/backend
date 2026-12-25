@@ -363,6 +363,17 @@ impl World {
             }
             reports.push(report);
         }
+        if routes_late {
+            // The job asks for the new database's extensions after the node looked and before it reports.
+            sqlx::query(
+                "UPDATE instances i SET generation = i.generation + 1 FROM databases d \
+                  WHERE d.id = i.database_id AND d.ref = ANY($1)",
+            )
+            .bind(&fresh_refs)
+            .execute(&self.stack.app.owner_db)
+            .await
+            .unwrap();
+        }
         self.stack
             .db_node
             .report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]))
