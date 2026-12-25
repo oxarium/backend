@@ -356,7 +356,7 @@ async fn settings_exports_and_digests() {
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
 
-    // Exports: to Oxarium's storage with signed links, one a day; to the workspace's bucket.
+    // Exports: to Oxarium's storage with links, one a day; to the workspace's bucket.
     let exports = format!("/v1/environments/{production}/analytics/v2/exports");
     let body = json!({ "from": "2026-12-14", "to": "2026-12-14" });
     app.post(&exports, &dev.auth, body.clone()).await.assert(StatusCode::FORBIDDEN, "");
@@ -375,7 +375,9 @@ async fn settings_exports_and_digests() {
     let r = app.get(&exports, &owner.auth).await;
     let first = &r.body["data"][0];
     assert_eq!((first["id"].as_str(), first["status"].as_str()), (Some(id.as_str()), Some("ready")), "{}", r.text);
-    assert!(first["files"][0]["url"].as_str().unwrap().contains("X-Amz-Signature"), "{}", r.text);
+    // This storage is inside: the link leads through the console.
+    let file = app.open_link(first["files"][0]["url"].as_str().unwrap()).await;
+    assert_eq!((file.status, file.text.as_str()), (StatusCode::OK, "PAR1"));
     assert_eq!(first["files"][0]["size_bytes"], 4);
     // The fake keeps keys as sent (percent-encoded); S3 decodes them.
     let keys: Vec<String> = s3.keys().iter().map(|k| k.replace("%3D", "=")).collect();

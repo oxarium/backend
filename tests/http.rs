@@ -10,6 +10,7 @@ use common::*;
 use http::header::{CONTENT_TYPE, ORIGIN};
 use http::{Method, Request, StatusCode};
 use serde_json::json;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn health_meta_and_headers() {
@@ -616,4 +617,112 @@ async fn the_end_waits_for_a_write_whose_client_left() {
     assert!(tokio::time::timeout(std::time::Duration::from_secs(5), server).await.is_ok(), "ends once it ended");
     let r = app.get(&format!("/v1/projects/{project}"), &owner.auth).await;
     assert_eq!(r.body["name"], "Ended", "{}", r.text);
+}
+
+/// Links to files of the storage on this server, which only its own machines reach: the console
+/// passes a file on to whoever holds its link. A bucket elsewhere gives its own links.
+#[tokio::test]
+async fn files_of_the_storage_on_this_server_come_through_the_console() {
+    use oxarium_backend::config::BackupStorage;
+    use oxarium_backend::db::s3::S3Client;
+    use oxarium_backend::files::{AT_ONCE, Links};
+    use oxarium_backend::objects::{keys, server};
+    const CONSOLE: &str = "localhost:5180";
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    let data = std::env::temp_dir().join(format!("oxa-files-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir(&data).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let root = "5a".repeat(32);
+    let settings = server::Settings {
+        data: data.clone(),
+        bucket: keys::BUCKET.to_owned(),
+        root: keys::Root::from_hex(&root).unwrap(),
+        idle_exit: None,
+        // The test machine's disk may be small.
+        tuning: server::Tuning { limits: Some(server::Limits { reserve: 0, cap: u64::MAX }), ..Default::default() },
+    };
+    std::thread::spawn(move || server::run(settings, vec![listener]));
+    let app = TestApp::spawn_with(|env| {
+        env.retain(|name, _| !name.starts_with("BACKUP_S3_"));
+        env.insert("STORAGE_LOCAL_ENDPOINT".to_owned(), endpoint);
+        env.insert("STORAGE_ROOT_SECRET".to_owned(), root);
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let here = app.state.config.databases.backup.clone().unwrap();
+    let id = Uuid::now_v7();
+    let (dump, wal) = (format!("dumps/{id}/{id}.dump"), format!("databases/{id}/wal_005/000000010000000000000001.lz4"));
+    let bytes = "0123456789abcdef".repeat(200_000);
+    let storage = S3Client::new(&here, app.state.fleet.provider.clone()).unwrap();
+    for key in [&dump, &wal] {
+        storage.put(key, bytes.clone().into()).await.unwrap();
+    }
+
+    let links = Links::of(&app.state).await.unwrap().unwrap();
+    let link = links.to(&dump, "shop.dump", HOUR);
+    let file = app.open_link(&link).await;
+    let head = app.ask_for_file(Method::HEAD, CONSOLE, &link).await;
+    assert!(file.text == bytes && head.text.is_empty(), "{} and {} bytes", file.text.len(), head.text.len());
+    for answer in [file, head] {
+        assert_eq!(answer.status, StatusCode::OK);
+        for (name, value) in [
+            ("content-type", "application/octet-stream"),
+            ("content-length", "3200000"),
+            ("content-disposition", "attachment; filename=\"shop.dump\""),
+            ("cache-control", "private, no-store"),
+            ("x-content-type-options", "nosniff"),
+        ] {
+            assert_eq!(answer.headers[name], value, "{name}");
+        }
+    }
+
+    // What opens nothing gets the same answer, whatever is wrong with it.
+    let gone = links.to(&format!("dumps/{id}/{}.dump", Uuid::now_v7()), "shop.dump", HOUR);
+    let mut answers = Vec::new();
+    for (what, host, url) in [
+        ("changed", CONSOLE, link.replace("/files/A", "/files/B")),
+        ("cut", CONSOLE, link[..link.len() - 1].to_owned()),
+        ("no text", CONSOLE, format!("{ORIGIN_OK}/v1/files/%ff")),
+        ("over", CONSOLE, links.to(&dump, "shop.dump", std::time::Duration::ZERO)),
+        ("not for people", CONSOLE, links.to(&wal, "shop.dump", HOUR)),
+        ("gone", CONSOLE, gone),
+        ("another host", "shop.apps.example.com", link.clone()),
+    ] {
+        assert_ne!((host, &url), (CONSOLE, &link), "{what}");
+        assert_eq!(app.ask_for_file(Method::HEAD, host, &url).await.status, StatusCode::NOT_FOUND, "{what}");
+        let mut answer = app.ask_for_file(Method::GET, host, &url).await;
+        assert_eq!((answer.status, answer.code()), (StatusCode::NOT_FOUND, "not_found"), "{what}");
+        answer.body["request_id"].take();
+        answers.push(answer.body);
+    }
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+
+    // So many at a time; asking what a link leads to is not one of them.
+    let all = app.state.files.clone().acquire_many_owned(AT_ONCE as u32).await.unwrap();
+    let busy = app.open_link(&link).await;
+    busy.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    assert!(busy.headers.contains_key("retry-after"));
+    assert_eq!(app.ask_for_file(Method::HEAD, CONSOLE, &link).await.status, StatusCode::OK);
+    drop(all);
+    assert_eq!(app.open_link(&link).await.status, StatusCode::OK);
+
+    // A bucket took over: a link that was mailed before still finds its file on this server.
+    let with_bucket = async |endpoint: &str| {
+        let mut config = app.state.config.clone();
+        config.databases.backup = Some(BackupStorage { endpoint: endpoint.to_owned(), ..here.clone() });
+        let passwords = oxarium_backend::password::PasswordService::with_params(4, 64, 1, 1).await.unwrap();
+        let state = oxarium_backend::state::AppState::new(config, app.db.clone(), passwords).await.unwrap();
+        TestApp { router: oxarium_backend::http::router(state.clone()), state, ..app.clone() }
+    };
+    let bucket = common::s3::FakeS3::start().await;
+    let moved = with_bucket(&bucket.endpoint).await;
+    assert!(moved.open_link(&link).await.text == bytes);
+    assert!(bucket.requests.lock().unwrap().iter().any(|r| r.contains(&dump)), "asked first");
+    let elsewhere = with_bucket("https://1.1.1.1").await;
+    let link = Links::of(&elsewhere.state).await.unwrap().unwrap().to(&dump, "shop.dump", HOUR);
+    assert!(link.starts_with("https://1.1.1.1/") && link.contains("X-Amz-Signature="), "{link}");
+    std::fs::remove_dir_all(&data).unwrap();
 }

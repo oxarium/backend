@@ -462,7 +462,7 @@ pub async fn request_download(
     .await?;
     // The controller places the copy on its next pass.
     Effects { kick: true, ..Effects::default() }.commit(state, tx).await?;
-    downloads::view(state, &created, false)
+    Ok(downloads::view(&created))
 }
 
 pub async fn downloads(
@@ -473,7 +473,7 @@ pub async fn downloads(
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
     let rows = crate::db::downloads::list(&state.db, row.id).await?;
-    rows.iter().map(|d| crate::db::downloads::view(state, d, false)).collect()
+    Ok(rows.iter().map(crate::db::downloads::view).collect())
 }
 
 pub async fn download(
@@ -485,7 +485,7 @@ pub async fn download(
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
     let d = crate::db::downloads::get(&state.db, row.id, id).await?.ok_or_else(AppError::not_found)?;
-    crate::db::downloads::view(state, &d, true)
+    crate::db::downloads::view_with_link(state, &d, &row.db_ref).await
 }
 
 pub async fn backups(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<BackupList> {

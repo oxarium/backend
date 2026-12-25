@@ -880,8 +880,8 @@ async fn permission_rows_for_humans_and_tokens() {
     c.drop_test_databases().await;
 }
 
-/// Leaving (leaving.md): an export gives the workspace's metadata behind a signed link, and
-/// a purge deletes its databases with their backups and WAL in storage, then the workspace.
+/// Leaving (leaving.md): an export gives the workspace's metadata behind a link, and a purge
+/// deletes its databases with their backups and WAL in storage, then the workspace.
 #[tokio::test]
 async fn leaving_exports_metadata_then_purges_backups() {
     use oxarium_backend::service::leaving;
@@ -910,7 +910,8 @@ async fn leaving_exports_metadata_then_purges_backups() {
         list.text
     );
     let key = format!("exports/{ws}/{export_id}/workspace.json");
-    assert!(export["files"][0]["url"].as_str().unwrap().contains(&key), "{export}");
+    let file = app.open_link(export["files"][0]["url"].as_str().unwrap()).await;
+    assert_eq!(file.headers["content-disposition"], "attachment; filename=\"workspace.json\"");
     // One lock: a second one inside the same statement would wait on the first forever.
     let stored = c.s3.bodies.lock().unwrap().iter().find(|(k, _)| k.ends_with(&key)).map(|(_, v)| v.clone());
     let body = String::from_utf8(stored.expect("the metadata object")).unwrap();
@@ -918,6 +919,7 @@ async fn leaving_exports_metadata_then_purges_backups() {
         body.contains("oxarium.workspace-export.v1") && body.contains("\"shop\"") && body.contains("DATABASE_URL"),
         "{body}"
     );
+    assert_eq!((file.status, &file.text), (StatusCode::OK, &body));
     assert!(!body.contains("postgres://"), "no variable value: {body}");
 
     // Scheduled, then past its date: the databases go first (storage included), then the rest.
@@ -5151,7 +5153,8 @@ async fn backups_a_bucket_replaced_on_the_server_go_four_days_later() {
 
 /// Backup downloads (database.md "Retention by plan"): a throwaway restore of
 /// the backup dumps it to a presigned URL; the link is handed out only from
-/// the download itself, admin+ only, one at a time and three a day.
+/// the download itself, admin+ only, one at a time and three a day. The storage
+/// here is no address for people (plain HTTP): the console passes the file on.
 #[tokio::test]
 async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
     let c = Cluster::start().await;
@@ -5222,8 +5225,12 @@ async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
         "{}",
         ready.text
     );
-    let url = ready.body["url"].as_str().unwrap();
-    assert!(url.contains(&format!("dumps/{id}/{download}.dump")) && url.contains("X-Amz-Signature"), "{url}");
+    c.s3.put(&format!("dumps/{id}/{download}.dump"));
+    c.s3.bodies.lock().unwrap().insert(format!("dumps/{id}/{download}.dump"), b"PGDMP".to_vec());
+    let file = app.open_link(ready.body["url"].as_str().unwrap()).await;
+    assert_eq!((file.status, file.text.as_str()), (StatusCode::OK, "PGDMP"));
+    let saved_as = format!("attachment; filename=\"{}.dump\"", db["ref"].as_str().unwrap());
+    assert_eq!(file.headers["content-disposition"], saved_as.as_str());
     assert!(ready.body["expires_at"].is_string() && ready.body["url_expires_at"].is_string());
     let list = app.get(&format!("/v1/databases/{id}/downloads"), auth).await;
     assert_eq!(list.body["data"][0]["id"], download.to_string());

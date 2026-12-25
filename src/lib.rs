@@ -19,6 +19,7 @@ pub mod domain;
 pub mod effects;
 pub mod enduser;
 pub mod error;
+pub mod files;
 pub mod fleet;
 pub mod http;
 pub mod imports;

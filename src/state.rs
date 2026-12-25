@@ -106,6 +106,8 @@ pub struct AppInner {
     /// A planned control-database restart (self-host.md "upgrade").
     pub hold: crate::http::hold::Hold,
     pub agent_in_flight: crate::http::inflight::InFlight,
+    /// One for each file being passed on (`files.rs`).
+    pub files: Arc<tokio::sync::Semaphore>,
     /// Audit events written after the request's work (batched).
     pub audit_queue: crate::audit_queue::AuditQueue,
     /// Set when stored instance settings changed: main.rs drains and exits, and the
@@ -182,6 +184,7 @@ impl AppState {
             wsdb,
             analytics: crate::analytics::Analytics::default(),
             mailer: crate::mailer::Mailer::new(config_mail.0, config_mail.1),
+            files: Arc::new(tokio::sync::Semaphore::new(crate::files::AT_ONCE)),
             audit_queue: crate::audit_queue::AuditQueue::default(),
             restart: tokio::sync::watch::Sender::new(false),
         })))
