@@ -12,6 +12,8 @@ use uuid::Uuid;
 pub const LIST_MAX: usize = 1_000;
 /// Characters kept of one server message or definition in the report.
 pub const TEXT_MAX: usize = 300;
+/// Names kept in one entry of a list (the tables that call a function).
+pub const NAMES_MAX: usize = 20;
 
 pub fn clip(text: &str) -> String {
     if text.chars().count() <= TEXT_MAX {
@@ -56,6 +58,9 @@ pub struct DatabaseReport {
     pub extensions: Vec<ExtensionReport>,
     pub rls: RlsReport,
     pub roles: Vec<RoleReport>,
+    /// What came and does not work here without a change.
+    #[serde(default)]
+    pub unmet: Vec<Unmet>,
     pub skipped: Vec<Skipped>,
     pub failed: Vec<Failed>,
     #[serde(default)]
@@ -109,10 +114,133 @@ pub struct ExtensionReport {
     pub supabase: bool,
 }
 
+/// The rules for visitors (migration.md): how they are at the source, and what came of them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RlsReport {
+    pub lost: Lost,
+    /// They came over. Not while the project's Data API is off: then they are only listed.
+    pub carried: bool,
+    /// The schemas that the Data API exposed at the restore, or would expose.
+    pub exposed: Vec<String>,
     pub tables: Vec<String>,
+    pub forced: Vec<String>,
+    /// All of them, however many the list below holds.
+    pub policy_counts: PolicyCounts,
     pub policies: Vec<Policy>,
+    pub closed: Vec<Closed>,
+    pub waiting: Vec<Waiting>,
+    pub functions: Vec<VisitorFunction>,
+    pub schemas_closed: Vec<String>,
+}
+
+/// What visitors reached at the source and do not reach here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lost {
+    pub tables: u64,
+    pub functions: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicyCounts {
+    pub total: u64,
+    pub created: u64,
+    pub failed: u64,
+    pub not_needed: u64,
+}
+
+/// A table or view that visitors reached at the source and that is closed to them here, in whole or in part.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Closed {
+    pub schema: String,
+    pub name: String,
+    pub kind: String,
+    pub reason: String,
+    /// What each could do there.
+    pub anon: Vec<String>,
+    pub authenticated: Vec<String>,
+    /// The SQL that opens it as it was.
+    pub open_with: Option<String>,
+}
+
+/// A table or view that is open and answers with an error until what it needs is open too.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Waiting {
+    pub schema: String,
+    pub name: String,
+    pub needs: Vec<String>,
+}
+
+/// A function that visitors could call at the source.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VisitorFunction {
+    pub schema: String,
+    pub name: String,
+    pub signature: String,
+    /// `on` or `off`.
+    pub state: String,
+    pub reason: Option<String>,
+    pub security_definer: bool,
+    pub used_by: Vec<String>,
+    pub open_with: Option<String>,
+}
+
+/// `2 tables`, `1 function`, `15 policies`.
+fn counted(n: u64, one: &str, more: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {more}") }
+}
+
+impl RlsReport {
+    fn losses(&self) -> Vec<String> {
+        [(self.lost.tables, "table", "tables"), (self.lost.functions, "function", "functions")]
+            .into_iter()
+            .filter(|(n, ..)| *n > 0)
+            .map(|(n, one, more)| counted(n, one, more))
+            .collect()
+    }
+
+    /// `; 14 of 15 policies`, when there are some for visitors.
+    fn policies_told(&self) -> String {
+        let counts = self.policy_counts;
+        match counts.created + counts.failed {
+            0 => String::new(),
+            of => format!("; {} of {}", counts.created, counted(of, "policy", "policies")),
+        }
+    }
+
+    /// What visitors lose, for whoever approves the cutover.
+    pub fn told(&self) -> String {
+        let lost = self.losses();
+        let lost = if lost.is_empty() { "nothing".to_owned() } else { lost.join(", ") };
+        format!("closed here, reached by visitors at the source: {lost}{}", self.policies_told())
+    }
+
+    /// The check `rls`: its status and its detail, which begins with what visitors lose.
+    pub fn check(&self) -> (&'static str, String) {
+        let lost = self.losses();
+        let said = if lost.is_empty() {
+            "nothing that visitors reached at the source is closed here".to_owned()
+        } else {
+            let are = if self.lost.tables + self.lost.functions == 1 { "is" } else { "are" };
+            format!("{} that visitors reached at the source {are} closed here", lost.join(" and "))
+        };
+        let left = self.policy_counts.total > 0 || !self.tables.is_empty();
+        if !self.carried && (left || !lost.is_empty()) {
+            let left = match self.policy_counts.total {
+                _ if !left => String::new(),
+                0 => ", so row level security did not come".to_owned(),
+                n => format!(", so {} and row level security did not come", counted(n, "policy", "policies")),
+            };
+            return (
+                "warning",
+                format!("{said}. The project's Data API is off{left}: switch it on, then import again"),
+            );
+        }
+        let clean = lost.is_empty() && self.policy_counts.failed == 0;
+        (if clean { "passed" } else { "warning" }, format!("{said}{}", self.policies_told()))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,6 +253,11 @@ pub struct Policy {
     pub roles: Vec<String>,
     pub using: Option<String>,
     pub with_check: Option<String>,
+    /// `created`, `failed` or `not_needed`, once the rules came over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,6 +265,19 @@ pub struct RoleReport {
     pub source: String,
     pub mapped_to: String,
     pub grants: u64,
+}
+
+/// Something that came and does not work here without a change, although no statement failed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Unmet {
+    /// `auth_trigger` (a trigger on `auth.users`, which nothing would call here) or `function`.
+    pub kind: String,
+    pub name: String,
+    /// The function that the trigger called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<String>,
+    /// What is not here.
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -430,6 +576,13 @@ pub struct CutoverReport {
     pub history: Option<Value>,
 }
 
+impl CutoverReport {
+    /// The database is restored and committed. Without `committing` next to its counts, that is: with it nobody knows yet.
+    pub fn database_done(&self) -> bool {
+        self.database.as_ref().is_some_and(|done| done.get("committing").is_none())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -437,6 +590,38 @@ mod tests {
     use super::*;
 
     /// Nothing is dropped without a word before the cutover: a count that is added later has to have its sentence too.
+    #[test]
+    fn what_visitors_lose_comes_first() {
+        let mut rls = RlsReport { carried: true, ..RlsReport::default() };
+        assert_eq!(rls.check(), ("passed", "nothing that visitors reached at the source is closed here".to_owned()));
+        assert_eq!(rls.told(), "closed here, reached by visitors at the source: nothing");
+        rls.policy_counts = PolicyCounts { total: 16, created: 14, failed: 1, not_needed: 1 };
+        rls.lost = Lost { tables: 2, functions: 3 };
+        let said = "2 tables and 3 functions that visitors reached at the source are closed here; 14 of 15 policies";
+        assert_eq!(rls.check(), ("warning", said.to_owned()));
+        let said = "closed here, reached by visitors at the source: 2 tables, 3 functions; 14 of 15 policies";
+        assert_eq!(rls.told(), said);
+        rls.lost = Lost { tables: 0, functions: 1 };
+        rls.policy_counts = PolicyCounts { total: 1, created: 1, ..PolicyCounts::default() };
+        let said = "1 function that visitors reached at the source is closed here; 1 of 1 policy";
+        assert_eq!(rls.check(), ("warning", said.to_owned()));
+        // Every policy came and nothing is closed; one that failed is a warning also when nothing is closed for it.
+        rls.lost = Lost::default();
+        assert_eq!(rls.check().0, "passed");
+        rls.policy_counts = PolicyCounts { total: 1, failed: 1, ..PolicyCounts::default() };
+        assert_eq!(rls.check().0, "warning");
+        // The Data API is off: nothing came, and what to do stands there.
+        rls = RlsReport { policy_counts: PolicyCounts { total: 1, ..PolicyCounts::default() }, ..RlsReport::default() };
+        rls.lost.tables = 1;
+        let said = "1 table that visitors reached at the source is closed here. The project's Data API is off, so 1 policy \
+                    and row level security did not come: switch it on, then import again";
+        assert_eq!(rls.check(), ("warning", said.to_owned()));
+        assert_eq!(RlsReport::default().check().0, "passed", "a source without visitors");
+        // A report of an import that knew nothing of all this.
+        let old: RlsReport = serde_json::from_value(json!({ "tables": ["public.a"], "policies": [] })).unwrap();
+        assert!(!old.carried && old.check().0 == "warning");
+    }
+
     #[test]
     fn whatever_comes_with_less_is_told() {
         let clean = AuthReport::default();
