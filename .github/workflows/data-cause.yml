@@ -1,0 +1,42 @@
+name: data-cause
+
+# What one statement costs Postgres in the forms it could have (data/bench/statements.sh).
+on:
+  workflow_dispatch:
+  push:
+    branches: ["bench/cause*"]
+
+permissions:
+  contents: read
+
+jobs:
+  statements:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The database
+        run: |
+          psql -q -v ON_ERROR_STOP=1 -v doomed=1 -h 127.0.0.1 -U postgres -f data/bench/setup.sql
+          psql -q -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'" -c "ALTER SYSTEM SET pg_stat_statements.track_planning = on"
+          docker restart "${{ job.services.postgres.id }}"
+          for i in $(seq 1 60); do pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
+          psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -c "CREATE EXTENSION pg_stat_statements" -c "VACUUM ANALYZE"
+      - name: Measure
+        run: |
+          set -euo pipefail
+          nproc; grep -m1 'model name' /proc/cpuinfo
+          PG_CONTAINER="${{ job.services.postgres.id }}" bash data/bench/statements.sh 2>&1 | tee statements.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: statements
+          path: statements.txt
