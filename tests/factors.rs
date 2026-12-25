@@ -45,7 +45,7 @@ impl Device {
 }
 
 fn ask(owner: Owner, session: Option<Uuid>) -> Ask {
-    Ask { owner, session, preview: None, address: "192.0.2.1".parse().unwrap(), challenge: None }
+    Ask { owner, session, preview: None, address: "192.0.2.1".parse().unwrap(), answers: None }
 }
 
 async fn conn(stack: &Stack) -> Conn {
@@ -520,7 +520,7 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
     let shown = "SELECT count(*) FROM auth.consents WHERE factors -> 0 ->> 'last_challenged_at' IS NOT NULL";
     assert_eq!(stack.scalar(shown).await, 1);
     let found = async |conn: &mut Conn, ask: Ask, factor: Uuid| -> Option<(bool, bool)> {
-        let ask = Ask { challenge: Some((challenge, factor)), ..ask };
+        let ask = Ask { answers: Some(Answers::Challenge(challenge, factor)), ..ask };
         let look = factors::look(conn, &ask).await.unwrap().unwrap();
         conn.rollback().await.unwrap();
         look.challenge.map(|c| (c.expired, c.over()))
@@ -529,8 +529,8 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
     assert_eq!(found(&mut conn, second, phone.id).await, None, "another session");
     assert_eq!(found(&mut conn, first, tablet.id).await, None, "another factor");
     assert_eq!(found(&mut conn, preview, phone.id).await, None, "at a preview");
-    let answer = Ask { challenge: Some((challenge, phone.id)), ..first };
-    let elsewhere = Ask { challenge: Some((challenge, phone.id)), ..second };
+    let answers = Some(Answers::Challenge(challenge, phone.id));
+    let (answer, elsewhere) = (Ask { answers, ..first }, Ask { answers, ..second });
     factors::look(&mut conn, &elsewhere).await.unwrap().unwrap();
     factors::wrong(&mut conn, &elsewhere, Kind::Totp).await.unwrap();
     for n in 1..=5 {

@@ -436,8 +436,8 @@ pub(crate) fn passed_here(t: &str) -> String {
     )
 }
 
-/// SQL: whoever has passed `factor` (SQL of a uuid, null: none) gets past the second step that is set in one place, with
-/// its factors `gf` there as `own` (SQL): there is none, or this is one of them (docs/auth-parity.md rule 9).
+/// SQL: whoever has passed `factor` (SQL of a uuid, null: none) gets past the second step that is set in one place, whose
+/// factors `gf` are `own` (SQL): there is none, or this is one of them (docs/auth-parity.md rule 9).
 fn gate(own: &str, factor: &str) -> String {
     format!(
         "(SELECT coalesce(bool_or(gf.id IS NOT DISTINCT FROM {factor}), true) \

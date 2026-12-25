@@ -672,7 +672,8 @@ async fn a_project_api_takes_the_account_password_first() {
         .unwrap();
     admin.close().await.ok();
     let mut conn = oxarium_backend::enduser::connect(state, site.stack.owner.workspace_id).await.unwrap();
-    store::rehash(&mut conn, person, &rehash).await.unwrap();
+    let (sql, params) = rehash.statement(person, None);
+    conn.execute(&sql, params).await.unwrap();
     drop(conn);
     assert_eq!(person_hash().await, "changed meanwhile");
     site.stack.teardown().await;
@@ -4685,7 +4686,8 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
     for way in ["updateUser", "the key", "the pages", "the first proof"] {
         let signed = site.sign_in(&site.a, "").await;
         let access = signed.body["access_token"].as_str().unwrap();
-        let person = claims_of(access)["sub"].as_str().unwrap().to_owned();
+        let claims = claims_of(access);
+        let (person, session) = (claims["sub"].as_str().unwrap(), claims["sid"].as_str().unwrap().parse().unwrap());
         let mut code = String::new();
         if way == "the first proof" {
             sqlx::raw_sql("UPDATE auth.users SET email_verified = false").execute(&mut admin).await.unwrap();
@@ -4707,7 +4709,7 @@ async fn a_new_password_ends_the_sign_ins_that_have_begun() {
                 }
                 "the pages" => {
                     let mut conn = connect(state, site.stack.owner.workspace_id).await.unwrap();
-                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, None).await;
+                    let set = store::set_password(&mut conn, person.parse().unwrap(), &hash, EMAIL, session).await;
                     assert!(set.unwrap().is_some_and(|ended| !ended.is_empty()));
                     return;
                 }

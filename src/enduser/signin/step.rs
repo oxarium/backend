@@ -1,5 +1,5 @@
-//! The second step on the pages (auth.md "Pages"): asked for after the first proof of a person who has one, before there
-//! is a cookie, and before a code for a project in which their account has one of its own.
+//! The second step on the pages (auth.md "Pages"): asked for after the first proof of a person who has one, before
+//! there is a cookie, and before a code for a project in which their account has one of its own.
 //!
 //! Every way in ends in [`sign_in`]. What it writes signs nobody in whose second step has not been passed
 //! ([`store::enter`]), so no way can forget to ask.
@@ -18,9 +18,7 @@ use super::provider::connect_login;
 use super::{Context, Post, context, post};
 use crate::enduser::authorize::{self, continue_flow};
 use crate::enduser::clients::Client;
-use crate::enduser::factors::{
-    self, Answers, Ask, Check, Kind, Look, Outcome, Owner, Proof, Verdict, Writes, Written,
-};
+use crate::enduser::factors::{self, Answers, Ask, Check, Kind, Look, Outcome, Owner, Proof, Verdict, Writes, Written};
 use crate::enduser::flow::{self, Flow, token_hash};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::Person;
@@ -50,7 +48,10 @@ pub(super) struct Proven<'a> {
 pub(super) enum Then<'a> {
     Nothing,
     /// The hash of a new password; `reset`: in place of a forgotten one.
-    Password { hash: &'a str, reset: bool },
+    Password {
+        hash: &'a str,
+        reset: bool,
+    },
     /// A provider's login that signs them in from now on.
     Login(&'a Person),
 }
@@ -271,7 +272,7 @@ pub async fn page(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQ
     };
     let ticket = q.get("ticket").map(String::as_str).unwrap_or("");
     let page = match Step::of(&state, &ctx, (&c, pre.as_str()), ticket, false).await {
-        Ok((step, conn)) => step.show(conn, q.contains_key("recovery"), None).await,
+        Ok((step, conn)) => step.show(conn, &Typed::of(&q), None).await,
         Err(page) => page,
     };
     web::with_cookies(page, &[cookie])
@@ -320,7 +321,7 @@ enum Refusal {
     Used(Kind),
     /// None is looked at for so many seconds.
     Locked(i64),
-    /// A ban, or there is nothing to answer any more ([`Step::closed`]).
+    /// There is nothing to answer any more ([`Step::open`]).
     Closed,
     Failed(AppError),
 }
@@ -331,7 +332,7 @@ impl From<AppError> for Refusal {
     }
 }
 
-/// What the form brings.
+/// What the form brings, or the address of the page.
 struct Typed {
     code: String,
     recovery: bool,
@@ -419,46 +420,53 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// The page to which there is no answer: a ban came, or the ticket was used, is too old or had five wrong codes.
-    fn closed(&self, look: &Look) -> Option<Response> {
+    /// A code is still asked for: no ban came, and the ticket was not used, is not too old and had less than five wrong
+    /// ones, for a second step that is still there. Without one they sign in again.
+    fn open(&self, look: &Look) -> bool {
+        let lasts = match &self.whose {
+            Whose::Person(_) => {
+                look.guarded() && look.challenge.as_ref().is_some_and(|ticket| !ticket.expired && !ticket.over())
+            }
+            Whose::Account { .. } => look.session.is_some(),
+        };
+        lasts && !look.banned
+    }
+
+    /// The page that says why it is not.
+    fn shut(&self, look: &Look) -> Response {
         let (ctx, c) = (self.ctx, self.c);
         match &self.whose {
+            Whose::Account { flow, client, .. } if look.banned => authorize::banned(ctx, client, c.lang, flow),
             Whose::Person(_) if look.banned => {
-                Some(message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn))
+                message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn)
             }
-            Whose::Account { flow, client, .. } if look.banned => Some(authorize::banned(ctx, client, c.lang, flow)),
-            Whose::Person(_) => {
-                let lasts = look.challenge.as_ref().is_some_and(|ticket| !ticket.expired && !ticket.over());
-                let why = if look.wait() > 0 { T::TooMany } else { T::Expired };
-                (!lasts).then(|| start_over(ctx, c, why))
-            }
-            Whose::Account { .. } => look.session.is_none().then(|| start_over(ctx, c, T::Expired)),
+            _ => start_over(ctx, c, if look.wait() > 0 { T::TooMany } else { T::Expired }),
         }
     }
 
-    /// The page as things are now, with what was wrong.
-    async fn show(self, mut conn: Conn, recovery: bool, wrong: Option<(T, StatusCode)>) -> Response {
+    /// The page as things are now, with what was `wrong` in what they `typed`.
+    async fn show(self, mut conn: Conn, typed: &Typed, wrong: Option<(T, StatusCode)>) -> Response {
         let (ctx, c) = (self.ctx, self.c);
         let look = match factors::read(&mut conn, &self.ask).await {
             Ok(Some(look)) => look,
             Ok(None) => return start_over(ctx, c, T::Expired),
             Err(err) => return failure_page(ctx, c.lang, err.into()),
         };
-        if let Some(page) = self.closed(&look) {
-            return page;
+        if !self.open(&look) {
+            return self.shut(&look);
         }
         match &self.whose {
             // Nothing is asked for any more.
             Whose::Account { flow, client, session } if !look.guarded() => {
                 authorize::finish(ctx, &mut conn, flow, client, session, &[], self.posted).await
             }
-            _ => self.render(&look, recovery, wrong),
+            _ => self.render(&look, typed, wrong),
         }
     }
 
-    fn render(&self, look: &Look, recovery: bool, wrong: Option<(T, StatusCode)>) -> Response {
+    fn render(&self, look: &Look, typed: &Typed, wrong: Option<(T, StatusCode)>) -> Response {
         let (ctx, c) = (self.ctx, self.c);
-        let recovery = recovery && look.codes_left() > 0;
+        let recovery = typed.recovery && look.codes_left() > 0;
         let ticket = if let Whose::Person(ticket) = self.whose { ticket } else { "" };
         let mut page = Page::new(c.lang);
         let title = page.t(T::StepTitle);
@@ -482,19 +490,20 @@ impl<'a> Step<'a> {
         }
         page.form("/signin/step", &ctx.macs.csrf(self.pre), &hidden);
         if recovery {
-            let typed = "autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" maxlength=\"40\"";
-            page.input(page.t(T::RecoveryCode), "code", "text", "", typed);
+            let field = "autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" maxlength=\"40\"";
+            page.input(page.t(T::RecoveryCode), "code", "text", "", field);
         } else {
             if devices.len() > 1 {
-                page.select(page.t(T::StepDevice), "factor", &devices);
+                let chosen = typed.factor.map(|id| id.to_string()).unwrap_or_default();
+                page.select(page.t(T::StepDevice), "factor", &devices, &chosen);
             }
-            let typed = "inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"10\"";
-            page.input(page.t(T::Code), "code", "text", "", typed);
+            let field = "inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"10\"";
+            page.input(page.t(T::Code), "code", "text", "", field);
         }
         page.button(page.t(T::Verify), None, false);
         page.end_form();
         if look.codes_left() > 0 {
-            let (text, more) = if recovery { (T::StepUseDevice, "") } else { (T::StepUseCodes, "&recovery=1") };
+            let (text, more) = if recovery { (T::StepUseDevice, "") } else { (T::StepUseRecovery, "&recovery=1") };
             page.link(&format!("{}{more}", href(c, ticket)), page.t(text));
         }
         page.p(page.t(T::StepLost));
@@ -520,7 +529,7 @@ impl<'a> Step<'a> {
     ) -> Result<(D, Written), Refusal> {
         let (tenant, lang) = (&self.ctx.tenant, self.c.lang);
         let decide = |look: &Look| {
-            if self.closed(look).is_some() {
+            if !self.open(look) {
                 return Err(Refusal::Closed);
             }
             let proof = match typed.check(self.state, tenant.workspace_id, look) {
@@ -588,13 +597,13 @@ impl<'a> Step<'a> {
                     Ok(store::grant(writes, &authorize::new_grant(flow, client, session, &hash, Some(proof))))
                 });
                 match entered.await {
-                    Ok((made, written)) => {
-                        let passed = written.wrote(made);
-                        if passed {
-                            drop(conn);
-                            written.ended.tell(state, ctx.tenant.workspace_id).await;
-                            return authorize::to_client(ctx, flow, client, &token, &[], true);
-                        }
+                    Ok((made, written)) if written.wrote(made) => {
+                        drop(conn);
+                        written.ended.tell(state, ctx.tenant.workspace_id).await;
+                        return authorize::to_client(ctx, flow, client, &token, &[], true);
+                    }
+                    // The sign-in has ended meanwhile.
+                    Ok((_, written)) => {
                         written.ended.tell_later(state, ctx.tenant.workspace_id);
                         Refusal::Closed
                     }
@@ -602,19 +611,16 @@ impl<'a> Step<'a> {
                 }
             }
         };
-        let wrong = match &refusal {
-            Refusal::Failed(_) | Refusal::Nothing | Refusal::Closed => None,
-            Refusal::Wrong(Kind::RecoveryCode) | Refusal::Used(Kind::RecoveryCode) => {
-                Some((T::StepWrongRecovery, StatusCode::UNAUTHORIZED))
+        let (wrong, wait) = match refusal {
+            Refusal::Failed(err) => return failure_page(ctx, c.lang, err),
+            Refusal::Nothing | Refusal::Closed => (None, None),
+            Refusal::Wrong(kind) | Refusal::Used(kind) => {
+                let text = if kind == Kind::RecoveryCode { T::StepWrongRecovery } else { T::StepWrong };
+                (Some((text, StatusCode::UNAUTHORIZED)), None)
             }
-            Refusal::Wrong(_) | Refusal::Used(_) => Some((T::StepWrong, StatusCode::UNAUTHORIZED)),
-            Refusal::Locked(_) => Some((T::TooMany, StatusCode::TOO_MANY_REQUESTS)),
+            Refusal::Locked(wait) => (Some((T::StepLocked, StatusCode::TOO_MANY_REQUESTS)), Some(wait)),
         };
-        let wait = if let Refusal::Locked(wait) = refusal { Some(wait) } else { None };
-        if let Refusal::Failed(err) = refusal {
-            return failure_page(ctx, c.lang, err);
-        }
-        let mut page = self.show(conn, typed.recovery, wrong).await;
+        let mut page = self.show(conn, typed, wrong).await;
         if let Some(wait) = wait {
             page.headers_mut().insert(RETRY_AFTER, HeaderValue::from(wait));
         }

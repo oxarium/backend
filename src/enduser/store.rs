@@ -143,7 +143,7 @@ pub struct Rehash {
 impl Rehash {
     /// The update; with `opened`, only while session `$2` exists. `$1` user,
     /// `$3` new hash, `$4` old hash, `$5` project.
-    pub(crate) fn statement(&self, user_id: Uuid, session: Option<Uuid>) -> (String, Vec<Option<String>>) {
+    pub fn statement(&self, user_id: Uuid, session: Option<Uuid>) -> (String, Vec<Option<String>>) {
         // Every parameter is used, so that each has a type.
         let opened = if session.is_some() { OPENED } else { "$2::uuid IS NULL" };
         let sql = match self.project {
@@ -247,12 +247,7 @@ pub async fn password_check(
 /// address. `told` is the key of a mail that this failure sends at most once
 /// a day: `true` when it does now. Without one the same statements run, so
 /// the time it takes tells nothing.
-pub async fn password_failed(
-    conn: &mut Conn,
-    user_key: &str,
-    address_key: &str,
-    told: Option<&str>,
-) -> DbResult<bool> {
+pub async fn password_failed(conn: &mut Conn, user_key: &str, address_key: &str, told: Option<&str>) -> DbResult<bool> {
     let mut writes = Writes::default();
     writes.add(
         "INSERT INTO auth_private.attempts (kind, key) VALUES ('password_user', decode($1, 'hex')), \
