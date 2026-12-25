@@ -2,7 +2,9 @@
 //! client, `client_id` = `Project.ref`. Redirect URIs are exact matches of
 //! what the project registered, plus `…/auth/callback` on every default
 //! hostname and active custom domain of the project's services; the root of
-//! the same hostnames is a logout URI. No wildcards.
+//! the same hostnames is a logout URI. No wildcards. The hostname decides
+//! which environment a redirect URI belongs to, also when it is registered
+//! by hand: whoever answers there gets the codes.
 
 use std::sync::Arc;
 
@@ -38,6 +40,8 @@ pub struct AutoUri {
 
 #[derive(Clone, Debug, Default)]
 pub struct Automatic {
+    /// The project's hostnames, each with the environment that answers there.
+    pub hosts: Vec<(String, Place)>,
     pub redirect: Vec<AutoUri>,
     pub logout: Vec<AutoUri>,
 }
@@ -88,6 +92,7 @@ pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult
     let mut out = Automatic::default();
     let mut add = |host: &str, place: Place, mounts: &[String]| {
         let base = state.config.edge_url(host);
+        out.hosts.push((host.to_owned(), place.clone()));
         out.redirect.push(AutoUri { uri: format!("{base}{CALLBACK_PATH}"), place: place.clone() });
         for path in mounts {
             out.redirect.push(AutoUri { uri: format!("{base}{path}{CALLBACK_PATH}"), place: place.clone() });
@@ -132,22 +137,37 @@ impl Client {
         &self.row.project_ref
     }
 
-    /// Whether a URI of the client's is `uri`. An app that has not started again since the
-    /// server's names changed, or that has its address in its code, still says a former one.
+    /// What a URI on a former name of this server is now. An app that has not started again since
+    /// the names changed, or that has its address in its code, still says a former one.
+    fn now(&self, uri: &str) -> Option<String> {
+        self.renamed.iter().find_map(|(was, now)| was.url_among(now, uri))
+    }
+
+    /// Whether a URI of the client's is `uri`.
     fn is(&self, uri: &str) -> impl Fn(&str) -> bool {
-        let now = self.renamed.iter().find_map(|(was, now)| was.url_among(now, uri));
+        let now = self.now(uri);
         move |ours| ours == uri || now.as_deref() == Some(ours)
     }
 
-    /// The preview whose hostname a redirect URI is on; `Some(None)` for
-    /// production's, which are the ones registered by hand too. `None` when it
-    /// is not one of the client's.
+    /// The environment that answers at the hostname of a URI, whatever its
+    /// port and path; `None` when it is not one of the project's.
+    fn place_at(&self, uri: &str) -> Option<&Place> {
+        let url = url::Url::parse(self.now(uri).as_deref().unwrap_or(uri)).ok()?;
+        let host = url.host_str()?.trim_end_matches('.');
+        self.automatic.hosts.iter().find(|(ours, _)| ours == host).map(|(_, place)| place)
+    }
+
+    /// The preview whose hostname a redirect URI is on, one registered by
+    /// hand too; `Some(None)` for any other of the client's, which is
+    /// production's. `None` when it is not one of the client's.
     pub fn redirect_preview(&self, uri: &str) -> Option<Option<&Place>> {
         let is = self.is(uri);
-        if let Some(auto) = self.automatic.redirect.iter().find(|a| is(&a.uri)) {
-            return Some((auto.place.kind == EnvironmentKind::Preview).then_some(&auto.place));
-        }
-        self.row.redirect_uris.iter().any(|r| is(r)).then_some(None)
+        let place = match self.automatic.redirect.iter().find(|a| is(&a.uri)) {
+            Some(auto) => Some(&auto.place),
+            None if self.row.redirect_uris.iter().any(|r| is(r)) => self.place_at(uri),
+            None => return None,
+        };
+        Some(place.filter(|place| place.kind == EnvironmentKind::Preview))
     }
 
     /// The environment kind a redirect URI belongs to, when it is one of the
@@ -160,22 +180,13 @@ impl Client {
     }
 
     /// Whether a redirect URI belongs to the environment an API host's path
-    /// named: production takes its own hostnames and the URIs registered by
-    /// hand, a preview only its own hostnames. `http` on loopback, registered
-    /// by hand, is a developer's machine and works everywhere.
+    /// named: a preview takes the URIs on its own hostnames, production every
+    /// other. `http` on loopback, registered by hand, is a developer's machine
+    /// and works everywhere.
     pub fn redirect_in(&self, uri: &str, preview: Option<Uuid>) -> bool {
-        let is = self.is(uri);
-        let by_hand = self.row.redirect_uris.iter().any(|r| is(r));
-        match preview {
-            None => {
-                by_hand
-                    || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.place.kind == EnvironmentKind::Production)
-            }
-            Some(environment) => {
-                (by_hand && is_loopback(uri))
-                    || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.place.environment_id == environment)
-            }
-        }
+        self.redirect_preview(uri).is_some_and(|place| {
+            place.map(|place| place.environment_id) == preview || (preview.is_some() && is_loopback(uri))
+        })
     }
 
     pub fn logout_allowed(&self, uri: &str) -> bool {

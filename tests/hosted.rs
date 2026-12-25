@@ -140,6 +140,11 @@ impl App {
         format!("/oauth/authorize?{}", form(&asked))
     }
 
+    /// The same start with the workspace's issuer.
+    fn old_start(&self) -> String {
+        self.start(&[]).replacen("/oauth/authorize", "/authorize", 1)
+    }
+
     /// The app's server at its token endpoint.
     async fn token(&self, site: &Site, peer: &str, asked: &[(&str, &str)]) -> Answer {
         let key = Some((self.client.as_str(), self.secret.as_str()));
@@ -316,6 +321,16 @@ impl<'a> Browser<'a> {
         let back = self.sign_in(app).await;
         let code = back.get("code").unwrap_or_else(|| panic!("no code: {back:?}"));
         let r = app.token(self.site, &self.peer, &app.redeeming(code)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    }
+
+    /// The same with the workspace's issuer, on the sign-in host alone.
+    async fn old_tokens(&mut self, app: &App) -> Value {
+        let back = self.through(app, &app.old_start()).await;
+        let key = Some((app.client.as_str(), app.secret.as_str()));
+        let address = format!("https://{HOST}/token");
+        let r = post(self.site, &self.peer, &address, key, &[], &app.redeeming(&back["code"])).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         r.body
     }
@@ -628,6 +643,64 @@ async fn a_secret_key_from_a_browser_opens_nothing() {
     hosted.site.stack.teardown().await;
 }
 
+/// The hostname decides which environment an address belongs to, whatever the path: a sign-in library's own callback
+/// on a preview's hostname, registered by hand, gets that preview's codes. Production's codes and mails do not go
+/// there.
+#[tokio::test]
+async fn an_address_registered_by_hand_belongs_to_its_hostname() {
+    let hosted = hosted().await;
+    let (site, peer) = (&hosted.site, "198.51.100.77:40000");
+    let on = |host: &str| format!("https://{host}/api/auth/callback/oxarium");
+    let (previews, productions) =
+        (format!("web-pr-7-{}.{APPS_DOMAIN}", site.a), format!("web-{}.{APPS_DOMAIN}", site.a));
+    let with_port = on(&format!("{previews}:443"));
+    // The preview's comes first: production's mails without `redirect_to` go to the first address of its own.
+    let body = json!({ "redirect_uris": [on(&previews), with_port, on(&productions), CALLBACK] });
+    let path = format!("/v1/projects/{}/auth", site.a_id);
+    site.stack.app.patch(&path, &site.stack.owner.auth, body).await.assert(StatusCode::OK, "");
+    let pr_7 = App { redirect: on(&previews), ..hosted.pr_7 };
+    let shop = App { redirect: on(&productions), ..hosted.shop };
+
+    let mut browser = Browser::new(site, peer);
+    for (app, other) in [(&pr_7, &shop), (&shop, &pr_7)] {
+        let back = browser.sign_in(app).await;
+        assert_eq!(back["iss"], app.issuer);
+        let asked = app.redeeming(&back["code"]);
+        let r = other.token(site, peer, &asked).await;
+        assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "at {}", other.issuer);
+        let r = app.token(site, peer, &asked).await;
+        assert_eq!(r.status, StatusCode::OK, "{}: {}", app.issuer, r.text);
+        assert_eq!(claims_of(text(&r.body, "access_token"))["env"], app.env);
+    }
+    let r = browser.open(&pr_7.start(&[("redirect_uri", &with_port), ("prompt", "none")])).await;
+    assert_eq!(carried(&onward(&r).unwrap())["iss"], pr_7.issuer, "the same hostname");
+    assert_eq!(claims_of(text(&browser.old_tokens(&pr_7).await, "access_token"))["env"], "preview", "the old way");
+
+    let asks_for_mail = |app: &App, email: &str, to: Option<&str>| {
+        let to = to.map(|to| form(&[("redirect_to", to)])).unwrap_or_default();
+        let (host, path) = split(&app.at(&format!("/otp?{to}")));
+        let body = json!({ "email": email }).to_string();
+        async move {
+            let headers = [("apikey", site.a.as_str())];
+            site.call_from(peer, &host, Method::POST, &path, &headers, Some(body)).await
+        }
+    };
+    for (app, other) in [(&pr_7, &shop), (&shop, &pr_7)] {
+        let r = asks_for_mail(app, EMAIL, Some(&other.redirect)).await;
+        assert_eq!((r.status.as_u16(), text(&r.body, "code")), (400, "validation_failed"), "{}", app.issuer);
+    }
+    for (app, email, to) in [(&pr_7, EMAIL, Some(pr_7.redirect.as_str())), (&shop, "eka@example.test", None)] {
+        let r = asks_for_mail(app, email, to).await;
+        assert_eq!(r.status, StatusCode::OK, "{}: {}", app.issuer, r.text);
+        let token = field(&get(site, peer, &site.mail(email).1, &[]).await, "token");
+        let (press, from_the_page) = (app.at("/verify/link"), [("sec-fetch-site", "same-origin")]);
+        let r = post(site, peer, &press, None, &from_the_page, &[("token", &token)]).await;
+        let to = onward(&r).unwrap_or_else(|| panic!("{} {}", r.status, r.text));
+        assert!(to.starts_with(&app.redirect), "{to}");
+    }
+    hosted.site.stack.teardown().await;
+}
+
 /// An app that moves from the workspace's issuer to its own signs nobody out: production's refresh tokens go on there,
 /// with the new issuer. A preview's do not, and still work where they came from.
 #[tokio::test]
@@ -637,8 +710,7 @@ async fn nobody_signs_in_again_when_an_app_moves() {
     let before = format!("https://{HOST}");
     for (app, goes_on) in [(&hosted.shop, true), (&hosted.pr_7, false)] {
         let key = Some((app.client.as_str(), app.secret.as_str()));
-        let old_way = app.start(&[]).replacen("/oauth/authorize", "/authorize", 1);
-        let back = Browser::new(site, peer).through(app, &old_way).await;
+        let back = Browser::new(site, peer).through(app, &app.old_start()).await;
         assert_eq!(back["iss"], before);
         let r = post(site, peer, &format!("{before}/token"), key, &[], &app.redeeming(&back["code"])).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
