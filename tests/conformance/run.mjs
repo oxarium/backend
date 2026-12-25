@@ -223,7 +223,8 @@ async function record() {
 	/** The levels and methods in the name of a key: they are compared, not only their types. */
 	async function level(s) {
 		const { data, error } = await s.auth.mfa.getAuthenticatorAssuranceLevel();
-		const methods = (data?.currentAuthenticationMethods ?? []).map((m) => m.method).join(' ');
+		// By name: GoTrue sorts them by whole seconds, so two of one second stand either way round.
+		const methods = (data?.currentAuthenticationMethods ?? []).map((m) => m.method).sort().join(' ');
 		return { note: { [`${data?.currentLevel} of ${data?.nextLevel}: ${methods}`]: true }, error };
 	}
 

@@ -390,7 +390,7 @@ async fn an_account_shows_the_factors_it_has() {
     assert_eq!(list[0]["status"], "verified");
     assert_eq!(list[0]["friendly_name"], "phone");
     assert_eq!(list[0]["factor_type"], "totp");
-    assert!(list[0]["last_challenged_at"].is_null() && list[0]["phone"].is_null(), "{list}");
+    assert!(list[0]["last_challenged_at"].is_null() && list[0]["phone"] == "", "{list}");
     assert_eq!(list[2]["status"], "unverified");
     assert!(list[2].get("friendly_name").is_none(), "left out when there is none: {list}");
     let time = list[0]["created_at"].as_str().unwrap();

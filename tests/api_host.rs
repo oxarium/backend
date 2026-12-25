@@ -27,7 +27,8 @@ use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
 use two_projects::{
-    Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, github_site, issuer, site, site_with,
+    Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, captured_logs, claims_of, code_of, github_site, issuer, site,
+    site_with,
 };
 use uuid::Uuid;
 
