@@ -146,13 +146,17 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
             let top =
                 |list: &[crate::parse::Scoped<u64>]| list.iter().rev().find(|s| s.path.is_empty()).map(|s| s.value);
             let cut = w.cut(top(&call.query.limit), top(&call.query.offset))?;
-            let values = "COALESCE(pg_catalog.to_json(s.v), 'null'::pg_catalog.json) AS j FROM";
+            // `s.*` is the value, or the whole row where the type is a domain over one: `s` alone could be a
+            // column of that row.
             let sql = match call.count {
-                Count::None => format!("SELECT NULL::pg_catalog.int8 AS total, {values} {call_sql} s(v){cut}"),
+                Count::None => format!(
+                    "SELECT NULL::pg_catalog.int8 AS total, \
+                     COALESCE(pg_catalog.to_json(s.*), 'null'::pg_catalog.json) AS j FROM {call_sql} s{cut}"
+                ),
                 Count::Exact => format!(
-                    "WITH s AS MATERIALIZED (SELECT f.v FROM {call_sql} f(v)) \
+                    "WITH s AS MATERIALIZED (SELECT pg_catalog.to_json(f.*) AS j FROM {call_sql} f) \
                      SELECT c.total, q.j FROM (SELECT pg_catalog.count(*) AS total FROM s) c \
-                     LEFT JOIN LATERAL (SELECT {values} s{cut}) q ON true"
+                     LEFT JOIN LATERAL (SELECT COALESCE(s.j, 'null'::pg_catalog.json) AS j FROM s{cut}) q ON true"
                 ),
             };
             (sql, Shape::Many)

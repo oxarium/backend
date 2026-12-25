@@ -257,7 +257,15 @@ async fn a_counted_call_runs_its_function_once() {
 #[tokio::test]
 async fn a_set_of_values_is_a_page_as_rows_are() {
     let schema = "row_values";
-    let Some((_admin, service)) = project(schema, &tables(schema), 1).await else { return };
+    // A domain over a row has no columns that the catalogue names: each of the set is one value, the whole row.
+    let sql = format!(
+        "CREATE TYPE pair AS (s int, f text); CREATE DOMAIN checked AS pair CHECK ((VALUE).s > 0); \
+         CREATE FUNCTION pairs(n int) RETURNS SETOF checked LANGUAGE sql IMMUTABLE AS \
+           $$SELECT (g, 'x')::{schema}.checked FROM generate_series(1, n) g$$; \
+         CREATE FUNCTION words() RETURNS SETOF text LANGUAGE sql IMMUTABLE AS $$VALUES ('a'), (NULL)$$; {}",
+        tables(schema)
+    );
+    let Some((_admin, service)) = project(schema, &sql, 1).await else { return };
     for (method, path, prefer, body, status, range, said) in [
         ("GET", "numbers?n=3", "", "", 200, "0-2/*", json!([1, 2, 3])),
         ("GET", "numbers?n=5&limit=2", "", "", 200, "0-1/*", json!([1, 2])),
@@ -265,6 +273,10 @@ async fn a_set_of_values_is_a_page_as_rows_are() {
         ("POST", "numbers?offset=3", "", r#"{"n":5}"#, 200, "3-4/*", json!([4, 5])),
         ("POST", "numbers", "count=exact", r#"{"n":2}"#, 200, "0-1/2", json!([1, 2])),
         ("GET", "numbers?n=0", "count=exact", "", 200, "*/0", json!([])),
+        ("GET", "pairs?n=2", "", "", 200, "0-1/*", json!([{"s":1,"f":"x"},{"s":2,"f":"x"}])),
+        ("GET", "pairs?n=2&offset=1", "count=exact", "", 206, "1-1/2", json!([{"s":2,"f":"x"}])),
+        ("GET", "words", "", "", 200, "0-1/*", json!(["a", null])),
+        ("GET", "words", "count=exact", "", 200, "0-1/2", json!(["a", null])),
         // No more than the project's `max_rows`.
         ("GET", "numbers?n=1500", "count=exact", "", 206, "0-999/1500", json!((1..=1000).collect::<Vec<i32>>())),
     ] {
