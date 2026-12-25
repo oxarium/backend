@@ -948,6 +948,34 @@ pub async fn sessions_revoked(db: impl PgExecutor<'_>, database_id: Uuid) -> Res
     Ok(())
 }
 
+/// A restored Workspace DB holds again what was deleted after its moment. The accounts of a deleted
+/// project end once more ([`crate::enduser::project_end`]), and a deleted attribute is found by its
+/// id again, to be used or deleted. Both are in the audit log, of which nothing is ever removed.
+pub async fn deleted_came_back(conn: &mut PgConnection, workspace_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO auth_project_ends (project_id, workspace_id) \
+         SELECT DISTINCT e.project_id, e.workspace_id FROM audit_events e \
+          WHERE e.workspace_id = $1 AND e.action = 'project.deleted' AND e.project_id IS NOT NULL \
+            AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = e.project_id) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(workspace_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO end_user_attributes (id, workspace_id, project_id) \
+         SELECT DISTINCT e.resource_id::uuid, e.workspace_id, p.id FROM audit_events e \
+           LEFT JOIN projects p ON p.id = (e.metadata->>'project_id')::uuid \
+          WHERE e.workspace_id = $1 AND e.action = 'attribute.deleted' AND e.resource_id IS NOT NULL \
+            AND (p.id IS NOT NULL OR e.metadata->>'project_id' IS NULL) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(workspace_id)
+    .execute(&mut *conn)
+    .await
+    .map(|_| ())
+}
+
 /// Project roles of the workspace's Workspace DB: (role, project id, the
 /// project's production environment).
 pub async fn project_roles(

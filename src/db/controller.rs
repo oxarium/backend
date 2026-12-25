@@ -902,6 +902,7 @@ async fn restore_step(
 async fn came_back(conn: &mut PgConnection, state: &AppState, row: &DatabaseRow) -> AppResult<()> {
     repo::databases::forget_system_migrations(&mut *conn, row.id).await?;
     if let Some(workspace) = row.workspace_id.filter(|_| row.kind == crate::domain::DatabaseKind::Workspace) {
+        repo::enduser::deleted_came_back(&mut *conn, workspace).await?;
         // Sign-in and billing look for their schema again, and wait for it. Nobody finds the
         // database anew before it is ready; other replicas forget it within 30 s.
         state.enduser.forget_workspace(workspace);
