@@ -4250,7 +4250,8 @@ async fn the_console_lists_a_projects_accounts_and_shows_one() {
     let account = |project: Uuid, id: &str| format!("/v1/projects/{project}/users/{id}");
     let r = app.get(&account(site.a_id, &person.to_string()), &owner.auth).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["person"], json!({ "id": person.to_string(), "accounts": 2 }), "{}", r.text);
+    let whose = json!({ "id": person.to_string(), "accounts": 2, "second_step": false });
+    assert_eq!(r.body["person"], whose, "{}", r.text);
     assert_eq!(r.body["sessions"].as_array().map(Vec::len), Some(1), "{}", r.text);
     assert!(r.body["sessions"][0].get("user_agent").is_none(), "{}", r.text);
     assert!(r.body["sessions"][0].get("browser").is_some(), "{}", r.text);
