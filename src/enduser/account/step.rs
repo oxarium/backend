@@ -496,7 +496,7 @@ pub async fn codes(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Resp
 pub(super) struct Guarded {
     pub project_id: Uuid,
     devices: Vec<Device>,
-    /// Its project's; none when that is deleted, and then nobody asks for its code.
+    /// Its project's; none when that is gone for good, and then no form has a field for its code.
     #[serde(skip)]
     pub name: Option<String>,
 }
@@ -614,7 +614,12 @@ pub(super) async fn passed(
     for (ask, look) in &looks {
         let Owner::Account { project, .. } = ask.owner else { continue };
         let name = match accounts.iter().find(|account| account.project_id == project) {
-            Some(Guarded { name: None, .. }) => continue,
+            Some(Guarded { name: None, .. }) => {
+                if !needed {
+                    passed.without.push(project);
+                }
+                continue;
+            }
             Some(Guarded { name: Some(name), .. }) => name.as_str(),
             // It has its second step since the form was asked for.
             None => {

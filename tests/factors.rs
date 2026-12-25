@@ -2648,21 +2648,34 @@ async fn the_account_page_is_no_way_around_the_step_of_an_account() {
                      FROM (SELECT count(*) AS n FROM auth_private.attempts WHERE kind = 'mfa_user' GROUP BY key) a";
     assert_eq!(site.stack.text(counted.to_owned()).await, "1 2", "Shop's one, Blog's two");
 
-    // The file has what a code was given for, and names the others.
+    // The file has what a code was given for, and names the others. Nobody can give one for a project that is gone.
+    let gone = Uuid::now_v7();
+    site.sql(&format!("INSERT INTO auth.consents (user_id, project_id, scopes) VALUES ('{person}', '{gone}', '{{}}')"))
+        .await;
+    site.sql(&format!(
+        "INSERT INTO auth_private.factors (id, user_id, project_id, kind, verified_at) \
+         VALUES ('{gone}', '{person}', '{gone}', 'recovery_code', now())"
+    ))
+    .await;
     let shown = |file: &Value, list: &str| {
         let projects = file[list].as_array().unwrap().iter().map(|item| item["project_id"].as_str().unwrap());
-        sorted(projects.map(|id| if id == site.a_id.to_string() { "Shop" } else { "Blog" })).join(" ")
+        let named = |id: &str| match Uuid::try_parse(id).unwrap() {
+            id if id == site.a_id => "Shop",
+            id if id == site.b_id => "Blog",
+            _ => "gone",
+        };
+        sorted(projects.map(named)).join(" ")
     };
     browser.open("/account").await;
     assert!(browser.page.text.contains("Without the code for Shop the file has nothing"), "{}", browser.page.text);
     let file = browser.send("/account/export", &[]).await.page.body.clone();
     assert_eq!((shown(&file, "consents"), shown(&file, "factors")), (String::new(), String::new()));
     assert_eq!(file["left_out"][0]["name"], "Shop");
-    assert_eq!((shown(&file, "left_out"), &file["user"]["email"]), ("Blog Shop".to_owned(), &json!(MOVED)));
+    assert_eq!((shown(&file, "left_out"), &file["user"]["email"]), ("Blog Shop gone".to_owned(), &json!(MOVED)));
     browser.open("/account").await.send("/account/export", &[(&at_a, &phone.code(0))]).await;
     let file = &browser.page.body;
     assert_eq!((shown(file, "consents"), shown(file, "factors")), ("Shop".to_owned(), "Shop Shop".to_owned()));
-    assert_eq!(shown(file, "left_out"), "Blog");
+    assert_eq!(shown(file, "left_out"), "Blog gone");
 
     site.forget_steps().await;
     browser.open("/account").await;
