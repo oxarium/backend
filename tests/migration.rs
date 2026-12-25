@@ -1851,6 +1851,13 @@ async fn the_rules_for_visitors_come_along_as_the_preview_showed_them() {
     let first = &imp["report"]["verification"]["checks"][0];
     let said = "1 table and 2 functions that visitors reached at the source are closed here; 2 of 2 policies";
     assert_eq!((&first["name"], &first["detail"]), (&json!("rls"), &json!(said)));
+    // Nobody has set one at this source, so a request may take as long as it likes there.
+    let anon = json!({ "kind": "role", "name": "anon", "source_ms": null, "here_ms": 3000 });
+    assert_eq!(db["time_limits"][0], anon, "{:#}", db["time_limits"]);
+    let limits = entry(&imp["report"]["verification"]["checks"], "name", "time_limits");
+    let said = "a request may take longer at the source: anon no limit (here 3 s), authenticated no limit (here 8 s), \
+                service_role no limit (here 8 s)";
+    assert_eq!((&limits["status"], &limits["detail"]), (&json!("warning"), &json!(said)));
 
     // Another Data API than that of the preview: nobody can be asked, and whoever said yes did not say it to this.
     let cutover = format!("/v1/imports/{id}/cutover");

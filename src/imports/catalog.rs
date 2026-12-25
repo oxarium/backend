@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 
 use super::JobError;
 use super::access::{Access, Questions};
+use super::limits::{self, RoleLimit};
 use super::names::Member;
 use super::source::{SILENCE_MAX, SourceConn, TABLE_MAX, query_error, snapshot};
 use crate::db::pgwire::Statement;
@@ -174,8 +175,9 @@ pub struct Function {
     /// `f`, `p`, `a` (aggregate) or `w` (window).
     pub kind: String,
     pub language: String,
-    /// The `search_path` that it sets for itself.
+    /// The `search_path` and the `statement_timeout` that it sets for itself.
     pub path: Option<String>,
+    pub timeout: Option<String>,
     pub def: Option<String>,
 }
 
@@ -241,8 +243,9 @@ pub struct Catalog {
     pub triggers: Vec<Trigger>,
     pub policies: Vec<PolicyRow>,
     pub grants: Vec<Grant>,
-    /// What visitors may do in the schemas to restore.
+    /// What visitors may do in the schemas to restore, and how long.
     pub access: Access,
+    pub limits: Vec<RoleLimit>,
     pub auth_triggers: Vec<AuthTrigger>,
     /// Tables, views, functions and types of the schemas that Supabase manages: `[schema, name]`.
     pub platform: Vec<(String, String)>,
@@ -554,6 +557,7 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
             "SELECT jsonb_build_object('oid', p.oid::bigint, 'schema', n.nspname, 'name', p.proname, \
                'args', pg_get_function_identity_arguments(p.oid), 'kind', p.prokind::text, 'language', l.lanname, \
                'path', (SELECT substr(s, 13) FROM unnest(p.proconfig) s WHERE s LIKE 'search\\_path=%'), \
+               'timeout', (SELECT substr(s, 19) FROM unnest(p.proconfig) s WHERE s LIKE 'statement\\_timeout=%'), \
                'def', CASE WHEN p.prokind IN ('f', 'p') AND l.lanname IN ('sql', 'plpgsql') \
                            THEN pg_get_functiondef(p.oid) END) \
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang \
@@ -601,6 +605,7 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         routines: rows_of(&mut left, conn, &access.routines).await?,
         sequences: rows_of(&mut left, conn, &access.sequences).await?,
     };
+    c.limits = rows_of(&mut left, conn, limits::QUESTION).await?;
     c.auth_triggers = rows_of(
         &mut left,
         conn,

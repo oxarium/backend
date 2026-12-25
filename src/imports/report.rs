@@ -60,6 +60,9 @@ pub struct DatabaseReport {
     pub objects: BTreeMap<String, u64>,
     pub extensions: Vec<ExtensionReport>,
     pub rls: RlsReport,
+    /// Where a request may take longer at the source. Nothing while the project's Data API is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_limits: Vec<LongerLimit>,
     pub roles: Vec<RoleReport>,
     /// What came and does not work here without a change.
     #[serde(default)]
@@ -115,6 +118,17 @@ pub struct ExtensionReport {
     pub status: String,
     #[serde(default)]
     pub supabase: bool,
+}
+
+/// How long a request may take at the source, where it is longer than here ([`super::limits`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LongerLimit {
+    /// `role`, or `function` for one with a limit of its own.
+    pub kind: String,
+    pub name: String,
+    /// `None`: as long as it likes.
+    pub source_ms: Option<u64>,
+    pub here_ms: u64,
 }
 
 /// The rules for visitors (migration.md): how they are at the source, and what came of them.
