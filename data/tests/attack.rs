@@ -9,7 +9,7 @@
 //! kernel's (`OXA_DATA_TEST_CGROUP`), the process has one, and what the kernel holds for it is counted too: its
 //! sockets' buffers most of all. One test, the phases in turn.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr, clippy::print_stdout)]
+#![allow(dead_code, unused, clippy::unwrap_used, clippy::expect_used, clippy::print_stderr, clippy::print_stdout)]
 
 mod common;
 
@@ -18,8 +18,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use common::Signer;
@@ -29,9 +29,121 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Barrier;
 use tokio::time::Instant;
 
-/// The service's allocator (`main.rs`): what it keeps for itself counts too.
+/// The service's allocator (`main.rs`), with what is live counted by size.
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: Counting = Counting;
+
+struct Counting;
+
+const CLASSES: usize = 168;
+static BYTES_LIVE: [AtomicI64; CLASSES] = [const { AtomicI64::new(0) }; CLASSES];
+static MANY_LIVE: [AtomicI64; CLASSES] = [const { AtomicI64::new(0) }; CLASSES];
+
+fn class(size: usize) -> usize {
+    if size < 1024 {
+        return size / 64;
+    }
+    let log = size.ilog2() as usize;
+    (16 + (log - 10) * 8 + ((size >> (log - 3)) & 7)).min(CLASSES - 1)
+}
+
+fn least(class: usize) -> usize {
+    if class < 16 {
+        return class * 64;
+    }
+    let log = 10 + (class - 16) / 8;
+    (1 << log) + (((class - 16) % 8) << (log - 3))
+}
+
+fn count(size: usize, many: i64) {
+    let class = class(size);
+    BYTES_LIVE[class].fetch_add(size as i64 * many, Ordering::Relaxed);
+    MANY_LIVE[class].fetch_add(many, Ordering::Relaxed);
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size(), 1);
+        unsafe { mimalloc::MiMalloc.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size(), 1);
+        unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        count(layout.size(), -1);
+        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+        count(layout.size(), -1);
+        count(new, 1);
+        unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new) }
+    }
+}
+
+/// What the service holds at the moment of its largest resident size.
+#[derive(Default)]
+struct Peak {
+    started: Option<Instant>,
+    after: Duration,
+    rss: i64,
+    free: usize,
+    tasks: usize,
+    live: Vec<(usize, i64, i64)>,
+    line: Vec<(u128, i64, i64, usize, usize)>,
+}
+
+fn rss_kib() -> i64 {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+    statm.split(' ').nth(1).unwrap().parse::<i64>().unwrap() * 4
+}
+
+fn live_kib() -> i64 {
+    BYTES_LIVE.iter().map(|b| b.load(Ordering::Relaxed)).sum::<i64>() >> 10
+}
+
+impl Peak {
+    fn look(&mut self, free: usize, tasks: usize) {
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let (rss, after) = (rss_kib(), started.elapsed());
+        if self.line.last().is_none_or(|l| after.as_millis() >= l.0 + 25) && self.line.len() < 8_000 {
+            self.line.push((after.as_millis(), rss, live_kib(), free, tasks));
+        }
+        if rss > self.rss + 256 {
+            (self.rss, self.after, self.free, self.tasks) = (rss, after, free, tasks);
+            self.live.clear();
+            for class in 0..CLASSES {
+                let (bytes, many) =
+                    (BYTES_LIVE[class].load(Ordering::Relaxed), MANY_LIVE[class].load(Ordering::Relaxed));
+                if bytes >= 128 << 10 {
+                    self.live.push((least(class), many, bytes));
+                }
+            }
+        }
+    }
+
+    fn say(&self) {
+        let live: i64 = self.live.iter().map(|l| l.2).sum();
+        eprintln!(
+            "  peak after {:?}: {} KiB resident, {} KiB live in the sizes below, {} KiB of the budget in use, {} tasks",
+            self.after,
+            self.rss,
+            live >> 10,
+            BYTES.saturating_sub(self.free) >> 10,
+            self.tasks
+        );
+        for (size, many, bytes) in &self.live {
+            eprintln!("    from {size:>8} bytes: {many:>6} pieces, {:>6} KiB", bytes >> 10);
+        }
+        let at = self.line.iter().position(|l| l.0 >= self.after.as_millis()).unwrap_or(0);
+        for (ms, rss, live, free, tasks) in self.line.iter().skip(at.saturating_sub(12)).take(24) {
+            eprintln!(
+                "    {ms:>6} ms: resident {rss:>6} KiB, live {live:>6} KiB, budget {:>6} KiB, {tasks} tasks",
+                BYTES.saturating_sub(*free) >> 10
+            );
+        }
+    }
+}
 
 const LIMIT_MIB: u64 = 48;
 /// With two projects attacked at once: what the service's container has.
@@ -102,6 +214,12 @@ impl Target {
 
     fn bytes_free(&mut self) -> usize {
         self.free().0
+    }
+
+    /// `peak`: it says what it held at its peak; `forget`: the peak counts from here.
+    fn ask(&mut self, what: &str) {
+        writeln!(self.process.stdin.as_mut().unwrap(), "{what}").unwrap();
+        next_line(&mut self.says);
     }
 
     fn mib(&self, field: &str) -> u64 {
@@ -234,14 +352,25 @@ async fn attacked(what: &str) {
     tokio::spawn(oxa_data::listener::serve(listener, service.clone(), std::future::pending()));
     let fewest = Arc::new(AtomicUsize::new(usize::MAX));
     let (looks, looked) = (service.clone(), fewest.clone());
-    tokio::spawn(async move {
+    let peak = Arc::new(Mutex::new(Peak::default()));
+    let (seen, runtime) = (peak.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
         loop {
-            looked.fetch_min(looks.bytes_free(), Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            let free = looks.bytes_free();
+            looked.fetch_min(free, Ordering::Relaxed);
+            seen.lock().unwrap().look(free, runtime.metrics().num_alive_tasks());
+            std::thread::sleep(Duration::from_millis(1));
         }
     });
     let asked = move || {
-        for _ in std::io::stdin().lines() {
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            if line == "peak" {
+                peak.lock().unwrap().say();
+            }
+            if line != "free" {
+                *peak.lock().unwrap() = Peak::default();
+            }
             let now = service.bytes_free();
             println!("{SAYS}{now} {}", fewest.swap(usize::MAX, Ordering::Relaxed).min(now));
         }
@@ -581,6 +710,7 @@ impl Range {
     {
         self.target.new_peak();
         self.target.free();
+        self.target.ask("forget");
         let watch = self.target.group.clone().map(Watch::start);
         let ticks = self.target.ticks();
         let stop = Arc::new(AtomicBool::new(false));
@@ -602,6 +732,7 @@ impl Range {
             None => None,
         };
         let peak = self.target.mib("VmHWM:");
+        self.target.ask("peak");
         let ticks = self.target.ticks() - ticks;
         let used = (BYTES - self.target.free().1.min(BYTES)) >> 10;
         if let Some([all, sockets, own]) = watch.map(Watch::end) {
