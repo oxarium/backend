@@ -1955,6 +1955,8 @@ mod tests {
         store.part_min = 1;
         let mut rng = Rng(seed);
         let mut out = std::io::stdout().lock();
+        // The test runner's `test … ` has no line end yet: the first operation gets a line of its own.
+        writeln!(out).unwrap();
         for i in 0.. {
             let v = seed * 1_000_000 + i;
             let key = rng.pick(&CRASH_KEYS);
@@ -2007,11 +2009,15 @@ mod tests {
             child.wait().unwrap();
             // The operations acknowledged change the model; the one cut by the kill may or may not.
             let mut cut: Option<(String, Vec<String>, u64)> = None;
+            let mut next = round * 1_000_000;
             for line in lines.join().unwrap() {
                 if let Some(rest) = line.strip_prefix("start ") {
                     let parts: Vec<&str> = rest.split(' ').collect();
                     let keys = parts[1].split(',').map(str::to_owned).collect();
-                    cut = Some((parts[0].to_owned(), keys, parts[2].parse().unwrap()));
+                    let v = parts[2].parse().unwrap();
+                    assert_eq!(v, next, "round {round}: an operation of the writer was not read");
+                    next += 1;
+                    cut = Some((parts[0].to_owned(), keys, v));
                 } else if line == "ok"
                     && let Some((op, keys, v)) = cut.take()
                 {
