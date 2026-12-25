@@ -6,12 +6,12 @@
 //!   second of the sign-in that caused it;
 //! - and by one background task per replica ([`spawn`]) that sweeps every
 //!   workspace with sign-in enabled whose Workspace DB is awake, a few at a
-//!   time, backing off from databases that fail, and stops cleanly on
-//!   shutdown. Every tenth sweep, the first included, it also deletes
-//!   expired codes, sessions and failure rows there, and brings
-//!   `auth.project_roles` (what the views filter by) up to date. It notes
-//!   which of them answer, and between sweeps it tries those again that did
-//!   not ([`crate::reach`]).
+//!   time and a minute at most at each, backing off from databases that
+//!   fail, and stops cleanly on shutdown. Every tenth sweep, the first
+//!   included, it also deletes expired codes, sessions and failure rows
+//!   there, and brings `auth.project_roles` (what the views filter by) up to
+//!   date. It notes which of them answer, and between sweeps it tries those
+//!   again that did not ([`crate::reach`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::enduser::{connect, schema, store};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::webhooks::outbox::{BATCH, OutboxTable, relay_wsdb};
 use crate::wsdb::Conn;
@@ -30,6 +30,11 @@ use crate::wsdb::Conn;
 const SWEEP_EVERY: Duration = Duration::from_secs(10);
 /// Workspace DBs relayed at once.
 const CONCURRENCY: usize = 4;
+/// How long a sweep stays at one workspace at most. A database that hangs in the middle of a
+/// statement, or whose server is gone, says nothing more, and there are others to go to.
+const STAY: Duration = Duration::from_secs(60);
+/// How long it moves events there. More of them is no failure: the next sweep goes on with the rest.
+const MOVE_FOR: Duration = Duration::from_secs(30);
 /// Workspaces listed per query.
 const PAGE: i64 = 500;
 /// Longest wait after repeated failures of one database.
@@ -42,15 +47,17 @@ const PURGE_EVERY: u64 = 10;
 /// Moves the workspace's events (all of them, a batch at a time).
 pub async fn relay_workspace(state: &AppState, workspace_id: Uuid) -> AppResult<usize> {
     let mut conn = connect(state, workspace_id).await?;
-    move_events(state, workspace_id, &mut conn).await
+    move_events(state, workspace_id, &mut conn, Duration::MAX).await
 }
 
-async fn move_events(state: &AppState, workspace_id: Uuid, conn: &mut Conn) -> AppResult<usize> {
+/// A batch at a time, until none is left or `time` is over.
+async fn move_events(state: &AppState, workspace_id: Uuid, conn: &mut Conn, time: Duration) -> AppResult<usize> {
+    let begun = Instant::now();
     let mut moved = 0;
     loop {
         let n = relay_wsdb(state, workspace_id, conn, OutboxTable::Auth).await?;
         moved += n;
-        if n < BATCH as usize {
+        if n < BATCH as usize || begun.elapsed() >= time {
             return Ok(moved);
         }
     }
@@ -70,7 +77,9 @@ pub fn relay_soon(state: &AppState, workspace_id: Uuid) {
     tokio::spawn(async move {
         tokio::time::sleep(SOON).await;
         state.enduser.relaying.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&workspace_id);
-        if let Err(err) = relay_workspace(&state, workspace_id).await {
+        let relayed =
+            crate::jobs::at_workspace("sign-in events", workspace_id, relay_workspace(&state, workspace_id)).await;
+        if let Some(Err(err)) = relayed {
             tracing::debug!(workspace = %workspace_id, error = %err, "auth outbox relay failed; the sweep retries");
         }
     });
@@ -81,6 +90,60 @@ pub fn relay_soon(state: &AppState, workspace_id: Uuid) {
 struct Backoff {
     failures: u32,
     until: Option<Instant>,
+}
+
+/// A sweep's visit to one workspace; returns how many rows moved. It moves events for `moving` and
+/// takes `stay` at most in all: then the next workspace has its turn, and a connection that is in the
+/// middle of a statement is closed.
+pub async fn visit(
+    state: &AppState,
+    workspace_id: Uuid,
+    purge: bool,
+    moving: Duration,
+    stay: Duration,
+) -> AppResult<usize> {
+    if let Ok(done) = tokio::time::timeout(stay, work(state, workspace_id, purge, moving)).await {
+        return done;
+    }
+    tracing::warn!(workspace = %workspace_id, ?stay, "auth outbox relay: a workspace took too long; backing off");
+    Err(AppError::database_unavailable())
+}
+
+/// Moves the workspace's events; with `purge` it also deletes what expired there and brings up to
+/// date what the views filter by.
+async fn work(state: &AppState, workspace_id: Uuid, purge: bool, moving: Duration) -> AppResult<usize> {
+    let moved = {
+        let mut conn = connect(state, workspace_id).await?;
+        conn.close_when_cut();
+        conn.answers(state);
+        move_events(state, workspace_id, &mut conn, moving).await?
+    };
+    if purge {
+        let roles = crate::repo::enduser::project_roles(&state.db, workspace_id).await?;
+        let previews = crate::db::migrations::VIEWS_PROJECTS;
+        let previews = matches!(
+            crate::repo::enduser::workspace_database(&state.db, workspace_id, previews).await?,
+            Some((_, _, true))
+        );
+        let production = crate::db::migrations::VIEWS_PRODUCTION;
+        let production = matches!(
+            crate::repo::enduser::workspace_database(&state.db, workspace_id, production).await?,
+            Some((_, _, true))
+        );
+        let mut conn = connect(state, workspace_id).await?;
+        conn.close_when_cut();
+        store::purge_expired(&mut conn).await?;
+        store::sync_project_roles(&mut conn, &roles, previews, production).await?;
+        let ledgers = crate::db::migrations::PREVIEW_LEDGERS;
+        if matches!(
+            crate::repo::enduser::workspace_database(&state.db, workspace_id, ledgers).await?,
+            Some((_, _, true))
+        ) {
+            let keep = crate::repo::billing::projects_with_previews(&state.db, workspace_id).await?;
+            crate::billing::ledger::drop_preview_balances(&mut conn, &keep).await?;
+        }
+    }
+    Ok(moved)
 }
 
 /// One sweep over the eligible workspaces; returns how many rows moved.
@@ -115,41 +178,7 @@ async fn sweep(
         let due: Vec<Uuid> =
             page.iter().copied().filter(|ws| backoff.get(ws).and_then(|b| b.until).is_none_or(|t| t <= now)).collect();
         let results: Vec<(Uuid, AppResult<usize>)> = futures_util::stream::iter(due)
-            .map(|ws| async move {
-                let result = async {
-                    let n = {
-                        let mut conn = connect(state, ws).await?;
-                        conn.answers(state);
-                        move_events(state, ws, &mut conn).await?
-                    };
-                    if purge {
-                        let roles = crate::repo::enduser::project_roles(&state.db, ws).await?;
-                        let previews = crate::db::migrations::VIEWS_PROJECTS;
-                        let previews = matches!(
-                            crate::repo::enduser::workspace_database(&state.db, ws, previews).await?,
-                            Some((_, _, true))
-                        );
-                        let production = crate::db::migrations::VIEWS_PRODUCTION;
-                        let production = matches!(
-                            crate::repo::enduser::workspace_database(&state.db, ws, production).await?,
-                            Some((_, _, true))
-                        );
-                        let mut conn = connect(state, ws).await?;
-                        store::purge_expired(&mut conn).await?;
-                        store::sync_project_roles(&mut conn, &roles, previews, production).await?;
-                        let ledgers = crate::db::migrations::PREVIEW_LEDGERS;
-                        if matches!(
-                            crate::repo::enduser::workspace_database(&state.db, ws, ledgers).await?,
-                            Some((_, _, true))
-                        ) {
-                            let keep = crate::repo::billing::projects_with_previews(&state.db, ws).await?;
-                            crate::billing::ledger::drop_preview_balances(&mut conn, &keep).await?;
-                        }
-                    }
-                    Ok(n)
-                };
-                (ws, result.await)
-            })
+            .map(|ws| async move { (ws, visit(state, ws, purge, MOVE_FOR, STAY).await) })
             .buffer_unordered(CONCURRENCY)
             .collect()
             .await;

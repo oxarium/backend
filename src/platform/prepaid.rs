@@ -757,18 +757,23 @@ async fn check_links(state: &AppState, links: Vec<PaymentLink>) -> AppResult<()>
         if mine.is_empty() || state.config.platform.billing_project_for(currency).is_none() {
             continue;
         }
-        let platform = platform(state, currency).await?;
-        let mut conn = crate::billing::connect(state, platform.project.workspace_id).await?;
-        for link in mine {
-            match payments::get(&mut conn, link.payment_id).await? {
-                Some(row) if row.status == PaymentStatus::Paid => paid.push(link),
-                // A transfer with its proof waits for an operator however long it takes.
-                Some(row) if row.status == PaymentStatus::AwaitingReview => reviewing.push(link.payment_id),
-                Some(row) if row.status.is_open() && link.expires_at > OffsetDateTime::now_utc() => {}
-                // Expired, failed, refunded or gone: the checkout no longer pays.
-                _ => closed.push(link.payment_id),
+        let workspace_id = platform(state, currency).await?.project.workspace_id;
+        let look = async {
+            let mut conn = crate::billing::connect(state, workspace_id).await?;
+            for link in mine {
+                match payments::get(&mut conn, link.payment_id).await? {
+                    Some(row) if row.status == PaymentStatus::Paid => paid.push(link),
+                    // A transfer with its proof waits for an operator however long it takes.
+                    Some(row) if row.status == PaymentStatus::AwaitingReview => reviewing.push(link.payment_id),
+                    Some(row) if row.status.is_open() && link.expires_at > OffsetDateTime::now_utc() => {}
+                    // Expired, failed, refunded or gone: the checkout no longer pays.
+                    _ => closed.push(link.payment_id),
+                }
             }
-        }
+            AppResult::Ok(())
+        };
+        // What was read before its database gave no answer counts.
+        crate::jobs::at_workspace("platform payments", workspace_id, look).await.transpose()?;
     }
     if !closed.is_empty() {
         sqlx::query(

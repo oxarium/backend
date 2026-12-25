@@ -1,24 +1,33 @@
 //! Whether each Workspace DB answers, and since when (`src/reach.rs`): found out without anybody
 //! signing in, written down when it changes, and said by the sign-in settings, the installation
-//! page, the status page and an alert.
+//! page, the status page and an alert. One that hangs keeps neither the relay, which finds it out,
+//! nor the minute pass.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/two_projects.rs"]
+mod two_projects;
 
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::OWNER_EMAIL;
+use common::router::pg_role;
 use common::stack::Stack;
 use http::StatusCode;
 use oxarium_backend::alerts::{self, Audience};
 use oxarium_backend::enduser::relay;
-use oxarium_backend::{reach, status};
+use oxarium_backend::webhooks::outbox::BATCH;
+use oxarium_backend::{jobs, reach, status};
 use serde_json::{Value, json};
+use sqlx::Connection;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use two_projects::captured_logs;
+use uuid::Uuid;
 
 /// What is written down of the stack's Workspace DB: why it does not answer (nothing: it does), and
 /// since when that is so.
@@ -350,5 +359,130 @@ async fn a_full_pool_is_not_a_silent_database() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(noted(&stack).await, None);
     drop(held);
+    stack.teardown().await;
+}
+
+/// A sweep stays at one workspace for a limited time. Events that are left then wait for the next
+/// sweep, which is no failure. A database that hangs in the middle of a statement keeps it for that
+/// time and nobody after that: with one connection for all of them, the next visit has it at once.
+/// The connection that was cut is closed: it does not go back to the pool, not even when its answer
+/// comes after all.
+#[tokio::test]
+async fn a_sweep_stays_at_one_workspace_for_a_limited_time() {
+    let stack = Stack::start_with(|env| {
+        for bound in ["WORKSPACE_DB_POOL_SIZE", "WORKSPACE_DB_MAX_CONNECTIONS"] {
+            env.insert(bound.to_owned(), "1".to_owned());
+        }
+    })
+    .await;
+    let (state, workspace) = (&stack.app.state, stack.owner.workspace_id);
+    let visit = |purge: bool, moving: u64, stay: u64| {
+        relay::visit(state, workspace, purge, Duration::from_secs(moving), Duration::from_secs(stay))
+    };
+    let mut other = stack.admin().await;
+
+    // One event more than fits into a batch, and no time for a second one.
+    let events = "INSERT INTO auth_private.outbox (id, type, user_id, payload) \
+                  SELECT gen_random_uuid(), 'user.updated', gen_random_uuid(), '{}'::jsonb \
+                    FROM generate_series(0, $1::bigint)";
+    sqlx::query(events).bind(BATCH).execute(&mut other).await.unwrap();
+    assert_eq!(visit(false, 0, 30).await.unwrap(), BATCH as usize);
+    assert_eq!(visit(true, 30, 30).await.unwrap(), 1, "the next visit goes on with the rest");
+
+    // Another session holds a table that the visit deletes from.
+    assert_eq!(state.wsdb.idle_connections(), 1);
+    let opened = || stack.router.connections.load(Ordering::SeqCst);
+    let (opened_before, settled_before) = (opened(), state.wsdb.settled());
+    sqlx::raw_sql("BEGIN; LOCK TABLE auth_private.codes").execute(&mut other).await.unwrap();
+    let hangs =
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))";
+    let begun = Instant::now();
+    let (left, ()) = tokio::join!(visit(true, 1, 2), async {
+        while !sqlx::query_scalar::<_, bool>(hangs).fetch_one(&mut other).await.unwrap() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "the visit never came to that statement");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let stayed = begun.elapsed();
+    // The database itself would give up after 5 s.
+    assert!(left.is_err() && stayed < Duration::from_secs(4), "it stayed for {stayed:?}");
+
+    // The statement still hangs there; nobody waits for it.
+    let begun = Instant::now();
+    visit(false, 30, 30).await.unwrap();
+    let next = begun.elapsed();
+    sqlx::raw_sql("ROLLBACK").execute(&mut other).await.unwrap();
+    let role = pg_role(&stack.db_ref, "platform");
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sessions = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE usename = $1");
+        let sessions = sessions.bind(&role).fetch_one(&mut other).await.unwrap();
+        if sessions == 1 {
+            break;
+        }
+        assert!(Instant::now() < end, "{sessions} sessions: the one that was cut goes on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (new, back) = (opened() - opened_before, state.wsdb.settled() - settled_before);
+    assert_eq!(
+        (next < Duration::from_secs(2), new, back, state.wsdb.idle_connections()),
+        (true, 1, 0, 1),
+        "the next one waited {next:?}; connections opened, given back after the cut, in the pool"
+    );
+    other.close().await.ok();
+    stack.teardown().await;
+}
+
+/// The warnings in the log after its first `from` bytes that name `id`.
+fn warnings(logs: &Mutex<Vec<u8>>, from: usize, id: Uuid) -> Vec<Value> {
+    let (logs, id) = (logs.lock().unwrap(), id.to_string());
+    let lines = std::str::from_utf8(&logs[from..]).unwrap().lines().filter(|line| line.contains(&id));
+    lines.map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|line| line["level"] == "WARN").collect()
+}
+
+/// A Workspace DB that hangs ends what a step of the minute pass does there. One line in the log says
+/// so, the rest of the pass leaves that workspace alone, and the steps after it run. The connection
+/// that was cut is closed.
+#[tokio::test]
+async fn the_minute_pass_goes_on_without_a_database_that_hangs() {
+    let logs = captured_logs();
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&app.db).await.unwrap();
+
+    // Two steps go to this database: a deleted project's accounts end, and the users are counted.
+    sqlx::query("INSERT INTO auth_project_ends (project_id, workspace_id) VALUES (gen_random_uuid(), $1)")
+        .bind(owner.workspace_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    // The last step of all: another workspace, whose time is over, goes.
+    let over = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Over" })).await.id_at("/id");
+    let due = "status = 'pending_deletion', status_before_deletion = 'active', purge_at = now() - interval '1 second'";
+    set(&stack, &format!("workspaces SET {due} WHERE id = '{over}'")).await;
+
+    // The platform waits there for a lock, and nothing on that side ends it.
+    let mut other = stack.admin().await;
+    let role = pg_role(&stack.db_ref, "platform");
+    let endless = format!("ALTER ROLE {role} SET lock_timeout = 0; ALTER ROLE {role} SET statement_timeout = 0");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(endless)).execute(&mut other).await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE auth.consents").execute(&mut other).await.unwrap();
+
+    let (from, settled) = (logs.lock().unwrap().len(), app.state.wsdb.settled());
+    let pass = jobs::run_within(&app.state, Duration::from_secs(1));
+    tokio::time::timeout(Duration::from_secs(30), pass).await.expect("the pass hangs with that database");
+    assert_eq!(count("SELECT count(*) FROM workspaces WHERE status = 'pending_deletion'").await, 0, "the last step");
+    let told = warnings(&logs, from, owner.workspace_id);
+    let steps: Vec<&Value> = told.iter().map(|line| &line["fields"]["step"]).collect();
+    assert_eq!(steps, ["deleted project's accounts"], "{told:?}");
+    assert_eq!(app.state.wsdb.idle_connections(), 0, "the connection that was cut");
+
+    // It answers again: the next pass does what is left.
+    assert_eq!(count("SELECT count(*) FROM auth_project_ends").await, 1);
+    sqlx::raw_sql("ROLLBACK").execute(&mut other).await.unwrap();
+    jobs::run_once(&app.state).await;
+    assert_eq!(count("SELECT count(*) FROM auth_project_ends").await, 0);
+    assert_eq!(app.state.wsdb.settled(), settled, "nobody read the answer that was cut");
+    other.close().await.ok();
     stack.teardown().await;
 }

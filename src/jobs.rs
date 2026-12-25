@@ -1,19 +1,71 @@
 //! Periodic maintenance: expires approvals (with audit events), deletes dead
 //! sessions and MFA tickets, expires temporary database logins, purges
 //! deleted databases past retention, and trims in-memory caches and rate
-//! limiters.
+//! limiters. A Workspace DB that hangs ends what a step does at its workspace;
+//! the other workspaces and the steps after it have their turn
+//! ([`at_workspace`]).
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::time::Duration;
+
+use uuid::Uuid;
 
 use crate::repo;
 use crate::state::AppState;
+use crate::wsdb;
 
 const INTERVAL: Duration = Duration::from_secs(60);
 /// The first pass after a start, when it had to give way: the start itself takes every connection for
 /// a moment, and what is due (the certificate of a server's new name) does not wait a minute for that.
 const FIRST_AGAIN: Duration = Duration::from_secs(1);
 
+tokio::task_local! {
+    /// The pass in progress.
+    static PASS: Pass;
+}
+
+struct Pass {
+    /// How long a step waits for one answer of a Workspace DB.
+    within: Duration,
+    /// The workspaces whose database gave none: the rest of the pass leaves them alone.
+    silent: RefCell<HashSet<Uuid>>,
+}
+
 pub async fn run_once(state: &AppState) {
+    run_within(state, wsdb::ANSWER_WITHIN).await;
+}
+
+/// [`run_once`], waiting `within` that time for each answer of a Workspace DB.
+pub async fn run_within(state: &AppState, within: Duration) {
+    PASS.scope(Pass { within, silent: RefCell::default() }, steps(state)).await;
+}
+
+/// What a background step does at one workspace. `None`: its database gave no answer in time. The
+/// work ended there and a line in the log says so, now or earlier in this pass.
+pub fn at_workspace<F: std::future::Future>(
+    step: &'static str,
+    workspace_id: Uuid,
+    work: F,
+) -> impl std::future::Future<Output = Option<F::Output>> {
+    // On the heap: by value, each call around the work holds it once or twice more, all of them on the
+    // one stack of the pass. A stack that is too small ends the whole process.
+    let work = Box::pin(work);
+    async move {
+        if PASS.try_with(|pass| pass.silent.borrow().contains(&workspace_id)).unwrap_or(false) {
+            return None;
+        }
+        let within = PASS.try_with(|pass| pass.within).unwrap_or(wsdb::ANSWER_WITHIN);
+        let done = wsdb::answered_within(within, work).await;
+        if done.is_none() {
+            let _ = PASS.try_with(|pass| pass.silent.borrow_mut().insert(workspace_id));
+            tracing::warn!(workspace = %workspace_id, step, ?within, "step cut short: the workspace's database gave no answer");
+        }
+        done
+    }
+}
+
+async fn steps(state: &AppState) {
     // Every step in a background turn of its own (`turns.rs`); a step that talks to another
     // server gives it back there (`turns::outside`) and finishes without one.
     step(state, "approval expiry", async {
@@ -86,9 +138,17 @@ pub async fn run_once(state: &AppState) {
 }
 
 /// Runs `work` in a background turn of its own.
-async fn step(state: &AppState, name: &'static str, work: impl std::future::Future<Output = ()>) {
-    let _turn = state.turns.take(name).await;
-    work.await;
+fn step(
+    state: &AppState,
+    name: &'static str,
+    work: impl std::future::Future<Output = ()>,
+) -> impl std::future::Future<Output = ()> {
+    // On the heap, as in [`at_workspace`]: the pass has all its steps on one stack.
+    let work = Box::pin(work);
+    async move {
+        let _turn = state.turns.take(name).await;
+        work.await;
+    }
 }
 
 /// Runs maintenance forever; the caller aborts the task on shutdown.
