@@ -3,13 +3,18 @@
 //! can make the process hold more than it has. A project holds at most half of it, so that one
 //! project's flood leaves the others room.
 //!
-//! - What is charged is what has arrived or been built, never what a header announces.
+//! - What is charged is what has arrived or been built, never what a request's header announces.
 //! - A request that has no room yet reads nothing of its body (it stays in the socket). One that
 //!   reads is charged for its connection's buffers ([`READER`]) and for the buffer its body is in.
-//! - The rows of an answer are charged as they arrive from the database. The answer is put together
-//!   from them part by part as the client takes it ([`Payload`], [`Charged`]), so a page is never
-//!   there twice, and a part's charge goes back when it is written ([`Ledger`], [`Timed`]). An
-//!   answer that nobody takes is ended by [`Timed`]: the connection closes, the charge goes back.
+//! - What a request turns into is charged like what it brings: its head when that is large ([`head`]),
+//!   and its statement with the parameters and settings while it waits and runs. The task that runs it
+//!   holds these charges, so they last as long as it does, also when its client has gone.
+//! - The rows of an answer are charged as they arrive from the database, a large one before it is
+//!   read. The answer is put together from them part by part as the client takes it ([`Payload`],
+//!   [`Charged`]), so a page is never there twice, and a row's charge goes back when what holds it is
+//!   written ([`Ledger`], [`Timed`]). An answer that nobody takes is ended by [`Timed`]: the
+//!   connection closes, the charge goes back.
+//! - What waits for room is charged to nobody yet, so it is counted by what it holds ([`WAITING`]).
 //! - What a connection holds besides is bounded by [`Timed`]: hyper doubles its read buffer after
 //!   every read that fills it, up to the largest head, and a read of [`READ`] never does.
 //! - Small answers (under [`SMALL`]) are not charged: errors and single rows; the connection bound
@@ -43,11 +48,16 @@ pub const READER: usize = 16 << 10;
 const SEGMENT: usize = 8 << 10;
 /// The most that one read takes from a connection: a byte less than hyper's first buffer.
 const READ: u64 = 8191;
-/// How many may wait for room at a time. A request that waits holds what its connection has read
-/// already (hyper reads one part ahead), so past that it is refused at once.
-const WAITING: usize = 128;
-/// How many refused bodies are read to their end at a time ([`drain`]).
-const DRAINS: usize = 128;
+/// The most that all who wait for room hold meanwhile, charged to nobody: past that a request is refused
+/// at once.
+const WAITING: usize = 1 << 20;
+/// What a request that waits counts for at least: what its connection has read already (hyper reads one
+/// part ahead).
+const WAITER: usize = 8 << 10;
+/// The most that the connections hold whose refused bodies are read to their end ([`drain`]).
+const DRAINS: usize = 1 << 20;
+/// A head up to this size fits the first buffer of its connection, which every connection has.
+const HEAD_FREE: usize = 8 << 10;
 /// The part of an answer that the connection takes at a time.
 const CHUNK: usize = 64 << 10;
 /// An answer that the client does not take for this long ends its connection.
@@ -82,8 +92,15 @@ impl Budget {
     }
 
     /// `n` bytes for a project (or for no project), waiting until `until` for room; `None` when
-    /// there is none by then, when `n` can never fit, or when [`WAITING`] others wait already.
-    pub async fn charge(&self, project: Option<&Arc<Semaphore>>, n: usize, until: Instant) -> Option<Charge> {
+    /// there is none by then, when `n` can never fit, or when those who wait hold [`WAITING`] already.
+    /// `holds`: what the caller has already of what it asks room for, or beside it, while it waits.
+    pub async fn charge(
+        &self,
+        project: Option<&Arc<Semaphore>>,
+        n: usize,
+        holds: usize,
+        until: Instant,
+    ) -> Option<Charge> {
         if n > self.per_project {
             return None;
         }
@@ -99,7 +116,7 @@ impl Budget {
         if let Some(charge) = now() {
             return Some(charge);
         }
-        let _place = self.waiting.try_acquire().ok()?;
+        let _place = self.waiting.try_acquire_many(u32::try_from(holds.max(WAITER)).ok()?).ok()?;
         let wait = async {
             // The project's share first: one project's waiters never hold the whole budget.
             let own = match project {
@@ -168,9 +185,11 @@ pub struct Room<'a> {
     pub wait: Duration,
     /// It is given up by then in any case: before the statement's own time is over.
     pub by: Instant,
+    /// The most bytes of rows: past that the answer is refused, however much room there is.
+    pub max: usize,
 }
 
-/// One request's waits for room: as long as `wait` in all, not each time.
+/// One request's waits: as long as `wait` in all, not each time.
 pub struct Patience<'a> {
     budget: &'a Budget,
     project: &'a Arc<Semaphore>,
@@ -187,13 +206,27 @@ impl<'a> Patience<'a> {
         Self { budget: rows.budget, project: rows.project, left: rows.wait, by: Some(rows.by) }
     }
 
-    pub async fn charge(&mut self, n: usize) -> Option<Charge> {
+    /// As [`Budget::charge`].
+    pub async fn charge(&mut self, n: usize, holds: usize) -> Option<Charge> {
         let started = Instant::now();
         let until = started + self.left;
         let until = self.by.map_or(until, |by| by.min(until));
-        let charge = self.budget.charge(Some(self.project), n, until).await;
+        let charge = self.budget.charge(Some(self.project), n, holds, until).await;
         self.left = self.left.saturating_sub(started.elapsed());
         charge
+    }
+
+    /// Waits for something else out of the same time; `None` when it did not come.
+    pub async fn wait<T>(&mut self, what: impl Future<Output = T>) -> Option<T> {
+        let started = Instant::now();
+        let came = tokio::time::timeout(self.left, what).await.ok();
+        self.left = self.left.saturating_sub(started.elapsed());
+        came
+    }
+
+    /// How long it may still wait.
+    pub fn left(&self) -> Duration {
+        self.left
     }
 }
 
@@ -210,22 +243,18 @@ pub enum BodyError {
     Broken,
 }
 
-/// Reads a body of at most `max` bytes by `until`, charged for what it takes. It waits for room at
-/// most `wait` in all.
+/// Reads a body of at most `max` bytes by `until`, charged for what it takes.
 pub async fn read_body<B>(
-    budget: &Budget,
-    project: &Arc<Semaphore>,
+    room: &mut Patience<'_>,
     body: B,
     max: usize,
     until: Instant,
-    wait: Duration,
 ) -> Result<(Bytes, Charge), BodyError>
 where
     B: hyper::body::Body<Data = Bytes>,
 {
-    let mut room = Patience::new(budget, project, wait);
     // Before the first read, and until the last.
-    let _reader = room.charge(READER).await.ok_or(BodyError::NoRoom)?;
+    let _reader = room.charge(READER, 0).await.ok_or(BodyError::NoRoom)?;
     let mut body = std::pin::pin!(body);
     let mut held = Charge::default();
     let mut parts: Vec<Vec<u8>> = Vec::new();
@@ -246,14 +275,14 @@ where
         // of it would hold all of that buffer.
         if parts.is_empty() && body.is_end_stream() {
             // Whole in one part, as most are.
-            held.merge(room.charge(len).await.ok_or(BodyError::NoRoom)?);
+            held.merge(room.charge(len, 0).await.ok_or(BodyError::NoRoom)?);
             return Ok((Bytes::copy_from_slice(&data), held));
         }
         let mut rest = &data[..];
         while !rest.is_empty() {
             let free = parts.last().map_or(0, |p| p.capacity() - p.len());
             if free == 0 {
-                held.merge(room.charge(SEGMENT).await.ok_or(BodyError::NoRoom)?);
+                held.merge(room.charge(SEGMENT, 0).await.ok_or(BodyError::NoRoom)?);
                 parts.push(Vec::with_capacity(SEGMENT));
                 continue;
             }
@@ -275,15 +304,26 @@ fn joined(parts: Vec<Vec<u8>>, len: usize) -> Bytes {
     Bytes::from(all)
 }
 
+/// What a request's head takes: the read buffer of its connection, which stays as large for as long as the
+/// connection is open. It has room for [`HEAD_FREE`] more before each read, in whatever pieces the head
+/// came, and doubles for it. A head that fits the first buffer costs nothing.
+pub fn head(parts: &hyper::http::request::Parts) -> usize {
+    // What stands around the words of the first line, and around each header.
+    let line = parts.method.as_str().len() + parts.uri.path_and_query().map_or(0, |p| p.as_str().len()) + 14;
+    let size = parts.headers.iter().fold(line, |n, (name, value)| n + name.as_str().len() + value.len() + 4);
+    if size <= HEAD_FREE { 0 } else { (size + HEAD_FREE).next_power_of_two() }
+}
+
 /// Reads the rest of a body that is refused, at most `max` bytes and for at most `within`, and keeps
 /// nothing of it. A connection closed with unread bytes is reset, and the reset can overtake the
-/// answer: the client would see a broken connection in place of its `401`. Only [`DRAINS`] at a time;
-/// past that the connection is closed as it is.
-pub async fn drain<B>(budget: &Budget, body: B, max: usize, within: Duration)
+/// answer: the client would see a broken connection in place of its `401`. Only while the connections it
+/// does this for hold less than [`DRAINS`] in all, this one `holds`; past that it is closed as it is.
+pub async fn drain<B>(budget: &Budget, body: B, max: usize, holds: usize, within: Duration)
 where
     B: hyper::body::Body<Data = Bytes>,
 {
-    let Ok(_place) = budget.drains.try_acquire() else { return };
+    let Ok(holds) = u32::try_from(holds.max(WAITER)) else { return };
+    let Ok(_place) = budget.drains.try_acquire_many(holds) else { return };
     let mut body = std::pin::pin!(body);
     let mut left = max;
     let rest = async {
@@ -340,8 +380,9 @@ pub enum Payload {
 #[derive(Debug)]
 pub struct Rows {
     rows: std::vec::IntoIter<Bytes>,
-    /// What is left of the row under way.
+    /// What is left of the row under way, and how long it was.
     row: Bytes,
+    whole: usize,
     brackets: bool,
     begun: bool,
     /// Bytes left in all.
@@ -358,7 +399,8 @@ impl Payload {
     pub fn rows(rows: Vec<Bytes>, brackets: bool) -> Self {
         let commas = rows.len().saturating_sub(1);
         let len = rows.iter().map(Bytes::len).sum::<usize>() + commas + if brackets { 2 } else { 0 };
-        Self::Rows(Box::new(Rows { rows: rows.into_iter(), row: Bytes::new(), brackets, begun: false, len }))
+        let rows = rows.into_iter();
+        Self::Rows(Box::new(Rows { rows, row: Bytes::new(), whole: 0, brackets, begun: false, len }))
     }
 
     /// Bytes left.
@@ -373,33 +415,65 @@ impl Payload {
         self.len() == 0
     }
 
-    /// The next `max` bytes, or what is left. Rows are let go as they are copied.
-    pub fn part(&mut self, max: usize) -> Bytes {
-        let size = self.len().min(max);
-        let r = match self {
-            Self::Whole(b) => return b.split_to(size),
-            Self::Rows(r) => r,
-        };
-        r.len -= size;
-        let mut out = BytesMut::with_capacity(size);
+    /// At most the next `max` bytes, and how many of the rows' bytes are free once these are written. The
+    /// last part has none left to say: with it everything is.
+    pub fn part(&mut self, max: usize) -> (Bytes, usize) {
+        match self {
+            Self::Whole(b) => (b.split_to(b.len().min(max)), 0),
+            Self::Rows(r) => r.part(max),
+        }
+    }
+}
+
+impl Rows {
+    /// Short rows are put together, and each is let go when it is copied. One that is longer than a part is
+    /// not there twice: it goes out in pieces of its own buffer, which is free with the last of them.
+    fn part(&mut self, max: usize) -> (Bytes, usize) {
+        let size = self.len.min(max);
+        let mut out = BytesMut::new();
+        let mut free = 0;
         while out.len() < size {
-            if !r.row.is_empty() {
-                let n = r.row.len().min(size - out.len());
-                out.put(r.row.split_to(n));
-            } else if !r.begun {
-                r.begun = true;
-                if r.brackets {
-                    out.put_u8(b'[');
+            if self.row.is_empty() {
+                let before = self.next();
+                if out.capacity() == 0 {
+                    out.reserve(if self.whole > max { 1 } else { size });
                 }
-                r.row = r.rows.next().unwrap_or_default();
-            } else if let Some(row) = r.rows.next() {
-                out.put_u8(b',');
-                r.row = row;
-            } else {
-                out.put_u8(b']');
+                out.extend(before);
+                continue;
+            }
+            if self.whole > max {
+                if !out.is_empty() {
+                    break;
+                }
+                let piece = self.row.split_to(self.row.len().min(max));
+                self.len -= piece.len();
+                return (piece, if self.row.is_empty() { self.whole } else { 0 });
+            }
+            if out.capacity() == 0 {
+                out.reserve(size);
+            }
+            let n = self.row.len().min(size - out.len());
+            out.put(self.row.split_to(n));
+            if self.row.is_empty() {
+                free += self.whole;
             }
         }
-        out.freeze()
+        self.len -= out.len();
+        (out.freeze(), free)
+    }
+
+    /// Goes on to the next row; what stands before it, or at the end.
+    fn next(&mut self) -> Option<u8> {
+        let first = !std::mem::replace(&mut self.begun, true);
+        let row = self.rows.next();
+        let before = match (first, &row) {
+            (true, _) => self.brackets.then_some(b'['),
+            (false, Some(_)) => Some(b','),
+            (false, None) => Some(b']'),
+        };
+        self.row = row.unwrap_or_default();
+        self.whole = self.row.len();
+        before
     }
 }
 
@@ -409,21 +483,21 @@ pub struct Charged {
     rest: Payload,
     charge: Charge,
     ledger: Option<Arc<Ledger>>,
-    /// Its request's place, let go with the last part.
-    place: Option<OwnedSemaphorePermit>,
+    /// Its request's place and the charge of its head, let go with the last part.
+    request: (Option<OwnedSemaphorePermit>, Charge),
 }
 
 impl Charged {
     pub fn new(body: Payload, charge: Charge, ledger: Option<Arc<Ledger>>) -> Self {
-        Self { rest: body, charge, ledger, place: None }
+        Self { rest: body, charge, ledger, request: Default::default() }
     }
 
     pub fn plain(body: Payload) -> Self {
-        Self { rest: body, charge: Charge::default(), ledger: None, place: None }
+        Self::new(body, Charge::default(), None)
     }
 
-    pub fn keep(&mut self, place: Option<OwnedSemaphorePermit>) {
-        self.place = place;
+    pub fn keep(&mut self, place: Option<OwnedSemaphorePermit>, head: Charge) {
+        self.request = (place, head);
     }
 }
 
@@ -438,16 +512,8 @@ impl hyper::body::Body for Charged {
         if self.rest.is_empty() {
             return Poll::Ready(None);
         }
-        let part = self.rest.part(CHUNK);
-        // One piece is free only when its last byte is written; rows go as they are copied.
-        let whole = matches!(self.rest, Payload::Whole(_));
-        let charge = if self.rest.is_empty() {
-            std::mem::take(&mut self.charge)
-        } else if whole {
-            Charge::default()
-        } else {
-            self.charge.split(part.len())
-        };
+        let (part, free) = self.rest.part(CHUNK);
+        let charge = if self.rest.is_empty() { std::mem::take(&mut self.charge) } else { self.charge.split(free) };
         if let Some(ledger) = &self.ledger {
             ledger.take(part.len(), charge);
         }
@@ -566,34 +632,50 @@ mod tests {
         let budget = Budget::new(64 << 10);
         let (a, b) = (budget.project(), budget.project());
         let soon = || Instant::now() + Duration::from_millis(50);
-        let mut first = budget.charge(Some(&a), 32 << 10, soon()).await.unwrap();
-        assert!(budget.charge(Some(&a), 1, soon()).await.is_none(), "A's half is used");
-        let second = budget.charge(Some(&b), 32 << 10, soon()).await.unwrap();
+        let mut first = budget.charge(Some(&a), 32 << 10, 0, soon()).await.unwrap();
+        assert!(budget.charge(Some(&a), 1, 0, soon()).await.is_none(), "A's half is used");
+        let second = budget.charge(Some(&b), 32 << 10, 0, soon()).await.unwrap();
         assert_eq!(budget.free(), 0);
-        assert!(budget.charge(None, 1, soon()).await.is_none());
+        assert!(budget.charge(None, 1, 0, soon()).await.is_none());
         first.give_back(1 << 10);
         assert_eq!(budget.free(), 1 << 10);
-        assert!(budget.charge(Some(&a), 1 << 10, soon()).await.is_some());
+        assert!(budget.charge(Some(&a), 1 << 10, 0, soon()).await.is_some());
         drop(second);
-        assert!(budget.charge(Some(&b), 40 << 10, soon()).await.is_none(), "never more than half");
+        assert!(budget.charge(Some(&b), 40 << 10, 0, soon()).await.is_none(), "never more than half");
+    }
+
+    #[tokio::test]
+    async fn all_waits_of_a_request_are_one() {
+        let budget = Budget::new(64 << 10);
+        let a = budget.project();
+        let _all = budget.charge(Some(&a), 32 << 10, 0, Instant::now()).await.unwrap();
+        let mut room = Patience::new(&budget, &a, Duration::from_millis(80));
+        let second = tokio::time::sleep(Duration::from_millis(30));
+        assert_eq!(room.wait(second).await, Some(()));
+        assert!(room.left() <= Duration::from_millis(50), "{:?}", room.left());
+        assert!(room.charge(1, 0).await.is_none());
+        assert_eq!(room.left(), Duration::ZERO);
+        assert!(room.wait(std::future::pending::<()>()).await.is_none(), "no time is left");
+        assert_eq!(room.wait(std::future::ready(7)).await, Some(7), "what is there needs none");
     }
 
     #[tokio::test]
     async fn a_body_is_charged_as_it_arrives_and_bounded() {
         let budget = Budget::new(1 << 20);
         let a = budget.project();
+        let mut room = Patience::new(&budget, &a, Duration::from_millis(50));
         let body = http_body_util::Full::new(Bytes::from(vec![7u8; 100 << 10]));
         let until = Instant::now() + Duration::from_secs(1);
-        let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
+        let (bytes, charge) = read_body(&mut room, body, 1 << 20, until).await.unwrap();
         assert_eq!(bytes.len(), 100 << 10);
         assert_eq!(charge.bytes(), 100 << 10, "one part: exactly its size");
         assert_eq!(budget.free(), (1 << 20) - charge.bytes());
         drop(charge);
         // Exactly `max` is taken, a byte more is not.
         let full = http_body_util::Full::new(Bytes::from(vec![7u8; 100 << 10]));
-        assert!(read_body(&budget, &a, full, 100 << 10, until, Duration::from_millis(50)).await.is_ok());
+        assert!(read_body(&mut room, full, 100 << 10, until).await.is_ok());
         let big = http_body_util::Full::new(Bytes::from(vec![7u8; 200 << 10]));
-        let err = read_body(&budget, &a, big, 100 << 10, until, Duration::from_millis(50)).await.err();
+        let err = read_body(&mut room, big, 100 << 10, until).await.err();
         assert_eq!(err, Some(BodyError::TooLarge));
         assert_eq!(budget.free(), 1 << 20, "nothing held after a refusal");
     }
@@ -612,35 +694,57 @@ mod tests {
                 let mut page = Payload::rows(rows(n), brackets);
                 assert_eq!(page.len(), whole.len());
                 let mut out = Vec::new();
+                let mut let_go = 0;
                 while !page.is_empty() {
-                    let part = page.part(max);
+                    let (part, free) = page.part(max);
                     assert!(!part.is_empty() && part.len() <= max);
                     out.extend_from_slice(&part);
+                    let_go += free;
                 }
                 assert_eq!(String::from_utf8(out).unwrap(), whole, "{max} at a time");
+                assert_eq!(let_go, rows(n).iter().map(Bytes::len).sum::<usize>(), "every row once");
             }
         }
     }
 
     #[tokio::test]
-    async fn only_so_many_wait_for_room() {
+    async fn those_who_wait_hold_only_so_much() {
         let budget = Arc::new(Budget::new(64 << 10));
         let a = budget.project();
-        let all = budget.charge(Some(&a), 32 << 10, Instant::now()).await.unwrap();
+        let all = budget.charge(Some(&a), 32 << 10, 0, Instant::now()).await.unwrap();
         let until = Instant::now() + Duration::from_secs(60);
         let mut waiters = tokio::task::JoinSet::new();
-        for _ in 0..WAITING {
+        let mut wait = |holds: usize| {
             let (budget, a) = (budget.clone(), a.clone());
-            waiters.spawn(async move { budget.charge(Some(&a), 1, until).await.is_some() });
+            waiters.spawn(async move { budget.charge(Some(&a), 1, holds, until).await.is_some() });
+        };
+        // One that holds 256 KiB counts for that; those that hold nothing for a connection's buffer.
+        wait(256 << 10);
+        for _ in 0..(WAITING - (256 << 10)) / WAITER {
+            wait(0);
         }
         while budget.waiting.available_permits() > 0 {
             tokio::task::yield_now().await;
         }
-        assert!(budget.charge(Some(&a), 1, until).await.is_none(), "refused at once");
+        assert!(budget.charge(Some(&a), 1, 0, until).await.is_none(), "refused at once");
         let b = budget.project();
-        assert!(budget.charge(Some(&b), 1 << 10, until).await.is_some(), "another project has room and need not wait");
+        assert!(
+            budget.charge(Some(&b), 1 << 10, 0, until).await.is_some(),
+            "another project has room and need not wait"
+        );
         drop(all);
         assert!(waiters.join_all().await.into_iter().all(|got| got), "the others get theirs");
+        assert_eq!(budget.waiting.available_permits(), WAITING);
+    }
+
+    #[test]
+    fn a_head_weighs_what_its_connection_keeps_for_it() {
+        let head = |fill: usize| {
+            let req = hyper::Request::get("/rest/v1/notes?select=id").header("x-fill", "f".repeat(fill));
+            super::head(&req.body(()).unwrap().into_parts().0)
+        };
+        assert_eq!((head(10), head(8000)), (0, 0), "every connection has a buffer of 8 KiB");
+        assert_eq!((head(8 << 10), head(15 << 10), head(32 << 10)), (32 << 10, 32 << 10, 64 << 10));
     }
 
     /// Bodies whose parts are a few bytes each, every one a piece of a large buffer.
@@ -652,7 +756,8 @@ mod tests {
         let parts = buffers.iter().map(|b| Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(b.slice(..10))));
         let body = Parts(parts.collect::<Vec<_>>().into_iter());
         let until = Instant::now() + Duration::from_secs(5);
-        let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
+        let mut room = Patience::new(&budget, &a, Duration::from_millis(50));
+        let (bytes, charge) = read_body(&mut room, body, 1 << 20, until).await.unwrap();
         assert_eq!(bytes.len(), 30_000);
         assert!((30_000..=30_000 + SEGMENT).contains(&charge.bytes()), "a segment more at most: {}", charge.bytes());
         assert!(buffers.iter().all(Bytes::is_unique), "nothing holds the buffers");
@@ -675,7 +780,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_gives_its_charge_back_when_it_is_written() {
         let budget = Budget::new(1 << 20);
-        let charge = budget.charge(None, 200 << 10, Instant::now() + Duration::from_millis(50)).await.unwrap();
+        let charge = budget.charge(None, 200 << 10, 0, Instant::now() + Duration::from_millis(50)).await.unwrap();
         let ledger = Arc::new(Ledger::default());
         let mut body = Charged::new(Bytes::from(vec![1u8; 200 << 10]).into(), charge, Some(ledger.clone()));
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
@@ -694,13 +799,40 @@ mod tests {
         let rows = vec![Bytes::from(vec![b'1'; 1 << 10]); 200];
         let page = Payload::rows(rows, true);
         let len = page.len();
-        let charge = budget.charge(None, len, Instant::now()).await.unwrap();
+        let charge = budget.charge(None, len, 0, Instant::now()).await.unwrap();
         let mut body = Charged::new(page, charge, Some(ledger.clone()));
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!((first.len(), ledger.bytes()), (CHUNK, CHUNK));
+        assert_eq!((first.len(), ledger.bytes()), (CHUNK, 63 << 10), "the rows that are whole in it");
         ledger.written(CHUNK);
-        assert_eq!(budget.free(), (1 << 20) - len + CHUNK, "written: given back");
+        assert_eq!(budget.free(), (1 << 20) - len + (63 << 10), "written: given back");
         drop(body);
+        assert_eq!(budget.free(), 1 << 20);
+    }
+
+    /// A row that is longer than a part is one buffer until its last byte is written, and never there twice.
+    #[tokio::test]
+    async fn a_long_row_is_charged_to_its_end() {
+        let budget = Budget::new(1 << 20);
+        let ledger = Arc::new(Ledger::default());
+        let long = Bytes::from(vec![b'1'; 200 << 10]);
+        let at = long.as_ptr();
+        let page = Payload::rows(vec![long, Bytes::from_static(b"2")], true);
+        let len = page.len();
+        let charge = budget.charge(None, len, 0, Instant::now()).await.unwrap();
+        let mut body = Charged::new(page, charge, Some(ledger.clone()));
+        let mut next = async || body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&next().await[..], b"[");
+        let mut sent = 0;
+        while sent < 200 << 10 {
+            assert_eq!(budget.free(), (1 << 20) - len, "{sent} bytes are written, and none is free");
+            let piece = next().await;
+            assert_eq!(piece.as_ptr(), at.wrapping_add(sent), "a piece of the row itself");
+            sent += piece.len();
+            ledger.written(piece.len() + usize::from(sent == piece.len()));
+        }
+        assert_eq!(budget.free(), (1 << 20) - len + (200 << 10));
+        assert_eq!(&next().await[..], b",2]");
+        ledger.written(3);
         assert_eq!(budget.free(), 1 << 20);
     }
 }

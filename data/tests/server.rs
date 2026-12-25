@@ -1,13 +1,15 @@
-//! The HTTP side against a real Postgres (`OXA_DATA_TEST_PG`, as `pg18.rs`; nothing tested without
-//! it): a request from the address to its rows, the keys and roles, a closed table that answers as
-//! a missing one, and the answers before the service is ready.
+//! The HTTP side against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): a request from the address to
+//! its rows, the keys and roles, a closed table that answers as a missing one, and the answers before the
+//! service is ready.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use data_encoding::HEXLOWER;
 use http_body_util::BodyExt;
 use hyper::Request;
@@ -45,8 +47,7 @@ struct DirectCancel {
 
 impl Cancel for DirectCancel {
     async fn cancel(&self, key: Bytes, _origin: Option<SocketAddr>) {
-        let mut buf = BytesMut::new();
-        frontend::cancel_request(&mut buf, &key).unwrap();
+        let buf = frontend::cancel_request(&key).unwrap();
         let mut s = TcpStream::connect(&self.addr).await.unwrap();
         s.write_all(&buf).await.unwrap();
     }
@@ -106,10 +107,7 @@ async fn get(
 
 #[tokio::test]
 async fn a_request_goes_from_its_address_to_its_rows() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let setup = "DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \

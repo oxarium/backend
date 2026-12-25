@@ -1,6 +1,5 @@
 //! The pipeline against a real Postgres (18 in CI): what the design rests on, proved before it is
-//! built around (`OXA_DATA_TEST_PG=host:port`, a server that trusts `postgres` on loopback; the
-//! test does nothing without it).
+//! built around (`OXA_DATA_TEST_PG=host:port`, a server that trusts `postgres` on loopback).
 //!
 //! - the settings of segment A are seen by the next statement, without `BEGIN`;
 //! - a write is refused under `transaction_read_only`, and `statement_timeout` holds;
@@ -10,6 +9,8 @@
 //! - what a prepared statement answers after DDL and after `DEALLOCATE ALL`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+
+mod common;
 
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,7 @@ const USER: &str = r#"{"role":"authenticated","sub":"u1"}"#;
 
 /// A statement without parameters, prepared every time under a name of its own.
 async fn run(c: &mut Conn<TcpStream>, s: &Settings<'_>, name: &str, sql: &str) -> Outcome {
-    c.exchange(s, &Statement { name, sql, types: &[], prepare: true, close: None }, std::iter::empty()).await.unwrap()
+    c.exchange(s, &Statement { name, sql, types: &[], prepare: true, close: None }, &[]).await.unwrap()
 }
 
 fn text(row: &Bytes, i: usize) -> String {
@@ -62,10 +63,7 @@ fn code(o: &Outcome) -> String {
 
 #[tokio::test]
 async fn the_pipeline_on_postgres() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let mut admin = connect(&addr).await;
     let setup = "DROP TABLE IF EXISTS d, t; DROP FUNCTION IF EXISTS boom(), leave(), dealloc(); \
         DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
@@ -152,7 +150,7 @@ async fn the_pipeline_on_postgres() {
     let started = Instant::now();
     for i in 0..1000 {
         let st = Statement { name: "refused", sql: "SELECT v FROM t", types: &[], prepare: i == 0, close: None };
-        let o = c.exchange(&anon, &st, std::iter::empty()).await.unwrap();
+        let o = c.exchange(&anon, &st, &[]).await.unwrap();
         assert_eq!(code(&o), "42501");
         assert!(o.clean);
     }
@@ -172,10 +170,10 @@ async fn the_pipeline_on_postgres() {
     // 7. A prepared statement after DDL, and after DEALLOCATE ALL.
     let st = Statement { name: "star", sql: "SELECT * FROM t LIMIT 0", types: &[], prepare: true, close: None };
     let pg = settings("postgres", "{}", true, 3000);
-    assert_eq!(code(&c.exchange(&pg, &st, std::iter::empty()).await.unwrap()), "ok");
+    assert_eq!(code(&c.exchange(&pg, &st, &[]).await.unwrap()), "ok");
     assert!(admin.simple("ALTER TABLE t ADD COLUMN w int").await.unwrap().is_none());
     let again = Statement { prepare: false, ..st };
-    let o = c.exchange(&pg, &again, std::iter::empty()).await.unwrap();
+    let o = c.exchange(&pg, &again, &[]).await.unwrap();
     eprintln!("after DDL: {:?}", o.answered.as_ref().err().map(|e| (&e.code, &e.message)));
     assert_eq!(code(&o), "0A000");
     assert!(o.clean);
@@ -183,7 +181,7 @@ async fn the_pipeline_on_postgres() {
     eprintln!("DEALLOCATE ALL in a function: {:?}", o.answered.as_ref().err().map(|e| (&e.code, &e.message)));
     if code(&o) == "ok" {
         // Our settings statement went with it: the next request fails at its Bind.
-        let o = c.exchange(&anon, &again, std::iter::empty()).await.unwrap();
+        let o = c.exchange(&anon, &again, &[]).await.unwrap();
         eprintln!("after DEALLOCATE ALL: {:?}", o.answered.as_ref().err().map(|e| (&e.code, &e.message)));
         assert_eq!(code(&o), "26000");
         assert!(o.clean);
@@ -218,7 +216,7 @@ async fn the_schema_cache_holds_open_objects_only(addr: &str) {
     let load = async |c: &mut Conn<TcpStream>, role: &str, name: &str| {
         let st = Statement { name, sql: oxa_data::catalog::LOAD_SQL, types: &[25, 1009], prepare: true, close: None };
         let params = [Some(role.as_bytes()), Some(&b"{cache}"[..])];
-        let o = c.exchange(&loader, &st, params.into_iter()).await.unwrap();
+        let o = c.exchange(&loader, &st, &params).await.unwrap();
         assert_eq!(code(&o), "ok", "{:?}", o.answered);
         let json = data_row(&o.rows[0]).unwrap()[0].clone().unwrap();
         oxa_data::catalog::build(&json).unwrap()

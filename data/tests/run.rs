@@ -1,13 +1,18 @@
-//! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `pg18.rs`; nothing
-//! tested without it): a broken connection (a read once more, a write not), statements that went
-//! bad, the deadline's cancel, and the schema cache loaded through the pool.
+//! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): a broken
+//! connection (a read once more, a write not), statements that went bad, the deadline's cancel, and the
+//! schema cache loaded through the pool.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
+mod common;
+
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+use oxa_data::budget::{BYTES, Budget, Room};
+use oxa_data::cache::ANSWER_MAX;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::pipeline::Settings;
 use oxa_data::pool::{Dial, Pool};
@@ -43,12 +48,18 @@ struct DirectCancel {
 impl Cancel for DirectCancel {
     async fn cancel(&self, key: Bytes, _origin: Option<std::net::SocketAddr>) {
         self.sent.fetch_add(1, Ordering::Relaxed);
-        let mut buf = BytesMut::new();
-        frontend::cancel_request(&mut buf, &key).unwrap();
+        let buf = frontend::cancel_request(&key).unwrap();
         let mut s = TcpStream::connect(&self.addr).await.unwrap();
         s.write_all(&buf).await.unwrap();
         s.flush().await.unwrap();
     }
+}
+
+/// A cancel that comes too late, as for a commit that has begun: nothing ends by it.
+struct TooLate;
+
+impl Cancel for TooLate {
+    async fn cancel(&self, _key: Bytes, _origin: Option<std::net::SocketAddr>) {}
 }
 
 fn settings(read_only: bool) -> Settings<'static> {
@@ -78,18 +89,14 @@ fn columns(ran: &oxa_data::run::Ran) -> usize {
 
 #[tokio::test]
 async fn a_request_is_tried_again_only_where_that_is_safe() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
         CREATE TABLE run_test.t (a int); INSERT INTO run_test.t VALUES (1); \
-        CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$; \
-        CREATE SCHEMA IF NOT EXISTS _platform; \
-        CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:1'$$";
+        CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$";
     assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
+    common::platform(&mut admin).await;
     let pool = Pool::new(Direct { addr: addr.clone(), dials: AtomicUsize::new(0) }, 2);
     let cancel = DirectCancel { addr: addr.clone(), sent: AtomicUsize::new(0) };
     let dials = || pool_dials(&pool);
@@ -145,11 +152,25 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert_eq!(&busy[..], b"0", "the query ended and its connection is not handed on");
     eprintln!("deadline: {took:?} from start to the answer");
 
+    // The same with a write: it is cancelled, so nothing of it stays.
+    let within = Duration::from_millis(300);
+    let late = run(&pool, &cancel, &request("INSERT INTO t SELECT 2 FROM pg_sleep(5)", true, within)).await;
+    assert!(matches!(late, Err(Failure::Deadline)), "{late:?}");
+    // What the cancel does not reach any more is done, and its answer says so.
+    let done = run(&pool, &TooLate, &request("INSERT INTO t SELECT 3 FROM pg_sleep(0.6)", true, within)).await;
+    let done = done.expect("an answer").outcome;
+    assert_eq!((done.answered.is_ok(), done.tag.as_deref()), (true, Some("INSERT 0 1")));
+    assert!(!done.clean, "its connection is not handed on");
+    // Without an answer a write may be done later; a read is late and no more.
+    let lost = run(&pool, &TooLate, &request("INSERT INTO t SELECT 4 FROM pg_sleep(1.6)", true, within)).await;
+    assert!(matches!(lost, Err(Failure::Lost(_))), "{lost:?}");
+    let late = run(&pool, &TooLate, &request("SELECT pg_sleep(1.6)", false, within)).await;
+    assert!(matches!(late, Err(Failure::Deadline)), "{late:?}");
+    let rows = admin.query_value("SELECT string_agg(a::text, ' ' ORDER BY a) FROM run_test.t").await;
+    assert_eq!(&rows.unwrap().unwrap().unwrap()[..], b"1 3 4");
+
     // The schema cache through the same pool: the version first, the roles' own timeouts.
-    let roles = "DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE run_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+    let roles = "DO $$BEGIN CREATE ROLE run_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
         ALTER SCHEMA run_test OWNER TO run_owner; GRANT USAGE ON SCHEMA run_test TO anon, service_role; \
         GRANT SELECT ON run_test.t TO anon, service_role; \
         CREATE TABLE run_test.open_t (id int8 PRIMARY KEY); ALTER TABLE run_test.open_t ENABLE ROW LEVEL SECURITY; \
@@ -157,7 +178,11 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
         ALTER ROLE anon SET statement_timeout = '5s'";
     assert!(admin.simple(roles).await.unwrap().is_none(), "roles");
     let schemas = ["run_test".to_owned(), "auth".to_owned()];
-    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, Instant::now() + second).await.unwrap();
+    let budget = Budget::new(BYTES);
+    let project = budget.project();
+    let room = Room { budget: &budget, project: &project, wait: second, by: Instant::now() + second, max: ANSWER_MAX };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
+    assert_eq!(budget.free(), BYTES, "what the catalogue answered is let go");
     assert_eq!(cache.version.as_deref(), Some(&b"e:1"[..]));
     assert!(cache.anon.find("run_test", "open_t").is_some());
     assert!(cache.anon.find("run_test", "t").is_none(), "no RLS: closed to anon");
@@ -165,6 +190,15 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert!(cache.authenticated.find("run_test", "open_t").is_none(), "no grant, no USAGE");
     assert_eq!(cache.timeouts.anon, Some(5000));
     assert_eq!(cache.timeouts.authenticated, None);
+
+    // Roles that may reach the same share one schema.
+    let alike = "GRANT USAGE ON SCHEMA run_test TO authenticated; REVOKE SELECT ON run_test.t FROM anon, service_role; \
+        GRANT SELECT ON run_test.open_t TO authenticated, service_role";
+    assert!(admin.simple(alike).await.unwrap().is_none(), "grants");
+    let room = Room { by: Instant::now() + second, ..room };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
+    assert!(cache.service_role.find("run_test", "open_t").is_some());
+    assert!(Arc::ptr_eq(&cache.anon, &cache.authenticated) && Arc::ptr_eq(&cache.anon, &cache.service_role));
 
     admin.simple("ALTER ROLE anon RESET statement_timeout").await.unwrap();
     admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();

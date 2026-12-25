@@ -188,6 +188,9 @@ GET /authors?select=nothing
 GET /authors?nothing=eq.1
 GET /authors?id=nope.1
 GET /authors?id=eq.abc
+GET /authors?id=eq.99999999999999999999
+GET /authors?select=id&born=eq.someday
+GET /authors?select=id&alive=eq.perhaps
 GET /authors?select=id,
 GET /authors?select=id,books(
 GET /authors?order=nothing
@@ -213,6 +216,9 @@ POST /notes?select=id,body,authors(name) ## Prefer: return=representation ## bod
 POST /notes ## body: [{"id":14,"body":"x"},{"body":"y"}]
 POST /notes?columns=id,body&select=id,body,tag ## Prefer: return=representation ## body: [{"id":15,"body":"fifteen","tag":"no"},{"id":16,"body":"sixteen"}]
 POST /notes ## body: {"id":10,"body":"again"}
+POST /notes ## body: {"id":"ten","body":"no number"}
+POST /notes ## body: {"id":99999999999999999999,"body":"a large number"}
+POST /notes ## body: {"id":40,"author_id":999,"body":"nobody's"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=merge-duplicates ## body: {"id":10,"body":"ten merged"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=ignore-duplicates ## body: {"id":10,"body":"ignored"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=merge-duplicates ## body: [{"id":21,"body":"new by merge"},{"id":2,"body":"second merged"}]
@@ -262,5 +268,86 @@ POST /rpc/echo ## body: [{"k":1},{"k":2}]
 POST /notes?columns=id,body,created&select=id,body,created ## Prefer: return=representation,missing=default ## body: [{"id":30,"body":"with date","created":"2026-06-01T00:00:00Z"},{"id":31,"body":"default date"}]
 POST /notes?columns=id,body,created&select=id,body,created ## Prefer: return=representation ## body: [{"id":32,"body":"null date"}]
 GET /notes?select=id,author_id,body,tag,created&order=id
+# --- One object: a write or a call with another number of rows changes nothing
+PATCH /tasks?team=eq.7&select=id,title ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+PATCH /tasks?team=eq.7 ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+PATCH /tasks?id=eq.99&select=id ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: {"title":"none"}
+GET /tasks?order=id
+DELETE /tasks?team=eq.7 ## Accept: application/vnd.pgrst.object+json
+DELETE /tasks?id=eq.99&select=id ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json
+POST /tasks ## Accept: application/vnd.pgrst.object+json ## body: [{"id":5},{"id":6}]
+POST /tasks?select=id ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: [{"id":5},{"id":6}]
+POST /tasks?select=id ## Prefer: return=representation,resolution=merge-duplicates ## Accept: application/vnd.pgrst.object+json ## body: [{"id":1,"team":8},{"id":6,"team":8}]
+POST /tasks?select=id ## Prefer: return=representation,resolution=ignore-duplicates ## Accept: application/vnd.pgrst.object+json ## body: {"id":1,"team":8}
+POST /rpc/add_tasks ## Accept: application/vnd.pgrst.object+json ## body: {"n":2}
+POST /rpc/add_tasks ## Accept: application/vnd.pgrst.object+json ## body: {"n":0}
+GET /rpc/of_team?n=7 ## Accept: application/vnd.pgrst.object+json
+GET /tasks?order=id
+PATCH /tasks?id=eq.4&select=id,title ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: {"title":"one"}
+POST /rpc/add_tasks?select=id ## Accept: application/vnd.pgrst.object+json ## body: {"n":1}
+POST /rpc/add_task?select=id ## Accept: application/vnd.pgrst.object+json
+GET /rpc/of_team?n=1&select=title ## Accept: application/vnd.pgrst.object+json
+GET /rpc/first_author?select=id,name ## Accept: application/vnd.pgrst.object+json
+GET /rpc/add?a=1&b=2 ## Accept: application/vnd.pgrst.object+json
+GET /tasks?order=id
+# --- No more rows than the request allows, and strict preferences
+PATCH /tasks?team=eq.7 ## Prefer: handling=strict, max-affected=2 ## body: {"title":"many"}
+PATCH /tasks?team=eq.7&select=id ## Prefer: return=representation,handling=strict,max-affected=2 ## body: {"title":"many"}
+PATCH /tasks?team=eq.7 ## Prefer: handling=strict, max-affected=2 ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+PATCH /tasks?id=eq.4 ## Prefer: handling=strict, max-affected=0 ## Accept: application/vnd.pgrst.object+json ## body: {"title":"many"}
+DELETE /tasks?team=eq.7 ## Prefer: handling=strict, max-affected=0
+POST /rpc/add_tasks ## Prefer: handling=strict, max-affected=1 ## body: {"n":2}
+POST /rpc/add_task ## Prefer: handling=strict, max-affected=5
+POST /rpc/add ## Prefer: handling=strict, max-affected=5 ## body: {"a":1,"b":2}
+GET /rpc/of_team?n=7 ## Prefer: handling=strict, max-affected=2
+GET /rpc/of_team?n=7&limit=2&order=id ## Prefer: handling=strict, max-affected=2
+PATCH /tasks?team=eq.7 ## Prefer: handling=strict, nonsense, max-affected=5 ## body: {"title":"many"}
+GET /tasks?order=id ## Prefer: handling=strict, nonsense
+GET /tasks?order=id ## Prefer: handling=lenient, nonsense
+PATCH /tasks?team=eq.7&select=id,title&order=id ## Prefer: return=representation,handling=strict,max-affected=3 ## body: {"title":"three"}
+PATCH /tasks?team=eq.7&select=id,title&order=id ## Prefer: return=representation,max-affected=2 ## body: {"title":"lenient"}
+POST /tasks?select=id ## Prefer: return=representation,handling=strict,max-affected=1 ## body: [{"id":7},{"id":8}]
+DELETE /tasks?id=gt.6&select=id ## Prefer: return=representation,handling=strict,max-affected=5
+POST /rpc/add_tasks?select=id ## Prefer: handling=strict, max-affected=1 ## body: {"n":1}
+GET /tasks?order=id ## Prefer: handling=strict, max-affected=1
+# --- How many rows a write had
+POST /tasks ## Prefer: count=exact ## body: [{"id":20,"team":9},{"id":21,"team":9}]
+POST /tasks?select=id ## Prefer: count=exact,return=representation ## body: {"id":22,"team":9}
+POST /tasks?columns=id,team ## Prefer: count=exact,missing=default ## body: [{"id":23,"team":9},{"id":24}]
+POST /tasks ## Prefer: count=exact,resolution=merge-duplicates ## body: [{"id":20,"team":8},{"id":25,"team":9}]
+POST /tasks ## Prefer: count=exact,resolution=merge-duplicates ## body: [{"id":20,"team":8},{"id":25,"team":9}]
+POST /tasks ## Prefer: count=exact,resolution=ignore-duplicates ## body: [{"id":20,"team":7},{"id":26,"team":9}]
+PATCH /tasks?team=eq.9 ## body: {"title":"nine"}
+PATCH /tasks?team=eq.9 ## Prefer: count=exact ## body: {"title":"nine"}
+PATCH /tasks?team=eq.9 ## Prefer: count=exact,handling=strict,max-affected=9 ## body: {"title":"nine"}
+PATCH /tasks?team=eq.9&select=id&order=id ## Prefer: count=exact,return=representation ## body: {"title":"nine"}
+PATCH /tasks?id=eq.99 ## body: {"title":"none"}
+PATCH /tasks?id=eq.99 ## Prefer: count=exact ## body: {"title":"none"}
+PATCH /tasks?id=eq.99&select=id ## Prefer: count=exact,return=representation ## body: {"title":"none"}
+PATCH /tasks?id=eq.20&select=id ## Prefer: return=minimal,return=representation ## body: {"title":"first"}
+DELETE /tasks?id=eq.99 ## Prefer: count=exact
+DELETE /tasks?id=in.(20,21) ## Prefer: count=exact
+DELETE /tasks?id=in.(22,23)&select=id ## Prefer: count=exact,return=representation
+DELETE /tasks?id=eq.24
+GET /tasks?order=id
+# --- Counted calls: a function that writes runs once
+POST /rpc/add_tasks?select=id ## Prefer: count=exact ## body: {"n":2}
+POST /rpc/add_tasks?select=id&limit=1 ## Prefer: count=exact ## body: {"n":2}
+POST /rpc/add_tasks?select=id ## Prefer: count=exact ## body: {"n":0}
+POST /rpc/add_task?select=id ## Prefer: count=exact
+POST /rpc/add ## Prefer: count=exact ## body: {"a":1,"b":2}
+GET /rpc/of_team?n=7&select=id&order=id&limit=2 ## Prefer: count=exact
+GET /rpc/of_team?n=7&select=id&order=id&offset=9 ## Prefer: count=exact
+GET /tasks?order=id
+# --- A set of values
+GET /rpc/numbers?n=5
+GET /rpc/numbers?n=5&limit=2&offset=1
+GET /rpc/numbers?n=5&limit=2&offset=1 ## Prefer: count=exact
+GET /rpc/numbers?n=5 ## Range: 1-2
+GET /rpc/numbers?n=0 ## Prefer: count=exact
+GET /rpc/numbers?n=1500 ## Prefer: count=exact
+POST /rpc/numbers?limit=3 ## body: {"n":5}
+GET /rpc/numbers?n=1 ## Accept: application/vnd.pgrst.object+json
+GET /rpc/numbers?n=2 ## Accept: application/vnd.pgrst.object+json
 # Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
 DELETE /notes

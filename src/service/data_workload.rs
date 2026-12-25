@@ -114,57 +114,57 @@ pub async fn ensure(state: &AppState) -> AppResult<()> {
     let mut tx = state.db.begin().await?;
     let audit = crate::service::AuditCtx::system();
     let current = repo::workloads::lock_by_name(&mut tx, WORKLOAD).await?;
-    if !wanted {
-        let Some((id, _, _)) = current else { return Ok(()) };
-        // The first pass without a project marks the time; one 10 minutes later removes it.
-        let unused_long: bool = sqlx::query_scalar(
-            "UPDATE fleet_state SET data_unused_since = coalesce(data_unused_since, now()) \
-             RETURNING data_unused_since < now() - make_interval(secs => $1)",
-        )
-        .bind(UNUSED_FOR_S as f64)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !unused_long {
-            tx.commit().await?;
-            return Ok(());
-        }
-        repo::workloads::delete(&mut tx, id).await?;
-        sqlx::query("UPDATE fleet_state SET data_unused_since = NULL").execute(&mut *tx).await?;
-        repo::audit::insert(
-            &mut *tx,
-            &audit
-                .event(None, "workload.deleted")
-                .resource(repo::audit::Resource::new("workload", id, WORKLOAD))
-                .meta(serde_json::json!({ "builtin": true, "reason": "data_api_unused" })),
-        )
-        .await?;
-    } else {
-        sqlx::query("UPDATE fleet_state SET data_unused_since = NULL WHERE data_unused_since IS NOT NULL")
-            .execute(&mut *tx)
-            .await?;
-        match current {
-            None => {
-                let id = Uuid::now_v7();
-                match repo::workloads::insert(&mut *tx, id, WORKLOAD, Pool::Edge, replicas, &desired).await {
-                    Ok(()) => {}
-                    Err(err) if crate::error::unique_violation(&err).is_some() => return Ok(()),
-                    Err(err) => return Err(err.into()),
-                }
-                repo::audit::insert(
-                    &mut *tx,
-                    &audit
-                        .event(None, "workload.created")
-                        .resource(repo::audit::Resource::new("workload", id, WORKLOAD))
-                        .meta(serde_json::json!({ "builtin": true, "replicas": replicas, "image": image })),
-                )
-                .await?;
+    // Read without a lock, and written as the last statement: `fleet_state` is one row, which every other
+    // transaction takes when it commits (0109). Held here while the workload's nodes and instances are
+    // waited for, it would close a circle with a node's report. The workload's row keeps two of these apart.
+    let (marked, unused_long): (bool, bool) = sqlx::query_as(
+        "SELECT data_unused_since IS NOT NULL, \
+                COALESCE(data_unused_since < now() - make_interval(secs => $1), false) FROM fleet_state",
+    )
+    .bind(UNUSED_FOR_S as f64)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut told = Vec::new();
+    let changed = match current {
+        None if !wanted => return Ok(()),
+        None => {
+            let id = Uuid::now_v7();
+            match repo::workloads::insert(&mut *tx, id, WORKLOAD, Pool::Edge, replicas, &desired).await {
+                Ok(()) => {}
+                Err(err) if crate::error::unique_violation(&err).is_some() => return Ok(()),
+                Err(err) => return Err(err.into()),
             }
-            Some((id, current_replicas, stored)) => {
-                let stored: Option<ContainerSpec> = serde_json::from_value(stored).ok();
-                if stored.as_ref() == Some(&desired) {
-                    tx.commit().await?;
-                    return Ok(());
-                }
+            repo::audit::insert(
+                &mut *tx,
+                &audit
+                    .event(None, "workload.created")
+                    .resource(repo::audit::Resource::new("workload", id, WORKLOAD))
+                    .meta(serde_json::json!({ "builtin": true, "replicas": replicas, "image": image })),
+            )
+            .await?;
+            true
+        }
+        // The first pass without a project marks the time; one 10 minutes later removes it.
+        Some((id, _, _)) if !wanted && unused_long => {
+            // Its instances go with it, and nothing else tells their nodes: without a new generation an
+            // agent would leave them running until something else changes.
+            let nodes = repo::workloads::delete(&mut tx, id).await?;
+            told = repo::fleet::bump_generations(&mut tx, &nodes, false).await?;
+            repo::audit::insert(
+                &mut *tx,
+                &audit
+                    .event(None, "workload.deleted")
+                    .resource(repo::audit::Resource::new("workload", id, WORKLOAD))
+                    .meta(serde_json::json!({ "builtin": true, "reason": "data_api_unused" })),
+            )
+            .await?;
+            true
+        }
+        Some(_) if !wanted => false,
+        Some((id, current_replicas, stored)) => {
+            let stored: Option<ContainerSpec> = serde_json::from_value(stored).ok();
+            let follows = stored.as_ref() != Some(&desired);
+            if follows {
                 // Replicas stay as an operator set them; only the spec follows.
                 repo::workloads::update(&mut tx, id, current_replicas, Some(&desired)).await?;
                 repo::audit::insert(
@@ -176,11 +176,26 @@ pub async fn ensure(state: &AppState) -> AppResult<()> {
                 )
                 .await?;
             }
+            follows
         }
+    };
+    if changed {
+        repo::fleet::notify_scheduler(&mut tx).await?;
     }
-    repo::fleet::notify_scheduler(&mut tx).await?;
+    let unused = !wanted && !changed;
+    if unused != marked {
+        sqlx::query(
+            "UPDATE fleet_state SET data_unused_since = CASE WHEN $1 THEN COALESCE(data_unused_since, now()) END",
+        )
+        .bind(unused)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
-    state.fleet.kick_scheduler();
+    state.fleet.hub.publish_all(&told);
+    if changed {
+        state.fleet.kick_scheduler();
+    }
     Ok(())
 }
 

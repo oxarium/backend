@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The same requests to oxa-data and to PostgREST (data/conformance/requests.txt), the answers
-# compared: status, Content-Range, media type and body (JSON with its keys sorted, else as is).
+# compared: status, Content-Range, media type and body (JSON with its keys sorted, else as is). A body that
+# differs only in what a database error may tell a visitor is named `withheld`, not `body`.
 # A difference that known-differences.json does not list fails the run, and so does an entry that
 # no difference needs any more.
 #
@@ -14,7 +15,7 @@ mkdir -p "$OUT"
 : > "$OUT/answers.txt"
 
 # The known differences, one "request<TAB>field" a line: a request is the line of requests.txt, or
-# its beginning when it ends with *; a field is status, content-range, content-type, body or *.
+# its beginning when it ends with *; a field is status, content-range, content-type, body, withheld or *.
 mapfile -t known < <(jq -r '.differences[] | [.request, (.field // "*")] | @tsv' "$KNOWN")
 declare -A used=()
 
@@ -38,6 +39,14 @@ ask() { # server base method target headers… → "status<TAB>content-range<TAB
 
 body() { # the body as compared
   if jq -e . "$1" > /dev/null 2>&1; then jq -cS . "$1"; else cat "$1"; fi
+}
+
+told() { # of an error of Postgres (its code has five characters): the code and the message without the value it
+  # quotes; what a constraint's message quotes are names, so that one stays whole
+  jq -cS 'if type == "object" and (.code | type) == "string" and (.code | test("^[0-9A-Z]{5}$"))
+          then {code, message: (if .code | startswith("23") then .message
+                                else .message | gsub("(: )?\"[^\"]*\" ?"; "") end)}
+          else . end' <<< "$1" 2> /dev/null || printf '%s' "$1"
 }
 
 is_known() { # request field
@@ -83,7 +92,9 @@ while IFS= read -r line || [ -n "$line" ]; do
   [ "$o_status" = "$p_status" ] || differs+=(status)
   [ "$o_range" = "$p_range" ] || differs+=(content-range)
   [ "$o_type" = "$p_type" ] || differs+=(content-type)
-  [ "$o_body" = "$p_body" ] || differs+=(body)
+  if [ "$o_body" != "$p_body" ]; then
+    if [ "$(told "$o_body")" = "$(told "$p_body")" ]; then differs+=(withheld); else differs+=(body); fi
+  fi
   if [ ${#differs[@]} = 0 ]; then same=$((same + 1)); continue; fi
   unlisted=()
   for f in "${differs[@]}"; do is_known "$line" "$f" || unlisted+=("$f"); done

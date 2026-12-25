@@ -6,13 +6,15 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::TestApp;
 use http::StatusCode;
 use oxarium_backend::domain::{EnvironmentKind, Pool};
-use oxarium_backend::fleet::listener;
+use oxarium_backend::fleet::{listener, scheduler};
 use oxarium_backend::repo::data_api::DataApiRow;
 use oxarium_backend::service::data_revocations::{self as revocations, Scope};
-use oxarium_backend::service::data_workload;
+use oxarium_backend::service::{data_snapshot, data_workload};
 use serde_json::json;
 use sqlx::postgres::PgListener;
 use uuid::Uuid;
@@ -235,6 +237,81 @@ async fn switching_on_is_known_here_before_the_answer() {
     assert!(generation().await > at_first, "oxa-data hears of it after that");
 }
 
+/// The LISTEN connection is cut, and before it is back a session ends and the setting changes: no
+/// notification reaches this replica, and the long-polls it holds answer all the same once it listens again.
+#[tokio::test]
+async fn held_long_polls_hear_what_was_written_while_nothing_listened() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let path = format!("/v1/projects/{project}/data-api");
+    app.patch(&path, &owner.auth, json!({ "enabled": true, "server_bypasses_rls": false }))
+        .await
+        .assert(StatusCode::OK, "");
+    revocations::sessions_ended(&app.state, Scope::Project(project), None, &[Uuid::now_v7()]).await;
+    let _fleet = app.start_fleet().await;
+    let listening = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle' \
+               AND query LIKE 'LISTEN %oxarium_data_revocations%'",
+        )
+        .fetch_optional(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    let mut pid = None;
+    for _ in 0..200 {
+        pid = listening().await;
+        if pid.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pid = pid.expect("a LISTEN connection");
+    // What it asked for when it came up is read.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (seq, generation): (i64, i64) =
+        sqlx::query_as("SELECT (SELECT max(seq) FROM data_revocations), data_generation FROM fleet_state")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    let held = Duration::from_secs(30);
+    let state = app.state.clone();
+    let ended = tokio::spawn(async move { revocations::long_poll(&state, Some(seq), held, None).await });
+    let state = app.state.clone();
+    let served = tokio::spawn(async move { data_snapshot::long_poll(&state, generation, held, None).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!ended.is_finished() && !served.is_finished(), "nothing is newer yet: both are held");
+
+    // In one transaction, without the notifications that a listener would have had: the triggers' own are
+    // sent with this commit, when nobody listens.
+    let session = Uuid::now_v7();
+    let mut tx = app.owner_db.begin().await.unwrap();
+    let cut: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)").bind(pid).fetch_one(&mut *tx).await.unwrap();
+    assert!(cut);
+    let at = std::time::Instant::now();
+    sqlx::query("INSERT INTO data_revocations (project_id, session_ids, before) VALUES ($1, $2, now())")
+        .bind(project)
+        .bind(vec![session])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE project_data_api SET max_rows = 77 WHERE project_id = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), ended).await;
+    let answer = ended.expect("the revocations' poll answers").unwrap().unwrap().expect("something newer");
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer["entries"][0]["session_ids"], json!([session]), "{answer}");
+    let served = tokio::time::timeout(Duration::from_secs(2).saturating_sub(at.elapsed()), served).await;
+    assert!(served.expect("the snapshot's poll answers").unwrap().unwrap().is_some());
+}
+
 /// The workload `data` (fleet-protocol.md "Data API service"): there while a project has the API on,
 /// behind its egress list, and gone 10 minutes after the last one.
 #[tokio::test]
@@ -272,6 +349,82 @@ async fn the_data_workload_lives_while_a_project_has_the_api_on() {
         .unwrap();
     data_workload::ensure(&app.state).await.unwrap();
     assert!(spec().await.is_none(), "gone 10 minutes after the last project");
+}
+
+/// The scheduler and the workload's upkeep at the same moment: whoever changes an instance takes the fleet's
+/// one row last, when it commits, and so does the upkeep, so neither waits for the other in a circle.
+#[tokio::test]
+async fn the_data_workload_goes_while_its_instance_changes() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("DATA_IMAGE".to_owned(), "registry.example/oxa-data:0.1.0".to_owned());
+        env.insert("DATA_ADDR".to_owned(), "10.90.0.1:18444".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "On").await;
+    switch(&app, project, true).await;
+    data_workload::ensure(&app.state).await.unwrap();
+    let fleet = app.start_fleet().await;
+    let edge = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
+    // The simulated agent's own version is older than the list of addresses it has to open.
+    sqlx::query("UPDATE nodes SET agent_version = '0.5.0'").execute(&app.owner_db).await.unwrap();
+    assert!(!scheduler::run_pass(&app.state, true).await.unwrap().skipped);
+    let instances = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT i.id FROM instances i JOIN system_workloads w ON w.id = i.workload_id WHERE w.name = 'data'",
+        )
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    let placed = instances().await;
+    assert_eq!(placed.len(), 1, "one instance of it");
+    let holds = edge.desired(0, 0).await;
+    holds.assert(200, "");
+    assert_eq!(holds.body["instances"][0]["id"], json!(placed[0]), "{}", holds.text);
+    let since = holds.body["generation"].as_i64().unwrap();
+
+    // No project uses it any more, for eleven minutes: the upkeep takes it away.
+    switch(&app, project, false).await;
+    sqlx::query("UPDATE fleet_state SET data_unused_since = now() - interval '11 minutes'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    // A change of the instance's state that has not committed yet …
+    let mut change = app.owner_db.begin().await.unwrap();
+    sqlx::query("UPDATE instances SET state = 'running' WHERE id = $1 AND state <> 'running'")
+        .bind(placed[0])
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    let state = app.state.clone();
+    let upkeep = tokio::spawn(async move { data_workload::ensure(&state).await });
+    let mut waits = false;
+    for _ in 0..200 {
+        waits = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() \
+               AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM system_workloads%')",
+        )
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+        if waits {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(waits, "the upkeep waits for the instance's row");
+    // … and commits: its triggers move the generation of the routes then.
+    change.commit().await.expect("the change commits");
+    upkeep.await.unwrap().expect("the upkeep goes on after it");
+    assert!(instances().await.is_empty(), "the workload is gone with its instance");
+    // The node's agent hears of it: it stops the instance now, and not when something else changes.
+    let now = edge.desired(since, 0).await;
+    now.assert(200, "");
+    assert_eq!(now.body["instances"], json!([]), "{}", now.text);
+    let marked: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT data_unused_since FROM fleet_state").fetch_one(&app.owner_db).await.unwrap();
+    assert!(marked.is_none(), "nothing is left to take away");
 }
 
 /// `DATA_ADDR=:port` is the overlay address of the node on this machine, not the first node's: a

@@ -1,15 +1,18 @@
-//! `auth.data_api_embed_too_large()` costs the planner nothing (`OXA_DATA_TEST_PG`, as `pg18.rs`;
-//! nothing tested without it): on a table of a million rows, the plans of the planner's SQL are the
-//! same with the function and with a plain `NULL` in its place. A copy that is `PARALLEL UNSAFE`
-//! (a function's default) shows what is at stake: it takes the parallel plan away from the whole
-//! statement.
+//! `auth.data_api_embed_too_large()` costs the planner nothing (`OXA_DATA_TEST_PG`, as `common`): on a
+//! table of a million rows, the plans of the planner's SQL are the same with the function and with a plain
+//! `NULL` in its place. A copy that is `PARALLEL UNSAFE` (a function's default) shows what is at stake: it
+//! takes the parallel plan away from the whole statement.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+
+mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+use oxa_data::budget::{BYTES, Budget, Room};
+use oxa_data::cache::ANSWER_MAX;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::parse::{Limits, parse_query};
 use oxa_data::plan::{Count, EMBED_TOO_LARGE, EMBED_TOO_LARGE_SQL, PlanLimits, Read, Role, plan_read};
@@ -41,8 +44,7 @@ struct DirectCancel {
 impl Cancel for DirectCancel {
     async fn cancel(&self, key: Bytes, _origin: Option<std::net::SocketAddr>) {
         self.sent.fetch_add(1, Ordering::Relaxed);
-        let mut buf = BytesMut::new();
-        frontend::cancel_request(&mut buf, &key).unwrap();
+        let buf = frontend::cancel_request(&key).unwrap();
         let mut s = TcpStream::connect(&self.addr).await.unwrap();
         s.write_all(&buf).await.unwrap();
         s.flush().await.unwrap();
@@ -82,10 +84,7 @@ async fn plan_of(admin: &mut Conn<TcpStream>, sql: &str) -> String {
 
 #[tokio::test]
 async fn the_embed_function_leaves_the_plan_alone() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
+    let Some(addr) = common::pg() else { return };
     let stream = TcpStream::connect(&addr).await.unwrap();
     let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
     let started = std::time::Instant::now();
@@ -106,8 +105,10 @@ async fn the_embed_function_leaves_the_plan_alone() {
     let pool = Pool::new(Direct { addr: addr.clone() }, 2);
     let cancel = DirectCancel { addr: addr.clone(), sent: AtomicUsize::new(0) };
     let schemas = ["embed_test".to_owned()];
-    let cache =
-        oxa_data::cache::load(&pool, &cancel, &schemas, Instant::now() + Duration::from_secs(10)).await.unwrap();
+    let budget = Budget::new(BYTES);
+    let (project, wait) = (budget.project(), Duration::from_secs(10));
+    let room = Room { budget: &budget, project: &project, wait, by: Instant::now() + wait, max: ANSWER_MAX };
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, room).await.unwrap();
 
     let mut parallel = 0;
     for (relation, q, count) in [

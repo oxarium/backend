@@ -4,14 +4,16 @@
 //! - **A farewell or EOF on an idle connection** (the pool's look): nothing was sent, so any
 //!   request, a write too, takes another connection.
 //! - **The connection broke after the request was sent:** a read is sent once more on another
-//!   connection; a write may have committed, so it is not, and the answer is `503` with
-//!   `Retry-After: 1` ([`Failure::Lost`]).
+//!   connection; a write may have committed, so it is not ([`Failure::Lost`]), and the answer is a
+//!   `503` that says so and does not ask for the same again.
 //! - **A prepared statement went bad** (`0A000` after DDL, `26000` after a function ran `DEALLOCATE
 //!   ALL`): nothing committed. The connection's statements are dropped on both sides and the
 //!   request is sent once more on it.
 //! - **The deadline:** the query is cancelled from outside (a function can raise its own
-//!   `statement_timeout`), and the connection is closed, never handed on after a cancel. If the
-//!   cancel does not end it within [`CANCEL_GRACE`], it is just closed.
+//!   `statement_timeout`), and the connection is closed, never handed on after a cancel. What it
+//!   answers within [`CANCEL_GRACE`] counts: a commit that has begun is not cancelled. A write
+//!   that does not answer by then may still commit ([`Failure::Lost`]).
+//! - **Far more rows than an answer may have:** a read is cancelled in the same way ([`Outcome::left`]).
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -20,6 +22,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::time::Instant;
 
+use crate::budget::Room;
 use crate::conn::{ConnError, Outcome};
 use crate::pipeline::{Settings, Statement};
 use crate::pool::{Dial, Lease, Pool};
@@ -27,6 +30,8 @@ use crate::statements::goes_bad;
 
 /// How long a cancelled query may take to end.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(1);
+/// `query_canceled`
+const CANCELLED: &str = "57014";
 
 /// Asks for a running query to be cancelled: the connection's key (`BackendKeyData`), sent to where
 /// the connection goes.
@@ -44,8 +49,8 @@ pub struct Request<'a> {
     /// The longest it waits for a connection (then `503`).
     pub queue: Instant,
     pub deadline: Instant,
-    /// Where the rows are charged as they arrive (the server's requests; not the loader's).
-    pub rows: Option<crate::budget::Room<'a>>,
+    /// Where the rows are charged as they arrive, and how many there may be (none: tests).
+    pub rows: Option<Room<'a>>,
 }
 
 /// What came back, and what the caller does with the schema cache.
@@ -60,25 +65,39 @@ pub struct Ran {
 pub enum Failure {
     /// No connection could be had (the router, the database): nothing ran. `503`.
     Unavailable(ConnError),
-    /// A write was sent and the connection broke before its answer: it may have committed.
-    /// `503` with `Retry-After: 1`.
+    /// It was sent, a read twice, and the connection broke before the answer: a write may have
+    /// committed. `503`.
     Lost(ConnError),
-    /// The deadline passed; the query was cancelled.
+    /// The deadline passed and the query was cancelled: it has changed nothing.
     Deadline,
 }
 
 /// Runs a request. The pool's place is held until it returns.
 pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'_>) -> Result<Ran, Failure> {
+    run_for(pool, cancel, req, std::future::pending()).await
+}
+
+/// The same for somebody who may go away ([`Pool::get_for`]): a request that still waits for its
+/// connection then is given up, one that has it runs to its end.
+pub async fn run_for<D: Dial, C: Cancel>(
+    pool: &Pool<D>,
+    cancel: &C,
+    req: &Request<'_>,
+    gone: impl Future<Output = ()>,
+) -> Result<Ran, Failure> {
     let mut resent_read = false;
     let mut resent_bad = false;
     let mut version = None;
     // Waiting for a place is bounded by the queue; a second try only by the deadline.
-    let mut lease = get(pool, req.queue.min(req.deadline)).await?;
+    let mut lease = get(pool, req.queue.min(req.deadline), gone).await?;
+    // The rows wait for room as long as the queue left of it.
+    let left = req.queue.saturating_duration_since(Instant::now());
+    let rows = req.rows.map(|room| Room { wait: room.wait.min(left), ..room });
     loop {
         if lease.version.is_some() {
             version = lease.version.take();
         }
-        let sent = exchange(&mut lease, cancel, req).await;
+        let sent = exchange(&mut lease, cancel, req, rows).await;
         match sent {
             Ok((outcome, close_skipped)) => {
                 let bad = !resent_bad && outcome.answered.as_ref().err().is_some_and(|e| goes_bad(&e.code));
@@ -91,7 +110,7 @@ pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'
                     resent_bad = true;
                     if !keep {
                         drop(lease);
-                        lease = get(pool, req.deadline).await?;
+                        lease = get(pool, req.deadline, std::future::pending()).await?;
                     }
                     continue;
                 }
@@ -107,7 +126,7 @@ pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'
                     return Err(Failure::Lost(e));
                 }
                 resent_read = true;
-                lease = get(pool, req.deadline).await?;
+                lease = get(pool, req.deadline, std::future::pending()).await?;
             }
         }
     }
@@ -126,8 +145,12 @@ async fn resync<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(lease: 
     }
 }
 
-async fn get<D: Dial>(pool: &Pool<D>, deadline: Instant) -> Result<Lease<D::Stream>, Failure> {
-    match tokio::time::timeout_at(deadline, pool.get()).await {
+async fn get<D: Dial>(
+    pool: &Pool<D>,
+    deadline: Instant,
+    gone: impl Future<Output = ()>,
+) -> Result<Lease<D::Stream>, Failure> {
+    match tokio::time::timeout_at(deadline, pool.get_for(gone)).await {
         Ok(Ok(lease)) => Ok(lease),
         Ok(Err(e)) => Err(Failure::Unavailable(e)),
         Err(_) => Err(Failure::Unavailable(ConnError::Timeout)),
@@ -141,7 +164,12 @@ enum Sent {
 
 /// The exchange, and whether the `Close` that made room was skipped (an error before it): then the
 /// statement it named is still prepared on the server.
-async fn exchange<S, C>(lease: &mut Lease<S>, cancel: &C, req: &Request<'_>) -> Result<(Outcome, bool), Sent>
+async fn exchange<S, C>(
+    lease: &mut Lease<S>,
+    cancel: &C,
+    req: &Request<'_>,
+    rows: Option<Room<'_>>,
+) -> Result<(Outcome, bool), Sent>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     C: Cancel,
@@ -156,25 +184,36 @@ where
         close: used.close.as_deref(),
     };
     let (key, origin) = (pooled.conn.cancel_key.clone(), pooled.conn.origin);
+    let mut late = false;
     let result = {
-        let fut = pooled.conn.exchange_charged(&req.settings, &statement, req.params.iter().copied(), req.rows);
+        let fut = pooled.conn.exchange_charged(&req.settings, &statement, req.params, rows);
         tokio::pin!(fut);
         tokio::select! {
             r = &mut fut => Some(r),
             () = tokio::time::sleep_until(req.deadline) => {
-                if let Some(key) = key {
-                    cancel.cancel(key, origin).await;
+                late = true;
+                if let Some(key) = &key {
+                    cancel.cancel(key.clone(), origin).await;
                 }
-                // Whatever it answers now, the connection is not handed on.
-                let _ = tokio::time::timeout(CANCEL_GRACE, &mut fut).await;
-                None
+                tokio::time::timeout(CANCEL_GRACE, &mut fut).await.ok()
             }
         }
     };
     match result {
-        None => Err(Sent::Deadline),
-        Some(Err(e)) => Err(Sent::Broken(e)),
-        Some(Ok(outcome)) => {
+        None if req.write => Err(Sent::Broken(ConnError::Timeout)),
+        Some(Err(e)) if req.write || !late => Err(Sent::Broken(e)),
+        None | Some(Err(_)) => Err(Sent::Deadline),
+        Some(Ok(outcome)) if late && outcome.answered.as_ref().is_err_and(|e| e.code == CANCELLED) => {
+            Err(Sent::Deadline)
+        }
+        Some(Ok(mut outcome)) => {
+            // The cancel may still be on its way: whoever had the connection next would get it.
+            outcome.clean &= !late;
+            if outcome.left
+                && let Some(key) = key
+            {
+                cancel.cancel(key, origin).await;
+            }
             if used.prepare && !outcome.parsed {
                 lease.pooled.prepared.failed(req.sql, req.types);
             }

@@ -25,9 +25,12 @@
 //! row limit per parent, and a to-many level keeps a running sum of the built JSON's size: past the
 //! cap a platform function raises `54000`.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 
+use crate::body::Text;
 use crate::parse::{Condition, Field, IsValue, Join, JsonKey, JsonStep, Op, Operand, OrderTerm, Query, SelectItem};
 use crate::schema::{Column, ForeignKey, RelationId, Schema, oid};
 
@@ -61,6 +64,9 @@ pub struct PlanLimits {
     pub max_values: usize,
     /// Conditions the statement holds, those inside each `EXISTS` included.
     pub max_conditions: usize,
+    /// Bytes of the statement's text. The other limits bound a read's (names of 63 bytes come to about
+    /// 1 MiB); an insert repeats its columns for each set of keys.
+    pub max_sql: usize,
 }
 
 impl Default for PlanLimits {
@@ -73,6 +79,7 @@ impl Default for PlanLimits {
             max_embeds: 50,
             max_values: 4000,
             max_conditions: 500,
+            max_sql: 512 << 10,
         }
     }
 }
@@ -90,7 +97,7 @@ pub struct Read<'a> {
 /// A parameter, sent as text and read by Postgres as `type_oid` (0: Postgres infers it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
-    pub value: String,
+    pub value: Text,
     pub type_oid: u32,
 }
 
@@ -98,6 +105,20 @@ pub struct Param {
 pub struct Plan {
     pub sql: String,
     pub params: Vec<Param>,
+}
+
+impl Plan {
+    /// What it takes in memory while it runs, without the request's body.
+    pub fn weight(&self) -> usize {
+        // Each parameter, and its places in the lists of types and of values that are sent.
+        let each = size_of::<Param>() + size_of::<u32>() + size_of::<Option<&[u8]>>();
+        self.sql.capacity() + self.params.iter().map(|p| each + p.value.own()).sum::<usize>()
+    }
+
+    /// Whether a parameter is a piece of the request's body, which then stays whole.
+    pub fn holds_body(&self) -> bool {
+        self.params.iter().any(|p| matches!(p.value, Text::Body(_)))
+    }
 }
 
 /// A refusal, as PostgREST answers it. Like [`crate::parse::ParseError`], its message may repeat
@@ -120,9 +141,29 @@ fn too_many(what: &str, limit: usize) -> PlanError {
     refuse(400, "PGRST100", format!("too many {what}: at most {limit}"))
 }
 
+fn too_long(limit: usize) -> PlanError {
+    let message = format!("the statement for this request is longer than {} KiB: ask for fewer columns", limit >> 10);
+    refuse(400, "PGRST100", message)
+}
+
+/// The longest name of a body that a message repeats, in characters: twice what one of Postgres can have.
+const NAME_MAX: usize = 126;
+
+/// A name of a body as a message repeats it. (Those of the address are as short as a request's head.)
+fn short(name: &str) -> Cow<'_, str> {
+    match name.char_indices().nth(NAME_MAX) {
+        Some((end, _)) => Cow::Owned(format!("{}\u{2026}", &name[..end])),
+        None => Cow::Borrowed(name),
+    }
+}
+
 /// The function a level calls when it passes its cap. It lives in `auth`, next to `auth.uid()`,
 /// which the API's roles use anyway: they get no USAGE on the platform's own schema.
 pub const EMBED_TOO_LARGE: &str = "auth.data_api_embed_too_large()";
+
+/// What it says.
+pub const EMBED_TOO_LARGE_SAYS: &str =
+    "embedded result too large: select fewer rows or columns, or give the database more memory";
 
 /// Its definition, as the node applies it with the Data API's roles (there also owned by `postgres`).
 /// `STABLE PARALLEL SAFE`: a function's default, `VOLATILE PARALLEL UNSAFE`, would take the parallel
@@ -137,6 +178,33 @@ GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated
 
 /// The arguments of one `json_build_object` (Postgres takes at most 100).
 const PAIRS_PER_OBJECT: usize = 50;
+
+/// From so many values on a statement is long ([`long`]).
+const LONG: usize = 500;
+
+/// Whether the statement of a request may be a long one, which takes milliseconds of the processor to write:
+/// by its query as it came, before anything is made of it. A `*` counts as the columns of the widest relation,
+/// an embed for the foreign keys that are looked through.
+pub fn long(query: &str, schema: &Schema) -> bool {
+    let (star, embed) = (schema.widest(), 1 + schema.foreign_keys().len() / 8);
+    let bytes = query.as_bytes();
+    let read = |i: usize| match bytes[i] {
+        b'%' => match bytes.get(i + 1..i + 3) {
+            Some(b"2A" | b"2a") => b'*',
+            Some(b"2C" | b"2c") => b',',
+            Some(b"28") => b'(',
+            _ => 0,
+        },
+        b => b,
+    };
+    let values = (0..bytes.len()).map(|i| match read(i) {
+        b'*' => star,
+        b',' => 1,
+        b'(' => embed,
+        _ => 0,
+    });
+    values.sum::<usize>() > LONG
+}
 
 pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Result<Plan, PlanError> {
     let Some(root) = schema.find(read.schema, read.relation) else {
@@ -153,17 +221,25 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
         schema,
         limits,
         role: read.role,
-        params: Vec::new(),
+        params: Vec::with_capacity(counts.values),
         aliases: 0,
         conditions: 0,
-        placed: Vec::new(),
+        placed: HashMap::new(),
         source: None,
     };
     let sql = w.statement(&node, read.count)?;
-    if w.params.len() > limits.max_values {
+    finished(sql, w.params, limits)
+}
+
+/// The plan, if its text and its parameters are within the limits.
+fn finished(sql: String, params: Vec<Param>, limits: &PlanLimits) -> Result<Plan, PlanError> {
+    if params.len() > limits.max_values {
         return Err(too_many("parameters", limits.max_values));
     }
-    Ok(Plan { sql, params: w.params })
+    if sql.len() > limits.max_sql {
+        return Err(too_long(limits.max_sql));
+    }
+    Ok(Plan { sql, params })
 }
 
 // The resolved request.
@@ -257,7 +333,8 @@ fn build<'q>(
     counts: &mut Counts<'_>,
 ) -> Result<Node<'q>, PlanError> {
     let relation = schema.relation(rel);
-    let mut items = Vec::new();
+    let named = select.iter().map(|i| if matches!(i, SelectItem::Star) { relation.columns.len() } else { 1 });
+    let mut items = Vec::with_capacity(named.sum::<usize>().min(counts.limits.max_values - counts.values));
     for item in select {
         match item {
             SelectItem::Star => {
@@ -582,7 +659,27 @@ fn count_key(node: &Node<'_>) -> Option<String> {
 // SQL.
 
 pub(crate) fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    let mut out = String::with_capacity(name.len() + 2);
+    push_ident(&mut out, name);
+    out
+}
+
+fn push_ident(out: &mut String, name: &str) {
+    out.push('"');
+    for (i, part) in name.split('"').enumerate() {
+        out.push_str(if i > 0 { "\"\"" } else { "" });
+        out.push_str(part);
+    }
+    out.push('"');
+}
+
+/// `table."column"`.
+fn column_of(table: &str, name: &str) -> String {
+    let mut out = String::with_capacity(table.len() + name.len() + 3);
+    out.push_str(table);
+    out.push('.');
+    push_ident(&mut out, name);
+    out
 }
 
 /// `{"a","b\"c"}`: every element quoted, so Postgres reads none of them as NULL or as syntax.
@@ -666,47 +763,68 @@ fn checked(json: String, sizes: &[String], cap: u64) -> String {
     }
 }
 
-/// One JSON object from (key parameter, value) pairs, in their order. Past 50 pairs the objects
-/// are joined as text.
+/// A JSON object of keys and values. `json_build_object` takes 50 pairs: more are several objects, whose texts
+/// are joined once, so a wide row costs what it is long.
 fn object(pairs: &[(String, String)]) -> String {
-    let chunks: Vec<String> = pairs
-        .chunks(PAIRS_PER_OBJECT)
-        .map(|c| {
-            let args: Vec<String> = c.iter().map(|(k, v)| format!("{k}, {v}")).collect();
-            format!("pg_catalog.json_build_object({})", args.join(", "))
-        })
-        .collect();
-    match chunks.split_first() {
-        None => "pg_catalog.json_build_object()".to_owned(),
-        Some((first, rest)) => rest.iter().fold(first.clone(), |acc, c| {
-            format!(
-                "(pg_catalog.left(({acc})::pg_catalog.text, -1) || ',' || pg_catalog.substr(({c})::pg_catalog.text, 2))::pg_catalog.json"
-            )
-        }),
+    let mut sql = String::with_capacity(pairs.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() + 256);
+    let build = |sql: &mut String, pairs: &[(String, String)]| {
+        sql.push_str("pg_catalog.json_build_object(");
+        for (i, (key, value)) in pairs.iter().enumerate() {
+            sql.push_str(if i > 0 { ", " } else { "" });
+            sql.push_str(key);
+            sql.push_str(", ");
+            sql.push_str(value);
+        }
+        sql.push(')');
+    };
+    if pairs.len() <= PAIRS_PER_OBJECT {
+        build(&mut sql, pairs);
+        return sql;
     }
+    sql.push_str("('{' || pg_catalog.array_to_string(ARRAY[");
+    for (i, some) in pairs.chunks(PAIRS_PER_OBJECT).enumerate() {
+        sql.push_str(if i > 0 { ", " } else { "" });
+        sql.push_str("pg_catalog.left(pg_catalog.substr((");
+        build(&mut sql, some);
+        sql.push_str(")::pg_catalog.text, 2), -1)");
+    }
+    sql.push_str("], ',') || '}')::pg_catalog.json");
+    sql
 }
 
 /// The columns a level's JSON reads from its page, each once: `alias."name"`.
 struct Row {
     alias: String,
     columns: Vec<String>,
+    /// The same names, once there are more than [`FEW`].
+    known: HashSet<String>,
 }
+
+/// Up to so many names are compared one by one.
+const FEW: usize = 32;
 
 impl Row {
     fn new(alias: &str) -> Self {
-        Self { alias: alias.to_owned(), columns: Vec::new() }
+        Self { alias: alias.to_owned(), columns: Vec::new(), known: HashSet::new() }
     }
 
     fn col(&mut self, name: &str) -> String {
-        if !self.columns.iter().any(|c| c == name) {
+        let known =
+            if self.known.is_empty() { self.columns.iter().any(|c| c == name) } else { self.known.contains(name) };
+        if !known {
             self.columns.push(name.to_owned());
+            if self.columns.len() == FEW {
+                self.known.extend(self.columns.iter().cloned());
+            } else if self.columns.len() > FEW {
+                self.known.insert(name.to_owned());
+            }
         }
-        format!("{}.{}", self.alias, ident(name))
+        column_of(&self.alias, name)
     }
 
     /// The page's select list, on the table alias `t`.
     fn projection(&self, t: &str) -> String {
-        let columns: Vec<String> = self.columns.iter().map(|c| format!("{t}.{}", ident(c))).collect();
+        let columns: Vec<String> = self.columns.iter().map(|c| column_of(t, c)).collect();
         columns.join(", ")
     }
 }
@@ -721,7 +839,7 @@ impl Parent<'_> {
     fn col(&mut self, name: &str) -> String {
         match self {
             Self::Row(r) => r.col(name),
-            Self::Table(t) => format!("{t}.{}", ident(name)),
+            Self::Table(t) => column_of(t, name),
         }
     }
 }
@@ -744,7 +862,7 @@ struct Writer<'s, 'q> {
     /// an `EXISTS` repeats an embed's filters, and each repeat reuses the parameter, so the
     /// parameters never hold more bytes than the request. By place, not by value: `a=eq.1&b=eq.1`
     /// and `a=eq.1&b=eq.2` stay one statement text.
-    placed: Vec<(Place<'q>, String)>,
+    placed: HashMap<Place<'q>, String>,
     /// What the top level reads instead of its relation: a function's call (`rpc`).
     source: Option<String>,
 }
@@ -752,14 +870,14 @@ struct Writer<'s, 'q> {
 /// Where a parameter's value stands in the request: the address of the parsed value and which
 /// part of it. The lifetime holds it to the request: a temporary value could reuse an address, and
 /// a filter would get another one's parameter.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Place<'q> {
     at: usize,
     part: Part,
     request: PhantomData<&'q ()>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
     Value,
     Config,
@@ -771,18 +889,18 @@ fn place<'q, T>(value: &'q T, part: Part) -> Place<'q> {
 }
 
 impl<'q> Writer<'_, 'q> {
-    fn param(&mut self, value: impl Into<String>, type_oid: u32) -> String {
+    fn param(&mut self, value: impl Into<Text>, type_oid: u32) -> String {
         self.params.push(Param { value: value.into(), type_oid });
         format!("${}", self.params.len())
     }
 
     /// The parameter of a value from the request, written once however often it is used.
     fn param_at(&mut self, at: Place<'q>, value: impl FnOnce() -> String, type_oid: u32) -> String {
-        if let Some((_, p)) = self.placed.iter().find(|(x, _)| *x == at) {
+        if let Some(p) = self.placed.get(&at) {
             return p.clone();
         }
         let p = self.param(value(), type_oid);
-        self.placed.push((at, p.clone()));
+        self.placed.insert(at, p.clone());
         p
     }
 
@@ -865,7 +983,7 @@ impl<'q> Writer<'_, 'q> {
 
     /// The JSON of a node's items read from `row`; the lateral joins they need go to `joins`.
     fn row_object(&mut self, node: &Node<'q>, row: &mut Row, joins: &mut String) -> Result<Object, PlanError> {
-        let mut out = Object { pairs: Vec::new(), sizes: Vec::new() };
+        let mut out = Object { pairs: Vec::with_capacity(node.items.len()), sizes: Vec::new() };
         for item in &node.items {
             match item {
                 Item::Column { key, name, type_oid, json, cast, size } => {
@@ -1178,8 +1296,12 @@ impl<'q> Writer<'_, 'q> {
     /// `LIMIT` inline (few values, and Postgres plans with it); `OFFSET` a parameter, so the pages
     /// of a pager share one statement.
     fn limit_offset(&mut self, node: &Node<'q>) -> Result<String, PlanError> {
-        let limit = node.limit.map_or(self.limits.max_rows, |l| l.min(self.limits.max_rows));
-        let offset = node.offset.unwrap_or(0);
+        self.cut(node.limit, node.offset)
+    }
+
+    fn cut(&mut self, limit: Option<u64>, offset: Option<u64>) -> Result<String, PlanError> {
+        let limit = limit.map_or(self.limits.max_rows, |l| l.min(self.limits.max_rows));
+        let offset = offset.unwrap_or(0);
         if self.role != Role::Service && offset > self.limits.max_offset {
             return Err(refuse(416, "PGRST103", format!("offset is at most {}", self.limits.max_offset)));
         }
@@ -1191,10 +1313,12 @@ impl<'q> Writer<'_, 'q> {
     }
 }
 
+mod rows;
+pub use rows::Expected;
 mod write;
 pub use write::{BODY_MAX, Body, Conflict, Write, WriteKind, plan_write, read_body};
 mod rpc;
-pub use rpc::{ArgValue, Call, Called, Shape, body_args, plan_call};
+pub use rpc::{ArgValue, Call, Called, Shape, body_args, no_function, plan_call};
 
 #[cfg(test)]
 mod tests;

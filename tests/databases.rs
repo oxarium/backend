@@ -6489,6 +6489,10 @@ async fn the_data_api_switch_reaches_the_spec() {
     let (state, reason) = prod_state().await;
     assert_eq!(state, "failed");
     assert!(reason.as_str().unwrap().contains("can no longer run"), "{reason}");
+    oxarium_backend::service::data_report::record(&app.state, unset("schema_too_large")).await.unwrap();
+    let (state, reason) = prod_state().await;
+    assert_eq!(state, "failed");
+    assert!(reason.as_str().unwrap().contains("Expose fewer schemas"), "{reason}");
     sqlx::query("UPDATE data_api_errors SET seen_at = now() - interval '61 seconds'")
         .execute(&app.owner_db)
         .await

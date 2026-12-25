@@ -8,16 +8,16 @@
 //! the next segment would fail with it. The answer is safe once A's `ReadyForQuery` says idle:
 //! deferred constraints report between the last `CommandComplete` and it.
 //!
-//! **Segment B** (a simple query of its own, written right behind A): `RESET ALL`, the advisory
-//! locks, `UNLISTEN *`, then `LISTEN pgrst` again. It runs after an error in A too, and nothing of
+//! **Segment B** (a simple query of its own, written right behind A): all that a statement can leave in a
+//! session goes ([`CLEAR_SQL`]), then `LISTEN pgrst` again. It runs after an error in A too, and nothing of
 //! the request waits for it. A connection whose B did not end cleanly is closed.
 //!
 //! Every request sets every variable, `role` and the claims included, so nothing that a function
 //! left in the session with `set_config(…, false)` reaches the next caller.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
-use crate::wire::{self, Message, ServerError, WireError, frontend};
+use crate::wire::{self, Message, Out, ServerError, WireError, frontend};
 
 /// The settings statement's name; it is prepared once per connection.
 pub const SETTINGS: &str = "oxa_settings";
@@ -30,8 +30,14 @@ pub const SETTINGS_SQL: &str = "SELECT set_config('role', $1, true), set_config(
      set_config('search_path', $9, true), set_config('work_mem', $10, true), \
      set_config('transaction_read_only', $11, true)";
 
-/// Segment B: what a request may have left in the session goes.
-pub const CLEAR_SQL: &str = "RESET ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst";
+/// Segment B: what a request may have left in the session goes, as with `DISCARD ALL` (which cannot stand
+/// beside other statements and would take what is prepared): settings, held cursors, locks, channels.
+pub const CLEAR_SQL: &str = "RESET ALL; CLOSE ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst";
+
+/// The same after a request that could write, with its temporary tables and the last numbers it took from
+/// sequences. Postgres refuses both in a read-only transaction.
+pub const CLEAR_WRITTEN_SQL: &str = "RESET ALL; CLOSE ALL; DISCARD TEMP; DISCARD SEQUENCES; \
+    SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst";
 
 const TEXT: u32 = 25;
 
@@ -54,6 +60,13 @@ pub struct Settings<'a> {
     pub read_only: bool,
 }
 
+impl Settings<'_> {
+    /// `statement_timeout` as Postgres reads it: made before the exchange is written ([`write`]).
+    pub fn timeout(&self) -> String {
+        format!("{}ms", self.statement_timeout_ms)
+    }
+}
+
 /// The planned statement: prepared under `name` unless the connection has it already
 /// ([`crate::statements`]), after closing the one that makes room for it.
 #[derive(Debug, Clone, Copy)]
@@ -65,35 +78,20 @@ pub struct Statement<'a> {
     pub close: Option<&'a str>,
 }
 
-/// Writes the whole exchange of a request: segment A, then segment B.
+/// Writes the whole exchange of a request: segment A, then segment B. `timeout`: [`Settings::timeout`].
 pub fn write<'p>(
-    buf: &mut BytesMut,
+    out: &mut Out<'p>,
     settings_prepared: bool,
-    settings: &Settings<'_>,
-    statement: &Statement<'_>,
-    params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
-) -> Result<(), WireError> {
-    let start = buf.len();
-    let result = write_inner(buf, settings_prepared, settings, statement, params);
-    if result.is_err() {
-        buf.truncate(start);
-    }
-    result
-}
-
-fn write_inner<'p>(
-    buf: &mut BytesMut,
-    settings_prepared: bool,
-    s: &Settings<'_>,
-    statement: &Statement<'_>,
+    s: &Settings<'p>,
+    timeout: &'p str,
+    statement: &Statement<'p>,
     params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
 ) -> Result<(), WireError> {
     if !settings_prepared {
-        frontend::parse(buf, SETTINGS, SETTINGS_SQL, &[TEXT; 11])?;
+        frontend::parse(out, SETTINGS, SETTINGS_SQL, &[TEXT; 11])?;
     }
-    let timeout = format!("{}ms", s.statement_timeout_ms);
     let read_only = if s.read_only { "on" } else { "off" };
-    let values: [&str; 11] = [
+    let values: [&'p str; 11] = [
         s.role,
         s.claims,
         s.sub,
@@ -101,23 +99,23 @@ fn write_inner<'p>(
         s.path,
         s.headers,
         s.cookies,
-        &timeout,
+        timeout,
         s.search_path,
         s.work_mem,
         read_only,
     ];
-    frontend::bind(buf, SETTINGS, values.iter().map(|v| Some(v.as_bytes())))?;
-    frontend::execute(buf);
+    frontend::bind(out, SETTINGS, values.iter().map(|v| Some(v.as_bytes())))?;
+    frontend::execute(out);
     if let Some(old) = statement.close {
-        frontend::close_statement(buf, old)?;
+        frontend::close_statement(out, old)?;
     }
     if statement.prepare {
-        frontend::parse(buf, statement.name, statement.sql, statement.types)?;
+        frontend::parse(out, statement.name, statement.sql, statement.types)?;
     }
-    frontend::bind(buf, statement.name, params)?;
-    frontend::execute(buf);
-    frontend::sync(buf);
-    frontend::query(buf, CLEAR_SQL)
+    frontend::bind(out, statement.name, params)?;
+    frontend::execute(out);
+    frontend::sync(out);
+    frontend::query(out, if s.read_only { CLEAR_SQL } else { CLEAR_WRITTEN_SQL })
 }
 
 /// What a message of the exchange means to the caller.
@@ -158,10 +156,18 @@ enum Stage {
     Done,
 }
 
+/// The types of the project's own have numbers from this on (Postgres' `FirstNormalObjectId`).
+const OWN_TYPES: u32 = 16384;
+
 /// Reads the messages of one exchange in order.
 #[derive(Debug)]
-pub struct Exchange {
+pub struct Exchange<'a> {
     stage: Stage,
+    /// The `Parse` messages that were sent in A, and the types of the planned statement's parameters.
+    parses: u8,
+    types: &'a [u32],
+    /// The planned statement's `Bind` completed.
+    bound: bool,
     /// `ParseComplete` messages seen in A: the statements that are now prepared.
     pub parsed: u8,
     /// `CloseComplete` seen in A: the statement that made room is gone. After an error the server
@@ -171,20 +177,76 @@ pub struct Exchange {
     b_clean: bool,
 }
 
-impl Default for Exchange {
+impl Default for Exchange<'_> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Exchange {
+impl<'a> Exchange<'a> {
     pub fn new() -> Self {
-        Self { stage: Stage::A(0), parsed: 0, closed: false, error: None, b_clean: true }
+        Self {
+            stage: Stage::A(0),
+            parses: 0,
+            types: &[],
+            bound: false,
+            parsed: 0,
+            closed: false,
+            error: None,
+            b_clean: true,
+        }
+    }
+
+    /// The exchange that sends `statement` ([`write`]).
+    pub fn of(settings_prepared: bool, statement: &Statement<'a>) -> Self {
+        let parses = u8::from(!settings_prepared) + u8::from(statement.prepare);
+        Self { parses, types: statement.types, ..Self::new() }
+    }
+
+    /// Whether an error that comes now came before anything stored was read ([`ServerError::early`]).
+    ///
+    /// - The settings hold what the request brought, and a `Parse` runs nothing of the project's.
+    /// - A `Bind` reads the parameters, each by its type, and then the statement is planned. Planning runs the
+    ///   project's functions where it can (a `STABLE` one, to estimate a condition), and so does reading a
+    ///   value of a type of its own (a domain's check). Only a value that a type of Postgres' own refused is
+    ///   the request's for certain.
+    fn is_early(&self, e: &ServerError) -> bool {
+        match self.stage {
+            Stage::A(0) => true,
+            Stage::A(1) if self.parsed < self.parses => true,
+            Stage::A(1) if !self.bound => {
+                e.parameter().and_then(|n| self.types.get(n)).is_some_and(|t| (1..OWN_TYPES).contains(t))
+            }
+            _ => false,
+        }
     }
 
     /// Whether segment B has ended.
     pub fn done(&self) -> bool {
         self.stage == Stage::Done
+    }
+
+    /// Whether a row that comes now is one of the planned statement.
+    pub fn answers(&self) -> bool {
+        self.stage == Stage::A(1)
+    }
+
+    /// An `ErrorResponse`, read.
+    pub fn failed(&mut self, mut e: ServerError) -> Result<Step, Broken> {
+        e.early = self.is_early(&e);
+        let e = Box::new(e);
+        if e.is_fatal() {
+            return Err(Broken::Ended(e));
+        }
+        match self.stage {
+            Stage::A(_) => {
+                self.error = Some(e);
+                self.stage = Stage::AFailed;
+            }
+            Stage::B => self.b_clean = false,
+            Stage::AFailed | Stage::Done => return Err(Broken::Protocol(WireError("an error out of turn"))),
+        }
+        Ok(Step::Nothing)
     }
 
     pub fn on(&mut self, m: &Message) -> Result<Step, Broken> {
@@ -196,21 +258,7 @@ impl Exchange {
                 let channel = wire::notification_channel(&m.body).map_err(Broken::Protocol)?;
                 return Ok(if channel == b"pgrst" { Step::SchemaChanged } else { Step::Nothing });
             }
-            b'E' => {
-                let e = Box::new(wire::server_error(&m.body).map_err(Broken::Protocol)?);
-                if e.is_fatal() {
-                    return Err(Broken::Ended(e));
-                }
-                match self.stage {
-                    Stage::A(_) => {
-                        self.error = Some(e);
-                        self.stage = Stage::AFailed;
-                    }
-                    Stage::B => self.b_clean = false,
-                    Stage::AFailed | Stage::Done => return protocol("an error out of turn"),
-                }
-                return Ok(Step::Nothing);
-            }
+            b'E' => return self.failed(wire::server_error(&m.body).map_err(Broken::Protocol)?),
             _ => {}
         }
         match (self.stage, m.tag) {
@@ -218,7 +266,10 @@ impl Exchange {
                 self.parsed += 1;
                 Ok(Step::Nothing)
             }
-            (Stage::A(_), b'2') => Ok(Step::Nothing),
+            (Stage::A(n), b'2') => {
+                self.bound = n == 1;
+                Ok(Step::Nothing)
+            }
             (Stage::A(_), b'3') => {
                 self.closed = true;
                 Ok(Step::Nothing)
@@ -262,7 +313,7 @@ mod tests {
     use bytes::{Bytes, BytesMut};
 
     use super::{Broken, Exchange, Settings, Statement, Step, write};
-    use crate::wire::{Message, take};
+    use crate::wire::{Message, Out, take};
 
     fn settings() -> Settings<'static> {
         Settings {
@@ -286,25 +337,33 @@ mod tests {
 
     #[test]
     fn the_exchange_is_two_segments_without_begin_or_commit() {
-        let mut buf = BytesMut::new();
+        let sent = |settings_prepared, read_only, st: &Statement<'static>| {
+            let (mut out, s) = (Out::default(), Settings { read_only, ..settings() });
+            write(&mut out, settings_prepared, &s, "3000ms", st, [Some(&b"7"[..])].into_iter()).unwrap();
+            out.pieces().flatten().copied().collect::<BytesMut>()
+        };
         let st = Statement { name: "q1", sql: "SELECT $1::int8", types: &[20], prepare: true, close: Some("q0") };
-        write(&mut buf, false, &settings(), &st, [Some(&b"7"[..])].into_iter()).unwrap();
+        let mut buf = sent(false, false, &st);
         let mut tags = Vec::new();
         while let Some(m) = take(&mut buf).unwrap() {
             tags.push(m.tag);
             if m.tag == b'Q' {
-                assert_eq!(&m.body[..], b"RESET ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst\0");
+                let clear = "RESET ALL; CLOSE ALL; DISCARD TEMP; DISCARD SEQUENCES; SELECT pg_advisory_unlock_all(); \
+                    UNLISTEN *; LISTEN pgrst\0";
+                assert_eq!(&m.body[..], clear.as_bytes());
             }
             let text = String::from_utf8_lossy(&m.body).to_uppercase();
             assert!(!text.contains("BEGIN") && !text.contains("COMMIT"));
         }
         assert_eq!(tags, b"PBECPBESQ", "the statement that makes room is closed before the Parse");
-        let mut again = BytesMut::new();
-        let st = Statement { prepare: false, close: None, ..st };
-        write(&mut again, true, &settings(), &st, [Some(&b"7"[..])].into_iter()).unwrap();
+        let mut again = sent(true, true, &Statement { prepare: false, close: None, ..st });
         let mut tags = Vec::new();
         while let Some(m) = take(&mut again).unwrap() {
             tags.push(m.tag);
+            if m.tag == b'Q' {
+                let clear = "RESET ALL; CLOSE ALL; SELECT pg_advisory_unlock_all(); UNLISTEN *; LISTEN pgrst\0";
+                assert_eq!(&m.body[..], clear.as_bytes(), "a request that cannot write leaves less");
+            }
         }
         assert_eq!(tags, b"BEBESQ", "what is prepared is not parsed again");
     }
@@ -361,6 +420,41 @@ mod tests {
         }
         x.on(&msg(b'C', b"RESET\0")).unwrap();
         assert_eq!(x.on(&msg(b'Z', b"I")).unwrap(), Step::Cleared(true));
+    }
+
+    #[test]
+    fn an_error_is_early_until_something_stored_can_be_read() {
+        const PARAMETER: &[u8] = b"VERROR\0C22P02\0Mbad\0Wunnamed portal parameter $2 = '...'\0\0";
+        const PLANNING: &[u8] = b"VERROR\0C22P02\0Mbad\0WPL/pgSQL function most() line 1 at RETURN\0\0";
+        const NESTED: &[u8] =
+            b"VERROR\0C22P02\0Mbad\0WPL/pgSQL function f(text) line 1 at RETURN\nunnamed portal parameter $2 = '...'\0\0";
+        // The settings are prepared already: Bind, row and end of them, then the statement's Parse, Bind and row.
+        let (parsed, bound) = (msg(b'1', b""), msg(b'2', b""));
+        let settings = [msg(b'2', b""), msg(b'D', b"\0\0"), msg(b'C', b"SELECT 1\0")];
+        let of = |settings_prepared, prepare, types: &'static [u32], before: &[Message], error| {
+            let statement = Statement { name: "q", sql: "", types, prepare, close: None };
+            let mut x = Exchange::of(settings_prepared, &statement);
+            before.iter().for_each(|m| assert_eq!(x.on(m).unwrap(), Step::Nothing));
+            x.on(&msg(b'E', error)).unwrap();
+            let Step::Answered(Err(e)) = x.on(&msg(b'Z', b"I")).unwrap() else { panic!("an error") };
+            e.early
+        };
+        let after = |more: &[&Message]| settings.iter().chain(more.iter().copied()).cloned().collect::<Vec<_>>();
+        assert!(of(true, true, &[23, 23], &[], PLANNING), "the settings");
+        assert!(of(true, true, &[23, 23], &after(&[]), PLANNING), "Parse");
+        assert!(of(true, true, &[23, 23], &after(&[&parsed]), PARAMETER), "a parameter of a type of Postgres'");
+        assert!(of(true, false, &[23, 23], &after(&[]), PARAMETER), "the same, prepared before");
+        assert!(!of(true, true, &[23, 16500], &after(&[&parsed]), PARAMETER), "of a type of the project's own");
+        assert!(!of(true, true, &[23, 0], &after(&[&parsed]), PARAMETER), "of a type that Postgres chose");
+        assert!(!of(true, true, &[23], &after(&[&parsed]), PARAMETER), "one that was not sent");
+        assert!(!of(true, true, &[23, 23], &after(&[&parsed]), NESTED), "a function that read it");
+        assert!(!of(true, true, &[23, 23], &after(&[&parsed]), PLANNING), "planning");
+        assert!(!of(true, false, &[23, 23], &after(&[]), PLANNING), "planning, prepared before");
+        assert!(!of(true, true, &[23, 23], &after(&[&parsed, &bound]), PARAMETER), "it runs");
+        // The settings' own Parse comes first, when they are not prepared yet.
+        let first = [&[parsed.clone()][..], &settings].concat();
+        assert!(of(false, true, &[], &first, PLANNING), "Parse, after the settings'");
+        assert!(!of(false, false, &[], &first, PLANNING), "planning, after the settings'");
     }
 
     #[test]

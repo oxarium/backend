@@ -3,6 +3,10 @@
 //!
 //! The router logs it in upstream; `oxa-data` holds no password, so any authentication request
 //! but "ok" ends the connection.
+//!
+//! The read buffer holds small messages. A larger one is looked at by its tag and length first: a row of the
+//! answer is charged and then read into a buffer of its own, an error is read for the beginnings of its
+//! fields, and what the answer does not need (a notice, a setting that changed) is read and dropped.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -10,15 +14,16 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::budget::{Charge, PART, Patience, Room};
 use crate::pipeline::{Broken, Exchange, Settings, Statement, Step};
-use crate::wire::{self, Message, ServerError, WireError, frontend};
+use crate::wire::{self, Fields, Message, Out, ServerError, WireError, frontend};
 
 #[derive(Debug)]
 pub enum ConnError {
@@ -84,9 +89,77 @@ pub struct Outcome {
     /// The `Close` sent in front of it completed.
     pub closed: bool,
     /// What the rows hold in the budget of bytes (when they were charged).
-    pub charge: crate::budget::Charge,
-    /// No room in the budget for the rows: they were read and dropped, the answer is `503`.
-    pub over_budget: bool,
+    pub charge: Charge,
+    /// The rows were read and dropped.
+    pub dropped: Option<Dropped>,
+    /// So many of them that the rest was left: the statement still runs, and the connection is of no use.
+    pub left: bool,
+}
+
+/// Why an answer's rows are not here though its statement ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// No room in the budget in time.
+    NoRoom,
+    /// More of them than [`Room::max`].
+    TooLarge,
+}
+
+/// A row up to this size stays a piece of the read buffer. A longer one is copied out of it, because a piece
+/// keeps the whole buffer: a page of rows of 3 KiB would hold a third more than it is charged for.
+const SHARED: usize = 1 << 10;
+
+/// What a read still sends after its rows are dropped is read to the end up to this much, which costs less than
+/// another connection. Past it the statement is given up.
+const DROPPED_MAX: usize = 8 << 20;
+
+/// The rows of an exchange as they arrive, charged and counted.
+#[derive(Default)]
+struct Rows<'a> {
+    rows: Vec<Bytes>,
+    /// None: neither charged nor counted (tests).
+    room: Option<(Patience<'a>, usize)>,
+    charge: Charge,
+    uncharged: usize,
+    dropped: Option<Dropped>,
+    /// How many bytes were not taken.
+    past: usize,
+}
+
+impl Rows<'_> {
+    /// Whether a row of `len` bytes is taken: there is room for it. (Several small ones are charged
+    /// together.) `here`: it was read already.
+    async fn takes(&mut self, len: usize, here: bool) -> bool {
+        let Some((room, left)) = &mut self.room else { return true };
+        if self.dropped.is_some() {
+            self.past += len;
+            return false;
+        }
+        let holds = self.uncharged + if here { len } else { 0 };
+        self.uncharged += len + size_of::<Bytes>();
+        let why = match left.checked_sub(len) {
+            None => Dropped::TooLarge,
+            Some(rest) => {
+                *left = rest;
+                if self.uncharged < PART {
+                    return true;
+                }
+                match room.charge(self.uncharged, holds).await {
+                    Some(c) => {
+                        self.charge.merge(c);
+                        self.uncharged = 0;
+                        return true;
+                    }
+                    None => Dropped::NoRoom,
+                }
+            }
+        };
+        self.dropped = Some(why);
+        self.past = len;
+        self.rows = Vec::new();
+        self.charge = Charge::default();
+        false
+    }
 }
 
 pub struct Conn<S> {
@@ -112,8 +185,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             cancel_key: None,
             origin: None,
         };
-        frontend::startup(&mut conn.wbuf, params)?;
-        conn.flush().await?;
+        let mut out = conn.out();
+        frontend::startup(&mut out, params)?;
+        conn.send(out).await?;
         loop {
             let m = conn.recv().await?;
             match m.tag {
@@ -131,48 +205,106 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         }
     }
 
-    /// The next whole message.
+    /// The next whole message (at most [`wire::MAX_MESSAGE`]).
     pub async fn recv(&mut self) -> Result<Message, ConnError> {
         loop {
             if let Some(m) = wire::take(&mut self.rbuf)? {
                 return Ok(m);
             }
-            if self.stream.read_buf(&mut self.rbuf).await? == 0 {
-                return Err(ConnError::Io(std::io::ErrorKind::UnexpectedEof.into()));
-            }
+            self.fill().await?;
         }
     }
 
-    async fn flush(&mut self) -> Result<(), ConnError> {
-        self.stream.write_all(&self.wbuf).await?;
-        self.wbuf.clear();
+    /// The tag of the next message and the length of its body, both still in front of the buffer.
+    async fn head(&mut self) -> Result<(u8, usize), ConnError> {
+        loop {
+            if let Some(head) = wire::head(&self.rbuf)? {
+                return Ok(head);
+            }
+            self.fill().await?;
+        }
+    }
+
+    async fn fill(&mut self) -> Result<(), ConnError> {
+        match self.stream.read_buf(&mut self.rbuf).await? {
+            0 => Err(ConnError::Io(std::io::ErrorKind::UnexpectedEof.into())),
+            _ => Ok(()),
+        }
+    }
+
+    /// The body of the message in front, in a buffer of its own that is as large as it is.
+    async fn body(&mut self, len: usize) -> Result<Bytes, ConnError> {
+        self.rbuf.advance(wire::HEAD);
+        let mut body = BytesMut::with_capacity(len);
+        let here = self.rbuf.len().min(len);
+        body.extend_from_slice(&self.rbuf[..here]);
+        self.rbuf.advance(here);
+        while body.len() < len {
+            let left = len - body.len();
+            if self.stream.read_buf(&mut (&mut body).limit(left)).await? == 0 {
+                return Err(ConnError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+        }
+        Ok(body.freeze())
+    }
+
+    /// The body of the message in front, given on in pieces as it comes; nothing of it is kept here.
+    async fn pieces(&mut self, len: usize, mut each: impl FnMut(&[u8])) -> Result<(), ConnError> {
+        self.rbuf.advance(wire::HEAD);
+        let mut left = len;
+        while left > 0 {
+            if self.rbuf.is_empty() {
+                self.fill().await?;
+            }
+            let n = self.rbuf.len().min(left);
+            each(&self.rbuf[..n]);
+            self.rbuf.advance(n);
+            left -= n;
+        }
+        Ok(())
+    }
+
+    fn out<'a>(&mut self) -> Out<'a> {
+        Out::new(std::mem::take(&mut self.wbuf))
+    }
+
+    async fn send(&mut self, out: Out<'_>) -> Result<(), ConnError> {
+        for piece in out.pieces() {
+            self.stream.write_all(piece).await?;
+        }
+        self.wbuf = out.into_buffer();
         self.stream.flush().await?;
         Ok(())
     }
 
-    /// One whole exchange, read into memory.
-    pub async fn exchange<'p>(
+    /// One whole exchange, read into memory (tests).
+    pub async fn exchange(
         &mut self,
         settings: &Settings<'_>,
         statement: &Statement<'_>,
-        params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
+        params: &[Option<&[u8]>],
     ) -> Result<Outcome, ConnError> {
         self.exchange_charged(settings, statement, params, None).await
     }
 
-    /// One whole exchange, its rows charged to the budget of bytes as they arrive. Waiting for room
-    /// leaves the rest in the socket (Postgres waits); without room in time the rows are dropped as
-    /// they come and the exchange is read to its end, so the connection stays usable.
-    pub async fn exchange_charged<'p>(
+    /// One whole exchange, its rows charged to the budget of bytes: a large one before it is read. Waiting
+    /// for room leaves the rest in the socket (Postgres waits); without room in time, or past the most
+    /// that an answer may have, the rows are dropped as they come and the exchange is read to its end, so
+    /// the connection stays usable. A read that goes on for long after that is left ([`Outcome::left`]); a
+    /// write runs to its end.
+    pub async fn exchange_charged(
         &mut self,
         settings: &Settings<'_>,
         statement: &Statement<'_>,
-        params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
-        rows: Option<crate::budget::Room<'_>>,
+        params: &[Option<&[u8]>],
+        room: Option<Room<'_>>,
     ) -> Result<Outcome, ConnError> {
-        crate::pipeline::write(&mut self.wbuf, self.settings_prepared, settings, statement, params)?;
-        self.flush().await?;
-        let mut x = Exchange::new();
+        let timeout = settings.timeout();
+        let mut messages = self.out();
+        let params = params.iter().copied();
+        crate::pipeline::write(&mut messages, self.settings_prepared, settings, &timeout, statement, params)?;
+        self.send(messages).await?;
+        let mut x = Exchange::of(self.settings_prepared, statement);
         let mut out = Outcome {
             rows: Vec::new(),
             tag: None,
@@ -181,34 +313,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             schema_changed: false,
             parsed: false,
             closed: false,
-            charge: crate::budget::Charge::default(),
-            over_budget: false,
+            charge: Charge::default(),
+            dropped: None,
+            left: false,
         };
-        let mut uncharged = 0usize;
-        let mut room = rows.map(crate::budget::Patience::of);
+        let mut rows = Rows { room: room.map(|r| (Patience::of(r), r.max)), ..Rows::default() };
         let settings_parse = u8::from(!self.settings_prepared);
         while !x.done() {
-            let m = self.recv().await?;
-            match x.on(&m)? {
+            let (tag, len) = self.head().await?;
+            let step = match tag {
+                _ if len <= PART => x.on(&self.recv().await?)?,
+                b'D' if x.answers() => {
+                    if rows.takes(len, false).await {
+                        let row = self.body(len).await?;
+                        rows.rows.push(row);
+                    } else if settings.read_only && rows.past > DROPPED_MAX {
+                        out.left = true;
+                        break;
+                    } else {
+                        self.pieces(len, |_| {}).await?;
+                    }
+                    Step::Nothing
+                }
+                b'E' => {
+                    let mut fields = Fields::default();
+                    self.pieces(len, |piece| fields.read(piece)).await?;
+                    x.failed(fields.end()?)?
+                }
+                b'D' | b'N' | b'S' => {
+                    self.pieces(len, |_| {}).await?;
+                    x.on(&Message { tag, body: Bytes::new() })?
+                }
+                _ => return Err(WireError("a message larger than the limit").into()),
+            };
+            match step {
                 Step::Nothing => {}
                 Step::Row(body) => {
-                    if out.over_budget {
-                        continue;
-                    }
-                    uncharged += body.len() + size_of::<Bytes>();
-                    out.rows.push(body);
-                    if let Some(room) = &mut room
-                        && uncharged >= crate::budget::PART
-                    {
-                        match room.charge(uncharged).await {
-                            Some(c) => out.charge.merge(c),
-                            None => {
-                                out.over_budget = true;
-                                out.rows = Vec::new();
-                                out.charge = crate::budget::Charge::default();
-                            }
-                        }
-                        uncharged = 0;
+                    if rows.takes(body.len(), true).await {
+                        rows.rows.push(if body.len() > SHARED { Bytes::copy_from_slice(&body) } else { body });
+                    } else if settings.read_only && rows.past > DROPPED_MAX {
+                        out.left = true;
+                        break;
                     }
                 }
                 Step::Completed(tag) => out.tag = Some(tag),
@@ -217,6 +362,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 Step::SchemaChanged => out.schema_changed = true,
             }
         }
+        (out.rows, out.charge, out.dropped) = (rows.rows, rows.charge, rows.dropped);
         // The settings statement is the first Parse when it was sent.
         if !self.settings_prepared && x.parsed > 0 {
             self.settings_prepared = true;
@@ -228,8 +374,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 
     /// A simple query, its errors ignored, read to its `ReadyForQuery` (setting up tests).
     pub async fn simple(&mut self, sql: &str) -> Result<Option<Box<ServerError>>, ConnError> {
-        frontend::query(&mut self.wbuf, sql)?;
-        self.flush().await?;
+        let mut out = self.out();
+        frontend::query(&mut out, sql)?;
+        self.send(out).await?;
         let mut error = None;
         loop {
             let m = self.recv().await?;
@@ -250,8 +397,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// The first value of the first row of a simple query (setting up a connection), or the error
     /// it ended with; read to its `ReadyForQuery`.
     pub async fn query_value(&mut self, sql: &str) -> Result<Result<Option<Bytes>, Box<ServerError>>, ConnError> {
-        frontend::query(&mut self.wbuf, sql)?;
-        self.flush().await?;
+        let mut out = self.out();
+        frontend::query(&mut out, sql)?;
+        self.send(out).await?;
         let mut answer = Ok(None);
         loop {
             let m = self.recv().await?;
@@ -305,8 +453,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 
     /// Says goodbye.
     pub async fn close(mut self) -> Result<(), ConnError> {
-        frontend::terminate(&mut self.wbuf);
-        self.flush().await
+        let mut out = self.out();
+        frontend::terminate(&mut out);
+        self.send(out).await
     }
 }
 
@@ -368,9 +517,8 @@ pub async fn cancel(
         let name =
             ServerName::try_from(crate::tls::ROUTER_NAME).map_err(|_| ConnError::Wire(WireError("server name")))?;
         let mut stream = TlsConnector::from(tls).connect(name, tcp).await.map_err(ConnError::Tls)?;
-        let mut buf = BytesMut::new();
-        buf.extend_from_slice(b"{\"mode\":\"cancel\"}\n");
-        frontend::cancel_request(&mut buf, key)?;
+        let mut buf = BytesMut::from(&b"{\"mode\":\"cancel\"}\n"[..]);
+        buf.extend_from_slice(&frontend::cancel_request(key)?);
         stream.write_all(&buf).await?;
         stream.flush().await?;
         // The router closes it when done.

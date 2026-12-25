@@ -68,6 +68,9 @@ run() { # server url pid query-name query connections [write kind]
   local name=$1 base=$2 pid=$3 q_name=$4 q=$5 c=$6 kind=${7:-} extra=() first=0
   if [ "$name" != postgrest ]; then extra=(-H "Host: bench.local" -H "apikey: bench"); fi
   if [ -n "$kind" ]; then extra+=(-s "$HERE/write.lua"); else extra+=(-s "$HERE/latency.lua"); fi
+  # Inserts start with an empty table and no checkpoint due: one that falls into a run holds every
+  # commit back for up to a second or two on a runner's disk, whichever server it meets.
+  if [[ "$kind" = insert* ]]; then psql -q "$PGURI" -c "TRUNCATE bench.notes" -c "CHECKPOINT"; fi
   # Warm: the schema cache, the prepared statements, the pool.
   if [ "$kind" = delete ]; then take_keys; first=$FIRST_KEY; fi
   KIND=$kind BASE=$first THREADS=4 wrk -t4 -c"$c" -d2s "${extra[@]}" "$base/$q" > /dev/null
