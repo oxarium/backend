@@ -94,6 +94,36 @@ async fn values_reach_postgres_as_they_were_written() {
     );
 }
 
+/// More values than one `json_build_object` takes: several objects, and the row is still one.
+#[tokio::test]
+async fn a_row_of_many_values_is_one_object() {
+    let sql = "DO $$BEGIN EXECUTE (SELECT format('CREATE TABLE many (%s)', string_agg(format('c%s text', c), ', ')) \
+          FROM generate_series(1, 120) c); END$$; \
+        INSERT INTO many (c1, c49, c50, c51, c100, c120) VALUES ('{', '}', ',', '{\"a\": [1, 2]}', '\", \"', 'last'); \
+        INSERT INTO many (c50) VALUES (NULL); \
+        ALTER TABLE many ENABLE ROW LEVEL SECURITY; CREATE POLICY everyone ON many USING (true); \
+        GRANT SELECT ON many TO anon";
+    let Some((_admin, service)) = project("cpl_many_values", sql, 1).await else { return };
+    let read = async |uri: &str| {
+        let (status, _, body) = ask(&service, "a", "GET", uri, &[], "").await;
+        assert_eq!(status, 200, "{uri}: {}", value(&body));
+        body
+    };
+    let own = value(&read("/rest/v1/many?select=*&order=c1.nullslast").await);
+    let made = read("/rest/v1/many?select=*,again:c1&order=c1.nullslast").await;
+    let text = String::from_utf8_lossy(&made).into_owned();
+    let mut made = value(&made);
+    assert_eq!(made[0]["again"], "{");
+    assert_eq!(made[1]["again"], Value::Null);
+    for row in made.as_array_mut().unwrap() {
+        assert_eq!(row.as_object_mut().unwrap().len(), 121);
+        row.as_object_mut().unwrap().remove("again");
+    }
+    assert_eq!(made, own);
+    let places: Vec<usize> = (1..=120).map(|c| text.find(&format!("\"c{c}\" : ")).unwrap()).collect();
+    assert!(places.is_sorted(), "the keys in the order that was asked for");
+}
+
 /// A body that is announced and never comes.
 struct Never;
 

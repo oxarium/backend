@@ -269,7 +269,7 @@ fn values_are_typed_parameters() {
 fn wide_rows_join_their_objects_past_fifty_pairs() {
     let p = plan_on("wide", "select=*,again:c0");
     assert_eq!(p.sql.matches("pg_catalog.json_build_object(").count(), 2, "{}", p.sql);
-    assert!(p.sql.contains("pg_catalog.left(("), "{}", p.sql);
+    assert!(p.sql.contains("pg_catalog.array_to_string(ARRAY[pg_catalog.left(pg_catalog.substr(("), "{}", p.sql);
     assert_eq!(p.params.len(), 61);
     // Every column as it is: the row, however wide.
     let p = plan_on("wide", "select=*");
