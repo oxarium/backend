@@ -10,7 +10,7 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::parse::{Limits, parse_query};
 use oxa_data::plan::{Count, EMBED_TOO_LARGE, EMBED_TOO_LARGE_SQL, PlanLimits, Read, Role, plan_read};
@@ -42,8 +42,7 @@ struct DirectCancel {
 impl Cancel for DirectCancel {
     async fn cancel(&self, key: Bytes, _origin: Option<std::net::SocketAddr>) {
         self.sent.fetch_add(1, Ordering::Relaxed);
-        let mut buf = BytesMut::new();
-        frontend::cancel_request(&mut buf, &key).unwrap();
+        let buf = frontend::cancel_request(&key).unwrap();
         let mut s = TcpStream::connect(&self.addr).await.unwrap();
         s.write_all(&buf).await.unwrap();
         s.flush().await.unwrap();
