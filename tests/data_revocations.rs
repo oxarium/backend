@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::TestApp;
 use http::StatusCode;
 use oxarium_backend::domain::{EnvironmentKind, Pool};
-use oxarium_backend::fleet::listener;
+use oxarium_backend::fleet::{listener, scheduler};
 use oxarium_backend::repo::data_api::DataApiRow;
 use oxarium_backend::service::data_revocations::{self as revocations, Scope};
 use oxarium_backend::service::{data_snapshot, data_workload};
@@ -349,6 +349,74 @@ async fn the_data_workload_lives_while_a_project_has_the_api_on() {
         .unwrap();
     data_workload::ensure(&app.state).await.unwrap();
     assert!(spec().await.is_none(), "gone 10 minutes after the last project");
+}
+
+/// The scheduler and the workload's upkeep at the same moment: whoever changes an instance takes the fleet's
+/// one row last, when it commits, and so does the upkeep, so neither waits for the other in a circle.
+#[tokio::test]
+async fn the_data_workload_goes_while_its_instance_changes() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("DATA_IMAGE".to_owned(), "registry.example/oxa-data:0.1.0".to_owned());
+        env.insert("DATA_ADDR".to_owned(), "10.90.0.1:18444".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "On").await;
+    switch(&app, project, true).await;
+    data_workload::ensure(&app.state).await.unwrap();
+    let fleet = app.start_fleet().await;
+    let _edge = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
+    // The simulated agent's own version is older than the list of addresses it has to open.
+    sqlx::query("UPDATE nodes SET agent_version = '0.5.0'").execute(&app.owner_db).await.unwrap();
+    assert!(!scheduler::run_pass(&app.state, true).await.unwrap().skipped);
+    let instances = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT i.id FROM instances i JOIN system_workloads w ON w.id = i.workload_id WHERE w.name = 'data'",
+        )
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    let placed = instances().await;
+    assert_eq!(placed.len(), 1, "one instance of it");
+
+    // No project uses it any more, for eleven minutes: the upkeep takes it away.
+    switch(&app, project, false).await;
+    sqlx::query("UPDATE fleet_state SET data_unused_since = now() - interval '11 minutes'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    // A change of the instance's state that has not committed yet …
+    let mut change = app.owner_db.begin().await.unwrap();
+    sqlx::query("UPDATE instances SET state = 'running' WHERE id = $1 AND state <> 'running'")
+        .bind(placed[0])
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    let state = app.state.clone();
+    let upkeep = tokio::spawn(async move { data_workload::ensure(&state).await });
+    let mut waits = false;
+    for _ in 0..200 {
+        waits = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() \
+               AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM system_workloads%')",
+        )
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+        if waits {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(waits, "the upkeep waits for the instance's row");
+    // … and commits: its triggers move the generation of the routes then.
+    change.commit().await.expect("the change commits");
+    upkeep.await.unwrap().expect("the upkeep goes on after it");
+    assert!(instances().await.is_empty(), "the workload is gone with its instance");
+    let marked: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT data_unused_since FROM fleet_state").fetch_one(&app.owner_db).await.unwrap();
+    assert!(marked.is_none(), "nothing is left to take away");
 }
 
 /// `DATA_ADDR=:port` is the overlay address of the node on this machine, not the first node's: a
