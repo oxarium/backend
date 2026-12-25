@@ -1604,21 +1604,20 @@ pub struct Account {
     pub app_metadata: Value,
 }
 
-/// Uses an authorization code up and returns it, unless it was used before
-/// (then every token issued from it is revoked: RFC 6749 4.1.2) or does
-/// not exist. With `env` a code of another environment does not exist, and
-/// with `client` one of another client: it is neither used up nor are its
-/// tokens revoked.
+/// Uses an authorization code of `client` up and returns it, unless it was
+/// used before (then every token issued from it is revoked: RFC 6749 4.1.2)
+/// or does not exist. Another client's does not, nor with `env` one of
+/// another environment: it is neither used up nor are its tokens revoked.
 pub async fn redeem_grant(
     conn: &mut Conn,
     code_hash: &str,
+    client: &str,
     env: Option<&str>,
-    client: Option<&str>,
 ) -> DbResult<Result<Granted, super::ended::Ended>> {
     let known = |g: &str| {
         format!(
-            "{g}.code_hash = decode($1, 'hex') AND ($2::text IS NULL OR {g}.env = $2::text) \
-             AND ($3::text IS NULL OR {g}.client_id = $3::text)"
+            "{g}.code_hash = decode($1, 'hex') AND {g}.client_id = $2::text \
+             AND ($3::text IS NULL OR {g}.env = $3::text)"
         )
     };
     // The provider's tokens kept with the code go with any use of it,
@@ -1643,12 +1642,12 @@ pub async fn redeem_grant(
         account = token_account("g.project_id", "g.env = 'preview'"),
         profile = gotrue_user_json("g.project_id", "g.env = 'preview'"),
     );
-    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env, client]).await? {
+    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, client, env]).await? {
         return Ok(Ok(granted));
     }
     let revoke =
         super::ended::family_sql(&format!("(SELECT g.family_id FROM auth_private.grants g WHERE {})", known("g")));
-    let results = conn.run(&[statement(&revoke, params![code_hash, env, client])]).await?;
+    let results = conn.run(&[statement(&revoke, params![code_hash, client, env])]).await?;
     Ok(Err(super::ended::Ended::of(results.first())?))
 }
 

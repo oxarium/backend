@@ -381,7 +381,8 @@ async fn authenticate(
         return Err(OAuthError { basic: true, ..OAuthError::invalid_client() });
     }
     let fail = || counted(OAuthError { basic: used_basic, ..OAuthError::invalid_client() });
-    if client_id.is_empty() || ctx.grant_client().is_some_and(|here| here != client_id) {
+    // An API host has one client, its project.
+    if client_id.is_empty() || ctx.api.as_ref().is_some_and(|api| api.project.project_ref != client_id) {
         return Err(fail());
     }
     let client = web::client_of(state, ctx, &client_id).await?.ok_or_else(fail)?;
@@ -481,7 +482,7 @@ pub(crate) async fn redeem(
         return Err(guess());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let known = store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env(), ctx.grant_client()).await?;
+    let known = store::redeem_grant(&mut conn, &ctx.bound_hash(code), caller.client.id(), ctx.grant_env()).await?;
     let granted = match known {
         Ok(granted) => granted,
         Err(ended) => {
@@ -499,7 +500,6 @@ pub(crate) async fn redeem(
     }
     let valid = pkce_ok
         && !granted.expired
-        && granted.client_id == caller.client.id()
         && redirect_uri.is_none_or(|uri| granted.redirect_uri.as_deref() == Some(uri))
         && granted.user.active()
         && !granted.project_banned;

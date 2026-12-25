@@ -701,6 +701,35 @@ async fn an_address_registered_by_hand_belongs_to_its_hostname() {
     hosted.site.stack.teardown().await;
 }
 
+/// At the sign-in host every project of the workspace redeems, until 0.1.0. A code is its own client's all the same:
+/// another's try neither uses it up nor ends what came of it.
+#[tokio::test]
+async fn another_client_uses_no_code_up() {
+    let hosted = hosted().await;
+    let (site, shop, blog, peer) = (&hosted.site, &hosted.shop, &hosted.blog, "198.51.100.78:40000");
+    let address = format!("https://{HOST}/token");
+    let back = Browser::new(site, peer).through(shop, &shop.old_start()).await;
+    let asked = shop.redeeming(&back["code"]);
+    let (own, others) =
+        (Some((shop.client.as_str(), shop.secret.as_str())), Some((blog.client.as_str(), blog.secret.as_str())));
+    let r = post(site, peer, &address, others, &[], &asked).await;
+    assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "a new code: {}", r.text);
+    let r = post(site, peer, &address, own, &[], &asked).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let refresh = text(&r.body, "refresh_token").to_owned();
+    let r = post(site, peer, &address, others, &[], &asked).await;
+    assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "a used one: {}", r.text);
+    let r = post(site, peer, &address, own, &[], &refreshing(&refresh)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let refresh = text(&r.body, "refresh_token").to_owned();
+    // Its own client's second try is what ends them.
+    for asked in [&asked[..], &refreshing(&refresh)[..]] {
+        let r = post(site, peer, &address, own, &[], asked).await;
+        assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "{asked:?}: {}", r.text);
+    }
+    hosted.site.stack.teardown().await;
+}
+
 /// An app that moves from the workspace's issuer to its own signs nobody out: production's refresh tokens go on there,
 /// with the new issuer. A preview's do not, and still work where they came from.
 #[tokio::test]
