@@ -1773,8 +1773,8 @@ async fn every_kind_of_user_comes_as_an_account_or_is_named_before() {
 
     let held = app.post(&format!("/v1/imports/{id}/cutover"), owner, json!({ "sessions": false })).await;
     held.assert(StatusCode::ACCEPTED, "");
-    let detail = held.body["detail"].as_str().unwrap();
-    assert!(detail.contains("import 20 users without their sessions (3 do not come, 2 come closed"), "{detail}");
+    let told = "import 20 users without their sessions (3 do not come, 2 come closed";
+    assert!(held.text.contains(told), "{}", held.text);
     w.approve(id, &held).await;
     assert_eq!(w.run_cutover().await, 1);
     let imp = w.import(id).await;
