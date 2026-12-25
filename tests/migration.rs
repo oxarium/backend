@@ -1395,7 +1395,12 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert!(hook.contains("\"stage\":\"cutover\""), "{hook}");
 
     // Asked again, then three workers stop: interrupted, back to ready
-    // with the finished steps kept.
+    // with the finished steps kept. The report is as before the answer to
+    // the commit: the database knows that it went through.
+    let sql = "SELECT xmin::text::bigint FROM pg_class WHERE oid = 'public.profiles'::regclass";
+    let transaction = w.rows(&prod_ref, sql).await;
+    let unanswered = "jsonb_set(report, '{cutover,database,committing}', to_jsonb";
+    w.exec(&format!("UPDATE imports SET report = {unanswered}('{transaction}'::text)) WHERE id = '{id}'")).await;
     w.approve_cutover(id).await;
     w.lapse(id, "cutting_over", 3).await;
     assert_eq!(w.run().await, 1);
@@ -1431,6 +1436,7 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert_eq!(imp["error"], Value::Null);
     let cut = &imp["report"]["cutover"];
     assert_eq!(cut["users"]["inserted"], 6, "the users step was not run again: {cut:#}");
+    assert!(cut["database"]["rows"] == 6 && cut["database"].get("committing").is_none(), "{cut:#}");
     assert_eq!(cut["variables"]["written"], json!(["API_KEY"]));
     assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]), "{cut:#}");
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
@@ -1593,10 +1599,17 @@ async fn a_cutover_writes_the_users_before_their_rows() {
     w.approve_cutover(id).await;
     let imp = w.refused_cutover(id, "restore_failed").await;
     let cut = &imp["report"]["cutover"];
-    assert_eq!((&cut["users"]["inserted"], &cut["database"]["committing"]), (&json!(6), &json!(true)), "{cut:#}");
+    assert!(cut["users"]["inserted"] == 6 && cut["database"]["committing"].is_string(), "{cut:#}");
     assert_eq!(w.ws_scalar(IMPORTED).await, 6);
     let tables = "SELECT count(*) FROM pg_class WHERE relname IN ('profiles', 'notes')";
     assert_eq!(w.rows(&prod_ref, tables).await, 0);
+
+    // A table that is there by then does not say that the restore went through.
+    let theirs = "DROP EVENT TRIGGER late; DROP SCHEMA late CASCADE; CREATE TABLE public.mine (id int)";
+    w.in_database(&prod_ref, theirs).await;
+    w.approve_cutover(id).await;
+    w.refused_cutover(id, "target_not_empty").await;
+    w.in_database(&prod_ref, "DROP TABLE public.mine").await;
 
     // Somebody signs up at the source, and gets a row there. The next run brings both.
     let new = Uuid::now_v7();
@@ -1605,7 +1618,6 @@ async fn a_cutover_writes_the_users_before_their_rows() {
          INSERT INTO public.profiles (id, name) VALUES ('{new}', 'New')"
     );
     at_source(&source, &sql).await;
-    w.in_database(&prod_ref, "DROP EVENT TRIGGER late; DROP SCHEMA late CASCADE").await;
     w.approve_cutover(id).await;
     assert_eq!(w.run_cutover().await, 1);
     let imp = w.import(id).await;
