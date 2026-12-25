@@ -5359,7 +5359,7 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
         .clone();
     assert_eq!(data["upstreams"], json!([]), "no data instance placed here");
     assert_eq!(data["limits"]["max_body_bytes"], 1024 * 1024);
-    assert_eq!(data["limits"]["response_head_timeout_s"], 30);
+    assert_eq!(data["limits"]["response_head_timeout_s"], 90, "longer than the longest statement");
     let api_route = on.host(&api_host).unwrap_or_else(|| panic!("no API host: {on:?}"));
     assert_eq!(api_route["service_id"], auth["id"]);
     assert_eq!(api_route["paths"], json!([{ "prefix": "/rest/v1", "service_id": data["id"] }]));

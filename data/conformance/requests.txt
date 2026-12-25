@@ -351,3 +351,56 @@ GET /rpc/numbers?n=1 ## Accept: application/vnd.pgrst.object+json
 GET /rpc/numbers?n=2 ## Accept: application/vnd.pgrst.object+json
 # Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
 DELETE /notes
+
+# --- What extensions bring: citext, hstore, ltree, pg_trgm and unaccent, all in the schema extensions
+GET /members?order=email
+GET /members?select=email&email=eq.ada@X.test
+GET /members?select=email&email=neq.ADA@x.test&order=email
+GET /members?select=email&email=in.(ADA@X.TEST,BOB@x.test)&order=email
+GET /members?select=email&email=not.in.(ADA@X.TEST)&order=email
+GET /members?select=email&email=gt.BOB@x.test&order=email
+GET /members?select=email&email=like.ADA*
+GET /members?select=email&email=ilike.ADA*
+GET /members?select=email&email=match.^ADA
+GET /members?select=email&email=imatch.^ADA
+GET /members?select=email&email=like(any).{ADA*,BOB*}&order=email
+GET /members?select=email&email=eq(any).{ADA@x.test,BOB@x.test}&order=email
+GET /members?select=email&nick=isdistinct.ADA&order=email
+GET /members?select=email&nick=is.null
+GET /members?select=email&or=(email.eq.ADA@x.test,nick.eq.bob)&order=email
+GET /members?select=email&badges=cs.{gold}
+GET /members?select=email&badges=ov.{GOLD,RED}&order=email
+GET /members?select=email&badges=cd.{GOLD,BLUE,RED}&order=email
+GET /members?select=email&badges=eq.{RED}
+GET /members?select=email&order=nick.desc.nullslast
+GET /members?select=email,facts->a&order=email
+GET /members?select=email,facts->>a&order=email
+GET /members?select=email&facts->>a=eq.1
+GET /members?select=email&facts=cs.a=>1
+GET /members?select=email,place&place=cd.world.europe&order=email
+GET /members?select=email&place=cs.world.europe.no.oslo
+GET /members?select=email&place=eq.world.asia.jp
+GET /members?select=email&place=gt.world.b&order=email
+GET /members?select=email&email=fts.ada
+GET /members?select=email::text&email=eq.ADA@x.test
+GET /members?select=city::citext&order=city
+GET /members?select=email,posts(title)&order=email&posts.order=id
+GET /posts?select=id,members(email)&order=id
+GET /posts?select=id,members!inner(email)&members.email=eq.ADA@X.TEST&order=id
+GET /posts?select=id&author=eq.ADA@X.TEST&order=id
+GET /members?select=email,posts(id)&posts.author=eq.ADA@X.TEST&order=email&posts.order=id
+GET /rpc/nearest?word=ada@x.test
+POST /rpc/nearest ## body: {"word":"bob"}
+GET /rpc/nearest?word=ada@x.test&select=email&email=eq.ADA@X.TEST
+GET /rpc/member?mail=ADA@X.TEST
+POST /rpc/member ## body: {"mail":"ADA@X.TEST"}
+GET /rpc/plain?v=Ålesund
+POST /rpc/same ## body: {"a":"Ada","b":"ADA"}
+POST /members?on_conflict=email ## Prefer: resolution=merge-duplicates,return=representation ## body: {"email":"ADA@X.TEST","nick":"New"}
+POST /members?on_conflict=email ## Prefer: resolution=ignore-duplicates,return=representation ## body: {"email":"ADA@X.TEST","nick":"Other"}
+POST /members ## Prefer: return=representation ## body: {"email":"ADA@x.test"}
+POST /members ## Prefer: return=representation ## body: {"email":"Dag@x.test","badges":["One","Two"],"place":"world.africa","facts":"k=>v"}
+POST /members ## Prefer: return=representation ## body: {"email":"Eve@x.test","facts":{"k":"v"}}
+PATCH /members?email=eq.DAG@x.test ## Prefer: return=representation ## body: {"nick":"dagny","facts":"k=>w"}
+PATCH /members?email=in.(DAG@x.test,EVE@x.test)&select=email,nick ## Prefer: return=representation ## body: {"nick":"both"}
+DELETE /members?email=eq.DAG@x.test ## Prefer: return=representation

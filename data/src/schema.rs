@@ -263,6 +263,8 @@ pub struct Function<'a> {
     /// `RETURNS SETOF` / `TABLE`.
     pub set: bool,
     pub returns: Returns,
+    /// The `statement_timeout` that it sets for itself, in milliseconds (0: none).
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +322,8 @@ struct StoredFunction {
     volatile: bool,
     set: bool,
     returns: Returns,
+    /// The longest that fits in is far beyond what any statement gets.
+    timeout_ms: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -400,6 +404,7 @@ impl Schema {
             volatile: f.volatile,
             set: f.set,
             returns: f.returns,
+            timeout_ms: f.timeout_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX)),
         };
         self.functions.push(stored);
     }
@@ -464,6 +469,7 @@ impl Schema {
             volatile: f.volatile,
             set: f.set,
             returns: f.returns,
+            timeout_ms: f.timeout_ms.map(u64::from),
         })
     }
 
@@ -612,6 +618,7 @@ mod tests {
             volatile: true,
             set: false,
             returns: Returns::Scalar { type_oid: oid::INT4 },
+            timeout_ms: Some(20_000),
         };
         s.add_function(&f("api", one.args()));
         s.add_function(&f("api", two.args()));

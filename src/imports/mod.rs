@@ -11,16 +11,20 @@
 //! are idempotent). After a cutover the worker looks at the source once a
 //! minute, for the sessions that came along and wait here ([`follow`]).
 
+pub mod access;
 pub mod accounts;
 pub mod biome;
 pub mod catalog;
 pub mod follow;
 pub mod job;
+pub mod limits;
+pub mod names;
 pub mod passkeys;
 pub mod report;
 pub mod restore;
 pub mod sessions;
 pub mod source;
+pub mod unmet;
 pub mod users;
 pub mod vercel;
 

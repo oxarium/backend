@@ -6250,6 +6250,230 @@ async fn the_data_service_waits_for_an_agent_that_knows_it() {
     c.drop_test_databases().await;
 }
 
+/// `on` is said once something answers at the address: a running instance of the Data API's service
+/// has the database. Not while the instance starts, nor before it took a snapshot that holds the
+/// database.
+#[tokio::test]
+async fn the_data_api_is_on_once_its_service_has_the_database() {
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("OXARIUM_EDITION", "self_host"),
+            ("APPS_DOMAIN", "apps.example.test"),
+            ("DATA_IMAGE", "registry.example/oxa-data:0.1.0"),
+            ("DATA_ADDR", "10.90.0.1:8444"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let workspace = c.owner.workspace_id;
+    let (project, prod) = app.create_project(auth, workspace, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let path = &format!("/v1/projects/{project}/data-api");
+    let sign_in = |on: bool| async move {
+        sqlx::query(
+            "INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, $2) \
+             ON CONFLICT (workspace_id) DO UPDATE SET enabled = EXCLUDED.enabled",
+        )
+        .bind(workspace)
+        .bind(on)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    };
+    // The simulated agents report an older version with every report.
+    let agents_know_it = || async {
+        sqlx::query("UPDATE nodes SET agent_version = '0.5.0'").execute(&app.owner_db).await.unwrap();
+    };
+    let switch = |on: bool| async move {
+        agents_know_it().await;
+        let r = app.patch(path, auth, json!({ "enabled": on, "server_bypasses_rls": true })).await;
+        r.assert(StatusCode::OK, "");
+    };
+    let production = || async {
+        let r = app.get(path, auth).await;
+        r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned().unwrap()
+    };
+
+    sign_in(true).await;
+    switch(true).await;
+    c.pg_block.lock().unwrap()["data_api"] = json!({ "state": "on", "error": null });
+    c.converge(&c.db_node).await;
+    agents_know_it().await;
+    schedule(app).await;
+    let instance: Uuid = sqlx::query_scalar(
+        "SELECT i.id FROM instances i JOIN system_workloads w ON w.id = i.workload_id WHERE w.name = 'data' ORDER BY i.id",
+    )
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    // What the process does: it asks after the snapshot it has, puts a newer one to use, asks after that.
+    let asks = |since: i64| async move {
+        let answer = oxarium_backend::service::data_snapshot::follow(&app.state, instance, since, Duration::ZERO, None);
+        answer.await.unwrap().map(|body| serde_json::from_slice::<Value>(&body).unwrap())
+    };
+    let follows = |mut since: i64| async move {
+        while let Some(newer) = asks(since).await {
+            since = newer["generation"].as_i64().unwrap();
+        }
+        since
+    };
+
+    let env = production().await;
+    assert_eq!(env["state"], "preparing", "the instance is placed: {env}");
+    assert!(env["state_reason"].as_str().unwrap().contains("does not serve it yet"), "{env}");
+    let first = asks(0).await.expect("a snapshot");
+    assert_eq!(first["databases"][0]["ref"], db["ref"], "{first}");
+    assert_eq!(production().await["state"], "preparing", "it has asked for the first one, and does not run");
+    c.converge(&c.edge).await;
+    assert_eq!(production().await["state"], "preparing", "it runs, and has not said that it has one");
+    let has = follows(first["generation"].as_i64().unwrap()).await;
+    let env = production().await;
+    assert_eq!((&env["state"], &env["state_reason"]), (&json!("on"), &Value::Null), "{env}");
+    // It asks after the same one about once a minute: that leaves the row as it is, without a lock.
+    let row = || async {
+        let row = sqlx::query_scalar::<_, String>("SELECT concat(xmin, ' ', xmax) FROM data_api_holders");
+        row.fetch_one(&app.owner_db).await.unwrap()
+    };
+    let before = row().await;
+    assert_eq!(follows(has).await, has);
+    assert_eq!(row().await, before);
+
+    // Something else changes: the instance is a snapshot behind and serves this database all the same.
+    let (other, _) = app.create_project(auth, workspace, "other").await;
+    sqlx::query("UPDATE projects SET suspended_at = now() WHERE id = $1")
+        .bind(other)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let newest: i64 =
+        sqlx::query_scalar("SELECT data_generation FROM fleet_state").fetch_one(&app.owner_db).await.unwrap();
+    assert!(newest > has, "{newest} after {has}");
+    assert_eq!(production().await["state"], "on");
+
+    // Off and on again: what the instance has is from while it was off.
+    switch(false).await;
+    assert_eq!(production().await["state"], "off");
+    let has = follows(has).await;
+    switch(true).await;
+    assert_eq!(production().await["state"], "preparing");
+    follows(has).await;
+    assert_eq!(production().await["state"], "on");
+
+    // The process starts anew: it has nothing until it asks after its first snapshot.
+    let first = asks(0).await.expect("a snapshot");
+    assert_eq!(production().await["state"], "preparing");
+    follows(first["generation"].as_i64().unwrap()).await;
+    assert_eq!(production().await["state"], "on");
+    c.report_one(&c.edge, instance, "starting").await;
+    assert_eq!(production().await["state"], "preparing", "it does not run");
+    c.report_one(&c.edge, instance, "running").await;
+    assert_eq!(production().await["state"], "on");
+
+    // Sign-in is off: there is no address, so nothing waits for one.
+    sign_in(false).await;
+    let env = production().await;
+    assert_eq!((&env["state"], &env["url"]), (&json!("on"), &Value::Null), "{env}");
+    c.drop_test_databases().await;
+}
+
+/// What the Data API's service counts (insights.md "The Data API, as built"): every report adds to its minute,
+/// the minutes add up to hours, and the console reads both.
+#[tokio::test]
+async fn the_data_apis_numbers_add_up() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let db_ref = db["ref"].as_str().unwrap();
+    let path = format!("/v1/projects/{project}/data-api/metrics");
+    let counted = |db: &str, requests: u64, errors_4xx: u64, errors_5xx: u64, latency: &[u64]| {
+        json!({ "ref": db, "requests": requests, "status_2xx": requests - errors_4xx - errors_5xx,
+                "status_4xx": errors_4xx, "status_5xx": errors_5xx, "latency": latency, "queued": 0, "shed": 0,
+                "connections": 1 })
+    };
+    let report = async |databases: Value| {
+        let report = serde_json::from_value(json!({ "version": "0.1.0", "databases": databases })).unwrap();
+        oxarium_backend::service::data_report::record(&app.state, report).await.unwrap();
+    };
+    let read = async |query: String| {
+        let r = app.get(&format!("{path}?{query}"), auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    };
+    let sum = |m: &Value, k: &str| m[k].as_array().unwrap().iter().filter_map(Value::as_i64).sum::<i64>();
+    let sums = |m: &Value| ["requests", "errors_4xx", "errors_5xx"].map(|k| sum(m, k));
+
+    // Two instances: 94 quick answers and 6 that took up to a second. A database that nobody knows and a second
+    // entry of the same one are passed over.
+    let twice = counted(db_ref, 7, 0, 0, &[7]);
+    let unknown = counted("aaaaaaaaaaaaaa", 5, 0, 0, &[5]);
+    report(json!([counted(db_ref, 94, 2, 0, &[90, 4]), unknown, twice])).await;
+    let mut slow = [0; 18];
+    slow[17] = 6;
+    report(json!([counted(db_ref, 6, 0, 3, &slow)])).await;
+    let m = read(format!("environment_id={prod}&range=1h")).await;
+    assert_eq!((&m["environment_id"], &m["range"], &m["step_s"]), (&json!(prod), &json!("1h"), &json!(60)));
+    assert_eq!(m["at"].as_array().unwrap().len(), 60);
+    assert_eq!(sums(&m), [100, 2, 3], "{m}");
+    assert_eq!((&m["requests"][0], &m["latency_p95_ms"][0]), (&Value::Null, &Value::Null), "nothing came then");
+    let totals = |requests: i64| json!({ "requests": requests, "errors_4xx": 2, "errors_5xx": 3, "latency_p50_ms": 1, "latency_p95_ms": 1000 });
+    assert_eq!(m["totals"], totals(100), "counted from all answers");
+
+    // Two hours later they are hours too, and a week shows those with the minutes of now.
+    let roll_up = async || {
+        let mut conn = app.db.acquire().await.unwrap();
+        oxarium_backend::repo::data_api_metrics::roll_up(&mut conn).await.unwrap();
+    };
+    let rows = async |step_s: i32| -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM data_api_metrics WHERE step_s = $1")
+            .bind(step_s)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+    };
+    let shift = async |by: &str| {
+        let sql = format!("UPDATE data_api_metrics SET bucket = bucket - CASE step_s WHEN 60 THEN {by} END");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&app.db).await.unwrap();
+    };
+    shift("interval '2 hours'").await;
+    roll_up().await;
+    roll_up().await;
+    assert!(rows(3600).await > 0);
+    report(json!([counted(db_ref, 1, 0, 0, &[1])])).await;
+    for (range, step, points) in [("24h", 600, 144), ("7d", 3600, 168), ("30d", 3600, 720)] {
+        let m = read(format!("environment_id={prod}&range={range}")).await;
+        assert_eq!((&m["step_s"], m["at"].as_array().unwrap().len()), (&json!(step), points), "{range}");
+        assert_eq!((sums(&m), &m["totals"]), ([101, 2, 3], &totals(101)), "{range}: {m}");
+    }
+
+    // Minutes are kept a day, hours 30 days.
+    shift("interval '1 day' ELSE interval '30 days'").await;
+    roll_up().await;
+    assert_eq!((rows(60).await, rows(3600).await), (0, 0));
+
+    // Who reads them, and of which environment. One without a database has no numbers.
+    let (_, token) = app.create_token(auth, c.owner.workspace_id, &["metrics:read"], None).await;
+    let (_, other) = app.create_token(auth, c.owner.workspace_id, &["databases:read"], None).await;
+    let of_prod = format!("{path}?environment_id={prod}");
+    app.get(&of_prod, &token).await.assert(StatusCode::OK, "");
+    app.get(&of_prod, &other).await.assert(StatusCode::FORBIDDEN, "");
+    let preview = app.create_environment(auth, project, "pr-1").await;
+    let m = read(format!("environment_id={preview}")).await;
+    let nothing =
+        json!({ "requests": 0, "errors_4xx": 0, "errors_5xx": 0, "latency_p50_ms": null, "latency_p95_ms": null });
+    assert_eq!((&m["range"], &m["totals"]), (&json!("24h"), &nothing), "{m}");
+    let (_, foreign) = app.create_project(auth, c.owner.workspace_id, "blog").await;
+    app.get(&format!("{path}?environment_id={foreign}"), auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+    for bad in [path.clone(), format!("{path}?environment_id=x"), format!("{of_prod}&range=2h")] {
+        app.get(&bad, auth).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    c.drop_test_databases().await;
+}
+
 /// The roles of the Data API, as the agent makes them, in the test server that every test shares.
 const DATA_API_ROLES: &str = "DO $$ DECLARE r text; BEGIN \
      FOREACH r IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP \
@@ -6300,6 +6524,9 @@ async fn the_data_apis_list_says_what_switching_on_opens() {
     assert_eq!(listed("by_column"), json!(["no_policy", null, ["select"], []]));
     assert_eq!(listed("narrowed"), json!(["no_policy", null, [], ["select"]]));
     assert_eq!(listed("no_rls"), json!(["closed", "rls_off", [], []]));
+    app.get(&format!("/v1/projects/{project}/data-api/objects?environment_id={prod}&schemas=public,pg_catalog"), auth)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     c.drop_test_databases().await;
 }
 
@@ -6332,6 +6559,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(r.body["schemas"], json!(["public"]));
     assert_eq!(r.body["server_bypasses_rls"], Value::Null);
     assert_eq!(r.body["max_rows"], 1000);
+    let limits = |v: &Value| ["anon_timeout_ms", "user_timeout_ms", "server_timeout_ms"].map(|f| v[f].as_i64());
+    assert_eq!(limits(&r.body), [Some(3000), Some(8000), Some(8000)]);
     let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
     assert_eq!(prod_env.unwrap()["state"], "off", "{}", r.text);
 
@@ -6349,6 +6578,8 @@ async fn the_data_api_switch_reaches_the_spec() {
         (json!({ "schemas": ["pg_catalog"] }), "schemas[0]"),
         (json!({ "schemas": ["auth"] }), "schemas[0]"),
         (json!({ "max_rows": 10001 }), "max_rows"),
+        (json!({ "anon_timeout_ms": 60_001 }), "anon_timeout_ms"),
+        (json!({ "user_timeout_ms": 0 }), "user_timeout_ms"),
     ] {
         let r = app.patch(&path, auth, body.clone()).await;
         r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
@@ -6465,7 +6696,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
     let sql = format!(
         "{DATA_API_ROLES} GRANT SELECT ON open_items TO anon; \
-         CREATE VIEW short_invoker WITH (security_invoker = t) AS SELECT 1 AS one;"
+         CREATE VIEW short_invoker WITH (security_invoker = t) AS SELECT 1 AS one; \
+         CREATE SCHEMA later; CREATE TABLE later.items (id int); ALTER TABLE later.items ENABLE ROW LEVEL SECURITY;"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
     admin.close().await.ok();
@@ -6528,6 +6760,16 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert!(entry["jwks"][0]["kid"].is_string() && entry["jwks"][0].get("d").is_none(), "{entry}");
     assert_eq!(entry["settings"]["schemas"], json!(["public", "api"]));
     assert!(entry["memory_bytes"].as_i64().unwrap() > 0);
+    // The project's time limits: a change is a new snapshot, and no recent sign-in or agent is asked for it.
+    let r = app.patch(&path, auth, json!({ "anon_timeout_ms": 1000, "server_timeout_ms": 60_000 })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(limits(&r.body), [Some(1000), Some(8000), Some(60_000)]);
+    let changed = snapshot().await;
+    assert!(changed["generation"].as_i64() > served["generation"].as_i64(), "{changed}");
+    assert_eq!(
+        changed["databases"][0]["settings"]["timeouts_ms"],
+        json!({ "anon": 1000, "authenticated": 8000, "service_role": 60_000 })
+    );
 
     // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
     // project's key tells its admins once.
@@ -6602,6 +6844,18 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(object("open_items")["reason"], "rls_off");
     assert_eq!(object("open_items")["anon"], json!(["select"]));
     assert_ne!(object("short_invoker")["reason"], "not_security_invoker", "{}", listed.text);
+    // What exposing one more schema would open, beside what the API serves now.
+    assert!(!listed.text.contains("later"), "{}", listed.text);
+    let asked = app.get(&format!("{objects}&schemas=public,later"), auth).await;
+    asked.assert(StatusCode::OK, "");
+    let state = |name: &str| {
+        let rows = asked.body["data"].as_array().unwrap();
+        let o = rows.iter().find(|o| o["name"] == name).unwrap_or_else(|| panic!("{name}: {}", asked.text));
+        (o["schema"].clone(), o["state"].clone(), o["anon"].clone())
+    };
+    assert_eq!(state("open_items"), (json!("public"), json!("open"), json!(["select"])));
+    let all = json!(["delete", "insert", "select", "update"]);
+    assert_eq!(state("items"), (json!("later"), json!("no_policy"), all));
     let advice = app.get(&format!("{path}/advice?environment_id={prod}"), auth).await;
     advice.assert(StatusCode::OK, "");
     let error = advice.body["data"]
@@ -6646,7 +6900,119 @@ async fn the_data_api_switch_reaches_the_spec() {
     .fetch_all(&app.owner_db)
     .await
     .unwrap();
-    assert_eq!(actions, ["data_api.enabled", "data_api.updated", "data_api.disabled", "data_api.enabled"]);
+    let updated = "data_api.updated";
+    assert_eq!(actions, ["data_api.enabled", updated, updated, "data_api.disabled", "data_api.enabled"]);
+    c.drop_test_databases().await;
+}
+
+/// An API token asks for a change of the Data API, and an admin decides (docs/data-api.md section 3).
+#[tokio::test]
+async fn a_tokens_change_of_the_data_api_waits_for_an_admin() {
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(auth, ws, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE nodes SET agent_version = '0.4.0'").execute(&app.owner_db).await.unwrap();
+    for sql in
+        ["CREATE TABLE notes (id int)", "ALTER TABLE notes ENABLE ROW LEVEL SECURITY", "CREATE TABLE plain (id int)"]
+    {
+        c.query(auth, id, json!({ "sql": sql, "read_only": false })).await.assert(StatusCode::OK, "");
+    }
+    let path = format!("/v1/projects/{project}/data-api");
+    let admin = app.add_member(auth, ws, "admin@example.com", "admin").await;
+    let dev = app.add_member(auth, ws, "dev@example.com", "developer").await;
+    let (_, token) = app.create_token(auth, ws, &["databases:write"], None).await;
+    let (_, reader) = app.create_token(auth, ws, &["databases:read"], None).await;
+    let decide = |approval: Uuid, what: &str| format!("/v1/approvals/{approval}/{what}");
+
+    // What is wrong with a request the agent reads itself, and nothing is decided for it.
+    app.patch(&path, &reader, json!({ "enabled": true })).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let r = app.patch(&path, &token, json!({ "enabled": true })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0], json!({ "field": "server_bypasses_rls", "code": "required" }), "{}", r.text);
+    app.patch(&path, &token, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+
+    let asked = app.patch(&path, &token, json!({ "enabled": true, "server_bypasses_rls": false })).await;
+    asked.assert(StatusCode::ACCEPTED, "");
+    assert_eq!((&asked.body["action"], &asked.body["status"]), (&json!("data_api.update"), &json!("pending")));
+    assert_eq!(
+        asked.body["resource"]["detail"],
+        "switch the Data API on; in production 0 tables open, 1 without a policy, 1 stay closed; \
+         the app's server obeys RLS; schemas public"
+    );
+    assert_eq!(
+        asked.body["resource"]["data_api"],
+        json!({ "enabled": true, "schemas": ["public"], "auto_rls": true, "server_bypasses_rls": false,
+                "max_rows": 1000, "anon_exact_count": true, "anon_timeout_ms": 3000, "user_timeout_ms": 8000,
+                "server_timeout_ms": 8000 })
+    );
+    assert_eq!(app.get(&path, auth).await.body["enabled"], false);
+    assert!(project_spec(&c, &db_ref).await.get("data_api").is_none());
+
+    // Somebody who may switch it on decides, with a recent sign-in.
+    let first = asked.id_at("/id");
+    app.post_empty(&decide(first, "approve"), &dev.auth).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post_empty(&decide(first, "approve"), &token).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    for (minutes, status, code) in [(11, StatusCode::FORBIDDEN, "recent_sign_in_required"), (0, StatusCode::OK, "")] {
+        sqlx::query("UPDATE sessions SET confirmed_at = now() - make_interval(mins => $2) WHERE account_id = $1")
+            .bind(admin.account_id)
+            .bind(minutes)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+        app.state.sessions.remove_where(|_| true);
+        app.post_empty(&decide(first, "approve"), &admin.auth).await.assert(status, code);
+    }
+    let r = app.get(&path, auth).await;
+    assert_eq!((&r.body["enabled"], &r.body["server_bypasses_rls"]), (&json!(true), &json!(false)), "{}", r.text);
+    assert_eq!(r.body["enabled_by"]["type"], "token", "{}", r.text);
+    assert_eq!(project_spec(&c, &db_ref).await["data_api"]["schemas"], json!(["public"]));
+
+    // It is for the setting that it was asked for: after another change it applies to nothing.
+    let asked = app.patch(&path, &token, json!({ "max_rows": 50, "schemas": ["public", "api"] })).await;
+    asked.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(
+        asked.body["resource"]["detail"],
+        "change the Data API; in production 0 tables open, 0 without a policy, 0 stay closed; 50 rows an answer; \
+         schemas public, api"
+    );
+    app.patch(&path, auth, json!({ "anon_timeout_ms": 1000 })).await.assert(StatusCode::OK, "");
+    let late = asked.id_at("/id");
+    app.post_empty(&decide(late, "approve"), &admin.auth).await.assert(StatusCode::CONFLICT, "data_api_changed");
+    let r = app.get(&format!("/v1/approvals/{late}"), auth).await;
+    assert_eq!((&r.body["status"], &r.body["resource"]["data_api"]["max_rows"]), (&json!("pending"), &json!(50)));
+    app.post(&decide(late, "reject"), &admin.auth, json!({})).await.assert(StatusCode::OK, "");
+    let r = app.get(&path, auth).await;
+    assert_eq!((&r.body["max_rows"], &r.body["schemas"]), (&json!(1000), &json!(["public"])), "{}", r.text);
+
+    // Switching off waits too: it stops an app.
+    let asked = app.patch(&path, &token, json!({ "enabled": false })).await;
+    asked.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(asked.body["resource"]["detail"], "switch the Data API off");
+    assert_eq!(app.get(&path, auth).await.body["enabled"], true);
+    app.post_empty(&decide(asked.id_at("/id"), "approve"), &admin.auth).await.assert(StatusCode::OK, "");
+    assert_eq!(app.get(&path, auth).await.body["enabled"], false);
+    assert!(project_spec(&c, &db_ref).await.get("data_api").is_none());
+
+    let events: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT action, actor_type, metadata -> 'requested_by' ->> 'type' FROM audit_events \
+          WHERE action LIKE 'data_api.%' AND project_id = $1 ORDER BY id",
+    )
+    .bind(project)
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    let of =
+        |action: &str, asked_by: Option<&str>| (action.to_owned(), "account".to_owned(), asked_by.map(str::to_owned));
+    let agent = Some("token");
+    assert_eq!(events, [of("data_api.enabled", agent), of("data_api.updated", None), of("data_api.disabled", agent)]);
     c.drop_test_databases().await;
 }
 

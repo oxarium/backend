@@ -6,10 +6,14 @@
 //! a second statement. Table data is piped `COPY` to `COPY`, one message at
 //! a time.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::JobError;
+use super::access::{self, Api};
 use super::catalog::{self, Catalog, Function, Table, View, ident, literal, qualified, valid_name};
+use super::limits;
+use super::names::Moved;
 use super::report::{DatabaseReport, ExtensionReport, Policy, RoleReport, TableReport, clip, push};
 use super::source::{self, SESSION_SETTINGS, Stream};
 use crate::db::migrations::LOCKED_SCHEMAS;
@@ -18,6 +22,12 @@ use crate::domain::Extension;
 
 /// Rounds of retrying functions and views that failed on a dependency.
 const ROUNDS: usize = 4;
+
+/// Locks of a restore that are not for something it makes: on the roles that get rights, and on what the Data API's
+/// triggers read.
+const OTHER_LOCKS: usize = 100;
+/// The advisory locks of [`fits`] are `(this, n)`: nobody else takes any there.
+const LOCK_SPACE: i32 = 0x6f78_6131;
 
 fn lost(err: PgError) -> JobError {
     tracing::warn!(error = %err, "import target connection failed");
@@ -29,12 +39,16 @@ fn source_lost(err: PgError) -> JobError {
     source::lost(&err)
 }
 
-/// Session settings on the target, then the transaction.
+/// Session settings on the target, then the transaction. The Data API's triggers give nothing by themselves in this
+/// session (docs/data-api.md section 2), and what they say to each command is not read.
 pub async fn begin<T: Stream>(dst: &mut PgConn<T>) -> Result<(), JobError> {
     dst.simple(SESSION_SETTINGS).await.map_err(lost)?;
-    dst.simple("SET lock_timeout = '30s'; SET check_function_bodies = off; SET client_min_messages = warning")
-        .await
-        .map_err(lost)?;
+    dst.simple(
+        "SET lock_timeout = '30s'; SET check_function_bodies = off; SET client_min_messages = error; \
+         SET oxarium.data_api_defaults = off",
+    )
+    .await
+    .map_err(lost)?;
     dst.simple("BEGIN").await.map_err(lost)
 }
 
@@ -66,9 +80,10 @@ pub fn restored_schemas(cat: &Catalog) -> Vec<String> {
     cat.schemas.iter().filter(|s| !LOCKED_SCHEMAS.contains(&s.as_str()) && valid_name(s)).cloned().collect()
 }
 
-/// The parts of the report that come from the catalog alone: extensions,
-/// RLS, roles, and what is not carried over.
-pub fn describe(cat: &Catalog, installed: &[String]) -> DatabaseReport {
+/// The parts of the report that come from the catalog alone: extensions, roles, what is not carried over, and the rules
+/// for visitors as they are at the source. With the Data API off they stay there, and all that visitors reached is
+/// closed.
+pub fn describe(cat: &Catalog, installed: &[String], api: &Api) -> DatabaseReport {
     let mut r = DatabaseReport { schemas: restored_schemas(cat), ..DatabaseReport::default() };
     for ext in &cat.extensions {
         let status = if ext.name == "plpgsql" {
@@ -94,9 +109,14 @@ pub fn describe(cat: &Catalog, installed: &[String]) -> DatabaseReport {
     for schema in &cat.supabase_schemas {
         r.skip("schema", schema.clone(), "managed by Supabase");
     }
+    r.rls.exposed = api.schemas.clone();
+    r.rls.policy_counts.total = cat.policies.len() as u64;
     for t in &cat.tables {
+        let name = format!("{}.{}", t.schema, t.name);
+        if t.force {
+            push(&mut r.rls.forced, &mut r.truncated, name.clone());
+        }
         if t.rls {
-            let name = format!("{}.{}", t.schema, t.name);
             push(&mut r.rls.tables, &mut r.truncated, name);
         }
     }
@@ -110,13 +130,23 @@ pub fn describe(cat: &Catalog, installed: &[String]) -> DatabaseReport {
             roles: p.roles.clone(),
             using: p.using.as_deref().map(clip),
             with_check: p.with_check.as_deref().map(clip),
+            status: None,
+            error: None,
         };
         push(&mut r.rls.policies, &mut r.truncated, item);
     }
+    if api.enabled {
+        limits::describe(&mut r, cat, api);
+    } else {
+        access::describe_closed(&mut r.rls, &mut r.truncated, &cat.access, api);
+    }
     r.roles.push(RoleReport { source: "postgres".to_owned(), mapped_to: "migration".to_owned(), grants: 0 });
-    for (source, mapped) in
-        [("authenticated", "app"), ("anon", "app"), ("service_role", "app"), ("supabase_read_only_user", "readonly")]
-    {
+    for source in ["authenticated", "anon", "service_role", "supabase_read_only_user"] {
+        let mapped = match source {
+            "supabase_read_only_user" => "readonly",
+            _ if api.enabled => source,
+            _ => "app",
+        };
         let grants = cat.grants.iter().find(|g| g.grantee == source).map_or(0, |g| g.grants);
         r.roles.push(RoleReport { source: source.to_owned(), mapped_to: mapped.to_owned(), grants });
     }
@@ -168,6 +198,56 @@ fn restorable_table(t: &Table) -> bool {
     t.kind == "r" && !t.partition
 }
 
+/// The locks that a restore of `cat` holds at its end, as Postgres 18 keeps them until the commit of what a transaction
+/// makes: a table or view and the type of its rows, two more where long values are stored apart, an index, a sequence, a
+/// type, a key and its index, a reference to another table. Also a function that one of these uses or whose rights are
+/// set, and a schema.
+pub fn locks(cat: &Catalog) -> usize {
+    let schemas: HashSet<String> = restored_schemas(cat).into_iter().collect();
+    let here = |schema: &String| schemas.contains(schema);
+    let stored = |toast: bool| if toast { 4 } else { 2 };
+    let tables = cat.tables.iter().filter(|t| restorable_table(t) && here(&t.schema)).map(|t| stored(t.toast));
+    let views = cat.views.iter().filter(|v| here(&v.schema)).map(|v| stored(v.toast));
+    let constraints = cat.constraints.iter().filter(|c| here(&c.schema)).map(|c| match c.kind.as_str() {
+        "p" | "u" | "x" => 2,
+        "f" => 1,
+        _ => 0,
+    });
+    let indexes = cat.indexes.iter().filter(|i| here(&i.schema)).count();
+    let sequences = cat.sequences.iter().filter(|s| here(&s.schema)).count();
+    let types = cat.types.iter().filter(|t| t.kind == "e" && here(&t.schema)).count();
+    let functions = cat.functions.iter().filter(|f| supported_function(f) && here(&f.schema)).count();
+    let stores = tables.sum::<usize>() + views.sum::<usize>() + constraints.sum::<usize>() + indexes + sequences;
+    schemas.len() + stores + types + functions + OTHER_LOCKS
+}
+
+/// Refuses a catalog that is too large for the target, before anything of it is written: a restore whose locks Postgres
+/// has no room for would lose its last statements, after all of the data. One statement takes as many, of a kind that
+/// nobody waits for, and gives them back.
+pub async fn fits<T: Stream>(dst: &mut PgConn<T>, cat: &Catalog) -> Result<(), JobError> {
+    let locks = locks(cat);
+    let sql = format!(
+        "SELECT pg_catalog.count(*) FROM pg_catalog.generate_series(1, {locks}) n \
+         WHERE pg_catalog.pg_try_advisory_xact_lock_shared({LOCK_SPACE}, n)"
+    );
+    match dst.run(&[&sql], 0, 1, 1024).await {
+        Ok(_) => Ok(()),
+        // `out_of_memory`: of the server's shared memory, where the locks of all sessions are.
+        Err(PgError::Server(e)) if e.code == "53200" => {
+            let tables = cat.tables.iter().filter(|t| restorable_table(t)).count();
+            Err(JobError::new(
+                "target_too_small",
+                &format!(
+                    "A restore is one transaction, and with {tables} tables and what belongs to them this one needs \
+                     {locks} locks: more than the target database has room for. Delete at the source what the app does \
+                     not use, then import again."
+                ),
+            ))
+        }
+        Err(other) => Err(lost(other)),
+    }
+}
+
 /// `GENERATED … AS IDENTITY`, `GENERATED ALWAYS AS (…) STORED|VIRTUAL`.
 fn create_table(t: &Table) -> String {
     let columns: Vec<String> = t
@@ -197,15 +277,23 @@ fn create_table(t: &Table) -> String {
     format!("CREATE {unlogged}TABLE {} ({})", qualified(&t.schema, &t.name), columns.join(", "))
 }
 
+/// Whether Postgres reads this as true or false; it keeps an option as somebody wrote it (`security_invoker=1`).
+fn boolean(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    let starts = |word: &str, least: usize| value.len() >= least && word.starts_with(&value);
+    matches!(value.as_str(), "0" | "1")
+        || [("true", 1), ("false", 1), ("yes", 1), ("no", 1), ("on", 2), ("off", 2)].iter().any(|(w, n)| starts(w, *n))
+}
+
 fn view_options(options: Option<&Vec<String>>) -> String {
     let allowed: Vec<&str> = options
         .into_iter()
         .flatten()
         .map(String::as_str)
-        .filter(|o| {
-            let Some((key, value)) = o.split_once('=') else { return false };
-            matches!(key, "security_invoker" | "security_barrier" | "check_option")
-                && matches!(value, "true" | "false" | "on" | "off" | "local" | "cascaded")
+        .filter(|o| match o.split_once('=') {
+            Some(("security_invoker" | "security_barrier", value)) => boolean(value),
+            Some(("check_option", value)) => matches!(value, "local" | "cascaded"),
+            _ => false,
         })
         .collect();
     if allowed.is_empty() { String::new() } else { format!(" WITH ({})", allowed.join(", ")) }
@@ -224,7 +312,7 @@ fn create_view(v: &View) -> String {
 /// the protocol already allows only one statement).
 fn starts_with_any(def: &str, prefixes: &[&str]) -> bool {
     let head = def.trim_start();
-    prefixes.iter().any(|p| head.len() >= p.len() && head[..p.len()].eq_ignore_ascii_case(p))
+    prefixes.iter().any(|p| head.get(..p.len()).is_some_and(|start| start.eq_ignore_ascii_case(p)))
 }
 
 pub struct Restorer<'a, S, T> {
@@ -232,20 +320,33 @@ pub struct Restorer<'a, S, T> {
     pub dst: &'a mut PgConn<T>,
     pub report: DatabaseReport,
     schemas: HashSet<String>,
+    /// The source's extensions that are elsewhere here.
+    pub(super) moved: Moved,
     /// `schema.name` of the tables created.
     created: HashSet<(String, String)>,
+    /// The functions that came, by their oid at the source.
+    pub(super) functions: HashSet<u32>,
 }
 
 impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
     pub fn new(src: &'a mut PgConn<S>, dst: &'a mut PgConn<T>, report: DatabaseReport) -> Self {
         let schemas = report.schemas.iter().cloned().collect();
-        Self { src, dst, report, schemas, created: HashSet::new() }
+        Self { src, dst, report, schemas, moved: Moved::default(), created: HashSet::new(), functions: HashSet::new() }
     }
 
     /// One statement under a savepoint: `Ok(Ok(()))`, or the server's
     /// message after rolling it back.
-    async fn exec(&mut self, sql: &str) -> Result<Result<(), String>, JobError> {
-        match self.dst.run(&["SAVEPOINT oxa_step", sql, "RELEASE SAVEPOINT oxa_step"], 0, 0, 0).await {
+    pub(super) async fn exec(&mut self, sql: &str) -> Result<Result<(), String>, JobError> {
+        self.exec_all(&[sql]).await
+    }
+
+    /// [`Self::exec`] of statements that go together.
+    async fn exec_all(&mut self, statements: &[&str]) -> Result<Result<(), String>, JobError> {
+        let written: Vec<Cow<'_, str>> = statements.iter().map(|sql| self.moved.written(sql)).collect();
+        let mut step = vec!["SAVEPOINT oxa_step"];
+        step.extend(written.iter().map(|sql| &**sql));
+        step.push("RELEASE SAVEPOINT oxa_step");
+        match self.dst.run(&step, 0, 0, 0).await {
             Ok(_) => Ok(Ok(())),
             Err(PgError::Server(e)) => {
                 self.dst.simple("ROLLBACK TO SAVEPOINT oxa_step").await.map_err(lost)?;
@@ -273,12 +374,16 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
         self.schemas.contains(schema) && valid_name(name)
     }
 
-    fn table_exists(&self, schema: &str, table: &str) -> bool {
+    pub(super) fn table_exists(&self, schema: &str, table: &str) -> bool {
         self.created.contains(&(schema.to_owned(), table.to_owned()))
     }
 
     /// Everything, in dependency order; the caller commits.
     pub async fn run(&mut self, cat: &Catalog) -> Result<(), JobError> {
+        let extensions = "SELECT jsonb_build_array(e.extname, n.nspname) \
+                          FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace";
+        let here: Vec<(String, String)> = access::ask(self.dst, extensions).await?;
+        self.moved = Moved::new(&cat.members, &here.into_iter().collect());
         let schemas: Vec<String> = self.report.schemas.clone();
         for schema in &schemas {
             if schema != "public" {
@@ -491,8 +596,16 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
                 self.report.skip("function", format!("{}.{}({})", f.schema, f.name, f.args), "unexpected definition");
                 continue;
             }
-            match self.exec(def).await? {
-                Ok(()) => self.report.count("functions"),
+            let path = f.path.as_deref().and_then(|path| self.moved.path(path)).map(|path| {
+                format!("ALTER ROUTINE {}({}) SET search_path TO {path}", qualified(&f.schema, &f.name), f.args)
+            });
+            let mut statements = vec![def];
+            statements.extend(path.as_deref());
+            match self.exec_all(&statements).await? {
+                Ok(()) => {
+                    self.report.count("functions");
+                    self.functions.insert(f.oid);
+                }
                 Err(message) => {
                     messages.push(message);
                     still.push(f);
@@ -601,6 +714,31 @@ pub async fn commit<T: Stream>(dst: &mut PgConn<T>) -> Result<(), JobError> {
     })
 }
 
+/// The id of the restore's transaction: after a commit whose answer did not come it tells what became of it
+/// ([`was_committed`]).
+pub async fn transaction<T: Stream>(dst: &mut PgConn<T>) -> Result<String, JobError> {
+    let found = dst.run(&["SELECT pg_catalog.pg_current_xact_id()::text"], 0, 1, 1024).await.map_err(lost)?;
+    let id = found.rows.into_iter().next().and_then(|row| row.into_iter().next().flatten());
+    id.ok_or_else(|| JobError::internal("a transaction without an id"))
+}
+
+/// Whether the server committed that transaction. `None`: it still runs there.
+pub async fn was_committed<T: Stream>(dst: &mut PgConn<T>, id: &str) -> Result<Option<bool>, JobError> {
+    let sql = format!("SELECT pg_catalog.pg_xact_status({}::pg_catalog.xid8)", literal(id));
+    match dst.run(&[&sql], 0, 1, 1024).await {
+        Ok(found) => {
+            let status = found.rows.into_iter().next().and_then(|row| row.into_iter().next().flatten());
+            Ok(match status.as_deref() {
+                Some("in progress") => None,
+                ended => Some(ended == Some("committed")),
+            })
+        }
+        // It has not come that far: the server was set back to a time before the restore.
+        Err(PgError::Server(e)) if e.code == "22023" => Ok(Some(false)),
+        Err(other) => Err(lost(other)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,7 +770,9 @@ mod tests {
             kind: "r".to_owned(),
             persistence: "u".to_owned(),
             rls: true,
+            force: false,
             partition: false,
+            toast: false,
             columns: vec![id, total],
         };
         assert_eq!(
@@ -645,11 +785,21 @@ mod tests {
             schema: "public".to_owned(),
             name: "v".to_owned(),
             materialized: false,
+            toast: false,
             def: " SELECT 1;".to_owned(),
             options: Some(vec!["security_invoker=true".to_owned(), "evil=1); DROP".to_owned()]),
         };
         assert_eq!(create_view(&view), "CREATE VIEW \"public\".\"v\" WITH (security_invoker=true) AS SELECT 1");
+        for written in ["1", "0", "on", "OFF", "yes", "t", "Fal"] {
+            let options = vec![format!("security_invoker={written}")];
+            assert_eq!(view_options(Some(&options)), format!(" WITH (security_invoker={written})"));
+        }
+        for other in ["", "o", "2", "true) AS SELECT 1; --", "tru e"] {
+            assert_eq!(view_options(Some(&vec![format!("security_invoker={other}")])), "", "{other}");
+        }
         assert!(starts_with_any("  create index i ON t (a)", &["CREATE INDEX "]));
         assert!(!starts_with_any("DROP TABLE t", &["CREATE INDEX "]));
+        // Whoever answers as a source may answer anything: here the word ends within a character.
+        assert!(!starts_with_any("CREATE INDEX\u{20ac} i", &["CREATE INDEX "]));
     }
 }

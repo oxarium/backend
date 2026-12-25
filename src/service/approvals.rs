@@ -102,6 +102,8 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
     let requester =
         Actor::from_columns(&locked.requested_by_type, locked.requested_by_id, locked.requested_by_name.clone());
     let mut effects = crate::db::controller::Effects::default();
+    // `data_api.update`: whether it switched the API on, for what follows the commit.
+    let mut data_api = None;
     let applied = if locked.action.is_money() {
         // Runs as the approver (their role is checked again) on its own
         // connections, idempotently per approval, while this row stays locked.
@@ -173,6 +175,13 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
             ApprovalAction::AuthPasskeys => {
                 crate::service::project_passkeys::apply_approved(&mut tx, state, &audit, &locked, &requester).await?
             }
+            ApprovalAction::DataApiUpdate => {
+                let (turned_on, done) =
+                    crate::service::data_api::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
+                effects = done;
+                data_api = Some(turned_on);
+                json!({ "switched_on": turned_on })
+            }
             action if action.is_compute() => {
                 let (result, done) =
                     crate::service::compute::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
@@ -210,6 +219,9 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
         ApprovalAction::MigrationCutover => state.imports.kick(),
         ApprovalAction::AuthPasskeys => state.enduser.forget_workspace(locked.workspace_id),
         _ => {}
+    }
+    if let Some(turned_on) = data_api {
+        crate::service::data_api::changed(state, turned_on).await;
     }
     repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
 }

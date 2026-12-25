@@ -9,7 +9,9 @@
 //!   time, backing off from databases that fail, and stops cleanly on
 //!   shutdown. Every tenth sweep, the first included, it also deletes
 //!   expired codes, sessions and failure rows there, and brings
-//!   `auth.project_roles` (what the views filter by) up to date.
+//!   `auth.project_roles` (what the views filter by) up to date. It notes
+//!   which of them answer, and between sweeps it tries those again that did
+//!   not ([`crate::reach`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,6 +24,7 @@ use crate::enduser::{connect, schema, store};
 use crate::error::AppResult;
 use crate::state::AppState;
 use crate::webhooks::outbox::{BATCH, OutboxTable, relay_wsdb};
+use crate::wsdb::Conn;
 
 /// Between sweeps.
 const SWEEP_EVERY: Duration = Duration::from_secs(10);
@@ -39,9 +42,13 @@ const PURGE_EVERY: u64 = 10;
 /// Moves the workspace's events (all of them, a batch at a time).
 pub async fn relay_workspace(state: &AppState, workspace_id: Uuid) -> AppResult<usize> {
     let mut conn = connect(state, workspace_id).await?;
+    move_events(state, workspace_id, &mut conn).await
+}
+
+async fn move_events(state: &AppState, workspace_id: Uuid, conn: &mut Conn) -> AppResult<usize> {
     let mut moved = 0;
     loop {
-        let n = relay_wsdb(state, workspace_id, &mut conn, OutboxTable::Auth).await?;
+        let n = relay_wsdb(state, workspace_id, conn, OutboxTable::Auth).await?;
         moved += n;
         if n < BATCH as usize {
             return Ok(moved);
@@ -110,7 +117,11 @@ async fn sweep(
         let results: Vec<(Uuid, AppResult<usize>)> = futures_util::stream::iter(due)
             .map(|ws| async move {
                 let result = async {
-                    let n = relay_workspace(state, ws).await?;
+                    let n = {
+                        let mut conn = connect(state, ws).await?;
+                        conn.answers(state);
+                        move_events(state, ws, &mut conn).await?
+                    };
                     if purge {
                         let roles = crate::repo::enduser::project_roles(&state.db, ws).await?;
                         let previews = crate::db::migrations::VIEWS_PROJECTS;
@@ -182,8 +193,10 @@ pub fn spawn(state: &AppState, mut stop: watch::Receiver<bool>) -> tokio::task::
             if moved > 0 {
                 tracing::debug!(moved, "auth outbox rows relayed");
             }
+            // Within the pause, so that databases that do not answer hold up nobody's events.
+            let again = tokio::time::timeout(SWEEP_EVERY, crate::reach::again(&state));
             tokio::select! {
-                _ = tokio::time::sleep(SWEEP_EVERY) => {}
+                _ = async { tokio::join!(tokio::time::sleep(SWEEP_EVERY), again) } => {}
                 _ = stop.wait_for(|s| *s) => return,
             }
         }

@@ -49,6 +49,9 @@ pub enum ErrorCode {
     DatabaseNotReady,
     /// A server of the project's databases runs an agent that does not know the Data API yet.
     DataApiNotReady,
+    /// The Data API's setting is not what it was when the change was asked for (docs/data-api.md section 3), or when the
+    /// preview of an import was read (migration.md).
+    DataApiChanged,
     /// A login's previous password still works: one rotation at a time (database.md).
     RotationInProgress,
     QueryFailed,
@@ -165,6 +168,7 @@ impl ErrorCode {
             Self::ImportNotReady => "import_not_ready",
             Self::DatabaseNotReady => "database_not_ready",
             Self::DataApiNotReady => "data_api_not_ready",
+            Self::DataApiChanged => "data_api_changed",
             Self::RotationInProgress => "rotation_in_progress",
             Self::QueryFailed => "query_failed",
             Self::ExtensionNotAllowed => "extension_not_allowed",

@@ -20,6 +20,7 @@ pub mod billing;
 pub mod compute;
 pub mod console_signin;
 pub mod data_api;
+pub mod data_api_metrics;
 pub mod data_report;
 pub mod data_revocations;
 pub mod data_snapshot;

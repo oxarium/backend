@@ -313,6 +313,7 @@ text_enum!(
         LedgerAdjust => "ledger.adjust",
         MigrationCutover => "migration.cutover",
         AuthPasskeys => "auth.passkeys",
+        DataApiUpdate => "data_api.update",
     }
 );
 
@@ -329,9 +330,12 @@ impl ApprovalAction {
     }
 
     /// Approving these outlives the approver's session (README "Recent sign-in"): a credential
-    /// that stays valid, ways in that work no more.
+    /// that stays valid, ways in that work no more, data that opens.
     pub fn needs_recent_sign_in(self) -> bool {
-        matches!(self, ApprovalAction::DatabaseCredentialsRotate | ApprovalAction::AuthPasskeys)
+        matches!(
+            self,
+            ApprovalAction::DatabaseCredentialsRotate | ApprovalAction::AuthPasskeys | ApprovalAction::DataApiUpdate
+        )
     }
 
     /// Approving these runs nothing: the requester retries with `X-Approval-Id`.

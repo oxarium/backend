@@ -6,7 +6,8 @@
 //! extensions and are not restored, so `format_type`, `pg_get_expr` and the
 //! `pg_get_*def` functions qualify every user object and leave extension
 //! types and functions unqualified (they resolve in the target, where the
-//! agent installs the allowed extensions).
+//! agent installs the allowed extensions). Those of an extension in a schema
+//! that is restored come with that schema's name ([`super::names`]).
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -14,6 +15,9 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::JobError;
+use super::access::{Access, Questions};
+use super::limits::{self, RoleLimit};
+use super::names::Member;
 use super::source::{SILENCE_MAX, SourceConn, TABLE_MAX, query_error, snapshot};
 use crate::db::pgwire::Statement;
 
@@ -102,7 +106,11 @@ pub struct Table {
     /// `u` = unlogged.
     pub persistence: String,
     pub rls: bool,
+    /// `FORCE ROW LEVEL SECURITY`.
+    pub force: bool,
     pub partition: bool,
+    /// Its long values are stored apart, in a table with an index of its own.
+    pub toast: bool,
     pub columns: Vec<Column>,
 }
 
@@ -152,18 +160,24 @@ pub struct View {
     pub schema: String,
     pub name: String,
     pub materialized: bool,
+    /// As a [`Table`]'s; only a materialized view stores any.
+    pub toast: bool,
     pub def: String,
     pub options: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Function {
+    pub oid: u32,
     pub schema: String,
     pub name: String,
     pub args: String,
     /// `f`, `p`, `a` (aggregate) or `w` (window).
     pub kind: String,
     pub language: String,
+    /// The `search_path` and the `statement_timeout` that it sets for itself.
+    pub path: Option<String>,
+    pub timeout: Option<String>,
     pub def: Option<String>,
 }
 
@@ -182,9 +196,20 @@ pub struct PolicyRow {
     pub name: String,
     pub permissive: bool,
     pub roles: Vec<String>,
+    /// It is for `PUBLIC`.
+    pub everybody: bool,
+    /// Those of `anon`, `authenticated` and `service_role` that have the rights of a role it names.
+    pub here: Vec<String>,
     pub command: String,
     pub using: Option<String>,
     pub with_check: Option<String>,
+}
+
+/// A trigger on the source's `auth.users`, and the function that it calls.
+#[derive(Debug, Deserialize)]
+pub struct AuthTrigger {
+    pub name: String,
+    pub calls: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,6 +228,7 @@ pub struct Unsupported {
 #[derive(Debug, Default)]
 pub struct Catalog {
     pub extensions: Vec<Extension>,
+    pub members: Vec<Member>,
     /// Schemas to restore, in name order.
     pub schemas: Vec<String>,
     /// Supabase-managed schemas present at the source.
@@ -217,6 +243,12 @@ pub struct Catalog {
     pub triggers: Vec<Trigger>,
     pub policies: Vec<PolicyRow>,
     pub grants: Vec<Grant>,
+    /// What visitors may do in the schemas to restore, and how long.
+    pub access: Access,
+    pub limits: Vec<RoleLimit>,
+    pub auth_triggers: Vec<AuthTrigger>,
+    /// Tables, views, functions and types of the schemas that Supabase manages: `[schema, name]`.
+    pub platform: Vec<(String, String)>,
     pub unsupported: Vec<Unsupported>,
 }
 
@@ -254,8 +286,20 @@ fn schema_filter() -> String {
     )
 }
 
+/// The names of what is in Supabase's schemas, as `[schema, name]`: the same question for both sides.
+pub(super) fn platform_question() -> String {
+    format!(
+        "SELECT jsonb_build_array(n.nspname, x.name) FROM ( \
+             SELECT relnamespace AS schema, relname AS name FROM pg_class WHERE relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
+             UNION SELECT pronamespace, proname FROM pg_proc \
+             UNION SELECT typnamespace, typname FROM pg_type WHERE typtype IN ('e', 'd', 'r')) x \
+         JOIN pg_namespace n ON n.oid = x.schema WHERE n.nspname = ANY ({}) ORDER BY 1",
+        excluded_array()
+    )
+}
+
 /// SQL condition: the object `oid` of catalog `class` is not part of an extension.
-fn not_extension_member(class: &str, oid: &str) -> String {
+pub(super) fn not_extension_member(class: &str, oid: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM pg_depend dx WHERE dx.classid = '{class}'::regclass AND dx.objid = {oid} AND dx.deptype = 'e')"
     )
@@ -384,6 +428,26 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
     let path: Vec<String> = path.iter().map(|s| ident(s)).collect();
     conn.simple(&format!("SET LOCAL search_path TO {}", path.join(", "))).await.map_err(|e| query_error(&e))?;
 
+    // The type of a table's rows has the table's name, and says nothing of the extension that the table is of.
+    c.members = rows_of(
+        &mut left,
+        conn,
+        &format!(
+            "SELECT jsonb_build_object('schema', n.nspname, 'name', x.name, 'extensions', jsonb_agg(DISTINCT e.extname)) \
+             FROM (SELECT 'pg_class'::regclass AS class, oid, relnamespace AS schema, relname AS name FROM pg_class \
+                    WHERE relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
+                   UNION ALL SELECT 'pg_proc'::regclass, oid, pronamespace, proname FROM pg_proc \
+                   UNION ALL SELECT 'pg_type'::regclass, t.oid, t.typnamespace, t.typname FROM pg_type t \
+                    WHERE NOT EXISTS (SELECT 1 FROM pg_class r WHERE r.oid = t.typrelid AND r.relkind <> 'c') \
+                   UNION ALL SELECT 'pg_operator'::regclass, oid, oprnamespace, oprname FROM pg_operator \
+                   UNION ALL SELECT 'pg_opclass'::regclass, oid, opcnamespace, opcname FROM pg_opclass) x \
+             JOIN pg_namespace n ON n.oid = x.schema \
+             LEFT JOIN pg_depend d ON d.classid = x.class AND d.objid = x.oid AND d.deptype = 'e' \
+             LEFT JOIN pg_extension e ON e.oid = d.refobjid \
+             WHERE {filter} GROUP BY n.nspname, x.name HAVING bool_and(e.oid IS NOT NULL) ORDER BY n.nspname, x.name"
+        ),
+    )
+    .await?;
     c.types = rows_of(
         &mut left,
         conn,
@@ -404,7 +468,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'kind', c.relkind::text, \
-               'persistence', c.relpersistence::text, 'rls', c.relrowsecurity, 'partition', c.relispartition, \
+               'persistence', c.relpersistence::text, 'rls', c.relrowsecurity, \
+               'force', c.relforcerowsecurity, 'partition', c.relispartition, 'toast', c.reltoastrelid <> 0, \
                'columns', (SELECT coalesce(jsonb_agg(jsonb_build_object( \
                    'name', a.attname, 'type', format_type(a.atttypid, a.atttypmod), 'not_null', a.attnotnull, \
                    'default', pg_get_expr(d.adbin, d.adrelid), 'identity', a.attidentity::text, \
@@ -478,7 +543,7 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         conn,
         &format!(
             "SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'materialized', c.relkind = 'm', \
-               'def', pg_get_viewdef(c.oid), 'options', to_jsonb(c.reloptions)) \
+               'toast', c.reltoastrelid <> 0, 'def', pg_get_viewdef(c.oid), 'options', to_jsonb(c.reloptions)) \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE {filter} AND c.relkind IN ('v', 'm') AND {} ORDER BY c.oid",
             not_extension_member("pg_class", "c.oid")
@@ -489,8 +554,10 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         &mut left,
         conn,
         &format!(
-            "SELECT jsonb_build_object('schema', n.nspname, 'name', p.proname, \
+            "SELECT jsonb_build_object('oid', p.oid::bigint, 'schema', n.nspname, 'name', p.proname, \
                'args', pg_get_function_identity_arguments(p.oid), 'kind', p.prokind::text, 'language', l.lanname, \
+               'path', (SELECT substr(s, 13) FROM unnest(p.proconfig) s WHERE s LIKE 'search\\_path=%'), \
+               'timeout', (SELECT substr(s, 19) FROM unnest(p.proconfig) s WHERE s LIKE 'statement\\_timeout=%'), \
                'def', CASE WHEN p.prokind IN ('f', 'p') AND l.lanname IN ('sql', 'plpgsql') \
                            THEN pg_get_functiondef(p.oid) END) \
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang \
@@ -514,14 +581,41 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         &mut left,
         conn,
         &format!(
-            "SELECT jsonb_build_object('schema', p.schemaname, 'table', p.tablename, 'name', p.policyname, \
-               'permissive', p.permissive = 'PERMISSIVE', 'roles', to_jsonb(p.roles::text[]), 'command', p.cmd, \
-               'using', p.qual, 'with_check', p.with_check) \
-             FROM pg_policies p JOIN pg_namespace n ON n.nspname = p.schemaname \
-             WHERE {filter} ORDER BY p.schemaname, p.tablename, p.policyname LIMIT 1001"
+            "SELECT jsonb_build_object('schema', n.nspname, 'table', c.relname, 'name', p.polname, \
+               'permissive', p.polpermissive, 'everybody', 0 = ANY (p.polroles), \
+               'roles', CASE WHEN 0 = ANY (p.polroles) THEN '[\"public\"]'::jsonb ELSE \
+                   (SELECT coalesce(jsonb_agg(r.rolname ORDER BY r.rolname), '[]'::jsonb) FROM pg_roles r \
+                    WHERE r.oid = ANY (p.polroles)) END, \
+               'here', (SELECT coalesce(jsonb_agg(r.rolname ORDER BY r.rolname), '[]'::jsonb) FROM pg_roles r \
+                        WHERE r.rolname IN ('anon', 'authenticated', 'service_role') \
+                          AND EXISTS (SELECT 1 FROM unnest(p.polroles) x(oid) \
+                                      WHERE x.oid <> 0 AND pg_has_role(r.oid, x.oid, 'USAGE'))), \
+               'command', CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' \
+                                        WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
+               'using', pg_get_expr(p.polqual, p.polrelid), 'with_check', pg_get_expr(p.polwithcheck, p.polrelid)) \
+             FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE {filter} ORDER BY n.nspname, c.relname, p.polname"
         ),
     )
     .await?;
+    let access = Questions::about(&filter);
+    c.access = Access {
+        schemas: rows_of(&mut left, conn, &access.schemas).await?,
+        relations: rows_of(&mut left, conn, &access.relations).await?,
+        routines: rows_of(&mut left, conn, &access.routines).await?,
+        sequences: rows_of(&mut left, conn, &access.sequences).await?,
+    };
+    c.limits = rows_of(&mut left, conn, limits::QUESTION).await?;
+    c.auth_triggers = rows_of(
+        &mut left,
+        conn,
+        "SELECT jsonb_build_object('name', t.tgname, 'calls', fn.nspname || '.' || p.proname || '()') \
+         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_proc p ON p.oid = t.tgfoid JOIN pg_namespace fn ON fn.oid = p.pronamespace \
+         WHERE n.nspname = 'auth' AND c.relname = 'users' AND NOT t.tgisinternal ORDER BY t.tgname",
+    )
+    .await?;
+    c.platform = rows_of(&mut left, conn, &platform_question()).await?;
     c.grants = rows_of(
         &mut left,
         conn,

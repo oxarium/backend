@@ -78,7 +78,7 @@ f AS (
   SELECT p.oid, s.nspname, p.proname, p.provolatile OPERATOR(pg_catalog.=) 'v' AS volatile, p.proretset,
          p.prorettype, rt.typrelid, p.pronargdefaults,
          COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[]) AS types, p.proargmodes AS modes,
-         p.proargnames AS names
+         p.proargnames AS names, p.proconfig AS config
     FROM pg_catalog.pg_proc p
     JOIN s ON s.oid OPERATOR(pg_catalog.=) p.pronamespace
     JOIN pg_catalog.pg_type rt ON rt.oid OPERATOR(pg_catalog.=) p.prorettype
@@ -102,6 +102,8 @@ SELECT pg_catalog.json_build_object(
       'returns', f.prorettype::pg_catalog.int8, 'relation', f.typrelid::pg_catalog.int8, 'defaults', f.pronargdefaults,
       'of_table', EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) f.typrelid \
 AND c.relkind OPERATOR(pg_catalog.<>) 'c'),
+      'timeout', (SELECT pg_catalog.substr(c, 19) FROM pg_catalog.unnest(f.config) c
+                   WHERE pg_catalog.starts_with(c, 'statement_timeout=') LIMIT 1),
       'args', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_array(COALESCE(f.names[x.i], ''), \
 x.type::pg_catalog.int8, t.typcategory OPERATOR(pg_catalog.=) 'A') ORDER BY x.i)
                           FROM pg_catalog.unnest(f.types) WITH ORDINALITY x(type, i)
@@ -121,21 +123,6 @@ t.typarray::pg_catalog.int8, t.typlen OPERATOR(pg_catalog.=) -1) ORDER BY x.i)
             WHERE f.modes[x.i] IN ('o', 'b', 't'))
         END, '[]'::pg_catalog.json)) ORDER BY f.nspname, f.proname, f.oid)
      FROM f), '[]'::pg_catalog.json))::pg_catalog.text";
-
-/// The `statement_timeout` that each of the three roles sets for itself (`ALTER ROLE … SET`, in this
-/// database or in all), as one JSON object `{role: value}`; a role without one is left out.
-pub const ROLE_TIMEOUTS_SQL: &str = "\
-SELECT COALESCE(pg_catalog.json_object_agg(r.rolname, t.value), '{}'::pg_catalog.json)::pg_catalog.text
-  FROM pg_catalog.pg_roles r
-  CROSS JOIN LATERAL (
-    SELECT pg_catalog.substr(c, 19) AS value
-      FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) c
-     WHERE s.setrole OPERATOR(pg_catalog.=) r.oid
-       AND s.setdatabase IN (0, (SELECT d.oid FROM pg_catalog.pg_database d
-                                  WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()))
-       AND pg_catalog.starts_with(c, 'statement_timeout=')
-     ORDER BY s.setdatabase DESC LIMIT 1) t
- WHERE r.rolname IN ('anon', 'authenticated', 'service_role')";
 
 /// A `statement_timeout` value as Postgres reads it (no unit: milliseconds), in milliseconds.
 /// `None` for what cannot be read.
@@ -161,13 +148,14 @@ pub fn timeout_ms(value: &str) -> Option<u64> {
     Some(if rounded < 1.0 && ms > 0.0 { 1 } else { rounded.min(u64::MAX as f64) as u64 })
 }
 
-/// The statement timeout of a request: the role's own replaces the default; never more than the
-/// project's deadline (`0`, none, means the deadline).
-pub fn statement_timeout_ms(role_own: Option<u64>, default_ms: u64, deadline_ms: u64) -> u64 {
-    match role_own {
-        Some(0) => deadline_ms,
-        Some(ms) => ms.min(deadline_ms),
-        None => default_ms.min(deadline_ms),
+/// The statement timeout of a request: a function's own (`0`, none, is the longest there is) takes the place
+/// of its caller's; never more than `longest_ms`.
+pub fn statement_timeout_ms(own: Option<u64>, callers_ms: u64, longest_ms: u64) -> u64 {
+    match own {
+        Some(0) => longest_ms,
+        Some(ms) => ms.min(longest_ms),
+        // Zero would be no timeout at all.
+        None => callers_ms.clamp(1, longest_ms),
     }
 }
 
@@ -201,6 +189,9 @@ struct LoadedFunction {
     /// Its rows are those of a table or view (not of a composite type).
     #[serde(default)]
     of_table: bool,
+    /// Its own `statement_timeout`, as it was written.
+    #[serde(default)]
+    timeout: Option<String>,
     /// `[name, type oid, is an array]` of each input argument.
     args: Vec<(String, u32, bool)>,
     /// The columns of its rows (a composite type's, or the `OUT` / `TABLE` arguments).
@@ -277,6 +268,7 @@ pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
             volatile: f.volatile,
             set: f.set,
             returns,
+            timeout_ms: f.timeout.as_deref().and_then(timeout_ms),
         });
     }
     for k in loaded.foreign_keys {
@@ -309,7 +301,7 @@ mod tests {
     use super::{Names, Returns, build, exposed, statement_timeout_ms, timeout_ms};
 
     #[test]
-    fn role_timeouts_are_read_as_postgres_reads_them() {
+    fn a_functions_timeout_is_read_as_postgres_reads_it() {
         assert_eq!(timeout_ms("10s"), Some(10_000));
         assert_eq!(timeout_ms("2500"), Some(2500));
         assert_eq!(timeout_ms("1.5s"), Some(1500));
@@ -319,10 +311,13 @@ mod tests {
         assert_eq!(timeout_ms("'5s'"), Some(5000));
         assert_eq!(timeout_ms("5 parsecs"), None);
         assert_eq!(timeout_ms(""), None);
-        assert_eq!(statement_timeout_ms(Some(10_000), 3000, 60_000), 10_000, "the role's own replaces the default");
-        assert_eq!(statement_timeout_ms(Some(120_000), 3000, 60_000), 60_000, "never past the deadline");
-        assert_eq!(statement_timeout_ms(Some(0), 3000, 60_000), 60_000, "off means the deadline");
+        assert_eq!(statement_timeout_ms(Some(10_000), 3000, 60_000), 10_000, "a function's own replaces the caller's");
+        assert_eq!(statement_timeout_ms(Some(500), 3000, 60_000), 500, "a shorter one too");
+        assert_eq!(statement_timeout_ms(Some(120_000), 3000, 60_000), 60_000, "never more than the longest");
+        assert_eq!(statement_timeout_ms(Some(0), 3000, 60_000), 60_000, "off means the longest");
         assert_eq!(statement_timeout_ms(None, 3000, 60_000), 3000);
+        assert_eq!(statement_timeout_ms(None, 90_000, 60_000), 60_000);
+        assert_eq!(statement_timeout_ms(None, 0, 60_000), 1, "a request always has a limit");
     }
 
     #[test]
@@ -414,7 +409,7 @@ mod tests {
             {"schema": "api", "name": "ping", "volatile": true, "set": false, "returns": 2278, "relation": 0,
              "defaults": 0, "args": [], "columns": []},
             {"schema": "api", "name": "add", "volatile": false, "set": false, "returns": 23, "relation": 0,
-             "defaults": 1, "args": [["a", 23, false], ["b", 1007, true]], "columns": []},
+             "timeout": "30s", "defaults": 1, "args": [["a", 23, false], ["b", 1007, true]], "columns": []},
             {"schema": "api", "name": "authors_of", "volatile": false, "set": true, "returns": 99, "relation": 10,
              "defaults": 0, "args": [["n", 25, false]], "columns": [["id", 20, 1016, false], ["secret", 25, 1009, true]]},
             {"schema": "api", "name": "pairs", "volatile": false, "set": true, "returns": 2249, "relation": 0,
@@ -426,6 +421,8 @@ mod tests {
         let add = s.functions("api", "add").next().unwrap();
         assert_eq!((add.returns, add.args.len(), add.defaults), (Returns::Scalar { type_oid: 23 }, 2, 1));
         assert_eq!(add.args.iter().map(|a| a.array).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(add.timeout_ms, Some(30_000));
+        assert_eq!(s.functions("api", "ping").next().unwrap().timeout_ms, None);
         let authors = s.find("api", "authors").unwrap();
         assert_eq!(s.functions("api", "authors_of").next().unwrap().returns, Returns::Rows { relation: authors });
         let Returns::Rows { relation } = s.functions("api", "pairs").next().unwrap().returns else { panic!() };

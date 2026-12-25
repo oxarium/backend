@@ -227,11 +227,32 @@ jobs:
           workspaces: data
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      # The service's container has 64 MiB and room for the kernel's socket buffers beside them: the top
+      # of net.ipv4.tcp_mem, 91 MiB on a server of 1 GB. The attack test runs its service in such a
+      # group, and loopback has the frames of a network.
+      - name: A group of the kernel's with the container's memory
+        run: |
+          set -euo pipefail
+          echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+          sudo mkdir -p /sys/fs/cgroup/oxa/test /sys/fs/cgroup/oxa/service
+          echo +memory | sudo tee /sys/fs/cgroup/oxa/cgroup.subtree_control
+          echo +memory | sudo tee /sys/fs/cgroup/oxa/service/cgroup.subtree_control
+          echo 155M | sudo tee /sys/fs/cgroup/oxa/service/memory.max
+          echo 0 | sudo tee /sys/fs/cgroup/oxa/service/memory.swap.max
+          sudo chown -R "$USER" /sys/fs/cgroup/oxa
+          sudo ip link set lo mtu 1500
       - name: Tests
+        env:
+          OXA_DATA_TEST_CGROUP: /sys/fs/cgroup/oxa/service
         run: |
           ulimit -n 4096
+          echo $$ | sudo tee /sys/fs/cgroup/oxa/test/cgroup.procs
           cargo test --locked --all-targets --no-fail-fast -- --nocapture 2>&1 | tee "$RUNNER_TEMP/data-tests.txt"
           exit "${PIPESTATUS[0]}"
+      - name: The kernel ended nothing for its memory
+        run: |
+          cat /sys/fs/cgroup/oxa/service/memory.events
+          grep -qx 'oom_kill 0' /sys/fs/cgroup/oxa/service/memory.events
 
   # The Data API's answers beside PostgREST's: the same requests to both on one Postgres, status,
   # Content-Range, media type and body compared (data/conformance).
@@ -277,6 +298,7 @@ jobs:
           set -euo pipefail
           data/target/debug/examples/direct 127.0.0.1:5432 authenticator 127.0.0.1:8080 4 api &
           PGRST_DB_URI=postgres://authenticator@127.0.0.1:5432/pgrst PGRST_DB_SCHEMAS=api \
+            PGRST_DB_EXTRA_SEARCH_PATH=public,extensions \
             PGRST_DB_ANON_ROLE=anon PGRST_DB_POOL=4 PGRST_DB_MAX_ROWS=1000 PGRST_SERVER_PORT=3000 \
             PGRST_LOG_LEVEL=crit "$RUNNER_TEMP/pgrst/postgrest" &
           for i in $(seq 1 50); do

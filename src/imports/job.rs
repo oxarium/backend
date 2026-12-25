@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::access::{self, Api};
 use super::biome;
 use super::catalog::{self, Catalog};
-use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, Verification};
+use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, TakenBack, Verification};
 use super::restore::{self, Restorer};
 use super::source::{self, Sealed, Source, SourceConn};
-use super::{JobError, MAX_ATTEMPTS, accounts, sessions};
+use super::{JobError, MAX_ATTEMPTS, accounts, limits, sessions};
 use crate::crypto::{Aad, new_opaque_token};
 use crate::domain::Extension;
 use crate::effects::Effects;
@@ -31,6 +32,8 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 const READY_WAIT: Duration = Duration::from_secs(15 * 60);
 /// How long the restore waits for requested extensions.
 const EXTENSION_WAIT: Duration = Duration::from_secs(60);
+/// And for the Data API's roles and triggers, when the project has it on.
+const DATA_API_WAIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(500);
 /// How long a ready database may still refuse to open: the routers learn its route a moment after
 /// the node reports it (in a fleet, through their long-poll), and a full one answers `overloaded`.
@@ -104,6 +107,12 @@ pub async fn run(state: &AppState, row: ImportRow) {
     let Err(err) = result else { return };
     tracing::info!(import = %row.id, code = err.code, "import job failed");
     let recorded = if row.state == "cutting_over" {
+        if let Err(cause) = take_accounts_back(state, &row, &lease).await {
+            // Its lease lapses, and a worker tries again. Until then the import stays as it is: a `ready` one could be
+            // canceled, and its accounts would stay.
+            tracing::warn!(import = %row.id, code = cause.code, "the accounts of a failed cutover are still there");
+            return;
+        }
         crate::service::imports::cutover_failed(state, &row, &err).await
     } else {
         crate::service::imports::job_failed(state, &row, &err).await
@@ -149,6 +158,11 @@ fn open_source(state: &AppState, row: &ImportRow) -> Result<Source, JobError> {
     open_sealed(state, row).map(|(source, _)| source)
 }
 
+/// The project's Data API, as it is now.
+async fn data_api(state: &AppState, row: &ImportRow) -> Result<Api, JobError> {
+    Ok(repo::data_api::get_or_default(&state.db, row.project_id).await?.into())
+}
+
 fn audit_ctx(row: &ImportRow) -> AuditCtx {
     let _ = row;
     AuditCtx::system()
@@ -180,10 +194,12 @@ async fn import(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), 
                     done.restored = true;
                     report.database = Some(done);
                 } else {
+                    let api = data_api(state, row).await?;
                     // What will be restored is visible while the job waits.
-                    report.database = Some(restore::describe(&cat, &[]));
+                    report.database = Some(restore::describe(&cat, &[], &api));
                     save(state, row, lease, &report).await?;
-                    let staged = restore_into(state, row, lease, &mut src, &cat, db.id, false).await?;
+                    let order = Order { cat: &cat, api: &api, database_id: db.id, cutover: false };
+                    let staged = restore_into(state, row, lease, &mut src, &order).await?;
                     report.database = Some(staged.committing());
                     save(state, row, lease, &report).await?;
                     report.database = Some(staged.commit(lease).await?);
@@ -307,8 +323,8 @@ impl Staged {
 }
 
 /// Whether the target has tables in the schemas `cat` restores: after a
-/// stored `committing`, the commit went through (the database had none
-/// before: a fresh preview, or a production checked by `target_not_empty`).
+/// stored `committing`, the commit went through (the fresh preview had none
+/// before).
 async fn committed_before(state: &AppState, lease: &Lease, database_id: Uuid, cat: &Catalog) -> Result<bool, JobError> {
     let mut dst = open_ready(state, lease, database_id, "target database").await?;
     let found = restore::existing_tables(&mut dst, &restore::restored_schemas(cat)).await?;
@@ -316,28 +332,60 @@ async fn committed_before(state: &AppState, lease: &Lease, database_id: Uuid, ca
     Ok(found > 0)
 }
 
-/// Requests the allowed extensions, waits for the database and for them,
-/// and restores `cat` into it in one transaction, left open for the caller
-/// to commit. `cutover`: refuse a database that already has tables in an
-/// imported schema.
-async fn restore_into(
+/// Whether the restore went through that `step` tells of, as the cutover stored it just before the commit: `committing` is
+/// its transaction, and the database knows what became of it. One that is deleted has kept nothing.
+async fn committed(state: &AppState, lease: &Lease, step: &Value) -> Result<bool, JobError> {
+    let database = step["database_id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+    let (Some(database), Some(transaction)) = (database, step["committing"].as_str()) else { return Ok(false) };
+    if repo::databases::get(&state.db, database).await?.is_none_or(|d| d.status == "deleting") {
+        return Ok(false);
+    }
+    let mut dst = open_ready(state, lease, database, "target database").await?;
+    let deadline = Instant::now() + OPEN_WAIT;
+    let committed = loop {
+        match restore::was_committed(&mut dst, transaction).await? {
+            Some(committed) => break committed,
+            None if Instant::now() >= deadline => {
+                let text = "The restore before this one still runs in the target database.";
+                return Err(JobError::new("database_not_ready", text));
+            }
+            None => tokio::time::sleep(POLL).await,
+        }
+        lease.check()?;
+    };
+    dst.close().await;
+    Ok(committed)
+}
+
+/// One restore: what, and where to.
+struct Order<'a> {
+    cat: &'a Catalog,
+    /// The project's Data API: with it the rules for visitors come too.
+    api: &'a Api,
+    database_id: Uuid,
+    /// Refuse a database that already has tables in an imported schema.
+    cutover: bool,
+}
+
+/// Opens the target once everything is there that the restore needs: the database itself, the allowed extensions (asked
+/// for here), and the Data API's roles and triggers. Answers also the extensions that are installed. Nothing of the
+/// source has been written yet, so whatever is refused here has changed nothing.
+async fn open_target(
     state: &AppState,
     row: &ImportRow,
     lease: &Lease,
-    src: &mut SourceConn,
-    cat: &Catalog,
-    database_id: Uuid,
-    cutover: bool,
-) -> Result<Staged, JobError> {
-    let wanted: Vec<Extension> = cat.extensions.iter().filter_map(|e| Extension::parse(&e.name)).collect();
-    request_extensions(state, row, database_id, &wanted).await?;
-    let mut dst = open_ready(state, lease, database_id, "target database").await?;
-    if cutover && restore::existing_tables(&mut dst, &restore::restored_schemas(cat)).await? > 0 {
+    order: &Order<'_>,
+) -> Result<(Target, Vec<String>), JobError> {
+    let wanted: Vec<Extension> = order.cat.extensions.iter().filter_map(|e| Extension::parse(&e.name)).collect();
+    request_extensions(state, row, order.database_id, &wanted).await?;
+    let mut dst = open_ready(state, lease, order.database_id, "target database").await?;
+    if order.cutover && restore::existing_tables(&mut dst, &restore::restored_schemas(order.cat)).await? > 0 {
         return Err(JobError::new(
             "target_not_empty",
             "The production database already has tables in a schema the import restores.",
         ));
     }
+    restore::fits(&mut dst, order.cat).await?;
     let deadline = Instant::now() + EXTENSION_WAIT;
     let installed = loop {
         let installed = restore::installed_extensions(&mut dst).await?;
@@ -347,9 +395,37 @@ async fn restore_into(
         lease.check()?;
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
+    let deadline = Instant::now() + DATA_API_WAIT;
+    while order.api.enabled && !access::installed(&mut dst).await? {
+        if Instant::now() >= deadline {
+            return Err(JobError::new(
+                "database_not_ready",
+                "The target database did not get the Data API's roles and triggers within 2 min; without them the \
+                 rules for visitors cannot come.",
+            ));
+        }
+        lease.check()?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok((dst, installed))
+}
+
+/// Restores into the [`open_target`] in one transaction, left open for the caller to commit.
+async fn restore_into(
+    state: &AppState,
+    row: &ImportRow,
+    lease: &Lease,
+    src: &mut SourceConn,
+    order: &Order<'_>,
+) -> Result<Staged, JobError> {
+    let (mut dst, installed) = open_target(state, row, lease, order).await?;
     restore::begin(&mut dst).await?;
-    let mut restorer = Restorer::new(src, &mut dst, restore::describe(cat, &installed));
-    restorer.run(cat).await?;
+    let mut restorer = Restorer::new(src, &mut dst, restore::describe(order.cat, &installed, order.api));
+    restorer.run(order.cat).await?;
+    restorer.unmet(order.cat).await?;
+    if order.api.enabled {
+        restorer.rules(order.cat, order.api).await?;
+    }
     let report = restorer.report;
     Ok(Staged { dst, report })
 }
@@ -362,6 +438,11 @@ fn check(name: &str, status: &str, detail: String) -> Check {
 pub fn verify(report: &Report) -> Verification {
     let mut checks = Vec::new();
     if let Some(db) = &report.database {
+        let (status, detail) = db.rls.check();
+        checks.push(check("rls", status, detail));
+        if !db.time_limits.is_empty() {
+            checks.push(check("time_limits", "warning", limits::told(&db.time_limits)));
+        }
         let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
         let bad = db.tables.iter().filter(|t| t.status != "imported" || t.rows_read != t.rows_written).count();
         let detail = format!("{} tables, {rows} rows", db.tables.len());
@@ -385,15 +466,6 @@ pub fn verify(report: &Report) -> Verification {
             check("extensions", "passed", "every extension is available".to_owned())
         } else {
             check("extensions", "warning", format!("not available: {}", missing.join(", ")))
-        });
-        checks.push(if db.rls.policies.is_empty() && db.rls.tables.is_empty() {
-            check("rls", "passed", "no row level security at the source".to_owned())
-        } else {
-            check(
-                "rls",
-                "warning",
-                format!("{} policies on {} tables not carried over", db.rls.policies.len(), db.rls.tables.len()),
-            )
         });
     }
     if let Some(auth) = &report.auth {
@@ -473,54 +545,8 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
         .await?
         .ok_or_else(|| JobError::internal("production environment vanished"))?;
     crate::service::imports::cutover_started(state, row).await?;
-    let committing = |step: &Option<Value>| step.as_ref().is_some_and(|s| s.get("committing").is_some());
-    if row.has("supabase") && (cut.database.is_none() || committing(&cut.database) || cut.users.is_none()) {
-        let source = open_source(state, row)?;
-        let mut src = source::connect(state, &source).await?;
-        if cut.users.is_none() {
-            cut.api_host = accounts::take_api_host(state, row, &source).await?;
-        }
-        let cat = catalog::read(&mut src).await?;
-        if cut.database.is_none() || committing(&cut.database) {
-            let database_id = ensure_database(state, row, &prod).await?;
-            let previous = cut.database.take().filter(|d| d.get("committing").is_some());
-            let committed = previous.is_some() && committed_before(state, lease, database_id, &cat).await?;
-            if let (true, Some(mut done)) = (committed, previous) {
-                // Committed by the worker before, which stopped before
-                // recording it.
-                if let Some(map) = done.as_object_mut() {
-                    map.remove("committing");
-                }
-                cut.database = Some(done);
-            } else {
-                let staged = restore_into(state, row, lease, &mut src, &cat, database_id, true).await?;
-                let done = &staged.report;
-                let mut summary = json!({
-                    "database_id": database_id,
-                    "tables": done.tables.iter().filter(|t| t.status == "imported").count(),
-                    "rows": done.tables.iter().filter_map(|t| t.rows_written).sum::<u64>(),
-                    "failed": done.failed.len() + done.tables.iter().filter(|t| t.status != "imported").count(),
-                });
-                summary["committing"] = json!(true);
-                cut.database = Some(summary.clone());
-                report.cutover = Some(cut.clone());
-                save(state, row, lease, &report).await?;
-                staged.commit(lease).await?;
-                if let Some(map) = summary.as_object_mut() {
-                    map.remove("committing");
-                }
-                cut.database = Some(summary);
-            }
-            report.cutover = Some(cut.clone());
-            save(state, row, lease, &report).await?;
-        }
-        if cut.users.is_none() {
-            cut.users = Some(accounts::import(state, row, &mut src, &|| lease.check()).await?);
-            report.cutover = Some(cut.clone());
-            save(state, row, lease, &report).await?;
-        }
-        catalog::finish(&mut src).await;
-        src.close().await;
+    if row.has("supabase") && !(cut.database_done() && cut.users.is_some()) {
+        cutover_supabase(state, row, lease, &prod, &mut report, &mut cut).await?;
     }
     if row.has("biome") && cut.history.is_none() {
         cutover_biome(state, row, lease, &prod, &mut report, &mut cut).await?;
@@ -553,6 +579,123 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
     report.cutover = Some(cut);
     lease.check()?;
     crate::service::imports::cutover_done(state, row, report).await.map_err(JobError::from)
+}
+
+/// The source's users, then its database (migration.md "Cutover"), both from one snapshot: no row is there whose owner is
+/// not. As long as the database is not committed a new run writes the users again from its own snapshot, or a row could
+/// belong to somebody who signed up at the source in between.
+async fn cutover_supabase(
+    state: &AppState,
+    row: &ImportRow,
+    lease: &Lease,
+    prod: &repo::environments::EnvironmentRef,
+    report: &mut Report,
+    cut: &mut CutoverReport,
+) -> Result<(), JobError> {
+    let source = open_source(state, row)?;
+    let mut src = source::connect(state, &source).await?;
+    let cat = catalog::read(&mut src).await?;
+    if !cut.database_done() {
+        let database_id = ensure_database(state, row, prod).await?;
+        let went_through = match &cut.database {
+            Some(step) => committed(state, lease, step).await?,
+            None => false,
+        };
+        let mut done = match cut.database.take().filter(|_| went_through) {
+            // By the worker before, which stopped before recording it.
+            Some(done) => done,
+            None => {
+                let api = data_api(state, row).await?;
+                if !report.database.as_ref().is_some_and(|preview| api.is_that_of(&preview.rls)) {
+                    return Err(JobError::new(
+                        "data_api_changed",
+                        "The project's Data API has changed since the preview was restored. Set it back, or import again.",
+                    ));
+                }
+                let order = Order { cat: &cat, api: &api, database_id, cutover: true };
+                // Whatever refuses the restore does so here, before anything of the source is written.
+                open_target(state, row, lease, &order).await?.0.close().await;
+                write_users(state, row, lease, &source, &mut src, report, cut).await?;
+                let mut staged = restore_into(state, row, lease, &mut src, &order).await?;
+                let transaction = restore::transaction(&mut staged.dst).await?;
+                let restored = &staged.report;
+                let summary = json!({
+                    "database_id": database_id,
+                    "tables": restored.tables.iter().filter(|t| t.status == "imported").count(),
+                    "rows": restored.tables.iter().filter_map(|t| t.rows_written).sum::<u64>(),
+                    "failed": restored.failed.len() + restored.tables.iter().filter(|t| t.status != "imported").count(),
+                    "lost": restored.rls.lost,
+                    "committing": transaction,
+                });
+                cut.database = Some(summary.clone());
+                report.cutover = Some(cut.clone());
+                save(state, row, lease, report).await?;
+                staged.commit(lease).await?;
+                summary
+            }
+        };
+        if let Some(map) = done.as_object_mut() {
+            map.remove("committing");
+        }
+        cut.database = Some(done);
+        report.cutover = Some(cut.clone());
+        save(state, row, lease, report).await?;
+    }
+    if cut.users.is_none() {
+        // The database was committed by a run that would have written the users after it.
+        write_users(state, row, lease, &source, &mut src, report, cut).await?;
+    }
+    catalog::finish(&mut src).await;
+    src.close().await;
+    Ok(())
+}
+
+/// A cutover that ends without its database leaves no account behind, whatever ended it: nobody has one here without their
+/// rows, and the next cutover begins from nothing. What somebody used here meanwhile stays.
+async fn take_accounts_back(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), JobError> {
+    // As the job stored it last.
+    let Some(last) = repo::imports::get(&state.db, row.id).await? else { return Ok(()) };
+    let mut report = parse_report(&last);
+    let Some(mut cut) = report.cutover.take().filter(CutoverReport::accounts_alone) else { return Ok(()) };
+    let went_through = match &cut.database {
+        Some(step) => committed(state, lease, step).await?,
+        None => false,
+    };
+    if went_through {
+        if let Some(done) = cut.database.as_mut().and_then(Value::as_object_mut) {
+            done.remove("committing");
+        }
+    } else {
+        let accounts = accounts::take_back(state, row).await?;
+        cut.taken_back = Some(TakenBack { accounts, still_here: accounts::still_here(state, row).await? });
+        (cut.database, cut.users, cut.writing_users) = (None, None, false);
+    }
+    report.cutover = Some(cut);
+    save(state, row, lease, &report).await
+}
+
+/// Writes the users of the source as this run reads them. Before the first of them the project's API host takes the name
+/// that it had at the source: their tokens name it.
+async fn write_users(
+    state: &AppState,
+    row: &ImportRow,
+    lease: &Lease,
+    source: &Source,
+    src: &mut SourceConn,
+    report: &mut Report,
+    cut: &mut CutoverReport,
+) -> Result<(), JobError> {
+    if cut.users.is_none() && !cut.writing_users {
+        cut.api_host = accounts::take_api_host(state, row, source).await?;
+    }
+    // Before the first of them is there: whatever ends this run, [`take_accounts_back`] knows of them.
+    (cut.writing_users, cut.taken_back) = (true, None);
+    report.cutover = Some(cut.clone());
+    save(state, row, lease, report).await?;
+    cut.users = Some(accounts::import(state, row, src, &|| lease.check()).await?);
+    cut.writing_users = false;
+    report.cutover = Some(cut.clone());
+    save(state, row, lease, report).await
 }
 
 /// The production database, created when the environment has none.

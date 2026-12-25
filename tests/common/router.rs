@@ -74,6 +74,7 @@ pub struct FakeRouter {
     pub routes: Arc<Mutex<Value>>,
     pub seen: Arc<Mutex<Seen>>,
     pub connections: Arc<AtomicUsize>,
+    refusal: Arc<Mutex<Option<&'static str>>>,
     ended: Arc<Notify>,
     pub pg: PgTarget,
 }
@@ -89,6 +90,7 @@ impl FakeRouter {
             routes: Arc::new(Mutex::new(Value::Null)),
             seen: Arc::new(Mutex::new(Seen::default())),
             connections: Arc::new(AtomicUsize::new(0)),
+            refusal: Arc::default(),
             ended: Arc::default(),
             pg: PgTarget::from_env(),
         }
@@ -114,6 +116,7 @@ impl FakeRouter {
         let routes = self.routes.clone();
         let seen = self.seen.clone();
         let connections = self.connections.clone();
+        let refusal = self.refusal.clone();
         let ended = self.ended.clone();
         let pg = self.pg.clone();
         tokio::spawn(async move {
@@ -121,7 +124,7 @@ impl FakeRouter {
                 let Ok((tcp, _)) = listener.accept().await else { continue };
                 let acceptor = acceptor.clone();
                 let (routes, seen, connections, pg) = (routes.clone(), seen.clone(), connections.clone(), pg.clone());
-                let ended = ended.clone();
+                let (ended, refusal) = (ended.clone(), refusal.clone());
                 tokio::spawn(async move {
                     connections.fetch_add(1, Ordering::SeqCst);
                     let Ok(tls) = acceptor.accept(tcp).await else { return };
@@ -133,12 +136,20 @@ impl FakeRouter {
                         return;
                     }
                     tokio::select! {
-                        _ = serve(tls, routes, seen, pg) => {}
+                        _ = serve(tls, routes, seen, pg, refusal) => {}
                         () = ended.notified() => {}
                     }
                 });
             }
         });
+    }
+
+    /// From now on every login of the platform is answered with this SQLSTATE, as the router does
+    /// that knows no such role (`28000`) or whose database does not answer (`57P03`), and the open
+    /// sessions end. `None`: it serves again.
+    pub fn refuse(&self, sqlstate: Option<&'static str>) {
+        *self.refusal.lock().unwrap() = sqlstate;
+        self.end_sessions();
     }
 
     /// Closes every open session, as a router does that is replaced.
@@ -212,6 +223,10 @@ impl FakeRouter {
                 .await
                 .unwrap();
         }
+        if let Some(schemas) = spec["data_api"]["schemas"].as_array() {
+            let schemas: Vec<&str> = schemas.iter().map(|s| s.as_str().unwrap()).collect();
+            super::data_api::switch_on(&mut db, &pg_role(db_ref, "migration"), &schemas).await;
+        }
         db.close().await.ok();
     }
 
@@ -282,11 +297,28 @@ fn client_key(routes: &Value, db_ref: &str, role: &str) -> Option<[u8; 32]> {
     data_encoding::BASE64.decode(key.as_bytes()).ok()?.try_into().ok()
 }
 
+/// Answers with an ErrorResponse, after which a router hangs up.
+async fn fatal(tls: &mut (impl AsyncWriteExt + Unpin), sqlstate: &str, message: &str) -> Option<()> {
+    let mut fields = Vec::new();
+    for (code, value) in [(b'S', "FATAL"), (b'C', sqlstate), (b'M', message)] {
+        fields.push(code);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut msg = vec![b'E'];
+    msg.extend_from_slice(&((fields.len() + 4) as u32).to_be_bytes());
+    msg.extend_from_slice(&fields);
+    tls.write_all(&msg).await.ok()?;
+    tls.shutdown().await.ok()
+}
+
 async fn serve(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     routes: Arc<Mutex<Value>>,
     seen: Arc<Mutex<Seen>>,
     pg: PgTarget,
+    refusal: Arc<Mutex<Option<&'static str>>>,
 ) -> Option<()> {
     let preamble = read_preamble(&mut tls).await?;
     seen.lock().unwrap().preambles.push(preamble.clone());
@@ -301,6 +333,11 @@ async fn serve(
             let role = preamble["role"].as_str()?.to_owned();
             let user = read_startup(&mut tls).await?;
             seen.lock().unwrap().startup_users.push(user);
+            let refusal = *refusal.lock().unwrap();
+            if let Some(sqlstate) = refusal {
+                fatal(&mut tls, sqlstate, "refused by the test").await?;
+                return None;
+            }
             let key = client_key(&routes.lock().unwrap(), &db_ref, &role)?;
             let tcp = TcpStream::connect(&pg.addr).await.ok()?;
             let mut upstream = PgConn::new(tcp);
@@ -310,18 +347,7 @@ async fn serve(
                 upstream.startup(&[("user", &user), ("database", &database)], Some(ClientSecret::ClientKey(&key))).await
             {
                 // An ErrorResponse the console maps like the real router's.
-                let message = format!("upstream login failed: {err}");
-                let mut fields = Vec::new();
-                for (code, value) in [(b'S', "FATAL"), (b'C', "28P01"), (b'M', message.as_str())] {
-                    fields.push(code);
-                    fields.extend_from_slice(value.as_bytes());
-                    fields.push(0);
-                }
-                fields.push(0);
-                let mut msg = vec![b'E'];
-                msg.extend_from_slice(&((fields.len() + 4) as u32).to_be_bytes());
-                msg.extend_from_slice(&fields);
-                tls.write_all(&msg).await.ok()?;
+                fatal(&mut tls, "28P01", &format!("upstream login failed: {err}")).await?;
                 return None;
             }
             let mut upstream = upstream.into_inner();

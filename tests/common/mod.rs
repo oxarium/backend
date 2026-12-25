@@ -14,6 +14,7 @@
 
 pub mod agent;
 pub mod authenticator;
+pub mod data_api;
 pub mod github;
 pub mod http_router;
 pub mod providers;

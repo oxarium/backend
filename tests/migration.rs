@@ -692,12 +692,27 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     let ossp = entry(&db["extensions"], "name", "uuid-ossp");
     assert_eq!(ossp["status"], "not_allowed");
     assert_eq!(entry(&db["extensions"], "name", "plpgsql")["status"], "builtin");
+    // The project's Data API is off: the rules are listed and do not come, and the report begins with what that closes.
+    let rls = &db["rls"];
+    assert_eq!((&rls["carried"], &rls["exposed"]), (&json!(false), &json!(["public"])));
+    assert_eq!(rls["lost"], json!({ "tables": 1, "functions": 2, "server": 0 }), "{rls:#}");
+    let profiles = entry(&rls["closed"], "name", "profiles");
+    assert_eq!((&profiles["reason"], &profiles["authenticated"]), (&json!("api_off"), &json!(["select"])));
+    let functions: Vec<&Value> = rls["functions"].as_array().unwrap().iter().map(|f| &f["name"]).collect();
+    assert_eq!(functions, ["absolute", "note_count"], "{rls:#}");
+    let first = &report["verification"]["checks"][0];
+    assert_eq!((&first["name"], &first["status"]), (&json!("rls"), &json!("warning")));
+    let said = "1 table and 2 functions that visitors reached at the source are closed here. The project's Data API is off, \
+                so 1 policy and row level security did not come: switch it on, then import again";
+    assert_eq!(first["detail"], said);
     assert_eq!(db["rls"]["tables"], json!(["public.profiles"]));
     let policy = entry(&db["rls"]["policies"], "name", "own_profile");
     assert_eq!((policy["table"].as_str(), policy["command"].as_str()), (Some("profiles"), Some("SELECT")));
     assert_eq!(policy["roles"], json!(["authenticated"]));
     assert!(policy["using"].as_str().unwrap().contains("auth.uid()"), "{policy}");
-    assert_eq!(entry(&db["roles"], "source", "authenticated")["grants"], 1);
+    let role = entry(&db["roles"], "source", "authenticated");
+    assert_eq!((&role["grants"], &role["mapped_to"]), (&json!(1), &json!("app")));
+    assert_eq!(db["unmet"], json!([]));
     let skipped = db["skipped"].to_string();
     assert!(skipped.contains("profiles_id_fkey") && skipped.contains("auth"), "{skipped}");
     assert!(skipped.contains("language internal"), "{skipped}");
@@ -1431,7 +1446,12 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert!(hook.contains("\"stage\":\"cutover\""), "{hook}");
 
     // Asked again, then three workers stop: interrupted, back to ready
-    // with the finished steps kept.
+    // with the finished steps kept. The report is as before the answer to
+    // the commit: the database knows that it went through.
+    let sql = "SELECT xmin::text::bigint FROM pg_class WHERE oid = 'public.profiles'::regclass";
+    let transaction = w.rows(&prod_ref, sql).await;
+    let unanswered = "jsonb_set(report, '{cutover,database,committing}', to_jsonb";
+    w.exec(&format!("UPDATE imports SET report = {unanswered}('{transaction}'::text)) WHERE id = '{id}'")).await;
     w.approve_cutover(id).await;
     w.lapse(id, "cutting_over", 3).await;
     assert_eq!(w.run().await, 1);
@@ -1467,6 +1487,7 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     assert_eq!(imp["error"], Value::Null);
     let cut = &imp["report"]["cutover"];
     assert_eq!(cut["users"]["inserted"], 6, "the users step was not run again: {cut:#}");
+    assert!(cut["database"]["rows"] == 6 && cut["database"].get("committing").is_none(), "{cut:#}");
     assert_eq!(cut["variables"]["written"], json!(["API_KEY"]));
     assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]), "{cut:#}");
     assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
@@ -1566,6 +1587,336 @@ async fn a_second_run_writes_what_the_source_says_now() {
     assert_eq!(signed_in("ada@example.com", new_password).await, Ok(json!(nameless)));
     assert_eq!(signed_in("old@example.com", OLD_PASSWORD).await, Ok(json!(old)), "used here: as it was");
 
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+impl World {
+    /// An import that waits for its cutover, and the production database that it goes to.
+    async fn ready_import(&self, source: &Source) -> (Uuid, String) {
+        let app = &self.stack.app;
+        let owner = &self.stack.owner.auth;
+        let create = format!("/v1/environments/{}/database", self.prod);
+        app.post_empty(&create, owner).await.assert(StatusCode::CREATED, "");
+        let ask = json!({ "supabase": { "database_url": source.url }, "request_cutover": false });
+        let r = app.post(&format!("/v1/projects/{}/imports", self.project), owner, ask).await;
+        r.assert(StatusCode::CREATED, "");
+        let id = r.id_at("/id");
+        self.converge().await;
+        assert_eq!(self.run().await, 1);
+        assert_eq!(self.import(id).await["state"], "ready");
+        (id, self.db_ref_of(self.prod).await.unwrap())
+    }
+
+    /// A cutover that does not come through: the import with its error.
+    async fn refused_cutover(&self, id: Uuid, code: &str) -> Value {
+        assert_eq!(self.run_cutover().await, 1);
+        let imp = self.import(id).await;
+        assert_eq!((&imp["state"], &imp["error"]["code"]), (&json!("ready"), &json!(code)), "{imp:#}");
+        imp
+    }
+
+    /// Lets a cutover go on until its users are written and its restore stands still in production ([`LATE_SQL`]): its
+    /// job, and the connection that holds it.
+    async fn held_cutover(&self, id: Uuid, prod_ref: &str) -> (tokio::task::JoinHandle<usize>, PgConnection) {
+        self.in_database(prod_ref, LATE_SQL).await;
+        let mut gate = self.target(prod_ref).await;
+        sqlx::raw_sql("SELECT pg_advisory_lock(4711)").execute(&mut gate).await.unwrap();
+        self.approve_cutover(id).await;
+        let state = self.stack.app.state.clone();
+        let job = tokio::spawn(async move { oxarium_backend::imports::run_pending(&state).await });
+        let started = std::time::Instant::now();
+        let waits = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+        while self.rows(prod_ref, waits).await == 0 {
+            assert!(!job.is_finished() && started.elapsed().as_secs() < 60, "the restore did not begin");
+            self.converge().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(self.ws_scalar(IMPORTED).await, 6, "the users come before the database");
+        (job, gate)
+    }
+
+    /// Statements in one of the databases, as its superuser.
+    async fn in_database(&self, db_ref: &str, sql: &str) {
+        let mut db = self.target(db_ref).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&mut db).await.unwrap();
+        db.close().await.ok();
+    }
+}
+
+/// Production's own trigger, which ends a restore at its commit, and before that lets it wait at its first table for as
+/// long as another session holds the lock.
+const LATE_SQL: &str = "
+    CREATE SCHEMA late;
+    CREATE TABLE late.once (id int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+    CREATE FUNCTION late.twice() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER
+        AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(4711); INSERT INTO late.once VALUES (1); END $$;
+    CREATE EVENT TRIGGER late ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION late.twice()";
+
+/// No row is there whose owner is not, and nobody without their rows: whatever refuses the restore does so before a user is
+/// written, the users come before the database, and go again when it does not come. The next run begins from nothing.
+#[tokio::test]
+async fn a_cutover_writes_the_users_before_their_rows() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (id, prod_ref) = w.ready_import(&source).await;
+
+    // Somebody's table in production: refused before a user is written.
+    w.in_database(&prod_ref, "CREATE TABLE public.mine (id int)").await;
+    let approval = w.approve_cutover(id).await;
+    let detail = w.text(&format!("SELECT detail FROM approvals WHERE id = '{approval}'")).await.unwrap();
+    assert!(detail.contains("import 6 users with 0 sessions, restore 2 tables (6 rows) into production"), "{detail}");
+    w.refused_cutover(id, "target_not_empty").await;
+    assert_eq!(w.ws_scalar(IMPORTED).await, 0, "nobody was written");
+
+    // The restore's commit fails: no row is there, and the accounts that were are gone again.
+    w.in_database(&prod_ref, "DROP TABLE public.mine").await;
+    w.in_database(&prod_ref, LATE_SQL).await;
+    w.approve_cutover(id).await;
+    let imp = w.refused_cutover(id, "restore_failed").await;
+    let cut = &imp["report"]["cutover"];
+    assert_eq!(cut["taken_back"], json!({ "accounts": 6, "still_here": 0 }), "{cut:#}");
+    assert!(["database", "users", "writing_users"].iter().all(|step| cut.get(step).is_none()), "{cut:#}");
+    assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (0, 0));
+    let tables = "SELECT count(*) FROM pg_class WHERE relname IN ('profiles', 'notes')";
+    assert_eq!(w.rows(&prod_ref, tables).await, 0);
+
+    // A table that is there by then does not say that the restore went through.
+    let theirs = "DROP EVENT TRIGGER late; DROP SCHEMA late CASCADE; CREATE TABLE public.mine (id int)";
+    w.in_database(&prod_ref, theirs).await;
+    w.approve_cutover(id).await;
+    w.refused_cutover(id, "target_not_empty").await;
+    w.in_database(&prod_ref, "DROP TABLE public.mine").await;
+
+    // Somebody signs up at the source, and gets a row there. The next run brings both.
+    let new = Uuid::now_v7();
+    let sql = format!(
+        "INSERT INTO auth.users (id, email) VALUES ('{new}', 'new@example.com'); \
+         INSERT INTO public.profiles (id, name) VALUES ('{new}', 'New')"
+    );
+    at_source(&source, &sql).await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!((&cut["users"]["users"], &cut["database"]["rows"]), (&json!(7), &json!(7)), "{cut:#}");
+    assert!(cut["database"].get("committing").is_none() && cut.get("taken_back").is_none(), "{cut:#}");
+    assert_ne!(w.account(new).await, Value::Null);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// A cutover whose workers stopped has written accounts and no row: the last one takes them back. Whoever signed in here
+/// meanwhile keeps theirs.
+#[tokio::test]
+async fn a_cutover_that_runs_out_takes_its_accounts_back() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (id, prod_ref) = w.ready_import(&source).await;
+    let (job, gate) = w.held_cutover(id, &prod_ref).await;
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    gate.close().await.ok();
+    w.api_signin("old@example.com", OLD_PASSWORD).await.unwrap();
+
+    w.lapse(id, "cutting_over", 3).await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!((&imp["state"], &imp["error"]["code"]), (&json!("ready"), &json!("interrupted")), "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!(cut["taken_back"], json!({ "accounts": 5, "still_here": 1 }), "{cut:#}");
+    let left = async || (w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await);
+    assert_eq!(left().await, (1, 0));
+
+    // Nobody asks for it again, and it expires.
+    w.exec(&format!("UPDATE imports SET ready_at = now() - interval '8 days' WHERE id = '{id}'")).await;
+    oxarium_backend::imports::maintenance(&w.stack.app.state).await;
+    assert_eq!(w.import(id).await["state"], "expired");
+    assert_eq!(left().await, (1, 0));
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// Nobody can give an import up whose accounts are still there: while the Workspace DB does not let them go, a failed
+/// cutover stays what it is, and a worker tries again.
+#[tokio::test]
+async fn a_cutover_that_is_given_up_leaves_no_account() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let (id, prod_ref) = w.ready_import(&source).await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let (job, gate) = w.held_cutover(id, &prod_ref).await;
+    let mut admin = w.stack.admin().await;
+    let stay = "CREATE FUNCTION auth.stay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not now'; END $$; \
+                CREATE TRIGGER stay BEFORE DELETE ON auth.users EXECUTE FUNCTION auth.stay()";
+    sqlx::raw_sql(stay).execute(&mut admin).await.unwrap();
+    gate.close().await.ok();
+    assert_eq!(job.await.unwrap(), 1);
+    assert_eq!(w.import(id).await["state"], "cutting_over", "its accounts are still there");
+    assert_eq!(w.ws_scalar(IMPORTED).await, 6);
+    let cancel = format!("/v1/imports/{id}/cancel");
+    app.post_empty(&cancel, owner).await.assert(StatusCode::CONFLICT, "conflict");
+
+    sqlx::raw_sql("DROP TRIGGER stay ON auth.users; DROP FUNCTION auth.stay()").execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
+    w.lapse(id, "cutting_over", 3).await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!((&imp["state"], &imp["error"]["code"]), (&json!("ready"), &json!("interrupted")), "{imp:#}");
+    assert_eq!(imp["report"]["cutover"]["taken_back"], json!({ "accounts": 6, "still_here": 0 }), "{imp:#}");
+    app.post_empty(&cancel, owner).await.assert(StatusCode::OK, "");
+    assert_eq!(w.import(id).await["state"], "canceled");
+    assert_eq!((w.ws_scalar(IMPORTED).await, w.ws_scalar(WITHOUT_ACCOUNT).await), (0, 0));
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+impl World {
+    /// The project's Data API as the console sets it, on servers whose agents know it.
+    async fn data_api(&self, schemas: &[&str]) {
+        let mut db = self.stack.app.owner_db.acquire().await.unwrap();
+        // The simulated agents report an older version each time.
+        let newer = "CREATE OR REPLACE FUNCTION public.newer_agents() RETURNS trigger LANGUAGE plpgsql \
+                         AS $$ BEGIN NEW.agent_version := '0.5.0-sim'; RETURN NEW; END $$; \
+                     CREATE OR REPLACE TRIGGER newer_agents BEFORE UPDATE ON nodes \
+                         FOR EACH ROW EXECUTE FUNCTION public.newer_agents(); \
+                     UPDATE nodes SET hostname = hostname";
+        sqlx::raw_sql(newer).execute(&mut *db).await.unwrap();
+        let row = oxarium_backend::repo::data_api::DataApiRow {
+            enabled: true,
+            enabled_at: Some(time::OffsetDateTime::now_utc()),
+            schemas: schemas.iter().map(|s| (*s).to_owned()).collect(),
+            ..oxarium_backend::repo::data_api::DataApiRow::defaults(self.project)
+        };
+        oxarium_backend::repo::data_api::put(&mut db, &row).await.unwrap();
+    }
+}
+
+/// What a project of Supabase has besides its tables: everything granted, a row in `profiles` for each new account, and
+/// a function that reads the accounts.
+const VISITORS_SQL: &str = r#"
+    GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+    GRANT ALL ON public.profiles, public.notes, public.profile_stats TO anon, authenticated, service_role;
+    ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own_notes ON public.notes TO authenticated USING (profile_id = auth.uid());
+    CREATE FUNCTION public.handle_new_user() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+        AS $$ BEGIN INSERT INTO public.profiles (id, name) VALUES (NEW.id, 'New'); RETURN NEW; END $$;
+    CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users
+        FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+    CREATE FUNCTION public.my_address() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = ''
+        AS $$ SELECT email FROM auth.users WHERE id = auth.uid() $$;
+    REVOKE EXECUTE ON FUNCTION public.my_address() FROM PUBLIC;
+"#;
+
+/// With the project's Data API on the rules for visitors come along. The cutover stands for the preview that somebody
+/// read: another Data API refuses it before a user is written, and one right too many ends the restore.
+#[tokio::test]
+async fn the_rules_for_visitors_come_along_as_the_preview_showed_them() {
+    let w = World::start().await;
+    w.data_api(&["public"]).await;
+    common::data_api::roles(&mut w.stack.admin().await).await;
+    let source = seed_source_with(VISITORS_SQL).await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let ask = json!({ "supabase": { "database_url": source.url }, "request_cutover": false });
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, ask).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "ready", "{imp:#}");
+    let db = &imp["report"]["database"];
+    let rls = &db["rls"];
+    assert_eq!(
+        (&rls["carried"], &rls["lost"]),
+        (&json!(true), &json!({ "tables": 1, "functions": 2, "server": 0 })),
+        "{rls:#}"
+    );
+    assert_eq!(entry(&rls["closed"], "name", "profile_stats")["reason"], "not_security_invoker");
+    assert_eq!(entry(&rls["functions"], "name", "absolute")["reason"], "not_restored");
+    let counts = json!({ "total": 2, "created": 2, "failed": 0, "not_needed": 0 });
+    assert_eq!(rls["policy_counts"], counts, "{rls:#}");
+    assert_eq!(entry(&db["roles"], "source", "anon")["mapped_to"], "anon");
+    assert_eq!(db["failed"], json!([]));
+    let trigger = json!({ "kind": "auth_trigger", "name": "on_auth_user_created", "calls": "public.handle_new_user()",
+                          "names": ["auth.users"] });
+    let function = json!({ "kind": "function", "name": "public.my_address()", "names": ["auth.users"] });
+    assert_eq!(db["unmet"], json!([trigger, function]));
+    let first = &imp["report"]["verification"]["checks"][0];
+    let said = "1 table and 2 functions that visitors reached at the source are closed here; 2 of 2 policies";
+    assert_eq!((&first["name"], &first["detail"]), (&json!("rls"), &json!(said)));
+    // Nobody has set one at this source, so a request may take as long as it likes there.
+    let anon = json!({ "kind": "role", "name": "anon", "source_ms": null, "here_ms": 3000 });
+    assert_eq!(db["time_limits"][0], anon, "{:#}", db["time_limits"]);
+    let limits = entry(&imp["report"]["verification"]["checks"], "name", "time_limits");
+    let said = "a request may take longer at the source: anon no limit (here 3 s), authenticated no limit (here 8 s), \
+                service_role no limit (here 8 s)";
+    assert_eq!((&limits["status"], &limits["detail"]), (&json!("warning"), &json!(said)));
+
+    // Another Data API than that of the preview: nobody can be asked, and whoever said yes did not say it to this.
+    let cutover = format!("/v1/imports/{id}/cutover");
+    w.data_api(&["public", "api"]).await;
+    app.post_empty(&cutover, owner).await.assert(StatusCode::CONFLICT, "data_api_changed");
+    w.data_api(&["public"]).await;
+    let approval = w.approve_cutover(id).await;
+    let detail = w.text(&format!("SELECT detail FROM approvals WHERE id = '{approval}'")).await.unwrap();
+    let said = "import 6 users with 0 sessions, restore 2 tables (6 rows) into production (closed here, reached by \
+                visitors at the source: 1 table, 2 functions; 2 of 2 policies)";
+    assert!(detail.contains(said), "{detail}");
+    w.data_api(&["public", "api"]).await;
+    w.refused_cutover(id, "data_api_changed").await;
+    assert_eq!(w.ws_scalar(IMPORTED).await, 0, "nobody was written");
+    w.data_api(&["public"]).await;
+
+    // One right too many ends the restore.
+    w.converge().await;
+    let prod_ref = w.db_ref_of(w.prod).await.unwrap();
+    let role = pg_role(&prod_ref, "migration");
+    let too_many = format!("ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT EXECUTE ON FUNCTIONS TO anon");
+    w.in_database(&prod_ref, &too_many).await;
+    w.approve_cutover(id).await;
+    let imp = w.refused_cutover(id, "restore_failed").await;
+    assert!(imp["error"]["message"].as_str().unwrap().contains("anon may call public.my_address()"), "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!(cut["taken_back"], json!({ "accounts": 6, "still_here": 0 }), "{cut:#}");
+    assert_eq!((w.ws_scalar(IMPORTED).await, cut.get("users"), cut.get("database")), (0, None, None), "{cut:#}");
+    let tables = "SELECT count(*) FROM pg_class WHERE relname IN ('profiles', 'notes')";
+    assert_eq!(w.rows(&prod_ref, tables).await, 0);
+
+    // Somebody signs up at the source, and gets a row there. The next run brings both.
+    let new = Uuid::now_v7();
+    at_source(&source, &format!("INSERT INTO auth.users (id, email) VALUES ('{new}', 'new@example.com')")).await;
+    let taken_back = too_many.replace("GRANT", "REVOKE").replace("TO anon", "FROM anon");
+    w.in_database(&prod_ref, &taken_back).await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!((&cut["users"]["users"], &cut["database"]["rows"]), (&json!(7), &json!(7)), "{cut:#}");
+    assert_eq!(cut["database"]["lost"], json!({ "tables": 1, "functions": 2, "server": 0 }));
+    assert!(cut["database"].get("committing").is_none(), "{cut:#}");
+    assert_ne!(w.account(new).await, Value::Null);
+
+    // In production each sees what is theirs.
+    let mut prod = w.target(&prod_ref).await;
+    let [ada, ..] = source.users;
+    for (who, id, seen) in [("authenticated", ada, 1_i64), ("authenticated", new, 1), ("anon", ada, 0)] {
+        let mut tx = prod.begin().await.unwrap();
+        let sql = format!("SET LOCAL ROLE {who}; SET LOCAL \"request.jwt.claims\" = '{{\"sub\": \"{id}\"}}'");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut *tx).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM public.profiles").fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(rows, seen, "{who} {id}");
+        tx.rollback().await.unwrap();
+    }
+    prod.close().await.ok();
     drop_source(&source).await;
     w.cleanup().await;
 }
@@ -2968,6 +3319,7 @@ async fn approvals_allow_every_contract_action() {
         "ledger.adjust",
         "migration.cutover",
         "auth.passkeys",
+        "data_api.update",
     ];
     let known = oxarium_backend::domain::ApprovalAction::ALL.iter().map(|a| a.as_str());
     for action in contract.into_iter().chain(known) {
