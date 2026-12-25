@@ -411,7 +411,7 @@ fn uses_question(schemas: &str) -> String {
 
 fn unread(err: PgError) -> JobError {
     tracing::warn!(error = %err, "import: the target's catalogue was not read");
-    JobError::new("restore_failed", "What visitors may do in the target could not be read, so nothing was kept.")
+    JobError::new("restore_failed", "The target's catalog could not be read, so nothing was kept.")
 }
 
 /// One answer of the target, inside the restore's transaction.
