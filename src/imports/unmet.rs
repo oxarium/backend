@@ -1,6 +1,6 @@
 //! What comes and does not work here without a change, although no statement fails for it (migration.md): a trigger on
 //! the source's `auth.users`, which nothing would call, and a function whose text names something of the source's
-//! platform that is not here. Names that a function puts together itself are not seen.
+//! platform, or of an extension, that is not there here. Names that a function puts together itself are not seen.
 
 use std::collections::HashSet;
 
@@ -31,9 +31,12 @@ impl<S: Stream, T: Stream> Restorer<'_, S, T> {
             .iter()
             .filter(|named| !here.contains(named))
             .map(|(schema, name)| (schema.as_str(), name.as_str()))
+            .chain(self.moved.names())
             .collect();
         for f in cat.functions.iter().filter(|f| self.functions.contains(&f.oid)) {
-            let names = named_in(f.def.as_deref().unwrap_or_default(), &missing);
+            // As the restore wrote it.
+            let def = self.moved.written(f.def.as_deref().unwrap_or_default());
+            let names = named_in(&def, &missing);
             if names.is_empty() {
                 continue;
             }

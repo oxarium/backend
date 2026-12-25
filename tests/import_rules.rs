@@ -541,6 +541,64 @@ async fn one_right_too_many_ends_the_restore() {
     sides.drop().await;
 }
 
+/// `CREATE EXTENSION` puts its objects into `public` when nobody says otherwise, and many projects have them there. Here
+/// they are in `extensions`: whatever uses them comes all the same, and is recognized. What cannot be put right is told.
+#[tokio::test]
+async fn extensions_in_public_are_found_where_they_are_here() {
+    let seed = "CREATE EXTENSION citext SCHEMA public; CREATE EXTENSION pg_trgm SCHEMA public; \
+                CREATE EXTENSION hstore SCHEMA public; \
+                CREATE TYPE public.mood AS ENUM ('good', 'bad'); \
+                CREATE FUNCTION public.like_it(a public.citext, b public.mood) RETURNS boolean LANGUAGE sql STABLE \
+                    AS $$ SELECT a::text <> '' AND b = 'good' $$; \
+                CREATE TABLE public.people (id int PRIMARY KEY, name public.citext NOT NULL DEFAULT 'x'::public.citext, \
+                    mood public.mood NOT NULL DEFAULT 'good', CHECK (public.similarity(name::text, 'x') >= 0)); \
+                CREATE INDEX people_name ON public.people USING gin ((name::text) public.gin_trgm_ops); \
+                ALTER TABLE public.people ENABLE ROW LEVEL SECURITY; \
+                CREATE POLICY liked ON public.people FOR SELECT USING (public.like_it(name, mood) AND name <> 'bob'::public.citext); \
+                CREATE FUNCTION public.near(word text) RETURNS bigint LANGUAGE sql STABLE SET search_path = '' \
+                    AS $$ SELECT count(*) FROM public.people WHERE public.similarity(name::text, word) > 0.3 $$; \
+                CREATE FUNCTION public.same(a public.citext, b public.citext) RETURNS boolean LANGUAGE sql IMMUTABLE \
+                    SET search_path = public AS $$ SELECT a = b $$; \
+                CREATE FUNCTION public.like_ada(word text) RETURNS boolean LANGUAGE sql STABLE \
+                    BEGIN ATOMIC SELECT word % 'ada'; END; \
+                CREATE FUNCTION public.tag(word text) RETURNS text LANGUAGE sql IMMUTABLE \
+                    AS $$ SELECT public.hstore(word, '1')::text $$; \
+                CREATE FUNCTION public.show_trgm(n int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT n $$; \
+                CREATE VIEW public.own WITH (security_invoker) AS SELECT public.show_trgm(7) AS n; \
+                CREATE VIEW public.adas WITH (security_invoker) AS SELECT id FROM public.people WHERE name = 'ada'::public.citext; \
+                INSERT INTO public.people VALUES (1, 'Ada', 'good'), (2, 'Bob', 'good'), (3, 'Eve', 'bad');";
+    let sides = Sides::start(seed).await;
+    let (mut there, mut here) = (sides.superuser("src").await, sides.superuser("dst").await);
+    run(&mut here, "CREATE EXTENSION citext SCHEMA extensions; CREATE EXTENSION pg_trgm SCHEMA extensions").await;
+    let (report, _) = sides.import().await.unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let functions: Vec<String> =
+        report.rls.functions.iter().map(|f| format!("{} {}({})", f.state, f.name, f.signature)).collect();
+    let off = ["off like_ada(text)", "off near(text)", "off same(citext, citext)", "off tag(text)"];
+    // The project's own function has the name of one of the extension.
+    let on = ["on like_it(citext, public.mood)", "on show_trgm(integer)"];
+    assert_eq!(functions, [&off[..], &on[..]].concat());
+    assert_eq!((report.rls.lost.tables, report.rls.lost.server), (0, 0), "{:?}", report.rls);
+    // The text of a function stays as it is, so one looks for `similarity` where it is not, and one for an extension that
+    // nobody has here.
+    let unmet: Vec<String> = report.unmet.iter().map(|u| format!("{}: {}", u.name, u.names.join(", "))).collect();
+    assert_eq!(unmet, ["public.near(text): public.similarity", "public.tag(text): public.hstore"]);
+    // Where only the names of `text` were found, the first would say no.
+    for sql in ["SELECT public.same('Ada', 'ADA')::text", "SELECT public.like_ada('adam')::text"] {
+        for db in [&mut there, &mut here] {
+            assert_eq!(ask(db, ("service_role", None), sql).await.unwrap(), ["true"], "{sql}");
+        }
+    }
+    let visitor = ("anon", None);
+    assert_eq!(ask(&mut here, visitor, "SELECT name::text FROM public.people").await.unwrap(), ["Ada"]);
+    assert_eq!(ask(&mut here, visitor, "SELECT id::text FROM public.adas").await.unwrap(), ["1"]);
+    assert_eq!(ask(&mut here, visitor, "SELECT n::text FROM public.own").await.unwrap(), ["7"]);
+    for db in [there, here] {
+        db.close().await.ok();
+    }
+    sides.drop().await;
+}
+
 /// A project of a thousand tables: the triggers read the catalogue for each command, so there must not be one for each
 /// grant.
 #[tokio::test]
