@@ -17,8 +17,8 @@ use uuid::Uuid;
 use super::{Error, SCOPE, bearer, body, env_of, gotrue_session, reply};
 use crate::enduser::clients::Client;
 use crate::enduser::factors::{
-    self, Answers, Ask, Check, Enrolment, Factor, Kind, Look, MAX_NAME, NoRoom, Outcome, Owner, RecoveryCodes, Verdict,
-    Writes, Written,
+    self, Answers, Ask, Check, Enrolment, Factor, Kind, Look, MAX_NAME, Outcome, Owner, RecoveryCodes, Verdict, Writes,
+    Written,
 };
 use crate::enduser::flow::new_token;
 use crate::enduser::store::{Granted, NewRefresh};

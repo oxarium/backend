@@ -2676,7 +2676,7 @@ async fn the_account_page_is_no_way_around_the_step_of_an_account() {
     let form = [(at_a.as_str(), guess.as_str())];
     let answers = join_all((0..12).map(|_| browser.once("/account/export", &form))).await;
     let answers = sorted(answers.iter().map(|r| r.status.as_u16()));
-    assert_eq!(answers, [[401; 4].as_slice(), &[429; 8]].concat());
+    assert_eq!(answers, [[401_u16; 4].as_slice(), &[429; 8]].concat());
     browser.send("/account/export", &[(&at_a, &phone.code(0))]).await;
     assert_eq!(browser.page.status, StatusCode::TOO_MANY_REQUESTS, "{}", browser.page.text);
     assert!(browser.page.headers.contains_key("retry-after"));
@@ -2686,7 +2686,7 @@ async fn the_account_page_is_no_way_around_the_step_of_an_account() {
 
     let (list, laptop_id) = (format!("factor_{}", site.b_id.simple()), laptop.id.to_string());
     let (code, laptop) = (codes[0].as_str(), laptop.code(0));
-    let form = [("confirm_email", MOVED), (&at_a, code), (&list, &laptop_id), (&at_b, &laptop)];
+    let form: [(&str, &str); 4] = [("confirm_email", MOVED), (&at_a, code), (&list, &laptop_id), (&at_b, &laptop)];
     browser.open("/account").await.send("/account/delete", &form).await;
     assert!(browser.page.text.contains("Your account was deleted."), "{}", browser.page.text);
     assert_eq!(site.stack.text("SELECT string_agg(email, ' ') FROM auth.users".to_owned()).await, "taken@example.test");

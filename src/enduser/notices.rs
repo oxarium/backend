@@ -357,7 +357,7 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
         Lang::Id => format!("Langkah kedua Anda ada di halaman akun Anda: {}", account_url(tenant)),
     };
     let lines = [body.as_str(), help, page.as_str()];
-    queue(state, tenant, to, subject, if own { &lines } else { &lines[..2] }, "second_step");
+    queue(state, tenant, to, subject, &lines[..if own { 3 } else { 2 }], "second_step");
 }
 
 /// The wrong codes that just locked an account's second step, or without an

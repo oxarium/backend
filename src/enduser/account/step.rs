@@ -301,7 +301,7 @@ async fn change<T>(
         let recent = look.signed_in_recently() && (!look.guarded() || look.passed_recently());
         if recent && !look.banned { decide(&ask, look) } else { Err(Not::Recent) }
     };
-    let why = match factors::settle(&mut me.conn, &ask, decide).await {
+    let why: Not = match factors::settle(&mut me.conn, &ask, decide).await {
         Ok(Outcome::Written(done, written)) => {
             // The Data API is told without a connection of the Workspace DB.
             drop(me);
