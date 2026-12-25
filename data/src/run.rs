@@ -76,11 +76,14 @@ pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'
     let mut version = None;
     // Waiting for a place is bounded by the queue; a second try only by the deadline.
     let mut lease = get(pool, req.queue.min(req.deadline)).await?;
+    // The rows wait for room as long as the queue left of it.
+    let left = req.queue.saturating_duration_since(Instant::now());
+    let rows = req.rows.map(|room| Room { wait: room.wait.min(left), ..room });
     loop {
         if lease.version.is_some() {
             version = lease.version.take();
         }
-        let sent = exchange(&mut lease, cancel, req).await;
+        let sent = exchange(&mut lease, cancel, req, rows).await;
         match sent {
             Ok((outcome, close_skipped)) => {
                 let bad = !resent_bad && outcome.answered.as_ref().err().is_some_and(|e| goes_bad(&e.code));
@@ -143,7 +146,12 @@ enum Sent {
 
 /// The exchange, and whether the `Close` that made room was skipped (an error before it): then the
 /// statement it named is still prepared on the server.
-async fn exchange<S, C>(lease: &mut Lease<S>, cancel: &C, req: &Request<'_>) -> Result<(Outcome, bool), Sent>
+async fn exchange<S, C>(
+    lease: &mut Lease<S>,
+    cancel: &C,
+    req: &Request<'_>,
+    rows: Option<Room<'_>>,
+) -> Result<(Outcome, bool), Sent>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     C: Cancel,
@@ -159,7 +167,7 @@ where
     };
     let (key, origin) = (pooled.conn.cancel_key.clone(), pooled.conn.origin);
     let result = {
-        let fut = pooled.conn.exchange_charged(&req.settings, &statement, req.params, req.rows);
+        let fut = pooled.conn.exchange_charged(&req.settings, &statement, req.params, rows);
         tokio::pin!(fut);
         tokio::select! {
             r = &mut fut => Some(r),
