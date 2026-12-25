@@ -655,7 +655,7 @@ async fn a_project_api_takes_the_account_password_first() {
     assert_eq!(try_password(&site.b, own).await, StatusCode::BAD_REQUEST);
 
     // A rehash whose password changed after the check writes nothing.
-    use oxarium_backend::enduser::store::{self, PasswordCheck};
+    use oxarium_backend::enduser::store::PasswordCheck;
     let state = &site.stack.app.state;
     let person: Uuid = serde_json::from_value(json!(
         site.stack.text(format!("SELECT id::text FROM auth.users WHERE email = '{EMAIL}'")).await
