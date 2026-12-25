@@ -330,5 +330,14 @@ DELETE /tasks?id=in.(20,21) ## Prefer: count=exact
 DELETE /tasks?id=in.(22,23)&select=id ## Prefer: count=exact,return=representation
 DELETE /tasks?id=eq.24
 GET /tasks?order=id
+# --- Counted calls: a function that writes runs once
+POST /rpc/add_tasks?select=id ## Prefer: count=exact ## body: {"n":2}
+POST /rpc/add_tasks?select=id&limit=1 ## Prefer: count=exact ## body: {"n":2}
+POST /rpc/add_tasks?select=id ## Prefer: count=exact ## body: {"n":0}
+POST /rpc/add_task?select=id ## Prefer: count=exact
+POST /rpc/add ## Prefer: count=exact ## body: {"a":1,"b":2}
+GET /rpc/of_team?n=7&select=id&order=id&limit=2 ## Prefer: count=exact
+GET /rpc/of_team?n=7&select=id&order=id&offset=9 ## Prefer: count=exact
+GET /tasks?order=id
 # Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
 DELETE /notes

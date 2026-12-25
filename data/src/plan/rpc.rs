@@ -10,6 +10,7 @@
 //! - Rows (`SETOF` a table, `TABLE`, `OUT` arguments, a composite type) are read with the read
 //!   planner from the call, with `select`, filters, order and limit; a value or nothing is the
 //!   answer itself.
+//! - A function that may write is called once, however its rows are counted.
 
 use bytes::Bytes;
 
@@ -129,20 +130,16 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
         parts.join(", ")
     };
     let call_sql = format!("{}.{}({args})", ident(&f.schema), ident(&f.name));
+    // The number of values or rows of a function that gives one.
+    let one = if call.count == Count::Exact { "1::pg_catalog.int8" } else { "NULL::pg_catalog.int8" };
     let (sql, shape) = match &f.returns {
         // Referenced, so that the planner keeps the call.
         Returns::Void => (
-            format!(
-                "SELECT NULL::pg_catalog.int8 AS total, \
-                 CASE WHEN {call_sql} IS NULL THEN NULL::pg_catalog.json END AS j"
-            ),
+            format!("SELECT {one} AS total, CASE WHEN {call_sql} IS NULL THEN NULL::pg_catalog.json END AS j"),
             Shape::Void,
         ),
         Returns::Scalar { .. } if !f.set => (
-            format!(
-                "SELECT NULL::pg_catalog.int8 AS total, \
-                 COALESCE(pg_catalog.to_json({call_sql}), 'null'::pg_catalog.json) AS j"
-            ),
+            format!("SELECT {one} AS total, COALESCE(pg_catalog.to_json({call_sql}), 'null'::pg_catalog.json) AS j"),
             Shape::One,
         ),
         Returns::Scalar { .. } => (
@@ -156,8 +153,13 @@ pub fn plan_call(schema: &Schema, call: &Call<'_>, limits: &PlanLimits) -> Resul
             let mut counts = Counts { limits, values: 0, embeds: 0 };
             let mut node = build(schema, *relation, &call.query.select, &mut counts)?;
             attach(&mut node, call.query)?;
-            w.source = Some(call_sql);
-            (w.statement(&node, call.count)?, if f.set { Shape::Many } else { Shape::One })
+            let once = f.volatile && call.count == Count::Exact;
+            w.source = Some(if once { "s".to_owned() } else { call_sql.clone() });
+            let mut sql = w.statement(&node, call.count)?;
+            if once {
+                sql = format!("WITH s AS MATERIALIZED (SELECT * FROM {call_sql}) {sql}");
+            }
+            (sql, if f.set { Shape::Many } else { Shape::One })
         }
     };
     let guard = if shape == Shape::Many && call.post && f.volatile {
@@ -405,6 +407,38 @@ mod tests {
         assert!(c.plan.sql.contains("FROM \"api\".\"authors_named\"(\"q\" := $1) t"), "{}", c.plan.sql);
         assert!(c.plan.sql.contains(" LIMIT 2"), "{}", c.plan.sql);
         assert!(!c.plan.sql.contains("'A'"), "no byte of the request in the SQL");
+        // One that may write stands in the statement once, though its rows are counted beside the page.
+        let mut s = schema();
+        let relation = s.find("api", "authors").unwrap();
+        s.add_function(Function {
+            schema: "api".into(),
+            name: "add_authors".into(),
+            args: Vec::new(),
+            defaults: 0,
+            volatile: true,
+            set: true,
+            returns: Returns::Rows { relation },
+        });
+        let query = parse_query("select=id&limit=2", &Limits::default()).unwrap();
+        let mut call = Call {
+            schema: "api",
+            name: "add_authors",
+            args: &[],
+            body: None,
+            objects: 1,
+            single_object: false,
+            post: true,
+            query: &query,
+            count: Count::Exact,
+            role: Role::Anon,
+            expected: Expected::default(),
+        };
+        for one in [false, true] {
+            call.expected.one = one;
+            let sql = plan_call(&s, &call, &PlanLimits::default()).unwrap().plan.sql;
+            assert_eq!(sql.matches("\"add_authors\"()").count(), 1, "{sql}");
+            assert_eq!(sql.matches(" FROM s t1 ").count(), 2, "{sql}");
+        }
     }
 
     #[test]
