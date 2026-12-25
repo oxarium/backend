@@ -795,6 +795,10 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 - See the operation's own description in the API reference.
 
+### data_api_changed
+
+- See the operation's own description in the API reference.
+
 ### migration_changed
 
 - 422: changed migration file (compute)

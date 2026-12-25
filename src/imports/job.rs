@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::access::{self, Api};
 use super::biome;
 use super::catalog::{self, Catalog};
 use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, TakenBack, Verification};
@@ -31,6 +32,8 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 const READY_WAIT: Duration = Duration::from_secs(15 * 60);
 /// How long the restore waits for requested extensions.
 const EXTENSION_WAIT: Duration = Duration::from_secs(60);
+/// And for the Data API's roles and triggers, when the project has it on.
+const DATA_API_WAIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(500);
 /// How long a ready database may still refuse to open: the routers learn its route a moment after
 /// the node reports it (in a fleet, through their long-poll), and a full one answers `overloaded`.
@@ -157,6 +160,11 @@ fn open_source(state: &AppState, row: &ImportRow) -> Result<Source, JobError> {
         .map_err(|_| JobError::internal("the sealed source no longer parses"))
 }
 
+/// The project's Data API, as it is now.
+async fn data_api(state: &AppState, row: &ImportRow) -> Result<Api, JobError> {
+    Ok(repo::data_api::get_or_default(&state.db, row.project_id).await?.into())
+}
+
 fn audit_ctx(row: &ImportRow) -> AuditCtx {
     let _ = row;
     AuditCtx::system()
@@ -188,10 +196,11 @@ async fn import(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), 
                     done.restored = true;
                     report.database = Some(done);
                 } else {
+                    let api = data_api(state, row).await?;
                     // What will be restored is visible while the job waits.
-                    report.database = Some(restore::describe(&cat, &[]));
+                    report.database = Some(restore::describe(&cat, &[], &api));
                     save(state, row, lease, &report).await?;
-                    let order = Order { cat: &cat, database_id: db.id, cutover: false };
+                    let order = Order { cat: &cat, api: &api, database_id: db.id, cutover: false };
                     let staged = restore_into(state, row, lease, &mut src, &order).await?;
                     report.database = Some(staged.committing());
                     save(state, row, lease, &report).await?;
@@ -353,14 +362,16 @@ async fn committed(state: &AppState, lease: &Lease, step: &Value) -> Result<bool
 /// One restore: what, and where to.
 struct Order<'a> {
     cat: &'a Catalog,
+    /// The project's Data API: with it the rules for visitors come too.
+    api: &'a Api,
     database_id: Uuid,
     /// Refuse a database that already has tables in an imported schema.
     cutover: bool,
 }
 
-/// Opens the target once everything is there that the restore needs: the database itself and the allowed extensions (asked
-/// for here). Answers also the extensions that are installed. Nothing of the source has been written yet, so whatever is
-/// refused here has changed nothing.
+/// Opens the target once everything is there that the restore needs: the database itself, the allowed extensions (asked
+/// for here), and the Data API's roles and triggers. Answers also the extensions that are installed. Nothing of the
+/// source has been written yet, so whatever is refused here has changed nothing.
 async fn open_target(
     state: &AppState,
     row: &ImportRow,
@@ -385,6 +396,18 @@ async fn open_target(
         lease.check()?;
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
+    let deadline = Instant::now() + DATA_API_WAIT;
+    while order.api.enabled && !access::installed(&mut dst).await? {
+        if Instant::now() >= deadline {
+            return Err(JobError::new(
+                "database_not_ready",
+                "The target database did not get the Data API's roles and triggers within 2 min; without them the \
+                 rules for visitors cannot come.",
+            ));
+        }
+        lease.check()?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     Ok((dst, installed))
 }
 
@@ -398,8 +421,11 @@ async fn restore_into(
 ) -> Result<Staged, JobError> {
     let (mut dst, installed) = open_target(state, row, lease, order).await?;
     restore::begin(&mut dst).await?;
-    let mut restorer = Restorer::new(src, &mut dst, restore::describe(order.cat, &installed));
+    let mut restorer = Restorer::new(src, &mut dst, restore::describe(order.cat, &installed, order.api));
     restorer.run(order.cat).await?;
+    if order.api.enabled {
+        restorer.rules(order.cat, order.api).await?;
+    }
     let report = restorer.report;
     Ok(Staged { dst, report })
 }
@@ -412,6 +438,8 @@ fn check(name: &str, status: &str, detail: String) -> Check {
 pub fn verify(report: &Report) -> Verification {
     let mut checks = Vec::new();
     if let Some(db) = &report.database {
+        let (status, detail) = db.rls.check();
+        checks.push(check("rls", status, detail));
         let rows: u64 = db.tables.iter().filter_map(|t| t.rows_written).sum();
         let bad = db.tables.iter().filter(|t| t.status != "imported" || t.rows_read != t.rows_written).count();
         let detail = format!("{} tables, {rows} rows", db.tables.len());
@@ -435,15 +463,6 @@ pub fn verify(report: &Report) -> Verification {
             check("extensions", "passed", "every extension is available".to_owned())
         } else {
             check("extensions", "warning", format!("not available: {}", missing.join(", ")))
-        });
-        checks.push(if db.rls.policies.is_empty() && db.rls.tables.is_empty() {
-            check("rls", "passed", "no row level security at the source".to_owned())
-        } else {
-            check(
-                "rls",
-                "warning",
-                format!("{} policies on {} tables not carried over", db.rls.policies.len(), db.rls.tables.len()),
-            )
         });
     }
     if let Some(auth) = &report.auth {
@@ -582,7 +601,14 @@ async fn cutover_supabase(
             // By the worker before, which stopped before recording it.
             Some(done) => done,
             None => {
-                let order = Order { cat: &cat, database_id, cutover: true };
+                let api = data_api(state, row).await?;
+                if !report.database.as_ref().is_some_and(|preview| api.is_that_of(&preview.rls)) {
+                    return Err(JobError::new(
+                        "data_api_changed",
+                        "The project's Data API has changed since the preview was restored. Set it back, or import again.",
+                    ));
+                }
+                let order = Order { cat: &cat, api: &api, database_id, cutover: true };
                 // Whatever refuses the restore does so here, before anything of the source is written.
                 open_target(state, row, lease, &order).await?.0.close().await;
                 write_users(state, row, lease, &source, &mut src, report, cut).await?;
@@ -594,6 +620,7 @@ async fn cutover_supabase(
                     "tables": restored.tables.iter().filter(|t| t.status == "imported").count(),
                     "rows": restored.tables.iter().filter_map(|t| t.rows_written).sum::<u64>(),
                     "failed": restored.failed.len() + restored.tables.iter().filter(|t| t.status != "imported").count(),
+                    "lost": restored.rls.lost,
                     "committing": transaction,
                 });
                 cut.database = Some(summary.clone());
