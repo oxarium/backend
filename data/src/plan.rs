@@ -710,24 +710,33 @@ fn checked(json: String, sizes: &[String], cap: u64) -> String {
     }
 }
 
-/// One JSON object from (key parameter, value) pairs, in their order. Past 50 pairs the objects
-/// are joined as text.
+/// A JSON object of keys and values. `json_build_object` takes 50 pairs: more are several objects, whose texts
+/// are joined once, so a wide row costs what it is long.
 fn object(pairs: &[(String, String)]) -> String {
-    let chunks: Vec<String> = pairs
-        .chunks(PAIRS_PER_OBJECT)
-        .map(|c| {
-            let args: Vec<String> = c.iter().map(|(k, v)| format!("{k}, {v}")).collect();
-            format!("pg_catalog.json_build_object({})", args.join(", "))
-        })
-        .collect();
-    match chunks.split_first() {
-        None => "pg_catalog.json_build_object()".to_owned(),
-        Some((first, rest)) => rest.iter().fold(first.clone(), |acc, c| {
-            format!(
-                "(pg_catalog.left(({acc})::pg_catalog.text, -1) || ',' || pg_catalog.substr(({c})::pg_catalog.text, 2))::pg_catalog.json"
-            )
-        }),
+    let mut sql = String::with_capacity(pairs.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() + 256);
+    let build = |sql: &mut String, pairs: &[(String, String)]| {
+        sql.push_str("pg_catalog.json_build_object(");
+        for (i, (key, value)) in pairs.iter().enumerate() {
+            sql.push_str(if i > 0 { ", " } else { "" });
+            sql.push_str(key);
+            sql.push_str(", ");
+            sql.push_str(value);
+        }
+        sql.push(')');
+    };
+    if pairs.len() <= PAIRS_PER_OBJECT {
+        build(&mut sql, pairs);
+        return sql;
     }
+    sql.push_str("('{' || pg_catalog.array_to_string(ARRAY[");
+    for (i, some) in pairs.chunks(PAIRS_PER_OBJECT).enumerate() {
+        sql.push_str(if i > 0 { ", " } else { "" });
+        sql.push_str("pg_catalog.left(pg_catalog.substr((");
+        build(&mut sql, some);
+        sql.push_str(")::pg_catalog.text, 2), -1)");
+    }
+    sql.push_str("], ',') || '}')::pg_catalog.json");
+    sql
 }
 
 /// The columns a level's JSON reads from its page, each once: `alias."name"`.
