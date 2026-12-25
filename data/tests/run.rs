@@ -55,6 +55,13 @@ impl Cancel for DirectCancel {
     }
 }
 
+/// A cancel that comes too late, as for a commit that has begun: nothing ends by it.
+struct TooLate;
+
+impl Cancel for TooLate {
+    async fn cancel(&self, _key: Bytes, _origin: Option<std::net::SocketAddr>) {}
+}
+
 fn settings(read_only: bool) -> Settings<'static> {
     Settings {
         role: "none",
@@ -144,6 +151,23 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
         .unwrap();
     assert_eq!(&busy[..], b"0", "the query ended and its connection is not handed on");
     eprintln!("deadline: {took:?} from start to the answer");
+
+    // The same with a write: it is cancelled, so nothing of it stays.
+    let within = Duration::from_millis(300);
+    let late = run(&pool, &cancel, &request("INSERT INTO t SELECT 2 FROM pg_sleep(5)", true, within)).await;
+    assert!(matches!(late, Err(Failure::Deadline)), "{late:?}");
+    // What the cancel does not reach any more is done, and its answer says so.
+    let done = run(&pool, &TooLate, &request("INSERT INTO t SELECT 3 FROM pg_sleep(0.6)", true, within)).await;
+    let done = done.expect("an answer").outcome;
+    assert_eq!((done.answered.is_ok(), done.tag.as_deref()), (true, Some("INSERT 0 1")));
+    assert!(!done.clean, "its connection is not handed on");
+    // Without an answer a write may be done later; a read is late and no more.
+    let lost = run(&pool, &TooLate, &request("INSERT INTO t SELECT 4 FROM pg_sleep(1.6)", true, within)).await;
+    assert!(matches!(lost, Err(Failure::Lost(_))), "{lost:?}");
+    let late = run(&pool, &TooLate, &request("SELECT pg_sleep(1.6)", false, within)).await;
+    assert!(matches!(late, Err(Failure::Deadline)), "{late:?}");
+    let rows = admin.query_value("SELECT string_agg(a::text, ' ' ORDER BY a) FROM run_test.t").await;
+    assert_eq!(&rows.unwrap().unwrap().unwrap()[..], b"1 3 4");
 
     // The schema cache through the same pool: the version first, the roles' own timeouts.
     let roles = "DO $$BEGIN CREATE ROLE run_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \

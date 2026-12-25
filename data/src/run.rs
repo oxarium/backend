@@ -10,8 +10,9 @@
 //!   ALL`): nothing committed. The connection's statements are dropped on both sides and the
 //!   request is sent once more on it.
 //! - **The deadline:** the query is cancelled from outside (a function can raise its own
-//!   `statement_timeout`), and the connection is closed, never handed on after a cancel. If the
-//!   cancel does not end it within [`CANCEL_GRACE`], it is just closed.
+//!   `statement_timeout`), and the connection is closed, never handed on after a cancel. What it
+//!   answers within [`CANCEL_GRACE`] counts: a commit that has begun is not cancelled. A write
+//!   that does not answer by then may still commit ([`Failure::Lost`]).
 //! - **Far more rows than an answer may have:** a read is cancelled in the same way ([`Outcome::left`]).
 
 use std::future::Future;
@@ -29,6 +30,8 @@ use crate::statements::goes_bad;
 
 /// How long a cancelled query may take to end.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(1);
+/// `query_canceled`
+const CANCELLED: &str = "57014";
 
 /// Asks for a running query to be cancelled: the connection's key (`BackendKeyData`), sent to where
 /// the connection goes.
@@ -65,7 +68,7 @@ pub enum Failure {
     /// It was sent, a read twice, and the connection broke before the answer: a write may have
     /// committed. `503`.
     Lost(ConnError),
-    /// The deadline passed; the query was cancelled.
+    /// The deadline passed and the query was cancelled: it has changed nothing.
     Deadline,
 }
 
@@ -166,25 +169,31 @@ where
         close: used.close.as_deref(),
     };
     let (key, origin) = (pooled.conn.cancel_key.clone(), pooled.conn.origin);
+    let mut late = false;
     let result = {
         let fut = pooled.conn.exchange_charged(&req.settings, &statement, req.params, rows);
         tokio::pin!(fut);
         tokio::select! {
             r = &mut fut => Some(r),
             () = tokio::time::sleep_until(req.deadline) => {
+                late = true;
                 if let Some(key) = &key {
                     cancel.cancel(key.clone(), origin).await;
                 }
-                // Whatever it answers now, the connection is not handed on.
-                let _ = tokio::time::timeout(CANCEL_GRACE, &mut fut).await;
-                None
+                tokio::time::timeout(CANCEL_GRACE, &mut fut).await.ok()
             }
         }
     };
     match result {
-        None => Err(Sent::Deadline),
-        Some(Err(e)) => Err(Sent::Broken(e)),
-        Some(Ok(outcome)) => {
+        None if req.write => Err(Sent::Broken(ConnError::Timeout)),
+        Some(Err(e)) if req.write || !late => Err(Sent::Broken(e)),
+        None | Some(Err(_)) => Err(Sent::Deadline),
+        Some(Ok(outcome)) if late && outcome.answered.as_ref().is_err_and(|e| e.code == CANCELLED) => {
+            Err(Sent::Deadline)
+        }
+        Some(Ok(mut outcome)) => {
+            // The cancel may still be on its way: whoever had the connection next would get it.
+            outcome.clean &= !late;
             if outcome.left
                 && let Some(key) = key
             {
