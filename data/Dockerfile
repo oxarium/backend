@@ -20,8 +20,9 @@ FROM scratch
 COPY --from=builder /out/oxa-data /oxa-data
 COPY THIRD-PARTY-NOTICES.md /
 USER 65532:65532
-# MIMALLOC_PURGE_DELAY=0: freed memory goes back to the system at once, so that after a flood of
-# large requests there is room for the next (tests/attack.rs measures it with this setting).
-ENV MIMALLOC_PURGE_DELAY=0
+# Memory that is free goes back to the system, so that after a flood of large requests there is room for
+# the next (tests/attack.rs measures it with these settings): at once, and the allocator looks for free
+# pages, also those that another thread emptied, ten times as often as it does by itself.
+ENV MIMALLOC_PURGE_DELAY=0 MIMALLOC_GENERIC_COLLECT=1000
 EXPOSE 8080
 ENTRYPOINT ["/oxa-data"]

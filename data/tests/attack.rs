@@ -41,6 +41,14 @@ const ATTACKED: &str = "OXA_DATA_ATTACKED";
 /// Stands before what that process says to the test; the harness writes lines of its own.
 const SAYS: &str = "service: ";
 
+/// The variables of the allocator, as the image sets them (`Dockerfile`).
+fn allocator() -> Vec<(&'static str, &'static str)> {
+    let words = include_str!("../Dockerfile").lines().filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace);
+    let set: Vec<_> = words.filter(|w| w.starts_with("MIMALLOC_")).filter_map(|w| w.split_once('=')).collect();
+    assert!(!set.is_empty());
+    set
+}
+
 /// The service in its process.
 struct Target {
     process: Child,
@@ -55,6 +63,7 @@ impl Target {
         let mut process = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "a_thousand_connections_do_not_take_the_memory", "--nocapture"])
             .env(ATTACKED, pg)
+            .envs(allocator())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
