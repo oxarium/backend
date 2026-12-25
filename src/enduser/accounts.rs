@@ -37,6 +37,16 @@ fn live() -> String {
 /// Whether the project bans the account now, or the workspace its person.
 const PROJECT_BAN: &str = "(c.banned_until IS NOT NULL AND c.banned_until > now())";
 
+/// The status of the account `c` of `u` (SQL). Some that an import made have a phone number and no address, or neither.
+fn status_sql() -> String {
+    format!(
+        "CASE WHEN {PROJECT_BAN} OR ({PERSON_STATUS}) = 'banned' THEN 'banned' WHEN c.is_anonymous THEN 'anonymous' \
+              WHEN c.email IS NOT NULL AND c.email_confirmed_at IS NULL THEN 'unconfirmed' \
+              WHEN c.email IS NULL AND c.phone IS NOT NULL AND c.phone_confirmed_at IS NULL THEN 'unconfirmed' \
+              ELSE 'active' END"
+    )
+}
+
 /// `EndUserAccount` of the account `c` of `u` in `project` (SQL).
 fn account_object(project: &str) -> String {
     format!(
@@ -46,9 +56,7 @@ fn account_object(project: &str) -> String {
                               THEN jsonb_build_object('sent_at', c.invited_at, \
                                                       'expires_at', c.invited_at + interval '{INVITE_DAYS} days') END, \
            'phone', c.phone, 'name', u.name, 'picture_url', u.picture_url, \
-           'status', CASE WHEN {PROJECT_BAN} OR ({PERSON_STATUS}) = 'banned' THEN 'banned' \
-                          WHEN c.email IS NULL THEN 'anonymous' \
-                          WHEN c.email_confirmed_at IS NULL THEN 'unconfirmed' ELSE 'active' END, \
+           'status', {status}, \
            'ban', CASE WHEN ({PERSON_STATUS}) = 'banned' \
                        THEN jsonb_build_object('reason', u.banned_reason, 'until', u.banned_until, \
                                                'everywhere', true, 'at', u.updated_at) \
@@ -64,6 +72,7 @@ fn account_object(project: &str) -> String {
            'methods', (SELECT coalesce(jsonb_agg(DISTINCT w ->> 'kind'), '[]'::jsonb) FROM {ways} w), \
            'joined_at', c.granted_at, \
            'last_seen_at', CASE WHEN c.last_seen_at > c.granted_at THEN c.last_seen_at END)",
+        status = status_sql(),
         ways = ways_in(project),
     )
 }
@@ -296,11 +305,7 @@ pub async fn list(conn: &mut Conn, project: Uuid, f: &Filter) -> DbResult<Listed
     }
     if let Some(status) = &f.status {
         let s = add(Some(status.clone()));
-        matching.push_str(&format!(
-            " AND (CASE WHEN {PROJECT_BAN} OR ({PERSON_STATUS}) = 'banned' THEN 'banned' \
-                        WHEN c.email IS NULL THEN 'anonymous' \
-                        WHEN c.email_confirmed_at IS NULL THEN 'unconfirmed' ELSE 'active' END) = {s}"
-        ));
+        matching.push_str(&format!(" AND ({}) = {s}", status_sql()));
     }
     if let Some((name, value)) = &f.attribute {
         let (n, v) = (add(Some(name.clone())), add(Some(value.clone())));

@@ -2704,7 +2704,8 @@ pub async fn sync_project_roles(
 /// a ban, a session, a password, an identity or another project, whose
 /// sign-ups all ended, made over seven days ago and never signed in to (a
 /// project that confirms no address has such accounts, and an admin can
-/// take their password and sessions away). Its project is told
+/// take their password and sessions away). One that an import made stays:
+/// rows of the project's database name its id. Its project is told
 /// `user.deleted`, as it was told `user.created`. Its challenges go when
 /// they expire, with the password and metadata they hold. Before the
 /// challenges' own purge, so it sees their end.
@@ -2712,6 +2713,7 @@ fn waited_out_sql() -> String {
     format!(
         "WITH gone AS (SELECT u.id FROM auth.users u JOIN auth.consents c ON c.user_id = u.id \
                         WHERE u.email IS NULL AND c.email_confirmed_at IS NULL AND NOT c.is_anonymous \
+                          AND c.made_by IS DISTINCT FROM 'import' \
                           AND c.banned_until IS NULL AND c.granted_at < now() - interval '7 days' \
                           AND c.last_seen_at <= c.granted_at \
                           AND NOT EXISTS (SELECT 1 FROM auth_private.challenges ch \

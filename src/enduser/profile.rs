@@ -307,9 +307,10 @@ impl Profile {
     pub fn listed<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
         let (new_email, email_change_sent_at) =
             self.address_change.as_ref().map(|Json((email, at))| (email.as_str(), at.0)).unzip();
-        // An account that a key made has not signed in while it was last seen when it was made: no
+        // An account that a key or an import made has not signed in while it was last seen when it was made: no
         // `last_sign_in_at`, so that apps can list who never came.
-        let came = !self.by_key() || self.last_seen_at != self.created_at;
+        let made = self.by_key() || self.made_by.as_deref() == Some("import");
+        let came = !made || self.last_seen_at != self.created_at;
         User {
             id: self.id,
             aud: "authenticated",
@@ -635,7 +636,8 @@ mod tests {
         assert_eq!(last(made(Some("key"), at(0))), None);
         assert_eq!(last(made(Some("admin"), at(0))), None);
         assert_eq!(last(made(Some("key"), at(3))), Some(at(3)));
-        assert_eq!(last(made(Some("import"), at(0))), Some(at(0)));
+        assert_eq!(last(made(Some("import"), at(0))), None, "neither here nor at the source");
+        assert_eq!(last(made(Some("import"), at(3))), Some(at(3)));
         assert_eq!(last(made(None, at(0))), Some(at(0)));
     }
 
