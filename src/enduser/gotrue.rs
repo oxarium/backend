@@ -34,6 +34,7 @@ use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::connect;
 use crate::enduser::ended::Ended;
+use crate::enduser::factors::Writes;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::member::Waiting;

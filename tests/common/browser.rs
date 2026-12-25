@@ -87,9 +87,22 @@ impl<'a> Browser<'a> {
         for (name, value) in typed {
             fields.insert((*name).to_owned(), (*value).to_owned());
         }
+        self.post(path, fields).await
+    }
+
+    /// Sends a form that the page does not show.
+    pub async fn post(&mut self, path: &str, fields: BTreeMap<String, String>) -> &mut Self {
         let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(fields).finish();
         self.go(Method::POST, path.to_owned(), Some(body)).await;
         self
+    }
+
+    /// Sends the form once more as it stands there, for many at a time: the browser stays where it is.
+    pub async fn once(&self, path: &str, typed: &[(&str, &str)]) -> Answer {
+        let mut fields = self.fields(path);
+        fields.extend(typed.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(fields).finish();
+        self.request(Method::POST, path, Some(body)).await
     }
 
     /// The person signs in with their password.
@@ -182,15 +195,19 @@ impl<'a> Browser<'a> {
         self.cookies.get("__Host-oxa_sso").map(String::as_str)
     }
 
+    async fn request(&self, method: Method, path: &str, form: Option<String>) -> Answer {
+        let cookie = self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+        let headers = [
+            ("cookie", if cookie.is_empty() { "none" } else { cookie.as_str() }),
+            ("content-type", if form.is_some() { "application/x-www-form-urlencoded" } else { "none" }),
+        ];
+        self.site.call_from(&self.peer, HOST, method, path, &headers, form).await
+    }
+
     async fn go(&mut self, method: Method, path: String, form: Option<String>) {
         let (mut method, mut path, mut form) = (method, path, form);
         for _ in 0..10 {
-            let cookie = self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-            let headers = [
-                ("cookie", if cookie.is_empty() { "none" } else { cookie.as_str() }),
-                ("content-type", if form.is_some() { "application/x-www-form-urlencoded" } else { "none" }),
-            ];
-            self.page = self.site.call_from(&self.peer, HOST, method, &path, &headers, form).await;
+            self.page = self.request(method, &path, form).await;
             for value in self.page.headers.get_all("set-cookie") {
                 let (name, value) = value.to_str().unwrap().split(';').next().unwrap().split_once('=').unwrap();
                 if value.is_empty() {

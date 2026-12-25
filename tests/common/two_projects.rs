@@ -99,6 +99,23 @@ pub async fn site_with(more: impl FnOnce(&mut std::collections::HashMap<String, 
     Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret, b_secret: b.2 }
 }
 
+/// [`site`] whose workspace signs people in with GitHub too, which is a stand-in.
+pub async fn github_site() -> (Site, common::github::GitHub) {
+    let github = common::github::GitHub::start().await;
+    let (origin, host) = (github.base.clone(), github.host().to_owned());
+    let site = site_with(move |vars| {
+        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
+        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
+    })
+    .await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
+                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
+                                       "client_secret": "gh-secret" }] });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    (site, github)
+}
+
 impl Site {
     /// One request to the auth runtime as `host`, from a fixed address unless `peer` says another.
     pub async fn call(

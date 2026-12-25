@@ -26,7 +26,9 @@ use oxarium_backend::wsdb::Conn;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
-use two_projects::{Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, issuer, site, site_with};
+use two_projects::{
+    Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, github_site, issuer, site, site_with,
+};
 use uuid::Uuid;
 
 /// Test 1: one person with an account in A and in B. A's token at B's host is `403 bad_jwt`, also
@@ -5480,23 +5482,6 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
     let claims = claims_of(r.body["access_token"].as_str().unwrap());
     assert_eq!(claims["app_metadata"], github);
     assert_eq!(claims["amr"], json!([{ "method": "oauth", "timestamp": claims["amr"][0]["timestamp"] }]));
-}
-
-/// A site whose workspace has GitHub on (the stub, client `gh-client`), and the stub.
-async fn github_site() -> (Site, common::github::GitHub) {
-    let github = common::github::GitHub::start().await;
-    let (origin, host) = (github.base.clone(), github.host().to_owned());
-    let site = site_with(move |vars| {
-        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
-        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
-    })
-    .await;
-    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
-    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
-                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
-                                       "client_secret": "gh-secret" }] });
-    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
-    (site, github)
 }
 
 /// A hidden field of a page.
