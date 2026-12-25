@@ -3,6 +3,11 @@
 //! part of the key: the same text with a `text` parameter and with an `int4` one are two statements
 //! (`data->>$1` reads a key, or an element of an array).
 //!
+//! What is kept of a statement is its SHA-256, not its text: a connection holds a few KiB for them all,
+//! whatever was asked for. Nobody can find two texts of one hash, so one never runs in place of another.
+//! A text longer than [`KEPT_MAX`] is the unnamed statement, parsed each time: Postgres drops it with the
+//! query that clears the session, where a prepared one would keep its text and plan there too.
+//!
 //! A prepared statement can go bad: after DDL Postgres answers `0A000` ("cached plan must not change
 //! result type"), and after a function ran `DEALLOCATE ALL`, `26000`. Then every statement of the
 //! connection is forgotten ([`Prepared::forget`]) and the request is sent once more: nothing was
@@ -10,8 +15,12 @@
 
 use std::collections::HashMap;
 
+use ring::digest::{Context, SHA256};
+
 /// Prepared statements per connection (`docs/data-api.md` section 6).
 pub const MAX: usize = 64;
+/// The longest text of a statement that stays prepared. (A page of 20 columns with two embeds has 2 KiB.)
+pub const KEPT_MAX: usize = 8 << 10;
 
 /// The SQLSTATEs of a prepared statement that went bad.
 pub fn goes_bad(code: &str) -> bool {
@@ -28,9 +37,13 @@ pub struct Use {
     pub close: Option<String>,
 }
 
+/// SHA-256 of a statement's types and text.
+type Key = [u8; 32];
+
 #[derive(Debug, Default)]
 pub struct Prepared {
-    by_sql: HashMap<String, (String, u64)>,
+    /// The number in each one's name, and when it was used last.
+    kept: HashMap<Key, (u64, u64)>,
     /// A counter for names and for recency.
     tick: u64,
 }
@@ -39,61 +52,66 @@ impl Prepared {
     /// The statement for `sql` with parameters of `types`, prepared or to be prepared. Until
     /// [`Self::failed`] or [`Self::forget`] it counts as prepared.
     pub fn take(&mut self, sql: &str, types: &[u32]) -> Use {
+        if sql.len() > KEPT_MAX {
+            return Use { name: String::new(), prepare: true, close: None };
+        }
         self.tick += 1;
         let tick = self.tick;
         let key = key(sql, types);
-        if let Some((name, used)) = self.by_sql.get_mut(&key) {
+        if let Some((name, used)) = self.kept.get_mut(&key) {
             *used = tick;
-            return Use { name: name.clone(), prepare: false, close: None };
+            return Use { name: named(*name), prepare: false, close: None };
         }
-        let close = if self.by_sql.len() >= MAX {
-            let oldest = self.by_sql.iter().min_by_key(|(_, (_, used))| *used).map(|(sql, _)| sql.clone());
-            oldest.and_then(|sql| self.by_sql.remove(&sql)).map(|(name, _)| name)
+        let close = if self.kept.len() >= MAX {
+            let oldest = self.kept.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| *key);
+            oldest.and_then(|key| self.kept.remove(&key)).map(|(name, _)| named(name))
         } else {
             None
         };
-        let name = format!("q{tick}");
-        self.by_sql.insert(key, (name.clone(), tick));
-        Use { name, prepare: true, close }
+        self.kept.insert(key, (tick, tick));
+        Use { name: named(tick), prepare: true, close }
     }
 
     /// The `Parse` of `sql` with `types` did not complete (an error came before it): it is not
     /// prepared.
     pub fn failed(&mut self, sql: &str, types: &[u32]) {
-        self.by_sql.remove(&key(sql, types));
+        self.kept.remove(&key(sql, types));
     }
 
     /// Every statement is forgotten (one went bad, or the state is unknown).
     pub fn forget(&mut self) {
-        self.by_sql.clear();
+        self.kept.clear();
     }
 
     pub fn len(&self) -> usize {
-        self.by_sql.len()
+        self.kept.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_sql.is_empty()
+        self.kept.is_empty()
     }
 }
 
-/// The types, then the text: `25,23\nSELECT …`.
-fn key(sql: &str, types: &[u32]) -> String {
-    let mut k = String::with_capacity(sql.len() + types.len() * 5 + 1);
-    for (i, t) in types.iter().enumerate() {
-        if i > 0 {
-            k.push(',');
-        }
-        k.push_str(&t.to_string());
+fn named(number: u64) -> String {
+    format!("q{number}")
+}
+
+/// How many types, the types, then the text.
+fn key(sql: &str, types: &[u32]) -> Key {
+    let mut hash = Context::new(&SHA256);
+    hash.update(&(types.len() as u64).to_be_bytes());
+    for t in types {
+        hash.update(&t.to_be_bytes());
     }
-    k.push('\n');
-    k.push_str(sql);
-    k
+    hash.update(sql.as_bytes());
+    let mut key = Key::default();
+    key.copy_from_slice(hash.finish().as_ref());
+    key
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX, Prepared, goes_bad};
+    use super::{KEPT_MAX, MAX, Prepared, goes_bad};
 
     #[test]
     fn a_statement_is_prepared_once_and_the_least_used_goes() {
@@ -120,6 +138,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_statement_is_not_kept() {
+        let mut p = Prepared::default();
+        let short = p.take("SELECT 1", &[]);
+        let long = format!("SELECT '{}'", "x".repeat(KEPT_MAX));
+        for _ in 0..2 {
+            let u = p.take(&long, &[]);
+            assert_eq!((u.name.as_str(), u.prepare, u.close), ("", true, None), "unnamed, parsed each time");
+        }
+        assert_eq!(p.len(), 1);
+        p.failed(&long, &[]);
+        assert_eq!(p.take("SELECT 1", &[]).name, short.name, "the others stay");
+    }
+
+    #[test]
     fn a_failed_parse_and_a_bad_statement_are_forgotten() {
         let mut p = Prepared::default();
         p.take("SELECT bad", &[]);
@@ -140,5 +172,7 @@ mod tests {
         assert!(!p.take("SELECT d->>$1 FROM t", &[23]).prepare);
         p.failed("SELECT d->>$1 FROM t", &[23]);
         assert!(!p.take("SELECT d->>$1 FROM t", &[25]).prepare, "the other one stays");
+        let none = p.take("SELECT 1", &[]);
+        assert!(p.take("SELECT 1", &[0]).name != none.name, "a type left open counts too");
     }
 }
