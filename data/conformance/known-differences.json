@@ -97,6 +97,15 @@
       "request": "GET /rpc/numbers?n=1 ## Accept: application/vnd.pgrst.object+json",
       "field": "body",
       "reason": "The one value of a set of values: PostgREST puts it into an object under a name of its own statement ({\"pgrst_scalar\":1}), oxa-data gives the value, as it does for a function that returns one."
+    },
+    {
+      "request": "GET /members?select=city::citext&order=city",
+      "reason": "By design (security): a cast in select goes to one of the built-in types only, since the cast to another type would run that type's own function."
+    },
+    {
+      "request": "POST /members ## Prefer: return=representation ## body: {\"email\":\"Eve@x.test\",\"facts\":{\"k\":\"v\"}}",
+      "field": "body",
+      "reason": "By design (security): the sentence of an extension's own error may quote a value, so a visitor gets the code and what it stands for. Status and code are the same."
     }
   ]
 }
