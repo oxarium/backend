@@ -480,9 +480,17 @@ fn write_plan(
     representation: bool,
 ) -> Result<Plan, PlanError> {
     let query = parse_query(q, &Limits::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
-    let (missing_default, expected) = (false, Expected::default());
-    let write =
-        Write { schema: "public", relation, query: &query, role, kind, representation, missing_default, expected };
+    let write = Write {
+        schema: "public",
+        relation,
+        query: &query,
+        role,
+        kind,
+        representation,
+        missing_default: false,
+        count: false,
+        expected: Expected::default(),
+    };
     plan_write(&fixture(), &write, &PlanLimits::default())
 }
 
@@ -509,15 +517,12 @@ fn a_body_is_one_object_or_objects_with_the_same_keys() {
 fn an_insert_reads_the_body_into_the_row_type() {
     let ann = body(r#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
     let p = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &ann, conflict: None }, false).unwrap();
-    assert!(
-        p.sql.starts_with(
-            "WITH w AS (INSERT INTO \"public\".\"users\" AS t1 (\"email\", \"name\") SELECT x2.\"email\", x2.\"name\" \
-             FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2)"
-        ),
-        "{}",
-        p.sql
+    assert_eq!(
+        p.sql,
+        "INSERT INTO \"public\".\"users\" AS t1 (\"email\", \"name\") SELECT x2.\"email\", x2.\"name\" \
+         FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2",
+        "without the rows nothing is returned"
     );
-    assert!(!p.sql.contains("RETURNING"), "without the rows nothing is returned: {}", p.sql);
     assert_eq!(p.params, [Param { value: Text::Body(ann.json.clone()), type_oid: oid::JSON }]);
     assert!(!p.sql.contains("Ann"), "no byte of the body in the SQL");
 
@@ -567,7 +572,7 @@ fn an_upsert_merges_on_the_primary_key_or_on_conflict() {
         p.sql
     );
     let p = merge("on_conflict=email", Conflict::Ignore).unwrap();
-    assert!(p.sql.contains(" ON CONFLICT (\"email\") DO NOTHING)"), "{}", p.sql);
+    assert!(p.sql.ends_with(" ON CONFLICT (\"email\") DO NOTHING"), "{}", p.sql);
     assert_eq!(merge("on_conflict=nope", Conflict::Merge).unwrap_err().code, "PGRST204");
     let e = write_plan(
         "wide",
@@ -585,13 +590,10 @@ fn updates_and_deletes_need_a_filter_from_visitors() {
     let bo = body(r#"{"name":"Bo"}"#, None, false).unwrap();
     let update = |q: &str, role| write_plan("users", q, role, WriteKind::Update { body: &bo }, false);
     let p = update("id=eq.1", Role::Anon).unwrap();
-    assert!(
-        p.sql.starts_with(
-            "WITH w AS (UPDATE \"public\".\"users\" AS t1 SET \"name\" = x2.\"name\" \
-             FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2 WHERE t1.\"id\" = $2)"
-        ),
-        "{}",
-        p.sql
+    assert_eq!(
+        p.sql,
+        "UPDATE \"public\".\"users\" AS t1 SET \"name\" = x2.\"name\" \
+         FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2 WHERE t1.\"id\" = $2"
     );
     assert_eq!(update("", Role::Anon).unwrap_err().code, "21000");
     assert_eq!(update("", Role::Authenticated).unwrap_err().message, "UPDATE requires a WHERE clause");
@@ -623,6 +625,35 @@ fn updates_and_deletes_need_a_filter_from_visitors() {
 }
 
 #[test]
+fn a_statement_counts_its_rows_only_where_its_tag_does_not_say_enough() {
+    let two = body(r#"[{"id":1,"name":"Ann"},{"id":2}]"#, Some(&["id".into(), "name".into()]), true).unwrap();
+    let query = parse_query("columns=id,name", &Limits::default()).unwrap();
+    let sql = |conflict, missing_default, count, expected| {
+        let kind = WriteKind::Insert { body: &two, conflict };
+        let (schema, relation, query, role) = ("public", "users", &query, Role::Service);
+        let representation = false;
+        let write = Write { schema, relation, query, role, kind, representation, missing_default, count, expected };
+        plan_write(&fixture(), &write, &PlanLimits::default()).unwrap().sql
+    };
+    let any = Expected::default();
+    assert!(sql(None, false, true, any).starts_with("INSERT INTO "), "the tag says it");
+    let number = "SELECT NULL::pg_catalog.int8 AS total, pg_catalog.to_json((SELECT pg_catalog.count(*) FROM w)) AS j";
+    let nothing = "SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.json AS j";
+    let groups = sql(None, true, false, any);
+    assert!(groups.ends_with(nothing) && !groups.contains("RETURNING"), "{groups}");
+    let groups = sql(None, true, true, any);
+    assert!(groups.ends_with(number) && groups.matches(" RETURNING 1 AS one)").count() == 2, "{groups}");
+    let merged = sql(Some(Conflict::Merge), false, false, any);
+    assert!(merged.ends_with("FROM w WHERE w.inserted) AS total, NULL::pg_catalog.json AS j"), "{merged}");
+    assert!(sql(Some(Conflict::Merge), false, true, any).ends_with("(SELECT pg_catalog.count(*) FROM w)) AS j"));
+    let one = sql(None, false, false, Expected { one: true, ..any });
+    assert!(one.starts_with("WITH w AS (INSERT INTO ") && one.contains(" RETURNING 1 AS one) SELECT "), "{one}");
+    assert!(one.contains(" WHERE n.n <> 1 UNION ALL ") && one.ends_with(number), "{one}");
+    let most = sql(None, false, false, Expected { at_most: Some(5), ..any });
+    assert!(most.contains(" WHERE n.n > $2 UNION ALL ") && most.ends_with(number), "{most}");
+}
+
+#[test]
 fn missing_default_writes_each_group_of_objects_with_its_own_keys() {
     let rows =
         body(r#"[{"id":1,"name":"Ann"},{"id":2},{"id":3,"name":"Cy"}]"#, Some(&["id".into(), "name".into()]), true)
@@ -636,6 +667,7 @@ fn missing_default_writes_each_group_of_objects_with_its_own_keys() {
         kind: WriteKind::Insert { body: &rows, conflict: None },
         representation: true,
         missing_default,
+        count: false,
         expected: Expected::default(),
     };
     let p = plan_write(&fixture(), &write(true), &PlanLimits::default()).unwrap();
@@ -688,6 +720,7 @@ fn a_statement_has_a_longest_text() {
             kind: WriteKind::Insert { body: &rows, conflict: None },
             representation,
             missing_default: true,
+            count: false,
             expected: Expected::default(),
         };
         assert!(plan_write(&fixture(), &write, &PlanLimits::default()).is_ok());

@@ -537,7 +537,9 @@ impl<C: Connect> Service<C> {
             Caller::User { .. } => Role::Authenticated,
             Caller::Service => Role::Service,
         };
-        let counts = role != Role::Anon || served.db.settings.anon_exact_count;
+        // A write knows how many rows it had. To count those of a read takes a look at all of them, which a
+        // project may keep from visitors.
+        let counts = role != Role::Anon || served.db.settings.anon_exact_count || (writes && function.is_none());
         let preferences = Preferences::read(headers, counts).map_err(refused)?;
 
         let exposed = crate::catalog::exposed(&served.db.settings.schemas);
@@ -762,6 +764,8 @@ impl<C: Connect> Service<C> {
             let merged = method == Method::POST
                 && preferences.resolution == Some(Conflict::Merge)
                 && page.total.is_some_and(|inserted| inserted == 0);
+            let written = rows_written(&page, preferences.representation, ran.outcome.tag.as_deref());
+            page.range = written_range(method, written, preferences.count);
             return Ok(write_answer(method, preferences.representation, merged, page, media));
         }
         // As PostgREST: with a known total, a page that does not hold every row is partial, and one
@@ -906,8 +910,9 @@ impl<C: Connect> Service<C> {
         } else {
             WriteKind::Delete
         };
-        let &Preferences { representation, missing_default, .. } = preferences;
-        let spec = Write { schema, relation, query: &query, role, kind, representation, missing_default, expected };
+        let &Preferences { representation, missing_default, count, .. } = preferences;
+        let query = &query;
+        let spec = Write { schema, relation, query, role, kind, representation, missing_default, count, expected };
         let plan = plan_write(schema_cache, &spec, &limits).map_err(refused)?;
         Ok(Planned { plan, write: true, shape: None, offset: 0, expected })
     }
@@ -1174,12 +1179,32 @@ fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> A
     answer
 }
 
-/// The answer of a write, as PostgREST gives it: `201` for an insert (`200` for an upsert that
-/// only merged), else `200`, or `204` without the rows; `Content-Range` `*/*` for an insert or a delete.
-fn write_answer(method: &Method, representation: bool, merged: bool, mut page: Page, media: Media) -> Answer {
-    if *method == Method::POST || *method == Method::DELETE {
-        page.range = "*/*".to_owned();
+/// How many rows a write had: those it gives back, else what its statement counted, else the last word of its
+/// command tag (`UPDATE 3`).
+fn rows_written(page: &Page, representation: bool, tag: Option<&str>) -> u64 {
+    if representation {
+        return page.rows;
     }
+    let number = match page.json.first() {
+        Some(counted) => std::str::from_utf8(counted).ok(),
+        None => tag.and_then(|t| t.rsplit(' ').next()),
+    };
+    number.and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// The `Content-Range` of a write, as PostgREST gives it: an update names its rows, an insert or a delete has only
+/// their number, and either says it only when it was asked for (`count`).
+fn written_range(method: &Method, written: u64, count: bool) -> String {
+    let total = if count { written.to_string() } else { "*".to_owned() };
+    match written.checked_sub(1) {
+        Some(last) if *method == Method::PATCH => format!("0-{last}/{total}"),
+        _ => format!("*/{total}"),
+    }
+}
+
+/// The answer of a write, as PostgREST gives it: `201` for an insert (`200` for an upsert that
+/// only merged), else `200`, or `204` without the rows.
+fn write_answer(method: &Method, representation: bool, merged: bool, mut page: Page, media: Media) -> Answer {
     let status = if merged {
         StatusCode::OK
     } else if *method == Method::POST {
