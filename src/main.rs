@@ -372,18 +372,18 @@ fn recovery_key() -> ExitCode {
     }
 }
 
-/// `oxarium-backend storage [--data <dir>] [--bucket <name>] [--env <file>] [--listen <addr>]...`
+/// `oxarium-backend storage [--data <dir>] [--bucket <name>] [--root <file>] [--listen <addr>]...`
 /// (self-host.md "Backups on this server"): the S3 the platform's own clients use, from files under
-/// the data root (`$STATE_DIRECTORY` under systemd). Of the environment file systemd passes as the
-/// credential `backend.env` only `STORAGE_ROOT_SECRET` is read (64 hex digits: every key's secret is
-/// derived from it). The sockets come from systemd, then the process exits a minute after its last
-/// connection; without them it binds `--listen` and stays.
+/// the data root (`$STATE_DIRECTORY` under systemd). Every key's secret is derived from the root
+/// secret, 64 hex digits on the one line of the credential `storage.root` systemd passes: without it
+/// the storage does not start, and it never makes one. The sockets come from systemd, then the
+/// process exits a minute after its last connection; without them it binds `--listen` and stays.
 fn storage() -> ExitCode {
     use oxarium_backend::objects::{keys, server};
     const USAGE: &str =
-        "usage: oxarium-backend storage [--data <dir>] [--bucket <name>] [--env <file>] [--listen <addr>]...";
+        "usage: oxarium-backend storage [--data <dir>] [--bucket <name>] [--root <file>] [--listen <addr>]...";
     let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
-    let mut env_path = credentials.map(|dir| dir.join("backend.env"));
+    let mut root_path = credentials.map(|dir| dir.join("storage.root"));
     let mut data = std::env::var_os("STATE_DIRECTORY")
         .map_or_else(|| std::path::PathBuf::from("/var/lib/oxarium/storage"), std::path::PathBuf::from);
     let mut bucket = keys::BUCKET.to_owned();
@@ -394,7 +394,7 @@ fn storage() -> ExitCode {
         match flag.as_str() {
             "--data" => data = std::path::PathBuf::from(value),
             "--bucket" => bucket = value,
-            "--env" => env_path = Some(std::path::PathBuf::from(value)),
+            "--root" => root_path = Some(std::path::PathBuf::from(value)),
             "--listen" => match value.parse::<std::net::SocketAddr>() {
                 Ok(addr) => listen.push(addr),
                 Err(_) => return usage(USAGE),
@@ -410,11 +410,11 @@ fn storage() -> ExitCode {
         eprintln!("storage: {err}");
         return ExitCode::from(2);
     }
-    let Some(env_path) = env_path else {
-        eprintln!("storage: no credentials directory: name --env");
+    let Some(root_path) = root_path else {
+        eprintln!("storage: no root secret: systemd passes the credential storage.root, or name --root");
         return ExitCode::from(2);
     };
-    let root = match storage_root(&env_path) {
+    let root = match keys::Root::from_file(&root_path) {
         Ok(root) => root,
         Err(err) => {
             eprintln!("storage: {err}");
@@ -463,19 +463,6 @@ fn storage() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// `STORAGE_ROOT_SECRET` from an environment file, and nothing else of it.
-fn storage_root(path: &std::path::Path) -> Result<oxarium_backend::objects::keys::Root, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let value = text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("STORAGE_ROOT_SECRET="))
-        .next_back()
-        .ok_or_else(|| format!("{} has no STORAGE_ROOT_SECRET", path.display()))?;
-    let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-    oxarium_backend::objects::keys::Root::from_hex(value)
-        .ok_or_else(|| "STORAGE_ROOT_SECRET is not 64 hex digits".to_owned())
 }
 
 fn usage(text: &str) -> ExitCode {

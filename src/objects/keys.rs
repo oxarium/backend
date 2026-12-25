@@ -105,6 +105,16 @@ impl Root {
         <[u8; 32]>::try_from(bytes).ok().map(Self)
     }
 
+    /// The root in a file of its own, on one line; why not, if it is not there.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("no root secret: {}: {e}", path.display()))?;
+        if text.trim().is_empty() {
+            return Err(format!("no root secret: {} is empty", path.display()));
+        }
+        Self::from_hex(text.strip_suffix('\n').unwrap_or(&text))
+            .ok_or_else(|| format!("no root secret: {} is not one line of 64 hex digits", path.display()))
+    }
+
     /// The secret of a key id, whether or not the id is ours: for an id that is not, a secret
     /// nobody holds, so an unknown id costs the same work as a wrong signature and fails the same.
     pub fn secret_for(&self, key_id: &str) -> String {
@@ -179,6 +189,34 @@ mod tests {
 
     const DB: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f";
     const SOURCE: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e90";
+
+    #[test]
+    fn the_root_is_one_line_of_its_own_file() {
+        let path = std::env::temp_dir().join(format!("oxarium-root-{}", Uuid::now_v7()));
+        let line = "00ff".repeat(16);
+        let refused = |text: Option<&str>| {
+            match text {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => std::fs::remove_file(&path).unwrap_or_default(),
+            }
+            let why = Root::from_file(&path).unwrap_err();
+            assert!(why.starts_with("no root secret: ") && !why.contains("00ff"), "{why}");
+            why
+        };
+        assert!(refused(None).contains("No such file"));
+        assert!(refused(Some("")).ends_with("is empty"));
+        assert!(refused(Some("\n")).ends_with("is empty"));
+        for text in [&line[1..], &format!("{line}\n{line}\n"), &format!("STORAGE_ROOT_SECRET={line}\n")] {
+            assert!(refused(Some(text)).ends_with("is not one line of 64 hex digits"));
+        }
+        for text in [line.clone(), format!("{line}\n")] {
+            std::fs::write(&path, text).unwrap();
+            let same =
+                Root::from_file(&path).unwrap().secret_for("x") == Root::from_hex(&line).unwrap().secret_for("x");
+            assert!(same);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn key_ids_name_their_scope() {
