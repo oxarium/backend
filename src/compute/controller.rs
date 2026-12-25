@@ -1138,7 +1138,8 @@ async fn switch(
 /// Whether a managed variable (a rotated password) changed after the release took its
 /// variables. A rotation restarts nothing while a deployment is in progress, so a release that
 /// read its variables before would come up with a password that no longer works; it restarts once
-/// it is ready, as after a rotation.
+/// it is ready, as after a rotation. A variable that is new since then is no reason: like any
+/// other it waits for the next deployment.
 ///
 /// Read as committed now, not from the pass's start: a rotation that commits later still finds
 /// this deployment in progress, but its restart waits for the environment's lock, which this
@@ -1164,7 +1165,7 @@ async fn managed_changed(
     let plain = state.keyring.open(&key_id, &blob, crate::crypto::Aad::DeploymentEnv { deployment_id: d.id })?;
     let taken: std::collections::BTreeMap<String, String> =
         serde_json::from_slice(&plain).map_err(crate::error::AppError::internal)?;
-    Ok(current.iter().any(|(key, value)| taken.get(key) != Some(value)))
+    Ok(current.iter().any(|(key, value)| taken.get(key).is_some_and(|taken| taken != value)))
 }
 
 /// The deployment fails: its instances go, what served before keeps serving.

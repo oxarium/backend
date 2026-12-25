@@ -101,14 +101,14 @@ fn has(p: &Plan, value: &str, type_oid: u32) -> bool {
 #[test]
 fn columns_filters_order_and_the_row_limit() {
     let p = plan("select=id,full:name&name=eq.Ann&order=id.desc.nullslast&limit=5000");
-    assert!(p.sql.starts_with("SELECT c.total, q.n, q.j FROM (SELECT NULL::pg_catalog.int8 AS total) c"), "{}", p.sql);
+    assert!(p.sql.starts_with("SELECT NULL::pg_catalog.int8 AS total, CASE WHEN "), "{}", p.sql);
     assert!(
-        p.sql.contains("SELECT t1.\"id\" AS c1, t1.\"name\" AS c2 FROM \"public\".\"users\" t1 WHERE t1.\"name\" = $3"),
+        p.sql.contains("(SELECT t1.\"id\", t1.\"name\" FROM \"public\".\"users\" t1 WHERE t1.\"name\" = $3"),
         "{}",
         p.sql
     );
     assert!(p.sql.contains(" ORDER BY t1.\"id\" DESC NULLS LAST LIMIT 1000)"), "{}", p.sql);
-    assert!(p.sql.contains("pg_catalog.json_build_object($1, a2.c1, $2, a2.c2) END AS j"), "{}", p.sql);
+    assert!(p.sql.contains("pg_catalog.json_build_object($1, a2.\"id\", $2, a2.\"name\") END AS j"), "{}", p.sql);
     assert_eq!(
         p.params,
         vec![
@@ -123,9 +123,42 @@ fn columns_filters_order_and_the_row_limit() {
         "{}",
         p.sql
     );
+    // An empty page has a total too.
+    assert!(
+        p.sql.starts_with("SELECT c.total, q.j FROM (SELECT (SELECT ") && p.sql.ends_with(") q ON true"),
+        "{}",
+        p.sql
+    );
     // The offset is a parameter: the pages of a pager share one statement.
-    assert!(p.sql.contains(" LIMIT 1000 OFFSET $2)"), "{}", p.sql);
+    assert!(p.sql.contains(" LIMIT 1000 OFFSET $1)"), "{}", p.sql);
     assert!(has(&p, "20", 20));
+}
+
+#[test]
+fn columns_under_their_own_names_are_the_row_itself() {
+    let p = plan("select=id,name");
+    assert_eq!(
+        p.sql,
+        "SELECT NULL::pg_catalog.int8 AS total, CASE WHEN (COALESCE(pg_catalog.octet_length(a2.\"name\")::pg_catalog.int8, 0)) \
+         > 8388608 THEN auth.data_api_embed_too_large() ELSE pg_catalog.row_to_json(a2) END AS j \
+         FROM (SELECT t1.\"id\", t1.\"name\" FROM \"public\".\"users\" t1 WHERE true LIMIT 1000) a2"
+    );
+    assert!(p.params.is_empty(), "no key to send: {:?}", p.params);
+    // The page holds the answer's columns and no other, whatever the filters and the order read.
+    let p = plan("select=name&id=eq.1&order=email");
+    assert!(p.sql.contains("row_to_json(a2)") && p.sql.contains("(SELECT t1.\"name\" FROM"), "{}", p.sql);
+    // An alias, a cast, a JSON path, a column asked for twice, an embed: pairs, the keys as parameters.
+    for q in
+        ["select=id,full:name", "select=id::text,name", "select=id,data->a", "select=id,id", "select=id,posts(count)"]
+    {
+        let p = plan(q);
+        assert!(p.sql.contains("pg_catalog.json_build_object($") && !p.sql.contains("row_to_json"), "{q}: {}", p.sql);
+        assert!(has(&p, "id", 25), "{q}: {:?}", p.params);
+    }
+    // Each level for itself, also in the answer of a write.
+    let p = plan("select=id,posts(id,title)");
+    assert!(p.sql.contains("json_build_object($1, a2.\"id\", $2, COALESCE("), "{}", p.sql);
+    assert!(p.sql.contains("row_to_json(a5)"), "{}", p.sql);
 }
 
 #[test]
@@ -155,9 +188,9 @@ fn embeds_of_every_kind() {
     );
     assert!(p.sql.contains("pg_catalog.sum(pg_catalog.pg_column_size(y.j)) OVER (ROWS UNBOUNDED PRECEDING)"));
     assert!(p.sql.contains("FROM \"public\".\"users\" t"), "{}", p.sql);
-    assert!(p.sql.contains(" = a2.c2 LIMIT 1)"), "the author by posts.user_id, one row: {}", p.sql);
+    assert!(p.sql.contains(" = a2.\"user_id\" LIMIT 1)"), "the author by posts.user_id, one row: {}", p.sql);
     assert!(p.sql.contains("EXISTS (SELECT 1 FROM \"public\".\"post_tags\" j"), "{}", p.sql);
-    assert!(p.sql.contains("pg_catalog.coalesce(e"), "{}", p.sql);
+    assert!(p.sql.contains("COALESCE(e"), "{}", p.sql);
     // One-to-one through a unique key is an object.
     let p = plan("select=id,profiles(bio)");
     assert!(!p.sql.contains("json_agg"), "{}", p.sql);
@@ -181,7 +214,11 @@ fn count_counts_every_row_that_matches() {
     assert!(!lateral.contains("LIMIT"), "all rows count, not the first 1 000: {lateral}");
     assert!(has(&p, "count", 25));
     let p = plan("select=count");
-    assert!(p.sql.starts_with("SELECT NULL::pg_catalog.int8 AS total, 1::pg_catalog.int8 AS n"), "{}", p.sql);
+    assert!(
+        p.sql.starts_with("SELECT NULL::pg_catalog.int8 AS total, (SELECT pg_catalog.json_build_object($1, "),
+        "{}",
+        p.sql
+    );
     assert_eq!(refused_on("users", "select=id,count").code, "42803");
     assert_eq!(refused_on("users", "select=id,posts(id,count)").code, "42803");
 }
@@ -218,20 +255,25 @@ fn values_are_typed_parameters() {
     assert!(p.sql.contains("pg_catalog.to_tsvector(t1.\"body\") @@ pg_catalog.to_tsquery($"), "{}", p.sql);
     assert!(p.sql.contains("t1.\"id\" IS DISTINCT FROM $"), "{}", p.sql);
     assert!(has(&p, "3", 23));
-    // The key of `id` is $1; the filters' parameters follow.
     let p = plan("select=id&data->a->>b=eq.x&data->0=eq.1&not.or=(id.gt.1,name.is.null)");
-    assert!(p.sql.contains("((t1.\"data\"->$2)->>$3) = $4"), "{}", p.sql);
+    assert!(p.sql.contains("((t1.\"data\"->$1)->>$2) = $3"), "{}", p.sql);
     assert!(has(&p, "a", 25) && has(&p, "b", 25) && has(&p, "x", 25));
     assert!(has(&p, "0", 23) && has(&p, "1", 3802));
     assert!(p.sql.contains("NOT (t1.\"id\" > $"), "{}", p.sql);
+    // A negative index counts from the end of an array, as in Postgres.
+    let p = plan("select=id,data->list->>-1&order=id&limit=3");
+    assert!(has(&p, "-1", 23) && p.sql.contains("->$2)->>$3)"), "{} {:?}", p.sql, p.params);
 }
 
 #[test]
 fn wide_rows_join_their_objects_past_fifty_pairs() {
-    let p = plan_on("wide", "select=*");
+    let p = plan_on("wide", "select=*,again:c0");
     assert_eq!(p.sql.matches("pg_catalog.json_build_object(").count(), 2, "{}", p.sql);
     assert!(p.sql.contains("pg_catalog.left(("), "{}", p.sql);
-    assert_eq!(p.params.len(), 60);
+    assert_eq!(p.params.len(), 61);
+    // Every column as it is: the row, however wide.
+    let p = plan_on("wide", "select=*");
+    assert!(p.sql.contains("pg_catalog.row_to_json(a2)") && p.params.is_empty(), "{}", p.sql);
 }
 
 #[test]
@@ -316,8 +358,8 @@ fn stored_sizes_are_checked_before_a_row_is_built() {
     let p = plan("select=name,data,posts(title)");
     assert!(
         p.sql.contains(
-            "CASE WHEN (pg_catalog.coalesce(pg_catalog.octet_length(a2.c1)::pg_catalog.int8, 0) + \
-             pg_catalog.coalesce(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)) > 8388608 \
+            "CASE WHEN (COALESCE(pg_catalog.octet_length(a2.\"name\")::pg_catalog.int8, 0) + \
+             COALESCE(pg_catalog.pg_column_size(a2.\"data\")::pg_catalog.int8, 0)) > 8388608 \
              THEN auth.data_api_embed_too_large() ELSE pg_catalog.json_build_object("
         ),
         "{}",
@@ -366,7 +408,7 @@ fn paths_name_an_embed_by_its_table_or_its_alias() {
 #[test]
 fn json_paths_on_any_column_and_search_on_text() {
     let p = plan_on("posts", "select=first:tags->>0&tags->>0=eq.a&title=fts(english).cat");
-    assert!(p.sql.contains("(pg_catalog.to_jsonb(a2.c1)->>$"), "{}", p.sql);
+    assert!(p.sql.contains("(pg_catalog.to_jsonb(a2.\"tags\")->>$"), "{}", p.sql);
     assert!(p.sql.contains("(pg_catalog.to_jsonb(t1.\"tags\")->>$"), "{}", p.sql);
     assert!(p.sql.contains("pg_catalog.to_tsvector($"), "{}", p.sql);
     assert_eq!(p.params.iter().filter(|x| x.value == "english" && x.type_oid == 3734).count(), 1);
@@ -399,16 +441,194 @@ fn a_repeated_filter_reuses_its_parameter() {
 fn every_value_of_variable_length_is_sized() {
     // An array is as large as text; only octet_length is cheaper, and only text and bytea have it.
     let p = plan_on("posts", "select=id,tags,title");
-    assert!(p.sql.contains("pg_catalog.coalesce(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)"), "{}", p.sql);
-    assert!(p.sql.contains("pg_catalog.coalesce(pg_catalog.octet_length(a2.c3)::pg_catalog.int8, 0)"), "{}", p.sql);
-    assert!(!p.sql.contains("(a2.c1)"), "an integer has no size to check: {}", p.sql);
+    assert!(p.sql.contains("COALESCE(pg_catalog.pg_column_size(a2.\"tags\")::pg_catalog.int8, 0)"), "{}", p.sql);
+    assert!(p.sql.contains("COALESCE(pg_catalog.octet_length(a2.\"title\")::pg_catalog.int8, 0)"), "{}", p.sql);
+    assert!(!p.sql.contains("(a2.\"id\")"), "an integer has no size to check: {}", p.sql);
 }
 
 #[test]
 fn an_embed_of_empty_embeds_is_not_in_the_answer() {
     let p = plan("select=id,posts(comments())&posts.comments=not.is.null&posts=not.is.null");
     assert!(!has(&p, "posts", 25) && !has(&p, "comments", 25), "{:?}", p.params);
-    // Only the statement's own lateral, none for the embed.
-    assert_eq!(p.sql.matches("LEFT JOIN LATERAL").count(), 1, "{}", p.sql);
+    assert_eq!(p.sql.matches("LEFT JOIN LATERAL").count(), 0, "no join for the embed: {}", p.sql);
     assert!(p.sql.contains("EXISTS (SELECT 1 FROM \"public\".\"comments\""), "{}", p.sql);
+}
+
+fn write_plan(
+    relation: &str,
+    q: &str,
+    role: Role,
+    kind: WriteKind<'_>,
+    representation: bool,
+) -> Result<Plan, PlanError> {
+    let query = parse_query(q, &Limits::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
+    let write = Write { schema: "public", relation, query: &query, role, kind, representation, missing_default: false };
+    plan_write(&fixture(), &write, &PlanLimits::default())
+}
+
+#[test]
+fn a_body_is_one_object_or_objects_with_the_same_keys() {
+    let one = read_body(br#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
+    assert_eq!((one.keys.clone(), one.array), (vec!["email".to_owned(), "name".to_owned()], false), "sorted");
+    let many = read_body(br#"[{"name":"Ann","id":1},{"id":2,"name":"Bo"}]"#, None, true).unwrap();
+    assert_eq!((many.keys.len(), many.array), (2, true));
+    let e = read_body(br#"[{"name":"Ann"},{"id":2}]"#, None, true).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("PGRST102", "All object keys must match"));
+    let named = read_body(br#"[{"name":"Ann"},{"id":2}]"#, Some(&["name".to_owned()]), true).unwrap();
+    assert_eq!(named.keys, ["name"], "columns names what is read");
+    for bad in [&b""[..], b"nope", b"1", b"[1]", b"\"x\""] {
+        assert_eq!(read_body(bad, None, true).unwrap_err().code, "PGRST102");
+    }
+    assert_eq!(read_body(b"[]", None, false).unwrap_err().code, "PGRST102", "an update takes one object");
+    assert!(read_body(b"[]", None, true).unwrap().keys.is_empty());
+}
+
+#[test]
+fn an_insert_reads_the_body_into_the_row_type() {
+    let body = read_body(br#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
+    let p = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &body, conflict: None }, false).unwrap();
+    assert!(
+        p.sql.starts_with(
+            "WITH w AS (INSERT INTO \"public\".\"users\" AS t1 (\"email\", \"name\") SELECT x2.\"email\", x2.\"name\" \
+             FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2)"
+        ),
+        "{}",
+        p.sql
+    );
+    assert!(!p.sql.contains("RETURNING"), "without the rows nothing is returned: {}", p.sql);
+    assert_eq!(p.params, [Param { value: body.json.clone(), type_oid: oid::JSON }]);
+    assert!(!p.sql.contains("Ann"), "no byte of the body in the SQL");
+
+    // The rows back: RETURNING what the answer reads, and the embed reads its own table.
+    let p = write_plan(
+        "posts",
+        "select=id,title,users(name)",
+        Role::Authenticated,
+        WriteKind::Insert { body: &read_body(br#"[{"title":"a","user_id":1}]"#, None, true).unwrap(), conflict: None },
+        true,
+    )
+    .unwrap();
+    assert!(p.sql.contains("json_populate_recordset(NULL::\"public\".\"posts\", $1)"), "{}", p.sql);
+    assert!(
+        p.sql.contains("RETURNING t1.\"id\", t1.\"user_id\", t1.\"title\", t1.\"body\", t1.\"tags\")"),
+        "{}",
+        p.sql
+    );
+    assert!(p.sql.contains("FROM \"public\".\"users\""), "{}", p.sql);
+
+    // A key that is not a column the caller may read.
+    let body = read_body(br#"{"nope":1}"#, None, true).unwrap();
+    let e = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &body, conflict: None }, false).unwrap_err();
+    assert_eq!((e.status, e.code), (400, "PGRST204"));
+    assert_eq!(e.message, "Could not find the 'nope' column of 'users' in the schema cache");
+}
+
+#[test]
+fn an_upsert_merges_on_the_primary_key_or_on_conflict() {
+    let body = read_body(br#"{"id":1,"name":"Ann"}"#, None, true).unwrap();
+    let merge =
+        |q: &str, c| write_plan("users", q, Role::Service, WriteKind::Insert { body: &body, conflict: Some(c) }, false);
+    let p = merge("", Conflict::Merge).unwrap();
+    assert!(
+        p.sql.contains(
+            " ON CONFLICT (\"id\") DO UPDATE SET \"id\" = EXCLUDED.\"id\", \"name\" = EXCLUDED.\"name\" \
+             RETURNING (t1.xmax::pg_catalog.text OPERATOR(pg_catalog.=) '0') AS inserted)"
+        ),
+        "{}",
+        p.sql
+    );
+    let p = merge("on_conflict=email", Conflict::Ignore).unwrap();
+    assert!(p.sql.contains(" ON CONFLICT (\"email\") DO NOTHING)"), "{}", p.sql);
+    assert_eq!(merge("on_conflict=nope", Conflict::Merge).unwrap_err().code, "PGRST204");
+    let e = write_plan(
+        "wide",
+        "",
+        Role::Service,
+        WriteKind::Insert { body: &read_body(b"{}", None, true).unwrap(), conflict: Some(Conflict::Merge) },
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "PGRST100", "no unique key to merge on");
+}
+
+#[test]
+fn updates_and_deletes_need_a_filter_from_visitors() {
+    let body = read_body(br#"{"name":"Bo"}"#, None, false).unwrap();
+    let update = |q: &str, role| write_plan("users", q, role, WriteKind::Update { body: &body }, false);
+    let p = update("id=eq.1", Role::Anon).unwrap();
+    assert!(
+        p.sql.starts_with(
+            "WITH w AS (UPDATE \"public\".\"users\" AS t1 SET \"name\" = x2.\"name\" \
+             FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2 WHERE t1.\"id\" = $2)"
+        ),
+        "{}",
+        p.sql
+    );
+    assert_eq!(update("", Role::Anon).unwrap_err().code, "21000");
+    assert_eq!(update("", Role::Authenticated).unwrap_err().message, "UPDATE requires a WHERE clause");
+    assert!(update("", Role::Service).is_ok(), "the server may update every row");
+    assert_eq!(
+        update("id=eq.1&limit=1", Role::Service).unwrap_err().code,
+        "PGRST100",
+        "a limit is refused, not ignored"
+    );
+
+    let delete = |q: &str, role| write_plan("users", q, role, WriteKind::Delete, true);
+    let p = delete("id=eq.1&select=id", Role::Authenticated).unwrap();
+    assert!(
+        p.sql
+            .starts_with("WITH w AS (DELETE FROM \"public\".\"users\" AS t1 WHERE t1.\"id\" = $1 RETURNING t1.\"id\", t1.\"name\", t1.\"email\", t1.\"data\", t1.\"manager_id\")"),
+        "{}",
+        p.sql
+    );
+    assert_eq!(delete("", Role::Anon).unwrap_err().message, "DELETE requires a WHERE clause");
+    let nothing = write_plan(
+        "users",
+        "id=eq.1",
+        Role::Anon,
+        WriteKind::Update { body: &read_body(b"{}", None, false).unwrap() },
+        false,
+    )
+    .unwrap();
+    assert!(nothing.sql.contains("WHERE false"), "{}", nothing.sql);
+}
+
+#[test]
+fn missing_default_writes_each_group_of_objects_with_its_own_keys() {
+    let body = read_body(
+        br#"[{"id":1,"name":"Ann"},{"id":2},{"id":3,"name":"Cy"}]"#,
+        Some(&["id".into(), "name".into()]),
+        true,
+    )
+    .unwrap();
+    let query = parse_query("columns=id,name", &Limits::default()).unwrap();
+    let write = |missing_default| Write {
+        schema: "public",
+        relation: "users",
+        query: &query,
+        role: Role::Service,
+        kind: WriteKind::Insert { body: &body, conflict: None },
+        representation: true,
+        missing_default,
+    };
+    let p = plan_write(&fixture(), &write(true), &PlanLimits::default()).unwrap();
+    assert!(
+        p.sql.starts_with("WITH w0 AS (INSERT INTO \"public\".\"users\" AS t1 (\"id\", \"name\") SELECT"),
+        "{}",
+        p.sql
+    );
+    assert!(
+        p.sql.contains("w1 AS (INSERT INTO \"public\".\"users\" AS t1 (\"id\") SELECT x3.\"id\" FROM"),
+        "{}",
+        p.sql
+    );
+    assert!(p.sql.contains("w AS (SELECT * FROM w0 UNION ALL SELECT * FROM w1)"), "{}", p.sql);
+    let values: Vec<&str> = p.params.iter().map(|p| p.value.as_str()).collect();
+    // The two bodies; the answer's objects are the rows themselves.
+    assert_eq!(values, [r#"[{"id":1,"name":"Ann"},{"id":3,"name":"Cy"}]"#, r#"[{"id":2}]"#]);
+    // Without it, one statement, the missing name null.
+    let p = plan_write(&fixture(), &write(false), &PlanLimits::default()).unwrap();
+    assert!(p.sql.starts_with("WITH w AS (INSERT"), "{}", p.sql);
+    assert_eq!(p.params[0].value, body.json);
+    assert!(p.params[1..].iter().all(|p| !p.value.starts_with('[')));
 }

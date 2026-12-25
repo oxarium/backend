@@ -7,213 +7,23 @@
 mod common;
 #[path = "common/google.rs"]
 mod google_stub;
+#[path = "common/two_projects.rs"]
+mod two_projects;
 
 use std::net::SocketAddr;
 
 use axum::body::Body;
-use common::stack::{HOST, Stack, api_host};
+use common::stack::{HOST, api_host};
 use data_encoding::BASE64URL_NOPAD;
 use http::{HeaderMap, Method, Request, StatusCode};
 use oxarium_backend::enduser::keys::{KeyKind, Signer};
+use oxarium_backend::enduser::limits::IN_FLIGHT_OWNER;
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
+use two_projects::{Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, issuer, site, site_with};
 use uuid::Uuid;
-
-const PASSWORD: &str = "a long and unusual pass";
-const EMAIL: &str = "ana@example.test";
-const CALLBACK: &str = "https://app.example.test/auth/callback";
-/// Registered by hand: `http` on loopback works at every environment.
-const LOCAL: &str = "http://localhost:3000/auth/callback";
-
-struct Site {
-    stack: Stack,
-    /// Publishable keys (refs) of the projects A and B.
-    a: String,
-    b: String,
-    a_id: Uuid,
-    b_id: Uuid,
-    /// The secret keys of A's production and of A's preview `pr-7`.
-    a_secret: String,
-    preview_secret: String,
-    /// B's production secret key.
-    b_secret: String,
-}
-
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Value,
-    text: String,
-}
-
-/// A workspace with password and email codes on, projects A and B, a preview `pr-7` of A, and a
-/// person with a password and an account in both.
-async fn site() -> Site {
-    site_with(|_| {}).await
-}
-
-/// [`site`] with more of the server's settings.
-async fn site_with(more: impl FnOnce(&mut std::collections::HashMap<String, String>)) -> Site {
-    let stack = Stack::start_with(|vars| {
-        vars.insert("MAIL_CAPTURE".into(), "on".into());
-        more(vars);
-    })
-    .await;
-    let (app, owner, ws) = (&stack.app, &stack.owner, stack.owner.workspace_id);
-    let r = app
-        .put(
-            &format!("/v1/workspaces/{ws}/auth"),
-            &owner.auth,
-            json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true } }),
-        )
-        .await;
-    r.assert(StatusCode::OK, "");
-    let mut keys = Vec::new();
-    for name in ["Shop", "Blog"] {
-        let (project, production) = app.create_project(&owner.auth, ws, name).await;
-        let r = app
-            .patch(&format!("/v1/projects/{project}/auth"), &owner.auth, json!({ "redirect_uris": [CALLBACK, LOCAL] }))
-            .await;
-        r.assert(StatusCode::OK, "");
-        let key = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
-        let r = app.post_empty(&format!("/v1/environments/{production}/auth/secret-key/rotate"), &owner.auth).await;
-        r.assert(StatusCode::OK, "");
-        keys.push((project, key, r.body["secret_key"].as_str().unwrap().to_owned()));
-    }
-    let r = app.post(&format!("/v1/projects/{}/environments", keys[0].0), &owner.auth, json!({ "name": "pr-7" })).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    let preview = r.id_at("/id");
-    let r = app.post_empty(&format!("/v1/environments/{preview}/auth/secret-key/rotate"), &owner.auth).await;
-    r.assert(StatusCode::OK, "");
-    let preview_secret = r.body["secret_key"].as_str().unwrap().to_owned();
-
-    let person = stack.user(EMAIL).await;
-    stack.join(keys[0].0, &[person]).await;
-    stack.join(keys[1].0, &[person]).await;
-    let hash = stack.app.state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
-    let mut admin = stack.admin().await;
-    sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2)")
-        .bind(person)
-        .bind(hash)
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    let (b, a) = (keys.pop().unwrap(), keys.pop().unwrap());
-    Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret, b_secret: b.2 }
-}
-
-impl Site {
-    /// One request to the auth runtime as `host`, from a fixed address unless `peer` says another.
-    async fn call(
-        &self,
-        host: &str,
-        method: Method,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: Option<Value>,
-    ) -> Answer {
-        self.call_from("203.0.113.7:40000", host, method, path, headers, body.map(|b| b.to_string())).await
-    }
-
-    async fn call_from(
-        &self,
-        peer: &str,
-        host: &str,
-        method: Method,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: Option<String>,
-    ) -> Answer {
-        let mut req = Request::builder().method(method).uri(path).header("host", host);
-        // As supabase-js, unless the test names a version (or `none`): errors as `{code, message}`.
-        let version = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("x-supabase-api-version"));
-        if version.is_none() {
-            req = req.header("x-supabase-api-version", "2024-01-01");
-        }
-        for (name, value) in headers.iter().filter(|(_, value)| *value != "none") {
-            req = req.header(*name, *value);
-        }
-        let body = match body {
-            Some(text) => {
-                if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
-                    req = req.header("content-type", "application/json");
-                }
-                Body::from(text)
-            }
-            None => Body::empty(),
-        };
-        let mut req = req.body(body).unwrap();
-        req.extensions_mut().insert(PeerAddr(peer.parse::<SocketAddr>().unwrap()));
-        let response =
-            oxarium_backend::enduser::runtime::router(self.stack.app.state.clone()).oneshot(req).await.unwrap();
-        let status = response.status();
-        let mut headers = response.headers().clone();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let status = common::follow_app_refresh(status, &mut headers, &text);
-        Answer { status, headers, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), text }
-    }
-
-    /// A password sign-in at `host` + `prefix` with the publishable key `key`.
-    async fn sign_in(&self, key: &str, prefix: &str) -> Answer {
-        let path = format!("{prefix}/auth/v1/token?grant_type=password");
-        self.call(
-            &api_host(key),
-            Method::POST,
-            &path,
-            &[("apikey", key)],
-            Some(json!({ "email": EMAIL, "password": PASSWORD })),
-        )
-        .await
-    }
-
-    async fn get_user(&self, key: &str, prefix: &str, access: &str) -> Answer {
-        let bearer = format!("Bearer {access}");
-        let path = format!("{prefix}/auth/v1/user");
-        self.call(&api_host(key), Method::GET, &path, &[("apikey", key), ("authorization", bearer.as_str())], None)
-            .await
-    }
-
-    async fn refresh(&self, key: &str, prefix: &str, token: &str) -> Answer {
-        let path = format!("{prefix}/auth/v1/token?grant_type=refresh_token");
-        self.call(&api_host(key), Method::POST, &path, &[("apikey", key)], Some(json!({ "refresh_token": token })))
-            .await
-    }
-
-    /// The code and the link of the newest mail to `to` that has them: a notice after it (a changed password)
-    /// is passed over.
-    fn mail(&self, to: &str) -> (String, String) {
-        let mail = self
-            .stack
-            .app
-            .state
-            .mailer
-            .captured()
-            .into_iter()
-            .rev()
-            .find(|m| m.to == to && code_of(&m.text).is_some())
-            .expect("a mail with a code");
-        let code = code_of(&mail.text).expect("a code").to_owned();
-        let link = mail.text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
-        (code, link.expect("a link").to_owned())
-    }
-}
-
-/// The six-digit code of a mail's text, if it has one.
-fn code_of(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn claims_of(token: &str) -> Value {
-    serde_json::from_slice(&BASE64URL_NOPAD.decode(token.split('.').nth(1).unwrap().as_bytes()).unwrap()).unwrap()
-}
-
-/// The issuer of a project's API host in the test stack.
-fn issuer(key: &str, prefix: &str) -> String {
-    format!("https://{}{prefix}/auth/v1", api_host(key))
-}
 
 /// Test 1: one person with an account in A and in B. A's token at B's host is `403 bad_jwt`, also
 /// with `iss`, `kid` and `sub` rewritten to B's and signed with A's key.
@@ -270,12 +80,30 @@ async fn a_token_of_one_project_is_nothing_at_another() {
 async fn no_cookie_and_no_page_on_the_api_host() {
     let site = site().await;
     let host = api_host(&site.a);
-    for path in ["/signin", "/account", "/authorize?client_id=x", "/token", "/.well-known/jwks.json", "/v1/me", "/"] {
+    for path in [
+        "/signin",
+        "/account",
+        "/logout",
+        "/authorize?client_id=x",
+        "/oauth/authorize?client_id=x",
+        "/token",
+        "/userinfo",
+        "/.well-known/jwks.json",
+        "/.well-known/openid-configuration",
+        "/webhooks/0198c0de-0000-7000-8000-000000000000",
+        "/",
+    ] {
         let r = site.call(&host, Method::GET, path, &[("cookie", "oxa_pre=x; oxa_sso=y")], None).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
         assert!(r.headers.get("set-cookie").is_none(), "{path}");
     }
-    for path in ["/auth/v1/user", "/auth/v1/.well-known/jwks.json", "/preview/pr-7/auth/v1/user"] {
+    for path in [
+        "/auth/v1/user",
+        "/auth/v1/.well-known/jwks.json",
+        "/auth/v1/.well-known/openid-configuration",
+        "/.well-known/oxarium-webhook-keys",
+        "/preview/pr-7/auth/v1/user",
+    ] {
         let r = site.call(HOST, Method::GET, path, &[("apikey", site.a.as_str())], None).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "sign-in host {path}: {}", r.text);
     }
@@ -357,6 +185,122 @@ async fn a_page_of_any_origin_may_make_every_call() {
     let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "data": {} }))).await;
     assert!(r.status.is_client_error(), "nobody is signed in: {} {}", r.status, r.text);
     assert_eq!(names(&r, "access-control-allow-origin"), ["*"]);
+    site.stack.teardown().await;
+}
+
+/// A page can read whatever its project's address answers, a refusal or a failure of any layer too, also of the server
+/// API: without the header its browser hands over nothing. GoTrue's admin calls are for an app's server; a page is told
+/// nothing of them, whatever they answer.
+#[tokio::test]
+async fn a_page_can_read_every_answer_but_those_of_admin_calls() {
+    let site = site_with(|vars| {
+        vars.insert("AUTH_REQUESTS_PER_SECOND".into(), "200".into());
+    })
+    .await;
+    let (state, host) = (&site.stack.app.state, api_host(&site.a));
+    let signed = site.sign_in(&site.a, "").await;
+    let user = format!("Bearer {}", signed.body["access_token"].as_str().unwrap());
+    let secret = format!("Bearer {}", site.a_secret);
+    let ask = async |host: &str, method: Method, path: &str, authorization: &str, body: Option<Value>| {
+        let page = [("origin", "https://shop.example"), ("apikey", site.a.as_str()), ("authorization", authorization)];
+        let r = site.call(host, method, path, &page, body).await;
+        let open = r.headers.get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_owned());
+        (r.status.as_u16(), open)
+    };
+    let everybody = || Some("*".to_owned());
+    let nobodys = api_host("zzzzzzzzzz");
+    let too_long = json!({ "email": "a".repeat(200_000) });
+    for (what, host, method, path, authorization, body, status) in [
+        ("the server API", &host, Method::GET, "/v1/me", &user, None, 200),
+        ("a secret key at the server API", &host, Method::GET, "/v1/me", &secret, None, 401),
+        ("a secret key at the sign-in", &host, Method::GET, "/auth/v1/user", &secret, None, 401),
+        ("no such project", &nobodys, Method::GET, "/auth/v1/settings", &user, None, 404),
+        ("no such preview", &host, Method::GET, "/preview/nope/auth/v1/settings", &user, None, 404),
+        ("no such call", &host, Method::GET, "/auth/v1/nothing", &user, None, 404),
+        ("no such call of the server API", &host, Method::GET, "/v1/nothing", &user, None, 404),
+        ("a page of the sign-in host", &host, Method::GET, "/signin", &user, None, 404),
+        ("no such method", &host, Method::DELETE, "/auth/v1/token", &user, None, 405),
+        ("too long a body", &host, Method::POST, "/auth/v1/token?grant_type=password", &user, Some(too_long), 413),
+        ("may it call the server API", &host, Method::OPTIONS, "/v1/me/attributes", &user, None, 204),
+        ("may it call nobody", &nobodys, Method::OPTIONS, "/auth/v1/user", &user, None, 204),
+    ] {
+        assert_eq!(ask(host, method, path, authorization, body).await, (status, everybody()), "{what}");
+    }
+    let r = site.call(&host, Method::OPTIONS, "/v1/me/attributes", &[("origin", "https://shop.example")], None).await;
+    assert!(r.headers["access-control-allow-methods"].to_str().unwrap().contains("PATCH"), "{:?}", r.headers);
+
+    let admin = ["/auth/v1/admin/users", "/auth/v1/invite", "/auth/v1/admin", "/preview/pr-7/auth/v1/admin/users"];
+    for path in admin {
+        for method in [Method::OPTIONS, Method::GET, Method::POST] {
+            let (status, open) = ask(&host, method.clone(), path, &secret, None).await;
+            assert!((400..500).contains(&status) && open.is_none(), "{method} {path}: {status} {open:?}");
+        }
+    }
+    let r = site.call(&host, Method::GET, admin[0], &[("authorization", &secret)], None).await;
+    assert_eq!((r.status, r.headers.get("access-control-allow-origin")), (StatusCode::OK, None), "{}", r.text);
+    assert_eq!(ask(HOST, Method::GET, "/auth/v1/settings", &user, None).await, (404, None), "the sign-in host");
+
+    // Every place in flight is taken.
+    let held = (0..IN_FLIGHT_OWNER).map(|_| state.enduser.limits.fly(site.a_id).unwrap()).collect::<Vec<_>>();
+    assert_eq!(ask(&host, Method::GET, "/auth/v1/settings", &user, None).await, (503, everybody()));
+    assert_eq!(ask(&host, Method::GET, admin[0], "", None).await, (503, None));
+    drop(held);
+    // The project's calls of this second are spent. A new one comes every 10 ms.
+    let limiter = state.enduser.limits.api_host.as_ref().unwrap();
+    let mut answers = Vec::new();
+    while !answers.iter().any(|(status, _)| *status == 429) && answers.len() < 50 {
+        while limiter.check(&site.a_id).is_ok() {}
+        answers.push(ask(&host, Method::GET, "/auth/v1/settings", &user, None).await);
+    }
+    assert_eq!(answers.last(), Some(&(429, everybody())));
+    // The platform's database is away: nobody knows whose address it is.
+    state.db.close().await;
+    assert_eq!(ask(&api_host("yyyyyyyyyy"), Method::GET, "/auth/v1/user", &user, None).await, (500, everybody()));
+    site.stack.teardown().await;
+}
+
+/// `/rest/v1` comes here while nothing serves it: the project's Data API is off. The answer is one of the
+/// Data API's own, for the page's client library (docs/data-api.md section 1), and it says nothing about
+/// the project: one that is not there gets the same, and so does any key.
+#[tokio::test]
+async fn a_page_can_read_that_the_data_api_is_off() {
+    let site = site().await;
+    let (host, nobodys) = (api_host(&site.a), api_host("zzzzzzzzzz"));
+    let bearer = format!("Bearer {}", site.a_secret);
+    let ask = async |host: &str, method: Method, path: &str, key: (&str, &str)| {
+        let r = site.call(host, method, path, &[("origin", "https://shop.example"), key], None).await;
+        assert_eq!(r.headers["access-control-allow-origin"], "*", "{host}{path}: {} {}", r.status, r.text);
+        assert!(r.headers.get("access-control-allow-credentials").is_none(), "no cookies");
+        r
+    };
+    let mut answers = std::collections::BTreeSet::new();
+    for (host, path) in [
+        (host.as_str(), "/rest/v1/todos?select=*"),
+        (host.as_str(), "/rest/v1"),
+        (host.as_str(), "/preview/pr-7/rest/v1/rpc/add"),
+        (host.as_str(), "/preview/nope/rest/v1/todos"),
+        (nobodys.as_str(), "/rest/v1/todos"),
+    ] {
+        for key in [("apikey", site.a.as_str()), ("apikey", site.a_secret.as_str()), ("authorization", bearer.as_str())]
+        {
+            for method in [Method::GET, Method::POST, Method::PATCH, Method::DELETE] {
+                let r = ask(host, method.clone(), path, key).await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} {host}{path}: {}", r.text);
+                assert_eq!(r.body["code"], "PGRST125", "{method} {host}{path}: {}", r.text);
+                assert_eq!(r.headers["content-type"], "application/json", "{method} {host}{path}");
+                answers.insert(r.text);
+            }
+        }
+        let r = ask(host, Method::OPTIONS, path, ("access-control-request-method", "PATCH")).await;
+        assert_eq!((r.status, r.text.as_str()), (StatusCode::NO_CONTENT, ""), "{host}{path}");
+        assert!(r.headers["access-control-allow-methods"].to_str().unwrap().contains("PATCH"), "{:?}", r.headers);
+    }
+    assert_eq!(answers.len(), 1, "the same everywhere: {answers:?}");
+    for path in ["/rest", "/rest/v10/todos", "/x/rest/v1/todos", "/preview/pr-7/x/rest/v1/todos"] {
+        let r = ask(&host, Method::GET, path, ("apikey", site.a.as_str())).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
+        assert_ne!(r.body["code"], "PGRST125", "{path} is no path of the Data API");
+    }
     site.stack.teardown().await;
 }
 
@@ -4645,13 +4589,17 @@ async fn every_way_out_tells_the_data_api_what_ended() {
             }
         };
         assert!(r.status.is_success(), "{way:?}: {}", r.text);
-        let rows: Vec<(Uuid, Option<Vec<Uuid>>, Option<Uuid>)> =
-            sqlx::query_as("SELECT project_id, session_ids, sub FROM data_revocations WHERE seq > $1 ORDER BY seq")
-                .bind(since)
-                .fetch_all(&app.owner_db)
-                .await
-                .unwrap();
+        // Project, sessions, account, and the kind of address whose tokens alone it refuses.
+        type Told = (Uuid, Option<Vec<Uuid>>, Option<Uuid>, Option<String>);
+        let rows: Vec<Told> = sqlx::query_as(
+            "SELECT project_id, session_ids, sub, env FROM data_revocations WHERE seq > $1 ORDER BY seq",
+        )
+        .bind(since)
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
         assert!(rows.iter().all(|r| r.0 == site.a_id), "{way:?}: only A has the API on: {rows:?}");
+        assert!(rows.iter().all(|r| r.3.is_none()), "{way:?}: at a preview's address too: {rows:?}");
         let mut told: Vec<Uuid> = rows.iter().flat_map(|r| r.1.clone().unwrap_or_default()).collect();
         told.sort();
         told.dedup();

@@ -1982,13 +1982,13 @@ async fn self_hosted_databases_get_more_connections_once_postgres_runs_with_them
     assert!(spec["resources"].get("memory_max_bytes").is_none(), "{spec}");
     assert_eq!(pool(&c.sync_routes().await), (Some(5), Some(4)));
 
-    // 0.4.0: the server's settings are sent, but the running Postgres still has 17.
+    // 0.4.0: the server's settings are sent (107: room for the Data API), but the running Postgres still has 17.
     report_as("0.4.0").await;
     let spec = postgres(&c.db_node.desired(0, 0).await.body)["spec"].clone();
     let settings = &spec["settings"];
     assert_eq!(
         (&settings["max_connections"], &settings["work_mem"], &settings["max_wal_size"]),
-        (&json!(75), &json!("4MB"), &json!("1GB")),
+        (&json!(107), &json!("4MB"), &json!("1GB")),
         "{spec}"
     );
     assert_eq!(settings["autovacuum_max_workers"], 3);
@@ -5764,9 +5764,102 @@ fn spec_role<'a>(spec: &'a Value, name: &str) -> &'a Value {
     spec["roles"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {spec}"))
 }
 
+/// The Data API's service goes only to an agent that knows `egress_to` (0.5.0). With an older one
+/// the switch is kept, the console says what to do, and the service starts with a newer agent.
+#[tokio::test]
+async fn the_data_service_waits_for_an_agent_that_knows_it() {
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("OXARIUM_EDITION", "self_host"),
+            ("APPS_DOMAIN", "apps.example.test"),
+            ("DATA_IMAGE", "registry.example/oxa-data:0.1.0"),
+            ("DATA_ADDR", "10.90.0.1:8444"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    c.ready_db(auth, prod).await;
+    // The simulated agents report their own version with every report: set after each.
+    let version = |node: &SimAgent, version: &'static str| {
+        let id = node.node_id.unwrap();
+        async move {
+            sqlx::query("UPDATE nodes SET agent_version = $2 WHERE id = $1")
+                .bind(id)
+                .bind(version)
+                .execute(&app.owner_db)
+                .await
+                .unwrap();
+        }
+    };
+    version(&c.edge, "0.4.0").await;
+    version(&c.db_node, "0.4.0").await;
+
+    let path = format!("/v1/projects/{project}/data-api");
+    let r = app.patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": true })).await;
+    r.assert(StatusCode::OK, "");
+    c.pg_block.lock().unwrap()["data_api"] = json!({ "state": "on", "error": null });
+    c.converge(&c.db_node).await;
+    version(&c.db_node, "0.4.0").await;
+    schedule(app).await;
+    let state = || async {
+        let r = app.get(&path, auth).await;
+        assert_eq!(r.body["enabled"], true, "{}", r.text);
+        let env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+        env.map(|e| (e["state"].clone(), e["state_reason"].clone())).unwrap()
+    };
+    let workload = || async {
+        sqlx::query_as::<_, (Option<String>, Vec<Uuid>)>(
+            "SELECT w.unschedulable_reason, array(SELECT i.node_id FROM instances i WHERE i.workload_id = w.id) \
+               FROM system_workloads w WHERE w.name = 'data'",
+        )
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(workload().await, (Some("agent_too_old".to_owned()), Vec::new()));
+    let (now, reason) = state().await;
+    assert_eq!(now, "preparing", "the database is ready, its address is not");
+    assert!(reason.as_str().unwrap().contains("sudo sh install.sh upgrade"), "{reason}");
+
+    // A node with a newer agent beside the older one: there, and only there.
+    let newer = c.node("edge", "edge-2").await;
+    version(&newer, "0.5.0").await;
+    schedule(app).await;
+    let (reason, nodes) = workload().await;
+    assert_eq!(reason, None);
+    assert!(!nodes.is_empty() && nodes.iter().all(|n| Some(*n) == newer.node_id), "{nodes:?}");
+    assert_eq!(state().await, (json!("on"), Value::Null));
+    let data = |desired: &Value| -> Vec<Value> {
+        let all = desired["instances"].as_array().unwrap();
+        all.iter().filter(|i| i["spec"]["identity"] == "data").map(|i| i["spec"].clone()).collect()
+    };
+    assert!(data(&c.edge.desired(0, 0).await.body).is_empty());
+    let sent = data(&newer.desired(0, 0).await.body);
+    assert!(sent[0]["egress_to"].as_array().unwrap().contains(&json!({ "address": "10.90.0.1", "port": 8444 })));
+
+    // Its agent goes back to one that refuses the field: the instance leaves, the sentence is back.
+    version(&newer, "0.4.0").await;
+    schedule(app).await;
+    assert_eq!(workload().await, (Some("agent_too_old".to_owned()), Vec::new()));
+    assert_eq!(state().await.0, "preparing");
+    // The older one's update is enough too.
+    version(&c.edge, "0.5.0").await;
+    schedule(app).await;
+    assert_eq!(workload().await.1.first().copied(), c.edge.node_id);
+    assert_eq!(state().await.0, "on");
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn the_data_api_switch_reaches_the_spec() {
-    let c = Cluster::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+    })
+    .await;
     let app = &c.app;
     let auth = &c.owner.auth;
     let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
@@ -5868,10 +5961,15 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(r.body["errors"][0], json!({ "field": "server_bypasses_rls", "code": "required" }), "{}", r.text);
     assert_eq!(logins().await, 0);
 
+    // A router that holds the newest routes is told of the switch (its long-poll answers), not only
+    // one that asks for all of them.
+    let seen = c.sync_routes().await["generation"].as_i64().unwrap();
+    c.sim.routes(seen, 0).await.assert(204, "");
     let r = app
         .patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": false, "schemas": ["public", "api"] }))
         .await;
     r.assert(StatusCode::OK, "");
+    c.sim.routes(seen, 0).await.assert(200, "");
     assert_eq!(r.body["enabled"], true);
     assert_eq!(r.body["enabled_by"]["type"], "account");
     assert_eq!(r.body["server_bypasses_rls"], false);
@@ -5891,10 +5989,29 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(spec_role(&spec, "readonly")["bypass_rls"], true, "the console reads every row");
     assert!(spec_role(&spec, "app").get("bypass_rls").is_none());
     let first = spec["data_api"]["authenticator_verifier"].clone();
-    // The logins are not routed before the Data API's own listener.
+    // The two roles reach the routers only once every router has the `data` listener (an older
+    // one refuses the whole entry when it meets an unknown role), and never as a login.
     let routes = c.sync_routes().await;
     let text = route(&routes, &db_ref).to_string();
     assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "{text}");
+    let report = |version: &str| json!({ "router_version": version, "databases": [] });
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.0"))).await.assert(204, "");
+    let text = route(&c.sync_routes().await, &db_ref).to_string();
+    assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "no data listener yet: {text}");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.5.0"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    let data_route = route(&routes, &db_ref);
+    for name in ["authenticator", "oxa_service"] {
+        let key = &data_route["roles"][name];
+        assert!(key["client_key"].is_string() && key["server_key"].is_string(), "{data_route}");
+        assert!(!data_route["logins"].as_array().unwrap().iter().any(|l| l["user"] == name), "{data_route}");
+    }
+    assert!(data_route["pool"]["data"].as_u64().is_some_and(|n| (4..=32).contains(&n)), "{data_route}");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.0"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    let rolled_back = route(&routes, &db_ref);
+    assert!(rolled_back["roles"].get("authenticator").is_none(), "rolled back: {rolled_back}");
+    assert!(rolled_back["pool"].get("data").is_none(), "{rolled_back}");
 
     // While the API serves here, what the roles hold decides: a grant made by hand (no event
     // trigger in this database) on a table without RLS is open, and a view whose
@@ -5919,6 +6036,113 @@ async fn the_data_api_switch_reaches_the_spec() {
     let r = app.get(&path, auth).await;
     let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
     assert_eq!(prod_env.unwrap()["state"], "on", "{}", r.text);
+
+    // What oxa-data serves: nothing while the project's host is not served (sign-in off).
+    let snapshot = || async {
+        let body = oxarium_backend::service::data_snapshot::long_poll(&app.state, 0, std::time::Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("a snapshot");
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    assert_eq!(snapshot().await["databases"], json!([]));
+    sqlx::query(
+        "INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, true) \
+         ON CONFLICT (workspace_id) DO UPDATE SET enabled = true",
+    )
+    .bind(c.owner.workspace_id)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    // A secret key as the console makes one: only its hash is kept.
+    let secret = "oxs_test-secret-key-of-production";
+    let sha256: String = sqlx::query_scalar(
+        "INSERT INTO auth_secret_keys (id, workspace_id, project_id, environment_id, key_hash) \
+         VALUES ($1, $2, $3, $4, sha256(convert_to($5, 'UTF8'))) RETURNING encode(key_hash, 'hex')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(c.owner.workspace_id)
+    .bind(project)
+    .bind(prod)
+    .bind(secret)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    let project_ref: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let served = snapshot().await;
+    let entry = &served["databases"][0];
+    assert_eq!(served["databases"].as_array().unwrap().len(), 1, "{served}");
+    assert_eq!(entry["ref"], db_ref.as_str());
+    assert_eq!(entry["host"], format!("{project_ref}.apps.example.test"));
+    assert_eq!(entry["path"], "");
+    assert!(
+        entry["issuer"].as_str().unwrap().ends_with(&format!("{project_ref}.apps.example.test/auth/v1")),
+        "{entry}"
+    );
+    assert_eq!(entry["publishable_key"], project_ref.as_str());
+    assert_eq!(entry["secret_keys"], json!([{ "sha256": sha256, "expires_at": null }]));
+    assert!(!served.to_string().contains(secret), "no secret in the snapshot");
+    assert!(entry["jwks"][0]["kid"].is_string() && entry["jwks"][0].get("d").is_none(), "{entry}");
+    assert_eq!(entry["settings"]["schemas"], json!(["public", "api"]));
+    assert!(entry["memory_bytes"].as_i64().unwrap() > 0);
+
+    // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
+    // project's key tells its admins once.
+    let told = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = 'data_api.key_in_browser'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    let report = |db: &str, sha: &str| {
+        serde_json::from_value::<oxarium_backend::service::data_report::DataReport>(json!({
+            "version": "0.1.0",
+            "databases": [{ "ref": db, "requests": 3, "status_2xx": 2, "status_4xx": 1, "status_5xx": 0,
+                            "latency_p50_ms": 1.5, "latency_p95_ms": 4.0, "queued": 0, "shed": 0, "connections": 1 }],
+            "exposed_keys": [{ "ref": db, "sha256": sha, "at": "2026-12-24T10:00:00Z" }],
+        }))
+        .unwrap()
+    };
+    for (db, sha) in [(db_ref.as_str(), "ab".repeat(32)), ("aaaaaaaaaaaaaa", sha256.clone())] {
+        oxarium_backend::service::data_report::record(&app.state, report(db, &sha)).await.unwrap();
+    }
+    assert_eq!(told().await, 0, "nobody raises the alarm without the key");
+    for _ in 0..2 {
+        oxarium_backend::service::data_report::record(&app.state, report(&db_ref, &sha256)).await.unwrap();
+    }
+    assert_eq!(told().await, 1, "once a day");
+
+    // A database oxa-data cannot serve as it is set up: the environment says so while reports name it.
+    let unset = |code: &str| {
+        serde_json::from_value::<oxarium_backend::service::data_report::DataReport>(json!({
+            "version": "0.1.0",
+            "databases": [{ "ref": db_ref, "requests": 0, "status_2xx": 0, "status_4xx": 0, "status_5xx": 0,
+                            "latency_p50_ms": 0.0, "latency_p95_ms": 0.0, "queued": 0, "shed": 0, "connections": 0,
+                            "error": code }],
+        }))
+        .unwrap()
+    };
+    let prod_state = || async {
+        let r = app.get(&path, auth).await;
+        let env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+        env.map(|e| (e["state"].clone(), e["state_reason"].clone())).unwrap()
+    };
+    oxarium_backend::service::data_report::record(&app.state, unset("a_code_from_later")).await.unwrap();
+    assert_eq!(prod_state().await.0, "on", "an unknown code is ignored");
+    oxarium_backend::service::data_report::record(&app.state, unset("embed_function_denied")).await.unwrap();
+    let (state, reason) = prod_state().await;
+    assert_eq!(state, "failed");
+    assert!(reason.as_str().unwrap().contains("can no longer run"), "{reason}");
+    sqlx::query("UPDATE data_api_errors SET seen_at = now() - interval '61 seconds'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(prod_state().await.0, "on", "no report for 60 s: served again");
+
     let listed = app.get(&objects, auth).await;
     listed.assert(StatusCode::OK, "");
     let object = |name: &str| {
@@ -5954,8 +6178,10 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(spec_role(&spec, "app")["bypass_rls"], true);
     assert_eq!(spec["data_api"]["authenticator_verifier"], first, "a change of settings keeps the login");
 
-    // Off: the logins go, the setting of the app's server stays.
+    // Off: the logins go, from the routers too; the setting of the app's server stays.
+    let seen = c.sync_routes().await["generation"].as_i64().unwrap();
     app.patch(&path, auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+    c.sim.routes(seen, 0).await.assert(200, "");
     assert_eq!(logins().await, 0);
     let spec = project_spec(&c, &db_ref).await;
     assert!(spec.get("data_api").is_none(), "{spec}");
@@ -5970,7 +6196,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_ne!(spec["data_api"]["authenticator_verifier"], first);
 
     let actions: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM audit_events WHERE action LIKE 'data_api.%' AND project_id = $1 ORDER BY id",
+        "SELECT action FROM audit_events WHERE action LIKE 'data_api.%' AND action <> 'data_api.key_in_browser' \
+           AND project_id = $1 ORDER BY id",
     )
     .bind(project)
     .fetch_all(&app.owner_db)

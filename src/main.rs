@@ -605,6 +605,7 @@ async fn run(config: Config) -> Result<(), String> {
 
     if state.config.databases.enabled() {
         oxarium_backend::db::ensure_router_workload(&state).await.map_err(|e| format!("db-router workload: {e}"))?;
+        oxarium_backend::service::data_workload::maintenance(&state).await;
         match oxarium_backend::db::controller::apply_self_host_windows(&state).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(databases = n, "self-hosted restore window applied"),
@@ -626,6 +627,7 @@ async fn run(config: Config) -> Result<(), String> {
     let oxarium_backend::background::Background { tasks: background, analytics } =
         oxarium_backend::background::spawn(&state);
     oxarium_backend::names::spawn_restarts(&state);
+    oxarium_backend::service::enduser_auth::spawn_new_addresses(&state);
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -633,6 +635,11 @@ async fn run(config: Config) -> Result<(), String> {
         let _ = rx.wait_for(|stop| *stop).await;
     };
     let agents = tokio::spawn(fleet::listener::serve(agent_listener, state.clone(), stopped(stop_rx.clone())));
+    // The overlay address may come up after us (the agent brings up its link): the data listener
+    // binds when it can, the rest does not wait for it.
+    let data = state.config.fleet.data_addr.map(|addr| {
+        tokio::spawn(fleet::listener::serve_data_when_bound(addr, state.clone(), stopped(stop_rx.clone())))
+    });
     // `user.*` events from the Workspace DBs to the webhook queue.
     let auth_relay =
         state.config.auth_enabled().then(|| oxarium_backend::enduser::relay::spawn(&state, stop_rx.clone()));
@@ -658,6 +665,11 @@ async fn run(config: Config) -> Result<(), String> {
         stop_tx.send_replace(true);
     });
     server::serve(listener, http::router(state.clone()), stopped(stop_rx)).await;
+    if let Some(task) = data
+        && let Err(err) = task.await
+    {
+        tracing::warn!(error = %err, "data listener task ended abnormally");
+    }
     if let Err(err) = agents.await {
         tracing::warn!(error = %err, "agent listener task ended abnormally");
     }

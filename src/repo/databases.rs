@@ -1065,6 +1065,27 @@ pub async fn set_routes_platform(conn: &mut PgConnection, platform: bool) -> Res
     Ok(generation)
 }
 
+/// Whether the snapshot of the current generation carries the Data API's two roles and `pool.data`.
+pub async fn routes_data(db: impl PgExecutor<'_>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT routes_data FROM fleet_state").fetch_one(db).await
+}
+
+/// Sets the Data API gate; when it changes, the routes generation is bumped in the same statement
+/// (returned), so routers see the change.
+pub async fn set_routes_data(conn: &mut PgConnection, data: bool) -> Result<Option<i64>, sqlx::Error> {
+    let generation: Option<i64> = sqlx::query_scalar(
+        "UPDATE fleet_state SET routes_data = $1, routes_generation = routes_generation + 1 \
+         WHERE routes_data IS DISTINCT FROM $1 RETURNING routes_generation",
+    )
+    .bind(data)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(generation) = generation {
+        sqlx::query("SELECT pg_notify($1, $2)").bind(ROUTES_CHANNEL).bind(generation.to_string()).execute(conn).await?;
+    }
+    Ok(generation)
+}
+
 pub async fn scram_mock(db: impl PgExecutor<'_>) -> Result<Option<(String, Vec<u8>)>, sqlx::Error> {
     let row: (Option<String>, Option<Vec<u8>>) =
         sqlx::query_as("SELECT scram_mock_key_id, scram_mock_sealed FROM fleet_state").fetch_one(db).await?;

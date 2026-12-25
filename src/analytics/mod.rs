@@ -128,8 +128,6 @@ pub struct Analytics {
     closed: AtomicBool,
     passes: AtomicU64,
     targets: TtlCache<Uuid, Option<Arc<Target>>>,
-    /// SHA-256 of a secret key -> (workspace, environment) it belongs to.
-    keys: TtlCache<[u8; 32], Option<(Uuid, Uuid)>>,
     /// Serialized answers of `GET .../analytics` by (environment, range),
     /// each with its project; dropped when a batch of the project is counted.
     pub answers: TtlCache<(Uuid, u8), (Uuid, axum::body::Bytes)>,
@@ -165,7 +163,6 @@ impl Analytics {
             closed: AtomicBool::new(false),
             passes: AtomicU64::new(0),
             targets: TtlCache::new(TARGET_TTL, TARGET_CAPACITY),
-            keys: TtlCache::new(TARGET_TTL, TARGET_CAPACITY),
             answers: TtlCache::new(ANSWER_TTL, ANSWER_CAPACITY),
             queries: tokio::sync::Semaphore::new(QUERY_CONCURRENCY),
             caps,
@@ -463,7 +460,6 @@ pub async fn shutdown(state: &AppState, mut worker: JoinHandle<()>) {
 /// Retention: one `DELETE` per table, every 10 minutes.
 pub async fn maintenance(state: &AppState) {
     state.analytics.targets.purge_expired();
-    state.analytics.keys.purge_expired();
     state.analytics.answers.purge_expired();
     salt::rotate(state).await;
     numbers::maintenance(state).await;

@@ -91,6 +91,8 @@ pub struct AppInner {
     pub imports: Arc<crate::imports::Imports>,
     /// Which projects have the Data API on, for its revocations (read again on a NOTIFY).
     pub data_on: crate::service::data_revocations::OnProjects,
+    /// `GET /agent/v1/data/projects`: the newest generation heard of and the last snapshot built.
+    pub data_snapshots: crate::service::data_snapshot::Snapshots,
     /// Ledger and Billing: what this replica caches.
     pub billing: crate::billing::Billing,
     /// `platform` connections to Workspace DBs (billing, ledger).
@@ -178,6 +180,7 @@ impl AppState {
             webhooks: crate::webhooks::Webhooks::default(),
             imports: Arc::default(),
             data_on: Default::default(),
+            data_snapshots: Default::default(),
             billing: crate::billing::Billing::new(cloud),
             wsdb,
             analytics: crate::analytics::Analytics::default(),

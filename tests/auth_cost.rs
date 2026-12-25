@@ -1,8 +1,9 @@
 //! What a sign-in costs the Workspace DB (auth.md "Cost per operation",
 //! docs/auth-parity.md rules 3.1 and 3.4): round trips and commits of a
-//! password sign-in, a refresh and `getUser` through `/auth/v1`; no
-//! connection waits on a password hash; and parallel guesses cannot pass
-//! the failure limit while their hashes run without a connection.
+//! password sign-in, a refresh and `getUser` through `/auth/v1`, and of the
+//! hosted sign-in's calls at both hosts; no connection waits on a password
+//! hash; and parallel guesses cannot pass the failure limit while their
+//! hashes run without a connection.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -12,12 +13,16 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use common::stack::{Stack, api_host};
+use common::stack::{HOST, Stack, api_host};
 use http::{Method, Request, StatusCode};
+use oxarium_backend::enduser::connect;
+use oxarium_backend::enduser::flow::{new_token, token_hash};
+use oxarium_backend::enduser::store::{NewGrant, create_grant};
 use oxarium_backend::http::extract::PeerAddr;
 use oxarium_backend::state::AppState;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const PASSWORD: &str = "a long and unusual pass";
 
@@ -168,6 +173,104 @@ async fn sign_in_refresh_and_get_user_stay_within_their_round_trips() {
     assert_eq!(stack.scalar("SELECT count(*) FROM auth.consents").await, 1);
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.outbox WHERE type = 'user.created'").await, 1);
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.grants").await, 0, "no authorization code");
+    stack.teardown().await;
+}
+
+/// One call of an app that uses the hosted sign-in: a form, or without one a read.
+async fn app_call(state: &AppState, address: &str, authorization: &str, asked: &[(&str, &str)]) -> (StatusCode, Value) {
+    let method = if asked.is_empty() { Method::GET } else { Method::POST };
+    let mut req = Request::builder()
+        .method(method)
+        .uri(address)
+        .header("host", address.split('/').nth(2).unwrap())
+        .header("authorization", authorization)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(asked).finish()))
+        .unwrap();
+    req.extensions_mut().insert(PeerAddr("203.0.113.9:40000".parse::<SocketAddr>().unwrap()));
+    let response = oxarium_backend::enduser::runtime::router(state.clone()).oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// An app that moves from the sign-in host's endpoints to those of its own API host costs the database no more there.
+#[tokio::test]
+async fn the_hosted_sign_ins_calls_cost_the_same_at_both_hosts() {
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let (stack, key, email) = site(&[]).await;
+    let (state, ws) = (stack.app.state.clone(), stack.owner.workspace_id);
+    let ids = "SELECT p.id, e.id FROM projects p JOIN environments e ON e.project_id = p.id WHERE p.ref = $1";
+    let (project, production): (Uuid, Uuid) =
+        sqlx::query_as(ids).bind(&key).fetch_one(&stack.app.owner_db).await.unwrap();
+    let rotate = format!("/v1/environments/{production}/auth/secret-key/rotate");
+    let r = stack.app.post_empty(&rotate, &stack.owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    let server = format!("{key}:{}", r.body["secret_key"].as_str().unwrap());
+    let server = format!("Basic {}", data_encoding::BASE64.encode(server.as_bytes()));
+    // The consent and the account; every code below belongs to this session.
+    let (status, first) = sign_in(&state, "203.0.113.9:40000", &key, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let said = claims_of(first["access_token"].as_str().unwrap());
+    let id = |name: &str| said[name].as_str().unwrap().parse::<Uuid>().unwrap();
+
+    let mut costs = Vec::new();
+    let new = format!("https://{}", api_host(&key));
+    for (host, below) in [(format!("https://{HOST}"), ""), (new, "/auth/v1/oauth")] {
+        let mut cost = [("code", NONE_YET), ("refresh", NONE_YET), ("userinfo", NONE_YET), ("me", NONE_YET)];
+        for _ in 0..3 {
+            let code = new_token().unwrap();
+            let grant = NewGrant {
+                code_hash: &token_hash(&code),
+                family_id: Uuid::now_v7(),
+                client_id: &key,
+                project_id: project,
+                redirect_uri: "https://app.example.test/auth/callback",
+                code_challenge: CHALLENGE,
+                user_id: id("sub"),
+                session_id: id("sid"),
+                scope: "openid email profile offline_access",
+                nonce: None,
+                env: "production",
+            };
+            let mut conn = connect(&state, ws).await.unwrap();
+            create_grant(&mut conn, &grant).await.unwrap();
+            drop(conn);
+            let mut tokens = Value::Null;
+            for (what, spent) in &mut cost {
+                let text = |name: &str| tokens[name].as_str().unwrap_or("").to_owned();
+                let (refresh, person) = (text("refresh_token"), format!("Bearer {}", text("access_token")));
+                let (path, authorization, asked) = match *what {
+                    "code" => {
+                        let asked = vec![
+                            ("grant_type", "authorization_code"),
+                            ("code", code.as_str()),
+                            ("redirect_uri", grant.redirect_uri),
+                            ("code_verifier", VERIFIER),
+                        ];
+                        (format!("{below}/token"), &server, asked)
+                    }
+                    "refresh" => {
+                        let asked = vec![("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())];
+                        (format!("{below}/token"), &server, asked)
+                    }
+                    "userinfo" => (format!("{below}/userinfo"), &person, Vec::new()),
+                    _ => ("/v1/me".to_owned(), &person, Vec::new()),
+                };
+                let before = state.wsdb.counts();
+                let (status, body) = app_call(&state, &format!("{host}{path}"), authorization, &asked).await;
+                *spent = fewest(*spent, before, state.wsdb.counts());
+                assert_eq!(status, StatusCode::OK, "{what} at {host}: {body}");
+                if body["refresh_token"].is_string() {
+                    tokens = body;
+                }
+            }
+        }
+        costs.push(cost);
+    }
+    assert_eq!(costs[0], costs[1], "the sign-in host, the API host (round trips, commits)");
+    assert_eq!(costs[1], [("code", (2, 2)), ("refresh", (2, 1)), ("userinfo", (1, 0)), ("me", (1, 0))]);
     stack.teardown().await;
 }
 

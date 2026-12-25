@@ -18,7 +18,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::signup::{Refused, refused_answer};
-use super::super::{Error, LinkFlow, answer, answer_raw, body, env_of, key_sign_out_sql, query, redirect_of};
+use super::super::{Error, LinkFlow, answer, answer_raw, body, env_of, project_sign_out_sql, query, redirect_of};
 use super::AdminKey;
 use super::audit;
 use super::{USER_BY_ID, admin_user_json, project_of};
@@ -517,7 +517,7 @@ async fn update(
                             OR app_metadata IS DISTINCT FROM (app_metadata || $5::jsonb) - $6::text[])";
     let set_ban = "UPDATE auth.consents SET banned_until = $3::timestamptz, updated_at = now() \
                     WHERE project_id = $1 AND user_id = $2";
-    let sign_out = key_sign_out_sql();
+    let sign_out = project_sign_out_sql();
     let event = events_sql("user.updated", "c.project_id = $1 AND c.user_id = $2 AND c.updated_at = now()", false);
     let answer = format!(
         "SELECT {user} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {no_session} \

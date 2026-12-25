@@ -1,0 +1,129 @@
+name: data-bench
+
+# oxa-data beside PostgREST on one Postgres (data/bench/compare.sh). By hand, or on a push to a
+# bench/data* branch.
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds (the servers take turns)
+        default: "3"
+      sets:
+        description: What to measure (reads, writes, or both)
+        default: "reads writes"
+  push:
+    branches: ["bench/data*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  POSTGREST_VERSION: v14.18
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: data
+      - name: Build oxa-data (release)
+        working-directory: data
+        run: cargo build --locked --release --example direct
+      - name: PostgREST and wrk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get install -y -q wrk tcpdump > /dev/null
+          mkdir -p "$RUNNER_TEMP/pgrst"
+          gh release download "$POSTGREST_VERSION" -R PostgREST/postgrest -p '*linux-static-x86-64.tar.xz' -D "$RUNNER_TEMP/pgrst"
+          tar -xJf "$RUNNER_TEMP"/pgrst/*.tar.xz -C "$RUNNER_TEMP/pgrst"
+          "$RUNNER_TEMP/pgrst/postgrest" --version
+      - name: The database
+        run: |
+          psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -f data/bench/setup.sql
+          # pg_stat_statements for the per-request numbers (data/bench/per-request.sh); it stops
+          # counting before the throughput runs.
+          psql -q -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'"
+          docker restart "${{ job.services.postgres.id }}"
+          for i in $(seq 1 60); do pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
+          psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -c "CREATE EXTENSION pg_stat_statements"
+      - name: Both servers, the same answers, then the measurement
+        run: |
+          set -euo pipefail
+          nproc; grep -m1 'model name' /proc/cpuinfo
+          POOL=$((2 * $(nproc)))
+          data/target/release/examples/direct 127.0.0.1:5432 authenticator 127.0.0.1:8080 "$POOL" bench &
+          OXA_PID=$!
+          PGRST_DB_URI=postgres://authenticator@127.0.0.1:5432/postgres PGRST_DB_SCHEMAS=bench \
+            PGRST_DB_ANON_ROLE=anon PGRST_DB_POOL="$POOL" PGRST_SERVER_PORT=3000 PGRST_LOG_LEVEL=crit \
+            "$RUNNER_TEMP/pgrst/postgrest" &
+          PGRST_PID=$!
+          for i in $(seq 1 50); do
+            curl -fs -o /dev/null http://127.0.0.1:3000/ && curl -fs -o /dev/null http://127.0.0.1:8080/healthz && break
+            sleep 0.2
+          done
+          for q in 'items?id=eq.4242' 'items?select=id,name,n&order=id&limit=100' \
+                   'authors?select=id,name,books(id,title)&id=lte.10&order=id'; do
+            a=$(curl -fsS -H 'Host: bench.local' -H 'apikey: bench' "http://127.0.0.1:8080/rest/v1/$q" | jq -cS .)
+            b=$(curl -fsS "http://127.0.0.1:3000/$q" | jq -cS .)
+            if [ "$a" != "$b" ]; then echo "different answers for $q"; echo "oxa-data:  ${a:0:400}"; echo "postgrest: ${b:0:400}"; exit 1; fi
+            echo "same answer: $q (${#a} bytes)"
+          done
+          # A write gives the same status on both (on a key that both have, or a new one).
+          check_status() { # method path body [prefer]
+            local a b h=(-H 'Content-Type: application/json')
+            [ -n "${4:-}" ] && h+=(-H "Prefer: $4")
+            a=$(curl -sS -o /dev/null -w '%{http_code}' -X "$1" "${h[@]}" -H 'Host: bench.local' -H 'apikey: bench' \
+                --data-binary "$3" "http://127.0.0.1:8080/rest/v1/$2")
+            b=$(curl -sS -o /dev/null -w '%{http_code}' -X "$1" "${h[@]}" --data-binary "$3" "http://127.0.0.1:3000/$2")
+            if [ "$a" != "$b" ]; then echo "different status for $1 $2: oxa-data $a, postgrest $b"; exit 1; fi
+            echo "same status: $1 $2 ($a)"
+          }
+          check_status POST notes '{"body":"check","n":1}'
+          check_status POST kv '{"id":7,"v":"check","n":7}' resolution=merge-duplicates
+          check_status PATCH 'kv?id=eq.8' '{"n":8}'
+          check_status DELETE 'doomed?id=eq.7999999' ''
+          check_status DELETE 'doomed?id=eq.8000000' ''
+          for q in 'rpc/items_between?lo=4001&hi=4100'; do
+            a=$(curl -fsS -H 'Host: bench.local' -H 'apikey: bench' "http://127.0.0.1:8080/rest/v1/$q" | jq -cS .)
+            b=$(curl -fsS "http://127.0.0.1:3000/$q" | jq -cS .)
+            if [ "$a" != "$b" ]; then echo "different answers for $q"; exit 1; fi
+            echo "same answer: $q (${#a} bytes)"
+          done
+          a=$(curl -fsS -H 'Host: bench.local' -H 'apikey: bench' -H 'Content-Type: application/json' -d '{"a":1,"b":2}' \
+              http://127.0.0.1:8080/rest/v1/rpc/add)
+          b=$(curl -fsS -H 'Content-Type: application/json' -d '{"a":1,"b":2}' http://127.0.0.1:3000/rpc/add)
+          if [ "$a" != "$b" ]; then echo "different answers for rpc/add: $a, $b"; exit 1; fi
+          echo "same answer: POST rpc/add ($a)"
+          SETS="${{ inputs.sets || (contains(github.ref_name, 'writes') && 'writes' || 'reads writes') }}"
+          touch per-request.txt
+          if [[ " $SETS " == *" writes "* ]]; then
+            bash data/bench/per-request.sh http://127.0.0.1:8080/rest/v1 http://127.0.0.1:3000 200 | tee per-request.txt
+          fi
+          psql -q -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET pg_stat_statements.track = 'none'" -c "SELECT pg_reload_conf()"
+          SETS="$SETS" ROUNDS="${{ inputs.rounds || '3' }}" bash data/bench/compare.sh \
+            http://127.0.0.1:8080/rest/v1 http://127.0.0.1:3000 "$OXA_PID" "$PGRST_PID" | tee bench.txt
+          kill "$OXA_PID" "$PGRST_PID"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: data-bench
+          path: |
+            bench.txt
+            per-request.txt

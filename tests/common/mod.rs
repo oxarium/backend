@@ -203,6 +203,8 @@ pub fn base_env(database_url: &str) -> HashMap<String, String> {
         // WS-04 has its own tests (`REQUIRE_MFA=true`); elsewhere fixtures
         // would need TOTP for every owner.
         ("REQUIRE_MFA".to_owned(), "false".to_owned()),
+        // Only read (no test binds it): without it the Data API cannot be switched on.
+        ("DATA_ADDR".to_owned(), "127.0.0.1:18444".to_owned()),
     ])
 }
 

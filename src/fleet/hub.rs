@@ -200,6 +200,8 @@ pub async fn run_listener(state: AppState) {
             repo::compute::HTTP_ROUTES_CHANNEL,
             repo::webhooks::WEBHOOKS_CHANNEL,
             crate::service::data_revocations::PROJECTS_CHANNEL,
+            crate::service::data_revocations::REVOCATIONS_CHANNEL,
+            crate::repo::data_api::GENERATION_CHANNEL,
         ];
         if let Err(err) = listener.listen_all(channels).await {
             tracing::warn!(error = %err, "LISTEN failed; retrying");
@@ -221,6 +223,16 @@ pub async fn run_listener(state: AppState) {
                             state.webhooks.kick();
                         } else if notification.channel() == crate::service::data_revocations::PROJECTS_CHANNEL {
                             rereads.ask(DATA_PROJECTS);
+                        } else if notification.channel() == crate::repo::data_api::GENERATION_CHANNEL {
+                            if let Ok(generation) = notification.payload().parse::<i64>() {
+                                state.data_snapshots.heard(generation);
+                            }
+                        } else if notification.channel() == crate::service::data_revocations::REVOCATIONS_CHANNEL {
+                            // Held revocation long-polls answer (a bad payload wakes nobody: they
+                            // still answer at their deadline).
+                            if let Ok(seq) = notification.payload().parse::<i64>() {
+                                state.data_on.heard(seq);
+                            }
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.databases.routes.publish(generation),
@@ -239,13 +251,17 @@ pub async fn run_listener(state: AppState) {
                         }
                     }
                     Ok(None) => {
-                        // The connection dropped; sqlx reconnects on the next call.
+                        // Reconnected below, where everything is read again once LISTEN is back
+                        // (not sqlx's own reconnect: nothing would say when it is listening again).
+                        // Until then a sign-out asks the database whether its project has the
+                        // Data API on.
                         tracing::warn!("LISTEN connection lost; reconnecting");
-                        rereads.ask(ALL | DATA_PROJECTS);
-                        state.fleet.kick_scheduler();
+                        state.data_on.forget();
+                        break;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "LISTEN failed; reconnecting");
+                        state.data_on.forget();
                         break;
                     }
                 },

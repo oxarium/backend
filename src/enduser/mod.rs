@@ -24,6 +24,7 @@ pub mod accounts;
 pub mod api;
 pub mod attributes;
 pub mod authorize;
+pub mod browser_key;
 pub mod clients;
 pub mod device;
 pub mod ended;
@@ -191,6 +192,23 @@ pub fn api_url(config: &Config, label: &str) -> Option<String> {
     config.compute.apps_domain.as_deref().map(|domain| config.edge_url(&format!("{label}.{domain}")))
 }
 
+/// The path below which a preview's address starts on its project's API
+/// host; production's starts at the root.
+fn preview_path(preview: Option<&str>) -> String {
+    preview.map_or_else(String::new, |name| format!("/preview/{name}"))
+}
+
+/// Where the calls of an environment go: `https://<label>.<APPS_DOMAIN>`, a
+/// preview's with `/preview/<name>`.
+pub fn environment_url(config: &Config, label: &str, preview: Option<&str>) -> Option<String> {
+    Some(format!("{}{}", api_url(config, label)?, preview_path(preview)))
+}
+
+/// `iss` of the tokens of an environment: `<its address>/auth/v1`.
+pub fn environment_issuer(config: &Config, label: &str, preview: Option<&str>) -> Option<String> {
+    environment_url(config, label, preview).map(|url| format!("{url}/auth/v1"))
+}
+
 /// A project as its API host knows it.
 #[derive(Debug)]
 pub struct ApiProject {
@@ -218,8 +236,28 @@ pub struct ApiHost {
 }
 
 impl ApiHost {
+    /// The address of `project`'s production, or of one of its previews;
+    /// `None` on a server without `APPS_DOMAIN`.
+    pub fn new(config: &Config, project: Arc<ApiProject>, preview: Option<(Uuid, String)>) -> Option<Self> {
+        let name = preview.as_ref().map(|(_, name)| name.as_str());
+        let base = environment_url(config, &project.label, name)?;
+        let issuer = environment_issuer(config, &project.label, name)?;
+        let prefix = preview_path(name);
+        Some(Self { project, preview, base, prefix, issuer })
+    }
+
     pub fn kind(&self) -> keys::KeyKind {
         if self.preview.is_some() { keys::KeyKind::Preview } else { keys::KeyKind::Production }
+    }
+
+    /// Whether a secret key is this address's own: of its project, and of
+    /// the environment its path named.
+    pub fn owns(&self, key: &crate::repo::enduser::SecretKeyOwner) -> bool {
+        key.project_id == self.project.project_id
+            && match &self.preview {
+                Some((environment, _)) => key.environment_id == *environment,
+                None => key.environment_kind == "production",
+            }
     }
 }
 

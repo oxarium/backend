@@ -42,6 +42,21 @@ impl DataApiRow {
 const COLUMNS: &str = "project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, schemas, \
                        auto_rls, server_bypasses_rls, max_rows, anon_exact_count";
 
+/// NOTIFY channel of `GET /agent/v1/data/projects` (payload: the new generation).
+pub const GENERATION_CHANNEL: &str = "oxarium_data_generation";
+
+/// Moves `data_generation`: the held `/agent/v1/data/projects` long-polls answer.
+pub async fn bump_generation(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH g AS (UPDATE fleet_state SET data_generation = data_generation + 1 RETURNING data_generation) \
+         SELECT pg_notify($1, data_generation::text) FROM g",
+    )
+    .bind(GENERATION_CHANNEL)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 pub async fn get(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<DataApiRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM project_data_api WHERE project_id = $1")))
         .bind(project_id)
@@ -133,20 +148,29 @@ pub struct EnvironmentState {
     pub error: Option<String>,
     /// The database is ready and its instance sleeps.
     pub asleep: bool,
+    /// What oxa-data reported in the last 60 s about a database it cannot serve as it is set up.
+    pub serve_error: Option<String>,
+    /// Why no node runs the Data API's service: its workload's `unschedulable_reason` while it has
+    /// no instance.
+    pub unplaced: Option<String>,
 }
 
 pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<EnvironmentState>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id AS environment_id, e.name, e.kind::text AS kind, d.id AS database_id, d.ref AS db_ref, \
                 i.postgres -> 'data_api' ->> 'state' AS state, i.postgres -> 'data_api' ->> 'error' AS error, \
-                coalesce(d.status = 'ready' AND i.state = 'sleeping', false) AS asleep \
+                coalesce(d.status = 'ready' AND i.state = 'sleeping', false) AS asleep, x.error AS serve_error, \
+                (SELECT w.unschedulable_reason FROM system_workloads w WHERE w.name = $2 \
+                    AND NOT EXISTS (SELECT 1 FROM instances p WHERE p.workload_id = w.id)) AS unplaced \
            FROM environments e \
            LEFT JOIN databases d ON d.environment_id = e.id AND d.kind = 'project' AND d.deleted_at IS NULL \
            LEFT JOIN instances i ON i.id = d.instance_id \
+           LEFT JOIN data_api_errors x ON x.database_id = d.id AND x.seen_at > now() - interval '60 seconds' \
           WHERE e.project_id = $1 \
           ORDER BY e.kind <> 'production', e.name, e.id",
     )
     .bind(project_id)
+    .bind(crate::db::DATA_WORKLOAD)
     .fetch_all(db)
     .await
 }

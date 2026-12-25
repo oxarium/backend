@@ -1,0 +1,1290 @@
+//! The HTTP side: a request from an HTTP router to an answer (`docs/data-api.md`).
+//!
+//! `GET`/`HEAD /rest/v1/<relation>` (and under `/preview/<name>`): the address and path pick the
+//! database from the snapshot, the keys and the token pick the role, the schema cache of that
+//! database and role resolves the names, the plan is run on a pool's connection, and its rows are
+//! the answer. Writes and `rpc` come next; until then they answer `405`.
+//!
+//! Errors have PostgREST's shape (`code`, `message`, `details`, `hint`). A closed object answers
+//! exactly as a missing one: the cache of `anon` and `authenticated` holds open objects only.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use hyper::header::{HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use crate::budget::{BodyError, Budget, Charge, Charged, Ledger, Payload, SMALL};
+use crate::cache::{self, Cache};
+use crate::parse::{Limits, parse_query};
+use crate::plan::{
+    ArgValue, Call, Conflict, Count, PlanLimits, Read, Role, Shape, Write, WriteKind, plan_call, plan_read, plan_write,
+};
+use crate::pool::{Dial, Pool, Room};
+use crate::report::Report;
+use crate::revocations::Revocations;
+use crate::run::{Cancel, Failure, Request as RunRequest, run};
+use crate::snapshot::{Routes, Served};
+use crate::token::{Caller, Presented, Refused, resolve};
+use crate::wire::{ServerError, data_row};
+
+/// Statement timeouts by default (`docs/data-api.md` "Limits").
+pub const ANON_TIMEOUT_MS: u64 = 3000;
+pub const USER_TIMEOUT_MS: u64 = 8000;
+/// The longest a statement may run, whatever a role sets for itself.
+pub const DEADLINE_MS: u64 = 60_000;
+/// The external cancel comes this long after the statement timeout (Postgres ends it first).
+const CANCEL_AFTER: Duration = Duration::from_millis(250);
+/// How long a request waits for a connection before `503`.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// How long loading a schema cache may take.
+const LOAD_WITHIN: Duration = Duration::from_secs(10);
+/// How long a write's body may take to arrive.
+const BODY_WITHIN: Duration = Duration::from_secs(10);
+/// Rows that find no room are given up this long before the statement's time is over: the rest of
+/// them is still read, and the answer is `503` and not a timeout.
+const ROOM_BEFORE_DEADLINE: Duration = Duration::from_millis(300);
+/// Requests of one project at a time, waiting for a connection or for their client included: of the
+/// 1,024 connections of the process some are left for the others, however many one project opens.
+const PLACES: usize = 640;
+/// How long the rest of a refused body is read and dropped, so that the answer arrives.
+const DRAIN_WITHIN: Duration = Duration::from_secs(2);
+/// A database found not set up for the API is looked at again after this long.
+const SETUP_AGAIN: Duration = Duration::from_secs(5);
+/// Connections per database, both logins together, when the snapshot carries no `pool_data`.
+pub const POOL_DATA: usize = 6;
+
+/// Which of the two logins a pool uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    /// `authenticator`: `anon` and `authenticated`.
+    Authenticator,
+    /// `oxa_service`: `service_role`.
+    Service,
+}
+
+impl Login {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Authenticator => "authenticator",
+            Self::Service => "oxa_service",
+        }
+    }
+}
+
+/// What opens the connections of a database (through the DB routers in the service).
+pub trait Connect: Send + Sync + 'static {
+    type D: Dial;
+    type C: Cancel + 'static;
+    fn dialer(&self, db_ref: &str, login: Login) -> Self::D;
+    /// Shared: a request's task holds it while the request runs.
+    fn canceller(&self) -> Arc<Self::C>;
+}
+
+struct Db<D: Dial> {
+    /// The project's share of the budget of bytes.
+    bytes: Arc<tokio::sync::Semaphore>,
+    /// Its requests under way ([`PLACES`]).
+    places: Arc<tokio::sync::Semaphore>,
+    /// `pool_data`: the cap of both pools together.
+    size: usize,
+    user: Arc<Pool<D>>,
+    service: Arc<Pool<D>>,
+    cache: RwLock<Option<(Arc<Cache>, Vec<String>)>>,
+    loading: tokio::sync::Mutex<()>,
+    /// A new connection read another version, or `NOTIFY pgrst` came.
+    stale: AtomicBool,
+    /// The database is not set up for the API (`LoadError::Setup`): when it was seen, and why.
+    /// Requests answer `503` until [`SETUP_AGAIN`] has passed, without a catalogue read each.
+    unset: Mutex<Option<(Instant, &'static str)>>,
+}
+
+pub struct Service<C: Connect> {
+    connect: C,
+    routes: RwLock<Option<Arc<Routes>>>,
+    revocations: Arc<RwLock<Revocations>>,
+    dbs: Mutex<HashMap<String, Arc<Db<C::D>>>>,
+    parse_limits: Limits,
+    /// Connections per database when the snapshot names none.
+    pool_data: usize,
+    report: Report,
+    /// Bodies being read and answers not yet sent ([`crate::budget`]).
+    budget: Arc<Budget>,
+}
+
+/// What an answer leaves behind for the one who sends it.
+#[derive(Default)]
+struct Kept {
+    /// The database it was for (counted in the report).
+    db_ref: Option<String>,
+    /// Its place among its project's requests, until the answer is taken.
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Its project's share of the budget of bytes.
+    project: Option<Arc<tokio::sync::Semaphore>>,
+    /// What its rows hold in the budget.
+    held: Charge,
+    /// It refuses a secret key that a browser sent: the one answer without a CORS header.
+    secret_from_browser: bool,
+    /// Its body was read to the end, or cannot be read further.
+    body_done: bool,
+}
+
+/// An answer as it is built.
+type Answer = Response<Payload>;
+/// An answer as it is sent: charged to the budget until the client has taken it.
+pub type Sent = Response<Charged>;
+
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<C: Connect> Service<C> {
+    pub fn new(connect: C, revocations: Arc<RwLock<Revocations>>) -> Self {
+        Self {
+            connect,
+            routes: RwLock::new(None),
+            revocations,
+            dbs: Mutex::new(HashMap::new()),
+            parse_limits: Limits::default(),
+            pool_data: POOL_DATA,
+            report: Report::new(),
+            budget: Arc::new(Budget::new(crate::budget::BYTES)),
+        }
+    }
+
+    /// Another budget of bytes (tests).
+    #[must_use]
+    pub fn with_budget(mut self, bytes: usize) -> Self {
+        self.budget = Arc::new(Budget::new(bytes));
+        self
+    }
+
+    /// Another cap where the snapshot names none (a measurement beside another server's pool).
+    #[must_use]
+    pub fn with_pool_data(mut self, size: usize) -> Self {
+        self.pool_data = size;
+        self
+    }
+
+    /// A new snapshot; databases no longer in it lose their pools, and so do those whose
+    /// `pool_data` changed (new pools take the new cap; what the old ones hold finishes there).
+    pub fn set_routes(&self, routes: Routes) {
+        let routes = Arc::new(routes);
+        {
+            let mut dbs = self.dbs.lock().unwrap_or_else(PoisonError::into_inner);
+            dbs.retain(|db_ref, db| {
+                routes.pool_data(db_ref).is_some_and(|n| n.map_or(self.pool_data, |n| n as usize) == db.size)
+            });
+        }
+        *self.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(routes);
+    }
+
+    pub fn routes(&self) -> Option<Arc<Routes>> {
+        read(&self.routes).clone()
+    }
+
+    /// Bytes free in the budget now (tests, the report).
+    pub fn bytes_free(&self) -> usize {
+        self.budget.free()
+    }
+
+    /// What was counted for the report.
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// For the report: requests of a database that waited for a connection since the last call,
+    /// and its connections now.
+    pub fn pool_counts(&self, db_ref: &str) -> (u64, u64) {
+        let db = self.dbs.lock().unwrap_or_else(PoisonError::into_inner).get(db_ref).cloned();
+        db.map_or((0, 0), |db| {
+            let waited = db.user.take_waited() + db.service.take_waited();
+            let open = db.user.out() + db.user.idle() + db.service.out() + db.service.idle();
+            (waited, u64::try_from(open).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// Closes idle connections past their time.
+    pub fn sweep(&self) {
+        let dbs: Vec<_> = self.dbs.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
+        let now = std::time::Instant::now();
+        for db in dbs {
+            db.user.sweep(now);
+            db.service.sweep(now);
+        }
+    }
+
+    fn db(&self, db_ref: &str, pool_data: Option<u32>) -> Arc<Db<C::D>> {
+        let mut dbs = self.dbs.lock().unwrap_or_else(PoisonError::into_inner);
+        dbs.entry(db_ref.to_owned())
+            .or_insert_with(|| {
+                // One cap for both logins; `oxa_service` leaves the last place to visitors.
+                let size = pool_data.map_or(self.pool_data, |n| n as usize).max(1);
+                let cap = Arc::new(tokio::sync::Semaphore::new(size));
+                let service = Arc::new(Pool::sharing(
+                    self.connect.dialer(db_ref, Login::Service),
+                    cap.clone(),
+                    size.saturating_sub(1).max(1),
+                ));
+                let user = Arc::new(Pool::sharing(self.connect.dialer(db_ref, Login::Authenticator), cap, size));
+                let (u, s): (Arc<dyn Room>, Arc<dyn Room>) = (user.clone(), service.clone());
+                user.give_room(Arc::downgrade(&s));
+                service.give_room(Arc::downgrade(&u));
+                Arc::new(Db {
+                    bytes: self.budget.project(),
+                    places: Arc::new(tokio::sync::Semaphore::new(PLACES)),
+                    size,
+                    user,
+                    service,
+                    cache: RwLock::new(None),
+                    loading: tokio::sync::Mutex::new(()),
+                    stale: AtomicBool::new(false),
+                    unset: Mutex::new(None),
+                })
+            })
+            .clone()
+    }
+
+    async fn cache(&self, db: &Db<C::D>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
+        let unset = *db.unset.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, code)) = unset
+            && at.elapsed() < SETUP_AGAIN
+        {
+            self.report.error(db_ref, code);
+            return Err(not_set_up());
+        }
+        let stale = db.stale.load(Ordering::Acquire) || db.user.take_stale() || db.service.take_stale();
+        if stale {
+            db.stale.store(true, Ordering::Release);
+        }
+        let current =
+            |db: &Db<C::D>| read(&db.cache).as_ref().filter(|(_, s)| s.as_slice() == schemas).map(|(c, _)| c.clone());
+        if !stale && let Some(c) = current(db) {
+            return Ok(c);
+        }
+        let _one = db.loading.lock().await;
+        if !db.stale.load(Ordering::Acquire)
+            && let Some(c) = current(db)
+        {
+            return Ok(c);
+        }
+        db.stale.store(false, Ordering::Release);
+        let loaded = cache::load(&db.user, &*self.connect.canceller(), schemas, Instant::now() + LOAD_WITHIN)
+            .await
+            .map_err(|e| {
+                db.stale.store(true, Ordering::Release);
+                if let cache::LoadError::Setup(code) = e {
+                    tracing::warn!(db = db_ref, error = code, "the database is not set up for the Data API");
+                    self.report.error(db_ref, code);
+                    *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
+                    return not_set_up();
+                }
+                tracing::warn!(error = ?e, "the schema cache could not be loaded");
+                unavailable(2)
+            })?;
+        *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.report.cleared(db_ref);
+        let loaded = Arc::new(loaded);
+        *db.cache.write().unwrap_or_else(PoisonError::into_inner) = Some((loaded.clone(), schemas.to_vec()));
+        Ok(loaded)
+    }
+
+    /// One request. Its body is read only once the request is known to be planned; the answer is
+    /// charged to the budget of bytes until it is written, through the connection's
+    /// [`Ledger`] when the request carries one in its extensions.
+    pub async fn handle<B>(&self, req: Request<B>) -> Result<Sent, Infallible>
+    where
+        B: hyper::body::Body<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (parts, body) = req.into_parts();
+        let cors = below_rest(parts.uri.path());
+        if cors && parts.method == Method::OPTIONS && parts.headers.contains_key("access-control-request-method") {
+            return Ok(preflight());
+        }
+        let started = Instant::now();
+        let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
+        let mut kept = Kept::default();
+        // Only a write has a body; it is read once the request is known to be planned (`answer`).
+        let mut body = std::pin::pin!(body);
+        let written = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body.as_mut());
+        let answer =
+            self.answer(&parts.method, &parts.uri, &parts.headers, written, &mut kept).await.unwrap_or_else(|a| a);
+        let mut sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
+        sent.body_mut().keep(kept.place);
+        if cors && !kept.secret_from_browser {
+            allow_any_origin(sent.headers_mut());
+        }
+        if let Some(db_ref) = kept.db_ref {
+            let status = sent.status().as_u16();
+            self.report.answered(&db_ref, status, started.elapsed(), status == 503);
+        }
+        if !kept.body_done && !body.is_end_stream() {
+            crate::budget::drain(&self.budget, body, crate::plan::BODY_MAX, DRAIN_WITHIN).await;
+        }
+        Ok(sent)
+    }
+
+    /// The answer, charged to the budget (to its project's share) until it is taken; `503` when
+    /// there is no room within the queue's wait. `held`: what its rows were charged as they came.
+    async fn charged(
+        &self,
+        answer: Answer,
+        project: Option<&Arc<tokio::sync::Semaphore>>,
+        mut held: Charge,
+        ledger: Option<Arc<Ledger>>,
+    ) -> Sent {
+        let (head, body) = answer.into_parts();
+        if body.len() < SMALL {
+            return Response::from_parts(head, Charged::plain(body));
+        }
+        held.give_back(held.bytes().saturating_sub(body.len()));
+        let more = body.len() - held.bytes();
+        if more > 0 {
+            match self.budget.charge(project, more, Instant::now() + QUEUE_WAIT).await {
+                Some(rest) => held.merge(rest),
+                None => return busy().map(Charged::plain),
+            }
+        }
+        Response::from_parts(head, Charged::new(body, held, ledger))
+    }
+
+    async fn answer<B>(
+        &self,
+        method: &Method,
+        uri: &hyper::Uri,
+        headers: &HeaderMap,
+        body: Option<B>,
+        kept: &mut Kept,
+    ) -> Result<Answer, Answer>
+    where
+        B: hyper::body::Body<Data = Bytes>,
+    {
+        let path = uri.path();
+        if path == "/healthz" {
+            let routes = self.routes();
+            let body = json!({
+                "generation": routes.as_ref().map(|r| r.generation),
+                "databases": routes.as_ref().map_or(0, |r| r.databases()),
+            });
+            return Ok(json_answer(StatusCode::OK, &body));
+        }
+        let Some(routes) = self.routes() else { return Err(unavailable(5)) };
+        let host = host_of(headers).ok_or_else(not_found)?;
+        let target = routes.target(&host, path).ok_or_else(not_found)?;
+        let served = target.served.clone();
+        kept.db_ref = Some(served.db.db_ref.clone());
+        // `/rpc/<function>`, else `/<relation>`.
+        let function = target.rest.strip_prefix("/rpc/").map(|f| relation_of(&format!("/{f}")).ok_or_else(not_found));
+        let function = function.transpose()?;
+        let relation = match &function {
+            Some(_) => String::new(),
+            None => relation_of(target.rest).ok_or_else(not_found)?,
+        };
+        if function.is_some() && method != Method::GET && method != Method::HEAD && method != Method::POST {
+            return Err(error(StatusCode::METHOD_NOT_ALLOWED, "PGRST117", "Unsupported HTTP method".to_owned()));
+        }
+        let writes = if method == Method::GET || method == Method::HEAD {
+            false
+        } else if method == Method::POST || method == Method::PATCH || method == Method::DELETE {
+            true
+        } else {
+            return Err(error(StatusCode::METHOD_NOT_ALLOWED, "PGRST117", "Unsupported HTTP method".to_owned()));
+        };
+        let media = media(headers).map_err(|asked| {
+            error(StatusCode::NOT_ACCEPTABLE, "PGRST107", format!("None of these media types are available: {asked}"))
+        })?;
+        let caller = self.caller(&served, headers, &mut kept.secret_from_browser)?;
+        let role = match caller {
+            Caller::Anon => Role::Anon,
+            Caller::User { .. } => Role::Authenticated,
+            Caller::Service => Role::Service,
+        };
+
+        let exposed = crate::catalog::exposed(&served.db.settings.schemas);
+        let profile = if writes { "content-profile" } else { "accept-profile" };
+        let schema = match headers.get(profile).and_then(|v| v.to_str().ok()) {
+            Some(p) if exposed.iter().any(|s| s == p) => p.to_owned(),
+            Some(p) => {
+                return Err(error_full(
+                    StatusCode::NOT_ACCEPTABLE,
+                    "PGRST106",
+                    format!("Invalid schema: {p}"),
+                    None,
+                    Some(format!("Only the following schemas are exposed: {}", exposed.join(", "))),
+                ));
+            }
+            None => exposed.first().cloned().ok_or_else(not_found)?,
+        };
+        let db = self.db(&served.db.db_ref, served.db.pool_data);
+        kept.place = Some(db.places.clone().try_acquire_owned().map_err(|_| busy())?);
+        kept.project = Some(db.bytes.clone());
+        let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
+        let (schema_cache, own_timeout, default_timeout) = match role {
+            Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),
+            Role::Authenticated => (&cache.authenticated, cache.timeouts.authenticated, USER_TIMEOUT_MS),
+            Role::Service => (&cache.service_role, cache.timeouts.service_role, USER_TIMEOUT_MS),
+        };
+
+        // The body last, and only for a request that will be planned: host, path, method, media
+        // type, key, token and schema are known, and so is the table. What arrives is charged to
+        // the project's share of the budget; the charge is held until the answer is built.
+        let (body, _body_charge) = match body {
+            None => (None, Charge::default()),
+            Some(_) if function.is_none() && schema_cache.find(&schema, &relation).is_none() => {
+                return Err(error_with(
+                    StatusCode::NOT_FOUND,
+                    "PGRST205",
+                    format!("Could not find the table '{schema}.{relation}' in the schema cache"),
+                    None,
+                ));
+            }
+            Some(body) => {
+                let until = Instant::now() + BODY_WITHIN;
+                match crate::budget::read_body(&self.budget, &db.bytes, body, crate::plan::BODY_MAX, until, QUEUE_WAIT)
+                    .await
+                {
+                    Ok((bytes, charge)) => {
+                        kept.body_done = true;
+                        (Some(bytes), charge)
+                    }
+                    Err(BodyError::NoRoom) => return Err(busy()),
+                    Err(BodyError::TooLarge) => {
+                        return Err(error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "PGRST413",
+                            "The request body is too large".to_owned(),
+                        ));
+                    }
+                    Err(BodyError::Late) => {
+                        kept.body_done = true;
+                        return Err(error(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "PGRST000",
+                            "The request body did not arrive in time".to_owned(),
+                        ));
+                    }
+                    Err(BodyError::Broken) => {
+                        kept.body_done = true;
+                        return Err(error(
+                            StatusCode::BAD_REQUEST,
+                            "PGRST102",
+                            "The request body could not be read".to_owned(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        // A call by GET: the parameters named like an argument of the function are its arguments.
+        let mut get_args: Vec<(String, ArgValue)> = Vec::new();
+        let query_text = match &function {
+            Some(name) if !writes => {
+                let names: Vec<&str> = schema_cache
+                    .functions(&schema, name)
+                    .flat_map(|f| f.args.iter().map(|a| a.name.as_str()))
+                    .collect();
+                let mut rest = Vec::new();
+                for pair in uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    let key = crate::parse::decode(k)
+                        .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+                    if !key.is_empty() && names.contains(&key.as_str()) {
+                        let value = crate::parse::decode(v)
+                            .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+                        // A repeated one is an array.
+                        match get_args.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, ArgValue::Json(Value::Array(items)))) => items.push(Value::String(value)),
+                            Some((_, first)) => {
+                                let ArgValue::Text(text) = std::mem::replace(first, ArgValue::Null) else { continue };
+                                *first = ArgValue::Json(Value::Array(vec![Value::String(text), Value::String(value)]));
+                            }
+                            None => get_args.push((key, ArgValue::Text(value))),
+                        }
+                    } else {
+                        rest.push(pair);
+                    }
+                }
+                rest.join("&")
+            }
+            _ => uri.query().unwrap_or("").to_owned(),
+        };
+        let mut query = parse_query(&query_text, &self.parse_limits).map_err(|e| {
+            let status = if e.code == RANGE_CODE { StatusCode::RANGE_NOT_SATISFIABLE } else { StatusCode::BAD_REQUEST };
+            error_with(status, e.code, e.message, e.details)
+        })?;
+        match range_header(headers) {
+            Some(Ok(range)) => apply_range(&mut query, range),
+            Some(Err(())) => {
+                return Err(error_with(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    RANGE_CODE,
+                    "Requested range not satisfiable".to_owned(),
+                    Some(
+                        "The lower boundary must be lower than or equal to the upper boundary in the Range header."
+                            .into(),
+                    ),
+                ));
+            }
+            None => {}
+        }
+        let wants_count = prefer(headers, "count=exact");
+        let count = if wants_count && (role != Role::Anon || served.db.settings.anon_exact_count) {
+            Count::Exact
+        } else {
+            Count::None
+        };
+        let limits = PlanLimits { max_rows: served.db.settings.max_rows, ..PlanLimits::default() };
+        let refused = |e: crate::plan::PlanError| {
+            let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
+            error_full(status, e.code, e.message, e.details, e.hint)
+        };
+        let representation = prefer(headers, "return=representation");
+        let mut called = None;
+        let plan = if let Some(name) = &function {
+            let raw = body.as_deref().filter(|b| !b.iter().all(u8::is_ascii_whitespace));
+            let mut args = get_args;
+            let mut objects = 1;
+            let text = match raw {
+                Some(bytes) => {
+                    let value: Value = serde_json::from_slice(bytes)
+                        .map_err(|_| error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned()))?;
+                    let (named, count) = crate::plan::body_args(value).ok_or_else(|| {
+                        error(StatusCode::BAD_REQUEST, "PGRST102", "All object keys must match".to_owned())
+                    })?;
+                    args.extend(named);
+                    objects = count;
+                    Some(
+                        std::str::from_utf8(bytes).map_err(|_| {
+                            error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned())
+                        })?,
+                    )
+                }
+                None if writes => Some("{}"),
+                None => None,
+            };
+            let call = Call {
+                schema: &schema,
+                name,
+                args: &args,
+                body: text,
+                objects,
+                single_object: prefer(headers, "params=single-object"),
+                post: writes,
+                query: &query,
+                count,
+                role,
+            };
+            let crate::plan::Called { plan, shape, volatile } =
+                plan_call(schema_cache, &call, &limits).map_err(refused)?;
+            called = Some((shape, volatile));
+            plan
+        } else if writes {
+            let columns = query.columns.as_deref();
+            let read = |array| crate::plan::read_body(body.as_deref().unwrap_or_default(), columns, array);
+            let insert_body;
+            let update_body;
+            let kind = if method == Method::POST {
+                insert_body = read(true).map_err(refused)?;
+                let conflict = if prefer(headers, "resolution=merge-duplicates") {
+                    Some(Conflict::Merge)
+                } else if prefer(headers, "resolution=ignore-duplicates") {
+                    Some(Conflict::Ignore)
+                } else {
+                    None
+                };
+                WriteKind::Insert { body: &insert_body, conflict }
+            } else if method == Method::PATCH {
+                update_body = read(false).map_err(refused)?;
+                WriteKind::Update { body: &update_body }
+            } else {
+                WriteKind::Delete
+            };
+            let missing_default = prefer(headers, "missing=default");
+            let spec = Write {
+                schema: &schema,
+                relation: &relation,
+                query: &query,
+                role,
+                kind,
+                representation,
+                missing_default,
+            };
+            plan_write(schema_cache, &spec, &limits).map_err(refused)?
+        } else {
+            let read_spec = Read { schema: &schema, relation: &relation, query: &query, count, role };
+            plan_read(schema_cache, &read_spec, &limits).map_err(refused)?
+        };
+
+        let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
+        let claims = match &caller {
+            Caller::User { claims } => claims.clone(),
+            Caller::Anon => json!({ "role": "anon" }),
+            Caller::Service => json!({ "role": "service_role" }),
+        };
+        let claims_text = claims.to_string();
+        let sub = claims.get("sub").and_then(Value::as_str).unwrap_or("");
+        let headers_text = request_headers(headers);
+        let cookies_text = request_cookies(headers);
+        let search_path = search_path(&schema);
+        // A call runs read-only unless it is a POST of a volatile function.
+        let read_only = called.map_or(!writes, |(_, volatile)| !(writes && volatile));
+        let write = called.map_or(writes, |(_, volatile)| writes && volatile);
+        let role_name = caller.role();
+        let (sub, method_name, path) = (sub.to_owned(), method.as_str().to_owned(), path.to_owned());
+        let started = Instant::now();
+        let (queue, deadline) = (started + QUEUE_WAIT, started + Duration::from_millis(timeout_ms) + CANCEL_AFTER);
+        let pool = if role == Role::Service { db.service.clone() } else { db.user.clone() };
+        let cancel = self.connect.canceller();
+        let (db_run, cache_version) = (db.clone(), cache.version.clone());
+        let (budget, bytes) = (self.budget.clone(), db.bytes.clone());
+        // Once taken, a connection finishes its request in a task of its own, even when the client
+        // goes away meanwhile (hyper then drops this future): it goes back to the pool clean instead
+        // of being closed mid-exchange, and a write that was sent runs to its end. The deadline still
+        // bounds it.
+        let task = tokio::spawn(async move {
+            let settings = crate::pipeline::Settings {
+                role: role_name,
+                claims: &claims_text,
+                sub: &sub,
+                method: &method_name,
+                path: &path,
+                headers: &headers_text,
+                cookies: &cookies_text,
+                statement_timeout_ms: timeout_ms,
+                search_path: &search_path,
+                work_mem: "4MB",
+                read_only,
+            };
+            let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
+            let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
+            let request = RunRequest {
+                settings,
+                sql: &plan.sql,
+                types: &types,
+                params: &values,
+                write,
+                queue,
+                deadline,
+                rows: Some(crate::budget::Room {
+                    budget: &budget,
+                    project: &bytes,
+                    wait: QUEUE_WAIT,
+                    by: deadline - ROOM_BEFORE_DEADLINE,
+                }),
+            };
+            let ran = run(&pool, &*cancel, &request).await;
+            if let Ok(ran) = &ran
+                && (ran.version.as_ref().is_some_and(|v| cache_version.as_ref() != Some(v))
+                    || ran.outcome.schema_changed)
+            {
+                db_run.stale.store(true, Ordering::Release);
+            }
+            ran
+        });
+        let Ok(ran) = task.await else {
+            return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "PGRST000", "the request's task failed".into()));
+        };
+        let mut ran = match ran {
+            Ok(ran) => ran,
+            // No connection within the queue's wait, or none could be opened.
+            Err(Failure::Unavailable(_)) => return Err(unavailable(2)),
+            Err(Failure::Lost(_)) => return Err(unavailable(1)),
+            Err(Failure::Deadline) => {
+                return Err(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "57014",
+                    "canceling statement due to statement timeout".to_owned(),
+                ));
+            }
+        };
+        if ran.outcome.over_budget {
+            return Err(busy());
+        }
+        if let Err(e) = &ran.outcome.answered {
+            return Err(server_error(e, role));
+        }
+        // The rows' charge goes on with the answer built from them.
+        kept.held = std::mem::take(&mut ran.outcome.charge);
+        let offset = if writes && called.is_none() {
+            0
+        } else {
+            query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value)
+        };
+        let mut page = rows_body(std::mem::take(&mut ran.outcome.rows), offset).ok_or_else(|| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PGRST000",
+                "the database answered what the plan did not ask".into(),
+            )
+        })?;
+        if let Some((shape, _)) = called {
+            return call_answer(method, shape, page, media);
+        }
+        if writes {
+            // An upsert that merges and inserted nothing: 200.
+            let merged = method == Method::POST
+                && prefer(headers, "resolution=merge-duplicates")
+                && page.total.is_some_and(|inserted| inserted == 0);
+            return write_answer(method, representation, merged, page, media);
+        }
+        // As PostgREST: with a known total, a page that does not hold every row is partial, and one
+        // that starts past the end cannot be given.
+        let status = match page.total {
+            Some(total) if offset > total => {
+                let mut a = error_with(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    RANGE_CODE,
+                    "Requested range not satisfiable".to_owned(),
+                    Some(format!("An offset of {offset} was requested, but there are only {total} rows.")),
+                );
+                if let Ok(v) = HeaderValue::from_str(&format!("*/{total}")) {
+                    a.headers_mut().insert("content-range", v);
+                }
+                return Err(a);
+            }
+            Some(total) if page.rows < total => StatusCode::PARTIAL_CONTENT,
+            _ => StatusCode::OK,
+        };
+        let (body, content_type) = match media {
+            Media::Json => (page.array(), "application/json; charset=utf-8"),
+            Media::Object => {
+                if page.rows != 1 {
+                    return Err(error_with(
+                        StatusCode::NOT_ACCEPTABLE,
+                        "PGRST116",
+                        "Cannot coerce the result to a single JSON object".to_owned(),
+                        Some(format!("The result contains {} rows", page.rows)),
+                    ));
+                }
+                // The array of one row without its brackets.
+                (page.object(), "application/vnd.pgrst.object+json; charset=utf-8")
+            }
+        };
+        let mut answer = Response::new(if method == Method::HEAD { Bytes::new().into() } else { body });
+        *answer.status_mut() = status;
+        let h = answer.headers_mut();
+        h.insert("content-type", HeaderValue::from_static(content_type));
+        if let Ok(v) = HeaderValue::from_str(&page.range) {
+            h.insert("content-range", v);
+        }
+        Ok(answer)
+    }
+
+    /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
+    /// answer.
+    fn caller(&self, served: &Served, headers: &HeaderMap, secret_from_browser: &mut bool) -> Result<Caller, Answer> {
+        let revocations = read(&self.revocations);
+        if revocations.seq.is_none() {
+            // A restarted service serves no token before it has read the whole window.
+            return Err(unavailable(1));
+        }
+        let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let presented = Presented {
+            apikey: text("apikey"),
+            authorization: text("authorization"),
+            from_browser: headers.contains_key("origin") || headers.contains_key("sec-fetch-site"),
+        };
+        let now = unix_now();
+        let now_text = crate::revocations::rfc3339(now);
+        let project = served.db.project_id.as_str();
+        // The address it came in by says which kind of token it may be, not a claim.
+        let preview = !served.db.path.is_empty();
+        resolve(served, &presented, now, &now_text, |claims| revocations.revoked(project, preview, claims)).map_err(
+            |r| {
+                if let Refused::SecretFromBrowser { sha256 } = &r {
+                    *secret_from_browser = true;
+                    // The data report tells the project's admins (by the key's hash, never the key).
+                    self.report.exposed(&served.db.db_ref, sha256, &now_text);
+                }
+                error(StatusCode::UNAUTHORIZED, "PGRST301", "Invalid API key or token".to_owned())
+            },
+        )
+    }
+}
+
+/// `/rest/v1…` or `/preview/<name>/rest/v1…`, served here or not.
+fn below_rest(path: &str) -> bool {
+    let rest = |p: &str| p.strip_prefix("/rest/v1").is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    rest(path) || path.strip_prefix("/preview/").and_then(|p| p.find('/').map(|i| &p[i..])).is_some_and(rest)
+}
+
+/// Any origin may call: no cookie is read or set here, so credentials are never allowed. The
+/// answer is the same for every origin (`*`), so it needs no `Vary`.
+fn allow_any_origin(headers: &mut HeaderMap) {
+    headers.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+    headers.insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static("content-range, content-profile, preference-applied, location, retry-after"),
+    );
+}
+
+/// The answer to a browser's preflight, the same for every address and key: it is asked without
+/// the key, costs no database and is not counted. `authorization` is named because `*` never
+/// covers it; `*` covers an app's own headers. Good for two hours, so a page pays for one and not
+/// for one per call.
+fn preflight() -> Sent {
+    let mut answer = Response::new(Charged::plain(Bytes::new().into()));
+    *answer.status_mut() = StatusCode::NO_CONTENT;
+    let headers = answer.headers_mut();
+    allow_any_origin(headers);
+    headers.insert("access-control-allow-methods", HeaderValue::from_static("GET, HEAD, POST, PATCH, PUT, DELETE"));
+    headers.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static(
+            "authorization, apikey, content-type, prefer, range, range-unit, accept-profile, content-profile, \
+             x-client-info, *",
+        ),
+    );
+    headers.insert("access-control-max-age", HeaderValue::from_static("7200"));
+    answer
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The `Host` header without its port, lower case.
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get("host")?.to_str().ok()?;
+    let host =
+        host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
+    (!host.is_empty() && !host.contains('[')).then(|| host.to_ascii_lowercase())
+}
+
+/// `/<relation>`: one segment, percent-decoded.
+fn relation_of(rest: &str) -> Option<String> {
+    let segment = rest.strip_prefix('/')?;
+    if segment.is_empty() || segment.contains('/') {
+        return None;
+    }
+    let bytes = percent_decode(segment)?;
+    String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+}
+
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Whether a `Prefer` header holds `want`.
+fn prefer(headers: &HeaderMap, want: &str) -> bool {
+    headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|p| p.trim().eq_ignore_ascii_case(want))
+}
+
+/// `request.headers`: the request's headers by lower-case name; a secret key is left out, so that
+/// SQL never sees one.
+fn request_headers(headers: &HeaderMap) -> String {
+    let mut map = serde_json::Map::new();
+    for (name, value) in headers {
+        let Ok(v) = value.to_str() else { continue };
+        let secret = v.starts_with(crate::token::SECRET_PREFIX)
+            || v.split_once(' ').is_some_and(|(_, t)| t.trim().starts_with(crate::token::SECRET_PREFIX));
+        if !secret && name.as_str() != "cookie" {
+            map.insert(name.as_str().to_owned(), Value::String(v.to_owned()));
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// `request.cookies`: the `Cookie` header as an object.
+fn request_cookies(headers: &HeaderMap) -> String {
+    let mut map = serde_json::Map::new();
+    for value in headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok()) {
+        for pair in value.split(';') {
+            if let Some((k, v)) = pair.split_once('=') {
+                map.insert(k.trim().to_owned(), Value::String(v.trim().to_owned()));
+            }
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// The schema asked for, then `public` (PostgREST's `db-extra-search-path`).
+fn search_path(schema: &str) -> String {
+    let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
+    if schema == "public" { quoted } else { format!("{quoted}, \"public\"") }
+}
+
+/// The SQLSTATE-like code of a range that cannot be given (416).
+const RANGE_CODE: &str = "PGRST103";
+
+/// What a read may give back: JSON, or one object (`application/vnd.pgrst.object+json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Media {
+    Json,
+    Object,
+}
+
+/// The media type of the answer from `Accept`, the first in the list this server makes (no
+/// `Accept` is JSON); `Err` with the list when it makes none of them (CSV is not made yet).
+fn media(headers: &HeaderMap) -> Result<Media, String> {
+    let Some(accept) = headers.get("accept") else { return Ok(Media::Json) };
+    let text = accept.to_str().unwrap_or("");
+    if text.trim().is_empty() {
+        return Ok(Media::Json);
+    }
+    for item in text.split(',') {
+        let mt = item.split(';').next().unwrap_or("").trim();
+        if ["application/json", "*/*", "application/*"].iter().any(|m| mt.eq_ignore_ascii_case(m)) {
+            return Ok(Media::Json);
+        }
+        if ["application/vnd.pgrst.object+json", "application/vnd.pgrst.object"]
+            .iter()
+            .any(|m| mt.eq_ignore_ascii_case(m))
+        {
+            return Ok(Media::Object);
+        }
+    }
+    Err(text.chars().filter(|c| !c.is_control()).take(200).collect())
+}
+
+/// The `Range` header as PostgREST reads it (`0-9`, `5-`; anything else is no range): the first
+/// row and the last, if given; `Err` when the last comes before the first (416).
+fn range_header(headers: &HeaderMap) -> Option<Result<(u64, Option<u64>), ()>> {
+    let v = headers.get("range")?.to_str().ok()?;
+    let (first, last) = v.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(first) || !(last.is_empty() || digits(last)) {
+        return None;
+    }
+    let first = first.parse::<u64>().unwrap_or(u64::MAX);
+    let last = (!last.is_empty()).then(|| last.parse::<u64>().unwrap_or(u64::MAX));
+    Some(if last.is_some_and(|l| l < first) { Err(()) } else { Ok((first, last)) })
+}
+
+/// Narrows the top level's `limit` and `offset` to `range`, as PostgREST intersects the two.
+fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>)) {
+    let top = |list: &[crate::parse::Scoped<u64>]| list.iter().find(|s| s.path.is_empty()).map(|s| s.value);
+    let offset = top(&query.offset).unwrap_or(0);
+    let end = top(&query.limit).map(|l| offset.saturating_add(l)); // one past the last row
+    let from = offset.max(first);
+    let to = match (end, last) {
+        (Some(e), Some(l)) => Some(e.min(l.saturating_add(1))),
+        (Some(e), None) => Some(e),
+        (None, Some(l)) => Some(l.saturating_add(1)),
+        (None, None) => None,
+    };
+    query.offset.retain(|s| !s.path.is_empty());
+    query.limit.retain(|s| !s.path.is_empty());
+    query.offset.push(crate::parse::Scoped { path: Vec::new(), value: from });
+    if let Some(to) = to {
+        query.limit.push(crate::parse::Scoped { path: Vec::new(), value: to.saturating_sub(from) });
+    }
+}
+
+/// The answer of a call: nothing (`204`), the one value or row itself, or the rows.
+fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> Result<Answer, Answer> {
+    let body = match shape {
+        Shape::Void => {
+            let mut answer = Response::new(Bytes::new().into());
+            *answer.status_mut() = StatusCode::NO_CONTENT;
+            answer.headers_mut().insert("content-range", HeaderValue::from_static("0-0/*"));
+            return Ok(answer);
+        }
+        // The array of one without its brackets; `null` when there was no row.
+        Shape::One if page.rows == 1 => page.object(),
+        Shape::One => Bytes::from_static(b"null").into(),
+        Shape::Many => match media {
+            Media::Json => page.array(),
+            Media::Object => {
+                if page.rows != 1 {
+                    return Err(error_with(
+                        StatusCode::NOT_ACCEPTABLE,
+                        "PGRST116",
+                        "Cannot coerce the result to a single JSON object".to_owned(),
+                        Some(format!("The result contains {} rows", page.rows)),
+                    ));
+                }
+                page.object()
+            }
+        },
+    };
+    let content_type = if shape == Shape::Many && media == Media::Object {
+        "application/vnd.pgrst.object+json; charset=utf-8"
+    } else {
+        "application/json; charset=utf-8"
+    };
+    let mut answer = Response::new(if *method == Method::HEAD { Bytes::new().into() } else { body });
+    let h = answer.headers_mut();
+    h.insert("content-type", HeaderValue::from_static(content_type));
+    if let Ok(v) = HeaderValue::from_str(&page.range) {
+        h.insert("content-range", v);
+    }
+    Ok(answer)
+}
+
+/// The answer of a write, as PostgREST gives it: `201` for an insert (`200` for an upsert that
+/// only merged), else `200`, or `204` without the rows; `Content-Range` `*/*` for an insert or a delete.
+fn write_answer(
+    method: &Method,
+    representation: bool,
+    merged: bool,
+    mut page: Page,
+    media: Media,
+) -> Result<Answer, Answer> {
+    if *method == Method::POST || *method == Method::DELETE {
+        page.range = "*/*".to_owned();
+    }
+    let status = if merged {
+        StatusCode::OK
+    } else if *method == Method::POST {
+        StatusCode::CREATED
+    } else if representation {
+        StatusCode::OK
+    } else {
+        StatusCode::NO_CONTENT
+    };
+    let (body, content_type) = match (representation, media) {
+        (false, _) => (Bytes::new().into(), None),
+        (true, Media::Json) => (page.array(), Some("application/json; charset=utf-8")),
+        (true, Media::Object) => {
+            if page.rows != 1 {
+                return Err(error_with(
+                    StatusCode::NOT_ACCEPTABLE,
+                    "PGRST116",
+                    "Cannot coerce the result to a single JSON object".to_owned(),
+                    Some(format!("The result contains {} rows", page.rows)),
+                ));
+            }
+            (page.object(), Some("application/vnd.pgrst.object+json; charset=utf-8"))
+        }
+    };
+    let mut answer = Response::new(body);
+    *answer.status_mut() = status;
+    let h = answer.headers_mut();
+    if let Some(content_type) = content_type {
+        h.insert("content-type", HeaderValue::from_static(content_type));
+    }
+    if let Ok(v) = HeaderValue::from_str(&page.range) {
+        h.insert("content-range", v);
+    }
+    Ok(answer)
+}
+
+/// One page of a read.
+struct Page {
+    /// The rows, each a JSON object.
+    json: Vec<Bytes>,
+    range: String,
+    rows: u64,
+    total: Option<u64>,
+}
+
+impl Page {
+    fn array(&mut self) -> Payload {
+        Payload::rows(std::mem::take(&mut self.json), true)
+    }
+
+    /// The one row, without the array's brackets.
+    fn object(&mut self) -> Payload {
+        Payload::rows(std::mem::take(&mut self.json), false)
+    }
+}
+
+/// The page of the rows `(total, j)` and its `Content-Range`.
+fn rows_body(rows: Vec<Bytes>, offset: u64) -> Option<Page> {
+    let mut json = Vec::with_capacity(rows.len());
+    let mut total: Option<String> = None;
+    for row in rows {
+        let values = data_row(&row).ok()?;
+        let [t, j]: [Option<Bytes>; 2] = values.try_into().ok()?;
+        if total.is_none() {
+            total = t.map(|t| String::from_utf8_lossy(&t).into_owned());
+        }
+        json.extend(j);
+    }
+    let rows = json.len() as u64;
+    let counted = total.as_deref().and_then(|t| t.parse::<u64>().ok());
+    let total = total.unwrap_or_else(|| "*".to_owned());
+    let range = if rows > 0 { format!("{offset}-{}/{total}", offset + rows - 1) } else { format!("*/{total}") };
+    Some(Page { json, range, rows, total: counted })
+}
+
+fn json_answer(status: StatusCode, body: &Value) -> Answer {
+    let mut answer = Response::new(Bytes::from(body.to_string()).into());
+    *answer.status_mut() = status;
+    answer.headers_mut().insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));
+    answer
+}
+
+fn error_with(status: StatusCode, code: &str, message: String, details: Option<String>) -> Answer {
+    error_full(status, code, message, details.map(Value::String), None)
+}
+
+fn error_full(status: StatusCode, code: &str, message: String, details: Option<Value>, hint: Option<String>) -> Answer {
+    json_answer(status, &json!({ "code": code, "message": message, "details": details, "hint": hint }))
+}
+
+fn error(status: StatusCode, code: &str, message: String) -> Answer {
+    error_with(status, code, message, None)
+}
+
+fn not_found() -> Answer {
+    error(StatusCode::NOT_FOUND, "PGRST125", "Invalid path specified in request URL".to_owned())
+}
+
+/// The database lacks what the platform sets up with the API (the project's state shows it, and
+/// the node puts it back at its next start or update).
+fn not_set_up() -> Answer {
+    let mut a = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PGRST002",
+        "The Data API is not set up on this database yet. Retrying.".to_owned(),
+    );
+    a.headers_mut().insert("retry-after", HeaderValue::from(SETUP_AGAIN.as_secs()));
+    a
+}
+
+/// No room in the budget of bytes within the queue's wait.
+fn busy() -> Answer {
+    let mut a = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PGRST001",
+        "Too much is being sent or answered at once; try again".to_owned(),
+    );
+    a.headers_mut().insert("retry-after", HeaderValue::from(1u32));
+    a
+}
+
+fn unavailable(retry_after: u32) -> Answer {
+    let mut a = error(StatusCode::SERVICE_UNAVAILABLE, "PGRST001", "The database is not available now".to_owned());
+    a.headers_mut().insert("retry-after", HeaderValue::from(retry_after));
+    a
+}
+
+/// A database error as PostgREST answers it.
+fn server_error(e: &ServerError, role: Role) -> Answer {
+    let status = match e.code.as_str() {
+        "42501" if role == Role::Anon => StatusCode::UNAUTHORIZED,
+        "42501" => StatusCode::FORBIDDEN,
+        "23503" | "23505" => StatusCode::CONFLICT,
+        "25006" => StatusCode::METHOD_NOT_ALLOWED,
+        "42P01" | "42883" => StatusCode::NOT_FOUND,
+        "53300" | "53400" | "57P01" | "57P02" | "57P03" => StatusCode::SERVICE_UNAVAILABLE,
+        c if c.starts_with("22") || c.starts_with("23") => StatusCode::BAD_REQUEST,
+        c if c.starts_with("P0") => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_answer(status, &json!({ "code": e.code, "message": e.message, "details": e.detail, "hint": e.hint }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use bytes::{BufMut, Bytes, BytesMut};
+    use hyper::header::{HeaderMap, HeaderValue};
+
+    use super::{
+        Media, apply_range, host_of, media, prefer, range_header, relation_of, request_cookies, request_headers,
+        rows_body, search_path,
+    };
+
+    fn row(values: &[Option<&str>]) -> Bytes {
+        let mut b = BytesMut::new();
+        b.put_i16(i16::try_from(values.len()).unwrap());
+        for v in values {
+            match v {
+                Some(v) => {
+                    b.put_i32(i32::try_from(v.len()).unwrap());
+                    b.put_slice(v.as_bytes());
+                }
+                None => b.put_i32(-1),
+            }
+        }
+        b.freeze()
+    }
+
+    #[test]
+    fn rows_become_the_array_and_the_range() {
+        let rows = [row(&[None, Some(r#"{"id":1}"#)]), row(&[None, Some(r#"{"id":2}"#)])];
+        let mut page = rows_body(rows.to_vec(), 10).unwrap();
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
+        assert_eq!(&page.array().part(usize::MAX)[..], br#"[{"id":1},{"id":2}]"#);
+        let page = rows_body(vec![row(&[Some("7"), Some("{}")]), row(&[Some("7"), Some("{}")])], 4).unwrap();
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("4-5/7", 2, Some(7)));
+        let mut page = rows_body(vec![row(&[Some("0"), None])], 0).unwrap();
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
+        assert_eq!(&page.array().part(usize::MAX)[..], b"[]");
+        let page = rows_body(Vec::new(), 3).unwrap();
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("*/*", 0, None));
+        assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's two columns");
+    }
+
+    #[test]
+    fn accept_and_range_are_read_as_postgrest_reads_them() {
+        let with = |name: &'static str, value: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static(value));
+            h
+        };
+        assert_eq!(media(&HeaderMap::new()), Ok(Media::Json));
+        assert_eq!(media(&with("accept", "*/*")), Ok(Media::Json));
+        assert_eq!(media(&with("accept", "application/vnd.pgrst.object+json;nulls=stripped")), Ok(Media::Object));
+        assert_eq!(media(&with("accept", "text/html, application/json;q=0.9")), Ok(Media::Json));
+        assert_eq!(media(&with("accept", "text/csv")), Err("text/csv".to_owned()));
+        assert_eq!(range_header(&with("range", "0-4")), Some(Ok((0, Some(4)))));
+        assert_eq!(range_header(&with("range", "5-")), Some(Ok((5, None))));
+        assert_eq!(range_header(&with("range", "4-2")), Some(Err(())));
+        assert_eq!(range_header(&with("range", "items=1-2")), None, "PostgREST ignores it");
+        assert_eq!(range_header(&with("range", "x")), None);
+        let mut q = crate::parse::parse_query("limit=3", &crate::parse::Limits::default()).unwrap();
+        apply_range(&mut q, (1, Some(10)));
+        assert_eq!((q.offset[0].value, q.limit[0].value), (1, 2), "rows 1 and 2 of 0..3");
+        let mut q = crate::parse::parse_query("offset=2&limit=10", &crate::parse::Limits::default()).unwrap();
+        apply_range(&mut q, (0, Some(4)));
+        assert_eq!((q.offset[0].value, q.limit[0].value), (2, 3), "rows 2..5");
+        let mut q = crate::parse::parse_query("", &crate::parse::Limits::default()).unwrap();
+        apply_range(&mut q, (5, None));
+        assert_eq!((q.offset[0].value, q.limit.len()), (5, 0));
+    }
+
+    #[test]
+    fn the_request_is_read_carefully() {
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("P4K9.apps.example.com:443"));
+        assert_eq!(host_of(&h).as_deref(), Some("p4k9.apps.example.com"));
+        assert_eq!(relation_of("/notes").as_deref(), Some("notes"));
+        assert_eq!(relation_of("/my%20notes").as_deref(), Some("my notes"));
+        assert_eq!(relation_of("/a/b"), None);
+        assert_eq!(relation_of("/"), None);
+        assert_eq!(relation_of("/%zz"), None);
+        h.insert("prefer", HeaderValue::from_static("return=minimal, count=exact"));
+        assert!(prefer(&h, "count=exact"));
+        h.insert("apikey", HeaderValue::from_static("oxs_secret"));
+        h.insert("authorization", HeaderValue::from_static("Bearer oxs_secret"));
+        h.insert("x-app", HeaderValue::from_static("1"));
+        h.insert("cookie", HeaderValue::from_static("a=1; b = 2"));
+        let headers: serde_json::Value = serde_json::from_str(&request_headers(&h)).unwrap();
+        assert!(headers.get("apikey").is_none() && headers.get("authorization").is_none(), "no secret key in SQL");
+        assert_eq!(headers["x-app"], "1");
+        let cookies: serde_json::Value = serde_json::from_str(&request_cookies(&h)).unwrap();
+        assert_eq!(cookies["b"], "2");
+        assert_eq!(search_path("public"), "\"public\"");
+        assert_eq!(search_path("a\"b"), "\"a\"\"b\", \"public\"");
+    }
+}

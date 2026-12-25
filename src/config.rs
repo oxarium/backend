@@ -45,6 +45,9 @@ pub struct FleetConfig {
     pub public_url: String,
     pub overlay_cidr: Ipv4Cidr,
     pub instance_cidr: Ipv4Cidr,
+    /// `DATA_ADDR`: the data listener (`/agent/v1/data/*` for `oxa-data`, mTLS), on the overlay.
+    /// Unset: no listener, and the Data API cannot be switched on.
+    pub data_addr: Option<DataAddr>,
     /// Join attempts per source IP and minute (also the burst).
     pub join_rate_per_minute: u32,
     /// Concurrent agent connections (TLS sessions) accepted.
@@ -102,6 +105,9 @@ pub struct DatabaseConfig {
     pub postgres_image: Option<String>,
     /// Creates the built-in `db-router` system workload when set.
     pub router_image: Option<String>,
+    /// `DATA_IMAGE`: the Data API service (`oxa-data`), a system workload `data` while a project
+    /// has the API on (fleet-protocol.md "Data API service"). Needs `DATA_ADDR` on IPv4.
+    pub data_image: Option<String>,
     /// Replicas of `db-router` when it is first created (operators may change it).
     pub router_replicas: u32,
     /// `db-router`'s memory limit (`ROUTER_MEMORY_MB`): its caps follow from it
@@ -679,6 +685,13 @@ impl Config {
         let databases = parse_databases(&get, &mut errors);
         let compute = parse_compute(&get, &mut errors);
         let auth = parse_auth(&get, &mut errors);
+        // A Data API instance runs on the bridge and reaches only the addresses of its egress
+        // list: the control plane's `data` listener must be an IPv4 address it can reach.
+        if databases.data_image.is_some() && !fleet.data_addr.is_some_and(DataAddr::instances_reach) {
+            errors.push(
+                "DATA_IMAGE needs DATA_ADDR on an IPv4 address instances reach (not loopback), e.g. :8444".into(),
+            );
+        }
         // `<slug>.<AUTH_DOMAIN>` and `<ref>.<APPS_DOMAIN>` must never be the
         // same name: a workspace named like a project's ref would get that
         // project's API host, or an app's default hostname.
@@ -801,6 +814,55 @@ fn is_postgres_url(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
 }
 
+/// `DATA_ADDR`: where the data listener answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataAddr {
+    /// `host:port`, as given.
+    At(SocketAddr),
+    /// `:port`: the overlay address of the node on this machine (a self-hosted server). It is not a
+    /// constant: a server that was restored elsewhere is a new node with an address of its own. For
+    /// a control plane of one process; several replicas name the address they share.
+    OwnNode(u16),
+}
+
+impl DataAddr {
+    fn port(self) -> u16 {
+        match self {
+            Self::At(addr) => addr.port(),
+            Self::OwnNode(port) => port,
+        }
+    }
+
+    /// Whether an instance on the bridge may reach it: IPv4, and not this machine's loopback.
+    fn instances_reach(self) -> bool {
+        match self {
+            Self::At(SocketAddr::V4(addr)) => !addr.ip().is_loopback(),
+            Self::At(SocketAddr::V6(_)) => false,
+            Self::OwnNode(_) => true,
+        }
+    }
+}
+
+/// Never a wildcard: the listener belongs on the overlay, not on every address of the machine.
+fn parse_data_addr(raw: Option<String>, taken: &[u16], errors: &mut Vec<String>) -> Option<DataAddr> {
+    let raw = raw.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty())?;
+    let addr = match raw.strip_prefix(':') {
+        Some(port) => port.parse::<u16>().ok().map(DataAddr::OwnNode),
+        None => raw.parse::<SocketAddr>().ok().map(DataAddr::At),
+    };
+    let Some(addr) = addr.filter(|a| a.port() != 0) else {
+        errors.push("DATA_ADDR must be host:port or :port (this server's overlay address), e.g. :8444".into());
+        return None;
+    };
+    if matches!(addr, DataAddr::At(addr) if addr.ip().is_unspecified()) {
+        errors.push("DATA_ADDR must name one address (on the overlay), not 0.0.0.0 or ::".into());
+    }
+    if taken.contains(&addr.port()) {
+        errors.push("DATA_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
+    }
+    Some(addr)
+}
+
 fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, errors: &mut Vec<String>) -> FleetConfig {
     let bind_addr = match get("AGENT_BIND_ADDR").unwrap_or_else(|| "0.0.0.0:8443".into()).parse::<SocketAddr>() {
         Ok(addr) => addr,
@@ -866,6 +928,8 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         errors.push("FLEET_OVERLAY_CIDR and FLEET_INSTANCE_CIDR must not overlap".into());
     }
 
+    let data_addr = parse_data_addr(get("DATA_ADDR"), &[api_bind.port(), bind_addr.port()], errors);
+
     let join_rate_per_minute =
         parse_num(get("AGENT_JOIN_RATE_PER_MINUTE"), 30, 1..=100_000, "AGENT_JOIN_RATE_PER_MINUTE", errors);
     let max_connections =
@@ -879,6 +943,7 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         public_url,
         overlay_cidr,
         instance_cidr,
+        data_addr,
         join_rate_per_minute,
         max_connections,
         max_in_flight,
@@ -986,6 +1051,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     };
     let postgres_image = image("POSTGRES_IMAGE", errors);
     let router_image = image("ROUTER_IMAGE", errors);
+    let data_image = image("DATA_IMAGE", errors);
     let router_replicas = parse_num(get("ROUTER_REPLICAS"), 1, 0..=100, "ROUTER_REPLICAS", errors);
     let router_memory_mb = parse_num(get("ROUTER_MEMORY_MB"), 256, 64..=16384, "ROUTER_MEMORY_MB", errors);
     let router_control_port = parse_num(get("ROUTER_CONTROL_PORT"), 7432, 1..=65535, "ROUTER_CONTROL_PORT", errors);
@@ -1069,6 +1135,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     DatabaseConfig {
         postgres_image,
         router_image,
+        data_image,
         router_replicas,
         router_memory_mb,
         router_control_port,
@@ -2002,6 +2069,51 @@ mod tests {
         .map(|e| e.0)
         .unwrap_or_default();
         assert_eq!(err.len(), 7, "{err:?}");
+    }
+
+    #[test]
+    fn the_data_listener_is_on_an_address_or_on_this_servers_node() {
+        let parse = |raw: Option<&str>| {
+            let mut errors = Vec::new();
+            (parse_data_addr(raw.map(str::to_owned), &[8080, 8443], &mut errors), errors.len())
+        };
+        assert_eq!(parse(None), (None, 0));
+        assert_eq!(parse(Some(" ")), (None, 0));
+        assert_eq!(parse(Some(":8444")), (Some(DataAddr::OwnNode(8444)), 0));
+        let given = SocketAddr::from(([10, 1, 2, 3], 9000));
+        assert_eq!(parse(Some("10.1.2.3:9000")), (Some(DataAddr::At(given)), 0));
+        for bad in [":0", ":x", "8444", "10.1.2.3", "10.1.2.3:0", "0.0.0.0:8444", "[::]:8444", ":8443", "10.1.2.3:8080"]
+        {
+            assert_eq!(parse(Some(bad)).1, 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_data_image_needs_a_data_listener_instances_reach() {
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("COOKIE_SECURE", "false"),
+            ("PUBLIC_DASHBOARD_URL", "http://localhost:5180"),
+            ("DATA_IMAGE", "ghcr.io/example/oxa-data:0.1.0"),
+        ];
+        for (addr, ok) in [
+            (None, false),
+            (Some("127.0.0.1:8444"), false),
+            (Some("[fd00::1]:8444"), false),
+            (Some("10.90.0.1:8444"), true),
+            (Some(":8444"), true),
+        ] {
+            let mut vars = base.to_vec();
+            if let Some(addr) = addr {
+                vars.push(("DATA_ADDR", addr));
+            }
+            let got = config(&vars);
+            assert_eq!(got.is_ok(), ok, "{addr:?}: {:?}", got.as_ref().err().map(ToString::to_string));
+            if let Ok(cfg) = got {
+                assert_eq!(cfg.databases.data_image.as_deref(), Some("ghcr.io/example/oxa-data:0.1.0"));
+            }
+        }
     }
 
     #[test]
