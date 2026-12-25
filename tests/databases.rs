@@ -22,8 +22,11 @@ use common::router::{FakeRouter, pg_database, pg_role};
 use common::s3::{BUCKET, FakeS3};
 use common::{Auth, Fleet, Resp, TestApp, User};
 use http::StatusCode;
+use oxarium_backend::config::BackupStorage;
 use oxarium_backend::db::controller;
 use oxarium_backend::fleet::{health, scheduler};
+use oxarium_backend::password::PasswordService;
+use oxarium_backend::state::AppState;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tokio_rustls::TlsConnector;
@@ -290,6 +293,17 @@ impl Cluster {
         .execute(&self.app.db)
         .await
         .unwrap();
+    }
+
+    /// `backup` of the spec that the database's agent gets, without the storage's secret.
+    async fn spec_backup(&self, id: Uuid) -> Value {
+        sqlx::query_scalar(
+            "SELECT i.spec -> 'backup' FROM databases d JOIN instances i ON i.id = d.instance_id WHERE d.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.app.db)
+        .await
+        .unwrap()
     }
 
     async fn get_db(&self, id: Uuid) -> Value {
@@ -3506,6 +3520,8 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::enduser::schema::ACCOUNT_EVENTS,
             oxarium_backend::enduser::schema::WITHDRAWN,
             oxarium_backend::enduser::schema::PREVIEW_METADATA,
+            oxarium_backend::enduser::schema::ADMIN,
+            oxarium_backend::enduser::schema::WRITERS,
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST,
             oxarium_backend::db::migrations::VIEWS_BARRIER,
@@ -3995,6 +4011,41 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     c.drop_test_databases().await;
 }
 
+/// A change of a database locks the database's row and then its node's; a report has its node's row
+/// from the start. The report waits for no database, or the two would wait for each other and Postgres
+/// would end one of them after a second: the change that a person asked for, or the report.
+#[tokio::test]
+async fn a_report_passes_over_a_database_that_is_being_changed() {
+    let c = Cluster::start().await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "changing").await;
+    let id = uuid_at(&c.ready_db(&c.owner.auth, prod).await, "/id");
+    let last_client = || {
+        sqlx::query_scalar::<_, bool>("SELECT last_client_at IS NOT NULL FROM databases WHERE id = $1")
+            .bind(id)
+            .fetch_one(&c.app.db)
+    };
+    sqlx::query("UPDATE databases SET last_client_at = NULL WHERE id = $1").bind(id).execute(&c.app.db).await.unwrap();
+
+    let mut change = c.app.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM databases WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    // Reported with one connection open: answered while the change is under way, everything else in it kept.
+    tokio::time::timeout(Duration::from_secs(10), c.converge(&c.db_node))
+        .await
+        .expect("the report waited for the change");
+    assert!(!last_client().await.unwrap(), "the time waits for the next report");
+    // The change goes on to the node's row, which the report has given back.
+    sqlx::query("SELECT 1 FROM nodes ORDER BY id FOR NO KEY UPDATE").execute(&mut *change).await.unwrap();
+    change.commit().await.unwrap();
+
+    c.converge(&c.db_node).await;
+    assert!(last_client().await.unwrap(), "the next report brings it");
+    c.drop_test_databases().await;
+}
+
 /// YouTube #44: a free database nobody uses is warned, then archived (final
 /// backup, clean stop, instance removed), and comes back on request.
 #[tokio::test]
@@ -4442,6 +4493,14 @@ async fn a_lost_node_is_restored_elsewhere_one_at_a_time() {
     let (_, prod2) = app.create_project(auth, c.owner.workspace_id, "lost-2").await;
     let id1 = uuid_at(&c.ready_db(auth, prod1).await, "/id");
     let id2 = uuid_at(&c.ready_db(auth, prod2).await, "/id");
+    // Made last, back first: every app's sign-ins wait for it.
+    let r = app.post_empty(&format!("/v1/workspaces/{}/database", c.owner.workspace_id), auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let shared = uuid_at(&r.body, "/id");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(shared).await["status"], "ready");
     let lost = c.db_node.node_id.unwrap();
     let path = format!("/v1/admin/nodes/{lost}/restore-elsewhere");
     app.post(&path, auth, json!({})).await.assert(StatusCode::CONFLICT, "database_busy");
@@ -4459,24 +4518,22 @@ async fn a_lost_node_is_restored_elsewhere_one_at_a_time() {
     let r = app.post(&path, auth, json!({})).await;
     r.assert(StatusCode::OK, "");
     let order: Vec<Uuid> = r.body["data"].as_array().unwrap().iter().map(|d| uuid_at(d, "/database_id")).collect();
-    assert_eq!(order, vec![id1, id2], "oldest first within a tier");
+    assert_eq!(order, vec![shared, id1, id2], "within a tier the workspace database first, then the oldest");
 
-    // One target node: one restore at a time.
-    c.pass().await;
-    assert_eq!(postgres_instances(&spare.desired(0, 0).await.body).len(), 1, "one restore per target node");
-    assert_eq!(c.get_db(id1).await["status"], "moving");
-    assert_eq!(c.get_db(id2).await["status"], "failed");
-    c.converge(&spare).await;
-    c.pass().await;
-    assert_eq!(c.admin_db(id1).await["node_id"], spare.node_id.unwrap().to_string());
-    // The first is done: the second starts.
-    c.pass().await;
-    assert_eq!(c.get_db(id2).await["status"], "moving");
-    c.converge(&spare).await;
-    c.pass().await;
-    let second = c.admin_db(id2).await;
-    assert_eq!(second["status"], "ready", "{second}");
-    assert_eq!(second["node_id"], spare.node_id.unwrap().to_string());
+    // One target node: one restore at a time, in that order.
+    for (i, id) in order.iter().enumerate() {
+        c.pass().await;
+        assert_eq!(postgres_instances(&spare.desired(0, 0).await.body).len(), i + 1, "one restore per target node");
+        assert_eq!(c.get_db(*id).await["status"], "moving");
+        if let Some(next) = order.get(i + 1) {
+            assert_eq!(c.get_db(*next).await["status"], "failed");
+        }
+        c.converge(&spare).await;
+        c.pass().await;
+        let back = c.admin_db(*id).await;
+        assert_eq!(back["status"], "ready", "{back}");
+        assert_eq!(back["node_id"], spare.node_id.unwrap().to_string());
+    }
     assert!(c.audit_actions("database.moved").await.iter().any(|e| e["metadata"]["reason"] == "node_lost"));
     c.drop_test_databases().await;
 }
@@ -4844,6 +4901,149 @@ async fn restore_elsewhere_says_when_backup_storage_is_not_configured() {
     let r = app.post(&format!("/v1/admin/nodes/{lost}/restore-elsewhere"), auth, json!({})).await;
     r.assert(StatusCode::CONFLICT, "database_not_ready");
     assert!(r.text.contains("Backup storage is not configured"), "{}", r.text);
+}
+
+/// The firing `database_failed` alerts, after a pass of `state`.
+async fn database_alerts(state: &AppState) -> Vec<String> {
+    oxarium_backend::alerts::pass(state).await.unwrap();
+    sqlx::query_scalar("SELECT summary FROM alerts WHERE rule = 'database_failed' AND status = 'firing'")
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+}
+
+/// A server that was set up without a bucket (database.md "Backup storage"): its databases run,
+/// say that they have no backups, refuse what would need one, and alert nobody about it.
+#[tokio::test]
+async fn without_a_bucket_databases_run_and_have_no_backups() {
+    let c = Cluster::start_with(|env| env.retain(|k, _| !k.starts_with("BACKUP_S3_"))).await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let meta = app.get("/v1/meta", &Auth::None).await.body;
+    assert!(meta["features"].as_array().unwrap().contains(&json!("databases")), "{meta}");
+
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "bare").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    assert_eq!(c.spec_backup(id).await, Value::Null);
+    // What Postgres says of an archive command that keeps nothing is no restore point.
+    sqlx::query("UPDATE databases SET pitr_days = 7").execute(&app.owner_db).await.unwrap();
+    c.pg_block.lock().unwrap()["last_archived_wal_at"] = json!("2026-12-24T10:00:00Z");
+    c.converge(&c.db_node).await;
+    let db = c.get_db(id).await;
+    let backup = &db["backup"];
+    assert_eq!((&backup["mode"], &backup["healthy"]), (&json!("off"), &json!(false)), "{backup}");
+    assert_eq!((&backup["earliest_restore_at"], &backup["latest_restore_at"]), (&Value::Null, &Value::Null));
+    let path = format!("/v1/databases/{id}");
+    let list = app.get(&format!("{path}/backups"), auth).await;
+    list.assert(StatusCode::OK, "");
+    assert_eq!((&list.body["mode"], &list.body["latest_restore_at"]), (&json!("off"), &Value::Null), "{}", list.text);
+
+    let refused = |r: Resp| r.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
+    refused(app.post_empty(&format!("{path}/backups"), auth).await);
+    refused(app.post_empty(&format!("{path}/archive"), auth).await);
+    refused(app.post(&format!("{path}/restore"), auth, json!({ "target": { "backup": "base_A" } })).await);
+    let confirmed = json!({ "confirm_name": db["ref"], "target": { "backup": "base_A" } });
+    refused(app.post(&format!("{path}/restore/in-place"), auth, confirmed).await);
+
+    // An agent asks where to put the output of an app: nowhere, so it keeps none for later.
+    let at = |ago: i64| {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::seconds(ago);
+        at.format(&time::format_description::well_known::Rfc3339).unwrap()
+    };
+    let chunk = json!({ "instance_id": Uuid::now_v7(), "first_ts": at(5), "last_ts": at(4), "lines": 1, "bytes": 10 });
+    c.db_node.call("POST", "/agent/v1/logs/chunks", Some(&chunk)).await.assert(501, "not_supported");
+
+    sqlx::query("UPDATE databases SET created_at = now() - interval '2 days'").execute(&app.owner_db).await.unwrap();
+    assert!(database_alerts(&app.state).await.is_empty(), "no backup is missed where none is made");
+
+    // Deleted: its row goes, but one with backups in a bucket that is gone waits until they can too.
+    let left = || async {
+        oxarium_backend::db::maintenance(&app.state).await;
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM databases WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    let delete = json!({ "confirm_name": db["ref"] });
+    app.delete_json(&path, auth, delete).await.assert(StatusCode::NO_CONTENT, "");
+    sqlx::query("UPDATE databases SET purge_after = now() - interval '1 minute'").execute(&app.owner_db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO database_backups (database_id, name, started_at, finished_at, size_bytes) \
+         VALUES ($1, 'base_A', now(), now(), 1)",
+    )
+    .bind(id)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(left().await, 1, "with a backup");
+    sqlx::query("DELETE FROM database_backups").execute(&app.owner_db).await.unwrap();
+    assert_eq!(left().await, 0, "without one");
+    c.drop_test_databases().await;
+}
+
+/// The bucket that comes later (`oxa settings storage`, then a restart) is used by the databases
+/// that exist, and so is the one after that.
+#[tokio::test]
+async fn databases_follow_the_bucket_that_comes_later() {
+    use oxarium_backend::db::storage::follow;
+    let c = Cluster::start_with(|env| env.retain(|k, _| !k.starts_with("BACKUP_S3_"))).await;
+    let app = &c.app;
+    let (_, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "later").await;
+    let id = uuid_at(&c.ready_db(&c.owner.auth, prod).await, "/id");
+    // The control plane as it starts again with this bucket, or without one.
+    let started = |bucket: Option<&'static str>| async move {
+        let mut config = app.state.config.clone();
+        config.databases.backup = bucket.map(|bucket| BackupStorage {
+            endpoint: "https://s3.example.com".to_owned(),
+            region: "auto".to_owned(),
+            bucket: bucket.to_owned(),
+            access_key_id: "test-access-key".to_owned(),
+            secret_access_key: "test-secret-key-0123456789".to_owned(),
+            force_path_style: true,
+            prefix: "here/".to_owned(),
+        });
+        let passwords = PasswordService::with_params(4, 64, 1, 1).await.unwrap();
+        AppState::new(config, app.db.clone(), passwords).await.unwrap()
+    };
+    let generation = || async {
+        sqlx::query_scalar::<_, i64>("SELECT max(generation) FROM instances WHERE database_id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+    };
+
+    let bare = generation().await;
+    follow(&started(None).await).await;
+    assert_eq!(generation().await, bare, "nothing to follow yet");
+    let first = started(Some("first")).await;
+    follow(&first).await;
+    let expected = json!({
+        "endpoint": "https://s3.example.com", "region": "auto", "bucket": "first",
+        "prefix": format!("here/databases/{id}/"), "access_key_id": "test-access-key", "force_path_style": true,
+    });
+    let spec = c.spec_backup(id).await;
+    assert_eq!((&spec["mode"], &spec["storage"]), (&json!("daily"), &expected), "{spec}");
+    let told = generation().await;
+    assert!(told > bare, "its agent is told");
+    follow(&started(Some("first")).await).await;
+    assert_eq!(generation().await, told, "a restart changes nothing");
+
+    // Its first backup there has 26 hours, however old the database is.
+    sqlx::query("UPDATE databases SET created_at = now() - interval '9 days'").execute(&app.owner_db).await.unwrap();
+    assert!(database_alerts(&first).await.is_empty());
+    sqlx::query("UPDATE databases SET backup_since = now() - interval '27 hours'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(database_alerts(&first).await[0].ends_with("has no backup newer than 26 hours"));
+
+    follow(&started(Some("second")).await).await;
+    assert_eq!(c.spec_backup(id).await["storage"]["bucket"], "second");
+    // Taken away: what cannot be archived must not stay on the disk.
+    follow(&started(None).await).await;
+    assert_eq!(c.spec_backup(id).await, Value::Null);
+    c.drop_test_databases().await;
 }
 
 /// Backup downloads (database.md "Retention by plan"): a throwaway restore of
@@ -5907,5 +6107,234 @@ async fn the_data_api_switch_reaches_the_spec() {
     .await
     .unwrap();
     assert_eq!(actions, ["data_api.enabled", "data_api.updated", "data_api.disabled", "data_api.enabled"]);
+    c.drop_test_databases().await;
+}
+
+// ----------------------------------------------------- a server brought back from its backup
+
+/// What `recover` finds in the bucket for a database: one whole base backup (WAL-G writes the
+/// sentinel last).
+fn backed_up(s3: &FakeS3, id: Uuid) {
+    s3.put(&format!("databases/{id}/basebackups_005/base_000000010000000000000002/tar_partitions/part_1.tar.br"));
+    s3.put(&format!("databases/{id}/basebackups_005/base_000000010000000000000002_backup_stop_sentinel.json"));
+}
+
+async fn row_of(app: &TestApp, id: Uuid) -> (String, Option<String>, Option<String>, Option<Uuid>) {
+    sqlx::query_as("SELECT status, status_message, op, target_instance_id FROM databases WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+/// self-host.md "Getting a server back", step 3: operations under way at backup time end and
+/// their databases are queued like the others; a database without a backup in the bucket says
+/// so and does not hold up the queue; all the others come back on the new node.
+#[tokio::test]
+async fn recover_ends_operations_queues_their_databases_and_passes_over_one_without_a_backup() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let mut ids = Vec::new();
+    for name in ["none", "resize", "move", "restore"] {
+        let (_, prod) = app.create_project(auth, c.owner.workspace_id, &format!("rec-{name}")).await;
+        ids.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
+    }
+    let [none, resize, moving, restoring] = <[Uuid; 4]>::try_from(ids).unwrap();
+    for id in [resize, moving, restoring] {
+        backed_up(&c.s3, id);
+    }
+    // The oldest has nothing in the bucket: created a minute before the backup.
+
+    // A resize to another tier (a move that has not stopped its source yet).
+    sqlx::query(
+        "UPDATE databases SET status = 'moving', op = 'move', op_started_at = now(), \
+         op_params = '{\"reason\": \"tier\", \"node_id\": null, \"force\": false, \"phase\": \"stopping\"}' WHERE id = $1",
+    )
+    .bind(resize)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    // A move with its target instance on another node.
+    let _second = c.node("db-free", "db-2").await;
+    app.post(&format!("/v1/admin/databases/{moving}/move"), auth, json!({})).await.assert(StatusCode::OK, "");
+    // A restore in place with its new instance next to the serving one.
+    c.pg_block.lock().unwrap()["backups"] = json!([
+        { "name": "base_A", "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 }
+    ]);
+    c.converge(&c.db_node).await;
+    let db_ref = c.get_db(restoring).await["ref"].as_str().unwrap().to_owned();
+    app.post(
+        &format!("/v1/databases/{restoring}/restore/in-place"),
+        auth,
+        json!({ "target": { "backup": "base_A" }, "confirm_name": db_ref }),
+    )
+    .await
+    .assert(StatusCode::OK, "");
+    // One pass: the restore's new instance is placed, the move's source is asked to stop. Only
+    // that source reports (stopped): a report of the new instances would finish their operations.
+    c.pass().await;
+    let source = uuid_at(&c.admin_db(moving).await, "/instance_id");
+    c.report_one(&c.db_node, source, "stopped").await;
+    c.pass().await;
+    assert!(row_of(app, moving).await.3.is_some(), "the move has its target: {:?}", row_of(app, moving).await);
+    assert!(row_of(app, restoring).await.3.is_some(), "the restore has its new instance");
+
+    // The backup was taken here; the server is gone.
+    let backup_time =
+        time::OffsetDateTime::parse("2026-12-24T06:00:00Z", &time::format_description::well_known::Rfc3339).unwrap();
+    let done = oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, backup_time, None)
+        .await
+        .unwrap();
+    let mut ended = done.ended.clone();
+    ended.sort();
+    let mut expected: Vec<String> = Vec::new();
+    for id in [resize, moving, restoring] {
+        expected.push(
+            sqlx::query_scalar("SELECT ref FROM databases WHERE id = $1").bind(id).fetch_one(&app.db).await.unwrap(),
+        );
+    }
+    let queued = expected.clone();
+    expected.sort();
+    assert_eq!(ended, expected, "{done:?}");
+    assert_eq!(done.databases, queued, "queued in the restore order: {done:?}");
+    assert_eq!(done.no_backup.len(), 1, "{done:?}");
+    let (status, message, op, target) = row_of(app, none).await;
+    assert_eq!((status.as_str(), message.as_deref(), op, target), ("failed", Some("no_backup"), None, None));
+    let detail: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action = 'database.failed' AND resource_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(none.to_string())
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(detail["detail"].as_str().unwrap().contains("never backed up"), "{detail}");
+    for id in [resize, moving, restoring] {
+        let (status, message, op, target) = row_of(app, id).await;
+        assert!(op.is_none() && target.is_none(), "{id}: {status} {message:?} {op:?}");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = 'database.operation_ended'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        3
+    );
+
+    // Nobody is signed in on the new server; the admin signs in again and a node joins.
+    let login = app.login(common::OWNER_EMAIL, common::PASSWORD).await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text);
+    let auth = Auth::Cookie(login.session_cookie().unwrap());
+    let fresh = app.ready_node(&c.fleet, &auth, "db-free", "db-new").await;
+    for round in 0..60 {
+        c.pass().await;
+        c.converge(&fresh).await;
+        let mut all_ready = true;
+        for id in [resize, moving, restoring] {
+            all_ready &= row_of(app, id).await.0 == "ready";
+        }
+        if all_ready {
+            break;
+        }
+        // The agents' report limit: 20 at once, then two a second; a real agent waits too.
+        if round >= 15 {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+        }
+    }
+    for id in [resize, moving, restoring] {
+        let (status, message, op, _) = row_of(app, id).await;
+        assert_eq!((status.as_str(), message, op), ("ready", None, None), "{id}");
+        let node: Uuid = sqlx::query_scalar(
+            "SELECT i.node_id FROM databases d JOIN instances i ON i.id = d.instance_id WHERE d.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(Some(node), fresh.node_id, "{id} is on the new node");
+    }
+    assert_eq!(row_of(app, none).await.1.as_deref(), Some("no_backup"), "still says why");
+    c.drop_test_databases().await;
+}
+
+/// Two restores of one backup (self-host.md "Two servers that both think they are the one"):
+/// the second takes an epoch above the bucket's; at the next timer run exactly one goes on, and
+/// the other one's databases archive nothing.
+#[tokio::test]
+async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
+    use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
+    use oxarium_backend::platform_backup::{RecoveryKey, recover};
+    let pg_dump = std::env::var_os("PG_DUMP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/postgresql/18/bin/pg_dump".into());
+    if !pg_dump.exists() {
+        assert!(std::env::var_os("PG_DUMP").is_none(), "PG_DUMP is set but missing");
+        return;
+    }
+    let c = Cluster::start().await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "twice").await;
+    let id = uuid_at(&c.ready_db(&c.owner.auth, prod).await, "/id");
+    assert!(c.spec_backup(id).await.is_object(), "archiving before");
+    // The second server: the same backup in another control-plane database, the same bucket.
+    let endpoint = c.s3.endpoint.clone();
+    let other = TestApp::spawn_with(|env| {
+        for (k, v) in [
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let (installation, start): (Uuid, i64) =
+        sqlx::query_as("SELECT id, epoch FROM platform_installation").fetch_one(&c.app.db).await.unwrap();
+    sqlx::query("UPDATE platform_installation SET id = $1, epoch = $2")
+        .bind(installation)
+        .bind(start)
+        .execute(&other.owner_db)
+        .await
+        .unwrap();
+
+    let at =
+        time::OffsetDateTime::parse("2026-12-24T06:00:00Z", &time::format_description::well_known::Rfc3339).unwrap();
+    let first = recover::recover(&c.app.state.config, &c.app.db, at, None).await.unwrap();
+    let second = recover::recover(&other.state.config, &other.db, at, None).await.unwrap();
+    assert_eq!((first.epoch, second.epoch), (start + 1, start + 2), "above the bucket's epoch");
+    let record: run::Owner = serde_json::from_slice(&c.s3.bodies.lock().unwrap()[run::OWNER]).unwrap();
+    let restore_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT restore_id FROM platform_installation").fetch_one(&other.db).await.unwrap();
+    assert_eq!((record.epoch, record.restore_id), (start + 2, restore_id));
+
+    let dir = std::env::temp_dir().join(format!("oxarium-twice-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("backend.env"), "DATABASE_URL=postgres://example\n").unwrap();
+    let key = RecoveryKey::generate().unwrap();
+    let options = || Options {
+        trigger: Trigger::Timer,
+        key: key.clone(),
+        backend_env: dir.join("backend.env"),
+        work_dir: dir.clone(),
+        pg_dump: pg_dump.clone(),
+        release: "0.1.0-test".to_owned(),
+        drop_older: false,
+        disk_reserve: Some(0),
+    };
+    let stopped = run::run(&c.app.state.config, &c.app.db, &options()).await.unwrap_err();
+    assert!(stopped.contains("recovered on another server"), "{stopped}");
+    let went_on = run::run(&other.state.config, &other.db, &options()).await.unwrap();
+    assert!(matches!(went_on, Outcome::Written { .. }), "{went_on:?}");
+    let superseded = |db: oxarium_backend::pool::Db| async move {
+        sqlx::query_scalar::<_, bool>("SELECT superseded_at IS NOT NULL FROM platform_installation")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert!(superseded(c.app.db.clone()).await);
+    assert!(!superseded(other.db.clone()).await);
+    oxarium_backend::db::storage::follow(&c.app.state).await;
+    assert_eq!(c.spec_backup(id).await, Value::Null, "the superseded server's databases archive nothing");
+    std::fs::remove_dir_all(&dir).unwrap();
     c.drop_test_databases().await;
 }

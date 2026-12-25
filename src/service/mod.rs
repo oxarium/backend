@@ -2,6 +2,7 @@
 //! [`crate::policy`], performs multi-step changes in one transaction and
 //! writes the matching audit event inside that same transaction.
 
+pub mod accounts;
 pub mod admin;
 pub mod admin_console;
 pub mod agents_md;

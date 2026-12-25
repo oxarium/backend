@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use data_encoding::BASE64;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -216,20 +215,19 @@ pub async fn send(settings: &SmtpSettings, from: &str, to: &str, message: &[u8])
         return Err(SmtpError::Permanent("invalid address".into()));
     }
     let tcp = if settings.public_only {
-        // Connect to the address that was checked, so a second lookup
+        // Connect to an address that was checked, so a second lookup
         // cannot swap in a private one.
-        let addr = match crate::outbound::resolve_public(&settings.host, settings.port).await {
-            Ok(addr) => addr,
+        let addrs = match crate::outbound::resolve_public(&settings.host, settings.port).await {
+            Ok(addrs) => addrs,
             Err(crate::outbound::FetchError::Blocked) => {
                 return Err(SmtpError::Permanent("the SMTP host resolves to a non-public address".into()));
             }
             Err(err) => return Err(SmtpError::Io(err.to_string())),
         };
-        Session::step(TcpStream::connect(addr)).await?
+        Session::step(crate::outbound::dial(addrs)).await?
     } else {
-        Session::step(TcpStream::connect((settings.host.as_str(), settings.port))).await?
+        Session::step(crate::outbound::dial_host(&settings.host, settings.port)).await?
     };
-    tcp.set_nodelay(true).ok();
     let io: Box<dyn Io> = Box::new(tcp);
     let io = if settings.tls == SmtpTls::Implicit { wrap(io, &settings.host).await? } else { io };
     let mut session = Session { io, buf: Vec::new() };

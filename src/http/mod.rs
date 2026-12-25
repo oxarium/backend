@@ -205,6 +205,8 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/instance/settings", get(instance::list))
         .route("/v1/instance/settings/{group}", get(instance::get).put(instance::put).delete(instance::delete))
         .route("/v1/instance/settings/{group}/test", post(instance::test))
+        .route("/v1/instance/backups", get(instance::backups))
+        .route("/v1/instance/backups/recovery-key/confirm", post(instance::confirm_recovery_key))
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
         .route("/v1/admin/audit", get(admin::audit))
@@ -251,7 +253,21 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/data-api/objects", get(data_api::objects))
         .route("/v1/projects/{project_id}/data-api/advice", get(data_api::advice))
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
-        .route("/v1/projects/{project_id}/users", get(users::list_project))
+        .route("/v1/projects/{project_id}/users", get(users::list_project).post(users::create_account))
+        .route("/v1/projects/{project_id}/users/{user_id}", get(users::account).delete(users::delete_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/ban", post(users::ban_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/unban", post(users::unban_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/password-link", post(users::account_password_link))
+        .route(
+            "/v1/projects/{project_id}/users/{user_id}/attributes",
+            axum::routing::patch(users::write_account_attributes),
+        )
+        .route("/v1/projects/{project_id}/users/{user_id}/export", get(users::export_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/sessions/revoke", post(users::revoke_account_sessions))
+        .route(
+            "/v1/projects/{project_id}/users/{user_id}/sessions/{session_id}",
+            axum::routing::delete(users::end_account_session),
+        )
         .route("/v1/workspaces/{workspace_id}/users", get(users::list_workspace))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}", get(users::detail).delete(users::erase))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/ban", post(users::ban))

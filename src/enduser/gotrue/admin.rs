@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get};
+use axum::{Extension, Router};
 use http::header::{AUTHORIZATION, ORIGIN};
 use http::{HeaderValue, Method, StatusCode};
 use serde_json::json;
@@ -36,11 +36,16 @@ use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
 use crate::wsdb::statement;
 
+pub mod audit;
+pub(crate) mod write;
+
 /// Every admin route and the methods it serves: [`routes`] builds the
 /// router from this list, and the tests walk it.
 pub const ROUTES: &[(&str, &[Method])] = &[
-    ("/auth/v1/admin/users", &[Method::GET]),
-    ("/auth/v1/admin/users/{id}", &[Method::GET]),
+    ("/auth/v1/admin/users", &[Method::GET, Method::POST]),
+    ("/auth/v1/admin/users/{id}", &[Method::GET, Method::PUT, Method::DELETE]),
+    ("/auth/v1/invite", &[Method::POST]),
+    ("/auth/v1/admin/generate_link", &[Method::POST]),
     // The providers are the workspace's (docs/auth-parity.md section 5).
     ("/auth/v1/admin/custom-providers", &[Method::GET, Method::POST]),
     // Factors, passkeys, OAuth clients, SSO and the audit come later.
@@ -66,8 +71,10 @@ pub struct AdminKey {
 
 fn handlers(path: &str) -> MethodRouter<AppState> {
     match path {
-        "/auth/v1/admin/users" => get(list_users),
-        "/auth/v1/admin/users/{id}" => get(get_user_by_id),
+        "/auth/v1/admin/users" => get(list_users).post(write::create_user),
+        "/auth/v1/admin/users/{id}" => get(get_user_by_id).put(write::update_user).delete(write::delete_user),
+        "/auth/v1/invite" => axum::routing::post(write::invite_user),
+        "/auth/v1/admin/generate_link" => axum::routing::post(write::generate_link),
         "/auth/v1/admin/custom-providers" => any(|| async { not_admin().into_response() }),
         _ => any(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found").into_response() }),
     }
@@ -268,22 +275,21 @@ async fn tell_key_in_browser(state: &AppState, owner: &SecretKeyOwner) {
 const NO_SESSION: &str =
     "LEFT JOIN (SELECT NULL::uuid AS id, NULL::text[] AS amr, NULL::timestamptz AS auth_time) s ON true";
 
-/// The user object of an admin answer: `getUser`'s, with the project's ban
-/// when there is one (never the person's).
+/// What an admin answer adds to `getUser`'s user, when set: the project's
+/// ban (never the person's), our last invite and a soft delete.
+const ADMIN_FIELDS: &str = "jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until, \
+                                                               'invited_at', c.invited_at, \
+                                                               'deleted_at', c.deleted_at))";
+
+/// The user object of an admin answer: `getUser`'s with [`ADMIN_FIELDS`].
 fn admin_user_json() -> String {
-    format!(
-        "({} || jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until)))",
-        store::gotrue_user_json("$1::uuid", "false")
-    )
+    format!("({} || {ADMIN_FIELDS})", store::gotrue_user_json("$1::uuid", "false"))
 }
 
 /// [`admin_user_json`] of a `listUsers` page: `identities` is `null`, as
 /// GoTrue's.
 fn listed_user_json() -> String {
-    format!(
-        "({} || jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until)))",
-        store::gotrue_listed_user_json("$1::uuid", "false")
-    )
+    format!("({} || {ADMIN_FIELDS})", store::gotrue_listed_user_json("$1::uuid", "false"))
 }
 
 static USER_BY_ID: LazyLock<String> = LazyLock::new(|| {
@@ -302,14 +308,21 @@ fn project_of(ctx: &Ctx) -> Result<Uuid, Error> {
 /// `GET /admin/users/{id}`: the account `id` of this project. Another
 /// project's account, a person's id and an unknown one are the same
 /// `404`, from the same one query.
-async fn get_user_by_id(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String>) -> Response {
+async fn get_user_by_id(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
+    Path(id): Path<String>,
+) -> Response {
     let result = async {
         let project = project_of(&ctx)?;
         let id = Uuid::try_parse(&id)
             .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         let found: Option<Box<serde_json::value::RawValue>> = conn.query_opt(&USER_BY_ID, params![project, id]).await?;
-        found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))
+        let found = found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))?;
+        audit::read(&state, &key, 1);
+        Ok::<_, Error>(found)
     };
     match result.await {
         Ok(user) => super::answer_raw(StatusCode::OK, user),
@@ -519,7 +532,12 @@ fn link_header(base: &str, q: &ListQuery, total: u64) -> String {
 
 /// `GET /admin/users?page=&per_page=&filter=&sort=`: one page and the
 /// count in one round trip, at most 5 s of the database.
-async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery) -> Response {
+async fn list_users(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let result = async {
         let project = project_of(&ctx)?;
         let q = list_query(raw.as_deref())?;
@@ -559,6 +577,9 @@ async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQ
         Err(err) => return err.into_response(),
     };
     let total = listed.total;
+    // The accounts of this page: counted in the key's reads of the hour.
+    let offset = (q.page - 1).saturating_mul(q.per_page);
+    audit::read(&state, &key, total.saturating_sub(offset).min(q.per_page));
     // The text the database wrote (jsonb's own output), passed on as it is.
     let mut response = super::answer_body(StatusCode::OK, axum::body::Body::new(Page::new(listed.body, places)));
     let base = ctx.api.as_ref().map_or("", |api| api.base.as_str());

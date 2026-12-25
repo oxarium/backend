@@ -167,6 +167,9 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
                 result
             }
             ApprovalAction::MigrationCutover => crate::service::imports::apply_approved(&mut tx, &locked).await?,
+            ApprovalAction::UserBan | ApprovalAction::UserUnban => {
+                crate::service::accounts::apply_approved(&mut tx, state, &audit, &locked, &requester).await?
+            }
             action if action.is_compute() => {
                 let (result, done) =
                     crate::service::compute::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;

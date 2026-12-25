@@ -41,7 +41,7 @@ pub async fn relay_workspace(state: &AppState, workspace_id: Uuid) -> AppResult<
     let mut conn = connect(state, workspace_id).await?;
     let mut moved = 0;
     loop {
-        let n = relay_wsdb(state, &mut conn, OutboxTable::Auth).await?;
+        let n = relay_wsdb(state, workspace_id, &mut conn, OutboxTable::Auth).await?;
         moved += n;
         if n < BATCH as usize {
             return Ok(moved);
@@ -83,6 +83,9 @@ async fn sweep(
     purge: bool,
     stop: &watch::Receiver<bool>,
 ) -> usize {
+    // The admin keys' reads of an hour that is over, also of a key that
+    // stopped reading.
+    crate::enduser::gotrue::admin::audit::flush_reads(state);
     let mut moved = 0;
     let mut after = None;
     loop {

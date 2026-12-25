@@ -7,7 +7,9 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::compute::domains::{TXT_PREFIX, TXT_VALUE_PREFIX, check_dns, default_hostname, is_hostname, revoke};
+use crate::compute::domains::{
+    TXT_PREFIX, TXT_VALUE_PREFIX, check_dns, default_hostname, edge_addresses, is_hostname, revoke,
+};
 use crate::compute::{ensure_enabled, hostnames, routes};
 use crate::crypto::new_opaque_token;
 use crate::domain::EnvironmentKind;
@@ -147,7 +149,7 @@ pub async fn list(state: &AppState, caller: &Caller, environment_id: Uuid) -> Ap
             created_at,
         });
     }
-    let edge = repo::domains::edge_addresses(&state.db).await?;
+    let edge = edge_addresses(state).await?;
     out.extend(repo::domains::of_environment(&state.db, env.id).await?.into_iter().map(|d| present(state, d, &edge)));
     Ok(out)
 }
@@ -181,7 +183,8 @@ pub async fn create(
         // Names of the instance itself are never a tenant's.
         Some(h)
             if under(h, apps_domain)
-                || state.config.compute.registry_host.as_deref().is_some_and(|r| r.split(':').next() == Some(h)) =>
+                || state.config.compute.registry_host.as_deref().is_some_and(|r| r.split(':').next() == Some(h))
+                || state.config.former().any(|was| was.has(h) || h == was.apps) =>
         {
             errors.push(FieldError::new("hostname", "invalid_value"));
             None
@@ -267,13 +270,13 @@ pub async fn create(
     .await?;
     tx.commit().await?;
     let row = repo::domains::get(&state.db, id).await?.ok_or_else(AppError::not_found)?;
-    Ok(present(state, row, &repo::domains::edge_addresses(&state.db).await?))
+    Ok(present(state, row, &edge_addresses(state).await?))
 }
 
 pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Domain> {
     let (row, access) = domain_access(state, caller, id).await?;
     access.require_in_project(Action::ComputeRead, row.project_id)?;
-    Ok(present(state, row, &repo::domains::edge_addresses(&state.db).await?))
+    Ok(present(state, row, &edge_addresses(state).await?))
 }
 
 /// `POST /v1/domains/{id}/verify`: checks now.
@@ -293,7 +296,7 @@ pub async fn verify(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Do
         }
     }
     let row = check_dns(state, id).await?.ok_or_else(AppError::not_found)?;
-    Ok(present(state, row, &repo::domains::edge_addresses(&state.db).await?))
+    Ok(present(state, row, &edge_addresses(state).await?))
 }
 
 pub async fn delete(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<()> {

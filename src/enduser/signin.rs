@@ -406,7 +406,7 @@ async fn open_session(
     let opened = async {
         let token = flow::new_token()?;
         let replaced = ctx.sso_token().map(|t| token_hash(&t));
-        let opened = store::create_session(
+        let (opened, replaced) = store::create_session(
             conn,
             &store::NewSession {
                 id: Uuid::now_v7(),
@@ -421,6 +421,9 @@ async fn open_session(
             },
         )
         .await?;
+        // The browser's previous session went with this commit; the
+        // connection stays with the flow, so it is told from a task.
+        replaced.tell_later(state, ctx.tenant.workspace_id);
         AppResult::Ok(opened.then_some(token))
     };
     match opened.await {
@@ -526,14 +529,14 @@ pub(crate) async fn check_password(
     // Unknown users and users without a password cost the same hashing work.
     let stored = check.user.as_ref().and(check.hash.clone());
     let source = check.source();
-    let verified = state.passwords.verify(password.clone(), stored).await?;
+    let verified = state.passwords.verify_in(project, password.clone(), stored).await?;
     // At a project's API a failed attempt costs a second hash: the newest
     // waiting sign-up's password, else a dummy, so its time tells nothing
     // (rule 6). One that gets in costs one hash (auth.md "Cost per
     // operation"). The person's password went first: a stranger's sign-up
     // does not lock them out (rule 5).
     if !verified.valid && way != store::PasswordWay::Pages {
-        let waiting = state.passwords.verify(password.clone(), check.waiting_hash.clone()).await?.valid;
+        let waiting = state.passwords.verify_in(project, password.clone(), check.waiting_hash.clone()).await?.valid;
         if waiting {
             return Ok(PasswordOutcome::NotConfirmed);
         }
@@ -739,7 +742,7 @@ async fn send_code(
     purpose: Purpose,
 ) -> Result<store::CodeWritten, CodeError> {
     let intent = match purpose {
-        Purpose::SignIn | Purpose::EmailChange => "signin",
+        Purpose::SignIn | Purpose::EmailChange | Purpose::Invite => "signin",
         Purpose::SignUp => "signup",
         Purpose::Reset => "reset",
     };
@@ -814,7 +817,7 @@ pub(crate) async fn mail_code(
     let link_token = BASE64URL_NOPAD.encode(&link_token);
     let hex = data_encoding::HEXLOWER;
     let db_purpose = match r.purpose {
-        Purpose::SignIn | Purpose::SignUp | Purpose::EmailChange => "signin",
+        Purpose::SignIn | Purpose::SignUp | Purpose::EmailChange | Purpose::Invite => "signin",
         Purpose::Reset => "password",
     };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
@@ -1070,13 +1073,17 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Ok(_) => return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => return failure_page(&ctx, c.lang, err.into()),
     };
-    if let Err(err) = store::set_password(&mut conn, user.id, &hash, &ticket.email).await {
-        return failure_page(&ctx, c.lang, err.into());
-    }
+    let ended = match store::set_password(&mut conn, user.id, &hash, &ticket.email).await {
+        Ok(ended) => ended,
+        Err(err) => return failure_page(&ctx, c.lang, err.into()),
+    };
     if ticket.intent == "reset" {
         crate::enduser::notices::password_changed(&state, &ctx.tenant, c.lang, &user.email);
     }
-    signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await
+    let page = signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await;
+    drop(conn);
+    ended.tell(&state, ctx.tenant.workspace_id).await;
+    page
 }
 
 #[cfg(test)]

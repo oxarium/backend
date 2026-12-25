@@ -387,6 +387,14 @@ pub fn is_service_cert(cert_der: &[u8], identity: &str, instance_id: Uuid) -> bo
     matches!(peer_identity(cert_der), Some(PeerIdentity::Service(s)) if s.identity == identity && s.instance_id == instance_id)
 }
 
+/// The instance a (chain-verified) service certificate belongs to.
+pub fn service_instance(cert_der: &[u8]) -> Option<Uuid> {
+    match peer_identity(cert_der)? {
+        PeerIdentity::Service(s) => Some(s.instance_id),
+        _ => None,
+    }
+}
+
 /// `not_after` of any certificate (for the verifier's expiry handling).
 pub fn not_after(cert_der: &[u8]) -> Option<OffsetDateTime> {
     let (_, cert) = X509Certificate::from_der(cert_der).ok()?;

@@ -26,8 +26,12 @@ pub enum Writer {
     User,
     /// A project backend, with the project's secret key.
     Backend,
-    /// A workspace admin through the control-plane API.
+    /// A person in the console (or a workspace-wide API token): every
+    /// attribute.
     Admin,
+    /// An API token of the console acting for a project: like the
+    /// project's key.
+    Token,
 }
 
 /// A definition the request names, as the Workspace DB answers it.
@@ -46,6 +50,10 @@ pub struct Definition {
     /// `pattern` (Postgres evaluates it); `None` without a pattern.
     #[serde(default)]
     pub pattern_ok: Option<bool>,
+    /// The project asking may write it: its own, or a shared one that
+    /// names it as a writer (rule 8).
+    #[serde(default)]
+    pub project_writes: bool,
 }
 
 /// One checked write.
@@ -88,7 +96,14 @@ pub fn check_all(
             errors.push(FieldError::new(name, "unknown_attribute"));
             continue;
         };
-        if writer == Writer::User && def.writable_by != "user" {
+        // Rule 8: a project writes its own attributes and the shared ones
+        // that name it; its users only those marked for them.
+        let refused = match writer {
+            Writer::Admin => false,
+            Writer::Backend | Writer::Token => !def.project_writes,
+            Writer::User => !def.project_writes || def.writable_by != "user",
+        };
+        if refused {
             errors.push(FieldError::new(name, "not_writable"));
             continue;
         }
@@ -186,6 +201,7 @@ mod tests {
             writable_by: "backend".into(),
             validation,
             pattern_ok: None,
+            project_writes: true,
         }
     }
 
@@ -234,5 +250,20 @@ mod tests {
         let cleared = json!({ "plan": null });
         let writes = check_all(cleared.as_object().unwrap_or(&Map::new()), &defs, Writer::Backend).unwrap_or_default();
         assert!(writes.len() == 1 && writes[0].value.is_none());
+    }
+
+    #[test]
+    fn a_shared_attribute_is_written_only_by_the_projects_it_names() {
+        let mut theme = def("string", json!({}));
+        theme.writable_by = "user".into();
+        theme.project_writes = false;
+        let defs = vec![theme];
+        let body = json!({ "plan": "dark" });
+        let body = body.as_object().cloned().unwrap_or_default();
+        for writer in [Writer::User, Writer::Backend, Writer::Token] {
+            let err = check_all(&body, &defs, writer).err().map(|e| e.status().as_u16());
+            assert_eq!(err, Some(422), "{writer:?}");
+        }
+        assert_eq!(check_all(&body, &defs, Writer::Admin).map(|w| w.len()).ok(), Some(1));
     }
 }

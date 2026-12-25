@@ -100,7 +100,7 @@ pub struct TierDefaults {
     pub sleep_after_s: Option<i32>,
 }
 
-/// Managed databases (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `BACKUP_S3_*`, `DB_*`).
+/// Managed databases (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `DB_*`) and their backups (`BACKUP_S3_*`).
 #[derive(Clone, Debug)]
 pub struct DatabaseConfig {
     pub postgres_image: Option<String>,
@@ -150,9 +150,10 @@ pub struct MigrationLock {
 }
 
 impl DatabaseConfig {
-    /// Databases need backup storage and both images (`Meta.features`).
+    /// Databases need both images (`Meta.features`). Without backup storage they run as well, and
+    /// have no backups until it comes (database.md "Backup storage").
     pub fn enabled(&self) -> bool {
-        self.postgres_image.is_some() && self.router_image.is_some() && self.backup.is_some()
+        self.postgres_image.is_some() && self.router_image.is_some()
     }
 }
 
@@ -380,6 +381,8 @@ pub struct Config {
     pub settings_env: BTreeMap<String, String>,
     /// The stored instance settings groups applied at start, with their `updated_at`.
     pub settings_applied: Vec<(String, time::OffsetDateTime)>,
+    /// The names this server had before (main.rs puts them here, [`crate::names::settle`]).
+    pub former: Vec<crate::names::Former>,
 }
 
 impl fmt::Debug for Config {
@@ -423,6 +426,7 @@ impl fmt::Debug for Config {
             .field("analytics_embedded", &self.analytics_embedded)
             .field("settings_env", &"<redacted>")
             .field("settings_applied", &self.settings_applied)
+            .field("former", &self.former)
             .finish()
     }
 }
@@ -449,6 +453,12 @@ impl Config {
     /// then. A self-hosted install has none of them.
     pub fn cloud(&self) -> bool {
         self.console.cloud()
+    }
+
+    /// The names this server had before, as long as they lead here.
+    pub fn former(&self) -> impl Iterator<Item = &crate::names::Names> {
+        let now = time::OffsetDateTime::now_utc();
+        self.former.iter().filter(move |f| f.until > now).map(|f| &f.names)
     }
 
     /// End-user sign-in is usable: `AUTH_DOMAIN` is set and databases and
@@ -753,6 +763,7 @@ impl Config {
             analytics_embedded,
             settings_env: read.into_inner(),
             settings_applied: Vec::new(),
+            former: Vec::new(),
         })
     }
 
@@ -953,34 +964,9 @@ fn is_endpoint_url(url: &str) -> bool {
     rest.is_some_and(|r| !r.is_empty() && !r.contains(['/', '?', '#', '@', ' ']))
 }
 
-fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> DatabaseConfig {
-    let image = |name: &str, errors: &mut Vec<String>| match get(name).map(|v| v.trim().to_owned()) {
-        None => None,
-        Some(v) if v.is_empty() => None,
-        Some(v) if is_image_ref(&v) => Some(v),
-        Some(_) => {
-            errors.push(format!("{name} must be an image reference (registry/name:tag[@sha256:...])"));
-            None
-        }
-    };
-    let postgres_image = image("POSTGRES_IMAGE", errors);
-    let router_image = image("ROUTER_IMAGE", errors);
-    let data_image = image("DATA_IMAGE", errors);
-    let router_replicas = parse_num(get("ROUTER_REPLICAS"), 1, 0..=100, "ROUTER_REPLICAS", errors);
-    let router_memory_mb = parse_num(get("ROUTER_MEMORY_MB"), 256, 64..=16384, "ROUTER_MEMORY_MB", errors);
-    let router_control_port = parse_num(get("ROUTER_CONTROL_PORT"), 7432, 1..=65535, "ROUTER_CONTROL_PORT", errors);
-    let router_control_addr = match get("ROUTER_CONTROL_ADDR").map(|v| v.trim().to_owned()) {
-        None => None,
-        Some(v) if v.is_empty() => None,
-        Some(v) => match v.parse::<IpAddr>() {
-            Ok(ip) if !ip.is_unspecified() => Some(ip),
-            _ => {
-                errors.push("ROUTER_CONTROL_ADDR must be an IP address (e.g. 127.0.0.1)".into());
-                None
-            }
-        },
-    };
-
+/// The backup storage (`BACKUP_S3_*`), also on its own: `platform-open` reads a platform backup
+/// before there is a configuration to restore.
+pub fn backup_storage(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<BackupStorage> {
     let s3 = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let endpoint = s3("BACKUP_S3_ENDPOINT");
     let bucket = s3("BACKUP_S3_BUCKET");
@@ -990,7 +976,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     let force_path_style = parse_bool(get("BACKUP_S3_FORCE_PATH_STYLE"), true, "BACKUP_S3_FORCE_PATH_STYLE", errors);
     let region = s3("BACKUP_S3_REGION").unwrap_or_else(|| "us-east-1".to_owned());
     let key_prefix = s3("BACKUP_S3_PREFIX").map(|p| p.trim_matches('/').to_owned()).unwrap_or_default();
-    let backup = if any {
+    if any {
         let mut ok = true;
         match endpoint.as_deref() {
             Some(url) if is_endpoint_url(url) => {}
@@ -1033,7 +1019,38 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         })
     } else {
         None
+    }
+}
+
+fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> DatabaseConfig {
+    let image = |name: &str, errors: &mut Vec<String>| match get(name).map(|v| v.trim().to_owned()) {
+        None => None,
+        Some(v) if v.is_empty() => None,
+        Some(v) if is_image_ref(&v) => Some(v),
+        Some(_) => {
+            errors.push(format!("{name} must be an image reference (registry/name:tag[@sha256:...])"));
+            None
+        }
     };
+    let postgres_image = image("POSTGRES_IMAGE", errors);
+    let router_image = image("ROUTER_IMAGE", errors);
+    let data_image = image("DATA_IMAGE", errors);
+    let router_replicas = parse_num(get("ROUTER_REPLICAS"), 1, 0..=100, "ROUTER_REPLICAS", errors);
+    let router_memory_mb = parse_num(get("ROUTER_MEMORY_MB"), 256, 64..=16384, "ROUTER_MEMORY_MB", errors);
+    let router_control_port = parse_num(get("ROUTER_CONTROL_PORT"), 7432, 1..=65535, "ROUTER_CONTROL_PORT", errors);
+    let router_control_addr = match get("ROUTER_CONTROL_ADDR").map(|v| v.trim().to_owned()) {
+        None => None,
+        Some(v) if v.is_empty() => None,
+        Some(v) => match v.parse::<IpAddr>() {
+            Ok(ip) if !ip.is_unspecified() => Some(ip),
+            _ => {
+                errors.push("ROUTER_CONTROL_ADDR must be an IP address (e.g. 127.0.0.1)".into());
+                None
+            }
+        },
+    };
+
+    let backup = backup_storage(get, errors);
 
     const MIB: i64 = 1024 * 1024;
     let tier = |prefix: &str,
@@ -2160,6 +2177,10 @@ mod tests {
         full.extend([
             ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.1-1"),
             ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0"),
+        ]);
+        let cfg = config(&full).unwrap_or_else(|e| panic!("{e}"));
+        assert!(cfg.databases.enabled() && cfg.databases.backup.is_none(), "without a bucket: no backups, that is all");
+        full.extend([
             ("BACKUP_S3_ENDPOINT", "http://oxarium-s3:8333"),
             ("BACKUP_S3_BUCKET", "oxarium-backups"),
             ("BACKUP_S3_ACCESS_KEY_ID", "AKIA"),
@@ -2167,7 +2188,7 @@ mod tests {
             ("DB_FREE_SLEEP_AFTER_S", "never"),
         ]);
         let cfg = config(&full).unwrap_or_else(|e| panic!("{e}"));
-        assert!(cfg.databases.enabled());
+        assert!(cfg.databases.enabled() && cfg.databases.backup.is_some());
         assert_eq!(cfg.databases.free.sleep_after_s, None);
         assert!(!format!("{cfg:?}").contains("secret\""), "the S3 secret must not be printed");
 

@@ -766,6 +766,8 @@ pub async fn insert_secret_key(
 /// Whose key this is, if it is valid now.
 #[derive(Clone, Debug, FromRow)]
 pub struct SecretKeyOwner {
+    /// The key's own id (an admin call's audit names it).
+    pub key_id: Uuid,
     pub workspace_id: Uuid,
     pub project_id: Uuid,
     pub project_ref: String,
@@ -800,7 +802,8 @@ pub async fn secret_key_owner(
     key_hash: &[u8; 32],
 ) -> Result<Option<SecretKeyOwner>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT k.workspace_id, k.project_id, p.ref AS project_ref, k.environment_id, e.kind AS environment_kind \
+        "SELECT k.id AS key_id, k.workspace_id, k.project_id, p.ref AS project_ref, k.environment_id, \
+                e.kind AS environment_kind \
            FROM auth_secret_keys k JOIN projects p ON p.id = k.project_id \
            JOIN environments e ON e.id = k.environment_id \
           WHERE k.key_hash = $1 AND (k.expires_at IS NULL OR k.expires_at > now())",

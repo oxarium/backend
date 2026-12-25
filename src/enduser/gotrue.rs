@@ -33,6 +33,7 @@ use crate::crypto::sha256;
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::connect;
+use crate::enduser::ended::Ended;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::member::Waiting;
@@ -302,10 +303,12 @@ fn reply(result: Result<Value, Error>) -> Response {
     }
 }
 
-/// Any origin may call (no cookie is read or set on the API host);
-/// supabase-js sends its key and version headers, and reads the version
-/// header of errors. A preflight is good for two hours, so a page pays for
-/// one and not for one per call.
+/// Any origin may call (no cookie is read or set on the API host), with
+/// every method a route here has and any header: what supabase-js sends
+/// today is named for browsers that do not know `*`, and `*` covers an
+/// app's own (`global.headers`) and the next version's. supabase-js reads
+/// the version header of errors. A preflight is good for two hours, so a
+/// page pays for one and not for one per call.
 async fn cors(req: Request, next: Next) -> Response {
     use http::header::{
         ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -317,10 +320,13 @@ async fn cors(req: Request, next: Next) -> Response {
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-supabase-api-version"));
     if preflight {
-        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE"));
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("apikey, authorization, content-type, x-client-info, x-supabase-api-version"),
+            HeaderValue::from_static(
+                "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-retry-count, \
+                 traceparent, tracestate, baggage, *",
+            ),
         );
         headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
     }
@@ -465,7 +471,7 @@ fn env_of(ctx: &Ctx) -> EnvironmentKind {
 /// Where a magic link ends: `redirect_to` when it is a redirect URI of the
 /// path's environment; without one, production's first registered URI, else
 /// the environment's first `/auth/callback`.
-fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Result<String, Error> {
+pub(crate) fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Result<String, Error> {
     let preview = ctx.preview();
     if let Some(uri) = asked.filter(|u| !u.is_empty()) {
         if !client.redirect_in(uri, preview) {
@@ -521,7 +527,8 @@ async fn open(
     code_challenge: &str,
 ) -> Result<String, Error> {
     let session_id = Uuid::now_v7();
-    store::create_session(
+    // It replaces no session: nothing ends.
+    let _ = store::create_session(
         conn,
         &NewSession {
             id: session_id,
@@ -829,6 +836,11 @@ struct LinkFlow {
     /// The address change's challenge this mail confirms.
     #[serde(default)]
     x: Option<Uuid>,
+    /// Made by `generateLink`: the key's holder has it, so it is never
+    /// proof. It signs in to the account of the address (`amr: admin_link`,
+    /// `confirmed_by: key`) and joins nobody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    a: bool,
 }
 
 impl LinkFlow {
@@ -852,7 +864,7 @@ impl LinkFlow {
         }
         match self.s {
             Some(_) => matches!(kind, "signup" | "email"),
-            None => matches!(kind, "email" | "magiclink" | "signup"),
+            None => matches!(kind, "email" | "magiclink" | "signup" | "invite"),
         }
     }
 
@@ -870,7 +882,13 @@ impl LinkFlow {
     }
 
     fn amr(&self) -> &'static str {
-        if self.recovery() { "recovery" } else { "otp" }
+        if self.a {
+            "admin_link"
+        } else if self.recovery() {
+            "recovery"
+        } else {
+            "otp"
+        }
     }
 
     fn encode(&self) -> String {
@@ -943,6 +961,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             s: None,
             t: None,
             x: None,
+            a: false,
         };
         let lang = ctx.lang(None);
         let request = CodeRequest {
@@ -997,35 +1016,7 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::validation("Unable to validate email"))?;
         let q = query(raw.as_deref());
         let redirect = redirect_of(&ctx, &client, q.get("redirect_to").map(String::as_str))?;
-        let flow = LinkFlow {
-            c: client.id().to_owned(),
-            r: redirect,
-            e: env_of(&ctx).as_str().to_owned(),
-            ch: challenge_of(&b)?,
-            n: false,
-            p: ctx.preview(),
-            s: None,
-            t: Some("recovery".to_owned()),
-            x: None,
-        };
-        let request = CodeRequest {
-            code_id: Uuid::now_v7(),
-            email: &email,
-            purpose: Purpose::Reset,
-            flow: &flow.encode(),
-            browser_hash: &token_hash(&new_token()?),
-            // Only an address with an account here, joined or waiting; nobody
-            // else gets a mail (the call is counted all the same).
-            allow_new: false,
-            // A recovery link lives an hour (auth.md "Mails and their limits").
-            link_minutes: 60,
-            project: Some(client.row.project_id),
-            lang: ctx.lang(None),
-            app: &client.branding.app_name,
-            link_path: "/auth/v1/verify",
-            note: None,
-        };
-        match signin::mail_code(&state, &ctx, &request).await {
+        match mail_reset(&state, &ctx, &client, &email, redirect, challenge_of(&b)?).await {
             Ok(store::CodeWritten::Limited) => Err(Error::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "over_email_send_rate_limit",
@@ -1037,6 +1028,56 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
         }
     };
     reply(result.await)
+}
+
+/// Whether the project offers passwords to its app (`client`).
+pub(crate) fn offers_passwords(ctx: &Ctx, client: &Client) -> bool {
+    methods(ctx, client).password
+}
+
+/// Mails `email` the link to set a new password, as `resetPasswordForEmail`
+/// (the console's password link too): only to an address with an account
+/// of the project, under the address's limits; the link never leaves the
+/// mail.
+pub(crate) async fn mail_reset(
+    state: &AppState,
+    ctx: &Ctx,
+    client: &Client,
+    email: &str,
+    redirect: String,
+    challenge: Option<String>,
+) -> Result<store::CodeWritten, CodeError> {
+    let flow = LinkFlow {
+        c: client.id().to_owned(),
+        r: redirect,
+        e: env_of(ctx).as_str().to_owned(),
+        ch: challenge,
+        n: false,
+        p: ctx.preview(),
+        s: None,
+        t: Some("recovery".to_owned()),
+        x: None,
+        a: false,
+    };
+    let browser = new_token()?;
+    let request = CodeRequest {
+        code_id: Uuid::now_v7(),
+        email,
+        purpose: Purpose::Reset,
+        flow: &flow.encode(),
+        browser_hash: &token_hash(&browser),
+        // Only an address with an account here, joined or waiting; nobody
+        // else gets a mail (the call is counted all the same).
+        allow_new: false,
+        // A recovery link lives an hour (auth.md "Mails and their limits").
+        link_minutes: 60,
+        project: Some(client.row.project_id),
+        lang: ctx.lang(None),
+        app: &client.branding.app_name,
+        link_path: "/auth/v1/verify",
+        note: None,
+    };
+    signin::mail_code(state, ctx, &request).await
 }
 
 /// A live code of the adapter, with one attempt counted: by id (links) or
@@ -1062,12 +1103,15 @@ async fn attempt(conn: &mut Conn, id: Uuid) -> Result<Option<LiveCode>, Error> {
 /// purpose (`recovery` → `password`, else `signin`): a newer code of
 /// another project or purpose neither hides it nor takes its attempts. A
 /// typed code lives ten minutes, whatever its link's lifetime.
+/// `generated`: the codes of `generateLink` instead of the mailed ones: a
+/// generated code neither ends nor hides a mailed one; each kind has its
+/// own newest code and its own attempts.
 async fn attempt_typed(
     conn: &mut Conn,
     ctx: &Ctx,
     client: &Client,
-    email: &str,
-    kind: &str,
+    (email, kind): (&str, &str),
+    generated: bool,
 ) -> Result<Option<LiveCode>, Error> {
     // The code's own kind too (`t`), so that codes of one address for
     // different things neither hide one another nor use up each other's
@@ -1083,9 +1127,11 @@ async fn attempt_typed(
     let target = "SELECT id FROM auth_private.codes \
                    WHERE email = $1::text AND purpose = $2::text AND flow LIKE 'gotrue|%' \
                      AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb END) @> $3::jsonb \
+                     AND coalesce((CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ? 'a' END), false) \
+                         = $4::boolean \
                      AND consumed_at IS NULL AND expires_at > now() AND created_at > now() - interval '10 minutes' \
                    ORDER BY created_at DESC LIMIT 1";
-    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![email, purpose, place]).await?)
+    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![email, purpose, place, generated]).await?)
 }
 
 fn attempt_sql(target: &str) -> String {
@@ -1113,6 +1159,11 @@ async fn verified_user(
     let project = client.row.project_id;
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
+    }
+    // A generated address change proves only the side it was made for:
+    // its half, as a mailed one.
+    if flow.a && !flow.email_change() {
+        return admin_link_user(conn, project, &code.email).await;
     }
     if flow.email_change() {
         return changed_address(state, ctx, conn, (code, flow), client).await;
@@ -1151,6 +1202,41 @@ async fn verified_user(
     }
 }
 
+/// A `generateLink` link or code: the account of the address in `project`,
+/// never its person, so it joins nobody; its address counts as confirmed by
+/// the project's key (`confirmed_by: key`, unless something stronger
+/// vouched for it already).
+async fn admin_link_user(conn: &mut Conn, project: Uuid, email: &str) -> Result<User, Error> {
+    #[derive(Deserialize)]
+    struct Found {
+        holder: Uuid,
+        acts: bool,
+    }
+    let sql = format!(
+        "WITH c AS (UPDATE auth.consents c \
+                       SET email_confirmed_at = coalesce(c.email_confirmed_at, now()), updated_at = now(), \
+                           confirmed_by = CASE WHEN c.confirmed_by IS NULL OR c.confirmed_by = 'outside' \
+                                               THEN 'key' ELSE c.confirmed_by END \
+                     WHERE c.project_id = $1 AND c.email = $2 AND {consented} AND c.deleted_at IS NULL \
+                    RETURNING c.*) \
+         SELECT jsonb_build_object('holder', c.user_id, 'acts', {act}) FROM c",
+        consented = crate::enduser::users::consented("c"),
+        act = crate::enduser::users::may_act(None),
+    );
+    let found: Found = conn.query_opt(&sql, params![project, email]).await?.ok_or(Error::otp_expired())?;
+    if !found.acts {
+        return Err(Error::banned());
+    }
+    Ok(User {
+        id: found.holder,
+        email: email.to_owned(),
+        email_verified: false,
+        name: None,
+        picture: None,
+        status: "active".to_owned(),
+    })
+}
+
 /// One half of `updateUser({ email })` confirmed (auth.md "`updateUser`"):
 /// while the other waits, GoTrue's `200 { msg, code: "200" }`; with both,
 /// the account takes the new address, confirmed outside, and leaves its
@@ -1166,7 +1252,7 @@ async fn changed_address(
 ) -> Result<User, Error> {
     let project = client.row.project_id;
     let id = flow.x.ok_or(Error::otp_expired())?;
-    let half = store::confirm_change_half(conn, id, &code.email, project).await?.ok_or(Error::otp_expired())?;
+    let half = store::confirm_change_half(conn, id, &code.email, project, flow.a).await?.ok_or(Error::otp_expired())?;
     let waits = || {
         let msg = "Confirmation link accepted. Please proceed to confirm link sent to the other email";
         Error::new(StatusCode::OK, "200", msg)
@@ -1184,16 +1270,36 @@ async fn changed_address(
         crate::enduser::notices::address_taken(state, &ctx.tenant, ctx.lang(None), &half.new_email, app);
         waits()
     };
-    if store::address_taken(conn, project, &half.new_email).await? {
+    // A change by the key's generateLink counts only this project's
+    // accounts and mails nobody: an answer that differed for an address
+    // with a person would tell the key's holder that there is one (rule 6).
+    // The account takes the address and leaves its person; nothing merges.
+    if flow.a {
+        if store::address_taken_here(conn, project, &half.new_email).await? {
+            return Err(waits());
+        }
+    } else if store::address_taken(conn, project, &half.new_email).await? {
         return Err(taken());
     }
-    let holder = match crate::enduser::member::leave(conn, project, half.holder).await? {
+    // The leave commits with the address it is for: a change that fails
+    // (another account took the address meanwhile) leaves the account with
+    // its person.
+    let holder = match crate::enduser::member::leave_open(conn, project, half.holder).await? {
         crate::enduser::member::Left::Holder(holder) => holder,
         crate::enduser::member::Left::Kept => half.holder,
         crate::enduser::member::Left::NoAccount => return Err(Error::otp_expired()),
     };
-    if !store::take_address(conn, project, holder, &half.new_email, client.id()).await? {
-        return Err(taken());
+    let confirmed_by = if half.new_by_key { "key" } else { "outside" };
+    match store::take_address(conn, project, holder, (&half.new_email, confirmed_by), client.id()).await {
+        Ok(true) => conn.commit().await?,
+        Ok(false) => {
+            conn.rollback().await?;
+            return Err(if flow.a { waits() } else { taken() });
+        }
+        Err(err) => {
+            conn.rollback().await.ok();
+            return Err(err.into());
+        }
     }
     tracing::info!(%project, "an account took a new address");
     if let Some(old) = half.old_email.as_deref().filter(|old| *old != half.new_email) {
@@ -1227,7 +1333,8 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
     let result = async {
         let client = client(&state, &ctx).await?;
         let b: VerifyBody = body(&raw_body)?;
-        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "recovery" | "email_change")) {
+        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "invite" | "recovery" | "email_change"))
+        {
             return Err(Error::validation("Only email codes are supported"));
         }
         if let Some(token_hash) = b.token_hash.as_deref() {
@@ -1248,14 +1355,22 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         }
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         let kind = b.kind.as_deref().unwrap_or("");
-        let live = attempt_typed(&mut conn, &ctx, &client, &email, kind).await?.ok_or(Error::otp_expired())?;
-        let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
+        // The newest mailed code and the newest generated one are both
+        // tried, and a wrong code counts for both.
+        let mailed = attempt_typed(&mut conn, &ctx, &client, (&email, kind), false).await?;
+        let generated = attempt_typed(&mut conn, &ctx, &client, (&email, kind), true).await?;
+        let fits = |live: &LiveCode| {
+            let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
+            bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes()))
+        };
+        let live = match (mailed, generated) {
+            (Some(m), _) if fits(&m) => m,
+            (_, Some(g)) if fits(&g) => g,
+            _ => return Err(Error::otp_expired()),
+        };
         let flow =
             LinkFlow::decode(&live.flow).filter(|f| f.c == client.id() && f.here(&ctx)).ok_or(Error::otp_expired())?;
         if !flow.takes(b.kind.as_deref().unwrap_or("")) {
-            return Err(Error::otp_expired());
-        }
-        if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
@@ -1557,12 +1672,25 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
 /// (`local`, `global`) and those that lost one. A session that another
 /// project's or production's token hangs on stays.
 /// `$1` is the token's `sub`, the account's id; the rows hold the person's.
+/// It returns what it ended ([`crate::enduser::ended`]).
 fn sign_out_sql() -> String {
     sign_out_sql_if("true")
 }
 
 /// [`sign_out_sql`] that ends nothing unless `guard` (SQL) holds.
 fn sign_out_sql_if(guard: &str) -> String {
+    sign_out_sql_of(guard, "true")
+}
+
+/// [`sign_out_sql`] for a project's key (`updateUserById`): it ends this
+/// project's refresh tokens and the sessions of this project only; a
+/// workspace session (`project_id` null, the person's single sign-on)
+/// stays, whatever hung on it. A leaked key reaches no other project.
+pub(crate) fn key_sign_out_sql() -> String {
+    sign_out_sql_of("true", "s.project_id = $2::uuid")
+}
+
+fn sign_out_sql_of(guard: &str, sessions: &str) -> String {
     format!(
         "WITH who AS (SELECT {person} AS user_id), \
               gone AS (DELETE FROM auth_private.refresh_tokens \
@@ -1570,13 +1698,19 @@ fn sign_out_sql_if(guard: &str) -> String {
                           AND ($5::text IS NULL OR env = $5::text) \
                           AND CASE $4::text WHEN 'local' THEN session_id = $3::uuid \
                                             WHEN 'others' THEN session_id <> $3::uuid ELSE true END \
-                        RETURNING id, session_id) \
-         DELETE FROM auth_private.sessions s \
-          WHERE s.user_id = (SELECT user_id FROM who) \
-            AND (s.id IN (SELECT session_id FROM gone) OR ($4::text <> 'others' AND s.id = $3::uuid)) \
-            AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
-                             WHERE t.session_id = s.id AND t.id NOT IN (SELECT id FROM gone))",
-        person = crate::enduser::users::person_of("$2::uuid", "$1::uuid")
+                        RETURNING id, session_id), \
+              ended AS (DELETE FROM auth_private.sessions s \
+                         WHERE s.user_id = (SELECT user_id FROM who) AND {sessions} \
+                           AND (s.id IN (SELECT session_id FROM gone) OR ($4::text <> 'others' AND s.id = $3::uuid)) \
+                           AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                            WHERE t.session_id = s.id AND t.id NOT IN (SELECT id FROM gone)) \
+                        RETURNING s.id, s.project_id) \
+         SELECT {session} FROM ended e \
+         UNION ALL \
+         SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended)",
+        person = crate::enduser::users::person_of("$2::uuid", "$1::uuid"),
+        session = crate::enduser::ended::ended_row("e.id", "e.project_id"),
+        token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid"),
     )
 }
 
@@ -1592,7 +1726,9 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         // scopes reach the previews' too.
         let env = ctx.preview().map(|_| "preview");
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        conn.run(&[statement(&sign_out_sql(), params![user, project, sid, scope, env])]).await?;
+        let results = conn.run(&[statement(&sign_out_sql(), params![user, project, sid, scope, env])]).await?;
+        drop(conn);
+        Ended::of(results.first())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())
     };
     match result.await {
@@ -1634,6 +1770,7 @@ mod tests {
             s: None,
             t: None,
             x: None,
+            a: false,
         };
         let stored = flow.encode();
         assert!(stored.starts_with(FLOW_PREFIX));

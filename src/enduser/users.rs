@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::db::pgwire::Statement;
 use crate::enduser::attributes::{Definition, Write};
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
@@ -55,12 +56,13 @@ pub fn consented(c: &str) -> String {
 }
 
 /// The account `c` may act for itself in its project: the person has not
-/// withdrawn the consent, the project does not ban it, and its id is `id`
+/// withdrawn the consent, the project does not ban it, it is not deleted
+/// (`deleted_at`, a soft `deleteUser`: no way in), and its id is `id`
 /// (SQL; `None`: any). The one fragment for every call made with a user's
 /// token or session; a project's own lists do not ask it.
 pub fn may_act(id: Option<&str>) -> String {
     let id = id.map_or(String::new(), |id| format!(" AND {ACCOUNT_ID} = {id}"));
-    format!("{} AND (c.banned_until IS NULL OR c.banned_until <= now()){id}", consented("c"))
+    format!("{} AND (c.banned_until IS NULL OR c.banned_until <= now()) AND c.deleted_at IS NULL{id}", consented("c"))
 }
 
 /// The user object of `u` (an `auth.users` row) for `project`: the
@@ -338,6 +340,7 @@ pub async fn writable(
                SELECT DISTINCT ON (a.name) jsonb_build_object('id', a.id, 'name', a.name, 'type', a.type, \
                         'scope', a.scope, 'project_id', a.project_id, 'writable_by', a.writable_by, \
                         'validation', a.validation, \
+                        'project_writes', a.scope = 'project' OR coalesce($3::uuid = ANY(a.writers), false), \
                         'pattern_ok', CASE WHEN a.validation ? 'pattern' AND jsonb_typeof(r.value) = 'string' \
                                            THEN (r.value #>> '{{}}') ~ ('^(?:' || (a.validation ->> 'pattern') || ')$') END) AS def \
                  FROM jsonb_each($2::jsonb) r \
@@ -364,44 +367,65 @@ pub async fn write_attributes(
     writes: &[Write],
     view: Option<Uuid>,
 ) -> DbResult<Option<Value>> {
-    let input: Vec<Value> = writes
-        .iter()
-        .map(|w| {
-            let mut e = json!({ "attribute_id": w.attribute_id, "project_id": w.project_id });
-            if let Some(v) = &w.value {
-                e["value"] = v.clone();
-            }
-            e
-        })
-        .collect();
-    let workspace_scope = writes.iter().any(|w| w.project_id.is_none());
-    let projects: Vec<String> = writes.iter().filter_map(|w| w.project_id).map(|p| p.to_string()).collect();
-    let projects = format!("{{{}}}", projects.join(","));
-    // The user's `updated_at` moves only when a value changed; the outbox
-    // statement of the same transaction sees it equal to `now()`.
-    let change = "WITH input AS (SELECT (e->>'attribute_id')::uuid AS attribute_id, (e->>'project_id')::uuid AS project_id, \
-                                        e->'value' AS value FROM jsonb_array_elements($2::jsonb) e), \
-                       cleared AS (DELETE FROM auth.user_attributes ua USING input i \
-                                    WHERE ua.user_id = $1 AND ua.attribute_id = i.attribute_id AND i.value IS NULL \
-                                   RETURNING 1), \
-                       stored AS (INSERT INTO auth.user_attributes (user_id, attribute_id, project_id, value) \
-                                  SELECT $1, attribute_id, project_id, value FROM input WHERE value IS NOT NULL \
-                                  ON CONFLICT (user_id, attribute_id) DO UPDATE SET value = EXCLUDED.value, updated_at = now() \
-                                   WHERE auth.user_attributes.value IS DISTINCT FROM EXCLUDED.value RETURNING 1) \
-                  UPDATE auth.users SET updated_at = now() \
-                   WHERE id = $1 AND (EXISTS (SELECT 1 FROM cleared) OR EXISTS (SELECT 1 FROM stored))";
-    let announce = updated_events("c.user_id = $1 AND ($2::boolean OR c.project_id = ANY($3::uuid[]))");
+    let w = AttributeWrites::new(writes);
     let view_sql = format!("SELECT {} FROM auth.users u WHERE u.id = $1", user_object("$2::uuid"));
-    let results = conn
-        .run(&[
-            statement(change, params![user_id, Value::Array(input).to_string()]),
-            statement(&announce, params![user_id, workspace_scope, projects]),
-            statement(&view_sql, params![user_id, view]),
-        ])
-        .await?;
+    let [change, announce] = w.statements(user_id);
+    let results = conn.run(&[change, announce, statement(&view_sql, params![user_id, view])]).await?;
     match view {
         Some(_) => Ok(results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next())),
         None => Ok(None),
+    }
+}
+
+// The user's `updated_at` moves only when a value changed; the outbox
+// statement of the same transaction sees it equal to `now()`.
+const ATTRIBUTE_CHANGE: &str = "WITH input AS (SELECT (e->>'attribute_id')::uuid AS attribute_id, \
+                                        (e->>'project_id')::uuid AS project_id, \
+                                e->'value' AS value FROM jsonb_array_elements($2::jsonb) e), \
+               cleared AS (DELETE FROM auth.user_attributes ua USING input i \
+                            WHERE ua.user_id = $1 AND ua.attribute_id = i.attribute_id AND i.value IS NULL \
+                           RETURNING 1), \
+               stored AS (INSERT INTO auth.user_attributes (user_id, attribute_id, project_id, value) \
+                          SELECT $1, attribute_id, project_id, value FROM input WHERE value IS NOT NULL \
+                          ON CONFLICT (user_id, attribute_id) DO UPDATE SET value = EXCLUDED.value, updated_at = now() \
+                           WHERE auth.user_attributes.value IS DISTINCT FROM EXCLUDED.value RETURNING 1) \
+          UPDATE auth.users SET updated_at = now() \
+           WHERE id = $1 AND (EXISTS (SELECT 1 FROM cleared) OR EXISTS (SELECT 1 FROM stored))";
+
+/// The two statements of [`write_attributes`] (the change, then
+/// `user.updated` to every project that sees a changed value), for a caller
+/// that pipelines its answer behind them.
+pub struct AttributeWrites {
+    input: String,
+    workspace_scope: bool,
+    projects: String,
+    announce: String,
+}
+
+impl AttributeWrites {
+    pub fn new(writes: &[Write]) -> Self {
+        let input: Vec<Value> = writes
+            .iter()
+            .map(|w| {
+                let mut e = json!({ "attribute_id": w.attribute_id, "project_id": w.project_id });
+                if let Some(v) = &w.value {
+                    e["value"] = v.clone();
+                }
+                e
+            })
+            .collect();
+        let workspace_scope = writes.iter().any(|w| w.project_id.is_none());
+        let projects: Vec<String> = writes.iter().filter_map(|w| w.project_id).map(|p| p.to_string()).collect();
+        let projects = format!("{{{}}}", projects.join(","));
+        let announce = updated_events("c.user_id = $1 AND ($2::boolean OR c.project_id = ANY($3::uuid[]))");
+        Self { input: Value::Array(input).to_string(), workspace_scope, projects, announce }
+    }
+
+    pub fn statements(&self, user_id: Uuid) -> [Statement<'_>; 2] {
+        [
+            statement(ATTRIBUTE_CHANGE, params![user_id, self.input.clone()]),
+            statement(&self.announce, params![user_id, self.workspace_scope, self.projects.clone()]),
+        ]
     }
 }
 
@@ -504,37 +528,54 @@ pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>)
 /// with its refresh tokens at once (auth.md "Revocation"); a change of
 /// status is announced (`user.banned`, `user.unbanned`). Returns the user
 /// (control-plane shape), `None` when there is no such user.
-pub async fn set_ban(conn: &mut Conn, user_id: Uuid, reason: Option<&str>) -> DbResult<Option<Value>> {
+/// With what the ban ended ([`crate::enduser::ended`]).
+pub async fn set_ban(
+    conn: &mut Conn,
+    user_id: Uuid,
+    reason: Option<&str>,
+) -> DbResult<Option<(Value, crate::enduser::ended::Ended)>> {
     let (status, event) = if reason.is_some() { ("banned", "user.banned") } else { ("active", "user.unbanned") };
     let update = format!(
         "UPDATE auth.users SET status = '{status}', banned_reason = $2, \
                 updated_at = CASE WHEN status <> '{status}' THEN now() ELSE updated_at END WHERE id = $1"
     );
-    let end_sessions =
-        if reason.is_some() { "DELETE FROM auth_private.sessions WHERE user_id = $1" } else { "SELECT 1" };
+    let end_sessions = if reason.is_some() { ended_sessions_sql() } else { "SELECT 1 WHERE false".to_owned() };
     let announce = events_sql(event, "c.user_id = $1 AND u.updated_at = now()", false);
     let select = format!("SELECT {} FROM auth.users u WHERE u.id = $1", admin_object("NULL::timestamptz"));
     let results = conn
         .run(&[
             statement(&update, params![user_id, reason]),
-            statement(end_sessions, if reason.is_some() { params![user_id] } else { Vec::new() }),
+            statement(&end_sessions, if reason.is_some() { params![user_id] } else { Vec::new() }),
             statement(&announce, params![user_id]),
             statement(&select, params![user_id]),
         ])
         .await?;
-    Ok(results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next()))
+    let ended = if reason.is_some() { crate::enduser::ended::Ended::of(results.get(1))? } else { Default::default() };
+    let user = results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(user.map(|user| (user, ended)))
+}
+
+/// Ends every session of the person `$1` and returns them
+/// ([`crate::enduser::ended`]).
+fn ended_sessions_sql() -> String {
+    crate::enduser::ended::sessions_sql("user_id = $1")
 }
 
 /// Signs the user out everywhere: every SSO session, with its refresh
-/// tokens and unused authorization codes. Returns whether the user exists.
-pub async fn revoke_sessions(conn: &mut Conn, user_id: Uuid) -> DbResult<bool> {
+/// tokens and unused authorization codes. `None` when there is no such
+/// user; else what ended.
+pub async fn revoke_sessions(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<crate::enduser::ended::Ended>> {
+    let end = ended_sessions_sql();
     let results = conn
         .run(&[
-            statement("DELETE FROM auth_private.sessions WHERE user_id = $1", params![user_id]),
+            statement(&end, params![user_id]),
             statement("SELECT jsonb_build_object('id', id) FROM auth.users WHERE id = $1", params![user_id]),
         ])
         .await?;
-    Ok(results.last().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty()))
+    if !results.last().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(crate::enduser::ended::Ended::of(results.first())?))
 }
 
 /// The email of a user (the erase confirmation compares it).

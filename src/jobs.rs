@@ -9,6 +9,9 @@ use crate::repo;
 use crate::state::AppState;
 
 const INTERVAL: Duration = Duration::from_secs(60);
+/// The first pass after a start, when it had to give way: the start itself takes every connection for
+/// a moment, and what is due (the certificate of a server's new name) does not wait a minute for that.
+const FIRST_AGAIN: Duration = Duration::from_secs(1);
 
 pub async fn run_once(state: &AppState) {
     // Every step in a background turn of its own (`turns.rs`); a step that talks to another
@@ -69,6 +72,8 @@ pub async fn run_once(state: &AppState) {
     step(state, "service::databases::end_previous_passwords", crate::service::databases::end_previous_passwords(state))
         .await;
     step(state, "platform::maintenance", crate::platform::maintenance(state)).await;
+    // A bucket that came later or changed, or a server recovered elsewhere (its databases stop archiving).
+    step(state, "db::storage::follow", crate::db::storage::follow(state)).await;
     state.limits.prune();
     state.sessions.purge_expired();
     state.tokens.purge_expired();
@@ -90,12 +95,17 @@ pub async fn run(state: AppState) {
     let mut ticker = tokio::time::interval(INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let gate = crate::http::inflight::PassGate::default();
+    let mut first = true;
     loop {
         ticker.tick().await;
         // Deferred while requests hold every connection; the steps take their turns one by one.
         if gate.defer(&state.db, "maintenance deferred") {
+            if first {
+                ticker.reset_after(FIRST_AGAIN);
+            }
             continue;
         }
+        first = false;
         run_once(&state).await;
     }
 }

@@ -25,7 +25,8 @@ async fn setup_runs_once_and_requires_the_token() {
             "audit",
             "mfa",
             "fleet",
-            "alerts"
+            "alerts",
+            "instance_backups"
         ])
     );
 

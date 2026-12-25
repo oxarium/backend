@@ -452,7 +452,15 @@ pub(crate) async fn redeem(
         return Err(guess());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let granted = store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env()).await?.ok_or_else(guess)?;
+    let granted = match store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env()).await? {
+        Ok(granted) => granted,
+        Err(ended) => {
+            // A code used again: the tokens issued from it are revoked.
+            drop(conn);
+            ended.tell(state, ctx.tenant.workspace_id).await;
+            return Err(guess());
+        }
+    };
     let challenge = BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
     let pkce_ok =
         granted.code_challenge.as_deref().is_some_and(|c| bool::from(c.as_bytes().ct_eq(challenge.as_bytes())));
@@ -536,12 +544,17 @@ pub(crate) async fn refresh(
         return Err(OAuthError::invalid_grant());
     }
     if !g.user.active() {
-        store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
-        return Err(if g.user.status == "banned" { OAuthError::banned() } else { OAuthError::invalid_grant() });
+        let refused = if g.user.status == "banned" { OAuthError::banned() } else { OAuthError::invalid_grant() };
+        let ended = store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+        drop(conn);
+        ended.tell(state, ctx.tenant.workspace_id).await;
+        return Err(refused);
     }
     if g.project_banned {
         // Only this project's tokens end; the person stays signed in to others.
-        store::revoke_family(&mut conn, g.family_id, None).await?;
+        let ended = store::revoke_family(&mut conn, g.family_id, None).await?;
+        drop(conn);
+        ended.tell(state, ctx.tenant.workspace_id).await;
         return Err(OAuthError::banned());
     }
     let aad = |id: Uuid| Aad::AuthRefreshReply { workspace_id: ctx.tenant.workspace_id, token_id: id };
@@ -578,7 +591,9 @@ pub(crate) async fn refresh(
         Some(_) => {
             // Used again after the grace period: treated as theft.
             tracing::info!(workspace = %ctx.tenant.workspace_id, "refresh token reused; family and session revoked");
-            store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+            let ended = store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+            drop(conn);
+            ended.tell(state, ctx.tenant.workspace_id).await;
             Err(OAuthError::invalid_grant())
         }
     }
@@ -596,7 +611,9 @@ pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         let caller = authenticate(&state, &ctx, &form).await?;
         if let Some(token) = form.get("token").filter(|t| is_token(t)) {
             let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-            store::revoke(&mut conn, &ctx.bound_hash(token), caller.client.id(), ctx.grant_env()).await?;
+            let ended = store::revoke(&mut conn, &ctx.bound_hash(token), caller.client.id(), ctx.grant_env()).await?;
+            drop(conn);
+            ended.tell(&state, ctx.tenant.workspace_id).await;
         }
         Ok::<_, OAuthError>(())
     };
@@ -662,7 +679,8 @@ pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessTo
     if aud != audience {
         return Ok(None);
     }
-    if !claims_valid(&claims, ctx.issuer(), None, OffsetDateTime::now_utc(), true) {
+    let ours = |iss: &str| crate::names::is_issuer(&state.config, iss, ctx.issuer());
+    if !claims_valid(&claims, ours, None, OffsetDateTime::now_utc(), true) {
         return Ok(None);
     }
     let (Ok(user_id), Ok(session_id)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return Ok(None) };

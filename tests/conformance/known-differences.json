@@ -88,40 +88,19 @@
    "reason": "GoTrue sends no x-supabase-api-version with the error of /authorize, an address a browser opens; ours sends it with every answer of the API host. auth-js does not read this answer: the code and the message are the same."
   },
   {
+   "step": "admin.*",
+   "field": "*identity_data.name",
+   "reason": "Ours also shows the account's name in its email identity's identity_data; GoTrue's identity of an account made by admin.createUser has the address's fields only. An extra field, kept."
+  },
+  {
    "step": "admin.createUser",
-   "reason": "Not served yet: admin.createUser (auth.md \"Phase A admin calls (A5)\"). Remove this entry with the commit that serves it."
-  },
-  {
-   "step": "admin.createUser: existing email",
-   "reason": "Not served yet: admin.createUser (A5). Remove this entry with the commit that serves it."
-  },
-  {
-   "step": "admin.getUserById",
-   "reason": "Asks for the account that admin.createUser made, which is not served yet (A5): ours answers 404 user_not_found. Remove with admin.createUser."
-  },
-  {
-   "step": "admin.listUsers",
-   "reason": "Lists the accounts that admin.createUser made, which is not served yet (A5), so the two pages hold other accounts. Remove with admin.createUser."
-  },
-  {
-   "step": "admin.updateUserById",
-   "reason": "Not served yet: admin.updateUserById (A5). Remove this entry with the commit that serves it."
-  },
-  {
-   "step": "admin.generateLink magiclink",
-   "reason": "Not served yet: admin.generateLink (A5). Remove this entry with the commit that serves it."
+   "field": "0.body:confirmed_at",
+   "reason": "GoTrue's answer to admin.createUser leaves confirmed_at out though email_confirmed_at is set; ours answers both, as every other call of both does."
   },
   {
    "step": "admin.inviteUserByEmail",
-   "reason": "Not served yet: admin.inviteUserByEmail (A5). Remove this entry with the commit that serves it."
-  },
-  {
-   "step": "admin.signOut",
-   "reason": "Not served yet: admin.signOut (A5). Remove this entry with the commit that serves it."
-  },
-  {
-   "step": "admin.deleteUser",
-   "reason": "Not served yet: admin.deleteUser (A5). Remove this entry with the commit that serves it."
+   "field": "0.body:*confirmed_at",
+   "reason": "GoTrue leaves confirmed_at and email_confirmed_at out of an invited account that has not accepted; ours answers them as null."
   },
   {
    "step": "admin.customProviders.listProviders",

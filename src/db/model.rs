@@ -172,6 +172,18 @@ pub fn restore_window(row: &DatabaseRow) -> (Option<OffsetDateTime>, Option<Offs
     (earliest, latest)
 }
 
+/// `mode` and the restore window as clients see them: `off` and none without backup storage, where
+/// what another bucket held before is out of reach.
+pub fn shown_backups(
+    row: &DatabaseRow,
+    config: &crate::config::Config,
+) -> (&'static str, (Option<OffsetDateTime>, Option<OffsetDateTime>)) {
+    match config.databases.backup {
+        Some(_) => (spec::backup_mode(row.tier), restore_window(row)),
+        None => ("off", (None, None)),
+    }
+}
+
 /// The time a point-in-time restore to `at` replays to, when it is not `at`:
 /// a target after the newest stored commit but within the WAL tail time is
 /// that commit, the same data (Postgres fails a recovery whose WAL ends
@@ -248,10 +260,11 @@ pub fn present(row: &DatabaseRow, config: &crate::config::Config) -> Database {
         "ready" | "sleeping" if pg.archive_failing => Some("archive_failing".to_owned()),
         _ => None,
     });
-    let (earliest, latest) = restore_window(row);
+    let (mode, (earliest, latest)) = shown_backups(row, config);
     let now = OffsetDateTime::now_utc();
     let recent = |t: Option<OffsetDateTime>| t.is_some_and(|t| t > now - time::Duration::hours(36));
-    let healthy = !pg.archive_failing
+    let healthy = config.databases.backup.is_some()
+        && !pg.archive_failing
         && pg.retention_failures < 2
         && (recent(row.last_backup_at) || recent(Some(row.created_at)));
     Database {
@@ -295,7 +308,7 @@ pub fn present(row: &DatabaseRow, config: &crate::config::Config) -> Database {
             },
         },
         backup: BackupInfo {
-            mode: spec::backup_mode(row.tier),
+            mode,
             retention_days: row.download_days.unwrap_or(spec::RETENTION_DAYS),
             pitr_days: row.pitr_days,
             download_days: row.download_days,

@@ -525,6 +525,63 @@ async fn a_write_whose_body_never_ends_gives_its_place_back() {
     assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
 }
 
+/// One answer of a connection that stays open: its head and its body, as long as the head says.
+async fn one_answer(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut read = Vec::new();
+    loop {
+        let text = String::from_utf8_lossy(&read).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let head = head.to_ascii_lowercase();
+            let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap_or("0");
+            if body.len() >= length.trim().parse::<usize>().unwrap() {
+                return text;
+            }
+        }
+        assert!(stream.read_buf(&mut read).await.unwrap() > 0, "closed after {text:?}");
+    }
+}
+
+/// A server that stops answers what is on its way to it on the connections it has, and says with
+/// each answer that the connection ends: a proxy in front of it loses no request.
+#[tokio::test]
+async fn a_server_that_stops_answers_what_is_on_its_way() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let app = TestApp::spawn().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(oxarium_backend::server::serve(listener, app.router.clone(), async {
+        let _ = stopped.await;
+    }));
+    let request = format!("GET /healthz HTTP/1.1\r\nhost: {addr}\r\n\r\n");
+    // Two idle connections, as a proxy keeps them.
+    let mut kept = Vec::new();
+    for _ in 0..2 {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let answer = one_answer(&mut stream).await.to_ascii_lowercase();
+        assert!(answer.starts_with("http/1.1 200") && !answer.contains("connection: close"), "{answer}");
+        kept.push(stream);
+    }
+    assert!(stop.send(()).is_ok());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // The first of them is used, and somebody new comes.
+    let fresh = tokio::net::TcpStream::connect(addr).await.unwrap();
+    for mut stream in [kept.remove(0), fresh] {
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        let answer = answer.to_ascii_lowercase();
+        assert!(answer.starts_with("http/1.1 200") && answer.contains("connection: close"), "{answer}");
+    }
+    // The other one was not used: it just ends.
+    let mut rest = String::new();
+    kept.remove(0).read_to_string(&mut rest).await.unwrap();
+    assert_eq!(rest, "");
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(5), server).await.is_ok(), "and the server ends");
+}
+
 /// The graceful end waits for a write whose client left: it is in no connection any more.
 #[tokio::test]
 async fn the_end_waits_for_a_write_whose_client_left() {

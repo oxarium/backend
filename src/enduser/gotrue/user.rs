@@ -143,7 +143,9 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
-            store::Updated::Done(mut user) => {
+            store::Updated::Done(mut user, ended) => {
+                drop(conn);
+                ended.tell(state, ctx.tenant.workspace_id).await;
                 if let Some(new) = &asked_change {
                     let now = time::OffsetDateTime::now_utc();
                     let now = now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
@@ -214,6 +216,7 @@ async fn request_change(
             s: None,
             t: Some("email_change".to_owned()),
             x: Some(id),
+            a: false,
         };
         let request = signin::CodeRequest {
             code_id: Uuid::now_v7(),
@@ -328,7 +331,7 @@ async fn new_hash(
         let msg = "Password update requires reauthentication";
         return Err(Error::new(StatusCode::BAD_REQUEST, "reauthentication_needed", msg).into());
     }
-    if state.passwords.verify(wanted.password.clone(), look.hash.clone()).await?.valid {
+    if state.passwords.verify_in(Some(project), wanted.password.clone(), look.hash.clone()).await?.valid {
         let msg = "New password should be different from the old password.";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "same_password", msg).into());
     }

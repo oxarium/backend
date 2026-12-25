@@ -621,7 +621,9 @@ async fn the_outbox_relay_moves_rows_once() {
     };
     insert(row, None).execute(&mut *ws).await.unwrap();
     insert(Uuid::now_v7(), Some(preview)).execute(&mut *ws).await.unwrap();
-    let moved = webhooks::outbox::relay(&app.state, &mut ws, webhooks::outbox::OutboxTable::Auth).await.unwrap();
+    let moved = webhooks::outbox::relay(&app.state, owner.workspace_id, &mut ws, webhooks::outbox::OutboxTable::Auth)
+        .await
+        .unwrap();
     assert_eq!(moved, 2);
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_private.outbox").fetch_one(&mut *ws).await.unwrap();
     assert_eq!(left, 0, "moved rows are deleted");
@@ -635,9 +637,23 @@ async fn the_outbox_relay_moves_rows_once() {
     assert_eq!(events.iter().filter(|(e, _)| *e == preview).count(), 2);
     // The same row again (a crash between the two commits): no second copy.
     insert(row, None).execute(&mut *ws).await.unwrap();
-    assert_eq!(webhooks::outbox::relay(&app.state, &mut ws, webhooks::outbox::OutboxTable::Auth).await.unwrap(), 1);
+    assert_eq!(
+        webhooks::outbox::relay(&app.state, owner.workspace_id, &mut ws, webhooks::outbox::OutboxTable::Auth)
+            .await
+            .unwrap(),
+        1
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_events").fetch_one(&app.owner_db).await.unwrap();
     assert_eq!(count, 3);
+    // A row relayed from another workspace's database that names this project: dropped, nothing queued.
+    insert(Uuid::now_v7(), None).execute(&mut *ws).await.unwrap();
+    let other = Uuid::now_v7();
+    assert_eq!(
+        webhooks::outbox::relay(&app.state, other, &mut ws, webhooks::outbox::OutboxTable::Auth).await.unwrap(),
+        1
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_events").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(count, 3, "another workspace's outbox reaches no project of this one");
     let deliveries: i64 =
         sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries").fetch_one(&app.owner_db).await.unwrap();
     assert_eq!(deliveries, 3);

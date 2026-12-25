@@ -11,6 +11,7 @@ mod common;
 use common::stack::Stack;
 use http::StatusCode;
 use serde_json::json;
+use sqlx::Connection;
 
 #[tokio::test]
 async fn attributes_are_defined_listed_changed_used_and_deleted() {
@@ -126,5 +127,104 @@ async fn attributes_are_defined_listed_changed_used_and_deleted() {
         .await
         .unwrap();
     assert_eq!(audited, 5, "3 created, 1 updated, 1 deleted");
+    stack.teardown().await;
+}
+
+/// docs/auth-parity.md rule 8: a shared attribute lists the projects that may write it. Left out at create: none;
+/// a `PATCH` replaces the list; another workspace's project or a project-scope `writers` is refused; a deleted
+/// project leaves every list. The migration that brought the list gives every shared attribute that existed every
+/// project of the workspace. Writing with keys and users' tokens: `signin.rs`
+/// `a_shared_attribute_is_written_only_by_the_projects_it_names`.
+#[tokio::test]
+async fn shared_attributes_name_their_writers() {
+    let stack = Stack::start().await;
+    let (app, auth) = (&stack.app, &stack.owner.auth);
+    let ws = stack.owner.workspace_id;
+    let (shop, _) = app.create_project(auth, ws, "Shop").await;
+    let (blog, _) = app.create_project(auth, ws, "Blog").await;
+    let attributes = format!("/v1/workspaces/{ws}/attributes");
+
+    let r = app.post(&attributes, auth, json!({ "name": "plan", "type": "string" })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["writers"], json!([]), "none when left out");
+    let plan = r.body["id"].as_str().unwrap().to_owned();
+    let r = app.post(&attributes, auth, json!({ "name": "tier", "type": "string", "writers": [shop, blog] })).await;
+    r.assert(StatusCode::CREATED, "");
+    let mut both = [shop.to_string(), blog.to_string()];
+    both.sort();
+    assert_eq!(r.body["writers"], json!(both));
+    let r = app.patch(&format!("/v1/attributes/{plan}"), auth, json!({ "writers": [shop] })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["writers"], json!([shop]));
+    // Another field changed keeps the list.
+    let r = app.patch(&format!("/v1/attributes/{plan}"), auth, json!({ "writable_by": "user" })).await;
+    assert_eq!(r.body["writers"], json!([shop]), "{}", r.text);
+
+    let bad = [
+        (json!({ "writers": [uuid::Uuid::now_v7()] }), "writers"),
+        (json!({ "writers": ["nope"] }), "writers[0]"),
+        (json!({ "writers": [shop, shop] }), "writers"),
+        (json!({ "writers": "all" }), "writers"),
+    ];
+    for (body, field) in bad {
+        let r = app.patch(&format!("/v1/attributes/{plan}"), auth, body).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert_eq!(r.body["errors"][0]["field"], field, "{}", r.text);
+    }
+    let r = app
+        .post(
+            &format!("/v1/projects/{shop}/attributes"),
+            auth,
+            json!({ "name": "theme", "type": "string",
+                                                                       "writers": [blog] }),
+        )
+        .await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r =
+        app.post(&format!("/v1/projects/{shop}/attributes"), auth, json!({ "name": "theme", "type": "string" })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["writers"], serde_json::Value::Null, "a project's own: no list");
+
+    // The migration: what existed gets every project, beside what it named.
+    let mut admin = stack.admin().await;
+    sqlx::query("UPDATE auth.attributes SET writers = '{}' WHERE id = $1::uuid")
+        .bind(&plan)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let production: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+        "SELECT project_id, id FROM environments WHERE workspace_id = $1 AND kind = 'production' ORDER BY 1",
+    )
+    .bind(ws)
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    let migration = oxarium_backend::db::migrations::MIGRATIONS
+        .iter()
+        .find(|m| m.name == oxarium_backend::enduser::schema::WRITERS)
+        .unwrap();
+    let sql = oxarium_backend::db::migrations::render(migration, None, Some(&production)).unwrap();
+    // The test's Workspace DB has no `oxarium_system` role: the update alone, as the superuser.
+    let sql = sql.replace("SET LOCAL ROLE oxarium_system;", "").replace("RESET ROLE;", "");
+    for _ in 0..2 {
+        // Run twice: the second changes nothing.
+        let mut tx = admin.begin().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone())).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let r = app.get(&attributes, auth).await;
+    let listed = |name: &str| r.body["data"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap().clone();
+    assert_eq!(listed("plan")["writers"], json!(both), "{}", r.text);
+    assert_eq!(listed("tier")["writers"], json!(both), "{}", r.text);
+
+    // A deleted project leaves every list.
+    let r = app.delete_json(&format!("/v1/projects/{blog}"), auth, json!({ "confirm_name": "Blog" })).await;
+    r.assert(StatusCode::NO_CONTENT, "");
+    let state = &app.state;
+    while !oxarium_backend::enduser::project_end::run_one(state, ws, blog, 100).await.unwrap() {}
+    let r = app.get(&attributes, auth).await;
+    assert!(!r.text.contains(&blog.to_string()), "{}", r.text);
+    assert!(r.text.contains(&shop.to_string()), "{}", r.text);
+    admin.close().await.ok();
     stack.teardown().await;
 }

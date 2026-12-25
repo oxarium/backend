@@ -385,12 +385,13 @@ impl Site {
         self.send(None, req, body).await
     }
 
-    /// An attribute definition, as the definitions API would store it.
+    /// An attribute definition, as the definitions API would store it; a
+    /// shared one names the project as its writer.
     async fn define(&self, name: &str, kind: &str, project: Option<uuid::Uuid>, writable_by: &str, validation: Value) {
         let mut admin = self.stack.admin().await;
         sqlx::query(
-            "INSERT INTO auth.attributes (id, name, type, scope, project_id, writable_by, validation) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO auth.attributes (id, name, type, scope, project_id, writable_by, validation, writers) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(uuid::Uuid::now_v7())
         .bind(name)
@@ -399,6 +400,7 @@ impl Site {
         .bind(project)
         .bind(writable_by)
         .bind(validation)
+        .bind(if project.is_some() { Vec::new() } else { vec![self.project] })
         .execute(&mut admin)
         .await
         .unwrap();
@@ -406,9 +408,16 @@ impl Site {
 
     /// Moves the auth outbox to the webhook queue; the types queued so far.
     async fn events(&self) -> Vec<String> {
-        oxarium_backend::enduser::relay::relay_workspace(&self.stack.app.state, self.stack.owner.workspace_id)
-            .await
-            .unwrap();
+        // The relay that a change starts may hold its rows right now; this one passes over them.
+        for _ in 0..100 {
+            oxarium_backend::enduser::relay::relay_workspace(&self.stack.app.state, self.stack.owner.workspace_id)
+                .await
+                .unwrap();
+            if self.stack.scalar("SELECT count(*) FROM auth_private.outbox").await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         sqlx::query_scalar("SELECT type FROM webhook_events ORDER BY created_at, id")
             .fetch_all(&self.stack.app.db)
             .await
@@ -1650,6 +1659,18 @@ async fn new_browsers_and_password_changes_are_mailed() {
         .await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["notify_new_device"], true);
+    // A change by a client that does not know the setting leaves it on.
+    let r = site
+        .stack
+        .app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &site.stack.owner.auth,
+            json!({ "enabled": true, "slug": "kopi", "methods": { "email_code": true, "password": true } }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["notify_new_device"], true);
 
     // The first sign-in of a user never mails; a new browser does, once.
     let (_, _) = site.signed_up("198.51.100.72:5000", "nina@example.test").await;
@@ -2087,6 +2108,55 @@ async fn a_project_ban_is_told_after_every_way_in() {
     assert_ne!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(grants().await, before, "no code was issued");
     site.stack.teardown().await;
+}
+
+/// docs/auth-parity.md rule 8: the key and the users' tokens of a project write a shared attribute only when its
+/// `writers` name the project: else `422 not_writable` and nothing is written.
+#[tokio::test]
+async fn a_shared_attribute_is_written_only_by_the_projects_it_names() {
+    let opened = Site::open().await;
+    let site = &opened;
+    site.define("theme", "enum", None, "user", json!({ "options": ["light", "dark"] })).await;
+    site.define("plan", "string", None, "backend", json!({})).await;
+    let (_, tokens) = site.signed_up("198.51.100.43:5000", "oni@example.test").await;
+    let access = tokens["access_token"].as_str().unwrap().to_owned();
+    let id = site.api(Method::GET, "/v1/me", &access, None).await.json()["id"].as_str().unwrap().to_owned();
+    let key = site.secret_key().await;
+    let rows = || site.stack.scalar("SELECT count(*) FROM auth.user_attributes");
+    let me = |value: &'static str| {
+        site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": value } })))
+    };
+    let by_key = |value: &'static str| {
+        let path = format!("/v1/users/{id}/attributes");
+        let body = json!({ "attributes": { "plan": value } });
+        let key = key.clone();
+        async move { site.api(Method::PATCH, &path, &key, Some(body)).await }
+    };
+    // Named: both write.
+    assert_eq!(me("dark").await.status, StatusCode::OK);
+    assert_eq!(by_key("pro").await.status, StatusCode::OK);
+    assert_eq!(rows().await, 2);
+    // Not named any more: both are refused, and nothing changes.
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth.attributes SET writers = '{}' WHERE scope = 'workspace'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for r in [me("light").await, by_key("free").await] {
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+        assert_eq!(r.json()["errors"][0]["code"], "not_writable", "{}", r.text);
+    }
+    let kept = site.stack.scalar("SELECT count(*) FROM auth.user_attributes WHERE value IN ('\"dark\"', '\"pro\"')");
+    assert_eq!((rows().await, kept.await), (2, 2));
+    // Another project named: still refused.
+    sqlx::query("UPDATE auth.attributes SET writers = ARRAY[gen_random_uuid()] WHERE scope = 'workspace'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(by_key("free").await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(me("light").await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    drop(admin);
+    opened.stack.teardown().await;
 }
 
 /// A preview changes nothing that production reads (auth.md "The project's API host"): a visitor's

@@ -887,6 +887,7 @@ async fn hold(
                 params,
             }),
             billing: None,
+            end_user: None,
         },
     )
     .await?;

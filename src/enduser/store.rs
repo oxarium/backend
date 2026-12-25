@@ -86,14 +86,26 @@ fn token_account(project: &str, preview: &str) -> String {
 /// `updateUser({ data })` does not keep them and they follow the address.
 /// While an address change waits: `new_email` and `email_change_sent_at`
 /// (apps show "waiting for …" from it), from its row of this project.
+/// An account a key made has not signed in while `last_seen_at` is still
+/// the time it was made: no `last_sign_in_at`, as GoTrue leaves it out, so
+/// apps can list who never came.
+const LAST_SIGN_IN: &str =
+    "CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at THEN NULL ELSE c.last_seen_at END";
+/// What GoTrue keeps in `user_metadata` of an account a key made: only
+/// `email_verified` (nothing for an invite not yet accepted), beside what
+/// the caller gave; people copy it into their own tables.
+const KEY_MADE_METADATA: &str = "CASE WHEN c.invited_at IS NOT NULL AND c.email_confirmed_at IS NULL THEN '{}'::jsonb \
+          ELSE jsonb_build_object('email_verified', c.email_confirmed_at IS NOT NULL) END";
+
 fn account_fields(project: &str, preview: &str) -> String {
     format!(
-        "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), \
+        "(SELECT (jsonb_build_object('id', coalesce(c.subject, u.id), \
                    'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
                    'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
-                   'created_at', c.granted_at, 'last_sign_in_at', c.last_seen_at, 'updated_at', c.updated_at, \
+                   'created_at', c.granted_at, 'last_sign_in_at', {last_sign_in}, 'updated_at', c.updated_at, \
                    'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
-                   'user_metadata', CASE WHEN c.email IS NOT NULL AND {open} \
+                   'user_metadata', CASE WHEN c.made_by IN ('key', 'admin') THEN {key_made} \
+                                         WHEN c.email IS NOT NULL AND {open} \
                                          THEN jsonb_build_object('sub', coalesce(c.subject, u.id)::text, \
                                                   'email', c.email, \
                                                   'email_verified', c.email_confirmed_at IS NOT NULL, \
@@ -110,9 +122,13 @@ fn account_fields(project: &str, preview: &str) -> String {
                                 FROM auth_private.challenges ch \
                                WHERE ch.user_id = c.user_id AND ch.project_id = {project} \
                                  AND ch.kind = 'email_change_new' AND ch.consumed_at IS NULL AND ch.expires_at > now() \
-                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb) \
+                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb)) \
+                 - CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at \
+                        THEN 'last_sign_in_at' ELSE '' END \
             FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
+        last_sign_in = LAST_SIGN_IN,
+        key_made = KEY_MADE_METADATA,
         open = format_args!("(c.user_id IS NULL OR {})", super::users::consented("c")),
     )
 }
@@ -499,23 +515,29 @@ pub(crate) fn person_event(kind: &'static str, by: &'static str, way: Option<&'s
 /// Sets the user's password; every session of the user ends (auth.md
 /// "Recovery": a new password signs the user out everywhere else; the
 /// caller opens the new session afterwards).
-pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &str) -> DbResult<()> {
-    conn.run(&[
-        statement(
-            "INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2) \
+pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &str) -> DbResult<super::ended::Ended> {
+    let sign_out = format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE user_id = $1 RETURNING id, project_id) \
+         SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    );
+    let results = conn
+        .run(&[
+            statement(
+                "INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2) \
              ON CONFLICT (user_id) DO UPDATE SET hash = EXCLUDED.hash, updated_at = now()",
-            params![user_id, hash],
-        ),
-        statement(
-            "INSERT INTO auth.identities (user_id, provider, subject, set_by) VALUES ($1, 'password', $2, 'user') \
+                params![user_id, hash],
+            ),
+            statement(
+                "INSERT INTO auth.identities (user_id, provider, subject, set_by) VALUES ($1, 'password', $2, 'user') \
              ON CONFLICT DO NOTHING",
-            params![user_id, email],
-        ),
-        statement(&person_event("password_set", "user", None), params![user_id]),
-        statement("DELETE FROM auth_private.sessions WHERE user_id = $1", params![user_id]),
-    ])
-    .await
-    .map(|_| ())
+                params![user_id, email],
+            ),
+            statement(&person_event("password_set", "user", None), params![user_id]),
+            statement(&sign_out, params![user_id]),
+        ])
+        .await?;
+    super::ended::Ended::of(results.last())
 }
 
 // ------------------------------------------------------------------ sessions
@@ -577,8 +599,14 @@ static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static SESSION_REPLACED: LazyLock<String> =
-    LazyLock::new(|| format!("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED}"));
+static SESSION_REPLACED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED} \
+                        RETURNING id, project_id) \
+         SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    )
+});
 
 static SESSION_USER_SEEN: LazyLock<String> =
     LazyLock::new(|| format!("UPDATE auth.users SET last_seen_at = now() WHERE id = $1 AND {OPENED}"));
@@ -597,12 +625,13 @@ fn preview_seen(env: &str) -> String {
 const OPENED: &str = "EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $2::uuid)";
 
 /// Opens a browser's session; `false` when the failure limits were reached
-/// meanwhile (nothing written).
-pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<bool> {
+/// meanwhile (nothing written). With the session it replaced, ended.
+pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<(bool, super::ended::Ended)> {
     let parts = session_statements(s);
     let statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
     let results = conn.run(&statements).await?;
-    Ok(results.first().is_some_and(|r| affected(r) == 1))
+    let replaced = if s.replaces.is_some() { results.get(1) } else { None };
+    Ok((results.first().is_some_and(|r| affected(r) == 1), super::ended::Ended::of(replaced)?))
 }
 
 /// A sign-in that opens a session for a project's app (docs/auth-parity.md
@@ -723,9 +752,16 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
 }
 
 /// Ends a session; its refresh tokens and unused codes go with it (foreign
-/// keys `ON DELETE CASCADE`).
-pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
-    conn.execute("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex')", params![token_hash]).await
+/// keys `ON DELETE CASCADE`). Returns what ended.
+pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<super::ended::Ended> {
+    let sql = format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') \
+                        RETURNING id, project_id) \
+         SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    );
+    let results = conn.run(&[statement(&sql, params![token_hash])]).await?;
+    super::ended::Ended::of(results.first())
 }
 
 // ------------------------------------------------------------------ consent
@@ -857,11 +893,29 @@ pub struct NewCode<'a> {
 fn mail_allowed(email: &str, kind: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM auth_private.codes \
-                      WHERE email = {email} AND {row} = {kind} AND created_at > now() - interval '60 seconds') \
+                      WHERE email = {email} AND {row} = {kind} AND created_at > now() - interval '60 seconds' \
+                        AND NOT {GENERATED}) \
          AND (SELECT count(*) FROM auth_private.codes \
-               WHERE email = {email} AND created_at > now() - interval '1 hour') < 5",
+               WHERE email = {email} AND created_at > now() - interval '1 hour' AND NOT {GENERATED}) < 5",
         row = mail_kind("purpose", "flow"),
     )
+}
+
+/// A code row of `generateLink` (its flow has `a`): nothing was mailed, so
+/// it counts in no mail limit.
+const GENERATED: &str = "(CASE WHEN flow LIKE 'gotrue|{%' THEN substr(flow, 8)::jsonb ? 'a' ELSE false END)";
+
+/// A code of `generateLink` ([`NewCode`] without `allow_new`): live at
+/// once, mailed to nobody, so no mail limit holds it back or counts it.
+pub async fn create_generated_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at) \
+         VALUES ($1, $2, $3, decode($4, 'hex'), decode($5, 'hex'), decode($6, 'hex'), $7, \
+                 now() + make_interval(mins => $8::int))",
+        params![c.id, c.email, c.purpose, c.code_hash, c.link_hash, c.browser_hash, c.flow, c.link_minutes],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// How long a typed code lives, whatever its link's lifetime (auth.md
@@ -1085,6 +1139,26 @@ pub struct NewAccount<'a> {
     /// provider calls (A6)", who signs in 4): confirmed outside, with this
     /// identity of the account's own.
     pub outside: Option<Outside<'a>>,
+    /// Made by the project's key (`createUser`).
+    pub key: Option<KeyAccount<'a>>,
+}
+
+/// What the project's key gives a new account (auth.md "Phase A admin
+/// calls (A5)").
+#[derive(Clone, Copy)]
+pub struct KeyAccount<'a> {
+    /// Its id (`sub`), when the key names one; refused when taken.
+    pub id: Option<Uuid>,
+    /// `email_confirm`: the project vouches (`confirmed_by: key`).
+    pub confirm: bool,
+    pub app_metadata: &'a Value,
+    pub banned_until: Option<time::OffsetDateTime>,
+    /// The audit event of the key's call (its action and payload), in the
+    /// account's transaction.
+    pub audit: Option<(&'static str, &'a Value)>,
+    /// Who made it: `key`, or `admin` (a person in the console). Its
+    /// `made_by` and its password's `set_by`.
+    pub by: &'static str,
 }
 
 /// The identity a provider's account is made with: key, issuer (`None`
@@ -1109,7 +1183,8 @@ pub struct CreatedAccount {
 
 /// Makes an account in one transaction, announced with `user.created`; a
 /// ban kept for its address comes back. `None`: the project has an account
-/// for the address already (nothing is left behind).
+/// for the address already, or the id the key named is taken (nothing is
+/// left behind).
 pub async fn create_account(
     conn: &mut Conn,
     macs: &super::flow::Macs,
@@ -1122,10 +1197,14 @@ pub async fn create_account(
     let holder = Uuid::now_v7();
     let account = format!(
         "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes, email, user_metadata, subject, \
-                                               preview_seen_at, is_anonymous) \
+                                               preview_seen_at, is_anonymous, email_confirmed_at, confirmed_by, \
+                                               app_metadata, banned_until, made_by) \
                     SELECT $1::uuid, $2::uuid, string_to_array($3, ' '), $4::text, $5::jsonb, \
-                           CASE WHEN {taken} THEN gen_random_uuid() END, CASE WHEN $7::boolean THEN now() END, \
-                           $4::text IS NULL \
+                           CASE WHEN $8::uuid IS NOT NULL THEN $8::uuid WHEN {taken} THEN gen_random_uuid() END, \
+                           CASE WHEN $7::boolean THEN now() END, $4::text IS NULL, \
+                           CASE WHEN $9::boolean THEN now() END, CASE WHEN $9::boolean THEN 'key' END, \
+                           $10::jsonb, $11::timestamptz, $12::text \
+                     WHERE $8::uuid IS NULL OR NOT {named_taken} \
                     ON CONFLICT DO NOTHING RETURNING *) \
          INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
          SELECT $6::uuid, 'user.created', $2::uuid, u.id, \
@@ -1133,12 +1212,13 @@ pub async fn create_account(
                                    'data', jsonb_build_object('user', {user})) \
            FROM c JOIN auth.users u ON u.id = c.user_id",
         taken = super::users::id_taken("$2::uuid", "$1::uuid"),
+        named_taken = super::users::id_taken("$2::uuid", "$8::uuid"),
         user = super::users::user_object_from("c acc", "$2::uuid"),
     );
     let mine = "EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2)";
     let password = format!(
-        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
-         SELECT $2::uuid, $1::uuid, $3::text WHERE $3::text IS NOT NULL AND {mine}"
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
+         SELECT $2::uuid, $1::uuid, $3::text, $4::text WHERE $3::text IS NOT NULL AND {mine}"
     );
     // A provider's word: confirmed outside, so it joins no person, and the
     // identity is the account's, in the same transaction.
@@ -1149,33 +1229,59 @@ pub async fn create_account(
          SELECT acc.user_id, $4::text, $5::text, $6::text, acc.email, acc.project_id, now() FROM acc \
          ON CONFLICT DO NOTHING";
     let (provider, issuer, subject) = outside.unwrap_or_default();
+    let none = serde_json::json!({});
+    let key = a.key.unwrap_or(KeyAccount {
+        id: None,
+        confirm: false,
+        app_metadata: &none,
+        banned_until: None,
+        audit: None,
+        by: "key",
+    });
     // A ban is kept for an address: an anonymous account has none to get back.
     let (give_back, give_params) = match a.email {
         Some(email) => give_back_bans(macs, email, Some(a.project)),
         None => ("SELECT 1 WHERE false".to_owned(), Vec::new()),
     };
-    let results = conn
-        .run(&[
-            statement("INSERT INTO auth.users (id, email, email_verified) VALUES ($1, NULL, false)", params![holder]),
-            statement(
-                &account,
-                params![holder, a.project, a.scopes, a.email, a.metadata.to_string(), Uuid::now_v7(), a.preview],
-            ),
-            statement(&password, params![holder, a.project, a.password_hash]),
-            statement(&give_back, give_params),
-            statement(confirm, params![holder, a.project, outside.is_some(), provider, issuer, subject]),
-            statement(
-                "DELETE FROM auth.users u WHERE u.id = $1 \
+    let mut statements = vec![
+        statement("INSERT INTO auth.users (id, email, email_verified) VALUES ($1, NULL, false)", params![holder]),
+        statement(
+            &account,
+            params![
+                holder,
+                a.project,
+                a.scopes,
+                a.email,
+                a.metadata.to_string(),
+                Uuid::now_v7(),
+                a.preview,
+                key.id,
+                key.confirm,
+                key.app_metadata.to_string(),
+                key.banned_until,
+                a.key.map(|k| k.by)
+            ],
+        ),
+        statement(&password, params![holder, a.project, a.password_hash, a.key.map(|k| k.by)]),
+        statement(&give_back, give_params),
+        statement(confirm, params![holder, a.project, outside.is_some(), provider, issuer, subject]),
+        statement(
+            "DELETE FROM auth.users u WHERE u.id = $1 \
                    AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id)",
-                params![holder],
-            ),
-            statement(
-                "SELECT jsonb_build_object('id', (SELECT coalesce(subject, user_id) FROM auth.consents \
+            params![holder],
+        ),
+    ];
+    // An admin call's audit event, in the same transaction; an ordinary
+    // sign-up keeps exactly its statements.
+    if let Some((action, payload)) = key.audit {
+        statements.push(statement(super::gotrue::admin::audit::BY_HOLDER, params![a.project, holder, action, payload]));
+    }
+    statements.push(statement(
+        "SELECT jsonb_build_object('id', (SELECT coalesce(subject, user_id) FROM auth.consents \
                                                    WHERE user_id = $1 AND project_id = $2))",
-                params![holder, a.project],
-            ),
-        ])
-        .await?;
+        params![holder, a.project],
+    ));
+    let results = conn.run(&statements).await?;
     let banned = results.get(3).is_some_and(|r| affected(r) > 0);
     let made = results.last().map(rows::<Made>).transpose()?.and_then(|r| r.into_iter().next());
     Ok(made.and_then(|m| m.id).map(|id| CreatedAccount { holder, id, banned }))
@@ -1506,7 +1612,11 @@ pub struct Account {
 /// (then every token issued from it is revoked: RFC 6749 4.1.2) or does
 /// not exist. With `env`, a code of another environment does not exist:
 /// it is neither used up nor are its tokens revoked.
-pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -> DbResult<Option<Granted>> {
+pub async fn redeem_grant(
+    conn: &mut Conn,
+    code_hash: &str,
+    env: Option<&str>,
+) -> DbResult<Result<Granted, super::ended::Ended>> {
     // The provider's tokens kept with the code go with any use of it,
     // whatever follows ([`keep_provider_tokens`]).
     let sql = format!(
@@ -1529,16 +1639,18 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -
         profile = gotrue_user_json("g.project_id", "g.env = 'preview'"),
     );
     if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env]).await? {
-        return Ok(Some(granted));
+        return Ok(Ok(granted));
     }
-    conn.execute(
-        "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
-           (SELECT family_id FROM auth_private.grants \
-             WHERE code_hash = decode($1, 'hex') AND ($2::text IS NULL OR env = $2::text))",
-        params![code_hash, env],
-    )
-    .await?;
-    Ok(None)
+    let revoke = format!(
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = \
+                         (SELECT family_id FROM auth_private.grants \
+                           WHERE code_hash = decode($1, 'hex') AND ($2::text IS NULL OR env = $2::text)) \
+                       RETURNING session_id, project_id) \
+         SELECT DISTINCT {} FROM gone",
+        super::ended::ended_row("session_id", "project_id")
+    );
+    let results = conn.run(&[statement(&revoke, params![code_hash, env])]).await?;
+    Ok(Err(super::ended::Ended::of(results.first())?))
 }
 
 // ------------------------------------------------------------------ refresh tokens
@@ -1697,25 +1809,53 @@ static SESSION_SLIDE: LazyLock<String> = LazyLock::new(|| {
 
 /// Theft (an old token used after the grace period), or a token of a
 /// banned user: the family and the SSO session end. Commits.
-pub async fn revoke_family(conn: &mut Conn, family_id: Uuid, session_id: Option<Uuid>) -> DbResult<()> {
-    conn.run(&[
-        statement("DELETE FROM auth_private.refresh_tokens WHERE family_id = $1", params![family_id]),
-        statement("DELETE FROM auth_private.sessions WHERE id = $1", params![session_id]),
-        statement("COMMIT", Vec::new()),
-    ])
-    .await
-    .map(|_| ())
+/// Returns what ended: the family's session in its project, and the
+/// session itself when it goes (all of its projects).
+pub async fn revoke_family(
+    conn: &mut Conn,
+    family_id: Uuid,
+    session_id: Option<Uuid>,
+) -> DbResult<super::ended::Ended> {
+    let family = format!(
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = $1 RETURNING session_id, project_id) \
+         SELECT DISTINCT {} FROM gone",
+        super::ended::ended_row("session_id", "project_id")
+    );
+    let session = format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE id = $1 RETURNING id, project_id) SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    );
+    let results = conn
+        .run(&[
+            statement(&family, params![family_id]),
+            statement(&session, params![session_id]),
+            statement("COMMIT", Vec::new()),
+        ])
+        .await?;
+    let mut ended = super::ended::Ended::of(results.first())?;
+    ended.add(super::ended::Ended::of(results.get(1))?);
+    Ok(ended)
 }
 
 /// RFC 7009: revokes the family of a refresh token of `client_id`.
-pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str, env: Option<&str>) -> DbResult<u64> {
-    conn.execute(
-        "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
-           (SELECT family_id FROM auth_private.refresh_tokens \
-             WHERE token_hash = decode($1, 'hex') AND client_id = $2 AND ($3::text IS NULL OR env = $3::text))",
-        params![token_hash, client_id, env],
-    )
-    .await
+/// Returns what ended: the family's session in its project.
+pub async fn revoke(
+    conn: &mut Conn,
+    token_hash: &str,
+    client_id: &str,
+    env: Option<&str>,
+) -> DbResult<super::ended::Ended> {
+    let sql = format!(
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = \
+                         (SELECT family_id FROM auth_private.refresh_tokens \
+                           WHERE token_hash = decode($1, 'hex') AND client_id = $2 \
+                             AND ($3::text IS NULL OR env = $3::text)) \
+                       RETURNING session_id, project_id) \
+         SELECT DISTINCT {} FROM gone",
+        super::ended::ended_row("session_id", "project_id")
+    );
+    let results = conn.run(&[statement(&sql, params![token_hash, client_id, env])]).await?;
+    super::ended::Ended::of(results.first())
 }
 
 /// The account of an access token (`sub`, session) as `userinfo` shows it,
@@ -1896,8 +2036,8 @@ pub struct AccountUpdate<'a> {
 
 /// What [`update_account`] did.
 pub enum Updated {
-    /// Written; GoTrue's user object.
-    Done(Value),
+    /// Written; GoTrue's user object, and the sessions the sign-out ended.
+    Done(Value, crate::enduser::ended::Ended),
     /// The session is gone: nothing was written.
     Gone,
     /// The metadata changed since it was read: nothing was written.
@@ -1945,6 +2085,8 @@ pub async fn update_account(
     );
     let answer = gotrue_user_sql();
     let mut statements = vec![statement(&lock, params![u.project, u.sub, u.session, read])];
+    // The sign-out's place in the run, after the lock and the password.
+    let sign_out_at = (u.hash.is_some() && sign_out.is_some()).then_some(2);
     if let Some(hash) = u.hash {
         statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
         statements.extend(sign_out);
@@ -1966,6 +2108,7 @@ pub async fn update_account(
     match user {
         Some(found) => Ok(Updated::Done(
             serde_json::from_str(found.user.get()).map_err(|e| crate::wsdb::DbError::Decode(e.to_string()))?,
+            crate::enduser::ended::Ended::of(sign_out_at.and_then(|i| results.get(i)))?,
         )),
         None => Ok(Updated::Gone),
     }
@@ -2017,6 +2160,65 @@ pub async fn request_email_change(
     Ok(held.then_some((new_id, current_id)))
 }
 
+/// The halves of an address change of `generateLink` for the account of
+/// `holder` in `project`, to `new` (and from `current`, when the account has
+/// a confirmed address): those that wait for the same new address are kept,
+/// so that a second call for the other side completes the same change;
+/// another new address replaces them. `(new half, current half)`.
+pub async fn admin_email_change(
+    conn: &mut Conn,
+    project: Uuid,
+    holder: Uuid,
+    current: Option<&str>,
+    new: &str,
+    new_side: bool,
+) -> DbResult<(Uuid, Option<Uuid>)> {
+    #[derive(Deserialize)]
+    struct Halves {
+        new: Uuid,
+        current: Option<Uuid>,
+    }
+    let (new_id, current_id) = (Uuid::now_v7(), current.map(|_| Uuid::now_v7()));
+    // Kept: a new half to the same address, from the same current address
+    // (none when the account has no confirmed one), while the change is not
+    // made; one of its halves may be confirmed already, not the one this
+    // call is for.
+    let current_of = "(SELECT o.email FROM auth_private.challenges o WHERE o.id = (n.data ->> 'other')::uuid)";
+    let other_open = "NOT EXISTS (SELECT 1 FROM auth_private.challenges o \
+                                   WHERE o.id = (n.data ->> 'other')::uuid AND o.consumed_at IS NOT NULL)";
+    let keep = format!(
+        "SELECT jsonb_build_object('new', n.id, 'current', (n.data ->> 'other')::uuid) \
+           FROM auth_private.challenges n \
+          WHERE n.project_id = $1 AND n.user_id = $2 AND n.kind = 'email_change_new' AND n.email = $3 \
+            AND n.expires_at > now() AND {current_of} IS NOT DISTINCT FROM $4::text \
+            AND (n.consumed_at IS NULL OR {other_open}) \
+            AND CASE WHEN $5::boolean THEN n.consumed_at IS NULL ELSE {other_open} AND $4::text IS NOT NULL END \
+          ORDER BY n.created_at DESC LIMIT 1"
+    );
+    let lock = "SELECT 1 FROM auth.consents WHERE project_id = $1 AND user_id = $2 FOR UPDATE";
+    let results = conn.run(&[statement("BEGIN", Vec::new()), statement(lock, params![project, holder])]).await?;
+    drop(results);
+    let kept: Option<Halves> = conn.query_opt(&keep, params![project, holder, new, current, new_side]).await?;
+    if let Some(kept) = kept {
+        conn.commit().await?;
+        return Ok((kept.new, kept.current));
+    }
+    let delete = "DELETE FROM auth_private.challenges WHERE project_id = $1 AND user_id = $2 \
+                    AND kind IN ('email_change_current', 'email_change_new')";
+    let insert = "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, data, expires_at) \
+                  SELECT $3::uuid, $4::text, $1::uuid, $2::uuid, $5::text, jsonb_build_object('other', $6::uuid), \
+                         now() + interval '24 hours' \
+                   WHERE $5::text IS NOT NULL";
+    conn.run(&[
+        statement(delete, params![project, holder]),
+        statement(insert, params![project, holder, new_id, "email_change_new", new, current_id]),
+        statement(insert, params![project, holder, current_id, "email_change_current", current, new_id]),
+    ])
+    .await?;
+    conn.commit().await?;
+    Ok((new_id, current_id))
+}
+
 /// A half of an address change that still waits: its id and the address
 /// it goes to.
 #[derive(Debug, Deserialize)]
@@ -2057,6 +2259,10 @@ pub struct ChangeHalf {
     /// The account's address before the change, if it had one.
     #[serde(default)]
     pub old_email: Option<String>,
+    /// The new address's half was confirmed by a code of `generateLink`,
+    /// not by our mail: the key vouches for the address, nobody proved it.
+    #[serde(default)]
+    pub new_by_key: bool,
 }
 
 /// Uses up the challenge `id` of an address change, mailed to `email` for
@@ -2067,13 +2273,15 @@ pub async fn confirm_change_half(
     id: Uuid,
     email: &str,
     project: Uuid,
+    generated: bool,
 ) -> DbResult<Option<ChangeHalf>> {
     let lock = "SELECT 1 FROM auth_private.challenges \
                  WHERE id = $1 OR id = (SELECT (data ->> 'other')::uuid FROM auth_private.challenges WHERE id = $1) \
                  ORDER BY id FOR UPDATE";
     let done = format!(
         "WITH done AS ( \
-                  UPDATE auth_private.challenges SET consumed_at = now() \
+                  UPDATE auth_private.challenges SET consumed_at = now(), \
+                                                     data = data || jsonb_build_object('key', $4::boolean) \
                    WHERE id = $1 AND email = $2 AND project_id = $3 \
                      AND kind IN ('email_change_current', 'email_change_new') \
                      AND consumed_at IS NULL AND expires_at > now() \
@@ -2083,6 +2291,10 @@ pub async fn confirm_change_half(
                          'new_email', CASE WHEN d.kind = 'email_change_new' THEN d.email \
                                            ELSE (SELECT o.email FROM auth_private.challenges o \
                                                   WHERE o.id = d.other) END, \
+                         'new_by_key', CASE WHEN d.kind = 'email_change_new' THEN $4::boolean \
+                                            ELSE coalesce((SELECT (o.data ->> 'key')::boolean \
+                                                             FROM auth_private.challenges o WHERE o.id = d.other), \
+                                                          false) END, \
                          'ready', d.other IS NULL \
                                   OR EXISTS (SELECT 1 FROM auth_private.challenges o \
                                               WHERE o.id = d.other AND o.consumed_at IS NOT NULL), \
@@ -2095,8 +2307,22 @@ pub async fn confirm_change_half(
                   FROM done d",
         act = super::users::may_act(None),
     );
-    let results = conn.run(&[statement(lock, params![id]), statement(&done, params![id, email, project])]).await?;
+    let results =
+        conn.run(&[statement(lock, params![id]), statement(&done, params![id, email, project, generated])]).await?;
     Ok(results.last().map(rows::<ChangeHalf>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Whether an account of `project` has `email` (a change by the key's
+/// `generateLink`: whether a person has it is never told, docs/auth-parity.md
+/// rule 6, so only this project's accounts count).
+pub async fn address_taken_here(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<bool> {
+    let taken: Option<Value> = conn
+        .query_opt(
+            "SELECT to_jsonb(1) FROM auth.consents WHERE project_id = $1 AND email = $2",
+            params![project, email],
+        )
+        .await?;
+    Ok(taken.is_some())
 }
 
 /// Whether `email` is taken for an address change in `project`: a person
@@ -2121,7 +2347,15 @@ pub async fn address_taken(conn: &mut Conn, project: Uuid, email: &str) -> DbRes
 /// `project` takes `new`, confirmed outside: nobody vouches for it beyond
 /// the mail (rule 3). The codes and links of this client that wait for the
 /// old address end. An anonymous account is one no more.
-pub async fn take_address(conn: &mut Conn, project: Uuid, holder: Uuid, new: &str, client: &str) -> DbResult<bool> {
+/// `confirmed_by` is `outside` when our mail proved the new address,
+/// `key` when only the key's `generateLink` vouches for it.
+pub async fn take_address(
+    conn: &mut Conn,
+    project: Uuid,
+    holder: Uuid,
+    (new, confirmed_by): (&str, &str),
+    client: &str,
+) -> DbResult<bool> {
     let results = conn
         .run(&[
             statement(
@@ -2132,12 +2366,12 @@ pub async fn take_address(conn: &mut Conn, project: Uuid, holder: Uuid, new: &st
                 params![project, holder, client],
             ),
             statement(
-                "UPDATE auth.consents SET email = $3, email_confirmed_at = now(), confirmed_by = 'outside', \
+                "UPDATE auth.consents SET email = $3, email_confirmed_at = now(), confirmed_by = $4::text, \
                                           is_anonymous = false, \
                                           updated_at = now() \
                   WHERE project_id = $1 AND user_id = $2 \
                     AND NOT EXISTS (SELECT 1 FROM auth.consents o WHERE o.project_id = $1 AND o.email = $3)",
-                params![project, holder, new],
+                params![project, holder, new, confirmed_by],
             ),
         ])
         .await?;

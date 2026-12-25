@@ -62,6 +62,7 @@ pub mod migrations;
 pub mod numbers;
 pub mod operators;
 pub mod platform_hosts;
+pub mod platform_names;
 pub mod prefetch;
 pub mod previews;
 pub mod projects;

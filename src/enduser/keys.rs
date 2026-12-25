@@ -140,13 +140,13 @@ impl KeySet {
 /// `iss`, `aud` and `exp` checks on verified claims.
 pub fn claims_valid(
     claims: &Value,
-    issuer: &str,
+    issuer: impl FnOnce(&str) -> bool,
     audience: Option<&str>,
     now: OffsetDateTime,
     check_exp: bool,
 ) -> bool {
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
-    if text("iss") != Some(issuer) {
+    if !text("iss").is_some_and(issuer) {
         return false;
     }
     if audience.is_some_and(|aud| text("aud") != Some(aud)) {
@@ -360,9 +360,9 @@ mod tests {
         };
         let Some(claims) = keys.verify(&token) else { panic!("verify") };
         let now = OffsetDateTime::now_utc();
-        assert!(claims_valid(&claims, "https://x.auth.test", Some("c1"), now, true));
-        assert!(!claims_valid(&claims, "https://y.auth.test", Some("c1"), now, true));
-        assert!(!claims_valid(&claims, "https://x.auth.test", Some("c2"), now, true));
+        assert!(claims_valid(&claims, |i| i == "https://x.auth.test", Some("c1"), now, true));
+        assert!(!claims_valid(&claims, |i| i == "https://y.auth.test", Some("c1"), now, true));
+        assert!(!claims_valid(&claims, |i| i == "https://x.auth.test", Some("c2"), now, true));
         // Another workspace's key set does not accept it, also not under the same kid.
         assert!(set(&[&b]).verify(&token).is_none());
         let forged = KeySet {
@@ -389,7 +389,7 @@ mod tests {
         // Expired.
         let Ok(old) = keys.signer.sign(&json!({ "iss": "i", "exp": 1 })) else { panic!("sign") };
         let Some(claims) = keys.verify(&old) else { panic!("verify") };
-        assert!(!claims_valid(&claims, "i", None, now, true));
-        assert!(claims_valid(&claims, "i", None, now, false));
+        assert!(!claims_valid(&claims, |i| i == "i", None, now, true));
+        assert!(claims_valid(&claims, |i| i == "i", None, now, false));
     }
 }

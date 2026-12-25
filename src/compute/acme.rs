@@ -58,7 +58,12 @@ struct Directory {
     new_account: String,
     new_order: String,
     revoke_cert: String,
+    /// The CA offers the profile that [`SHORT_LIVED`] names.
+    short_lived: bool,
 }
+
+/// Let's Encrypt's profile for certificates of six days, the only one that takes an address.
+const SHORT_LIVED: &str = "shortlived";
 
 struct Account {
     url: String,
@@ -66,10 +71,12 @@ struct Account {
     thumbprint: String,
 }
 
-/// Why a step stopped: tried again at the next step, or the order failed.
+/// Why a step stopped: tried again at the next step, or the order failed, or the CA takes no more
+/// orders for this name for now.
 enum Stop {
     Retry(String),
     Failed(&'static str, String),
+    Limited(String),
 }
 
 impl From<String> for Stop {
@@ -142,6 +149,7 @@ impl AcmeIssuer {
             new_account: url("newAccount")?,
             new_order: url("newOrder")?,
             revoke_cert: url("revokeCert")?,
+            short_lived: body["meta"]["profiles"].get(SHORT_LIVED).is_some(),
         };
         *self.directory.lock().map_err(|_| "lock")? = Some(d.clone());
         Ok(d)
@@ -182,6 +190,9 @@ impl AcmeIssuer {
             let (kind, detail) = problem(&answer);
             if kind.ends_with(":badNonce") && attempt == 0 {
                 continue;
+            }
+            if kind.ends_with(":rateLimited") && limits_one_name(&detail) {
+                return Err(Stop::Limited(detail));
             }
             if kind.ends_with(":rateLimited") {
                 let wait = retry_after(&answer).unwrap_or(PAUSE_DEFAULT).min(PAUSE_MAX);
@@ -235,7 +246,7 @@ impl AcmeIssuer {
         if !repo::acme::claim(&state.db, hostname, LEASE).await? {
             // Another replica is at it: keep the pace of a waiting order.
             let order = repo::acme::order(&state.db, hostname).await?;
-            return Ok(Issued::Pending(order.map(|o| published(&o.challenges)).unwrap_or_default()));
+            return Ok(order.map_or(Issued::Later, |o| Issued::Pending(published(&o.challenges))));
         }
         let result = self.leased_step(state, hostname).await;
         if let Err(e) = repo::acme::release(&state.db, hostname).await {
@@ -325,7 +336,7 @@ impl AcmeIssuer {
                 Stop::Retry(format!("{ORDERS_PER_WORKSPACE} new orders an hour for workspace {workspace} spent"))
             })?;
         }
-        let payload = json!({ "identifiers": [{ "type": "dns", "value": hostname }] });
+        let payload = order_of(hostname, dir.short_lived);
         let answer = self.post(state, dir, &dir.new_order, Some(&payload), &Signer::Kid(account)).await?;
         let order_url = answer.header("location").ok_or_else(|| Stop::Retry("the order has no URL".into()))?.to_owned();
         let order = ok_json(&answer)?;
@@ -405,13 +416,13 @@ impl Issuer for AcmeIssuer {
                     let _ = repo::acme::delete_order(&state.db, hostname).await;
                     Issued::Failed(reason, detail)
                 }
+                Err(Stop::Limited(detail)) => Issued::Limited(detail),
                 Err(Stop::Retry(why)) => {
                     tracing::warn!(hostname, reason = %why, "ACME step failed; tried again at the next check");
-                    let challenges = match repo::acme::order(&state.db, hostname).await {
-                        Ok(Some(o)) => published(&o.challenges),
-                        _ => Vec::new(),
-                    };
-                    Issued::Pending(challenges)
+                    match repo::acme::order(&state.db, hostname).await {
+                        Ok(Some(o)) => Issued::Pending(published(&o.challenges)),
+                        _ => Issued::Later,
+                    }
                 }
             }
         })
@@ -428,7 +439,7 @@ impl Issuer for AcmeIssuer {
                 Ok(())
             }
             .await;
-            if let Err(Stop::Retry(e) | Stop::Failed(_, e)) = done {
+            if let Err(Stop::Retry(e) | Stop::Failed(_, e) | Stop::Limited(e)) = done {
                 tracing::warn!(reason = %e, "revoking a certificate failed");
             }
         })
@@ -518,6 +529,22 @@ fn published(challenges: &Value) -> Vec<Challenge> {
             })
         })
         .collect()
+}
+
+/// A new order for one name, or for the address of a server without a domain (RFC 8738).
+fn order_of(host: &str, short_lived: bool) -> Value {
+    let address = super::hostnames::is_address(host);
+    let mut order = json!({ "identifiers": [{ "type": if address { "ip" } else { "dns" }, "value": host }] });
+    if address && short_lived {
+        order["profile"] = json!(SHORT_LIVED);
+    }
+    order
+}
+
+/// Whether a `rateLimited` answer is about one name (the certificates of its registered domain or of
+/// the same names again, its failed tries) and not about the account: the other names go on.
+fn limits_one_name(detail: &str) -> bool {
+    detail.contains("already issued for") || detail.contains("too many failed authorizations")
 }
 
 fn csr(hostname: &str, key_pem: &str) -> Result<Vec<u8>, String> {
@@ -654,6 +681,31 @@ mod tests {
             parsed.certification_request_info.subject_pki.subject_public_key.data.as_ref(),
             key.public_key_raw()
         );
+    }
+
+    #[test]
+    fn an_address_is_ordered_as_one() {
+        assert_eq!(
+            order_of("shop.example.com", true),
+            json!({ "identifiers": [{ "type": "dns", "value": "shop.example.com" }] })
+        );
+        let address = json!([{ "type": "ip", "value": "203.0.113.5" }]);
+        assert_eq!(order_of("203.0.113.5", true), json!({ "identifiers": address, "profile": "shortlived" }));
+        assert_eq!(order_of("203.0.113.5", false), json!({ "identifiers": address }));
+    }
+
+    #[test]
+    fn a_limit_of_one_name_is_told_from_the_accounts() {
+        for one in [
+            "too many certificates (250000) already issued for \"nip.io\" in the last 168h0m0s, retry after 2026-12-24",
+            "too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s",
+            "too many failed authorizations (5) for \"shop.example.com\" in the last 1h0m0s",
+        ] {
+            assert!(limits_one_name(one), "{one}");
+        }
+        for all in ["too many new orders (300) from this account in the last 3h0m0s", "Service busy; retry later."] {
+            assert!(!limits_one_name(all), "{all}");
+        }
     }
 
     #[test]

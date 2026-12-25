@@ -52,6 +52,22 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /v1/instance/backups`: the platform's own backup (self-host.md).
+pub async fn backups(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::platform_backup::console::view(&state).await?))
+}
+
+/// `POST /v1/instance/backups/recovery-key/confirm`: after a recent sign-in.
+pub async fn confirm_recovery_key(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    ApiJson(body): ApiJson<Value>,
+) -> AppResult<impl IntoResponse> {
+    op.caller.recent(&state).await?;
+    crate::platform_backup::console::confirm(&state, &op.caller, op.account.account_id, &body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn test(
     State(state): State<AppState>,
     op: OperatorAuth,

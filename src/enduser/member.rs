@@ -283,6 +283,18 @@ pub enum Left {
 /// round trips, one transaction: the lock first, then the question, so that
 /// the answer is read after the lock was granted.
 pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Left> {
+    let left = leave_open(conn, project, person).await?;
+    if left != Left::NoAccount {
+        conn.commit().await?;
+    }
+    Ok(left)
+}
+
+/// [`leave`] in a transaction left open: the caller's statements that
+/// follow commit with it, or an error rolls the leave back too (an admin
+/// call writes nothing when it fails). With [`Left::NoAccount`] nothing is
+/// open.
+pub async fn leave_open(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Left> {
     #[derive(serde::Deserialize)]
     struct Found {
         account: bool,
@@ -316,7 +328,6 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
             ),
         ])
         .await?;
-        conn.commit().await?;
         return Ok(Left::Kept);
     }
     let holder = Uuid::now_v7();
@@ -337,7 +348,6 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
     // The balances of the project's own ledgers go along; shared ones stay.
     statements.extend(move_balances(project, person, Some(holder), BalanceMove::Leave));
     run(conn, &statements).await?;
-    conn.commit().await?;
     Ok(Left::Holder(holder))
 }
 
@@ -410,6 +420,17 @@ pub fn end_statements(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(Stri
 /// [`end_statements`]. One transaction: the lock, then the question, then
 /// the ending with billing's.
 pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult<Ended> {
+    end_account_told(conn, project, user, None).await
+}
+
+/// [`end_account`] with one more statement in its transaction, run while the
+/// account is still there (an admin call's audit event).
+pub async fn end_account_told(
+    conn: &mut Conn,
+    project: Uuid,
+    user: Uuid,
+    also: Option<(String, Vec<Option<String>>)>,
+) -> DbResult<Ended> {
     #[derive(serde::Deserialize)]
     struct Found {
         account: bool,
@@ -430,7 +451,12 @@ pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult
         conn.rollback().await?;
         return Ok(Ended::NoAccount);
     }
-    run(conn, &end_statements(project, &[user], &[Uuid::now_v7()])).await?;
+    // Told with the id only, while the account is still there to name it.
+    let told = crate::enduser::users::events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
+    let mut statements = vec![(told, params![project, user])];
+    statements.extend(also);
+    statements.extend(end_statements(project, &[user], &[Uuid::now_v7()]));
+    run(conn, &statements).await?;
     conn.commit().await?;
     Ok(Ended::Ended)
 }

@@ -93,6 +93,7 @@ pub async fn set(
                 database: None,
                 compute: None,
                 billing: None,
+                end_user: None,
             },
         )
         .await?;
@@ -148,6 +149,7 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key
                 database: None,
                 compute: None,
                 billing: None,
+                end_user: None,
             },
         )
         .await?;

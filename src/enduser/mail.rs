@@ -68,6 +68,9 @@ pub enum Purpose {
     Reset,
     /// One half of an address change (`updateUser({ email })`).
     EmailChange,
+    /// An invite of the project's key (`inviteUserByEmail`): its link lives
+    /// seven days.
+    Invite,
 }
 
 /// A paragraph a code mail opens with.
@@ -145,10 +148,22 @@ pub fn code_mail(sender: &Sender, m: &CodeMail<'_>) -> Mail {
             "Gunakan kode ini untuk memilih kata sandi baru di",
             "Jika Anda tidak memintanya, abaikan email ini; kata sandi Anda tidak berubah.",
         ),
+        (Lang::En, Purpose::Invite) => (
+            format!("You are invited to {app}"),
+            "You were invited to an account. Use this code to sign in to",
+            "If you do not want an account there, you can ignore this email.",
+        ),
+        (Lang::Id, Purpose::Invite) => (
+            format!("Anda diundang ke {app}"),
+            "Anda diundang ke sebuah akun. Gunakan kode ini untuk masuk ke",
+            "Jika Anda tidak menginginkan akun di sana, abaikan email ini.",
+        ),
     };
-    let (or_link, valid) = match lang {
-        Lang::En => ("Or open this link in the same browser:", "The code and the link are valid for 10 minutes."),
-        Lang::Id => ("Atau buka tautan ini di browser yang sama:", "Kode dan tautan berlaku selama 10 menit."),
+    let (or_link, valid) = match (lang, purpose) {
+        (Lang::En, Purpose::Invite) => ("Or open this link:", "The code is valid for 10 minutes, the link for 7 days."),
+        (Lang::Id, Purpose::Invite) => ("Atau buka tautan ini:", "Kode berlaku selama 10 menit, tautan selama 7 hari."),
+        (Lang::En, _) => ("Or open this link in the same browser:", "The code and the link are valid for 10 minutes."),
+        (Lang::Id, _) => ("Atau buka tautan ini di browser yang sama:", "Kode dan tautan berlaku selama 10 menit."),
     };
     let lead = note.as_deref().map(|n| format!("{n}\n\n")).unwrap_or_default();
     let text = format!("{lead}{intro} {app} ({workspace}):\n\n    {code}\n\n{or_link}\n{link}\n\n{valid}\n{ignore}\n");

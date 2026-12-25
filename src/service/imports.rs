@@ -764,6 +764,7 @@ async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &Audi
                 params: json!({ "import_id": row.id }),
             }),
             billing: None,
+            end_user: None,
         },
     )
     .await?;

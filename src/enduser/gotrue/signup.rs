@@ -153,7 +153,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         Some(waiting) => waiting.hash.clone(),
         None => look.newest_hash.clone(),
     };
-    let same = state.passwords.verify(password, waiting_hash).await?.valid;
+    let same = state.passwords.verify_in(Some(project), password, waiting_hash).await?.valid;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let preview = env_of(ctx) == EnvironmentKind::Preview;
     // A sign-up that waits keeps its `data` in its challenge: the account
@@ -167,6 +167,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         scopes: SCOPE,
         preview,
         outside: None,
+        key: None,
     };
 
     if !confirm {
@@ -198,6 +199,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         s: challenge,
         t: None,
         x: None,
+        a: false,
     };
     let signup_mail = |challenge| mail(state, ctx, &client, &email, flow(Some(challenge)), Purpose::SignUp);
     if look.person && pkce.is_none() {
@@ -323,6 +325,7 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
                 s: None,
                 t: Some("email_change".to_owned()),
                 x: Some(half.id),
+                a: false,
             };
             mail(state, ctx, &client, &half.email, flow, Purpose::EmailChange).await?;
         }
@@ -347,6 +350,7 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
         s: challenge,
         t: None,
         x: None,
+        a: false,
     };
     mail(state, ctx, &client, &email, flow, purpose).await
 }
@@ -381,6 +385,7 @@ async fn anonymous(state: &AppState, ctx: &Ctx, client: &Client, metadata: &Valu
         scopes: SCOPE,
         preview: env_of(ctx) == EnvironmentKind::Preview,
         outside: None,
+        key: None,
     };
     let made = store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or(Error::unavailable())?;
     let holder = holder_user(made.holder, "");

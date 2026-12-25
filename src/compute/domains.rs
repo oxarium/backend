@@ -10,7 +10,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -32,6 +33,9 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const VERIFY_FOR: time::Duration = time::Duration::hours(72);
 /// A certificate is renewed this long before it expires.
 const RENEW_BEFORE: time::Duration = time::Duration::days(30);
+/// How often the console's name is looked up (see [`edge_addresses`]), and for how long at most.
+const CONSOLE_LOOKUP_EVERY: Duration = Duration::from_secs(60);
+const CONSOLE_LOOKUP_MAX: Duration = Duration::from_secs(3);
 pub const TXT_PREFIX: &str = "_oxarium.";
 pub const TXT_VALUE_PREFIX: &str = "oxarium-verify=";
 
@@ -52,8 +56,11 @@ pub struct Challenge {
 }
 
 pub enum Issued {
-    /// The order is under way: these HTTP-01 challenges must be answered.
+    /// The order is under way: these HTTP-01 challenges must be answered (none when the CA still
+    /// knows the name from an order before).
     Pending(Vec<Challenge>),
+    /// No order could be made now (the CA is silent, a budget is spent): asked again later.
+    Later,
     Ready {
         chain_pem: String,
         key_pem: String,
@@ -61,11 +68,14 @@ pub enum Issued {
     },
     /// `acme_failed` or `caa_forbids`, and what the CA said.
     Failed(&'static str, String),
+    /// The CA takes no order for this name for now (a limit of its registered domain or of its own
+    /// tries), and what it said.
+    Limited(String),
 }
 
 pub trait Issuer: Send + Sync {
     /// One step of getting a certificate for `hostname`; called again until
-    /// it answers `Ready` or `Failed`.
+    /// it answers `Ready`, `Failed` or `Limited`.
     fn issue<'a>(&'a self, state: &'a AppState, hostname: &'a str) -> BoxFut<'a, Issued>;
     /// Best effort.
     fn revoke<'a>(&'a self, state: &'a AppState, chain_pem: &'a str) -> BoxFut<'a, ()>;
@@ -76,7 +86,7 @@ struct NoIssuer;
 
 impl Issuer for NoIssuer {
     fn issue<'a>(&'a self, _: &'a AppState, _: &'a str) -> BoxFut<'a, Issued> {
-        Box::pin(async { Issued::Pending(Vec::new()) })
+        Box::pin(async { Issued::Later })
     }
     fn revoke<'a>(&'a self, _: &'a AppState, _: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async {})
@@ -147,6 +157,8 @@ pub struct Hooks {
     issuing: std::sync::atomic::AtomicBool,
     /// A sweep is running (one at a time per replica; it may take most of a minute).
     sweeping: std::sync::atomic::AtomicBool,
+    /// Where the console's name led, and when that was looked up.
+    console: Mutex<Option<(Instant, Vec<String>)>>,
 }
 
 impl Default for Hooks {
@@ -156,6 +168,7 @@ impl Default for Hooks {
             issuer: RwLock::new(Arc::new(NoIssuer)),
             issuing: std::sync::atomic::AtomicBool::new(false),
             sweeping: std::sync::atomic::AtomicBool::new(false),
+            console: Mutex::default(),
         }
     }
 }
@@ -212,6 +225,34 @@ pub fn default_hostname(state: &AppState, row: &DomainRow) -> String {
     hostnames::hostname(&row.service_name, &row.environment_name, kind, &row.project_ref, apps_domain)
 }
 
+/// The addresses that lead to the HTTP routers from the internet: what an apex domain points at.
+/// Behind address translation a server knows only its private one; the internet comes in where the
+/// console's name leads.
+pub async fn edge_addresses(state: &AppState) -> AppResult<Vec<String>> {
+    let own = repo::domains::edge_addresses(&state.db).await?;
+    let Some(console) = state.config.console_host() else { return Ok(own) };
+    if own.iter().any(|address| address.parse().is_ok_and(outbound::is_public)) {
+        return Ok(own);
+    }
+    if hostnames::is_address(&console) {
+        return Ok(vec![console]);
+    }
+    let known =
+        || state.compute.domains.console.lock().map_err(|_| AppError::internal("console address lock poisoned"));
+    let fresh = known()?.clone().filter(|(at, _)| at.elapsed() < CONSOLE_LOOKUP_EVERY);
+    let found = match fresh {
+        Some((_, found)) => found,
+        None => {
+            let resolver = state.compute.domains.resolver()?;
+            let lookup = tokio::time::timeout(CONSOLE_LOOKUP_MAX, resolver.lookup(state, &console, "A"));
+            let found = lookup.await.ok().and_then(Result::ok).unwrap_or_default();
+            *known()? = Some((Instant::now(), found.clone()));
+            found
+        }
+    };
+    Ok(if found.is_empty() { own } else { found })
+}
+
 /// How long until the next automatic check of a domain of this age.
 fn backoff_s(age: time::Duration) -> f64 {
     if age < time::Duration::minutes(10) {
@@ -225,10 +266,16 @@ fn backoff_s(age: time::Duration) -> f64 {
 
 async fn routing_found(state: &AppState, resolver: &dyn Resolver, row: &DomainRow) -> Result<bool, String> {
     let target = default_hostname(state, row);
-    if resolver.lookup(state, &row.hostname, "CNAME").await?.contains(&target) {
+    let leads_here = |name: &String| {
+        *name == target
+            || crate::names::Names::of(&state.config).is_some_and(|now| {
+                state.config.former().any(|was| was.host_among(&now, name).as_deref() == Some(target.as_str()))
+            })
+    };
+    if resolver.lookup(state, &row.hostname, "CNAME").await?.iter().any(leads_here) {
         return Ok(true);
     }
-    let edge = repo::domains::edge_addresses(&state.db).await.map_err(|e| e.to_string())?;
+    let edge = edge_addresses(state).await.map_err(|e| e.to_string())?;
     let mut addresses = resolver.lookup(state, &row.hostname, "A").await?;
     addresses.extend(resolver.lookup(state, &row.hostname, "AAAA").await?);
     // Every address: a record left pointing elsewhere would fail HTTP-01
@@ -310,8 +357,9 @@ async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<O
                         .await?;
             }
             // The CA is waiting: look again soon.
-            next = Some(if challenges.is_empty() { backoff_s(age) } else { 5.0 });
+            next = Some(ROUND_GAP.as_secs_f64());
         }
+        Some(Issued::Later) => {}
         Some(Issued::Ready { chain_pem, key_pem, not_after }) => {
             let certificate_id = Uuid::now_v7();
             let sealed = state.keyring.seal(key_pem.as_bytes(), Aad::CertificateKey { certificate_id })?;
@@ -341,6 +389,10 @@ async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<O
             routes_changed = true;
             // Looked at again when the renewal is due.
             next = Some(((not_after - RENEW_BEFORE - now).as_seconds_f64()).max(3600.0));
+        }
+        Some(Issued::Limited(detail)) => {
+            tracing::warn!(domain = %row.hostname, reason = "rate_limited", %detail, "the CA takes no order now");
+            next = Some(3600.0);
         }
         Some(Issued::Failed(reason, detail)) => {
             tracing::warn!(domain = %row.hostname, reason, %detail, "certificate issuance failed");
@@ -380,7 +432,7 @@ async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<O
 /// How long one sweep starts new domain steps.
 const SWEEP_FOR: std::time::Duration = std::time::Duration::from_secs(50);
 /// How soon a step the CA is waiting on is taken again within a sweep.
-const ROUND_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const ROUND_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Starts [`maintenance`] beside the minute job (its rounds must not hold up the jobs after it),
 /// unless the last one is still running.

@@ -20,11 +20,13 @@
 //!   [`signin::provider`].
 
 pub mod account;
+pub mod accounts;
 pub mod api;
 pub mod attributes;
 pub mod authorize;
 pub mod clients;
 pub mod device;
+pub mod ended;
 pub mod flow;
 pub mod google;
 pub mod gotrue;
@@ -172,11 +174,15 @@ pub fn is_api_label(label: &str) -> bool {
 }
 
 /// The label a request's `Host` names, if it has the shape of a project's
-/// API host `<label>.<APPS_DOMAIN>`; checked before anything is looked up.
+/// API host `<label>.<APPS_DOMAIN>`, also of a domain this server had before
+/// ([`crate::names`]); checked before anything is looked up.
 pub fn api_label_of_host(config: &Config, host: &str) -> Option<String> {
     let name = bare_host(host);
-    let label = name.strip_suffix(config.compute.apps_domain.as_deref()?)?.strip_suffix('.')?;
-    is_api_label(label).then(|| label.to_owned())
+    let label = |domain: &str| {
+        let label = name.strip_suffix(domain)?.strip_suffix('.')?;
+        is_api_label(label).then(|| label.to_owned())
+    };
+    label(config.compute.apps_domain.as_deref()?).or_else(|| config.former().find_map(|was| label(&was.apps)))
 }
 
 /// `https://<label>.<APPS_DOMAIN>` (with the edge's public port when it is
@@ -251,11 +257,16 @@ pub async fn api_preview(state: &AppState, project_id: Uuid, name: &str) -> AppR
         .await
 }
 
-/// The slug a request's `Host` names, if it is a sign-in host.
+/// The slug a request's `Host` names, if it is a sign-in host, also of a
+/// domain this server had before ([`crate::names`]).
 pub fn slug_of_host(config: &Config, host: &str) -> Option<String> {
     let name = bare_host(host);
-    let label = name.strip_suffix(config.auth.domain.as_deref()?)?.strip_suffix('.')?;
-    is_sign_in_label(label).then(|| label.to_owned())
+    let label = |domain: &str| {
+        let label = name.strip_suffix(domain)?.strip_suffix('.')?;
+        is_sign_in_label(label).then(|| label.to_owned())
+    };
+    label(config.auth.domain.as_deref()?)
+        .or_else(|| config.former().find_map(|was| was.auth.as_deref().and_then(label)))
 }
 
 /// What `WorkspaceAuth.login_url` names: the workspace's sign-in host
@@ -616,13 +627,17 @@ pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
             .first()
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let mut ended = ended::Ended::default();
         if with_sign_in {
             conn.begin().await?;
             conn.execute("DELETE FROM auth_private.refresh_tokens", Vec::new()).await?;
-            conn.execute("DELETE FROM auth_private.sessions", Vec::new()).await?;
+            let results = conn.run(&[crate::wsdb::statement(&ended::sessions_sql("true"), Vec::new())]).await?;
+            ended = ended::Ended::of(results.first())?;
             conn.commit().await?;
         }
         drop(conn);
+        // Tokens of the revived sessions issued before the restore.
+        ended.tell(state, workspace_id).await;
         crate::repo::enduser::sessions_revoked(&state.db, database_id).await?;
         state.enduser.forget_workspace(workspace_id);
         let sessions = counts.first().and_then(serde_json::Value::as_i64).unwrap_or(0);
@@ -702,5 +717,29 @@ mod tests {
         config.public_edge_port = 5191;
         assert_eq!(issuer(&config, "kopi").as_deref(), Some("https://kopi.auth.example.test:5191"));
         assert_eq!(slug_of_host(&config, "kopi.auth.example.test:5191").as_deref(), Some("kopi"));
+    }
+
+    /// The names a server had before lead to the same workspaces and projects, for a while.
+    #[test]
+    fn former_names_still_select() {
+        let mut config = config("auth.example.test");
+        config.compute.apps_domain = Some("apps.example.test".to_owned());
+        let names = crate::names::Names {
+            console: "203.0.113.5".to_owned(),
+            apps: "apps.203-0-113-5.nip.io".to_owned(),
+            auth: Some("auth.203-0-113-5.nip.io".to_owned()),
+            registry: None,
+            port: 443,
+        };
+        let (sign_in, api) = ("kopi.auth.203-0-113-5.nip.io", "k3m9x2p7q4.apps.203-0-113-5.nip.io");
+        assert_eq!((slug_of_host(&config, sign_in), api_label_of_host(&config, api)), (None, None));
+        let in_s = |s| time::OffsetDateTime::now_utc() + time::Duration::seconds(s);
+        config.former = vec![crate::names::Former { names: names.clone(), until: in_s(60) }];
+        assert_eq!(slug_of_host(&config, sign_in).as_deref(), Some("kopi"));
+        assert_eq!(api_label_of_host(&config, api).as_deref(), Some("k3m9x2p7q4"));
+        assert_eq!(slug_of_host(&config, "kopi.auth.example.test").as_deref(), Some("kopi"));
+        assert_eq!(slug_of_host(&config, "www.auth.203-0-113-5.nip.io"), None);
+        config.former = vec![crate::names::Former { names, until: in_s(-1) }];
+        assert_eq!((slug_of_host(&config, sign_in), api_label_of_host(&config, api)), (None, None));
     }
 }

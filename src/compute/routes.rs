@@ -23,10 +23,12 @@ use crate::analytics::Chunk;
 use crate::analytics::event::WireEvent;
 use crate::compute::config::DEFAULT_PORT;
 use crate::compute::hostnames;
+use crate::config::Config;
 use crate::crypto::Aad;
 use crate::db::routes::Snapshot;
 use crate::domain::{EnvironmentKind, ServiceTier};
 use crate::error::{AppError, AppResult};
+use crate::names::Names;
 use crate::repo;
 use crate::repo::compute::{CertificateRow, RouteRow};
 use crate::state::AppState;
@@ -77,6 +79,10 @@ struct Host<'a> {
     service_id: Uuid,
     certificate_id: Option<Uuid>,
     redirect_to: Option<&'a str>,
+    /// A name the server had before: the address of its new one, where the router sends whoever
+    /// opens a page. Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_to: Option<&'a str>,
     /// Path routes (iteration 5); left out when the host has none, so
     /// older routers see the snapshot they know.
     #[serde(skip_serializing_if = "<[PathRoute]>::is_empty")]
@@ -96,9 +102,42 @@ struct HostEntry {
     service_id: Uuid,
     certificate_id: Option<Uuid>,
     redirect_to: Option<String>,
+    moved_to: Option<String>,
     /// Path routes of this host alone (the Data API's on a project's API host); else those of
     /// its service.
     paths: Vec<PathRoute>,
+}
+
+impl HostEntry {
+    /// One of the platform's own names.
+    fn own(hostname: String, service_id: Uuid, certificates: &[(Uuid, Vec<String>)]) -> Self {
+        let certificate_id = certificate_for(certificates, &hostname);
+        Self { hostname, service_id, certificate_id, redirect_to: None, moved_to: None, paths: Vec::new() }
+    }
+}
+
+/// The same hosts under the names this server had before ([`crate::names`]): served as before, so
+/// that webhooks and programs go on, but a page opened there leads to its new address. A
+/// project's API host has no pages.
+fn former_hosts(config: &Config, hosts: &[HostEntry], certificates: &[(Uuid, Vec<String>)]) -> Vec<HostEntry> {
+    let Some(now) = Names::of(config) else { return Vec::new() };
+    let mut taken: std::collections::HashSet<String> = hosts.iter().map(|h| h.hostname.clone()).collect();
+    let mut former = Vec::new();
+    for was in config.former() {
+        for host in hosts {
+            let Some(hostname) = now.host_among(was, &host.hostname) else { continue };
+            if !taken.insert(hostname.clone()) {
+                continue;
+            }
+            let mut entry = HostEntry::own(hostname, host.service_id, certificates);
+            entry.paths.clone_from(&host.paths);
+            if crate::enduser::api_label_of_host(config, &host.hostname).is_none() {
+                entry.moved_to = Some(config.edge_url(&host.hostname));
+            }
+            former.push(entry);
+        }
+    }
+    former
 }
 
 /// The id of the auth runtime's platform service (fixed: routers key their
@@ -410,20 +449,13 @@ impl Writer {
             self.public.insert(service.id);
             let kind = EnvironmentKind::parse(env.1).unwrap_or(EnvironmentKind::Preview);
             let hostname = hostnames::hostname(&service.name, env.0, kind, project_ref, &self.apps_domain);
-            let certificate_id = self.certificate_for(&hostname);
-            self.hosts.push(HostEntry {
-                hostname,
-                service_id: service.id,
-                certificate_id,
-                redirect_to: None,
-                paths: Vec::new(),
-            });
+            self.push_host(hostname, service.id);
         }
         Ok(())
     }
 
-    fn certificate_for(&self, hostname: &str) -> Option<Uuid> {
-        certificate_for(&self.certificates, hostname)
+    fn push_host(&mut self, hostname: String, service_id: Uuid) {
+        self.hosts.push(HostEntry::own(hostname, service_id, &self.certificates));
     }
 }
 
@@ -460,7 +492,7 @@ struct Current {
     mount: Option<(String, String)>,
 }
 
-fn start(row: &RouteRow, config: &crate::config::Config) -> Current {
+fn start(row: &RouteRow, config: &Config) -> Current {
     let v2 = config.analytics_v2.is_some();
     let tier = ServiceTier::parse(&row.tier).unwrap_or(ServiceTier::Free);
     let port = row.port.and_then(|p| u16::try_from(p).ok()).unwrap_or(DEFAULT_PORT);
@@ -509,6 +541,13 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     let mut body = Vec::with_capacity(hint);
     write!(body, "{{\"generation\":{generation},\"apps_domain\":").map_err(AppError::internal)?;
     serde_json::to_writer(&mut body, &apps_domain).map_err(AppError::internal)?;
+    // The apps under a former domain are as separate from each other as under the present one.
+    let former_domains: Vec<&str> =
+        state.config.former().map(|was| was.apps.as_str()).filter(|was| *was != apps_domain).collect();
+    if !former_domains.is_empty() {
+        body.extend_from_slice(b",\"former_apps_domains\":");
+        serde_json::to_writer(&mut body, &former_domains).map_err(AppError::internal)?;
+    }
     body.extend_from_slice(b",\"trusted_proxies\":");
     let proxies: Vec<String> = state.config.trusted_proxies.iter().map(ToString::to_string).collect();
     serde_json::to_writer(&mut body, &proxies).map_err(AppError::internal)?;
@@ -645,26 +684,30 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     }
     out.body.extend_from_slice(b"]");
     for hostname in sign_in {
-        let certificate_id = out.certificate_for(&hostname);
         let paths = data_paths.remove(&hostname).unwrap_or_default();
-        out.hosts.push(HostEntry { hostname, service_id: AUTH_SERVICE_ID, certificate_id, redirect_to: None, paths });
+        out.push_host(hostname, AUTH_SERVICE_ID);
+        if let Some(host) = out.hosts.last_mut() {
+            host.paths = paths;
+        }
     }
     if let Some(hostname) = console {
-        let certificate_id = out.certificate_for(&hostname);
-        out.hosts.push(HostEntry {
-            hostname,
-            service_id: CONSOLE_SERVICE_ID,
-            certificate_id,
-            redirect_to: None,
-            paths: Vec::new(),
-        });
+        out.push_host(hostname, CONSOLE_SERVICE_ID);
     }
+    let former = former_hosts(&state.config, &out.hosts, &out.certificates);
+    out.hosts.extend(former);
     // Custom domains of services that are in the snapshot.
     for (hostname, runtime_id, certificate_id, redirect_to) in custom_hosts {
         if !out.public.contains(&runtime_id) {
             continue;
         }
-        out.hosts.push(HostEntry { hostname, service_id: runtime_id, certificate_id, redirect_to, paths: Vec::new() });
+        out.hosts.push(HostEntry {
+            hostname,
+            service_id: runtime_id,
+            certificate_id,
+            redirect_to,
+            moved_to: None,
+            paths: Vec::new(),
+        });
     }
     let mut paths = path_routes(&routed, &mounts);
     if registry.is_some() {
@@ -689,6 +732,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             service_id: host.service_id,
             certificate_id: host.certificate_id,
             redirect_to: host.redirect_to.as_deref(),
+            moved_to: host.moved_to.as_deref(),
             paths: routes,
         };
         serde_json::to_writer(&mut out.body, &entry).map_err(AppError::internal)?;

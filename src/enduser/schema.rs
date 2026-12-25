@@ -366,8 +366,10 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// `views_0002`'s `preview_seen_at`; since withdrawn consents it reads
 /// `auth_0007`'s. On a new database `auth_0007` comes before `views_0002`;
 /// both are in the same batch, recorded together. Since a preview's own
-/// metadata every account read asks `auth_0008`'s column.
-pub const LATEST: &str = PREVIEW_METADATA;
+/// metadata every account read asks `auth_0008`'s column; since the admin
+/// calls every way in asks `auth_0009`'s `deleted_at`; since rule 8 is
+/// enforced, a write waits for `auth_0010`'s writers.
+pub const LATEST: &str = WRITERS;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -722,6 +724,47 @@ RESET ROLE;
 
 /// Name of [`PREVIEW_METADATA_SQL`].
 pub const PREVIEW_METADATA: &str = "auth_0008_preview_metadata";
+
+/// What the admin calls (auth.md "Phase A admin calls (A5)") record on an
+/// account: when our invite was last sent (`invited_at`), and a soft delete
+/// (`deleted_at`: the id stays, the account has no way in). Only an
+/// addition: metadata, no rewrite, no index.
+pub const ADMIN_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth.consents
+    ADD COLUMN IF NOT EXISTS invited_at timestamptz,
+    ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
+    ADD COLUMN IF NOT EXISTS made_by text;
+
+RESET ROLE;
+"#;
+
+/// Name of [`ADMIN_SQL`].
+pub const ADMIN: &str = "auth_0009_admin";
+
+/// Rule 8 enforced (docs/auth-parity.md): a project's key and its users
+/// write a shared attribute only when its `writers` name the project. So no
+/// app loses a write it had, every shared attribute that exists gets every
+/// project of the workspace now ([`PRODUCTION_PLACEHOLDER`]: each project
+/// has a production environment), beside the projects it named. New ones
+/// name none unless asked. Only an update of a few rows (50 at most).
+pub const WRITERS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+UPDATE auth.attributes a
+   SET writers = ARRAY(
+       SELECT DISTINCT p FROM unnest(a.writers || ARRAY(
+           SELECT r.project_id
+             FROM jsonb_to_recordset('{{production_environments}}'::jsonb) AS r(project_id uuid, environment_id uuid)
+       )) AS w(p) ORDER BY p)
+ WHERE a.scope = 'workspace';
+
+RESET ROLE;
+"#;
+
+/// Name of [`WRITERS_SQL`].
+pub const WRITERS: &str = "auth_0010_writers";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).
