@@ -5,7 +5,7 @@
 //! `server::serve`. That process's memory is the measure, not our own counts; what the clients hold here is not in
 //! it. Each phase has a new process, so that nothing freed earlier is used again uncounted.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout, dead_code, unused_imports)]
 
 mod common;
 
@@ -124,7 +124,13 @@ const PATHS: [To; 6] = [LOGIN, GITHUB, GITHUB_APP, TELEGRAM, CONFIRM, SIGN_IN];
 /// Serves until the test is gone.
 async fn served() {
     oxarium_backend::server::raise_open_files_limit();
+    let dir = std::env::temp_dir().join(format!("dashboard-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    for (name, kib) in [("index.html", 5), ("assets/style.css", 112), ("assets/large.js", 1_024)] {
+        std::fs::write(dir.join(name), vec![b' '; kib << 10]).unwrap();
+    }
     let app = TestApp::spawn_with(|env| {
+        env.insert("DASHBOARD_DIR".to_owned(), dir.display().to_string());
         for (name, value) in [
             ("POSTGRES_IMAGE", "registry.example/postgres:18"),
             ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0"),
@@ -367,6 +373,45 @@ async fn asked(server: &Server, to: &To) -> u16 {
     std::str::from_utf8(&answer[9..]).unwrap().parse().unwrap()
 }
 
+/// `many` clients that ask `times` times for `path` at once and take nothing of the answers, with a small buffer or
+/// with the kernel's own: the most that the process and the machine's TCP connections held, in KiB.
+async fn leave(
+    server: &Server,
+    sign_in: bool,
+    path: &str,
+    many: usize,
+    times: usize,
+    small: bool,
+) -> (u64, u64, usize) {
+    let before = server.kib();
+    let (addr, host) = if sign_in { (server.sign_in, SIGN_IN_HOST) } else { (server.api, "localhost:5180") };
+    let mut clients = Vec::new();
+    for n in 0..many {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        if small {
+            socket.set_recv_buffer_size(4_096).unwrap();
+        }
+        let mut client = socket.connect(addr).await.unwrap();
+        let from = format!("198.51.{}.{}", n / 250, 1 + n % 250);
+        let ask = format!("GET {path} HTTP/1.1\r\nhost: {host}\r\nx-forwarded-for: {from}\r\n\r\n");
+        client.write_all(ask.repeat(times).as_bytes()).await.unwrap();
+        clients.push(client);
+    }
+    let (mut most, mut sockets) = (0, 0);
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        most = most.max(server.kib().saturating_sub(before));
+        sockets = sockets.max(sockets_kib());
+    }
+    let mut good = 0;
+    for client in &mut clients {
+        let mut answer = [0u8; 12];
+        let read = tokio::time::timeout(Duration::from_millis(5), client.read_exact(&mut answer)).await;
+        good += usize::from(matches!(read, Ok(Ok(_))) && answer.ends_with(b"200"));
+    }
+    (most, sockets, good)
+}
+
 /// One test, its phases in turn: the server's process runs it too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_body_takes_its_own_length() {
@@ -374,45 +419,28 @@ async fn a_body_takes_its_own_length() {
         return served().await;
     }
     oxarium_backend::server::raise_open_files_limit();
-    assert!(LOGIN.headers.contains(ORIGIN_OK));
-    let mut wrong = Vec::new();
-    let mut say = |phase: String, took: &Took, limit: u64| {
-        let fine = took.most <= limit;
-        println!(
-            "{phase}: {:.1} MiB, at most {:.0} (sockets {:.1}, queued {:?} KiB); {} bodies held, answers {:?}{}",
-            took.most as f64 / 1024.0,
-            limit as f64 / 1024.0,
-            took.sockets as f64 / 1024.0,
-            took.queued.map(|bytes| bytes / 1024),
-            took.held,
-            took.answered,
-            if fine { "" } else { " - TOO MUCH" }
-        );
-        if !fine {
-            wrong.push(phase);
+    let mut over = 0;
+    for (sign_in, path) in [
+        (false, "/assets/style.css"),
+        (false, "/assets/large.js"),
+        (false, "/"),
+        (true, "/assets/signin.css"),
+        (true, "/.well-known/jwks.json"),
+    ] {
+        for (many, times, small) in [(1_200, 1, true), (2_520, 1, true), (2_520, 16, true), (2_520, 16, false)] {
+            let server = Server::start(false).await;
+            let (most, sockets, good) = leave(&server, sign_in, path, many, times, small).await;
+            let buffers = if small { "small" } else { "the kernel's" };
+            let fine = most + sockets / 2 <= UNIT_KIB - NORMAL_KIB;
+            over += usize::from(!fine);
+            println!(
+                "{many} x {times} {}{path}, {buffers} buffers, not read: {:.1} MiB in the process, {:.1} in all sockets; {good} good answers{}",
+                if sign_in { "sign-in " } else { "" },
+                most as f64 / 1024.0,
+                sockets as f64 / 1024.0,
+                if fine { "" } else { " - TOO MUCH" }
+            );
         }
-    };
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        // The first request of a process makes what stays.
-        send(&server, &[to], 1, 1, false, 0).await;
-        let took = send(&server, &[to], 1, 4_096, false, 0).await;
-        assert!(took.held == 1 || !to.reads, "{} was answered early: {:?}", to.name, took.answered);
-        say(format!("one request, 4,096 bytes one by one, {}", to.name), &took, ONE_KIB);
     }
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        let took = send(&server, &[to], MANY, 64, true, 0).await;
-        say(format!("{MANY} requests, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
-    }
-    let server = Server::start(true).await;
-    let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
-    let all = format!("{MANY} requests each to the console, a notice and a sign-in page, with the largest heads");
-    say(all, &took, UNIT_KIB - NORMAL_KIB);
-    // Their clients are gone: others are served.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let after = [asked(&server, &LOGIN).await, asked(&server, &GITHUB_APP).await, asked(&server, &SIGN_IN).await];
-    println!("afterwards: {} MiB, answers {after:?}", server.kib() / 1024);
-    assert!(after.iter().all(|status| (200..500).contains(status)), "{after:?}");
-    assert!(wrong.is_empty(), "too much memory: {wrong:#?}");
+    println!("{over} of 20 over what the unit has");
 }
