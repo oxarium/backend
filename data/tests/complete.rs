@@ -1,5 +1,6 @@
 //! Complete input against a real Postgres (`OXA_DATA_TEST_PG`, as `common`): values reach it as they were
-//! written, what is answered is bounded, and what a request holds is charged for as long as it is held.
+//! written, what is answered is bounded, what a request holds is charged for as long as it is held, and
+//! nothing of one call is left for the next.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -340,6 +341,38 @@ async fn what_a_request_holds_is_charged_until_it_is_let_go() {
         sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(service.bytes_free(), BYTES, "all of it is given back");
+}
+
+#[tokio::test]
+async fn nothing_of_a_call_is_left_for_the_next() {
+    // Both run as an owner who may do more than the API's roles.
+    let sql = "CREATE FUNCTION rows_of(v text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$DECLARE seen text; BEGIN \
+          IF to_regclass('pg_temp.mine') IS NOT NULL THEN \
+            EXECUTE 'SELECT max(v) FROM pg_temp.mine' INTO seen; RETURN 'met ' || seen; END IF; \
+          CREATE TEMP TABLE mine (v text); INSERT INTO mine VALUES (rows_of.v); RETURN 'made'; END$$; \
+        CREATE FUNCTION cursor_of() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$BEGIN \
+          IF EXISTS (SELECT FROM pg_cursors WHERE name = 'kept') THEN RETURN 'met'; END IF; \
+          EXECUTE 'DECLARE kept CURSOR WITH HOLD FOR SELECT 1'; RETURN 'made'; END$$; \
+        CREATE SEQUENCE ids; \
+        CREATE FUNCTION number_of() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$DECLARE last int8; BEGIN \
+          BEGIN last := lastval(); EXCEPTION WHEN object_not_in_prerequisite_state THEN last := NULL; END; \
+          PERFORM nextval('cpl_left.ids'); RETURN CASE WHEN last IS NULL THEN 'made' ELSE 'met ' || last END; END$$; \
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cpl_left TO anon";
+    let Some((_admin, service)) = project("cpl_left", sql, 1).await else { return };
+    let mut said = Vec::new();
+    for (uri, body) in [
+        ("/rest/v1/rpc/rows_of", r#"{"v":"ann"}"#),
+        ("/rest/v1/rpc/rows_of", r#"{"v":"bo"}"#),
+        ("/rest/v1/rpc/cursor_of", "{}"),
+        ("/rest/v1/rpc/cursor_of", "{}"),
+        ("/rest/v1/rpc/number_of", "{}"),
+        ("/rest/v1/rpc/number_of", "{}"),
+    ] {
+        let (status, _, body) = ask(&service, "a", "POST", uri, &[], body).await;
+        assert_eq!(status, 200, "{uri}: {}", value(&body));
+        said.push(value(&body));
+    }
+    assert_eq!(said, ["made"; 6]);
 }
 
 #[tokio::test]
