@@ -1,4 +1,4 @@
-# A side branch: three tests before their repair. Never merged.
+# A side branch: two test files only. Never merged.
 name: ci
 
 on:
@@ -44,4 +44,4 @@ jobs:
       - name: Tests
         run: >-
           cargo test --locked --no-fail-fast --test data_revocations --test migration --
-          held_long_polls the_data_workload_goes a_cutover_waits
+          --nocapture --test-threads 2
