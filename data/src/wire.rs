@@ -271,13 +271,29 @@ pub struct ServerError {
     pub message: String,
     pub detail: Option<String>,
     pub hint: Option<String>,
+    /// Where it came up: the innermost place first, a line each.
+    pub context: Option<String>,
+    /// What a constraint's error names.
+    pub table: Option<String>,
+    pub column: Option<String>,
+    pub data_type: Option<String>,
     pub constraint: Option<String>,
+    /// It came before anything stored was read, so it can quote only the request and the schema's names
+    /// ([`crate::pipeline::Exchange`] knows).
+    pub early: bool,
 }
 
 impl ServerError {
     /// A severity that ends the connection.
     pub fn is_fatal(&self) -> bool {
         self.severity == "FATAL" || self.severity == "PANIC"
+    }
+
+    /// The parameter (from 0) that could not be read, if the error came up in reading it and not in a function
+    /// that ran meanwhile: that one's line would stand first.
+    pub fn parameter(&self) -> Option<usize> {
+        let number = self.context.as_deref()?.strip_prefix("unnamed portal parameter $")?;
+        number.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok()?.checked_sub(1)
     }
 }
 
@@ -328,6 +344,10 @@ impl Fields {
                     b'M' => e.message = value,
                     b'D' => e.detail = Some(value),
                     b'H' => e.hint = Some(value),
+                    b'W' => e.context = Some(value),
+                    b't' => e.table = Some(value),
+                    b'c' => e.column = Some(value),
+                    b'd' => e.data_type = Some(value),
                     b'n' => e.constraint = Some(value),
                     _ => {}
                 }

@@ -161,6 +161,10 @@ fn short(name: &str) -> Cow<'_, str> {
 /// which the API's roles use anyway: they get no USAGE on the platform's own schema.
 pub const EMBED_TOO_LARGE: &str = "auth.data_api_embed_too_large()";
 
+/// What it says.
+pub const EMBED_TOO_LARGE_SAYS: &str =
+    "embedded result too large: select fewer rows or columns, or give the database more memory";
+
 /// Its definition, as the node applies it with the Data API's roles (there also owned by `postgres`).
 /// `STABLE PARALLEL SAFE`: a function's default, `VOLATILE PARALLEL UNSAFE`, would take the parallel
 /// plan away from every statement that names it (`tests/embed.rs`). Not `IMMUTABLE`: the planner
