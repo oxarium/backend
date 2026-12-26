@@ -24,6 +24,9 @@ use crate::db::scram::{ClientSecret, ScramClient};
 /// Largest backend message accepted (a single row or value larger than this
 /// ends the session).
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+/// So much of an error is read into memory. Postgres repeats a value in it whole, however long it is; what an error is
+/// and how its text begins come first.
+const ERROR_MAX: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum PgError {
@@ -172,7 +175,7 @@ pub struct PgConn<S> {
     /// The longest row that is read into memory. Of a longer one only the
     /// message's head is: it comes without a body.
     row_max: usize,
-    /// Bytes of such a row that are still to come, or to be taken out.
+    /// Bytes of such a message that are still to come, or to be taken out.
     passed_over: usize,
     /// The answer that is owed, while one is ([`TxStatus::Owed`]).
     owed: Option<Owed>,
@@ -559,18 +562,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         if !(4..=MAX_MESSAGE).contains(&len) {
             return Err(protocol(format!("message of {len} bytes")));
         }
-        let tag = self.input[0];
-        if tag == b'D' && len - 4 > self.row_max {
-            self.input.advance(5);
-            self.passed_over = len - 4;
-            return Ok(Some((tag, Bytes::new())));
-        }
-        if self.input.len() < len + 1 {
-            self.input.reserve(len + 1 - self.input.len());
+        let (tag, body) = (self.input[0], len - 4);
+        let taken = match tag {
+            b'D' if body > self.row_max => 0,
+            // Nobody looks at what a server notes on the way.
+            b'N' | b'S' => 0,
+            b'E' => body.min(ERROR_MAX),
+            _ => body,
+        };
+        if self.input.len() < 5 + taken {
+            self.input.reserve(5 + taken - self.input.len());
             return Ok(None);
         }
         self.input.advance(5);
-        Ok(Some((tag, self.input.split_to(len - 4).freeze())))
+        self.passed_over = body - taken;
+        Ok(Some((tag, self.input.split_to(taken).freeze())))
     }
 
     /// Reads one backend message (NoticeResponse and ParameterStatus are
@@ -1363,6 +1369,26 @@ mod tests {
             let (sent, result) = tokio::join!(far.write_all(&answer), conn.run(&["SELECT"], 0, 10, MOST));
             assert!(sent.is_ok() && result.is_ok_and(|r| (r.rows.len(), r.truncated) == kept), "{lengths:?}");
             assert!(conn.input.capacity() < MOST, "{} bytes kept for reading", conn.input.capacity());
+        }
+    }
+
+    /// Of an error as long as a message may be only the beginning is, and nothing of a notice.
+    #[tokio::test]
+    async fn an_error_is_not_read_into_memory_whole() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let mut conn = PgConn::new(near);
+        for length in [10, ERROR_MAX, MAX_MESSAGE - 100] {
+            let said = "x".repeat(length);
+            let mut answer = Vec::new();
+            put_message(&mut answer, b'N', format!("SNOTICE\0C00000\0M{said}\0\0").as_bytes());
+            put_message(&mut answer, b'E', format!("SERROR\0VERROR\0C22P02\0M{said}\0Dmore\0\0").as_bytes());
+            put_message(&mut answer, b'Z', b"I");
+            let (sent, result) = tokio::join!(far.write_all(&answer), conn.run(&["SELECT"], 0, 10, 100));
+            let Err(PgError::Server(err)) = result else { panic!("no error of the server") };
+            assert!(sent.is_ok() && err.code == "22P02" && said.starts_with(&err.message));
+            assert!((length.min(ERROR_MAX - 100)..=ERROR_MAX).contains(&err.message.len()), "{}", err.message.len());
+            assert_eq!(err.detail.is_some(), length == 10);
+            assert!(conn.input.capacity() < 4 * ERROR_MAX, "{} bytes kept for reading", conn.input.capacity());
         }
     }
 

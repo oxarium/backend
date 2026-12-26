@@ -638,6 +638,11 @@ async fn console_writes_errors_limits_schema_and_extensions() {
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
     assert_eq!(r.body["sqlstate"], "42601");
     assert_eq!(r.body["position"], 1);
+    // An error that repeats a value of 8 MiB is as short as another, each byte of it six in the answer.
+    let r = c.query(auth, id, json!({ "sql": "SELECT repeat(E'\\x01', 8 << 20)::int" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    assert_eq!(r.body["sqlstate"], "22P02");
+    assert!(r.body["detail"].as_str().unwrap().starts_with("invalid input syntax") && r.text.len() < 32 << 10);
     // One statement only.
     let r = c.query(auth, id, json!({ "sql": "SELECT 1; SELECT 2" })).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");

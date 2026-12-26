@@ -19,6 +19,8 @@ use crate::state::AppState;
 
 /// Result bytes kept per query (`truncated` beyond): of its rows, as they are sent and as they are answered.
 pub const RESULT_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// What an answer says of an error's text, in bytes: there may be a whole value in it.
+const ERROR_TEXT_MAX: usize = 4 * 1024;
 /// Extra time over the statement timeout before the console gives up on
 /// the router.
 const SLACK: Duration = Duration::from_secs(5);
@@ -104,6 +106,10 @@ pub(crate) fn map_error(err: PgError) -> AppError {
             let mut message = e.message;
             if let Some(detail) = e.detail {
                 message = format!("{message} ({detail})");
+            }
+            if message.len() > ERROR_TEXT_MAX {
+                message.truncate(message.floor_char_boundary(ERROR_TEXT_MAX));
+                message.push('…');
             }
             AppError::query_failed(message, e.code, e.position)
         }
