@@ -12,6 +12,7 @@ pub mod middleware;
 pub mod spa;
 pub mod to_end;
 pub mod uploads;
+pub mod weight;
 
 use std::time::Duration;
 
