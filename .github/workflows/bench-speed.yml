@@ -1,0 +1,96 @@
+# A side branch, not for main. The console's answers a second (tests/console/speed.py) with three programs, each the
+# very file that a release run made: the last release, the next one's candidate without the reading of long bodies
+# (46a20a5), and with it. Nothing is built here.
+name: bench-speed
+
+on:
+  push:
+    branches: ["bench/speed*"]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RELEASE: v0.1.0-rc.4
+  # Release runs that published nothing: of 0a7495b and of 46a20a5.
+  CANDIDATE: "51847658332"
+  REPAIR: "51896555772"
+
+jobs:
+  speed:
+    name: ${{ matrix.group }} ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # More than one machine: one alone may be a slow one, or a restless one.
+        include:
+          - {group: api, runner: 1}
+          - {group: api, runner: 2}
+          - {group: api, runner: 3}
+          - {group: bodies, runner: 1}
+          - {group: bodies, runner: 2}
+          - {group: carried, runner: 1}
+          - {group: files, runner: 1}
+          - {group: lists, runner: 1}
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: oxarium
+        ports: ["127.0.0.1:5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The release, with its program
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP"
+          base="https://github.com/oxarium/oxarium/releases/download/$RELEASE" name="oxarium-${RELEASE#v}-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -O "$base/$name" -O "$base/SHA256SUMS"
+          grep -F " $name" SHA256SUMS | sha256sum -c -
+          tar -xzf "$name" -C release --no-same-owner
+          rm "$name"
+          [ -f release/manifest.json ] || { mv release release.outer; mv release.outer/* release; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: oxarium-backend-linux-amd64
+          path: ${{ runner.temp }}/candidate
+          run-id: ${{ env.CANDIDATE }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: oxarium-backend-linux-amd64
+          path: ${{ runner.temp }}/repair
+          run-id: ${{ env.REPAIR }}
+          github-token: ${{ github.token }}
+      - name: Measure
+        run: |
+          set -euo pipefail
+          programs=("rc.4=$RUNNER_TEMP/release/oxarium-backend")
+          for name in candidate repair; do
+            mv "$RUNNER_TEMP/$name"/oxarium-backend-*-linux-amd64 "$RUNNER_TEMP/$name/oxarium-backend"
+            chmod a+x "$RUNNER_TEMP/$name/oxarium-backend"
+            programs+=("$name=$RUNNER_TEMP/$name/oxarium-backend")
+          done
+          for program in "${programs[@]}"; do "${program#*=}" version; sha256sum "${program#*=}"; done
+          sudo apt-get install -y -qq --no-install-recommends wrk && { wrk -v || true; } | head -n 1
+          nproc; lscpu | grep 'Model name'; free -m | head -n 2
+          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" ${{ matrix.group }} 12 3 "${programs[@]}"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 -I -B tests/console/speed.py report "$RUNNER_TEMP/speed.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ matrix.group }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/speed.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
