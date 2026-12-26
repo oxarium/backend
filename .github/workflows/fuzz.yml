@@ -1,12 +1,13 @@
-# The object storage's parsers under libFuzzer (cargo-fuzz, nightly): each target a few minutes
-# on pushes that touch them, and by hand. The fuzz crate has its own workspace (fuzz/).
+# The object storage's parsers and the reader of compose files under libFuzzer (cargo-fuzz, nightly):
+# each target a few minutes on pushes that touch them, and by hand. The fuzz crate has its own
+# workspace (fuzz/).
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
 name: fuzz
 
 on:
   push:
     branches: [main, "ci/**"]
-    paths: ["src/objects/**", "fuzz/**", ".github/workflows/fuzz.yml"]
+    paths: ["src/objects/**", "crates/compose/**", "fuzz/**", ".github/workflows/fuzz.yml"]
   workflow_dispatch:
 
 permissions:
@@ -35,6 +36,12 @@ jobs:
         run: cargo +nightly fuzz run objects_chunked -- -max_total_time=180
       - name: XML bodies
         run: cargo +nightly fuzz run objects_xml -- -max_total_time=180
+      # It begins with the corners of the format: from nothing it would hardly find a service.
+      - name: Compose files
+        run: |
+          mkdir -p fuzz/corpus/compose_plan
+          awk '/^### /{n++; next} n{print > ("fuzz/corpus/compose_plan/" n)}' crates/compose/tests/corners.yml
+          cargo +nightly fuzz run compose_plan -- -max_total_time=180 -timeout=10
       - name: What a crash left
         if: failure()
         run: ls -la fuzz/artifacts/*/ 2>/dev/null && for f in fuzz/artifacts/*/*; do echo "$f"; base64 -w0 "$f"; echo; done || true
