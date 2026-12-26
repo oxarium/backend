@@ -3,6 +3,8 @@
 
 use futures_util::stream::BoxStream;
 use serde_json::Value;
+use serde_json::value::RawValue;
+use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -703,6 +705,7 @@ pub struct DeploymentRow {
     pub source_kind: Option<String>,
     pub trigger: String,
     pub git: Option<Value>,
+    /// The migration plan without its files: [`ShownDeployment`] has them.
     pub migration_plan: Option<Value>,
     pub release_command: Option<Value>,
     pub needs_approval: bool,
@@ -732,7 +735,8 @@ impl DeploymentRow {
 macro_rules! deployment_columns {
     () => {
         "id, number, workspace_id, project_id, environment_id, status, status_message, \
-     status_detail, source_type, source_deployment_id, source_kind, trigger, git, migration_plan, release_command, \
+     status_detail, source_type, source_deployment_id, source_kind, trigger, git, \
+     migration_plan - 'pending' AS migration_plan, release_command, \
      needs_approval, approval_id, schema_newer, variables_version, created_by_type, created_by_id, created_by_name, \
      created_at, started_at, switched_at, finished_at, migrated_at"
     };
@@ -746,6 +750,49 @@ impl DeploymentRow {
     }
 }
 
+/// A deployment with its migration plan as the API shows it.
+#[derive(Clone, Debug, FromRow)]
+pub struct ShownDeployment {
+    #[sqlx(flatten)]
+    pub row: DeploymentRow,
+    /// As Postgres wrote it.
+    pub shown_plan: Option<Json<Box<RawValue>>>,
+}
+
+/// The columns of a [`ShownDeployment`], with at most `$listed` findings in its plan and as many warnings: the first
+/// ones over all its files, the true numbers beside them. Postgres leaves out the rest: a plan may be stored from the
+/// time when it kept them all, tens of MiB long.
+macro_rules! shown_columns {
+    ($listed:literal) => {
+        concat!(
+            deployment_columns!(),
+            ", (SELECT (migration_plan - 'pending') || jsonb_build_object('pending', COALESCE(jsonb_agg( \
+                  (file - 'findings' - 'warnings') || jsonb_build_object( \
+                    'findings', jsonb_path_query_array(file, '$.findings[0 to $n]', \
+                                                       jsonb_build_object('n', ",
+            $listed,
+            " - 1 - findings_before)), \
+                    'warnings', jsonb_path_query_array(file, '$.warnings[0 to $n]', \
+                                                       jsonb_build_object('n', ",
+            $listed,
+            " - 1 - warnings_before)), \
+                    'findings_count', findings, 'warnings_count', warnings) ORDER BY n), '[]'::jsonb)) \
+                FROM (SELECT file, n, findings, warnings, \
+                             COALESCE(sum(findings) OVER earlier, 0) AS findings_before, \
+                             COALESCE(sum(warnings) OVER earlier, 0) AS warnings_before \
+                      FROM (SELECT file, n, \
+                                   COALESCE((file ->> 'findings_count')::int, \
+                                            jsonb_array_length(file -> 'findings'), 0) AS findings, \
+                                   COALESCE((file ->> 'warnings_count')::int, \
+                                            jsonb_array_length(file -> 'warnings'), 0) AS warnings \
+                            FROM jsonb_array_elements(migration_plan -> 'pending') WITH ORDINALITY AS f(file, n) \
+                           ) AS counted \
+                      WINDOW earlier AS (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)) AS files \
+               ) AS shown_plan"
+        )
+    };
+}
+
 /// `source_kind` of a restart.
 pub const RESTART_KIND: &str = "restart";
 
@@ -756,17 +803,26 @@ pub async fn deployment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Depl
         .await
 }
 
-/// Keyset page of an environment's deployments, newest first.
+/// The deployment as the API shows it. Its plan lists 100 findings (`user_migrations::LISTED_MAX`).
+pub async fn shown_deployment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ShownDeployment>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT ", shown_columns!(100), " FROM deployments WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// Keyset page of an environment's deployments, newest first. Their plans
+/// list no findings, only how many there are.
 pub async fn deployments_page(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
     status: Option<DeploymentStatus>,
     before: Option<Uuid>,
     limit: i64,
-) -> Result<Vec<DeploymentRow>, sqlx::Error> {
+) -> Result<Vec<ShownDeployment>, sqlx::Error> {
     sqlx::query_as(concat!(
         "SELECT ",
-        deployment_columns!(),
+        shown_columns!(0),
         " FROM deployments \
          WHERE environment_id = $1 AND ($2::text IS NULL OR status = $2) AND ($3::uuid IS NULL OR id < $3) \
          ORDER BY id DESC LIMIT $4"

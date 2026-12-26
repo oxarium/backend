@@ -598,7 +598,6 @@ pub fn is_unstored(payment: &PaymentRow) -> bool {
 /// reconciliation finds it.
 #[derive(Debug, Deserialize)]
 pub struct Unstored {
-    #[serde(flatten)]
     pub payment: PaymentRow,
     /// Claimed over 15 min ago: no writer of this choice is left.
     pub abandoned: bool,
@@ -842,7 +841,7 @@ pub async fn settle(
     // Analytics v2 (insights.md "Payments become events"): a platform payment is the
     // platform's own `purchase`, sent when it is applied.
     if let Some(p) = paid.as_ref().filter(|p| !platform && p.mode == Mode::Live) {
-        let renewal = p.metadata.get("renewal_of").is_some();
+        let renewal = p.renews();
         let name = match p.kind {
             ProductKind::Subscription if !renewal => "subscription_started",
             _ => "purchase",

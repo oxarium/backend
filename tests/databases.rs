@@ -638,6 +638,28 @@ async fn console_writes_errors_limits_schema_and_extensions() {
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
     assert_eq!(r.body["sqlstate"], "42601");
     assert_eq!(r.body["position"], 1);
+    // An error that repeats a value of 8 MiB is as short as another, each byte of it six in the answer.
+    let r = c.query(auth, id, json!({ "sql": "SELECT repeat(E'\\x01', 8 << 20)::int" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    assert_eq!(r.body["sqlstate"], "22P02");
+    assert!(r.body["detail"].as_str().unwrap().starts_with("invalid input syntax") && r.text.len() < 32 << 10);
+    // One that writes says how many rows it has written, not how many of them it answers. One that reads is not read to
+    // its end for that.
+    let few = |sql: &str| c.query(auth, id, json!({ "sql": sql, "read_only": false, "max_rows": 2 }));
+    few("CREATE TABLE many (n int)").await.assert(StatusCode::OK, "");
+    for (sql, count, tag) in [
+        ("INSERT INTO many SELECT generate_series(1, 5000) RETURNING n", 5000, "INSERT 0 5000"),
+        ("WITH old AS (SELECT 10 AS most) DELETE FROM many USING old WHERE n > most RETURNING n", 4990, "DELETE 4990"),
+        ("SELECT n FROM many", 2, "SELECT 2"),
+        ("SELECT generate_series(1, 1000000000)", 2, "SELECT 2"),
+    ] {
+        let r = few(sql).await;
+        r.assert(StatusCode::OK, "");
+        assert_eq!(r.body["rows"].as_array().unwrap().len(), 2, "{sql}");
+        assert_eq!((&r.body["row_count"], &r.body["command_tag"]), (&json!(count), &json!(tag)), "{sql}");
+        assert_eq!(r.body["truncated"], true, "{sql}");
+    }
+
     // One statement only.
     let r = c.query(auth, id, json!({ "sql": "SELECT 1; SELECT 2" })).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
@@ -729,6 +751,49 @@ async fn console_writes_errors_limits_schema_and_extensions() {
     assert_eq!(r.body["statement_timeout_ms"], 5000);
     let desired = c.db_node.desired(0, 0).await.body;
     assert_eq!(postgres_instances(&desired)[0]["spec"]["statement_timeout_ms"], 5000);
+    c.drop_test_databases().await;
+}
+
+/// The agents of one person write in ten databases at once, two in each: none waits for room for its answer, as a fifth
+/// one did while each kept 4 MiB free. And once others have all the room, a statement that wrote has still run once.
+#[tokio::test]
+async fn statements_that_write_wait_for_no_room() {
+    let c = Cluster::start().await;
+    let auth = &c.owner.auth;
+    let mut ids = Vec::new();
+    for n in 0..10 {
+        let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, &format!("shop-{n}")).await;
+        ids.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
+    }
+    let write = |id: Uuid, sql: &str| c.query(auth, id, json!({ "sql": sql, "read_only": false }));
+    let began = Instant::now();
+    let sleep = "SELECT 'written' FROM pg_sleep(2)";
+    let answers = futures_util::future::join_all(ids.iter().chain(&ids).map(|id| write(*id, sleep))).await;
+    let took = began.elapsed();
+    for answer in &answers {
+        answer.assert(StatusCode::OK, "");
+        assert_eq!((&answer.body["rows"], &answer.body["truncated"]), (&json!([["written"]]), &json!(false)));
+    }
+    println!("{} statements of 2 s at once: {took:?}", answers.len());
+    assert!(took < Duration::from_secs(4), "one after the other: {took:?}");
+
+    let others = c.app.state.answers.begin(Some(Uuid::nil()));
+    assert!(others.grow(oxarium_backend::http::answers::BYTES_MAX));
+    write(ids[0], "CREATE TABLE notes (text text)").await.assert(StatusCode::OK, "");
+    let insert = "INSERT INTO notes SELECT repeat('x', 1000) FROM generate_series(1, 100) RETURNING text";
+    let r = write(ids[0], insert).await;
+    r.assert(StatusCode::OK, "");
+    let rows = r.body["rows"].as_array().unwrap().len();
+    assert!((1..100).contains(&rows), "{rows} rows");
+    assert_eq!((&r.body["truncated"], &r.body["row_count"]), (&json!(true), &json!(100)));
+    assert_eq!(r.body["command_tag"], "INSERT 0 100");
+    // One that reads has no answer, and may be sent again.
+    let read = || c.query(auth, ids[0], json!({ "sql": "SELECT text FROM notes" }));
+    read().await.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    drop(others);
+    let r = read().await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["rows"].as_array().unwrap().len(), 100);
     c.drop_test_databases().await;
 }
 

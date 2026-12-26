@@ -24,6 +24,7 @@ use http::StatusCode;
 use oxarium_backend::compute::controller;
 use oxarium_backend::config::Config;
 use oxarium_backend::fleet::scheduler;
+use oxarium_backend::http::answers::BYTES_MAX;
 use oxarium_backend::names;
 use serde_json::{Value, json};
 use tracing_subscriber::fmt::MakeWriter;
@@ -347,6 +348,77 @@ async fn schedule(app: &TestApp) {
 }
 
 // ---------------------------------------------------------------------------
+
+/// Deployments of 6 MiB, as long as they may be: those of one person share a room, wait for it and get their answer,
+/// and nobody else notices.
+#[tokio::test]
+async fn long_deployments_of_one_person_wait_for_each_other() {
+    use oxarium_backend::http::DEPLOYMENT_BODY_LIMIT as LONG;
+    use oxarium_backend::http::uploads::WAITING_MAX;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let c = Cluster::start().await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "shop").await;
+    let other = c.app.add_member(&c.owner.auth, c.owner.workspace_id, "other@example.com", "admin").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(oxarium_backend::server::serve(listener, c.app.router.clone(), std::future::pending()));
+    let source = json!({ "type": "images", "images": { "web": image("web", 1) }, "config": WEB_ONLY });
+    let mut body = json!({ "source": source }).to_string().into_bytes();
+    body.resize(LONG, b' ');
+    let send = async |auth: &Auth, bytes: usize| {
+        let Auth::Cookie(session) = auth else { panic!("no session") };
+        let head = format!(
+            "POST /v1/environments/{prod}/deployments HTTP/1.1\r\nhost: localhost:5180\r\norigin: {}\r\n\
+             cookie: sid={session}\r\ncontent-type: application/json\r\ncontent-length: {LONG}\r\n\r\n",
+            common::ORIGIN_OK
+        );
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&body[..bytes]).await.unwrap();
+        client
+    };
+    let status = async |client: &mut TcpStream| {
+        let mut start = [0; 12];
+        client.read_exact(&mut start).await.unwrap();
+        String::from_utf8(start[9..].to_vec()).unwrap()
+    };
+    // One that waits has its place in flight, one that is on its way has only its room.
+    let until = async |held: usize, waiting: usize| {
+        let now = || (c.app.state.answers.held(), c.app.state.api_in_flight.in_flight());
+        for _ in 0..3_000 {
+            if now() == (held, waiting) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{:?}, not {:?}", now(), (held, waiting));
+    };
+
+    // Forty left open: two of them are on their way, as many as may wait unread do so, and the others are refused.
+    let mut left = Vec::new();
+    for _ in 0..40 {
+        left.push(send(&c.owner.auth, 10_000).await);
+    }
+    until(2 * LONG, WAITING_MAX / 4).await;
+    assert_eq!(status(&mut send(&other.auth, LONG).await).await, "201", "somebody else deploys meanwhile");
+    until(2 * LONG, WAITING_MAX / 4).await;
+    drop(left);
+    until(0, 0).await;
+
+    // A third one is answered once there is room.
+    let two = [send(&c.owner.auth, 1).await, send(&c.owner.auth, 1).await];
+    until(2 * LONG, 0).await;
+    let mut third = send(&c.owner.auth, 1_000).await;
+    let early = tokio::time::timeout(Duration::from_millis(500), third.readable()).await;
+    assert!(early.is_err(), "it waits");
+    drop(two);
+    third.write_all(&body[1_000..]).await.unwrap();
+    assert_eq!(status(&mut third).await, "201");
+    until(0, 0).await;
+    assert_eq!(deployments(&c.app).await, 2);
+}
 
 /// Deploy pre-built images, release them rank by rank, route them, replace
 /// them make-before-break, survive a bad deployment, roll back. And no
@@ -4314,6 +4386,42 @@ async fn logs_are_stored_searched_tailed_and_pruned() {
     assert!(!s3.keys().contains(&first_key));
     assert_eq!(s3.keys().len(), 2);
     assert_eq!(texts(&app.get(&search, &developer).await), ["slept", "ERROR payment declined", "GET /cart 200"]);
+
+    // A page ends at 2 MiB of lines as they go out, however few those are, and the next one goes on after them.
+    let long = |n: i64, letter: &str| {
+        let line: &'static str = format!("{n:03}{}", letter.repeat(16_381)).leak();
+        (stamp(now + time::Duration::milliseconds(n - 20_000)), "stdout", line)
+    };
+    let (third, _) = upload(instance, (0..200).map(|n| long(n, "a")).collect()).await;
+    let (fourth, _) = upload(instance, (200..230).map(|n| long(n, "\u{1}")).collect()).await;
+    report["log_chunks"] = json!([third, fourth]);
+    c.node.call("POST", "/agent/v1/report", Some(&report)).await.assert(200, "");
+    for direction in ["forward", "backward"] {
+        let first = format!("{search}?direction={direction}&limit=1000&since={}", at(20).replace('+', "%2B"));
+        let (mut path, mut seen) = (first.clone(), Vec::new());
+        for _ in 0..10 {
+            let page = app.get(&path, &developer).await;
+            page.assert(StatusCode::OK, "");
+            assert!(page.text.len() < (2 << 20) + 1024, "{} bytes", page.text.len());
+            assert_eq!(page.body["complete"], true);
+            seen.extend(texts(&page).iter().map(|line| line[..3].parse::<i64>().unwrap()));
+            let Some(cursor) = page.body["next_cursor"].as_str() else { break };
+            path = format!("{first}&cursor={cursor}");
+        }
+        if direction == "backward" {
+            seen.reverse();
+        }
+        assert_eq!(seen, (0..230).collect::<Vec<_>>(), "{direction}: each line once");
+    }
+    // It is counted with the other large answers. Where they leave no room for it, it is asked for again.
+    let others = app.state.answers.begin(Some(Uuid::now_v7()));
+    assert!(others.grow(BYTES_MAX));
+    let refused = app.get(&search, &developer).await;
+    refused.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    assert!(refused.headers.contains_key("retry-after"));
+    drop(others);
+    app.get(&search, &developer).await.assert(StatusCode::OK, "");
+    assert_eq!(app.state.answers.held(), 0);
 
     // Nothing of the lines is audited; opening a tail would be.
     let audited = app.get(&format!("/v1/workspaces/{ws}/audit?limit=100"), owner).await;

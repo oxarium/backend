@@ -41,7 +41,7 @@ pub struct More<'a> {
 /// Every call to a provider ends after this long.
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// A provider's answer may be this large.
-const ANSWER_MAX: usize = 1 << 20;
+const ANSWER_MAX: usize = 256 * 1024;
 /// The state cookie lives this long (the user is at the provider meanwhile).
 pub const STATE_TTL_S: i64 = 600;
 /// Google's issuer, which its ID tokens also write without `https://`.
@@ -522,7 +522,8 @@ impl Configured {
     }
 
     /// Redeems `code` at the token endpoint with the PKCE verifier and the
-    /// client's authentication.
+    /// client's authentication: the ID token, and the provider's own. Nothing
+    /// else of the answer is kept while the next one is on its way.
     async fn exchange(
         &self,
         state: &AppState,
@@ -530,7 +531,7 @@ impl Configured {
         endpoint: &str,
         back: &Callback<'_>,
         now: i64,
-    ) -> Result<Value, Error> {
+    ) -> Result<(Option<String>, ProviderTokens), Error> {
         // The serializer is not `Send`: it ends before the call is awaited.
         let (body, basic) = {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
@@ -578,7 +579,8 @@ impl Configured {
         if tokens.get("error").is_some() {
             return Err(Error::Rejected("code"));
         }
-        Ok(tokens)
+        let id_token = tokens.get("id_token").and_then(Value::as_str).map(str::to_owned);
+        Ok((id_token, ProviderTokens::of(&tokens)))
     }
 
     /// Redeems the callback's code and reads the person: from the ID token
@@ -595,9 +597,9 @@ impl Configured {
                 let issuer = self.issuer(state).ok_or_else(|| Error::unavailable("no issuer"))?;
                 let entry = oidc::entry(state, &issuer).await?;
                 let endpoint = entry.discovery.token_endpoint.clone();
-                let tokens = self.exchange(state, workspace_id, &endpoint, &back, now).await?;
-                let id_token = tokens.get("id_token").and_then(Value::as_str).ok_or(Error::Rejected("no id_token"))?;
-                let claims = oidc::verified_claims(state, &issuer, entry.clone(), id_token).await?;
+                let (id_token, tokens) = self.exchange(state, workspace_id, &endpoint, &back, now).await?;
+                let id_token = id_token.ok_or(Error::Rejected("no id_token"))?;
+                let claims = oidc::verified_claims(state, &issuer, entry.clone(), &id_token).await?;
                 let expected = oidc::Expected {
                     issuer: &entry.discovery.issuer,
                     also: self.issuer_also(&issuer),
@@ -606,23 +608,19 @@ impl Configured {
                     nonce: Some(&back.pending.nonce),
                 };
                 oidc::check(&claims, &expected, now)?;
-                Ok((self.person(&claims, None, back.apple_name, now)?, ProviderTokens::of(&tokens)))
+                Ok((self.person(&claims, None, back.apple_name, now)?, tokens))
             }
             Kind::OAuth2 => {
                 let endpoint = self.endpoint(state, self.record.token_endpoint.as_deref())?;
-                let tokens = self.exchange(state, workspace_id, &endpoint, &back, now).await?;
-                let access = tokens
-                    .get("access_token")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.is_empty() && t.len() <= 4096)
-                    .ok_or(Error::Rejected("no access_token"))?;
+                let (_, tokens) = self.exchange(state, workspace_id, &endpoint, &back, now).await?;
+                let access = tokens.access.as_deref().ok_or(Error::Rejected("no access_token"))?;
                 let userinfo = self.endpoint(state, self.record.userinfo_endpoint.as_deref())?;
                 let user = oauth2::user(state, &userinfo, access).await?;
                 let github = match self.record.quirk {
                     Some(Quirk::GitHubEmails) => oauth2::github_primary(state, &userinfo, access).await?,
                     _ => None,
                 };
-                Ok((self.person(&user, github, None, now)?, ProviderTokens::of(&tokens)))
+                Ok((self.person(&user, github, None, now)?, tokens))
             }
         }
     }
@@ -640,8 +638,8 @@ impl Configured {
     /// (`signInWithIdToken`): signed with the provider's keys (fetched as
     /// for the callback, an unknown `kid` at most once a minute), `aud` our
     /// client or one of `extra`, the app's own ids, which count for this
-    /// call only. The nonce is the caller's to check. The claims and the
-    /// person.
+    /// call only. The nonce is the caller's to check. Its claims `nonce`,
+    /// `at_hash` and `exp`, and the person.
     pub async fn app_id_token(
         &self,
         state: &AppState,
@@ -664,7 +662,12 @@ impl Configured {
         };
         oidc::check(&claims, &expected, now)?;
         let person = self.person(&claims, None, None, now)?;
-        Ok((claims, person))
+        // Nothing else of them is kept while databases are asked: whoever runs the provider writes them.
+        let asked = ["nonce", "at_hash", "exp"].into_iter().filter_map(|name| {
+            let claim = claims.get(name)?;
+            Some((name, if claim.is_array() || claim.is_object() { Value::Null } else { claim.clone() }))
+        });
+        Ok((asked.collect(), person))
     }
 
     /// The person of an ID token's claims or a user answer, through the

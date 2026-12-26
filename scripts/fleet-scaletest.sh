@@ -6,7 +6,7 @@
 # fans out a replica to every node.
 #
 # The container runs from the compose image with the same hardening and limits
-# as compose.yaml (2 CPUs, 256 MiB) on 127.0.0.1:8484 (API) / 127.0.0.1:8494
+# as compose.yaml (2 CPUs, 416 MiB) on 127.0.0.1:8484 (API) / 127.0.0.1:8494
 # (agents) against a throwaway database (oxarium_owner migrates, oxarium_app serves),
 # so the dev instance is untouched. Reports server RSS and CPU, report /
 # desired / wake / fan-out latency, and fails on any error.
@@ -73,7 +73,7 @@ psql_admin -d "$DB" -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC" >/dev/null
 
 docker run -d --name "$NAME" --network "${COMPOSE_PROJECT_NAME:-oxarium}_default" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  --cpus 2 --memory 256m --pids-limit 256 \
+  --cpus 2 --memory 416m --pids-limit 256 \
   -p "127.0.0.1:${API_PORT}:8080" -p "127.0.0.1:${AGENT_PORT}:8443" \
   -e DATABASE_URL="postgres://oxarium_app:${APP_PASSWORD}@postgres:5432/${DB}" \
   -e MIGRATION_DATABASE_URL="postgres://oxarium_owner:${OWNER_PASSWORD}@postgres:5432/${DB}" \

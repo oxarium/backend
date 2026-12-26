@@ -23,6 +23,7 @@ use axum::routing::{get, post};
 use data_encoding::HEXLOWER;
 use http::header::{CACHE_CONTROL, RETRY_AFTER};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -1336,6 +1337,19 @@ struct VerifyBody {
     kind: Option<String>,
 }
 
+/// `{ token_hash, type }`, nothing else (auth.md "`POST /verify`"): an address or a code beside the token does not pick
+/// another account or flow. The client's `gotrue_meta_security` is no field of the request. Only names are read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenHashAlone {
+    #[serde(rename = "token_hash")]
+    _token_hash: IgnoredAny,
+    #[serde(default, rename = "type")]
+    _kind: IgnoredAny,
+    #[serde(default, rename = "gotrue_meta_security")]
+    _security: IgnoredAny,
+}
+
 /// `POST /auth/v1/verify` `{ email, token, type }`: the 6-digit code; or
 /// `{ token_hash, type }`: the mailed link's token, which needs no PKCE
 /// verifier and is then a confirmation outside (auth.md "`token_hash`").
@@ -1348,12 +1362,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::validation("Only email codes are supported"));
         }
         if let Some(token_hash) = b.token_hash.as_deref() {
-            // `{ token_hash, type }`, nothing else (auth.md "`POST /verify`"):
-            // an address or a code beside the token does not pick another
-            // account or flow. The client's `gotrue_meta_security` is no field
-            // of the request.
-            let fields: serde_json::Map<String, Value> = serde_json::from_slice(&raw_body).unwrap_or_default();
-            if fields.keys().any(|k| !matches!(k.as_str(), "token_hash" | "type" | "gotrue_meta_security")) {
+            if serde_json::from_slice::<TokenHashAlone>(&raw_body).is_err() {
                 return Err(Error::validation("token_hash is sent with type and nothing else"));
             }
             return by_token_hash(&state, &ctx, &client, token_hash, b.kind.as_deref().unwrap_or("")).await;
@@ -1729,8 +1738,9 @@ fn sign_out_sql_of(guard: &str, sessions: &str) -> String {
                         RETURNING s.id, s.project_id) \
          SELECT {session} FROM ended e \
          UNION ALL \
-         SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended)",
+         SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended) LIMIT {told}",
         person = crate::enduser::users::person_of("$2::uuid", "$1::uuid"),
+        told = crate::enduser::ended::TOLD_MAX,
         session = crate::enduser::ended::ended_row("e.id", "e.project_id", "NULL"),
         // Not the tokens' own kind: at production's address both ended.
         token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid", "$5::text"),

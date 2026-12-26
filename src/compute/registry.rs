@@ -50,6 +50,8 @@ const SCOPE_MAX: usize = 300;
 /// A token from an external registry is handed out again this long.
 const EXTERNAL_REUSE: Duration = Duration::from_secs(60);
 const EXTERNAL_MAX: usize = 16 * 1024;
+/// An answer with such a token may be this large.
+const TOKEN_ANSWER_MAX: usize = 64 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -465,7 +467,8 @@ async fn exchange(state: &AppState, host: &str, repository: &str, credential: &C
         query.append_pair("scope", &format!("repository:{repository}:pull"));
     }
     let basic = BASE64.encode(format!("{}:{}", credential.username, credential.password).as_bytes());
-    let request = outbound::Request::get(url.as_str()).header("authorization", format!("Basic {basic}"));
+    let mut request = outbound::Request::get(url.as_str()).header("authorization", format!("Basic {basic}"));
+    request.max_bytes = TOKEN_ANSWER_MAX;
     let answer = outbound::fetch(state, request).await.map_err(|e| e.to_string())?;
     if !answer.status.is_success() {
         return Err(format!("the token endpoint answered {}", answer.status.as_u16()));

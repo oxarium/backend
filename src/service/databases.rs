@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::crypto::{Aad, new_db_login, new_db_ref, random_array, sha256};
-use crate::db::console::{self, QueryResult};
+use crate::db::console;
 use crate::db::controller::{self, Effects};
 use crate::db::model::{
     AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, AppliedMigration, BackupList,
@@ -30,6 +30,7 @@ use crate::db::user_migrations::{self, MigrationPlan};
 use crate::db::{spec, window};
 use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, EnvironmentKind, Extension};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, check_violation, unique_violation};
+use crate::http::answers::{JsonText, Place};
 use crate::models::Approval;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::{Caller, Principal};
@@ -771,11 +772,11 @@ fn ensure_serving(row: &DatabaseRow) -> AppResult<()> {
     }
 }
 
-pub async fn schema(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<console::DatabaseSchema> {
+pub async fn schema(state: &AppState, caller: &Caller, database_id: Uuid, place: &Place) -> AppResult<JsonText> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
     ensure_serving(&row)?;
-    console::schema(state, &row.db_ref).await
+    console::schema(state, &row.db_ref, place).await
 }
 
 // ------------------------------------------------------------------ create
@@ -1929,7 +1930,8 @@ pub async fn query(
     database_id: Uuid,
     approval_id: Option<Uuid>,
     req: QueryRequest,
-) -> AppResult<Outcome<QueryResult>> {
+    place: &Place,
+) -> AppResult<Outcome<JsonText>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let (sql, read_only, max_rows, timeout_ms) = query_params(&req)?;
     let gate = authorize(&access, caller, &row, if read_only { Need::Connect } else { Need::Write })?;
@@ -1955,7 +1957,7 @@ pub async fn query(
     let production = row.is_production() || row.kind == DatabaseKind::Workspace;
     let result = console::query(
         state,
-        &console::QueryRequest { db_ref: &row.db_ref, sql: &sql, read_only, max_rows, timeout_ms },
+        &console::QueryRequest { db_ref: &row.db_ref, sql: &sql, read_only, max_rows, timeout_ms, place },
     )
     .await;
     if production || !read_only {
@@ -2017,7 +2019,7 @@ pub async fn migrations_plan(
     let files = migration_files(req)?;
     ensure_serving(&row)?;
     let applied = user_migrations::applied(state, &row.db_ref).await?;
-    user_migrations::plan(row.id, &files, &applied).map_err(user_migrations::Changed::into_error)
+    user_migrations::plan(row.id, &files, &applied).await.map_err(user_migrations::Changed::into_error)
 }
 
 /// `POST /v1/databases/{id}/migrations`: applies the pending files. On
@@ -2036,7 +2038,7 @@ pub async fn migrations_apply(
     ensure_serving(&row)?;
     let audit = AuditCtx::from_caller(caller);
     let applied = user_migrations::applied(state, &row.db_ref).await?;
-    let plan = user_migrations::plan(row.id, &files, &applied).map_err(user_migrations::Changed::into_error)?;
+    let plan = user_migrations::plan(row.id, &files, &applied).await.map_err(user_migrations::Changed::into_error)?;
     if gate == Gate::Approval || (plan.destructive && row.is_production()) {
         let mut parts: Vec<Vec<u8>> = vec![b"database.migration".to_vec()];
         for file in &files {

@@ -732,7 +732,7 @@ pub async fn import(
         let mut reader = Reader::open(&mut src, &columns, limits).await?;
         if reader.report.unread {
             // The approval was for sessions where the import could read them before.
-            if row.report.pointer("/auth/sessions/unread") == Some(&Value::Bool(false)) {
+            if super::job::parse_report(row).auth.and_then(|a| a.sessions).is_some_and(|s| !s.unread) {
                 return Err(unreadable());
             }
         } else {

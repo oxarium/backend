@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -53,8 +54,8 @@ const FIELDS: [&str; 13] = [
 
 /// The names of the fields a JSON body gives (not `null`), of [`FIELDS`].
 pub(super) fn fields_of(raw_body: &[u8]) -> Vec<&'static str> {
-    let given: serde_json::Map<String, Value> = serde_json::from_slice(raw_body).unwrap_or_default();
-    FIELDS.into_iter().filter(|f| given.get(*f).is_some_and(|v| !v.is_null())).collect()
+    let given: HashMap<String, Option<IgnoredAny>> = serde_json::from_slice(raw_body).unwrap_or_default();
+    FIELDS.into_iter().filter(|f| given.get(*f).is_some_and(Option::is_some)).collect()
 }
 
 fn key_name(key: &AdminKey) -> String {
@@ -188,7 +189,8 @@ pub struct Row<'a> {
     pub created_at: OffsetDateTime,
     pub project_id: Uuid,
     pub event_type: &'a str,
-    pub payload: &'a Value,
+    /// JSON.
+    pub payload: &'a str,
 }
 
 /// Whether an outbox row is an admin call's audit event, not a webhook's.
@@ -204,7 +206,8 @@ pub async fn record_rows(cp: &mut sqlx::PgConnection, rows: &[(Row<'_>, Uuid)]) 
             tracing::warn!(event_type = row.event_type, "an audit row of an unknown action dropped");
             continue;
         };
-        let audit = row.payload.get("audit").cloned().unwrap_or_default();
+        let payload: Value = serde_json::from_str(row.payload).unwrap_or_default();
+        let audit = payload.get("audit").unwrap_or(&Value::Null);
         let id = |name: &str| audit.get(name).and_then(Value::as_str).and_then(|s| Uuid::try_parse(s).ok());
         let (Some(key_id), Some(account)) = (id("key_id"), id("account")) else {
             tracing::warn!(event_type = row.event_type, "an audit row without key or account dropped");

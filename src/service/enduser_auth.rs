@@ -172,6 +172,7 @@ pub struct WorkspaceAuthUpdate {
     pub notify_new_device: Option<bool>,
     /// The list replaces the stored one; left out, the stored one stays
     /// (older clients do not send it).
+    #[serde(default, deserialize_with = "enduser_providers::updates")]
     pub providers: Option<Vec<ProviderUpdate>>,
 }
 

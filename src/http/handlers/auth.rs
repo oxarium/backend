@@ -106,8 +106,9 @@ fn redirect(status: StatusCode, location: &str, cookies: &[Option<HeaderValue>])
     response
 }
 
+/// The first pairs of a query: a provider sends fewer than ten.
 fn query_map(query: Option<&str>) -> HashMap<String, String> {
-    url::form_urlencoded::parse(query.unwrap_or("").as_bytes()).into_owned().collect()
+    url::form_urlencoded::parse(query.unwrap_or("").as_bytes()).into_owned().take(32).collect()
 }
 
 /// `GET /v1/auth/oauth/{provider}/start?return_to=…`: `302` to the provider.
@@ -176,4 +177,17 @@ pub async fn email_link_verify(
     let (body, session_token) =
         console_signin::email_link_verify(&state, &meta, session.cookie.as_deref(), req).await?;
     Ok(signed_in(&state, StatusCode::OK, SignedIn { body, session_token }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_query_is_not_kept_whole() {
+        let names: String = (0..10_000).map(|n| format!("&{n:x}")).collect();
+        let q = query_map(Some(&format!("code=a%20b&state=c{names}")));
+        assert_eq!((q["code"].as_str(), q["state"].as_str(), q.len()), ("a b", "c", 32));
+        assert!(query_map(None).is_empty());
+    }
 }

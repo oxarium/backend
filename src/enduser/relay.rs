@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::enduser::{connect, schema, store};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use crate::webhooks::outbox::{BATCH, OutboxTable, relay_wsdb};
+use crate::webhooks::outbox::{OutboxTable, relay_wsdb};
 use crate::wsdb::Conn;
 
 /// Between sweeps.
@@ -55,9 +55,9 @@ async fn move_events(state: &AppState, workspace_id: Uuid, conn: &mut Conn, time
     let begun = Instant::now();
     let mut moved = 0;
     loop {
-        let n = relay_wsdb(state, workspace_id, conn, OutboxTable::Auth).await?;
-        moved += n;
-        if n < BATCH as usize || begun.elapsed() >= time {
+        let batch = relay_wsdb(state, workspace_id, conn, OutboxTable::Auth).await?;
+        moved += batch.rows;
+        if !batch.more || begun.elapsed() >= time {
             return Ok(moved);
         }
     }

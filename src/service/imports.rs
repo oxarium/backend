@@ -5,8 +5,10 @@
 //! The cutover is always held for a `migration.cutover` approval.
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use sqlx::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -27,7 +29,7 @@ use crate::repo::{self, audit::Resource, environments::EnvironmentRef, imports::
 use crate::service::AuditCtx;
 use crate::service::projects::project_access;
 use crate::state::AppState;
-use crate::validation::{Page, PageRequest, VARIABLE_VALUE_MAX_BYTES, Validator, is_variable_key};
+use crate::validation::{Page, PageRequest, VARIABLE_VALUE_MAX_BYTES, Validator, id_cursor, is_variable_key};
 
 /// Days an import waits for its cutover after `ready`.
 const EXPIRES_DAYS: i64 = 7;
@@ -91,7 +93,7 @@ pub struct Import {
     pub request_cutover: bool,
     pub approval_id: Option<Uuid>,
     pub error: Option<ImportError>,
-    pub report: Value,
+    pub report: Box<RawValue>,
     pub created_by: Actor,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -103,9 +105,21 @@ pub struct Import {
     pub expires_at: Option<OffsetDateTime>,
 }
 
+/// Changes the report of an import that has the key `key` somewhere. It is text, and may be long: it is parsed for
+/// nothing else.
+fn change_report(row: &mut ImportRow, key: &str, change: impl FnOnce(&mut Value)) {
+    if !row.report.get().contains(key) {
+        return;
+    }
+    // One that cannot be read shows nothing: `change` may be there to keep something back.
+    let mut report = serde_json::from_str(row.report.get()).unwrap_or(Value::Null);
+    change(&mut report);
+    row.report.0 = to_raw_value(&report).unwrap_or_default();
+}
+
 /// `users`: the reader may read the project's users.
 fn view(mut row: ImportRow, users: bool) -> Import {
-    show_taken(&mut row.report, users);
+    change_report(&mut row, "\"taken_addresses\"", |report| show_taken(report, users));
     let expires_at = match row.state.as_str() {
         "ready" | "awaiting_approval" => row.ready_at.map(|t| t + time::Duration::days(EXPIRES_DAYS)),
         _ => None,
@@ -124,7 +138,7 @@ fn view(mut row: ImportRow, users: bool) -> Import {
         request_cutover: row.request_cutover,
         approval_id: row.approval_id,
         error,
-        report: row.report,
+        report: row.report.0,
         created_at: row.created_at,
         updated_at: row.updated_at,
         finished_at: row.finished_at,
@@ -160,11 +174,12 @@ async fn show_follows(state: &AppState, rows: &mut [ImportRow]) -> AppResult<()>
         return Ok(());
     }
     for follow in repo::imports::follows(&state.db, &done).await? {
-        let row = rows.iter_mut().find(|row| row.id == follow.import_id);
-        let sessions = row.and_then(|row| row.report.pointer_mut("/cutover/sessions")).and_then(Value::as_object_mut);
-        if let Some(sessions) = sessions {
-            sessions.insert("looks".to_owned(), json!(Looks::new(&follow, None)));
-        }
+        let Some(row) = rows.iter_mut().find(|row| row.id == follow.import_id) else { continue };
+        change_report(row, "\"cutover\"", |report| {
+            if let Some(sessions) = report.pointer_mut("/cutover/sessions").and_then(Value::as_object_mut) {
+                sessions.insert("looks".to_owned(), json!(Looks::new(&follow, None)));
+            }
+        });
     }
     Ok(())
 }
@@ -310,7 +325,7 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
     if let Some((source, _)) = &parsed.supabase {
         check_source(state, source, parsed.biome).await?;
     }
-    if repo::imports::list(&state.db, project.id, None, 1).await?.first().is_some_and(|r| !r.ended()) {
+    if repo::imports::is_open(&state.db, project.id).await? {
         return Err(in_progress());
     }
     state.limits.import_workspace.check(&project.workspace_id)?;
@@ -416,7 +431,7 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
     if let Some(Ok(fetched)) = fetched {
         report.vercel = Some(apply_vercel(&mut tx, state, &audit, id, &env_ref, prod_id, fetched).await?);
     }
-    let report = serde_json::to_value(&report).map_err(|_| AppError::internal("report"))?;
+    let report = Json(to_raw_value(&report).map_err(|_| AppError::internal("report"))?);
     repo::imports::set_report(&mut *tx, id, &report).await?;
     let row = ImportRow { report, ..row };
     started_audit(&mut tx, &audit, &row, Some(&env_ref)).await?;
@@ -679,9 +694,9 @@ fn reads_users(access: &Access, project_id: Uuid) -> bool {
 pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid, page: PageRequest) -> AppResult<Page<Import>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ImportRead, project.id)?;
-    let mut rows = repo::imports::list(&state.db, project.id, page.before, page.fetch_limit()).await?;
-    show_follows(state, &mut rows).await?;
-    let page = Page::from_rows(rows, page, |r| r.id);
+    let rows = repo::imports::list(&state.db, project.id, page.before, page.fetch_limit()).await?;
+    let mut page = rows.page(page.limit, |r| id_cursor(r.id));
+    show_follows(state, &mut page.data).await?;
     let users = reads_users(&access, project.id);
     let data = page.data.into_iter().map(|row| view(row, users)).collect();
     Ok(Page { data, next_cursor: page.next_cursor })
@@ -838,7 +853,7 @@ async fn request_cutover(
     if row.state != "ready" {
         return Err(not_ready());
     }
-    let report: Report = serde_json::from_value(row.report.clone()).unwrap_or_default();
+    let report: Report = serde_json::from_str(row.report.get()).unwrap_or_default();
     let users = report.auth.as_ref().is_some_and(|a| a.importable > 0)
         || report.biome.as_ref().is_some_and(|b| b.users.importable > 0);
     if users && !auth_enabled(&mut *conn, row.workspace_id).await? {
@@ -1034,13 +1049,12 @@ pub async fn job_failed(state: &AppState, row: &ImportRow, err: &JobError) -> Ap
 /// cutover approval is filed when the verification passed.
 pub async fn job_ready(state: &AppState, row: &ImportRow, report: &Report) -> AppResult<()> {
     let audit = AuditCtx::system();
-    let value = serde_json::to_value(report).map_err(|_| AppError::internal("report"))?;
     let mut tx = state.db.begin().await?;
     let Some(locked) = repo::imports::lock(&mut tx, row.id).await? else { return Ok(()) };
     if locked.state != "verifying" || locked.attempts != row.attempts {
         return Ok(());
     }
-    repo::imports::set_report(&mut *tx, row.id, &value).await?;
+    repo::imports::set_report(&mut *tx, row.id, report).await?;
     repo::imports::set_state(&mut *tx, row.id, "ready").await?;
     let passed = report.verification.as_ref().is_some_and(|v| v.passed);
     repo::audit::insert(
@@ -1152,8 +1166,7 @@ pub async fn cutover_done(state: &AppState, row: &ImportRow, mut report: Report)
         // Said from the beginning: a backup of this server holds the report and not the connection.
         sessions.insert("looks".to_owned(), json!(Looks::new(&follow, None)));
     }
-    let value = serde_json::to_value(&report).map_err(|_| AppError::internal("report"))?;
-    repo::imports::set_report(&mut *tx, row.id, &value).await?;
+    repo::imports::set_report(&mut *tx, row.id, &report).await?;
     repo::imports::set_error(&mut *tx, row.id, None).await?;
     let summary = serde_json::to_value(&report.cutover).unwrap_or(Value::Null);
     end(&mut tx, &audit, &locked, "completed", "migration.cutover_completed", json!({ "cutover": summary })).await?;

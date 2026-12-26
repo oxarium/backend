@@ -8,13 +8,14 @@
 //! an erased user must leave nothing personal behind.
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::enduser::attributes::{self, Writer};
 use crate::enduser::factors::{self, Ask, Change, Outcome, Owner, Verdict};
 use crate::enduser::pages::Lang;
-use crate::enduser::users::{self, Filter};
+use crate::enduser::users::{self, Export, Fields, Filter};
 use crate::enduser::{connect_api, notices, relay, tenant};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::policy::{Access, Action, workspace_access};
@@ -124,25 +125,24 @@ async fn project_of(state: &AppState, access: &Access, raw: Option<&str>) -> App
 
 /// The detail with the names of the projects used (from the control
 /// plane's database, one query).
-async fn with_project_names(state: &AppState, workspace_id: Uuid, mut detail: Value) -> AppResult<Value> {
-    let ids: Vec<Uuid> = detail["used_projects"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|p| p["id"].as_str().and_then(|s| Uuid::try_parse(s).ok())).collect())
-        .unwrap_or_default();
+async fn with_project_names(state: &AppState, workspace_id: Uuid, mut detail: Fields) -> AppResult<Fields> {
+    let Some(field) = detail.get_mut("used_projects") else { return Ok(detail) };
+    let mut used: Vec<Value> = serde_json::from_str(field.get()).map_err(AppError::internal)?;
+    let id_of = |p: &Value| p["id"].as_str().and_then(|s| Uuid::try_parse(s).ok());
+    let ids: Vec<Uuid> = used.iter().filter_map(id_of).collect();
     let names = repo::enduser::project_names(&state.db, workspace_id, &ids).await?;
-    if let Some(list) = detail["used_projects"].as_array_mut() {
-        // A project deleted since keeps no name; it is left out.
-        list.retain_mut(|p| {
-            let id = p["id"].as_str().and_then(|s| Uuid::try_parse(s).ok());
-            match names.iter().find(|(pid, _)| Some(*pid) == id) {
-                Some((_, name)) => {
-                    p["name"] = json!(name);
-                    true
-                }
-                None => false,
+    // A project deleted since keeps no name; it is left out.
+    used.retain_mut(|p| {
+        let id = id_of(p);
+        match names.iter().find(|(pid, _)| Some(*pid) == id) {
+            Some((_, name)) => {
+                p["name"] = json!(name);
+                true
             }
-        });
-    }
+            None => false,
+        }
+    });
+    *field = to_raw_value(&used).map_err(AppError::internal)?;
     Ok(detail)
 }
 
@@ -153,7 +153,7 @@ pub async fn detail(
     workspace_id: Uuid,
     user_id: Uuid,
     q: DetailQuery,
-) -> AppResult<Value> {
+) -> AppResult<Fields> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceEndUserRead)?;
     let project = project_of(state, &access, q.project_id.as_deref()).await?;
@@ -352,7 +352,7 @@ pub async fn erase(
 }
 
 /// `GET /v1/workspaces/{id}/users/{user_id}/export` (humans only).
-pub async fn export(state: &AppState, caller: &Caller, workspace_id: Uuid, user_id: Uuid) -> AppResult<Value> {
+pub async fn export(state: &AppState, caller: &Caller, workspace_id: Uuid, user_id: Uuid) -> AppResult<Export> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::EndUserErase)?;
     let mut conn = open(state, workspace_id).await?;
@@ -372,7 +372,7 @@ pub async fn write_attributes(
     user_id: Uuid,
     q: DetailQuery,
     body: Value,
-) -> AppResult<Value> {
+) -> AppResult<Fields> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::EndUserAttributesWrite)?;
     let project = project_of(state, &access, q.project_id.as_deref()).await?;

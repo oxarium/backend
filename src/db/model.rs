@@ -531,6 +531,7 @@ pub struct QueryRequest {
 
 #[derive(Default, Deserialize)]
 pub struct MigrationFilesRequest {
+    #[serde(default, deserialize_with = "crate::compute::model::migration_files")]
     pub files: Option<Vec<crate::compute::model::MigrationFileInput>>,
 }
 

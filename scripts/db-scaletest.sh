@@ -6,7 +6,7 @@
 # them.
 #
 # Like scripts/fleet-scaletest.sh: a release container from the compose image
-# with the same hardening and limits (2 CPUs, 256 MiB) on 127.0.0.1:8485 (API) /
+# with the same hardening and limits (2 CPUs, 416 MiB) on 127.0.0.1:8485 (API) /
 # 127.0.0.1:8495 (agents) against a throwaway database, a fake S3 endpoint
 # (backups are never pruned during the run), the dev instance untouched.
 # Reports server RSS and CPU, create / ready / report / snapshot / fan-out
@@ -57,7 +57,7 @@ psql_admin -d "$DB" -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC" >/dev/null
 
 docker run -d --name "$NAME" --network "${COMPOSE_PROJECT_NAME:-oxarium}_default" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  --cpus 2 --memory 256m --pids-limit 256 \
+  --cpus 2 --memory 416m --pids-limit 256 \
   -p "127.0.0.1:${API_PORT}:8080" -p "127.0.0.1:${AGENT_PORT}:8443" \
   -e DATABASE_URL="postgres://oxarium_app:${APP_PASSWORD}@postgres:5432/${DB}" \
   -e MIGRATION_DATABASE_URL="postgres://oxarium_owner:${OWNER_PASSWORD}@postgres:5432/${DB}" \

@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::db::s3::S3Client;
 use crate::error::{AppError, AppResult, FieldError};
+use crate::http::answers::{Place, no_room};
 use crate::repo;
 use crate::repo::logs::{ChunkRow, Filter, NewChunk, Owner};
 use crate::state::AppState;
@@ -32,6 +33,13 @@ const UPLOAD_VALID: Duration = Duration::from_secs(600);
 const SCAN_BYTES: u64 = 64 << 20;
 /// …for this long.
 const SCAN_FOR: Duration = Duration::from_secs(5);
+/// A page has at most this many bytes of lines, as they go out: a thousand of [`LINE_MAX`] would be 16 MiB, or six
+/// times that where JSON writes six bytes for one.
+const PAGE_BYTES: usize = 2 << 20;
+/// What goes out with a line beside its record: which service, instance and deployment it is of.
+const LINE_AROUND: usize = 256;
+/// What unpacking a chunk takes beside the chunk: the window of its frame, and a record.
+const UNPACKING: usize = 1 << 20;
 /// A stored line: 16 KiB of text plus JSON escaping.
 const RECORD_MAX: u64 = 128 << 10;
 pub const LINE_MAX: usize = 16 << 10;
@@ -301,11 +309,33 @@ pub struct Page {
 }
 
 /// Lines of one chunk that match, in file order, and where the next page
-/// continues in this chunk when it has more than `need`.
+/// continues in this chunk when it has more than there was room for.
+#[derive(Default)]
 struct Matches {
     lines: Vec<(OffsetDateTime, String, String)>,
+    /// What they take of their page.
+    bytes: usize,
     resume: Option<u32>,
     read: u64,
+    /// The server had no room for them.
+    shed: bool,
+}
+
+/// What a page may take of its next chunk.
+struct Left {
+    lines: usize,
+    bytes: usize,
+    /// It has no line yet, and takes one however long that is: every page goes on from the one before.
+    first: bool,
+    /// Where it is counted while it is read, and what it has there already, the chunk included.
+    place: Place,
+    counted: usize,
+}
+
+impl Left {
+    fn has_room_for(&self, lines: usize, bytes: usize) -> bool {
+        (lines <= self.lines && bytes <= self.bytes) || (self.first && lines == 1)
+    }
 }
 
 /// Reads one record (a line of at most [`RECORD_MAX`] bytes; longer ones are
@@ -333,12 +363,11 @@ fn next_record(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<
 
 /// `bound`: forward, the first line index to take; backward, the index
 /// before which lines are taken.
-fn read_chunk(packed: &[u8], c: &Criteria, build: bool, forward: bool, bound: Option<u32>, need: usize) -> Matches {
-    let mut out = Matches { lines: Vec::new(), resume: None, read: 0 };
+fn read_chunk(packed: &[u8], c: &Criteria, build: bool, forward: bool, bound: Option<u32>, left: &Left) -> Matches {
+    let mut out = Matches::default();
     let Ok(decoder) = ruzstd::decoding::StreamingDecoder::new(packed) else { return out };
     let mut reader = BufReader::new(decoder.take(SCAN_BYTES));
-    let mut kept: VecDeque<(u32, (OffsetDateTime, String, String))> = VecDeque::new();
-    let mut dropped = false;
+    let mut kept: VecDeque<(u32, usize, (OffsetDateTime, String, String))> = VecDeque::new();
     let mut buf = Vec::new();
     let mut index: u32 = 0;
     // A damaged chunk gives what could be read.
@@ -364,24 +393,25 @@ fn read_chunk(packed: &[u8], c: &Criteria, build: bool, forward: bool, bound: Op
         {
             continue;
         }
-        if forward {
-            if kept.len() == need {
-                out.resume = Some(at);
-                break;
-            }
-            kept.push_back((at, (ts, stream, record.line)));
-        } else {
-            kept.push_back((at, (ts, stream, record.line)));
-            if kept.len() > need {
-                kept.pop_front();
-                dropped = true;
-            }
+        // A record is JSON already: it goes out as long as it is stored.
+        let length = buf.len() + LINE_AROUND;
+        if forward && !left.has_room_for(kept.len() + 1, out.bytes + length) {
+            out.resume = Some(at);
+            break;
+        }
+        kept.push_back((at, length, (ts, stream, record.line)));
+        out.bytes += length;
+        // Backward the newest stay, and the next page goes on before them.
+        while !left.has_room_for(kept.len(), out.bytes) {
+            let Some((at, length, _)) = kept.pop_front() else { break };
+            out.bytes -= length;
+            out.resume = Some(at.saturating_add(1));
+        }
+        if !left.place.grow(left.counted + out.bytes) {
+            return Matches { shed: true, ..Matches::default() };
         }
     }
-    if !forward && dropped {
-        out.resume = kept.front().map(|(at, _)| *at);
-    }
-    out.lines = kept.into_iter().map(|(_, line)| line).collect();
+    out.lines = kept.into_iter().map(|(_, _, line)| line).collect();
     out
 }
 
@@ -391,11 +421,14 @@ fn sort_key(row: &ChunkRow, forward: bool) -> OffsetDateTime {
 
 /// Reads chunks in order until the page is full, the range ends or the
 /// budget is spent. Lines of a page are sorted by time; chunks of different
-/// instances that overlap in time are read one after the other.
-pub async fn scan(state: &AppState, scan: Scan) -> AppResult<Page> {
+/// instances that overlap in time are read one after the other. `place`: where
+/// the page is counted while it is read, with the chunk that is open
+/// (`503 overloaded` when there is no room for them).
+pub async fn scan(state: &AppState, scan: Scan, place: &Place) -> AppResult<Page> {
     let client = storage(state).ok_or_else(unavailable)?;
     let started = Instant::now();
     let mut scanned = 0u64;
+    let mut bytes = 0;
     let mut position = scan.cursor;
     let mut page = Page { complete: true, ..Page::default() };
     let criteria = Arc::new(scan.criteria);
@@ -422,6 +455,11 @@ pub async fn scan(state: &AppState, scan: Scan) -> AppResult<Page> {
                 break 'chunks;
             }
             let done = Cursor { ts: key, chunk: row.id, line: None };
+            // It grows while it arrives, and is there twice meanwhile.
+            let counted = bytes + 2 * usize::try_from(row.bytes).unwrap_or(0) + UNPACKING;
+            if !place.grow(counted) {
+                return Err(no_room());
+            }
             let packed = match crate::db::storage::get(state, &client, &row.object_key).await {
                 Ok(Some(bytes)) => bytes,
                 // Pruned under us.
@@ -431,12 +469,22 @@ pub async fn scan(state: &AppState, scan: Scan) -> AppResult<Page> {
                 }
                 Err(err) => return Err(AppError::internal(err)),
             };
-            let need = scan.limit - page.lines.len();
+            let left = Left {
+                lines: scan.limit - page.lines.len(),
+                bytes: PAGE_BYTES - bytes,
+                first: page.lines.is_empty(),
+                place: place.clone(),
+                counted,
+            };
             let (c, forward, build) = (criteria.clone(), scan.forward, row.source == "build");
-            let matches = tokio::task::spawn_blocking(move || read_chunk(&packed, &c, build, forward, bound, need))
+            let matches = tokio::task::spawn_blocking(move || read_chunk(&packed, &c, build, forward, bound, &left))
                 .await
                 .map_err(AppError::internal)?;
+            if matches.shed {
+                return Err(no_room());
+            }
             scanned += matches.read;
+            bytes += matches.bytes;
             page.lines.extend(matches.lines.into_iter().map(|(ts, stream, line)| Line {
                 ts,
                 stream,
@@ -450,7 +498,7 @@ pub async fn scan(state: &AppState, scan: Scan) -> AppResult<Page> {
                 break 'chunks;
             }
             position = Some(done);
-            if page.lines.len() >= scan.limit {
+            if page.lines.len() >= scan.limit || bytes >= PAGE_BYTES {
                 page.next = Some(done);
                 break 'chunks;
             }
@@ -691,6 +739,7 @@ pub async fn tail(state: &AppState, node_id: Uuid, body: axum::body::Body) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::answers::{Answers, BYTES_MAX};
 
     fn pack(lines: &[(&str, &str, &str)]) -> Vec<u8> {
         let mut text = Vec::new();
@@ -704,6 +753,11 @@ mod tests {
 
     fn texts(m: &Matches) -> Vec<&str> {
         m.lines.iter().map(|l| l.2.as_str()).collect()
+    }
+
+    /// Room for so many lines, on a page that has none yet.
+    fn lines(limit: usize) -> Left {
+        Left { lines: limit, bytes: PAGE_BYTES, first: true, place: Answers::default().begin(None), counted: 0 }
     }
 
     #[test]
@@ -729,52 +783,84 @@ mod tests {
         ]);
         let all = Criteria::default();
         // Forward, two per page.
-        let first = read_chunk(&packed, &all, false, true, None, 2);
+        let first = read_chunk(&packed, &all, false, true, None, &lines(2));
         assert_eq!((texts(&first), first.resume), (vec!["one", "two ERROR"], Some(2)));
-        let second = read_chunk(&packed, &all, false, true, first.resume, 2);
+        let second = read_chunk(&packed, &all, false, true, first.resume, &lines(2));
         assert_eq!((texts(&second), second.resume), (vec!["three", "four error"], Some(4)));
-        let third = read_chunk(&packed, &all, false, true, second.resume, 2);
+        let third = read_chunk(&packed, &all, false, true, second.resume, &lines(2));
         assert_eq!((texts(&third), third.resume), (vec!["five"], None));
         // Backward: the newest two, then the ones before them.
-        let last = read_chunk(&packed, &all, false, false, None, 2);
+        let last = read_chunk(&packed, &all, false, false, None, &lines(2));
         assert_eq!((texts(&last), last.resume), (vec!["four error", "five"], Some(3)));
-        let before = read_chunk(&packed, &all, false, false, last.resume, 2);
+        let before = read_chunk(&packed, &all, false, false, last.resume, &lines(2));
         assert_eq!((texts(&before), before.resume), (vec!["two ERROR", "three"], Some(1)));
-        let oldest = read_chunk(&packed, &all, false, false, before.resume, 2);
+        let oldest = read_chunk(&packed, &all, false, false, before.resume, &lines(2));
         assert_eq!((texts(&oldest), oldest.resume), (vec!["one"], None));
         // Filters: substring without case, stream, time window.
         let q = Criteria { q: Some("error".into()), ..Criteria::default() };
-        assert_eq!(texts(&read_chunk(&packed, &q, false, true, None, 10)), ["two ERROR", "four error"]);
+        assert_eq!(texts(&read_chunk(&packed, &q, false, true, None, &lines(10))), ["two ERROR", "four error"]);
         let stderr = Criteria { stream: Some("stderr".into()), ..Criteria::default() };
-        assert_eq!(texts(&read_chunk(&packed, &stderr, false, true, None, 10)), ["two ERROR"]);
+        assert_eq!(texts(&read_chunk(&packed, &stderr, false, true, None, &lines(10))), ["two ERROR"]);
         let at = |s: &str| OffsetDateTime::parse(s, &Rfc3339).unwrap_or_else(|e| panic!("{e}"));
         let window = Criteria {
             since: Some(at("2026-12-12T10:00:01Z")),
             until: Some(at("2026-12-12T10:00:02Z")),
             ..Criteria::default()
         };
-        assert_eq!(texts(&read_chunk(&packed, &window, false, true, None, 10)), ["two ERROR", "three"]);
+        assert_eq!(texts(&read_chunk(&packed, &window, false, true, None, &lines(10))), ["two ERROR", "three"]);
         // Build output is one stream.
-        let build = read_chunk(
-            &packed,
-            &Criteria { stream: Some("build".into()), ..Criteria::default() },
-            true,
-            true,
-            None,
-            10,
-        );
+        let output = Criteria { stream: Some("build".into()), ..Criteria::default() };
+        let build = read_chunk(&packed, &output, true, true, None, &lines(10));
         assert_eq!(build.lines.len(), 5);
     }
 
     #[test]
+    fn a_page_takes_no_more_than_it_has_room_for() {
+        let all = Criteria::default();
+        let names = ["a", "b", "c", "d", "e"].map(|name| name.repeat(1000));
+        let packed = pack(&names.each_ref().map(|name| ("2026-12-12T10:00:00Z", "stdout", name.as_str())));
+        // A line takes a little more than 1,300 bytes. One that is longer than a page is a page of its own.
+        for (bytes, on_a_page) in [(3000, 2), (100, 1)] {
+            for forward in [true, false] {
+                let (mut pages, mut bound) = (Vec::new(), None);
+                for _ in 0..names.len() {
+                    let page = read_chunk(&packed, &all, false, forward, bound, &Left { bytes, ..lines(10) });
+                    pages.push(page.lines.into_iter().map(|line| line.2).collect::<Vec<_>>());
+                    bound = page.resume;
+                    if bound.is_none() {
+                        break;
+                    }
+                }
+                if !forward {
+                    pages.reverse();
+                }
+                assert!(bound.is_none() && pages.iter().all(|page| (1..=on_a_page).contains(&page.len())));
+                assert!(pages.concat() == names, "each line once and in order: {bytes}, {forward}");
+            }
+        }
+        // What the page has already leaves no room: the next one begins with this chunk.
+        for (forward, from) in [(true, 0), (false, 5)] {
+            let page = read_chunk(&packed, &all, false, forward, None, &Left { bytes: 100, first: false, ..lines(10) });
+            assert_eq!((page.lines.len(), page.bytes, page.resume), (0, 0, Some(from)));
+        }
+        // And the server has none.
+        let answers = Answers::default();
+        let others = answers.begin(Some(Uuid::now_v7()));
+        assert!(others.grow(BYTES_MAX));
+        let mine = Left { place: answers.begin(None), counted: UNPACKING, ..lines(10) };
+        let page = read_chunk(&packed, &all, false, true, None, &mine);
+        assert!(page.shed && page.lines.is_empty());
+    }
+
+    #[test]
     fn damaged_and_oversized_input_is_survived() {
-        assert!(read_chunk(b"not zstd", &Criteria::default(), false, true, None, 10).lines.is_empty());
+        assert!(read_chunk(b"not zstd", &Criteria::default(), false, true, None, &lines(10)).lines.is_empty());
         let long = "x".repeat(RECORD_MAX as usize * 2);
         let mut text =
             format!("{{\"ts\":\"2026-12-12T10:00:00Z\",\"stream\":\"stdout\",\"line\":\"{long}\"}}\n").into_bytes();
         text.extend_from_slice(b"garbage\n{\"ts\":\"2026-12-12T10:00:01Z\",\"stream\":\"stdout\",\"line\":\"ok\"}\n");
         let packed = ruzstd::encoding::compress_to_vec(text.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
-        let read = read_chunk(&packed, &Criteria::default(), false, true, None, 10);
+        let read = read_chunk(&packed, &Criteria::default(), false, true, None, &lines(10));
         assert_eq!(texts(&read), ["ok"]);
         assert_eq!(clip(&"é".repeat(LINE_MAX)).len(), LINE_MAX);
     }

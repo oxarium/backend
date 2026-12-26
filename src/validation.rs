@@ -204,6 +204,11 @@ impl TimePageRequest {
     }
 }
 
+/// The cursor of a UUIDv7 id: its 16 bytes.
+pub fn id_cursor(id: Uuid) -> String {
+    BASE64URL_NOPAD.encode(id.as_bytes())
+}
+
 /// The cursor of a (time, id): microseconds since the epoch (big-endian
 /// `i64`, Postgres' precision) and the id's 16 bytes.
 pub fn time_cursor(at: OffsetDateTime, id: Uuid) -> String {
@@ -257,7 +262,7 @@ impl<T> Page<T> {
         let limit = usize::try_from(page.limit).unwrap_or(50);
         let next_cursor = if rows.len() > limit {
             rows.truncate(limit);
-            rows.last().map(|last| BASE64URL_NOPAD.encode(id_of(last).as_bytes()))
+            rows.last().map(|last| id_cursor(id_of(last)))
         } else {
             None
         };
@@ -289,9 +294,71 @@ impl<T> Page<T> {
     }
 }
 
+/// Bytes that the rows of one page have together at the most, where a single one may be long.
+const PAGE_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+/// The rows of such a page as they are read. It ends before the row that would be too much, however many it was asked
+/// for, and has one at least.
+#[derive(Debug)]
+pub struct LongRows<T> {
+    rows: Vec<T>,
+    bytes: usize,
+    ended: bool,
+}
+
+impl<T> Default for LongRows<T> {
+    fn default() -> Self {
+        Self { rows: Vec::new(), bytes: 0, ended: false }
+    }
+}
+
+impl<T> LongRows<T> {
+    /// Takes a row of so many bytes, or drops it: the page has ended. Says whether it goes on.
+    pub fn push(&mut self, row: T, bytes: usize) -> bool {
+        self.bytes += bytes;
+        self.ended |= self.bytes > PAGE_BYTES_MAX && !self.rows.is_empty();
+        if !self.ended {
+            self.rows.push(row);
+        }
+        !self.ended
+    }
+
+    /// The page, of `limit` rows at the most (one more was read, as for every page).
+    pub fn page(self, limit: i64, cursor_of: impl Fn(&T) -> String) -> Page<T> {
+        let Self { mut rows, ended, .. } = self;
+        let limit = usize::try_from(limit).unwrap_or(50);
+        let more = ended || rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = if more { rows.last().map(cursor_of) } else { None };
+        Page { data: rows, next_cursor }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_of_long_rows_ends_before_the_one_that_is_too_much() {
+        let page = |lengths: &[usize], limit: i64| {
+            let mut rows = LongRows::default();
+            for (n, bytes) in lengths.iter().enumerate() {
+                rows.push(n, *bytes);
+            }
+            let page = rows.page(limit, |n| n.to_string());
+            (page.data.len(), page.next_cursor)
+        };
+        let half = PAGE_BYTES_MAX / 2;
+        assert_eq!(page(&[], 2), (0, None));
+        assert_eq!(page(&[1, 1], 2), (2, None));
+        assert_eq!(page(&[1, 1, 1], 2), (2, Some("1".to_owned())));
+        assert_eq!(page(&[half, half], 5), (2, None));
+        // None after the end, however short; and one at least.
+        assert_eq!(page(&[half, half, half, 0], 5), (2, Some("1".to_owned())));
+        assert_eq!(page(&[1, PAGE_BYTES_MAX, 1], 5), (1, Some("0".to_owned())));
+        assert_eq!(page(&[PAGE_BYTES_MAX * 2, 1], 5), (1, Some("0".to_owned())));
+        assert_eq!(page(&[PAGE_BYTES_MAX * 2], 5), (1, None));
+    }
 
     #[test]
     fn time_cursors_round_trip_to_the_microsecond() {

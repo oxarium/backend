@@ -76,6 +76,27 @@ impl Sketch {
         }
     }
 
+    /// [`Sketch::add`]; one that may not `grow` takes the register only if there is place for it.
+    pub fn add_within(&mut self, idx: u16, rho: u8, grow: bool) {
+        if !grow && self.full() {
+            self.normalize();
+            if self.full() {
+                return;
+            }
+        }
+        self.add(idx, rho);
+    }
+
+    fn full(&self) -> bool {
+        self.dense.is_none() && self.sparse.len() == self.sparse.capacity()
+    }
+
+    /// The bytes it holds outside itself.
+    #[must_use]
+    pub fn heap(&self) -> usize {
+        self.sparse.capacity() * size_of::<(u16, u8)>() + self.dense.as_ref().map_or(0, |d| d.len())
+    }
+
     /// One pair per register; dense past [`SPARSE_MAX`].
     fn normalize(&mut self) {
         if self.dense.is_some() {
@@ -309,6 +330,11 @@ impl Period {
         put(self.by_value.entry((dim.to_owned(), value.map(str::to_owned))).or_default());
     }
 
+    /// Puts in the numbers of a dimension's value that are summed already.
+    pub fn put(&mut self, dim: String, value: Option<String>, events: Events) {
+        self.by_value.insert((dim, value), events);
+    }
+
     /// Adds sessions of a dimension value; `bucket`: their series bucket (dimension `''`).
     pub fn add_sessions(&mut self, dim: &str, value: Option<&str>, bucket: Option<String>, s: Sessions) {
         let put = |at: &mut Sessions| {
@@ -395,19 +421,12 @@ pub fn top(p: &mut Period, dim: &str, metrics: &[&str]) -> Value {
         p.by_value.keys().chain(p.sessions_by_value.keys()).filter(|(d, _)| d == dim).map(|(_, v)| v.clone()).collect();
     values.sort();
     values.dedup();
-    let mut rows: Vec<(Option<f64>, Option<String>, Value)> = values
+    let mut rows: Vec<(Option<f64>, Option<String>)> = values
         .into_iter()
         .map(|v| {
-            let key = (dim.to_owned(), v.clone());
-            let s = p.sessions_by_value.get(&key).copied();
-            let mut ev = p.by_value.get_mut(&key);
-            let mut row = Map::new();
-            row.insert(dim.to_owned(), v.clone().map_or(Value::Null, Value::String));
-            for m in metrics {
-                row.insert((*m).to_owned(), metric(m, ev.as_deref_mut(), s.as_ref()));
-            }
-            let first = row.get(metrics[0]).and_then(Value::as_f64);
-            (first, v, Value::Object(row))
+            let key = (dim.to_owned(), v);
+            let first = metric(metrics[0], p.by_value.get_mut(&key), p.sessions_by_value.get(&key)).as_f64();
+            (first, key.1)
         })
         .collect();
     // First metric descending (nulls last), then the value ascending (nulls last).
@@ -425,7 +444,17 @@ pub fn top(p: &mut Period, dim: &str, metrics: &[&str]) -> Value {
             (None, None) => std::cmp::Ordering::Equal,
         })
     });
-    Value::Array(rows.into_iter().take(10).map(|(_, _, row)| row).collect())
+    // The ten first, then their rows: there may be very many values.
+    let row = |(_, v): (Option<f64>, Option<String>)| {
+        let mut row = Map::new();
+        row.insert(dim.to_owned(), v.clone().map_or(Value::Null, Value::String));
+        let key = (dim.to_owned(), v);
+        for m in metrics {
+            row.insert((*m).to_owned(), metric(m, p.by_value.get_mut(&key), p.sessions_by_value.get(&key)));
+        }
+        Value::Object(row)
+    };
+    Value::Array(rows.into_iter().take(10).map(row).collect())
 }
 
 /// The totals `overview` answers.
@@ -503,6 +532,52 @@ mod tests {
         }
         let n = wide.estimate();
         assert!(wide.dense.is_some() && (45_000.0..55_000.0).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn the_ten_best_are_listed_and_equal_ones_by_their_value() {
+        let mut p = Period::default();
+        let seen_by = |visitors: u16| {
+            let mut sketch = Sketch::default();
+            (0..visitors).for_each(|v| sketch.add(v, 1));
+            sketch
+        };
+        // Three pages of each number of visitors.
+        for i in 0..30 {
+            p.add("path", Some(&format!("/{i:02}")), None, &seen_by(i / 3), [i64::from(i), 0], None);
+        }
+        p.add("path", None, None, &seen_by(9), [7, 0], None);
+        p.add("goal", Some("/99"), None, &seen_by(20), [0, 1], None);
+        p.add_sessions("path", Some("/only"), None, Sessions { sessions: 50, ..Sessions::default() });
+        let listed = top(&mut p, "path", &["visitors", "pageviews", "sessions"]);
+        let pages: Vec<Value> = listed.as_array().unwrap().iter().map(|row| row["path"].clone()).collect();
+        assert_eq!(json!(pages), json!(["/27", "/28", "/29", null, "/24", "/25", "/26", "/21", "/22", "/23"]));
+        assert_eq!(listed[0], json!({ "path": "/27", "visitors": 9, "pageviews": 27, "sessions": null }));
+        assert_eq!(listed[3], json!({ "path": null, "visitors": 9, "pageviews": 7, "sessions": null }));
+        let by_sessions = top(&mut p, "path", &["sessions", "visitors"]);
+        assert_eq!(by_sessions[0], json!({ "path": "/only", "sessions": 50, "visitors": null }));
+        assert_eq!(by_sessions[1]["path"], json!("/00"), "without the number: by the value");
+        assert_eq!(top(&mut p, "country", &["visitors"]), json!([]));
+    }
+
+    #[test]
+    fn a_sketch_that_may_not_grow_keeps_what_it_has() {
+        let mut s = Sketch::default();
+        s.add_within(1, 1, false);
+        assert_eq!((s.heap(), s.estimate().round()), (0, 0.0), "nothing was there, nothing comes");
+        for i in 0..8 {
+            s.add_within(i, 1, true);
+        }
+        let heap = s.heap();
+        for _ in 0..100 {
+            // Repeats make place for themselves, new registers do not.
+            s.add_within(3, 1, false);
+            s.add_within(1_000, 1, false);
+        }
+        assert_eq!(s.heap(), heap);
+        let mut known = Sketch::default();
+        (0..8).for_each(|i| known.add(i, 1));
+        assert!(s.estimate() >= known.estimate() && s.estimate() < 11.0, "{}", s.estimate());
     }
 
     fn splitmix(mut x: u64) -> u64 {

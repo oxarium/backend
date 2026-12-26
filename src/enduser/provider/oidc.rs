@@ -16,6 +16,7 @@ use serde_json::Value;
 use subtle::ConstantTimeEq;
 
 use super::{Error, fetch_json};
+use crate::enduser::keys::Header;
 use crate::state::AppState;
 
 /// Discovery and keys are fetched again after this long.
@@ -29,6 +30,10 @@ const ID_TOKEN_MAX: usize = 16 * 1024;
 const KEYS_MAX: usize = 32;
 /// Issuers kept in the cache; the oldest goes first.
 const ISSUERS_MAX: usize = 256;
+/// The longest address in a discovery document.
+const URL_MAX: usize = 2048;
+/// The longest key, with its name: an RSA key of 8192 bits has 1366 characters.
+const KEY_MAX: usize = 4096;
 /// Microsoft's multi-tenant issuer names the tenant of each token.
 const TENANT_TEMPLATE: &str = "{tenantid}";
 
@@ -38,6 +43,12 @@ pub struct Discovery {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+}
+
+impl Discovery {
+    fn addresses(&self) -> [&str; 4] {
+        [&self.issuer, &self.authorization_endpoint, &self.token_endpoint, &self.jwks_uri]
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -70,6 +81,9 @@ fn base64url(s: &str) -> Option<Vec<u8>> {
 impl Key {
     fn of(jwk: &Jwk) -> Option<Self> {
         if jwk.kid.is_empty() || jwk.usage.as_deref().is_some_and(|u| u != "sig") {
+            return None;
+        }
+        if jwk.kid.len() + jwk.n.len() + jwk.e.len() > KEY_MAX {
             return None;
         }
         match (jwk.kty.as_str(), jwk.crv.as_str()) {
@@ -142,9 +156,12 @@ async fn load(state: &AppState, issuer: &str) -> Result<Arc<Entry>, Error> {
     if !same_issuer(issuer, &discovery.issuer) {
         return Err(Error::unavailable("the discovery document names another issuer"));
     }
-    let jwks = fetch_json(state, &discovery.jwks_uri).await?;
-    let list: Vec<Jwk> =
-        serde_json::from_value(jwks.get("keys").cloned().unwrap_or(Value::Null)).map_err(Error::unavailable)?;
+    if discovery.addresses().iter().any(|url| url.len() > URL_MAX) {
+        return Err(Error::unavailable("an address in the discovery document is too long"));
+    }
+    let mut jwks = fetch_json(state, &discovery.jwks_uri).await?;
+    let list = jwks.get_mut("keys").map(Value::take).unwrap_or(Value::Null);
+    let list: Vec<Jwk> = serde_json::from_value(list).map_err(Error::unavailable)?;
     let keys = list.iter().filter_map(|jwk| Some((jwk.kid.clone(), Key::of(jwk)?))).take(KEYS_MAX).collect();
     let entry = Arc::new(Entry { discovery, keys, fetched: Instant::now() });
     if let Ok(mut map) = cache().lock() {
@@ -178,12 +195,11 @@ pub async fn verified_claims(state: &AppState, issuer: &str, entry: Arc<Entry>, 
         return Err(Error::Rejected("id_token shape"));
     };
     let decode = |s: &str| BASE64URL_NOPAD.decode(s.as_bytes()).map_err(|_| Error::Rejected("id_token encoding"));
-    let header: Value = serde_json::from_slice(&decode(header)?).map_err(|_| Error::Rejected("id_token header"))?;
-    let alg = header.get("alg").and_then(Value::as_str).unwrap_or("");
+    let header: Header = serde_json::from_slice(&decode(header)?).map_err(|_| Error::Rejected("id_token header"))?;
+    let (alg, kid) = (header.alg.as_str(), header.kid.as_str());
     if !matches!(alg, "RS256" | "ES256" | "EdDSA") {
         return Err(Error::Rejected("id_token alg"));
     }
-    let kid = header.get("kid").and_then(Value::as_str).unwrap_or("");
     let signed = &token[..token.len() - signature.len() - 1];
     let signature = decode(signature)?;
     let verified = match entry.keys.get(kid) {
@@ -396,5 +412,19 @@ mod tests {
         assert!(!key.verifies("ES256", b"signed", ed.sign(b"signed").as_ref()));
         let encryption = Jwk { usage: Some("enc".into()), ..jwk };
         assert!(Key::of(&encryption).is_none(), "an encryption key never verifies");
+    }
+
+    #[test]
+    fn a_key_of_an_unusual_length_is_not_kept() {
+        let rsa = |kid: usize, n: usize| Jwk {
+            kid: "k".repeat(kid),
+            kty: "RSA".to_owned(),
+            n: "A".repeat(n),
+            e: "AQAB".to_owned(),
+            ..Jwk::default()
+        };
+        assert!(Key::of(&rsa(64, 1_366)).is_some(), "8192 bits");
+        assert!(Key::of(&rsa(64, 8_192)).is_none());
+        assert!(Key::of(&rsa(8_192, 1_366)).is_none());
     }
 }

@@ -146,9 +146,8 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
                 .is_some_and(|e| e.kind == crate::domain::EnvironmentKind::Preview);
             let contract = kind == CONTRACT;
             let after_switch: Vec<String> = job
-                .migration_plan
+                .after_switch
                 .as_ref()
-                .and_then(|p| p.get("after_switch"))
                 .and_then(Value::as_array)
                 .map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default();
@@ -243,6 +242,7 @@ async fn plan(
         json!({ "message": "migration_failed", "detail": "the database could not be reached to plan the migrations" })
     })?;
     engine::plan(database_id, migrations, &applied)
+        .await
         .map_err(|changed| json!({ "message": "migration_changed", "detail": changed.detail() }))
 }
 

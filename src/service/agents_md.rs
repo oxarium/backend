@@ -5,7 +5,7 @@
 
 use std::fmt::Write;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -35,6 +35,14 @@ fn json<T: Serialize>(v: &T) -> Value {
 
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// What is said of an attribute.
+#[derive(Deserialize)]
+struct Attribute {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 /// One line of inline code: backticks inside would end it.
@@ -79,8 +87,8 @@ pub async fn render(
     let database: Option<Value> = optional(databases::list_for_project(state, caller, project_id).await)?
         .and_then(|dbs| dbs.iter().map(json).find(|d| s(d, "environment_id") == Some(env_id.to_string().as_str())));
     let auth: Option<Value> = optional(enduser_auth::get_project(state, caller, project_id).await)?.map(|a| json(&a));
-    let attrs: Vec<Value> = optional(attributes::list_project(state, caller, project_id).await)?
-        .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
+    let attrs: Vec<Attribute> = optional(attributes::list_project(state, caller, project_id).await)?
+        .map(|list| list.data.iter().filter_map(|a| serde_json::from_str(a.get()).ok()).collect())
         .unwrap_or_default();
     let products: Vec<Value> =
         optional(products::list(state, caller, project_id, products::ListQuery::default()).await)?
@@ -196,10 +204,7 @@ pub async fn render(
             let _ = writeln!(md, "- client id: {} (OIDC with PKCE; `@oxarium/sdk` handles it)", code(client));
         }
         if !attrs.is_empty() {
-            let list: Vec<String> = attrs
-                .iter()
-                .map(|a| format!("{} ({})", code(s(a, "name").unwrap_or("")), s(a, "type").unwrap_or("?")))
-                .collect();
+            let list: Vec<String> = attrs.iter().map(|a| format!("{} ({})", code(&a.name), a.kind)).collect();
             let _ = writeln!(md, "- attributes: {}", list.join(", "));
         }
         let _ = writeln!(md, "- the app reads users through `auth.users_view` in the Workspace DB\n");

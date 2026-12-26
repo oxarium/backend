@@ -12,11 +12,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use http::request::Parts;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -32,7 +33,7 @@ use crate::http::extract::ApiJson;
 use crate::repo;
 use crate::repo::enduser::{OfEnvironment, SecretKeyOwner};
 use crate::state::AppState;
-use crate::validation::{Page, TimePageRequest, Validator};
+use crate::validation::{Page, TimePageRequest, Validator, time_cursor};
 
 /// Largest JSON body of these calls (50 attributes of up to 8 KiB JSON
 /// would not fit; the definitions keep real writes far below).
@@ -164,7 +165,7 @@ async fn token_user(state: &AppState, ctx: &Ctx) -> AppResult<(crate::enduser::t
 
 /// `GET /v1/me`: the user object; `401` once the token's session ended,
 /// the user was banned or withdrew consent (auth.md "Revocation").
-async fn me(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json<Value>> {
+async fn me(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json<Box<RawValue>>> {
     let (token, project_id) = token_user(&state, &ctx).await?;
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     users::me(&mut conn, token.user_id, token.session_id, project_id)
@@ -173,14 +174,16 @@ async fn me(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json<Value>> {
         .ok_or_else(AppError::unauthenticated)
 }
 
-/// `PATCH /v1/me/attributes` `{ attributes: { name: value | null } }`.
-async fn patch_me(State(state): State<AppState>, ctx: Ctx, ApiJson(body): ApiJson<Value>) -> AppResult<Json<Value>> {
+/// `PATCH /v1/me/attributes` `{ attributes: { name: value | null } }`. Who asks comes first: nothing is made of what
+/// anybody else sends.
+async fn patch_me(State(state): State<AppState>, ctx: Ctx, req: Request) -> AppResult<Json<Box<RawValue>>> {
     let (token, project_id) = token_user(&state, &ctx).await?;
     token.writes_to_production()?;
+    let ApiJson(body) = ApiJson::<Value>::from_request(req, &state).await?;
     let requested = attributes::requested(&body, true)?;
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     // The session must still be live, as for `GET /v1/me`.
-    if users::me(&mut conn, token.user_id, token.session_id, project_id).await?.is_none() {
+    if !users::is_there(&mut conn, token.user_id, token.session_id, project_id).await? {
         return Err(AppError::unauthenticated());
     }
     let writable = users::writable(&mut conn, token.user_id, requested, Some(project_id), true).await?;
@@ -201,7 +204,7 @@ async fn get_user(
     ctx: Ctx,
     ServerKey(key): ServerKey,
     Path(raw): Path<String>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Json<Box<RawValue>>> {
     let id = user_id(&raw)?;
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     users::of_project(&mut conn, id, key.project_id).await?.map(Json).ok_or_else(AppError::not_found)
@@ -222,7 +225,7 @@ async fn list_users(
     ctx: Ctx,
     ServerKey(key): ServerKey,
     Query(q): Query<ListQuery>,
-) -> AppResult<Json<Page<Value>>> {
+) -> AppResult<Json<Page<Box<RawValue>>>> {
     let mut v = Validator::new();
     let page = TimePageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
     let email = match q.email.as_deref() {
@@ -240,9 +243,9 @@ async fn list_users(
     let filter =
         Filter { email, attribute, before_joined: page.before, limit: page.fetch_limit(), ..Filter::default() };
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-    let rows = users::list_of_project(&mut conn, key.project_id, &filter).await?;
-    // A project's account shows when it joined as `created_at`.
-    Ok(Json(Page::from_rows_by_time(rows, page, |row| Page::<Value>::json_key(row, "created_at"))))
+    let listed = users::list_of_project(&mut conn, key.project_id, &filter).await?;
+    let page = listed.page(page.limit, |account| time_cursor(account.joined_at, account.id));
+    Ok(Json(Page { data: page.data.into_iter().map(|account| account.user).collect(), next_cursor: page.next_cursor }))
 }
 
 /// `attribute` and `value` come together (auth.md "Filtering").
@@ -284,7 +287,7 @@ async fn patch_user(
     ServerKey(key): ServerKey,
     Path(raw): Path<String>,
     ApiJson(body): ApiJson<Value>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Json<Box<RawValue>>> {
     key.writes_to_production()?;
     let id = user_id(&raw)?;
     let requested = attributes::requested(&body, true)?;

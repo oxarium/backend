@@ -281,7 +281,7 @@ pub async fn link_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(ra
         let project = client.row.project_id;
         let mut conn = crate::enduser::connect(&state, ctx.tenant.workspace_id).await?;
         let session = (token.session_id, token.aal2);
-        match store::password_change_look(&mut conn, project, token.user_id, session, false).await? {
+        match store::password_change_look(&mut conn, project, token.user_id, session, None).await? {
             Some(found) if found.banned => return Err(Error::banned_bearer()),
             Some(found) if !found.may_change => return Err(Error::linking_needs_step()),
             Some(_) => {}
@@ -298,8 +298,9 @@ pub async fn link_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(ra
     }
 }
 
+/// The first pairs of a query: an app sends about ten.
 fn pairs_of(raw: Option<&str>) -> Vec<(String, String)> {
-    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()).into_owned().collect()
+    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()).into_owned().take(100).collect()
 }
 
 /// `302` to `location`, not kept by any cache.

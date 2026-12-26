@@ -9,13 +9,14 @@
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::billing::model::PaymentStatus;
 use crate::billing::payments::{self, Cause, PaymentRow};
 use crate::billing::{access, connect, ledger};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::jobs::at_workspace;
 use crate::params;
 use crate::repo;
@@ -82,7 +83,9 @@ struct OutboxRow {
     event_type: String,
     project_id: Option<Uuid>,
     environment_id: Option<Uuid>,
-    payload: serde_json::Value,
+    /// As text until its turn comes: as values, the payloads of a batch
+    /// could take many times what they are long.
+    payload: Box<RawValue>,
     /// The person's accounts: project id → the id that project knows them by.
     #[serde(default)]
     accounts: std::collections::HashMap<Uuid, Uuid>,
@@ -90,12 +93,11 @@ struct OutboxRow {
 
 /// The event as one project receives it (billing.md "A project names its own
 /// accounts, and sees no others"): every `user_id` in it is that project's
-/// account's id, null when the person has no account there. A ledger entry
+/// account's id (`account`), null when the person has none there. A ledger entry
 /// keeps its amounts only: no reason, reference, payment, project, actor,
 /// or which project made it.
-fn as_project_sees(row: &OutboxRow, project_id: Uuid) -> serde_json::Value {
-    let account = row.accounts.get(&project_id).copied();
-    let mut payload = row.payload.clone();
+fn as_project_sees(payload: &Value, account: Option<Uuid>, project_id: Uuid) -> Value {
+    let mut payload = payload.clone();
     if let Some(object) = payload.as_object_mut() {
         object.remove("origin_project_id");
         for (name, value) in object.iter_mut() {
@@ -104,12 +106,12 @@ fn as_project_sees(row: &OutboxRow, project_id: Uuid) -> serde_json::Value {
                 inner.insert("user_id".to_owned(), json!(account));
             }
             if name == "entry" {
-                let made_here = inner.get("project_id").and_then(serde_json::Value::as_str)
-                    == Some(project_id.to_string().as_str());
+                let made_here =
+                    inner.get("project_id").and_then(Value::as_str) == Some(project_id.to_string().as_str());
                 inner.retain(|key, _| ENTRY_FIELDS.contains(&key.as_str()));
                 if !made_here {
                     for key in ["reason", "reference", "payment_id", "project_id", "actor"] {
-                        inner.insert(key.to_owned(), serde_json::Value::Null);
+                        inner.insert(key.to_owned(), Value::Null);
                     }
                 }
             }
@@ -182,12 +184,9 @@ pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usi
             tracing::warn!(outbox_id = %row.id, "billing outbox row with an invalid type dropped");
             continue;
         }
-        let subject = row.payload.pointer("/payment/reference").and_then(serde_json::Value::as_str);
-        let origin = row
-            .payload
-            .get("origin_project_id")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|id| Uuid::try_parse(id).ok());
+        let payload: Value = serde_json::from_str(row.payload.get()).map_err(AppError::internal)?;
+        let subject = payload.pointer("/payment/reference").and_then(Value::as_str);
+        let origin = payload.get("origin_project_id").and_then(Value::as_str).and_then(|id| Uuid::try_parse(id).ok());
         let targets: Vec<(Uuid, Uuid)> = match (row.environment_id, row.project_id) {
             (Some(environment_id), Some(project_id)) => vec![(environment_id, project_id)],
             (Some(environment_id), None) => {
@@ -204,7 +203,7 @@ pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usi
                 .collect(),
         };
         for (environment_id, project_id) in targets {
-            let data = as_project_sees(row, project_id);
+            let data = as_project_sees(&payload, row.accounts.get(&project_id).copied(), project_id);
             let event = crate::webhooks::NewEvent {
                 id: Some(crate::webhooks::outbox::event_id_for(row.id, environment_id)),
                 event_type: &row.event_type,
@@ -272,7 +271,7 @@ const MAIL_BATCH: i64 = 50;
 /// refuse is released for the next pass. Returns how many were handed on.
 pub async fn send_mail(state: &AppState, workspace_id: Uuid) -> AppResult<usize> {
     let mut conn = connect(state, workspace_id).await?;
-    let dropped: Vec<serde_json::Value> = conn
+    let dropped: Vec<Value> = conn
         .query(
             "WITH gone AS (DELETE FROM billing.mail_queue \
                             WHERE (sent_at IS NULL AND created_at < now() - interval '3 days') \
@@ -282,7 +281,7 @@ pub async fn send_mail(state: &AppState, workspace_id: Uuid) -> AppResult<usize>
             Vec::new(),
         )
         .await?;
-    if let Some(n) = dropped.first().and_then(serde_json::Value::as_i64).filter(|n| *n > 0) {
+    if let Some(n) = dropped.first().and_then(Value::as_i64).filter(|n| *n > 0) {
         tracing::warn!(workspace = %workspace_id, count = n, "billing emails not sent within 3 days were dropped");
     }
     let settings = repo::enduser::settings(&state.db, workspace_id).await?;
@@ -386,7 +385,8 @@ pub async fn reconcile_workspace(state: &AppState, workspace_id: Uuid) -> AppRes
     let unstored: Vec<checkout::Unstored> = conn
         .query(
             &format!(
-                "SELECT to_jsonb(p) || jsonb_build_object('abandoned', p.updated_at < now() - interval '15 minutes') \
+                "SELECT jsonb_build_object('payment', to_jsonb(p), \
+                                           'abandoned', p.updated_at < now() - interval '15 minutes') \
                    FROM billing.payments p \
                   WHERE {UNSTORED} AND p.updated_at < now() - interval '2 minutes' \
                   ORDER BY p.updated_at LIMIT $1::bigint"

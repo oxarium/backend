@@ -1146,9 +1146,23 @@ async fn codes_of_accounts(
     }
 }
 
+/// What an export counts while it is made: the database's text, its rows and the answer are there side by side.
+const EXPORT_ROOM: usize = 4 * 1024 * 1024;
+
+/// What a person downloads: their export, and what is not in it.
+#[derive(serde::Serialize)]
+struct Download {
+    #[serde(flatten)]
+    export: users::Export,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<Value>,
+}
+
 /// `POST /account/export` (recent sign-in): the admin export's JSON, as a
 /// download. `left_out` names the projects whose account has a second step
-/// of its own and whose code was not given: nothing of these is in it.
+/// of its own and whose code was not given: nothing of these is in it. It
+/// has a place beside the listener's long bodies until its last byte is
+/// taken; `503` while there is no room for one more.
 pub async fn export(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let (form, _, mut me) = match post(&state, &ctx, &body).await {
         Ok(p) => p,
@@ -1157,18 +1171,21 @@ pub async fn export(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
     if let Some(answer) = needs_recent(&state, &ctx, &mut me).await {
         return answer;
     }
+    // Before the codes, which are used up.
+    let Some(place) = state.enduser.bodies.for_answer(ctx.ip, EXPORT_ROOM) else {
+        return failure_page(&ctx, me.lang, AppError::overloaded());
+    };
     let left_out = match codes_of_accounts(&state, &ctx, &mut me, &form, false).await {
         Ok(left_out) => left_out,
         Err(answer) => return answer,
     };
     let without: Vec<Uuid> = left_out.iter().map(|account| account.project_id).collect();
     match users::export(&mut me.conn, me.session.user.id, &without).await {
-        Ok(Some(mut doc)) => {
-            if !left_out.is_empty() {
-                let named = |account: &Guarded| json!({ "project_id": account.project_id, "name": account.name });
-                doc["left_out"] = left_out.iter().map(named).collect();
-            }
-            let mut response = (StatusCode::OK, serde_json::to_vec_pretty(&doc).unwrap_or_default()).into_response();
+        Ok(Some(export)) => {
+            let named = |account: &Guarded| json!({ "project_id": account.project_id, "name": account.name });
+            let doc = Download { export, left_out: left_out.iter().map(named).collect() };
+            let text = serde_json::to_vec_pretty(&doc).unwrap_or_default();
+            let mut response = (StatusCode::OK, place.until_taken(text)).into_response();
             let headers = response.headers_mut();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"account.json\""));

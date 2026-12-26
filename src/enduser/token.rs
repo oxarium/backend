@@ -378,15 +378,16 @@ pub fn user_metadata_fits(metadata: &Value) -> bool {
     metadata.to_string().len() <= USER_METADATA_MAX_BYTES
 }
 
-/// Whether an account's `user_metadata` may go from `old` to `new`. An import
-/// brings more along than [`USER_METADATA_MAX_BYTES`]: that may shrink, and
-/// stands in the way of no change of anything else.
-pub fn user_metadata_may_become(old: &Value, new: &Value) -> bool {
-    user_metadata_fits(new) || new.to_string().len() <= old.to_string().len()
+/// Whether an account's `user_metadata` may become `new` bytes long. An
+/// import brings more along than [`USER_METADATA_MAX_BYTES`]: that may shrink,
+/// and stands in the way of no change of anything else. `stored`: how long
+/// they are now, written as the new ones are.
+pub fn user_metadata_may_become(new: usize, stored: impl FnOnce() -> usize) -> bool {
+    new <= USER_METADATA_MAX_BYTES || new <= stored()
 }
 
 /// `app_metadata` past this is refused (docs/auth-parity.md section 4).
-const APP_METADATA_MAX_BYTES: usize = 1024;
+pub const APP_METADATA_MAX_BYTES: usize = 1024;
 
 /// Whether `metadata` is short enough for an account's `app_metadata`, which every token carries whole.
 pub fn app_metadata_fits(metadata: &Value) -> bool {

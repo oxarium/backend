@@ -22,6 +22,8 @@ use crate::domain::Extension;
 
 /// Rounds of retrying functions and views that failed on a dependency.
 const ROUNDS: usize = 4;
+/// Roles of one policy that the report names.
+const POLICY_ROLES_MAX: usize = 100;
 
 /// Locks of a restore that are not for something it makes: on the roles that get rights, and on what the Data API's
 /// triggers read.
@@ -121,13 +123,14 @@ pub fn describe(cat: &Catalog, installed: &[String], api: &Api) -> DatabaseRepor
         }
     }
     for p in &cat.policies {
+        r.truncated |= p.roles.len() > POLICY_ROLES_MAX;
         let item = Policy {
             schema: p.schema.clone(),
             table: p.table.clone(),
             name: p.name.clone(),
             command: p.command.clone(),
             permissive: p.permissive,
-            roles: p.roles.clone(),
+            roles: p.roles.iter().take(POLICY_ROLES_MAX).cloned().collect(),
             using: p.using.as_deref().map(clip),
             with_check: p.with_check.as_deref().map(clip),
             status: None,
@@ -742,7 +745,7 @@ pub async fn was_committed<T: Stream>(dst: &mut PgConn<T>, id: &str) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imports::catalog::Column;
+    use crate::imports::catalog::{Column, PolicyRow};
 
     fn column(name: &str, ty: &str) -> Column {
         Column {
@@ -754,6 +757,25 @@ mod tests {
             generated: String::new(),
             collation: None,
         }
+    }
+
+    #[test]
+    fn a_report_names_some_of_a_policys_roles() {
+        let policy = PolicyRow {
+            schema: "public".to_owned(),
+            table: "notes".to_owned(),
+            name: "own".to_owned(),
+            permissive: true,
+            roles: vec!["reader".to_owned(); POLICY_ROLES_MAX + 1],
+            everybody: false,
+            here: Vec::new(),
+            command: "SELECT".to_owned(),
+            using: None,
+            with_check: None,
+        };
+        let api = Api { enabled: true, schemas: Vec::new(), anon_ms: 3_000, user_ms: 8_000, server_ms: 60_000 };
+        let report = describe(&Catalog { policies: vec![policy], ..Catalog::default() }, &[], &api);
+        assert_eq!((report.rls.policies[0].roles.len(), report.truncated), (POLICY_ROLES_MAX, true));
     }
 
     #[test]

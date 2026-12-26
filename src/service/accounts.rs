@@ -4,6 +4,7 @@
 //! an account is found by its id in this project only.
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -13,6 +14,7 @@ use crate::enduser::attributes::Writer;
 use crate::enduser::factors::Owner;
 use crate::enduser::gotrue::admin::write::{Invite, InviteFailure, Who, invite_account};
 use crate::enduser::store::{self, KeyAccount, NewAccount};
+use crate::enduser::users::Fields;
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{ended, member, notices, relay, signin};
 use crate::error::{AppError, AppResult, ErrorCode};
@@ -70,7 +72,7 @@ pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid, q: ListQu
 
 /// `GET /v1/projects/{id}/users/{user_id}`: one account by its id in this
 /// project; another project's, a person's id and an unknown one: `404`.
-pub async fn detail(state: &AppState, caller: &Caller, project_id: Uuid, id: Uuid) -> AppResult<Value> {
+pub async fn detail(state: &AppState, caller: &Caller, project_id: Uuid, id: Uuid) -> AppResult<Fields> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::EndUserRead, project.id)?;
     let mut conn = open(state, project.workspace_id).await?;
@@ -578,7 +580,7 @@ pub async fn write_attributes(
     project_id: Uuid,
     id: Uuid,
     body: Value,
-) -> AppResult<Value> {
+) -> AppResult<Fields> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::EndUserAttributesWrite, project.id)?;
     let requested = crate::enduser::attributes::requested(&body, false)?;
@@ -604,7 +606,7 @@ pub async fn write_attributes(
 /// everything stored about the account in this project. A read of personal
 /// data: its audit event is written before the answer, and without it
 /// there is no answer.
-pub async fn export(state: &AppState, caller: &Caller, project_id: Uuid, id: Uuid) -> AppResult<Value> {
+pub async fn export(state: &AppState, caller: &Caller, project_id: Uuid, id: Uuid) -> AppResult<Box<RawValue>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     admin_only(&access)?;
     let mut conn = open(state, project.workspace_id).await?;

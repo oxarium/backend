@@ -105,6 +105,8 @@ pub struct AppInner {
     pub turns: crate::turns::Turns,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
+    /// Large answers of the public API that their clients have not taken yet.
+    pub answers: crate::http::answers::Answers,
     /// Bodies over 64 KiB that anybody may send to the public API (GitHub's webhook).
     pub bodies: crate::http::bodies::Bodies,
     /// A planned control-database restart (self-host.md "upgrade").
@@ -154,6 +156,7 @@ impl AppState {
         let fleet = Fleet::init(&config, &db, &keyring).await?;
         let databases = crate::db::Databases::init(&db, &keyring, &fleet.ca, fleet.provider.clone()).await?;
         let config_limits = (config.max_in_flight, config.fleet.max_in_flight);
+        let answers = crate::http::answers::Answers::default();
         let config_mail = (config.auth.mail_capture, config.auth.mail_dir.clone());
         let wsdb = crate::wsdb::WsDb::new(config.billing.workspace_db_pool, config.billing.workspace_db_connections);
         let turns = crate::turns::Turns::new(config.db_max_connections);
@@ -173,7 +176,9 @@ impl AppState {
             sessions: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             tokens: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             setup,
-            api_in_flight: crate::http::inflight::InFlight::new("api", "/v1/", config_limits.0),
+            api_in_flight: crate::http::inflight::InFlight::new("api", "/v1/", config_limits.0)
+                .with_answers(answers.clone()),
+            answers,
             bodies: Default::default(),
             hold: crate::http::hold::Hold::default(),
             agent_in_flight: crate::http::inflight::InFlight::new("agent", "/agent/v1/", config_limits.1)

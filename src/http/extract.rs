@@ -3,15 +3,19 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use axum::body::Bytes;
+use axum::RequestExt;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequest, FromRequestParts, Request};
-use bytes::BytesMut;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use http::request::Parts;
 use http::{HeaderMap, StatusCode};
+use http_body_util::{BodyExt, LengthLimitError};
+use hyper::body::Frame;
 use serde::de::DeserializeOwned;
 
 use crate::error::{AppError, AppResult, FieldError};
+use crate::http::inflight::Slot;
+use crate::http::uploads::Upload;
 use crate::netutil;
 use crate::principal::{AccountPrincipal, Caller, Principal};
 use crate::service::{ClientMeta, auth};
@@ -88,6 +92,14 @@ pub fn enforce_mfa(parts: &Parts, account: &AccountPrincipal) -> AppResult<()> {
     Ok(())
 }
 
+/// The caller of `parts`, whose slot learns who that is.
+fn caller(parts: &Parts, principal: Principal, ip: Option<IpAddr>) -> Caller {
+    if let Some(slot) = parts.extensions.get::<Slot>() {
+        slot.note_person(principal.person());
+    }
+    Caller { principal, ip }
+}
+
 /// Any authenticated caller: an API token (`Authorization: Bearer oxt_...`,
 /// takes precedence) or a session cookie.
 pub struct Auth(pub Caller);
@@ -99,13 +111,13 @@ impl FromRequestParts<AppState> for Auth {
         let ip = client_ip(parts, state);
         if let Some(token) = bearer(&parts.headers) {
             let principal = auth::authenticate_token(state, token?, ip).await?;
-            return Ok(Auth(Caller { principal: Principal::Token(principal), ip }));
+            return Ok(Auth(caller(parts, Principal::Token(principal), ip)));
         }
         let cookie =
             session_cookie(&parts.headers, state.config.cookie_name()).ok_or_else(AppError::unauthenticated)?;
         let account = auth::authenticate_session(state, &cookie).await?;
         enforce_mfa(parts, &account)?;
-        Ok(Auth(Caller { principal: Principal::Account(account), ip }))
+        Ok(Auth(caller(parts, Principal::Account(account), ip)))
     }
 }
 
@@ -131,7 +143,7 @@ impl FromRequestParts<AppState> for Human {
             session_cookie(&parts.headers, state.config.cookie_name()).ok_or_else(AppError::unauthenticated)?;
         let account = auth::authenticate_session(state, &cookie).await?;
         enforce_mfa(parts, &account)?;
-        Ok(Human { caller: Caller { principal: Principal::Account(account.clone()), ip }, account, cookie })
+        Ok(Human { caller: caller(parts, Principal::Account(account.clone()), ip), account, cookie })
     }
 }
 
@@ -160,7 +172,7 @@ impl FromRequestParts<AppState> for OperatorAuth {
             return Err(AppError::not_found());
         }
         enforce_mfa(parts, &account)?;
-        Ok(OperatorAuth { caller: Caller { principal: Principal::Account(account.clone()), ip }, account })
+        Ok(OperatorAuth { caller: caller(parts, Principal::Account(account.clone()), ip), account })
     }
 }
 
@@ -196,16 +208,58 @@ pub fn is_json_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
+/// A piece of a body keeps the buffer that its connection was read into, 64 KiB at most ([`crate::server`]). From this
+/// length on it fills half of it.
+const ALONE: usize = 32 * 1024;
+
 /// A body whole and in one buffer, within the route's limit. `Bytes` as an extractor would keep the pieces it arrives
-/// in ([`crate::http::bodies::whole`]).
+/// in ([`crate::http::bodies::whole`]). The buffer has room at once for the length the request names, within that
+/// limit too: a body that outgrows its buffer is copied into a larger one each time. Room that nothing was written to
+/// takes no memory; where there is none, the buffer grows with what comes. One of [`ALONE`] or more that came in one
+/// piece is taken as it is. A long one of somebody who is signed in is read once there is room for it ([`Upload`]), and
+/// what a short one of theirs is parsed into needs room where that is much ([`Upload::of_values`]).
 pub async fn read_body(req: Request) -> AppResult<Bytes> {
-    BytesMut::from_request(req, &()).await.map(BytesMut::freeze).map_err(|rejection| {
-        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            AppError::payload_too_large()
-        } else {
-            AppError::bad_request("The request body could not be read.")
+    let req = req.with_limited_body();
+    if let Some(upload) = Upload::of(&req) {
+        return Box::pin(upload.read(req.into_body())).await;
+    }
+    // The rest of the head is not kept while the body arrives.
+    let slot = req.extensions().get::<Slot>().cloned();
+    let whole = read_short(req.into_body()).await?;
+    if let Some(values) = slot.and_then(|slot| Upload::of_values(slot, &whole)) {
+        Box::pin(values.kept()).await?;
+    }
+    Ok(whole)
+}
+
+async fn read_short(mut body: Body) -> AppResult<Bytes> {
+    let named = usize::try_from(body.size_hint().lower()).unwrap_or(0);
+    let mut whole = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Some(piece) = data(frame)? else { continue };
+        if whole.is_empty() && piece.len() >= ALONE && body.is_end_stream() {
+            return Ok(piece);
         }
-    })
+        if whole.capacity() == 0 {
+            let _ = whole.try_reserve_exact(named);
+        }
+        whole.extend_from_slice(&piece);
+    }
+    Ok(Bytes::from(whole))
+}
+
+/// What the next frame of a body brings of it.
+pub fn data(frame: Result<Frame<Bytes>, axum::Error>) -> AppResult<Option<Bytes>> {
+    match frame {
+        Ok(frame) => Ok(frame.into_data().ok()),
+        Err(err) if too_long(&err) => Err(AppError::payload_too_large()),
+        Err(_) => Err(AppError::bad_request("The request body could not be read.")),
+    }
+}
+
+/// Whether a body ended because it is longer than its route allows.
+fn too_long(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |err| err.source()).any(|err| err.is::<LengthLimitError>())
 }
 
 /// Parses a JSON body; `T` may borrow from it. `400` for malformed JSON,
@@ -298,6 +352,38 @@ mod tests {
         let pieces = crate::http::bodies::tests::Pieces::default();
         let read = read_body(Request::new(pieces.body(3_000))).await;
         assert_eq!((read.ok().map(|bytes| bytes.len()), pieces.most()), (Some(3_000), 1));
+    }
+
+    #[tokio::test]
+    async fn the_head_goes_before_the_body_comes() {
+        let head = std::sync::Arc::new(());
+        let nothing_yet = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let mut req = Request::new(axum::body::Body::from_stream(nothing_yet));
+        req.extensions_mut().insert(std::sync::Arc::clone(&head));
+        let mut reads = std::pin::pin!(read_body(req));
+        assert!(futures_util::FutureExt::now_or_never(reads.as_mut()).is_none());
+        assert_eq!(std::sync::Arc::strong_count(&head), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_is_whole_or_refused() {
+        // axum's own limit, 2 MiB, where a route names none.
+        for length in [0, 10, 300_000, 2 << 20] {
+            let read = read_body(Request::new(axum::body::Body::from("x".repeat(length)))).await;
+            assert_eq!(read.ok().map(|bytes| bytes.len()), Some(length));
+        }
+        // One that came in one piece is not copied; where more follows, that is no reason to end.
+        let one = Bytes::from(vec![b'x'; ALONE]);
+        let read = read_body(Request::new(axum::body::Body::from(one.clone()))).await;
+        assert_eq!(read.ok().map(|bytes| (bytes.len(), bytes.as_ptr())), Some((ALONE, one.as_ptr())));
+        let pieces = futures_util::stream::iter([ALONE, 1].map(|length| Ok::<_, std::io::Error>("x".repeat(length))));
+        let read = read_body(Request::new(axum::body::Body::from_stream(pieces))).await;
+        assert_eq!(read.ok().map(|bytes| bytes.len()), Some(ALONE + 1));
+        let read = read_body(Request::new(axum::body::Body::from("x".repeat((2 << 20) + 1)))).await;
+        assert_eq!(read.err().map(|err| err.status()), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        let broken = futures_util::stream::iter([Ok("x"), Err(std::io::Error::other("gone"))]);
+        let read = read_body(Request::new(axum::body::Body::from_stream(broken))).await;
+        assert_eq!(read.err().map(|err| err.status()), Some(StatusCode::BAD_REQUEST));
     }
 
     #[test]

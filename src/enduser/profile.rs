@@ -130,6 +130,12 @@ pub type Metadata = BTreeMap<String, Stored>;
 #[serde(transparent)]
 pub struct Stored(Box<RawValue>);
 
+impl Stored {
+    pub fn is_null(&self) -> bool {
+        self.0.get() == "null"
+    }
+}
+
 impl<'de> Deserialize<'de> for Stored {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
         let value = Box::<RawValue>::deserialize(from)?;

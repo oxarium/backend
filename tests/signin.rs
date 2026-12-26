@@ -19,6 +19,7 @@ use common::github as github_stub;
 use common::stack::{HOST, Stack};
 use data_encoding::BASE64;
 use http::{HeaderMap, Method, Request, StatusCode};
+use oxarium_backend::http::bodies::BYTES_MAX;
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -363,6 +364,23 @@ impl Site {
 
     async fn sessions(&self) -> i64 {
         self.stack.scalar("SELECT count(*) FROM auth_private.sessions").await
+    }
+
+    /// Opens `times` sessions more of everybody, the last a minute ago, the one before a minute earlier.
+    async fn signed_in_before(&self, times: i32) {
+        let mut admin = self.stack.admin().await;
+        // With as long a name of the browser as is kept.
+        sqlx::query(
+            "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, user_agent, created_at, expires_at) \
+             SELECT gen_random_uuid(), u.id, sha256(convert_to(u.id::text || n, 'UTF8')), '{password}', \
+                    repeat('x', 295) || lpad(n::text, 5, '0'), now() - n * interval '1 minute', \
+                    now() + interval '1 day' \
+               FROM auth.users u, generate_series(1, $1) n",
+        )
+        .bind(times)
+        .execute(&mut admin)
+        .await
+        .unwrap();
     }
 
     /// Signs `email` up in a new browser and consents to the project; the
@@ -960,32 +978,55 @@ async fn password_reset_signs_out_everywhere_else() {
 #[tokio::test]
 async fn a_restore_of_the_workspace_db_revokes_its_sessions() {
     let site = Site::open().await;
-    let mut b = Browser::new("198.51.100.11:5000");
-    let r = site.sign_up(&mut b, "rani@example.test").await;
-    site.consent(&mut b, &r).await;
-    assert_eq!(site.sessions().await, 1);
+    let (mut b, _) = site.signed_up("198.51.100.11:5000", "rani@example.test").await;
     let state = &site.stack.app.state;
     let ws = site.stack.owner.workspace_id;
     // What the controller marks when a restore of the Workspace DB finishes.
-    sqlx::query("UPDATE databases SET revoke_sessions = true WHERE workspace_id = $1 AND kind = 'workspace'")
-        .bind(ws)
-        .execute(&state.db)
-        .await
-        .unwrap();
-    state.enduser.forget_workspace(ws);
+    let restored = async || {
+        sqlx::query("UPDATE databases SET revoke_sessions = true WHERE workspace_id = $1 AND kind = 'workspace'")
+            .bind(ws)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        state.enduser.forget_workspace(ws);
+    };
+    // Every table that refers to a session, a code or a token: what is not known here would keep the sessions.
+    const OPEN: [&str; 3] = ["auth_private.sessions", "auth_private.grants", "auth_private.refresh_tokens"];
+    let refer = "SELECT string_agg(DISTINCT conrelid::regclass::text, ' ' ORDER BY conrelid::regclass::text) \
+                   FROM pg_constraint WHERE contype = 'f' AND confrelid IN ('auth_private.sessions'::regclass, \
+                                        'auth_private.grants'::regclass, 'auth_private.refresh_tokens'::regclass)";
+    assert_eq!(site.stack.text(refer.to_owned()).await, format!("{} {}", OPEN[1], OPEN[2]));
+    // One of each, and more sessions than one statement answers.
+    for table in OPEN {
+        assert!(site.stack.scalar(&format!("SELECT count(*) FROM {table}")).await > 0, "{table}");
+    }
+    site.signed_in_before(10_500).await;
+    restored().await;
     // Until the sessions are gone, sign-in waits instead of serving them.
     let r = site.get(&mut b, &site.authorize_path("")).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
     assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 1);
-    assert_eq!(site.sessions().await, 0);
-    let mut admin = site.stack.admin().await;
-    let tokens: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM auth_private.refresh_tokens").fetch_one(&mut admin).await.unwrap();
-    assert_eq!(tokens, 0);
-    // The browser is signed out, and the pass has nothing left to do.
+    for table in OPEN {
+        assert_eq!(site.stack.scalar(&format!("SELECT count(*) FROM {table}")).await, 0, "{table}");
+    }
+    // The browser is signed out and may sign in again, and the pass has nothing left to do.
     let r = site.get(&mut b, &site.authorize_path("")).await;
     assert!(r.location().starts_with("/signin?flow="), "{} {}", r.status, r.location());
+    site.password_session("198.51.100.12:5000", "rani@example.test", PASSWORD).await;
+    assert_eq!(site.sessions().await, 1);
     assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 0);
+
+    // It may go back to before one of the tables, or before all of them.
+    let mut admin = site.stack.admin().await;
+    for older in [
+        "DROP TABLE auth_private.grants CASCADE; ALTER TABLE auth_private.sessions DROP COLUMN project_id CASCADE",
+        "DROP TABLE auth_private.refresh_tokens CASCADE; DROP TABLE auth_private.sessions CASCADE",
+    ] {
+        assert_eq!(site.sessions().await, i64::from(older.contains("grants")));
+        sqlx::raw_sql(older).execute(&mut admin).await.unwrap();
+        restored().await;
+        assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 1, "{older}");
+    }
     site.stack.teardown().await;
 }
 
@@ -1759,6 +1800,104 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
     .unwrap();
     assert_eq!((actor.as_str(), name.as_str()), ("system", "end user"));
     assert!(meta.contains("\"actor\": \"user\"") && !meta.contains("@"), "{meta}");
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn an_export_lists_the_newest_sessions_and_counts_until_it_is_taken() {
+    let site = Site::open().await;
+    let (mut b, _) = site.signed_up("198.51.100.70:5000", "ria@example.test").await;
+    let own = usize::try_from(site.sessions().await).unwrap();
+    site.signed_in_before(1_500).await;
+
+    let csrf = site.get(&mut b, "/account").await.field("csrf");
+    let export = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text);
+    let sessions = export.json()["sessions"].as_array().unwrap().clone();
+    assert_eq!(sessions.len(), 1_000);
+    // The newest of them, the oldest first.
+    let ends = |at: usize| sessions[at]["user_agent"].as_str().unwrap_or("").trim_start_matches('x').to_owned();
+    assert_eq!((ends(0), ends(999 - own)), (format!("{:05}", 1_000 - own), "00001".to_owned()));
+
+    // Exports that nobody takes: one address has a quarter of the room at the most, then there is a page that says so.
+    let held = || site.stack.app.state.enduser.bodies.arriving().1;
+    assert_eq!(held(), 0);
+    let cookies: Vec<String> = b.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    let form = url::form_urlencoded::Serializer::new(String::new()).append_pair("csrf", &csrf).finish();
+    let mut unread = Vec::new();
+    let refused = loop {
+        let mut request = Request::post("/account/export")
+            .header("host", HOST)
+            .header("cookie", cookies.join("; "))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form.clone()))
+            .unwrap();
+        request.extensions_mut().insert(PeerAddr(b.addr));
+        let router = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone());
+        let answer = router.oneshot(request).await.unwrap();
+        if answer.status() != StatusCode::OK {
+            break answer;
+        }
+        unread.push(answer);
+        assert!(held() > unread.len() * (export.text.len() - 1_000) && held() <= BYTES_MAX / 4);
+    };
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.headers().contains_key("retry-after") && unread.len() > 10, "{} unread", unread.len());
+    drop(unread);
+    assert_eq!(held(), 0);
+    let again = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text);
+    site.stack.teardown().await;
+}
+
+/// More sessions than one statement answers: leaving a project, signing out everywhere else and a ban go as ever.
+#[tokio::test]
+async fn very_many_sessions_of_one_person_end_at_once() {
+    let site = Site::open().await;
+    let (mut b, tokens) = site.signed_up("198.51.100.71:5000", "tari@example.test").await;
+    site.signed_in_before(10_500).await;
+    let mut admin = site.stack.admin().await;
+    // Each of them has a token of the project, as the browser's own.
+    let given = sqlx::query(
+        "INSERT INTO auth_private.refresh_tokens \
+                (id, family_id, token_hash, user_id, session_id, client_id, project_id, scope, env, expires_at) \
+         SELECT gen_random_uuid(), gen_random_uuid(), sha256(convert_to(s.id::text, 'UTF8')), s.user_id, s.id, \
+                t.client_id, t.project_id, t.scope, t.env, t.expires_at \
+           FROM auth_private.sessions s, auth_private.refresh_tokens t WHERE s.id <> t.session_id",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(given.rows_affected(), 10_500);
+
+    let csrf = site.get(&mut b, "/account").await.field("csrf");
+    let id = site.project.to_string();
+    let r =
+        site.post_form(Some(&mut b), "/account/consents/withdraw", &[("csrf", &csrf), ("project_id", &id)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.refresh_tokens").await, 0);
+    assert_eq!(site.refresh(tokens["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+
+    assert_eq!(site.sessions().await, 10_501);
+    let r = site
+        .post_form(Some(&mut b), "/account/sessions/revoke", &[("csrf", &csrf), ("session_id", "others")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(site.sessions().await, 1);
+
+    site.signed_in_before(10_500).await;
+    let (app, ws) = (&site.stack.app, site.stack.owner.workspace_id);
+    let person = site.stack.text("SELECT id::text FROM auth.users".to_owned()).await;
+    let ban = format!("/v1/workspaces/{ws}/users/{person}/ban");
+    app.post(&ban, &site.stack.owner.auth, json!({ "reason": "spam" })).await.assert(StatusCode::OK, "");
+    assert_eq!(site.sessions().await, 0);
+    let written: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action = 'user.banned'")
+            .bind(ws)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(written, 1);
     site.stack.teardown().await;
 }
 
