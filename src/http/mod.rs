@@ -185,6 +185,7 @@ fn api_routes() -> Router<AppState> {
             "/v1/alert-channels/{channel_id}",
             patch(handlers::alerts::update_channel).delete(handlers::alerts::delete_channel),
         )
+        .route("/v1/alert-channels/{channel_id}/secret", post(handlers::alerts::new_secret))
         .route("/v1/alert-channels/{channel_id}/test", post(handlers::alerts::test_channel))
         .route("/webhooks/telegram", post(handlers::alerts::telegram_webhook))
         .route("/v1/status", get(handlers::status::document))
