@@ -117,9 +117,9 @@ struct Open {
     pv: i64,
     eng: i64,
     pv_eng: i64,
-    /// The first source, and when.
+    /// The first source, and when; `""`: its hour has no place for the value.
     source: Option<(i64, Box<str>)>,
-    /// The first page view with a path, and when.
+    /// The first page view with a path, and when; `""` as above.
     entry: Option<(i64, Box<str>)>,
 }
 
@@ -177,12 +177,15 @@ impl Open {
         let hour = self.first.div_euclid(HOUR_US) * HOUR_US;
         #[allow(clippy::cast_precision_loss)]
         let dur = (self.last - self.first) as f64 / 1e6;
-        let rows = [
-            (0, None, self.pv <= 1 && self.eng < 10_000),
-            (1, self.source.as_ref().map(|(_, s)| s.clone()), self.pv <= 1 && self.eng < 10_000),
-        ];
-        let entry = self.entry.as_ref().map(|(_, p)| (2, Some(p.clone()), self.pv <= 1 && self.pv_eng < 10_000));
-        for (dim, value, bounced) in rows.into_iter().chain(entry) {
+        let bounced = self.pv <= 1 && self.eng < 10_000;
+        // A value that its hour has no place for counts in the totals alone.
+        let source = match &self.source {
+            Some((_, s)) if s.is_empty() => None,
+            source => Some((1, source.as_ref().map(|(_, s)| s.clone()), bounced)),
+        };
+        let entry = self.entry.as_ref().filter(|(_, p)| !p.is_empty());
+        let entry = entry.map(|(_, p)| (2, Some(p.clone()), self.pv <= 1 && self.pv_eng < 10_000));
+        for (dim, value, bounced) in [Some((0, None, bounced)), source, entry].into_iter().flatten() {
             let at = over.entry((env, hour, dim, value)).or_default();
             at.sessions += 1;
             at.bounced += i64::from(bounced);
@@ -275,6 +278,9 @@ impl Embedded {
                         cell.newest = cell.newest.max(Some(at));
                     }
                     st.held = st.held + hour.held - before;
+                    let kept = |dim: usize, value: &str| -> Box<str> {
+                        if hour.cells[dim].contains_key(value) { value.into() } else { "".into() }
+                    };
 
                     // The session.
                     if let Some(visitor) = event.visitor {
@@ -306,13 +312,13 @@ impl Embedded {
                                 if let Some(p) = path
                                     && open.entry.as_ref().is_none_or(|(t, _)| at < *t)
                                 {
-                                    open.entry = Some((at, p.into()));
+                                    open.entry = Some((at, kept(1, p)));
                                 }
                             }
                             if let Some(s) = source
                                 && open.source.as_ref().is_none_or(|(t, _)| at < *t)
                             {
-                                open.source = Some((at, s.into()));
+                                open.source = Some((at, kept(2, s)));
                             }
                         }
                     }
@@ -718,9 +724,9 @@ mod tests {
     use super::super::event::{Target, WireEvent};
     use super::*;
 
-    /// As many page views, each of a page, a source and a campaign of its own, and as many goals.
-    fn flood(environment_id: Uuid, values: usize, at: OffsetDateTime) -> Chunk {
-        let mut chunk = Chunk::with_capacity(2 * values);
+    /// These events of an environment.
+    fn chunk(environment_id: Uuid, events: impl IntoIterator<Item = String>, at: OffsetDateTime) -> Chunk {
+        let mut chunk = Chunk::with_capacity(1_000);
         let target = chunk.add_target(Arc::new(Target {
             environment_id,
             project_id: Uuid::now_v7(),
@@ -730,19 +736,25 @@ mod tests {
             receiving: true,
             preview: false,
         }));
-        for i in 0..values {
+        for event in events {
+            let wire: WireEvent<'_> = serde_json::from_str(&event).unwrap();
+            assert!(chunk.push(target, &wire, at), "{event}");
+        }
+        chunk
+    }
+
+    /// As many page views, each of a page, a source and a campaign of its own, and as many goals.
+    fn flood(environment_id: Uuid, values: usize, at: OffsetDateTime) -> Chunk {
+        let events = (0..values).flat_map(|i| {
             let visitor = i % 8;
-            for event in [
+            [
                 format!(
                     r#"{{"path":"/{i:0>99}","referrer":"{i:0>99}","utm_campaign":"{i:0>59}","visitor":"{visitor:016x}"}}"#
                 ),
                 format!(r#"{{"name":"goal_{i}","visitor":"{visitor:016x}"}}"#),
-            ] {
-                let wire: WireEvent<'_> = serde_json::from_str(&event).unwrap();
-                assert!(chunk.push(target, &wire, at), "{event}");
-            }
-        }
-        chunk
+            ]
+        });
+        chunk(environment_id, events, at)
     }
 
     #[test]
@@ -770,6 +782,31 @@ mod tests {
             hour(&quiet).cells[1..].iter().all(|values| values.len() == 5 || values.len() == 6),
             "all of few values"
         );
+    }
+
+    #[test]
+    fn a_session_keeps_the_values_that_its_hour_has() {
+        let (embedded, now, environment) = (Embedded::default(), OffsetDateTime::now_utc(), Uuid::now_v7());
+        // One page and one source more than an hour keeps, each with a visitor of its own.
+        let made_up = |i: usize| format!(r#"{{"path":"/{i}","referrer":"s{i}","visitor":"{i:016x}"}}"#);
+        embedded.add(&[chunk(environment, (0..=MAX_VALUES).map(made_up), now)], now);
+        // And somebody who came from nowhere.
+        let usual = r#"{"path":"/0","visitor":"ffffffffffffffff"}"#.to_owned();
+        embedded.add(&[chunk(environment, [usual], now)], now);
+
+        let mut over = Over::default();
+        for ((env, _), open) in embedded.lock().open.drain() {
+            open.close(env, &mut over);
+        }
+        let rows = |dim: u8, named: bool| {
+            let rows = over.iter().filter(|((_, _, d, value), _)| *d == dim && value.is_some() == named);
+            rows.fold((0, 0), |(rows, sessions), (_, s)| (rows + 1, sessions + s.sessions))
+        };
+        let (values, sessions) = (MAX_VALUES, i64::try_from(MAX_VALUES).unwrap());
+        assert_eq!(rows(0, false), (1, sessions + 2), "the totals have every session");
+        assert_eq!(rows(2, true), (values, sessions + 1), "the last page has no row, the first has two sessions");
+        assert_eq!(rows(1, true), (values, sessions));
+        assert_eq!((rows(1, false), rows(2, false)), ((1, 1), (0, 0)), "what is not kept is not taken for none");
     }
 
     #[test]
