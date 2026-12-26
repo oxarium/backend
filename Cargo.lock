@@ -1350,6 +1350,7 @@ dependencies = [
  "socket2",
  "sqlx",
  "sqlx-core",
+ "stringprep",
  "subtle",
  "time",
  "tokio",

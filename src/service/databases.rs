@@ -853,6 +853,7 @@ pub async fn delete_for_environment(
         effects.merge(delete_locked(conn, state, &row).await?);
         audit_db(conn, audit, &row, "database.deleted", json!({ "retention_days": spec::RETENTION_DAYS })).await?;
     }
+    effects.merge(crate::service::app_databases::end(conn, None, Some(environment_id)).await?);
     Ok(effects)
 }
 
@@ -1268,6 +1269,9 @@ async fn delete_locked(conn: &mut PgConnection, state: &AppState, row: &Database
     };
     let keys = crate::db::model::managed_variables(row.kind);
     repo::variables::delete_managed(&mut *conn, &environments, &keys).await?;
+    if row.kind == DatabaseKind::Apps {
+        repo::app_databases::forget_all(&mut *conn, row.id).await?;
+    }
     repo::databases::delete_sessions_of(&mut *conn, row.id).await?;
     repo::databases::delete_credentials(&mut *conn, row.id).await?;
     repo::databases::mark_deleting(&mut *conn, row.id, spec::RETENTION_DAYS).await?;
@@ -2310,6 +2314,41 @@ pub(crate) async fn create_workspace_database_locked(
     audit: &AuditCtx,
     workspace_id: Uuid,
 ) -> AppResult<Uuid> {
+    let id = insert_of_workspace(tx, state, workspace_id, DatabaseKind::Workspace, &audit.actor).await?;
+    let projects = repo::databases::workspace_projects(&mut *tx, workspace_id).await?;
+    let created = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
+    for project_id in projects {
+        add_project_role(tx, state, audit, &created, project_id).await?;
+    }
+    created_of_workspace(tx, audit, id).await?;
+    Ok(id)
+}
+
+/// The Postgres for the apps of a workspace that has none (`service::app_databases`, which made
+/// sure of that). Only they have a login there.
+pub(crate) async fn create_for_apps(conn: &mut PgConnection, state: &AppState, workspace_id: Uuid) -> AppResult<Uuid> {
+    let audit = AuditCtx::system();
+    let id = insert_of_workspace(conn, state, workspace_id, DatabaseKind::Apps, &audit.actor).await?;
+    created_of_workspace(conn, &audit, id).await?;
+    Ok(id)
+}
+
+async fn created_of_workspace(conn: &mut PgConnection, audit: &AuditCtx, id: Uuid) -> AppResult<()> {
+    let row = repo::databases::get(&mut *conn, id).await?.ok_or_else(AppError::not_found)?;
+    audit_db(conn, audit, &row, "database.created", json!({ "tier": row.tier })).await?;
+    repo::fleet::notify_scheduler(conn).await?;
+    Ok(())
+}
+
+/// The row of a database that belongs to the workspace and to no project, as its plan allows it,
+/// and the credentials of the roles that every database has.
+async fn insert_of_workspace(
+    tx: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    kind: DatabaseKind,
+    created_by: &Actor,
+) -> AppResult<Uuid> {
     ensure_enabled(state)?;
     let tiers = &state.config.databases;
     let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
@@ -2337,7 +2376,7 @@ pub(crate) async fn create_workspace_database_locked(
         &NewDatabase {
             id,
             db_ref: &db_ref,
-            kind: DatabaseKind::Workspace,
+            kind,
             workspace_id,
             project_id: None,
             environment_id: None,
@@ -2348,7 +2387,7 @@ pub(crate) async fn create_workspace_database_locked(
             quota_bytes: sizing.quota_bytes,
             sleep_after_s: sizing.sleep_after_s,
             backup_key: &backup_key,
-            created_by: &audit.actor,
+            created_by,
         },
     )
     .await
@@ -2365,14 +2404,6 @@ pub(crate) async fn create_workspace_database_locked(
     for role in DbRole::ALL {
         store_credential(tx, id, role.as_str(), None, &mint(state, id, role.as_str())?).await?;
     }
-    let projects = repo::databases::workspace_projects(&mut *tx, workspace_id).await?;
-    let created = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
-    for project_id in projects {
-        add_project_role(tx, state, audit, &created, project_id).await?;
-    }
-    let row = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
-    audit_db(tx, audit, &row, "database.created", json!({ "tier": tier })).await?;
-    repo::fleet::notify_scheduler(tx).await?;
     Ok(id)
 }
 
@@ -2767,14 +2798,15 @@ pub async fn on_project_deleting(
     if repo::databases::live_count(&mut *conn, None, Some(project_id), None).await? > 0 {
         return Err(has_databases("project"));
     }
-    let Some(database_id) = repo::databases::lock_workspace_database(conn, workspace_id).await? else {
-        return Ok(Effects::default());
-    };
-    if repo::databases::delete_project_credential(&mut *conn, database_id, project_id).await?.is_none() {
-        return Ok(Effects::default());
+    let mut effects = Effects::default();
+    if let Some(database_id) = repo::databases::lock_workspace_database(conn, workspace_id).await?
+        && repo::databases::delete_project_credential(&mut *conn, database_id, project_id).await?.is_some()
+    {
+        effects.bumped = controller::respec(conn, state, database_id).await?;
+        effects.routes_changed = true;
     }
-    let bumped = controller::respec(conn, state, database_id).await?;
-    Ok(Effects { bumped, routes_changed: true, ..Effects::default() })
+    effects.merge(crate::service::app_databases::end(conn, Some(project_id), None).await?);
+    Ok(effects)
 }
 
 pub fn has_databases(what: &str) -> AppError {
