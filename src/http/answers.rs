@@ -18,7 +18,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::response::{IntoResponse, Response};
@@ -26,24 +25,20 @@ use http::header::CONTENT_TYPE;
 use hyper::body::{Frame, SizeHint};
 use uuid::Uuid;
 
-use crate::error::{AppError, AppResult};
+use crate::error::AppError;
 use crate::http::inflight::note_shed;
 
 /// Bytes of the answers that are counted, on the listener.
 pub const BYTES_MAX: usize = 48 * 1024 * 1024;
 /// And of one person's, with every session and API token of theirs.
 pub const PERSON_MAX: usize = BYTES_MAX / 3;
-/// The last of [`BYTES_MAX`]: only for people who have [`STEP`] at most, so that the console's pages go on while there
-/// is no room for one long result more.
+/// The last of [`BYTES_MAX`]: only for answers to people who have [`STEP`] at most, so that the console's pages go on
+/// while there is no room for one long result more, or while long bodies come slowly.
 pub const FOR_SHORT: usize = 4 * 1024 * 1024;
 /// An answer is not counted up to this.
 pub const UNCOUNTED_MAX: usize = 16 * 1024;
-/// What bodies leave of the room, so that those who send some slowly hold up no answers.
-const FOR_ANSWERS: usize = 4 * 1024 * 1024;
 /// What an answer's place grows by at least.
 const STEP: usize = 256 * 1024;
-/// How often a request that waits for room looks for it.
-const LOOK: Duration = Duration::from_millis(50);
 
 /// On an answer that is made while it is sent, however long it is (a response extension).
 #[derive(Clone, Copy, Debug)]
@@ -184,7 +179,7 @@ impl Place {
         let own = held.load(Ordering::Relaxed);
         let more = bytes.saturating_sub(own);
         let mine = counts.people.get(person).map_or(0, |mine| mine.beside(own, *body));
-        let leaves = !*body || counts.bytes + more <= BYTES_MAX - FOR_ANSWERS;
+        let leaves = !*body || counts.bytes + more <= BYTES_MAX - FOR_SHORT;
         if !anyway && !(leaves && may_take(counts.bytes, mine, own, more)) {
             return false;
         }
@@ -346,19 +341,6 @@ impl Answers {
         place.hold(bytes, anyway).then_some(place)
     }
 
-    /// Room for `bytes`, before what needs them. `503 overloaded` when there is none for so `long`.
-    pub async fn wait(&self, person: Uuid, bytes: usize, long: Duration) -> AppResult<Place> {
-        let taken = async {
-            loop {
-                if let Some(place) = self.take(Some(person), bytes, false) {
-                    return place;
-                }
-                tokio::time::sleep(LOOK).await;
-            }
-        };
-        tokio::time::timeout(long, taken).await.map_err(|_| no_room())
-    }
-
     /// The answer to a request of `person` as it goes out, a large one with its place. `again`: the request may be sent
     /// once more, and is asked to be where there is no room.
     pub fn keep(&self, mut answer: Response, person: Option<Uuid>, again: bool) -> Response {
@@ -483,20 +465,6 @@ mod tests {
             let read = axum::body::to_bytes(body, usize::MAX).await.unwrap();
             assert!(read.strip_prefix(b"first") == Some(&bytes[..]), "cut at {length}");
         }
-    }
-
-    #[tokio::test]
-    async fn room_that_comes_in_time_is_waited_for() {
-        let answers = Answers::default();
-        let all = answers.take(person(1), BYTES_MAX, false);
-        let me = Uuid::from_bytes([2; 16]);
-        assert!(answers.wait(me, MIB, 2 * LOOK).await.is_err_and(|err| err.code().as_str() == "overloaded"));
-        let given_back = async {
-            tokio::time::sleep(2 * LOOK).await;
-            drop(all);
-        };
-        let (place, ()) = tokio::join!(answers.wait(me, MIB, Duration::from_secs(10)), given_back);
-        assert!(place.is_ok() && answers.held() == MIB);
     }
 
     #[test]
