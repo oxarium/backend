@@ -15,10 +15,11 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use http_body_util::Full;
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{HOST, HeaderMap, USER_AGENT};
 use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -29,6 +30,17 @@ const AGENT: &str = "oxarium-control-plane";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an address may be silent before the next one is tried beside it (RFC 8305).
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
+
+/// The head of an answer, and what is read of one at a time.
+const HEAD_MAX: usize = 16 * 1024;
+/// An answer is not counted up to this.
+const UNCOUNTED_MAX: usize = 16 * 1024;
+/// Longer ones share this many KiB. Each has as much of it as it may become until it is dropped, and waits for that
+/// within its request's time: users name the servers, and those say how much comes and how slowly.
+const ROOM_KIB: usize = 8 * 1024;
+static ROOM: Semaphore = Semaphore::const_new(ROOM_KIB);
+/// One JSON value for so many bytes that an answer may have: a short one takes a hundred times the memory of its text.
+const BYTES_PER_VALUE: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FetchError {
@@ -105,6 +117,10 @@ pub struct Response {
     pub status: hyper::StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// As many bytes as `body` might have had.
+    max_bytes: usize,
+    /// What `body` has of [`ROOM`].
+    _room: Option<SemaphorePermit<'static>>,
 }
 
 impl Response {
@@ -112,7 +128,12 @@ impl Response {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
+    /// The body as JSON; `None` where it is not, or has far more values than an answer of its kind.
     pub fn json(&self) -> Option<serde_json::Value> {
+        let values = self.body.iter().filter(|b| matches!(b, b'{' | b'[' | b',')).count();
+        if values > self.max_bytes / BYTES_PER_VALUE {
+            return None;
+        }
         serde_json::from_slice(&self.body).ok()
     }
 }
@@ -438,20 +459,38 @@ async fn exchange<S>(stream: S, request: hyper::Request<Full<Bytes>>, max_bytes:
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, conn) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.map_err(io)?;
+    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(HEAD_MAX)
+        .handshake(hyper_util::rt::TokioIo::new(stream))
+        .await
+        .map_err(io)?;
     let driver = tokio::spawn(async move {
         let _ = conn.await;
     });
     let result = async {
         let response = sender.send_request(request).await.map_err(io)?;
         let (parts, body) = response.into_parts();
-        let body = crate::http::bodies::whole(body, max_bytes).await.map_err(|_| FetchError::TooLarge)?;
-        Ok(Response { status: parts.status, headers: parts.headers, body })
+        let (body, room) = whole(body, max_bytes).await?;
+        Ok(Response { status: parts.status, headers: parts.headers, body, max_bytes, _room: room })
     }
     .await;
     driver.abort();
     result
+}
+
+/// An answer's body, `max` bytes at most, and its part of [`ROOM`] when it is a longer one.
+async fn whole(body: Incoming, max: usize) -> Result<(Bytes, Option<SemaphorePermit<'static>>), FetchError> {
+    let mut body = Limited::new(body, max);
+    let (mut whole, mut room) = (Vec::new(), None);
+    while let Some(frame) = body.frame().await {
+        let Ok(piece) = frame.map_err(|_| FetchError::TooLarge)?.into_data() else { continue };
+        if room.is_none() && whole.len() + piece.len() > UNCOUNTED_MAX {
+            let kib = u32::try_from(max.div_ceil(1024).min(ROOM_KIB)).map_err(io)?;
+            room = Some(ROOM.acquire_many(kib).await.map_err(io)?);
+        }
+        whole.extend_from_slice(&piece);
+    }
+    Ok((Bytes::from(whole), room))
 }
 
 #[cfg(test)]
@@ -577,5 +616,71 @@ mod tests {
         assert!(target(&allow, &url).await.is_ok());
         let other: url::Url = "http://127.0.0.1:5001/v2/".parse().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(target(&allow, &other).await.map(|_| ()), Err(FetchError::Url("only https")));
+    }
+
+    /// What a server answers with these bytes, which leaves the connection open.
+    async fn asked(answer: Vec<u8>, max: usize) -> Result<Response, FetchError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.map_err(io)?;
+        let addr = listener.local_addr().map_err(io)?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await?);
+            }
+            stream.write_all(&answer).await?;
+            stream.read_u8().await
+        });
+        let request = hyper::Request::builder().uri("/").body(Full::new(Bytes::new())).map_err(io)?;
+        let asked = exchange(TcpStream::connect(addr).await.map_err(io)?, request, max).await;
+        server.abort();
+        asked
+    }
+
+    fn saying(body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    /// Users name the servers: what those answer must not take the control plane's memory.
+    #[tokio::test]
+    async fn long_answers_share_a_room_and_short_ones_need_none() {
+        let max = 256 * 1024;
+        let long = serde_json::json!({ "groups": vec!["a group of an ordinary length"; 4_000] }).to_string();
+        assert!((UNCOUNTED_MAX..max).contains(&long.len()));
+        let one = asked(saying(&long), max).await.unwrap();
+        assert_eq!(ROOM.available_permits(), ROOM_KIB - 256, "as much as it might have become");
+        assert_eq!(one.json().unwrap()["groups"].as_array().unwrap().len(), 4_000);
+        drop(one);
+
+        let all = ROOM.acquire_many(u32::try_from(ROOM_KIB).unwrap()).await.unwrap();
+        let short = asked(saying(&"a".repeat(UNCOUNTED_MAX)), max).await.unwrap();
+        assert_eq!(short.body.len(), UNCOUNTED_MAX);
+        let mut waits = tokio::spawn(asked(saying(&long), max));
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut waits).await.is_err(), "it waits for its room");
+        drop(all);
+        assert_eq!(waits.await.unwrap().unwrap().body.len(), long.len());
+        assert_eq!(ROOM.available_permits(), ROOM_KIB);
+
+        assert_eq!(asked(saying(&"a".repeat(max + 1)), max).await.unwrap_err(), FetchError::TooLarge);
+        assert_eq!(ROOM.available_permits(), ROOM_KIB);
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_very_many_values_is_no_json() {
+        let of = |values: usize| format!("[{}0]", "{},".repeat(values));
+        let max = 64 * 1024;
+        assert!(asked(saying(&of(2_000)), max).await.unwrap().json().is_some());
+        assert!(asked(saying(&of(2_100)), max).await.unwrap().json().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_head_has_an_end() {
+        let with = |bytes: usize| {
+            let long = "a".repeat(bytes);
+            format!("HTTP/1.1 200 OK\r\nx-long: {long}\r\ncontent-length: 0\r\n\r\n").into_bytes()
+        };
+        assert!(asked(with(HEAD_MAX - 1_024), 1_024).await.unwrap().header("x-long").is_some());
+        assert!(matches!(asked(with(HEAD_MAX), 1_024).await, Err(FetchError::Io(_))));
     }
 }
