@@ -9,6 +9,7 @@
 //! failed, webhook endpoint turned off, ledger check failed). Every condition
 //! is one indexed query; nothing is kept per project.
 
+pub mod address;
 pub mod links;
 pub mod message;
 pub mod telegram;
