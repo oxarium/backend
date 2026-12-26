@@ -3,6 +3,7 @@
 //! `logs:read`; lines never reach audit events.
 
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -17,6 +18,7 @@ use uuid::Uuid;
 use crate::compute::ensure_enabled;
 use crate::compute::logs::{self, Criteria, Cursor, Scan, Subscription};
 use crate::error::{AppError, AppResult, FieldError};
+use crate::http::answers::{JsonText, Place};
 use crate::policy::{Action, workspace_access};
 use crate::principal::{Caller, Principal};
 use crate::repo::{self, audit::Resource, logs::Filter};
@@ -46,7 +48,8 @@ pub struct LogsQuery {
 
 #[derive(Debug, Serialize)]
 pub struct LogLine {
-    pub ts: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub ts: OffsetDateTime,
     pub stream: String,
     pub service_id: Option<Uuid>,
     pub service_name: Option<String>,
@@ -55,11 +58,11 @@ pub struct LogLine {
     pub line: String,
 }
 
+/// What a page has after its lines.
 #[derive(Debug, Serialize)]
-pub struct LogPage {
-    pub data: Vec<LogLine>,
-    pub next_cursor: Option<String>,
-    pub complete: bool,
+struct Rest {
+    next_cursor: Option<String>,
+    complete: bool,
 }
 
 fn id(errors: &mut Vec<FieldError>, field: &'static str, value: Option<&str>) -> Option<Uuid> {
@@ -97,26 +100,46 @@ fn cursor(errors: &mut Vec<FieldError>, value: Option<&str>) -> Option<Cursor> {
     parsed
 }
 
-async fn page(state: &AppState, project_id: Uuid, scan: Scan) -> AppResult<LogPage> {
-    let found = logs::scan(state, scan).await?;
-    let names: HashMap<Uuid, String> = repo::logs::service_names(&state.db, project_id).await?.into_iter().collect();
-    let mut data = Vec::with_capacity(found.lines.len());
-    for line in found.lines {
-        data.push(LogLine {
-            ts: line.ts.format(&Rfc3339).map_err(AppError::internal)?,
-            stream: line.stream,
-            service_name: line.service_id.and_then(|id| names.get(&id).cloned()),
-            service_id: line.service_id,
-            instance_id: line.instance_id,
-            deployment_id: line.deployment_id,
-            line: line.line,
-        });
+/// `{ "data": [LogLine], "next_cursor", "complete" }`. Each line is let go of when it is written, so a page is not there
+/// twice.
+fn written(lines: impl Iterator<Item = LogLine>, rest: &Rest) -> io::Result<JsonText> {
+    let mut text = JsonText::default();
+    text.write_all(b"{\"data\":[")?;
+    for (at, line) in lines.enumerate() {
+        if at > 0 {
+            text.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut text, &line)?;
     }
-    Ok(LogPage { data, next_cursor: found.next.map(|c| c.encode()), complete: found.complete })
+    text.write_all(b"],")?;
+    text.write_all(&serde_json::to_vec(rest)?[1..])?;
+    Ok(text)
+}
+
+async fn page(state: &AppState, project_id: Uuid, scan: Scan, place: &Place) -> AppResult<JsonText> {
+    let found = logs::scan(state, scan, place).await?;
+    let names: HashMap<Uuid, String> = repo::logs::service_names(&state.db, project_id).await?.into_iter().collect();
+    let lines = found.lines.into_iter().map(|line| LogLine {
+        ts: line.ts,
+        stream: line.stream,
+        service_name: line.service_id.and_then(|id| names.get(&id).cloned()),
+        service_id: line.service_id,
+        instance_id: line.instance_id,
+        deployment_id: line.deployment_id,
+        line: line.line,
+    });
+    let rest = Rest { next_cursor: found.next.map(|c| c.encode()), complete: found.complete };
+    written(lines, &rest).map_err(AppError::internal)
 }
 
 /// `GET /v1/environments/{id}/logs`: runtime logs, newest first by default.
-pub async fn search(state: &AppState, caller: &Caller, environment_id: Uuid, q: LogsQuery) -> AppResult<LogPage> {
+pub async fn search(
+    state: &AppState,
+    caller: &Caller,
+    environment_id: Uuid,
+    q: LogsQuery,
+    place: &Place,
+) -> AppResult<JsonText> {
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::LogsRead, env.project_id)?;
     ensure_enabled(state)?;
@@ -164,12 +187,18 @@ pub async fn search(state: &AppState, caller: &Caller, environment_id: Uuid, q: 
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
-    page(state, env.project_id, scan).await
+    page(state, env.project_id, scan, place).await
 }
 
 /// `GET /v1/deployments/{id}/logs`: build, migration and release-command
 /// output, oldest first.
-pub async fn of_deployment(state: &AppState, caller: &Caller, deployment_id: Uuid, q: LogsQuery) -> AppResult<LogPage> {
+pub async fn of_deployment(
+    state: &AppState,
+    caller: &Caller,
+    deployment_id: Uuid,
+    q: LogsQuery,
+    place: &Place,
+) -> AppResult<JsonText> {
     let row = repo::compute::deployment(&state.db, deployment_id).await?.ok_or_else(AppError::not_found)?;
     let access = workspace_access(&state.db, &caller.principal, row.workspace_id).await?;
     access.require_in_project(Action::LogsRead, row.project_id)?;
@@ -185,7 +214,7 @@ pub async fn of_deployment(state: &AppState, caller: &Caller, deployment_id: Uui
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
-    page(state, row.project_id, scan).await
+    page(state, row.project_id, scan, place).await
 }
 
 fn event(name: &str, data: &impl Serialize) -> Bytes {

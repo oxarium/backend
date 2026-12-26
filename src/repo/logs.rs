@@ -120,6 +120,8 @@ pub struct ChunkRow {
     pub object_key: String,
     pub first_ts: OffsetDateTime,
     pub last_ts: OffsetDateTime,
+    /// The object's length.
+    pub bytes: i64,
 }
 
 /// Which chunks a scan reads.
@@ -149,7 +151,7 @@ pub async fn next_chunks(
     macro_rules! sql {
         ($key:literal, $cmp:literal, $order:literal) => {
             concat!(
-                "SELECT id, service_id, deployment_id, instance_id, source, object_key, first_ts, last_ts ",
+                "SELECT id, service_id, deployment_id, instance_id, source, object_key, first_ts, last_ts, bytes ",
                 "FROM log_chunks WHERE confirmed_at IS NOT NULL ",
                 "AND ($1::uuid IS NULL OR environment_id = $1) AND ($2::uuid IS NULL OR service_id = $2) ",
                 "AND ($3::uuid IS NULL OR deployment_id = $3) AND ($4::uuid IS NULL OR instance_id = $4) ",

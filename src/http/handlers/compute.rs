@@ -2,9 +2,9 @@
 //! environment runs of them, deployments of pre-built images, the project
 //! summary.
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use http::StatusCode;
 use http::header::CACHE_CONTROL;
 use serde::Deserialize;
@@ -507,7 +507,9 @@ pub async fn environment_logs(
     Query(query): Query<logs::LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
     crate::compute::Part::Logs.require(&state)?;
-    Ok(Json(logs::search(&state, &caller, path_id(&environment_id)?, query).await?))
+    let place = state.answers.begin(Some(caller.principal.person()));
+    let page = logs::search(&state, &caller, path_id(&environment_id)?, query, &place).await?;
+    Ok((Extension(place), page))
 }
 
 pub async fn deployment_logs(
@@ -517,7 +519,9 @@ pub async fn deployment_logs(
     Query(query): Query<logs::LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
     crate::compute::Part::Logs.require(&state)?;
-    Ok(Json(logs::of_deployment(&state, &caller, path_id(&deployment_id)?, query).await?))
+    let place = state.answers.begin(Some(caller.principal.person()));
+    let page = logs::of_deployment(&state, &caller, path_id(&deployment_id)?, query, &place).await?;
+    Ok((Extension(place), page))
 }
 
 pub async fn stream_logs(
