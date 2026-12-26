@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::crypto::{Aad, ct_eq_secret, parse_join_token, sha256};
 use crate::db::spec;
-use crate::domain::{Actor, NodeHealth, NodeStatus};
+use crate::domain::{Actor, NodeHealth, NodeStatus, Pool};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::model::{
