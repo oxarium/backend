@@ -33,6 +33,7 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("database_reach", "whether each Workspace DB answers: the new server finds out itself"),
     ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),
     ("import_follows", "the connection to a moved app's old database, kept for a day: a copy must not keep it longer"),
+    ("alert_messages", "messages on their way: a copy must not tell old news"),
 ];
 
 /// Tables saved with their rows.

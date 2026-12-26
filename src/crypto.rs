@@ -349,6 +349,12 @@ pub enum Aad<'a> {
         group: &'a str,
         field: &'a str,
     },
+    /// What an alert channel has that nobody may read: its address (`url`), the key of its
+    /// signatures (`secret`).
+    AlertChannel {
+        channel_id: Uuid,
+        name: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -504,6 +510,12 @@ impl Aad<'_> {
                 out.extend_from_slice(group.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(field.as_bytes());
+            }
+            Self::AlertChannel { channel_id, name } => {
+                out.extend_from_slice(b"alert-channel/v1/");
+                out.extend_from_slice(channel_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(name.as_bytes());
             }
         }
         out
