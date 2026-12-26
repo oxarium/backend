@@ -156,6 +156,8 @@ pub struct Draft {
     pub settings: Option<Settings>,
     /// It is an app of the catalogue.
     pub catalogue: bool,
+    /// It is added to a project, and called so there.
+    pub addon: Option<String>,
     /// The variables that the project has.
     pub kept: Values,
     pub answers: Values,
@@ -178,6 +180,7 @@ impl Draft {
         let given = Given {
             settings: self.settings.as_ref(),
             catalogue: self.catalogue,
+            addon: self.addon.as_deref(),
             kept: &self.kept,
             answers: &self.answers,
             managed: &self.managed,
