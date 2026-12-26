@@ -444,6 +444,7 @@ volumes:
             name: key.to_owned(),
             node_id: None,
             bytes_used: None,
+            lost_at: None,
         }
     }
 

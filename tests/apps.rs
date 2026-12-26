@@ -14,14 +14,18 @@ use common::agent::SimAgent;
 use common::catalogue::{archive, made};
 use common::http_router::{HttpRouterSim, Routes};
 use common::web::{Answer, FakeWeb, Seen};
-use common::{Auth, TestApp, User};
+use common::{Auth, PASSWORD, TestApp, User};
 use http::StatusCode;
 use oxarium_backend::apps::catalogue;
 use oxarium_backend::compute::controller;
 use oxarium_backend::compute::spec::DB_HOST;
+use oxarium_backend::config::Config;
 use oxarium_backend::crypto::sha256;
-use oxarium_backend::db;
 use oxarium_backend::fleet::scheduler;
+use oxarium_backend::password::PasswordService;
+use oxarium_backend::platform_backup::recover;
+use oxarium_backend::state::AppState;
+use oxarium_backend::{db, names};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -150,14 +154,20 @@ impl Server {
         })
         .await;
         let owner = app.setup_owner().await;
+        names::settle(app.state.config.clone(), &app.db).await;
+        let (node, router) = Self::joined(&app, &owner, "server-1").await;
+        Self { app, owner, node, router, registry: web, goes: Mutex::default() }
+    }
+
+    /// The console starts, and a server with an agent and a router joins it, as the installer leaves them.
+    async fn joined(app: &TestApp, owner: &User, hostname: &str) -> (SimAgent, HttpRouterSim) {
         let fleet = app.start_fleet().await;
         db::ensure_router_workload(&app.state).await.unwrap();
         oxarium_backend::compute::startup(&app.state).await.unwrap();
-
         let token = app.join_token(&owner.auth, "system").await.body["token"].as_str().unwrap().to_owned();
         let mut node = app.agent(&fleet);
         node.version = "0.6.0-sim".to_owned();
-        node.join(&token, "server-1").await.assert(201, "");
+        node.join(&token, hostname).await.assert(201, "");
         node.report(0, json!([]), json!([])).await.assert(200, "");
         let mut skipped = true;
         for _ in 0..100 {
@@ -173,7 +183,31 @@ impl Server {
         let instances = desired["instances"].as_array().unwrap();
         let router = instances.iter().find(|i| i["spec"]["identity"] == "http-router").expect("a router");
         let router = HttpRouterSim::start(&node, router["id"].as_str().unwrap().parse().unwrap()).await;
-        Self { app, owner, node, router, registry: web, goes: Mutex::default() }
+        (node, router)
+    }
+
+    /// This server is gone, and another one got the backup of the platform: the console starts there with
+    /// `config`, and goes on by itself until every app has what it needs of it.
+    async fn restored(&mut self, config: Config) -> recover::Recovered {
+        let db = self.app.db.clone();
+        let done = recover::recover(&config, &db, OffsetDateTime::now_utc(), None).await.unwrap();
+        let passwords = PasswordService::with_params(4, 64, 1, 1).await.unwrap();
+        let state = AppState::new(config, db, passwords).await.unwrap();
+        self.app.router = oxarium_backend::http::router(state.clone());
+        self.app.state = state.clone();
+        let restarts = tokio::spawn(async move { names::restart_apps(&state).await });
+
+        // Nobody stays signed in on a copy.
+        let r = self.app.login(&self.owner.email, PASSWORD).await;
+        self.owner.auth = Auth::Cookie(r.session_cookie().expect("a session"));
+        (self.node, self.router) = Self::joined(&self.app, &self.owner, "server-2").await;
+        while !restarts.is_finished() {
+            self.settle().await;
+            self.run().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        restarts.await.unwrap().unwrap();
+        done
     }
 
     /// A file with the images of this server's registry.
@@ -304,10 +338,16 @@ impl Server {
         panic!("deployment {id} never finished: {}", self.deployment(id).await);
     }
 
-    /// Goes on until nothing changes any more: what has done its work is gone then.
+    /// Goes on until nothing changes any more: what has done its work is gone then, and what served before too.
     async fn rest(&self) -> Containers {
         for _ in 0..4 {
             self.run().await;
+            for later in [
+                "UPDATE instances SET draining_since = now() - interval '1 hour' WHERE draining_since IS NOT NULL",
+                "UPDATE compute_attention SET due_at = now()",
+            ] {
+                sqlx::query(later).execute(&self.app.owner_db).await.unwrap();
+            }
             self.settle().await;
         }
         self.asked().await
@@ -835,6 +875,118 @@ async fn a_restart_takes_the_variables_of_now() {
     let r = server.app.post(&update, &owner.auth, json!({})).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     assert_eq!(r.body["errors"], json!([{ "field": "values.WELCOME", "code": "required" }]));
+}
+
+#[tokio::test]
+async fn what_was_before_comes_back() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+    let before = server.rest().await;
+    let same = |other: &Containers| {
+        assert_eq!(other.names(), ["db", "web"]);
+        for name in ["db", "web"] {
+            let (old, new) = (before.spec(name), other.spec(name));
+            let of = |spec: &Value| (spec["image"].clone(), spec["secret_env"].clone(), disks_of(spec).len());
+            assert_eq!((of(old), disks_of(old)), (of(new), disks_of(new)), "{name}");
+        }
+    };
+
+    // A version whose job fails gets no further.
+    let broken = server.file(NOTES).replace("acme/web:1", "acme/web:3");
+    server.goes.lock().unwrap().insert("setup", json!({ "app": { "exit_code": 3 } }));
+    let d = server.finish(server.update(project, json!({ "compose": broken })).await).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+    assert_eq!(d["status_detail"], "service `setup`: it ended with code 3");
+    server.goes.lock().unwrap().clear();
+    same(&server.rest().await);
+
+    // Another one goes well, and the one before it can still be had back: its file, its job and its disks.
+    let d = server.finish(server.update(project, json!({ "compose": server.file(&second_version()) })).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let r = app.post_empty(&format!("/v1/environments/{environment}/rollback"), &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let d = server.finish(r.id_at("/id")).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    same(&server.rest().await);
+}
+
+#[tokio::test]
+async fn a_server_that_is_too_old_is_said_before() {
+    let mut server = Server::start().await;
+    server.node.version = "0.5.9-sim".to_owned();
+    server.run().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
+    let file = server.file(NOTES);
+    let install = json!({ "compose": file, "name": "Notes" });
+    for (path, body) in [(format!("{path}/check"), json!({ "compose": file })), (path, install)] {
+        app.post(&path, &owner.auth, body).await.assert(StatusCode::CONFLICT, "compute_not_ready");
+    }
+    let projects = app.get(&format!("/v1/workspaces/{}/projects", owner.workspace_id), &owner.auth).await;
+    assert_eq!(projects.body["data"], json!([]), "nothing is made");
+}
+
+/// The status messages of an environment's services, by their names.
+async fn messages(server: &Server, environment: Uuid) -> Vec<(String, Value)> {
+    let services = server.services(environment).await.into_iter();
+    let mut all: Vec<_> =
+        services.map(|s| (s["service_name"].as_str().unwrap().to_owned(), s["status_message"].clone())).collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+#[tokio::test]
+async fn an_app_without_its_disks_waits_for_somebody() {
+    let mut server = Server::start().await;
+    let (_, environment, deployment) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+    let before = server.rest().await;
+
+    // Its disks were on the server that is gone. By itself it would be a new app that belongs to whoever comes first.
+    let done = server.restored(server.app.state.config.clone()).await;
+    assert_eq!((done.nodes.len(), done.disk_lost), (1, 1), "{done:?}");
+    assert!(server.rest().await.names().is_empty());
+    let named = |message: Value| {
+        [("db", message.clone()), ("setup", Value::Null), ("web", message)].map(|(name, m)| (name.to_owned(), m))
+    };
+    assert_eq!(messages(&server, environment).await, named(json!("disk_lost")));
+
+    // Somebody says that it begins anew, with the passwords that it had.
+    let d = server.finish(server.restart(environment, json!({})).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert_eq!(after.names(), ["db", "web"]);
+    assert_eq!(password_in(after.spec("web")), password_in(before.spec("web")));
+    assert_eq!(messages(&server, environment).await, named(Value::Null));
+}
+
+/// One without a domain has other names on another machine, and the apps know them from their variables.
+#[tokio::test]
+async fn an_app_on_another_server_has_its_address() {
+    let console = [("PUBLIC_DASHBOARD_URL", "https://203.0.113.5"), ("CONSOLE_UPSTREAMS", "10.90.0.1:8080")];
+    let mut server = Server::with(&[console[0], console[1], ("APPS_DOMAIN", "apps.203-0-113-5.nip.io")]).await;
+    let page = "
+services:
+  web: { image: REGISTRY/acme/web:1, ports: ['80:3000'], environment: { PUBLIC_URL: '${PUBLIC_URL}' } }
+";
+    let (_, _, deployment) = server.install(json!({ "compose": server.file(page), "name": "Page" })).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+    let known = |all: &Containers| {
+        assert_eq!(all.names(), ["web"]);
+        all.spec("web")["secret_env"]["PUBLIC_URL"].as_str().unwrap().to_owned()
+    };
+    let was = known(&server.rest().await);
+    assert!(was.ends_with(".apps.203-0-113-5.nip.io"), "{was}");
+
+    let mut config = server.app.state.config.clone();
+    config.public_dashboard_url = "https://203.0.113.9".to_owned();
+    config.compute.apps_domain = Some("apps.203-0-113-9.nip.io".to_owned());
+    // Nothing of it was on the disks of the lost server: nobody has to say anything.
+    assert_eq!(server.restored(config).await.disk_lost, 0);
+    assert_eq!(known(&server.rest().await), was.replace("203-0-113-5", "203-0-113-9"));
 }
 
 /// `NOTES` with a plain Postgres, as Oxarium has one for the apps.
