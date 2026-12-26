@@ -732,6 +732,49 @@ async fn console_writes_errors_limits_schema_and_extensions() {
     c.drop_test_databases().await;
 }
 
+/// The agents of one person write in ten databases at once, two in each: none waits for room for its answer, as a fifth
+/// one did while each kept 4 MiB free. And once others have all the room, a statement that wrote has still run once.
+#[tokio::test]
+async fn statements_that_write_wait_for_no_room() {
+    let c = Cluster::start().await;
+    let auth = &c.owner.auth;
+    let mut ids = Vec::new();
+    for n in 0..10 {
+        let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, &format!("shop-{n}")).await;
+        ids.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
+    }
+    let write = |id: Uuid, sql: &str| c.query(auth, id, json!({ "sql": sql, "read_only": false }));
+    let began = Instant::now();
+    let sleep = "SELECT 'written' FROM pg_sleep(2)";
+    let answers = futures_util::future::join_all(ids.iter().chain(&ids).map(|id| write(*id, sleep))).await;
+    let took = began.elapsed();
+    for answer in &answers {
+        answer.assert(StatusCode::OK, "");
+        assert_eq!((&answer.body["rows"], &answer.body["truncated"]), (&json!([["written"]]), &json!(false)));
+    }
+    println!("{} statements of 2 s at once: {took:?}", answers.len());
+    assert!(took < Duration::from_secs(4), "one after the other: {took:?}");
+
+    let others = c.app.state.answers.begin(Some(Uuid::nil()));
+    assert!(others.grow(oxarium_backend::http::answers::BYTES_MAX));
+    write(ids[0], "CREATE TABLE notes (text text)").await.assert(StatusCode::OK, "");
+    let insert = "INSERT INTO notes SELECT repeat('x', 1000) FROM generate_series(1, 100) RETURNING text";
+    let r = write(ids[0], insert).await;
+    r.assert(StatusCode::OK, "");
+    let rows = r.body["rows"].as_array().unwrap().len();
+    assert!((1..100).contains(&rows), "{rows} rows");
+    assert_eq!((&r.body["truncated"], &r.body["row_count"]), (&json!(true), &json!(rows)));
+    assert_eq!(r.body["command_tag"], "INSERT 0 100");
+    // One that reads has no answer, and may be sent again.
+    let read = || c.query(auth, ids[0], json!({ "sql": "SELECT text FROM notes" }));
+    read().await.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    drop(others);
+    let r = read().await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["rows"].as_array().unwrap().len(), 100);
+    c.drop_test_databases().await;
+}
+
 // ====================================================================== permissions
 
 #[tokio::test]

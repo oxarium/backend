@@ -12,7 +12,6 @@ use http::{HeaderMap, StatusCode};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::db::console::RESULT_MAX_BYTES;
 use crate::db::model::{
     AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MaintenanceRequest, MoveDatabaseRequest,
     PutAccessRequest, QueryRequest, RestoreNewRequest, RestoreRequest, RevealCredentialsRequest,
@@ -295,13 +294,7 @@ pub async fn query(
     ApiJson(req): ApiJson<QueryRequest>,
 ) -> AppResult<Response> {
     let approval = approval.map(|a| a.0);
-    let person = caller.principal.person();
-    // A statement that writes must not run a second time because there was no room for its answer.
-    let place = if req.read_only == Some(false) {
-        state.answers.wait(person, RESULT_MAX_BYTES).await?
-    } else {
-        state.answers.begin(Some(person))
-    };
+    let place = state.answers.begin(Some(caller.principal.person()));
     let answer = match service::query(&state, &caller, path_id(&database_id)?, approval, req, &place).await? {
         Outcome::Applied(answer) => answer.into_response(),
         Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),

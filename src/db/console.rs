@@ -143,30 +143,35 @@ struct Rows<'a> {
     text: JsonText,
     count: i64,
     place: &'a Place,
+    /// Of a statement that only reads: without room for all of them there is no answer, it may be asked for again. One
+    /// that wrote has run, and answers with the rows that there was room for.
+    read_only: bool,
     /// The server had no room for them.
     shed: bool,
 }
 
 impl<'a> Rows<'a> {
-    fn new(place: &'a Place) -> Self {
-        Self { text: JsonText::default(), count: 0, place, shed: false }
+    fn new(place: &'a Place, read_only: bool) -> Self {
+        Self { text: JsonText::default(), count: 0, place, read_only, shed: false }
     }
 
-    /// `false`: the answer would be longer than [`RESULT_MAX_BYTES`] with this row, and is as it was before, or there
-    /// is no answer.
+    /// `false`: the answer has no room for this row, in [`RESULT_MAX_BYTES`] or on the server, and is as it was before,
+    /// or there is no answer.
     fn push(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
         let before = self.text.length();
-        if self.write(columns, row).is_err() {
-            self.text.truncate(before);
-            return false;
+        let written = self.write(columns, row).is_ok();
+        if written && self.place.grow(self.text.length()) {
+            self.count += 1;
+            return true;
         }
-        self.shed = !self.place.grow(self.text.length());
+        self.shed = written && self.read_only;
         if self.shed {
             self.text = JsonText::default();
-            return false;
+            self.place.leave();
+        } else {
+            self.text.truncate(before);
         }
-        self.count += 1;
-        true
+        false
     }
 
     fn write(&mut self, columns: &[Column], row: Vec<Option<String>>) -> std::io::Result<()> {
@@ -276,7 +281,7 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<JsonTe
     let _turn = turn(req.db_ref).await?;
     let work = async {
         let mut conn = open(state, req.db_ref, role).await?;
-        let mut rows = Rows::new(req.place);
+        let mut rows = Rows::new(req.place, req.read_only);
         let mut keep = |columns: &[Column], row| rows.push(columns, row);
         let started = Instant::now();
         let timeout = format!("SET LOCAL statement_timeout = {}", req.timeout_ms);
@@ -452,6 +457,7 @@ pub async fn schema(state: &AppState, db_ref: &str, place: &Place) -> AppResult<
                 columns.push(row);
             } else if shed {
                 columns = Vec::new();
+                place.leave();
             }
             room
         };
@@ -544,7 +550,7 @@ mod tests {
         assert_eq!(json_value(1700, Some("1.10".into())), serde_json::json!("1.10"));
         assert_eq!(json_value(25, None), Value::Null);
         let tag = StatementResult { command_tag: "INSERT 0 5".into(), ..Default::default() };
-        assert_eq!(row_count(&tag, &Rows::new(&Answers::default().begin(None))), 5);
+        assert_eq!(row_count(&tag, &Rows::new(&Answers::default().begin(None), false)), 5);
     }
 
     async fn said(rows: Rows<'_>, columns: &[QueryColumn]) -> String {
@@ -560,7 +566,7 @@ mod tests {
         let row = |n: &str, text: Option<&str>| vec![Some(n.to_owned()), text.map(str::to_owned), Some("t".to_owned())];
         let answers = Answers::default();
         let place = answers.begin(None);
-        let mut rows = Rows::new(&place);
+        let mut rows = Rows::new(&place, true);
         assert!(rows.push(&columns, row("7", Some("a \"b\"\n\u{1}"))));
         assert!(rows.push(&columns, row("8", None)));
         // Six bytes of the answer for each of its own: it would fit as it was sent, and does not as it is answered.
@@ -575,14 +581,35 @@ mod tests {
             )
         );
         assert_eq!(
-            said(Rows::new(&place), &[]).await,
+            said(Rows::new(&place, true), &[]).await,
             r#"{"columns":[],"rows":[],"row_count":0,"truncated":true,"command_tag":"SELECT","duration_ms":3}"#
         );
-        // Somebody else has all the room: a short result finds its place, a long one is let go.
+    }
+
+    #[test]
+    fn without_room_a_read_has_no_answer_and_a_write_the_rows_it_has() {
+        const HALF: usize = 512 * 1024;
+        let columns = [Column { name: "c".into(), type_oid: 25 }];
+        // Somebody else leaves a mebibyte of the room.
+        let answers = Answers::default();
         let other = answers.begin(Some(uuid::Uuid::nil()));
-        let mut rows = Rows::new(&place);
-        assert!(other.grow(BYTES_MAX) && rows.push(&columns, row("1", Some("short"))));
-        assert!(!rows.push(&columns, row("2", Some(&"x".repeat(100_000)))));
-        assert!(rows.shed && rows.text.length() == 0);
+        assert!(other.grow(BYTES_MAX - 2 * HALF));
+        for read_only in [true, false] {
+            let place = answers.begin(None);
+            let mut rows = Rows::new(&place, read_only);
+            let mut push = |bytes: usize| rows.push(&columns, vec![Some("x".repeat(bytes))]);
+            assert!(push(10) && push(HALF) && !push(HALF), "read only: {read_only}");
+            let kept = if read_only { (0, true, 0) } else { (HALF + 10 + 2 * 4 + 1, false, 3 * HALF / 2) };
+            assert_eq!((rows.text.length(), rows.shed, answers.held() - (BYTES_MAX - 2 * HALF)), kept);
+        }
+        // Nothing is left: a short result needs no room, whoever has it all.
+        assert!(other.grow(BYTES_MAX));
+        for read_only in [true, false] {
+            let place = answers.begin(None);
+            let mut rows = Rows::new(&place, read_only);
+            let mut push = |bytes: usize| rows.push(&columns, vec![Some("x".repeat(bytes))]);
+            assert!(push(10) && !push(100_000), "read only: {read_only}");
+            assert_eq!((rows.count, rows.shed), (1, read_only));
+        }
     }
 }

@@ -16,7 +16,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::response::{IntoResponse, Response};
@@ -24,7 +23,7 @@ use http::header::CONTENT_TYPE;
 use hyper::body::{Frame, SizeHint};
 use uuid::Uuid;
 
-use crate::error::{AppError, AppResult};
+use crate::error::AppError;
 use crate::http::inflight::note_shed;
 
 /// Bytes of the answers that are counted, on the listener.
@@ -35,11 +34,6 @@ pub const PERSON_MAX: usize = BYTES_MAX / 3;
 pub const UNCOUNTED_MAX: usize = 16 * 1024;
 /// What an answer's place grows by at least.
 const STEP: usize = 256 * 1024;
-
-/// How long a request waits for the room that its answer may need ([`Answers::wait`]).
-const WAIT: Duration = Duration::from_secs(3);
-/// How often it looks.
-const LOOK: Duration = Duration::from_millis(50);
 
 /// On an answer that is made while it is sent, however long it is (a response extension).
 #[derive(Clone, Copy, Debug)]
@@ -104,15 +98,16 @@ pub struct Place {
 }
 
 impl Place {
-    /// Room for `bytes` in all, while the answer is still being read. `false`: there is none, and what it had is given
-    /// back; whoever reads the answer lets go of it. So of two that grow side by side one gets to its end.
+    /// Room for `bytes` in all, while the answer is still being read. `false`: there is none, and it keeps what it has.
     pub fn grow(&self, bytes: usize) -> bool {
-        let room = bytes <= self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
-            || self.hold(bytes.next_multiple_of(STEP), false);
-        if !room {
-            self.held.give_back();
-        }
-        room
+        bytes <= self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
+            || self.hold(bytes.next_multiple_of(STEP), false)
+    }
+
+    /// Gives back what it has, once whoever reads the answer has let go of it: of two that grow side by side one gets to
+    /// its end.
+    pub fn leave(&self) {
+        self.held.give_back();
     }
 
     /// `anyway`: whether there is room or not.
@@ -262,20 +257,6 @@ impl Answers {
         place.hold(bytes, anyway).then_some(place)
     }
 
-    /// Room for an answer of up to `bytes`, before the work for it that must not be done twice; it goes with the answer
-    /// as an extension. `503 overloaded` when there is none for [`WAIT`].
-    pub async fn wait(&self, person: Uuid, bytes: usize) -> AppResult<Place> {
-        let taken = async {
-            loop {
-                if let Some(place) = self.take(Some(person), bytes, false) {
-                    return place;
-                }
-                tokio::time::sleep(LOOK).await;
-            }
-        };
-        tokio::time::timeout(WAIT, taken).await.map_err(|_| no_room())
-    }
-
     /// The answer to a request of `person` as it goes out, a large one with its place. `again`: the request may be sent
     /// once more, and is asked to be where there is no room.
     pub fn keep(&self, mut answer: Response, person: Option<Uuid>, again: bool) -> Response {
@@ -283,9 +264,9 @@ impl Answers {
         if length <= UNCOUNTED_MAX || answer.extensions().get::<InPieces>().is_some() {
             return answer;
         }
-        // What was kept free for it is given back: it counts as long as it has become.
-        let waited = answer.extensions_mut().remove::<Place>().is_some();
-        match self.take(person, length, waited || !again) {
+        // Counted while it was read, it goes out in any case, and counts as long as it has become.
+        let read = answer.extensions_mut().remove::<Place>().is_some();
+        match self.take(person, length, read || !again) {
             Some(place) => answer.map(|inner| Body::new(Counted { inner, place })),
             None => no_room().into_response(),
         }
@@ -300,6 +281,7 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::time::Duration;
 
     use axum::Router;
     use axum::middleware::from_fn_with_state;
@@ -365,7 +347,10 @@ mod tests {
         // Each as long as all that one person may have.
         for step in 1..=PERSON_MAX / STEP {
             for (place, on) in two.iter().zip(&mut on) {
-                *on = *on && place.grow(step * STEP);
+                if *on && !place.grow(step * STEP) {
+                    *on = false;
+                    place.leave();
+                }
             }
         }
         assert_eq!((on, answers.held()), ([false, true], PERSON_MAX));
@@ -419,11 +404,11 @@ mod tests {
         // Its request has changed something.
         let changed = answers.keep(of(MIB), person(2), false);
         assert_eq!((changed.status(), answers.held()), (StatusCode::OK, BYTES_MAX + MIB));
-        // Room was kept free for it.
-        let mut waited = of(MIB);
-        waited.extensions_mut().insert(answers.take(person(3), 4 * MIB, true).unwrap());
-        let waited = answers.keep(waited, person(3), true);
-        assert_eq!((waited.status(), answers.held()), (StatusCode::OK, BYTES_MAX + 2 * MIB));
+        // It was counted while it was read.
+        let mut read = of(MIB);
+        read.extensions_mut().insert(answers.take(person(3), 4 * MIB, true).unwrap());
+        let read = answers.keep(read, person(3), true);
+        assert_eq!((read.status(), answers.held()), (StatusCode::OK, BYTES_MAX + 2 * MIB));
     }
 
     /// A listener whose every answer is as long as the path says, and the count of its answers.
