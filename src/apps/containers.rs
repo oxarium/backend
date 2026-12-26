@@ -13,6 +13,7 @@ use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::restores;
 use super::source::{self, Draft, Source};
 use crate::compute::config::{Health, ServiceConfig, of_a_compose_file};
 use crate::compute::spec;
@@ -201,7 +202,10 @@ async fn write(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_>, rea
         return Ok(Prepared::Failed(sentence));
     }
     let disks: Vec<(&str, &str)> = ready.volumes.iter().map(|volume| (&*volume.key, &*volume.name)).collect();
-    let rows = repo::apps::ensure_volumes(conn, env.project_id, env.id, &disks).await?;
+    let rows = match restores::disks_for(conn, env.project_id, env.id, d.id, &disks).await? {
+        Ok(rows) => rows,
+        Err(why) => return Ok(Prepared::Failed(why)),
+    };
     let mut names: Vec<String> = ready.provided().flat_map(|(_, access)| access.names.iter().cloned()).collect();
     names.sort_unstable();
     names.dedup();

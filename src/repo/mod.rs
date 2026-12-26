@@ -42,6 +42,7 @@ pub mod analytics_shards;
 pub mod app_backups;
 pub mod app_catalogue;
 pub mod app_databases;
+pub mod app_restores;
 pub mod approvals;
 pub mod apps;
 pub mod audit;

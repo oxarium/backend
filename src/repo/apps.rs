@@ -393,13 +393,17 @@ pub async fn volumes_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<(Uui
     .await
 }
 
-/// Its server has been told to delete it. Without an answer it is told again later.
-pub async fn volume_deleting(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE service_volumes SET delete_after = now() + interval '2 hours' WHERE id = $1")
-        .bind(id)
-        .execute(db)
-        .await
-        .map(|_| ())
+/// Its server is told to delete it. Without an answer it is told again later. `false`: somebody has taken it
+/// back since. The caller holds the server.
+pub async fn volume_deleting(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_volumes SET delete_after = now() + interval '2 hours' \
+         WHERE id = $1 AND deleted_at IS NOT NULL AND delete_after <= now()",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected() == 1)
 }
 
 /// What became of it: gone, or tried again after an hour. Any id that is no disk of an app is passed over.

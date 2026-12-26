@@ -243,6 +243,7 @@ impl Waiting {
             ApprovalAction::AuthPasskeys => "change the passkeys of its users".into(),
             ApprovalAction::DataApiUpdate => "change the Data API".into(),
             ApprovalAction::AppBackup => "back up the app's disks".into(),
+            ApprovalAction::AppRestore => "bring the app's disks back from a backup".into(),
             ApprovalAction::AppBackupSettings => "change how the app is backed up".into(),
         }
     }

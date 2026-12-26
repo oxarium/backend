@@ -1202,23 +1202,47 @@ pub async fn rollback(
                 .ok_or_else(no_rollback_target)?
         }
     };
-    if target.status != DeploymentStatus::Ready
-        || Some(target.id) == env.active_deployment_id
-        // Past retention: its images may be gone.
-        || repo::settings::is_pruned(&mut *tx, target.id).await?
-    {
+    if Some(target.id) == env.active_deployment_id {
         return Err(no_rollback_target());
     }
-    let services = reuse(&repo::compute::deployment_services(&mut *tx, &[target.id]).await?);
-    if services.is_empty() {
-        return Err(no_rollback_target());
-    }
-    let schema_newer = repo::migrations::schema_newer_than(&mut *tx, env.id, target.number).await?;
-    let row = insert_plan(
+    let row = roll_back_to(&mut tx, state, &env, &target, &audit.actor).await?.ok_or_else(no_rollback_target)?;
+    audit_created(
         &mut tx,
+        &audit,
+        &env,
+        &row,
+        "deployment.rolled_back",
+        json!({ "to_deployment_id": target.id, "to_number": target.number }),
+    )
+    .await?;
+    let id = row.id;
+    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    load_view(state, id).await
+}
+
+/// A deployment with the images of an earlier one of the environment. `Ok(None)`: it never became ready, or
+/// its images are gone. The caller holds the environment's lock and audits.
+pub async fn roll_back_to(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    target: &DeploymentRow,
+    by: &Actor,
+) -> AppResult<Option<DeploymentRow>> {
+    // Past retention: its images may be gone.
+    if target.status != DeploymentStatus::Ready || repo::settings::is_pruned(&mut *conn, target.id).await? {
+        return Ok(None);
+    }
+    let services = reuse(&repo::compute::deployment_services(&mut *conn, &[target.id]).await?);
+    if services.is_empty() {
+        return Ok(None);
+    }
+    let schema_newer = repo::migrations::schema_newer_than(&mut *conn, env.id, target.number).await?;
+    let row = insert_plan(
+        conn,
         state,
         &Plan {
-            env: &env,
+            env,
             source_type: "deployment",
             source_deployment_id: Some(target.id),
             source_kind: Some("rollback"),
@@ -1232,23 +1256,12 @@ pub async fn rollback(
             schema_newer,
             failure: None,
             services,
-            by: &audit.actor,
+            by,
             fill: None,
         },
     )
     .await?;
-    audit_created(
-        &mut tx,
-        &audit,
-        &env,
-        &row,
-        "deployment.rolled_back",
-        json!({ "to_deployment_id": target.id, "to_number": target.number }),
-    )
-    .await?;
-    let id = row.id;
-    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
-    load_view(state, id).await
+    Ok(Some(row))
 }
 
 /// A `restart` deployment: the images each runtime runs now, released again

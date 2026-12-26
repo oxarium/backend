@@ -18,6 +18,7 @@ use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo;
 use crate::repo::app_backups::{AppRow, BackupRow, DiskRow, Place};
+use crate::repo::app_restores::Shown;
 use crate::repo::audit::Resource;
 use crate::service::AuditCtx;
 use crate::service::projects::project_access;
@@ -45,6 +46,11 @@ pub struct AppBackups {
     check: Check,
     stop_app: bool,
     disks: Vec<BackedUp>,
+    /// The newest time that disks came back from one, or were to.
+    restore: Option<Shown>,
+    /// Until then the last one that came to a good end can be taken back.
+    #[serde(with = "time::serde::rfc3339::option")]
+    undo_until: Option<OffsetDateTime>,
 }
 
 /// The monthly look at everything in the newest backup.
@@ -91,7 +97,7 @@ pub struct DiskChange {
 }
 
 /// The app that a project is, in its production environment.
-async fn app_of(conn: &mut PgConnection, project_id: Uuid) -> AppResult<AppRow> {
+pub(super) async fn app_of(conn: &mut PgConnection, project_id: Uuid) -> AppResult<AppRow> {
     let environment = repo::compute::production_environment(&mut *conn, project_id).await?;
     let environment = environment.ok_or_else(AppError::not_found)?.id;
     repo::app_backups::app(&mut *conn, environment).await?.ok_or_else(AppError::not_found)
@@ -103,7 +109,7 @@ fn home(disks: &[DiskRow]) -> Option<Uuid> {
     disks.iter().filter(|disk| disk.backed_up).find_map(|disk| disk.node_id)
 }
 
-async fn knows(conn: &mut PgConnection, node: Uuid) -> AppResult<bool> {
+pub(super) async fn knows(conn: &mut PgConnection, node: Uuid) -> AppResult<bool> {
     let versions = repo::fleet::agent_versions(&mut *conn, &[node]).await?;
     Ok(agent_knows(versions.get(&node).map(String::as_str), DISKS_SINCE))
 }
@@ -151,6 +157,8 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
         },
         stop_app: app.stop_for_backup,
         disks: disks.into_iter().map(BackedUp::from).collect(),
+        restore: repo::app_restores::shown(&mut *conn, app.environment_id).await?,
+        undo_until: repo::app_restores::last(&mut *conn, app.environment_id).await?.and_then(|last| last.undo_until()),
     })
 }
 
@@ -314,7 +322,7 @@ async fn change_locked(
 // ------------------------------------------------------------------ approvals
 
 /// A token asks. Somebody has to say yes: it is about production.
-async fn hold(
+pub(super) async fn hold(
     conn: &mut PgConnection,
     audit: &AuditCtx,
     app: &AppRow,

@@ -280,7 +280,8 @@ pub struct FieldError {
     /// largest value of the field that fits on the server now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<Option<i64>>,
-    /// `does_not_fit` only: what the server is short of, `memory` or `cpu`.
+    /// `does_not_fit` only: what the server is short of, `memory`, `cpu` or `disk`. For a disk, `limit` is how
+    /// many bytes there are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<&'static str>,
 }

@@ -146,6 +146,8 @@ pub async fn night(
         "SELECT e.id FROM environments e JOIN project_apps a ON a.project_id = e.project_id ",
         nights!(),
         "WHERE e.kind = 'production' \
+           AND NOT EXISTS (SELECT 1 FROM app_restores r \
+                           WHERE r.environment_id = e.id AND r.state IN ('waiting', 'running', 'filled')) \
            AND night.due_at > (SELECT min(v.created_at) FROM service_volumes v \
                                WHERE v.environment_id = e.id AND v.node_id = $1 AND v.backed_up \
                                  AND v.deleted_at IS NULL AND v.lost_at IS NULL) \
@@ -319,6 +321,8 @@ pub async fn sets_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<SetRow>
         set_select!(),
         "WHERE ended_at IS NOT NULL AND delete_after <= now() \
            AND NOT EXISTS (SELECT 1 FROM app_backups b WHERE b.set_id = app_backup_sets.id AND b.state = 'running') \
+           AND NOT EXISTS (SELECT 1 FROM app_restores r \
+                           WHERE r.set_id = app_backup_sets.id AND r.state IN ('waiting', 'running')) \
          ORDER BY delete_after LIMIT $1"
     ))
     .bind(limit)
@@ -368,6 +372,9 @@ pub struct SavedDisk {
     pub files: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<i64>,
+    /// About what it takes on a server: a hole in a file takes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<i64>,
     /// Sockets, devices, and attributes that nobody could take along.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<i64>,
@@ -467,11 +474,15 @@ pub async fn want(db: impl PgExecutor<'_>, id: Uuid, set_id: Uuid, why: &str) ->
     .await
 }
 
-/// What waits for this server the longest: `(backup, its set, why)`.
+/// What waits for this server the longest: `(backup, its set, why)`. While disks of an app come back
+/// from a backup, none is made of it.
 pub async fn waiting(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Option<(Uuid, Uuid, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT b.id, b.set_id, b.why FROM app_backups b JOIN app_backup_sets s ON s.id = b.set_id \
-         WHERE b.state = 'waiting' AND s.node_id = $1 ORDER BY b.id LIMIT 1",
+         WHERE b.state = 'waiting' AND s.node_id = $1 \
+           AND NOT EXISTS (SELECT 1 FROM app_restores r \
+                           WHERE r.environment_id = s.environment_id AND r.state IN ('waiting', 'running', 'filled')) \
+         ORDER BY b.id LIMIT 1",
     )
     .bind(node_id)
     .fetch_optional(db)
@@ -708,6 +719,18 @@ pub struct Ended {
     pub result: Option<Value>,
 }
 
+impl Ended {
+    /// Why it has failed, as `<code>: <text>`. What the console has ended itself has no code.
+    pub fn why(&self) -> &str {
+        match self.message.as_deref() {
+            None => "unknown: the server gave no reason",
+            Some("node removed") => "server_gone: the server is not there any more",
+            Some("deadline exceeded") => "too_late: the server has not come to an end with it",
+            Some(message) => message,
+        }
+    }
+}
+
 pub async fn ended(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Ended>, sqlx::Error> {
     sqlx::query_as(concat!(
         "SELECT id, kind, state = 'succeeded' AS succeeded, message, result FROM operations \
@@ -730,6 +753,34 @@ pub async fn handled(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<(), sqlx::
         .execute(db)
         .await
         .map(|_| ())
+}
+
+/// What a server is to do for the disks of its apps, and the place of the set that it is about. None: the
+/// set is gone.
+pub async fn open_operations(
+    db: impl PgExecutor<'_>,
+    node_id: Uuid,
+) -> Result<Vec<(Uuid, Option<Json<Place>>)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT o.id, s.place FROM operations o LEFT JOIN app_backup_sets s ON s.id::text = o.params->>'set_id' \
+         WHERE o.node_id = $1 AND o.state IN ('pending', 'running') AND o.kind IN ",
+        kinds!()
+    ))
+    .bind(node_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn fail_operation(db: impl PgExecutor<'_>, id: Uuid, error: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE operations SET state = 'failed', message = $2, updated_at = now(), completed_at = now() \
+         WHERE id = $1 AND state IN ('pending', 'running')",
+    )
+    .bind(id)
+    .bind(error)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// A year of nights is no use to anybody here.
@@ -760,12 +811,12 @@ pub async fn record_progress(db: impl PgExecutor<'_>, node_id: Uuid, of: &[(Uuid
     .map(|_| ())
 }
 
-/// The servers that have disks of apps, or have done something for them.
+/// The servers that have disks of apps, or have something to do for them, or have done it.
 pub async fn nodes(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(concat!(
         "SELECT node_id FROM service_volumes WHERE node_id IS NOT NULL AND deleted_at IS NULL \
-         UNION SELECT node_id FROM operations \
-               WHERE handled_at IS NULL AND state IN ('succeeded', 'failed') AND kind IN ",
+         UNION SELECT node_id FROM app_restores WHERE state IN ('waiting', 'running', 'filled') \
+         UNION SELECT node_id FROM operations WHERE handled_at IS NULL AND kind IN ",
         kinds!(),
         " ORDER BY node_id"
     ))

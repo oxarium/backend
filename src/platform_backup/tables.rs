@@ -69,6 +69,7 @@ pub const SAVED: &[&str] = &[
     "app_backup_sets",
     "app_backups",
     "app_databases",
+    "app_restores",
     "app_sources",
     "approvals",
     "audit_events",

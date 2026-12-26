@@ -13,10 +13,11 @@ use std::time::Duration;
 use common::agent::SimAgent;
 use common::catalogue::{archive, made};
 use common::http_router::{HttpRouterSim, Routes};
+use common::s3::{BUCKET, FakeS3};
 use common::web::{Answer, FakeWeb, Seen};
-use common::{Auth, PASSWORD, TestApp, User};
+use common::{Auth, PASSWORD, Resp, TestApp, User};
 use http::StatusCode;
-use oxarium_backend::apps::catalogue;
+use oxarium_backend::apps::{backups, catalogue};
 use oxarium_backend::compute::controller;
 use oxarium_backend::compute::spec::DB_HOST;
 use oxarium_backend::config::Config;
@@ -28,6 +29,7 @@ use oxarium_backend::state::AppState;
 use oxarium_backend::{db, names};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 /// A web page with a database of its own, which is set up before the page starts. `REGISTRY` is the test's.
@@ -1155,4 +1157,320 @@ async fn two_apps_have_one_postgres() {
     assert_eq!(d["status"], "ready", "{d}");
     server.rest().await;
     assert_eq!(in_it().await, [of("Two")]);
+}
+
+// ------------------------------------------------------------------ disks that come back from a backup
+
+/// A server that backs its apps up into a bucket, with `NOTES` on it.
+struct BackedUp {
+    server: Server,
+    _bucket: FakeS3,
+    project: Uuid,
+}
+
+/// The images and the disks of an app's containers.
+fn made_of(containers: &Containers) -> Vec<String> {
+    let of = |(name, i): &(String, Value)| format!("{name}: {} {:?}", i["spec"]["image"], disks_of(&i["spec"]));
+    containers.0.iter().map(of).collect()
+}
+
+/// The disks that a server is to fill, or to delete.
+fn disks_in(orders: &[Value]) -> Vec<String> {
+    let filled = orders.iter().flat_map(|order| order["params"]["disks"].as_array().into_iter().flatten());
+    let of = filled.chain(orders.iter().map(|order| &order["params"])).filter_map(|of| of["volume_id"].as_str());
+    let mut all: Vec<String> = of.map(ToOwned::to_owned).collect();
+    all.sort_unstable();
+    all
+}
+
+impl BackedUp {
+    async fn start() -> Self {
+        let bucket = FakeS3::start().await;
+        let to = [
+            ("BACKUP_S3_ENDPOINT", &*bucket.endpoint),
+            ("BACKUP_S3_BUCKET", BUCKET),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key"),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789"),
+        ];
+        let mut server = Server::with(&to).await;
+        server.node.version = "0.7.0-sim".to_owned();
+        let (project, _, deployment) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+        assert_eq!(server.finish(deployment).await["status"], "ready");
+        server.rest().await;
+        Self { server, _bucket: bucket, project }
+    }
+
+    fn path(&self, what: &str) -> String {
+        format!("/v1/projects/{}/app/{what}", self.project)
+    }
+
+    async fn page(&self) -> Value {
+        let r = self.server.app.get(&self.path("backups"), &self.server.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    /// What the server is to do now of this kind.
+    async fn orders(&self, kind: &str) -> Vec<Value> {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        let operations = r.body["operations"].as_array().unwrap().iter();
+        operations.filter(|order| order["kind"] == kind).cloned().collect()
+    }
+
+    async fn order(&self, kind: &str) -> Value {
+        let mut orders = self.orders(kind).await;
+        assert_eq!(orders.len(), 1, "{kind}: {orders:?}");
+        orders.remove(0)
+    }
+
+    /// The server says what came of an order.
+    async fn says(&self, order: &Value, mut said: Value) {
+        said["id"] = order["id"].clone();
+        let mut body = SimAgent::report_body(0, json!([]), json!([said]));
+        body["agent_version"] = json!(self.server.node.version);
+        loop {
+            let r = self.server.node.call("POST", "/agent/v1/report", Some(&body)).await;
+            if r.status != 429 {
+                return r.assert(200, "");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// The server has filled the disks of a restore.
+    async fn fills(&self, order: &Value) {
+        let of = &order["params"];
+        let result = json!({ "backup_id": of["backup_id"], "files": 6, "bytes": 3000, "left_out": 0 });
+        self.says(order, json!({ "state": "succeeded", "result": result })).await;
+    }
+
+    /// A backup of the app as it is now, whose disks take so much on a server. Answers with its id.
+    async fn back_up(&self, disk_bytes: i64) -> String {
+        let r = self.server.app.post_empty(&self.path("backups"), &self.server.owner.auth).await;
+        r.assert(StatusCode::CREATED, "");
+        let order = self.order("disks.backup").await;
+        let of = &order["params"];
+        let tree = |disk: &Value| {
+            let name = &disk["name"];
+            json!({ "kind": "disk", "name": name, "files": 3, "bytes": 1500, "disk_bytes": disk_bytes })
+        };
+        let trees: Vec<Value> = of["disks"].as_array().unwrap().iter().map(tree).collect();
+        let result = json!({ "moment": "2026-12-26T02:14:00Z", "whole": true, "trees": trees, "bytes": 3000 });
+        self.says(&order, json!({ "state": "succeeded", "result": result })).await;
+        of["backup_id"].as_str().unwrap().to_owned()
+    }
+
+    async fn asks(&self, auth: &Auth, body: Value) -> Resp {
+        self.server.app.post(&self.path("restore"), auth, body).await
+    }
+
+    /// Asks for the disks of a backup. Answers with the deployment that waits for them.
+    async fn restore(&self, backup: &str) -> Uuid {
+        let r = self.asks(&self.server.owner.auth, json!({ "backup_id": backup })).await;
+        r.assert(StatusCode::CREATED, "");
+        r.id_at("/deployment_id")
+    }
+}
+
+#[tokio::test]
+async fn disks_come_back_from_a_backup() {
+    let notes = BackedUp::start().await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let backup = notes.back_up(50_000_000).await;
+    let update = server.update(notes.project, json!({ "compose": server.file(&second_version()) })).await;
+    assert_eq!(server.finish(update).await["status"], "ready");
+    let before = server.rest().await;
+
+    // The version of then waits for them, and the app goes on meanwhile.
+    let r = notes.asks(&owner.auth, json!({ "backup_id": backup })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["kept_disks"], &r.body["empty_disks"]), (&json!([]), &json!([])));
+    let deployment = r.id_at("/deployment_id");
+    let order = notes.order("disks.restore").await;
+    assert_eq!((&order["params"]["backup_id"], &order["params"]["newest"]), (&json!(backup), &Value::Null));
+    assert!(order["params"]["encryption_key"].is_string() && order["params"]["storage"]["bucket"] == BUCKET);
+    let names: Vec<&Value> = order["params"]["disks"].as_array().unwrap().iter().map(|disk| &disk["name"]).collect();
+    assert_eq!(names, ["data", "files"]);
+    for _ in 0..3 {
+        server.settle().await;
+        assert_eq!(made_of(&server.run().await), made_of(&before));
+    }
+    assert_eq!(server.deployment(deployment).await["status"], "planned");
+    let seen = notes.page().await["restore"].clone();
+    assert_eq!((&seen["state"], &seen["undo"], &seen["backup_id"]), (&json!("running"), &json!(false), &json!(backup)));
+    assert_eq!((&seen["disks"], &seen["deployment_id"]), (&json!(["data", "files"]), &json!(deployment)));
+    let r = notes.asks(&owner.auth, json!({ "backup_id": backup })).await;
+    r.assert(StatusCode::CONFLICT, "deployment_in_progress");
+    // A backup that somebody asks for now is one of what comes back.
+    let r = server.app.post_empty(&notes.path("backups"), &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+
+    notes.fills(&order).await;
+    assert!(notes.orders("disks.backup").await.is_empty());
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:1@"), "{}", after.spec("web"));
+    let mut runs_with: Vec<String> =
+        ["db", "web"].iter().flat_map(|name| disks_of(after.spec(name))).map(|(id, _)| id.to_owned()).collect();
+    runs_with.sort_unstable();
+    let new = disks_in(std::slice::from_ref(&order));
+    assert_eq!(runs_with, new);
+    let page = notes.page().await;
+    assert_eq!((&page["restore"]["state"], &page["restore"]["problem"]), (&json!("done"), &Value::Null));
+    let until = OffsetDateTime::parse(page["undo_until"].as_str().unwrap(), &Rfc3339).unwrap();
+    let left = until - OffsetDateTime::now_utc();
+    assert!(left > time::Duration::hours(23) && left <= time::Duration::hours(24), "{left}");
+    backups::tick(&server.app.state).await;
+    let next = notes.order("disks.backup").await;
+    let of = &next["params"];
+    assert_eq!((&of["based_on"], &of["deployment_id"]), (&json!(backup), &json!(deployment)));
+    let saved = disks_in(std::slice::from_ref(&next));
+    assert!(new.iter().all(|id| saved.contains(id)), "{next}");
+    notes.says(&next, json!({ "state": "failed", "message": "store: the bucket does not answer" })).await;
+
+    // Within a day everything can be as it was before, without anything from the bucket.
+    let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    assert!(notes.orders("disks.restore").await.is_empty());
+    let d = server.finish(r.id_at("/deployment_id")).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(made_of(&server.rest().await), made_of(&before));
+    let page = notes.page().await;
+    assert_eq!((&page["restore"]["state"], &page["restore"]["undo"]), (&json!("done"), &json!(true)));
+    assert_eq!((&page["restore"]["backup_id"], &page["undo_until"]), (&Value::Null, &Value::Null));
+    let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
+    r.assert(StatusCode::CONFLICT, "no_rollback_target");
+
+    // Those that came back are deleted when their day is over, and no other.
+    let later = "UPDATE service_volumes SET delete_after = now() WHERE deleted_at IS NOT NULL";
+    assert!(notes.orders("volume.delete").await.is_empty());
+    sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    server.settle().await;
+    assert_eq!(disks_in(&notes.orders("volume.delete").await), new);
+}
+
+#[tokio::test]
+async fn a_restore_that_goes_wrong_changes_nothing() {
+    let notes = BackedUp::start().await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let backup = notes.back_up(50_000_000).await;
+    let before = made_of(&server.asked().await);
+    let problem = async || {
+        let restore = notes.page().await["restore"].clone();
+        assert_eq!(restore["state"], "failed", "{restore}");
+        format!("{}: {}", restore["problem"].as_str().unwrap(), restore["problem_detail"].as_str().unwrap())
+    };
+    let failed = async |deployment: Uuid, message: &str, error: &str| {
+        let d = server.finish(deployment).await;
+        assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!(message)), "{d}");
+        assert_eq!(made_of(&server.rest().await), before);
+        backups::tick(&server.app.state).await;
+        assert_eq!(problem().await, error);
+        assert_eq!(notes.page().await["undo_until"], Value::Null);
+        d["status_detail"].as_str().unwrap_or_default().to_owned()
+    };
+
+    // The server cannot fill them. What it has of them goes.
+    let deployment = notes.restore(&backup).await;
+    let order = notes.order("disks.restore").await;
+    let why = "no_room: the disks of this backup need 100 MB, and the server has 3 MB for them";
+    notes.says(&order, json!({ "state": "failed", "message": why })).await;
+    assert_eq!(failed(deployment, "restore_failed", why).await, why);
+    let mut gone = disks_in(&[order]);
+    assert_eq!(disks_in(&notes.orders("volume.delete").await), gone);
+
+    // Somebody cancels it while the server is at it.
+    let deployment = notes.restore(&backup).await;
+    let order = notes.order("disks.restore").await;
+    let cancel = format!("/v1/deployments/{deployment}/cancel");
+    server.app.post_empty(&cancel, &owner.auth).await.assert(StatusCode::OK, "");
+    assert_eq!(notes.page().await["restore"]["state"], "failed");
+    notes.fills(&order).await;
+    assert_eq!(made_of(&server.rest().await), before);
+    assert_eq!(problem().await, "canceled: somebody canceled its deployment");
+    gone.extend(disks_in(&[order]));
+
+    // The app does not start with them.
+    let deployment = notes.restore(&backup).await;
+    let order = notes.order("disks.restore").await;
+    notes.fills(&order).await;
+    server.goes.lock().unwrap().insert("setup", json!({ "app": { "exit_code": 3 } }));
+    failed(deployment, "unhealthy", "not_started: the app did not start with these disks").await;
+    server.goes.lock().unwrap().clear();
+    gone.extend(disks_in(&[order]));
+
+    // The server is at something else for a day.
+    let r = server.app.post_empty(&notes.path("backups"), &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let deployment = notes.restore(&backup).await;
+    assert!(notes.orders("disks.restore").await.is_empty());
+    assert_eq!(notes.page().await["restore"]["state"], "waiting");
+    let later = "UPDATE app_restores SET created_at = created_at - interval '25 hours'";
+    sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    backups::tick(&server.app.state).await;
+    let why = "server_away: the server has not come to it within a day";
+    assert_eq!(failed(deployment, "restore_failed", why).await, why);
+
+    server.settle().await;
+    let deleted = disks_in(&notes.orders("volume.delete").await);
+    assert_eq!(deleted.len(), 8);
+    assert!(gone.iter().all(|id| deleted.contains(id)), "{gone:?} {deleted:?}");
+}
+
+#[tokio::test]
+async fn what_a_restore_would_do_is_said_before() {
+    let notes = BackedUp::start().await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let errors = async |body: Value| {
+        let r = notes.asks(&owner.auth, body).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        r.body["errors"].clone()
+    };
+    let error = |field: &str, code: &str| json!([{ "field": field, "code": code }]);
+    assert_eq!(errors(json!({})).await, error("backup_id", "required"));
+    assert_eq!(errors(json!({ "backup_id": "yesterday" })).await, error("backup_id", "invalid_format"));
+    assert_eq!(errors(json!({ "backup_id": Uuid::now_v7() })).await, error("backup_id", "not_found"));
+    let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
+    r.assert(StatusCode::CONFLICT, "no_rollback_target");
+
+    // The disks of now stay beside them for a day, and a twentieth of the server's disk stays free.
+    let large = notes.back_up(60 << 30).await;
+    let does_not_fit =
+        json!([{ "field": "backup_id", "code": "does_not_fit", "resource": "disk", "limit": 90_i64 << 30 }]);
+    assert_eq!(errors(json!({ "backup_id": large })).await, does_not_fit);
+    let backup = notes.back_up(40 << 30).await;
+    assert_eq!(errors(json!({ "backup_id": backup, "version": "newest" })).await, error("version", "invalid_value"));
+
+    let update = server.update(notes.project, json!({ "compose": server.file(&second_version()) })).await;
+    assert_eq!(server.finish(update).await["status"], "ready");
+    server.rest().await;
+    let scopes = ["projects:read", "deployments:write"];
+    let (_, token) = server.app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+    let (_, reads) = server.app.create_token(&owner.auth, owner.workspace_id, &["projects:read"], None).await;
+    let ask = json!({ "backup_id": backup, "version": "now" });
+    notes.asks(&reads, ask.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let r = notes.asks(&token, json!({ "backup_id": large })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = notes.asks(&token, ask).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    assert_eq!((&r.body["action"], &r.body["status"]), (&json!("app.restore"), &json!("pending")));
+    let words = "Bring the disks of Notes back from its backup of 2026-12-26T02:14:00Z, with the version that runs now";
+    assert_eq!(r.body["resource"]["detail"], words);
+    assert!(notes.orders("disks.restore").await.is_empty());
+
+    let approve = format!("/v1/approvals/{}/approve", r.body["id"].as_str().unwrap());
+    server.app.post_empty(&approve, &owner.auth).await.assert(StatusCode::OK, "");
+    let order = notes.order("disks.restore").await;
+    let kept = "SELECT metadata->'kept_disks' FROM audit_events WHERE action = 'app.restore_started'";
+    let kept: Value = sqlx::query_scalar(kept).fetch_one(&server.app.owner_db).await.unwrap();
+    assert_eq!(kept, json!(["uploads"]), "it is not in that backup");
+    notes.fills(&order).await;
+    let deployment = notes.page().await["restore"]["deployment_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+    let after = server.rest().await;
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@"), "{}", after.spec("web"));
+    let (data, _) = disks_of(after.spec("db"))[0];
+    assert!(disks_in(&[order]).contains(&data.to_owned()));
 }

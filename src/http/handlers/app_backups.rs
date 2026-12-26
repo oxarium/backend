@@ -9,6 +9,7 @@ use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
 use crate::http::handlers::path_id;
 use crate::service::app_backups::{self, AppBackups, Change};
+use crate::service::app_restores::{self, RestoreRequest};
 use crate::service::variables::Outcome;
 use crate::state::AppState;
 
@@ -36,6 +37,26 @@ pub async fn change(
 ) -> AppResult<Response> {
     Ok(match app_backups::change(&state, &caller, path_id(&id)?, change).await? {
         Outcome::Applied(page) => Json(page).into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    })
+}
+
+pub async fn restore(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<RestoreRequest>,
+) -> AppResult<Response> {
+    // `201` with the deployment that starts the app, or `202` with the approval that it waits for.
+    Ok(match app_restores::restore(&state, &caller, path_id(&id)?, request).await? {
+        Outcome::Applied(begun) => (StatusCode::CREATED, Json(begun)).into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    })
+}
+
+pub async fn undo(State(state): State<AppState>, Auth(caller): Auth, Path(id): Path<String>) -> AppResult<Response> {
+    Ok(match app_restores::undo(&state, &caller, path_id(&id)?).await? {
+        Outcome::Applied(begun) => (StatusCode::CREATED, Json(begun)).into_response(),
         Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
     })
 }

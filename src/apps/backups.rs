@@ -26,6 +26,8 @@ use crate::repo::audit::Resource;
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
+use super::restores;
+
 pub const BACKUP: &str = "disks.backup";
 
 /// How long backups are kept: all of the last days, and of the time before that the newest of each week.
@@ -42,7 +44,7 @@ const KEEP_HERE: Keep = Keep { days: 3, weeks: 0 };
 const ENDED_DAYS: i32 = 28;
 const ENDED_DAYS_HERE: i32 = 7;
 /// How long a server may be at one thing. The first backup of some terabytes takes a day.
-const DEADLINE_S: i64 = 7 * 86_400;
+pub(super) const DEADLINE_S: i64 = 7 * 86_400;
 /// So often in one night it is tried.
 const TRIES: i64 = 5;
 /// So many backups are passed over in one look because their app has no disk any more.
@@ -68,13 +70,18 @@ pub async fn tick(state: &AppState) {
 async fn look(state: &AppState) -> AppResult<()> {
     repo::app_backups::give_up_waiting(&state.db).await?;
     repo::app_backups::forget_operations(&state.db).await?;
+    repo::app_restores::forget(&state.db).await?;
     for node in repo::app_backups::nodes(&state.db).await? {
         let mut tx = state.db.begin().await?;
         repo::fleet::lock_nodes(&mut tx, &[node]).await?;
         let mut effects = Effects::default();
         match turn(&mut tx, state, node).await {
-            Ok(true) => effects.bumped = repo::fleet::bump_generations(&mut tx, &[node], false).await?,
-            Ok(false) => {}
+            Ok(turn) => {
+                if turn.told {
+                    effects.bumped = repo::fleet::bump_generations(&mut tx, &[node], false).await?;
+                }
+                effects.attention = turn.environments;
+            }
             Err(err) => {
                 tracing::warn!(error = ?err, node_id = %node, "the backups on a server do not go on; next minute again");
                 continue;
@@ -85,18 +92,43 @@ async fn look(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
+/// What has changed on a server.
+#[derive(Default)]
+pub struct Turn {
+    /// It has something new to do.
+    pub told: bool,
+    /// Their deployments have waited for what it has done.
+    pub environments: Vec<Uuid>,
+}
+
 /// What a server has done for the disks of its apps is written down, and it gets the next thing to do. The
-/// caller holds it. `true`: it has something new to do.
-pub async fn turn(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppResult<bool> {
+/// caller holds it.
+pub async fn turn(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppResult<Turn> {
+    give_up_moved(conn, state, node).await?;
+    let mut environments = restores::give_up_waiting(conn, node).await?;
     let ended = repo::app_backups::ended(&mut *conn, node).await?;
     for of in &ended {
-        if of.kind == BACKUP {
-            settle(conn, of).await?;
+        match of.kind.as_str() {
+            BACKUP => settle(conn, of).await?,
+            restores::RESTORE => environments.extend(restores::settle(conn, of).await?),
+            _ => {}
         }
     }
     let ids: Vec<Uuid> = ended.iter().map(|of| of.id).collect();
     repo::app_backups::handled(&mut *conn, &ids).await?;
-    next(conn, state, node).await
+    Ok(Turn { told: next(conn, state, node).await?, environments })
+}
+
+/// What a server was told about a place that the installation has no way into any more never reaches it
+/// ([`inject`]).
+async fn give_up_moved(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppResult<()> {
+    for (operation, place) in repo::app_backups::open_operations(&mut *conn, node).await? {
+        if place.is_none_or(|place| way_in(&state.config, &place).is_none()) {
+            let error = "moved: nobody has the way into the storage of these backups any more";
+            repo::app_backups::fail_operation(&mut *conn, operation, error).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Gives a server the next thing to do, if it answers and has nothing to do. The caller holds it. `true`: it
@@ -107,6 +139,9 @@ pub async fn next(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppR
     let agent = repo::app_backups::idle(&mut *conn, node).await?;
     if !agent_knows(agent.as_deref(), DISKS_SINCE) {
         return Ok(false);
+    }
+    if let Some(restore) = repo::app_restores::waiting(&mut *conn, node).await? {
+        return restores::begin(conn, &restore).await;
     }
     let place = Place::of(storage);
     for _ in 0..PASSED_OVER {
@@ -246,6 +281,7 @@ struct Tree {
     name: String,
     files: i64,
     bytes: i64,
+    disk_bytes: Option<i64>,
     #[serde(default)]
     left_out: i64,
 }
@@ -254,7 +290,7 @@ struct Tree {
 async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<()> {
     let Some(of) = repo::app_backups::running(&mut *conn, ended.id).await? else { return Ok(()) };
     if !ended.succeeded {
-        let error = ended.message.as_deref().unwrap_or("unknown: the server gave no reason");
+        let error = ended.why();
         let went_well = repo::app_backups::failed(&mut *conn, &of, error).await?;
         // Said once, and not every hour of every night in which a bucket is away.
         if went_well || of.why != "night" {
@@ -277,6 +313,7 @@ async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<()> {
     let disk = |tree: &Tree| SavedDisk {
         files: Some(tree.files),
         bytes: Some(tree.bytes),
+        disk_bytes: tree.disk_bytes,
         left_out: Some(tree.left_out).filter(|left_out| *left_out > 0),
         ..named(&tree.name)
     };
@@ -315,7 +352,7 @@ async fn say_failed(conn: &mut PgConnection, of: &Running, error: &str) -> AppRe
 
 /// The installation's way into a place that it has used: the storage in use, or the one on this server that
 /// a bucket has replaced. None: it has none any more.
-fn way_in(config: &Config, place: &Place) -> Option<(BackupStorage, Option<Root>)> {
+pub fn way_in(config: &Config, place: &Place) -> Option<(BackupStorage, Option<Root>)> {
     let is = |storage: &BackupStorage| storage.endpoint == place.endpoint && storage.bucket == place.bucket;
     let in_use = config.databases.backup.as_ref().filter(|storage| is(storage));
     let (storage, root) = match in_use {

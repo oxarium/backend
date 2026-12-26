@@ -22,6 +22,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::apps::containers::{self, Beginning, Databases, Prepared};
+use crate::apps::restores::{self, Gate};
 use crate::compute::config::{ServiceConfig, of_a_compose_file};
 use crate::compute::release::{self, Drain, Observed, Phase, Report, ServiceState, Step, Strategy};
 use crate::compute::spec::{self, Routers, SpecInput};
@@ -553,6 +554,14 @@ async fn advance(
             transition(conn, d, S::Planned).await
         }
         S::Planned => {
+            // Its disks come back from a backup before it begins. What serves goes on meanwhile.
+            if d.app_source_id.is_some() {
+                match restores::gate(conn, d.id).await? {
+                    Gate::Open => {}
+                    Gate::Closed => return Ok(false),
+                    Gate::Failed(why) => return fail(conn, cx, cap, world, d, "restore_failed", &why).await,
+                }
+            }
             // Destructive migrations on production wait for an admin,
             // whoever deploys (compute.md "Permissions and approvals").
             let destructive =
@@ -1203,6 +1212,9 @@ async fn release_step(
                         (wanted(rt, config, true) > 0).then_some((i64::from(compose.cpu_millis), compose.memory_bytes))
                     })
                     .collect();
+                if cx.home.is_none() {
+                    cx.home = restores::home(conn, d.id).await?;
+                }
                 match home(conn, cx, cap, world, &each, Some(d.created_at)).await? {
                     Ok(node) if cap.is_silent(node) => {
                         cx.again(CAPACITY_RETRY_S);
@@ -1404,6 +1416,8 @@ async fn switch(
     services: &[DeploymentServiceRow],
 ) -> AppResult<()> {
     forget_images(conn, cx, d).await?;
+    // The disks that it has waited for are the app's now. This locks their server: before any instance.
+    let restored = if d.app_source_id.is_some() { restores::take_place(conn, d.id).await? } else { None };
     let version = d.variables_version.unwrap_or(world.env.variables_version);
     let mut draining = Vec::new();
     let mut gone = Vec::new();
@@ -1453,6 +1467,10 @@ async fn switch(
     .await?;
     repo::compute::set_active_deployment(&mut *conn, world.env.id, d.id).await?;
     audit(conn, d, &world.env, "deployment.ready", json!({ "source": d.source_type })).await?;
+    if let Some(of) = restored {
+        let action = if of.undoes.is_some() { "app.restore_undone" } else { "app.restored" };
+        audit(conn, d, &world.env, action, json!({ "backup_id": of.backup_id })).await?;
+    }
     cx.routes = true;
     if managed_changed(conn, cx.state, world.env.id, d).await? {
         cx.restarts.push(world.env.id);

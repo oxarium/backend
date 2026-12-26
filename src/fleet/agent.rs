@@ -894,9 +894,10 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     leave_out_long(&mut tx, node_id, &mut operations).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
     repo::app_backups::record_progress(&mut *tx, node_id, &disks).await?;
+    let mut turn = crate::apps::backups::Turn::default();
     if finished > 0 && crate::apps::on(&state.config) {
         // What it does next is in its state at once: the generation goes up below.
-        crate::apps::backups::turn(&mut tx, state, node_id).await?;
+        turn = crate::apps::backups::turn(&mut tx, state, node_id).await?;
     }
     let DatabaseChanges { pools: pools_changed, on_its_own, apps: app_databases_changed } =
         record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
@@ -908,6 +909,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     } else {
         Vec::new()
     };
+    attention.append(&mut turn.environments);
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
     let mut builds_changed = false;
     for i in report.instances.iter().filter(|i| i.build.is_some()) {
