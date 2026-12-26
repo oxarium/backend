@@ -3,6 +3,9 @@
 //! (https://docs.midtrans.com/).
 
 use http::HeaderMap;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
 use time::{OffsetDateTime, UtcOffset};
@@ -16,6 +19,31 @@ use crate::billing::model::{Method, ProviderKind};
 use crate::outbound::Request;
 
 pub struct Midtrans;
+
+/// What is read of a notice, as it stands there. Its signature is one of its fields, so it is read before anybody knows
+/// who sent it: nothing is made of the rest.
+#[derive(Deserialize)]
+struct Notice<'a> {
+    #[serde(borrow, default)]
+    order_id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    status_code: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    gross_amount: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    signature_key: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    transaction_status: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    refund_amount: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    refunds: Option<&'a RawValue>,
+}
+
+/// A text of a notice; empty when there is something else, or nothing.
+fn text(field: Option<&RawValue>) -> String {
+    field.and_then(|field| serde_json::from_str(field.get()).ok()).unwrap_or_default()
+}
 
 const TEST: &str = "https://api.sandbox.midtrans.com";
 const LIVE: &str = "https://api.midtrans.com";
@@ -264,20 +292,19 @@ impl Provider for Midtrans {
         body: &[u8],
         _now: OffsetDateTime,
     ) -> Result<Notification, NotificationError> {
-        let json: Value = serde_json::from_slice(body).map_err(|_| NotificationError::Unverified)?;
-        let field = |name: &str| json[name].as_str().unwrap_or("");
-        let (order_id, status_code, gross_amount) = (field("order_id"), field("status_code"), field("gross_amount"));
+        let notice: Notice<'_> = serde_json::from_slice(body).map_err(|_| NotificationError::Unverified)?;
+        let order_id = text(notice.order_id);
         let server_key = credentials.get("server_key");
         if server_key.is_empty() {
             return Err(NotificationError::Unverified);
         }
         let mut hasher = Sha512::new();
-        for part in [order_id, status_code, gross_amount, server_key] {
+        for part in [order_id.as_str(), &text(notice.status_code), &text(notice.gross_amount), server_key] {
             hasher.update(part.as_bytes());
         }
         let expected = hasher.finalize();
         let given = data_encoding::HEXLOWER_PERMISSIVE
-            .decode(field("signature_key").as_bytes())
+            .decode(text(notice.signature_key).as_bytes())
             .map_err(|_| NotificationError::Unverified)?;
         if !ct_eq(&expected, &given) {
             return Err(NotificationError::Unverified);
@@ -288,11 +315,15 @@ impl Provider for Midtrans {
         // No event id: order + status + what tells two refund notices apart.
         let event_key = brief(&format!(
             "{order_id}:{}:{}:{}",
-            field("transaction_status"),
-            field("refund_amount"),
-            json["refunds"].as_array().map_or(0, Vec::len)
+            text(notice.transaction_status),
+            text(notice.refund_amount),
+            // Entries without a size: their number is all there is.
+            notice
+                .refunds
+                .and_then(|list| serde_json::from_str::<Vec<IgnoredAny>>(list.get()).ok())
+                .map_or(0, |l| l.len())
         ));
-        Ok(Notification { event_key, target: Target::Reference(order_id.to_owned()) })
+        Ok(Notification { event_key, target: Target::Reference(order_id) })
     }
 }
 
