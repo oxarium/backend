@@ -4,7 +4,8 @@
 //! id and the names of the fields, never a value; the relay moves it into
 //! the workspace's audit log ([`record_rows`]). Reads are counted per key
 //! and hour and written as one event when the hour is over ([`read`],
-//! [`flush_reads`]).
+//! [`flush_reads`]). What an end user does with the button of a mail
+//! ([`crate::enduser::not_me`]) goes the same way, without a key.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -30,6 +31,14 @@ const ACTIONS: [&str; 6] = [
     "auth.link_generated",
     "auth.factor_deleted",
 ];
+/// The outbox row of an end user's "that was not me", which the log has as
+/// [`NOT_ME`]. An older replica drops it, and tells no project's webhook.
+const NOT_ME_ROW: &str = "auth.not_me";
+const NOT_ME: &str = "user.not_me";
+/// What the log takes over of a row: of an admin call the first four, of a
+/// "that was not me" the others.
+const SAID: [&str; 10] =
+    ["fields", "soft", "type", "kinds", "about", "changed_at", "password", "ways", "recovery_codes", "second_step"];
 /// The action of the hourly count of reads.
 const READ: &str = "auth.users_read";
 
@@ -186,34 +195,42 @@ pub struct Row<'a> {
     pub id: Uuid,
     /// When the change was made: the outbox row's `created_at`.
     pub created_at: OffsetDateTime,
-    pub project_id: Uuid,
+    /// None: it is about a person, who has accounts in many.
+    pub project_id: Option<Uuid>,
     pub event_type: &'a str,
     pub payload: &'a Value,
 }
 
-/// Whether an outbox row is an admin call's audit event, not a webhook's.
+/// Whether an outbox row is for the audit log and not for a webhook.
 pub fn is_audit(event_type: &str) -> bool {
     event_type.starts_with("auth.")
 }
 
-/// Writes admin calls' events into the audit log, in the relay's
-/// transaction; `workspace` is the project's, as the control plane knows it.
+/// Writes the rows into the audit log, in the relay's transaction;
+/// `workspace` is the project's, as the control plane knows it, or the one
+/// whose database a row without a project is from.
 pub async fn record_rows(cp: &mut sqlx::PgConnection, rows: &[(Row<'_>, Uuid)]) -> Result<(), sqlx::Error> {
     for (row, workspace) in rows {
-        let Some(action) = ACTIONS.into_iter().find(|a| *a == row.event_type) else {
-            tracing::warn!(event_type = row.event_type, "an audit row of an unknown action dropped");
-            continue;
-        };
         let audit = row.payload.get("audit").cloned().unwrap_or_default();
         let id = |name: &str| audit.get(name).and_then(Value::as_str).and_then(|s| Uuid::try_parse(s).ok());
-        let (Some(key_id), Some(account)) = (id("key_id"), id("account")) else {
-            tracing::warn!(event_type = row.event_type, "an audit row without key or account dropped");
+        let by_user = row.event_type == NOT_ME_ROW;
+        let action = if by_user { Some(NOT_ME) } else { ACTIONS.into_iter().find(|a| *a == row.event_type) };
+        let actor = if by_user {
+            // As when they delete their account: the log knows no end users.
+            Some(Actor::from_columns("system", None, "end user".to_owned()))
+        } else {
+            let name = audit.get("key_name").and_then(Value::as_str).unwrap_or("secret key");
+            id("key_id").map(|key_id| Actor::token(key_id, name))
+        };
+        let (Some(action), Some(actor), Some(account)) = (action, actor, id("account")) else {
+            tracing::warn!(event_type = row.event_type, "an audit row of an unknown action, key or account dropped");
             continue;
         };
-        let name = audit.get("key_name").and_then(Value::as_str).unwrap_or("secret key");
-        let actor = Actor::token(key_id, name);
         let mut metadata = serde_json::Map::new();
-        for field in ["fields", "soft", "type", "kinds"] {
+        if by_user {
+            metadata.insert("actor".to_owned(), "user".into());
+        }
+        for field in SAID {
             if let Some(value) = audit.get(field) {
                 metadata.insert(field.to_owned(), value.clone());
             }
@@ -223,7 +240,7 @@ pub async fn record_rows(cp: &mut sqlx::PgConnection, rows: &[(Row<'_>, Uuid)]) 
             actor: &actor,
             action,
             resource: Some(Resource::new("end_user", account, "")),
-            project_id: Some(row.project_id),
+            project_id: row.project_id,
             ip: None,
             metadata: Value::Object(metadata),
             reason: None,

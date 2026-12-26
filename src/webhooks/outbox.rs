@@ -141,8 +141,8 @@ async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppRes
     use crate::enduser::gotrue::admin::audit;
     let projects: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
     let mut cp = state.db.begin().await?;
-    // The admin calls' audit events go into the audit log, under the
-    // workspace the control plane knows for their project.
+    // What is for the audit log goes there, under the workspace the control
+    // plane knows for its project. Without one it is about a person of this.
     if rows.iter().any(|r| audit::is_audit(&r.event_type)) {
         let owners: Vec<(Uuid, Uuid)> =
             sqlx::query_as("SELECT id, workspace_id FROM projects WHERE id = ANY($1) AND workspace_id = $2")
@@ -154,12 +154,14 @@ async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppRes
             .iter()
             .filter(|r| audit::is_audit(&r.event_type))
             .filter_map(|r| {
-                let project_id = r.project_id?;
-                let workspace = owners.iter().find(|(p, _)| *p == project_id)?.1;
+                let workspace = match r.project_id {
+                    Some(project_id) => owners.iter().find(|(p, _)| *p == project_id)?.1,
+                    None => workspace,
+                };
                 let row = audit::Row {
                     id: r.id,
                     created_at: r.created_at,
-                    project_id,
+                    project_id: r.project_id,
                     event_type: &r.event_type,
                     payload: &r.payload,
                 };
@@ -179,13 +181,13 @@ async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppRes
     .await?;
     let empty = Value::Object(serde_json::Map::new());
     for row in rows {
+        if audit::is_audit(&row.event_type) {
+            continue;
+        }
         let Some(project_id) = row.project_id else {
             tracing::warn!(outbox_id = %row.id, "outbox row without a project dropped");
             continue;
         };
-        if audit::is_audit(&row.event_type) {
-            continue;
-        }
         if !is_event_type(&row.event_type) {
             tracing::warn!(outbox_id = %row.id, "outbox row with an invalid type dropped");
             continue;
