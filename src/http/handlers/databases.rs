@@ -2,16 +2,17 @@
 //! console, temporary logins, the CLI tunnel, the Workspace DB and the
 //! operator endpoints.
 
-use axum::Json;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{OptionalFromRequestParts, Path, Query, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use http::header::ORIGIN;
 use http::request::Parts;
 use http::{HeaderMap, StatusCode};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::db::console::RESULT_MAX_BYTES;
 use crate::db::model::{
     AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MaintenanceRequest, MoveDatabaseRequest,
     PutAccessRequest, QueryRequest, RestoreNewRequest, RestoreRequest, RevealCredentialsRequest,
@@ -292,7 +293,11 @@ pub async fn query(
     ApiJson(req): ApiJson<QueryRequest>,
 ) -> AppResult<Response> {
     let approval = approval.map(|a| a.0);
-    Ok(held(service::query(&state, &caller, path_id(&database_id)?, approval, req).await?, StatusCode::OK))
+    // A statement that writes must not run a second time because there was no room for its answer.
+    let writes = req.read_only == Some(false);
+    let room = if writes { Some(state.answers.wait(caller.ip, RESULT_MAX_BYTES).await?) } else { None };
+    let outcome = service::query(&state, &caller, path_id(&database_id)?, approval, req).await?;
+    Ok((room.map(Extension), held(outcome, StatusCode::OK)).into_response())
 }
 
 pub async fn list_migrations(

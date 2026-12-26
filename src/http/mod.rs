@@ -1,5 +1,6 @@
 //! HTTP layer: router, middleware stack, extractors and handlers.
 
+pub mod answers;
 pub mod bodies;
 pub mod cookies;
 pub mod extract;
@@ -519,6 +520,7 @@ pub fn router(state: AppState) -> Router {
     routes
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(from_fn_with_state(state.api_in_flight.clone(), inflight::limit))
+        .layer(from_fn_with_state(state.clone(), answers::count))
         // Outside the in-flight cap: requests waiting out a hold take no slot.
         .layer(from_fn_with_state(state.hold.clone(), hold::gate))
         .layer(axum::middleware::from_fn(middleware::change_reason))

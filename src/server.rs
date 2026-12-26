@@ -2,15 +2,16 @@
 //! size/count limits, the peer address recorded per request, WebSocket
 //! upgrades (the database tunnel), graceful shutdown (for a moment every
 //! answer is the last one of its connection, then stop accepting and drain
-//! in-flight requests for up to 30 s), and listening sockets passed by
-//! systemd (socket activation).
+//! in-flight requests for up to 30 s), listening sockets passed by systemd
+//! (socket activation), and the places of large answers, kept until the
+//! kernel has sent them.
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::Router;
@@ -19,11 +20,12 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Interest, ReadBuf, Take};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
+use crate::http::answers::Place;
 use crate::http::extract::PeerAddr;
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,19 +47,93 @@ const FIRST_REQUEST: Duration = Duration::from_millis(500);
 /// after one body of 64 KiB. A read of this size never fills it; the buffer grows only for a head that needs it.
 const READ: u64 = 8 * 1024 - 1;
 
-/// A connection that is read [`READ`] bytes at a time.
-struct Evenly(Take<TcpStream>);
+/// What the kernel takes of an answer that has a place ([`crate::http::answers`]) before it has sent what it has. For a
+/// client that does not read it would hold up to 4 MiB beside the answer itself.
+const UNSENT: u32 = 128 * 1024;
+/// With this in place of [`UNSENT`] a connection can be written to only once nothing is left to send.
+const NOTHING_UNSENT: u32 = 2;
 
-impl AsyncRead for Evenly {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        self.0.set_limit(READ);
-        Pin::new(&mut self.0).poll_read(cx, buf)
+/// The place of the answer that a connection is sending, if it has one.
+#[derive(Default)]
+struct Sending {
+    counted: AtomicBool,
+    place: Mutex<Option<Place>>,
+}
+
+impl Sending {
+    fn keep(&self, place: Option<Place>) {
+        self.counted.store(place.is_some(), Ordering::Relaxed);
+        *self.place.lock().unwrap_or_else(PoisonError::into_inner) = place;
+    }
+
+    fn counted(&self) -> bool {
+        self.counted.load(Ordering::Relaxed)
     }
 }
 
-impl AsyncWrite for Evenly {
+/// A connection that is read [`READ`] bytes at a time, and that has sent a counted answer before it is done with it.
+struct Connection {
+    stream: Take<TcpStream>,
+    sending: Arc<Sending>,
+    /// `TCP_NOTSENT_LOWAT`: how many unsent bytes the kernel holds before it takes no more. 0: as many as it likes.
+    low_water: u32,
+}
+
+impl Connection {
+    fn new(stream: TcpStream, sending: Arc<Sending>) -> Self {
+        Self { stream: stream.take(READ), sending, low_water: 0 }
+    }
+
+    fn set_low_water(&mut self, bytes: u32) -> std::io::Result<()> {
+        if self.low_water != bytes {
+            socket2::SockRef::from(self.stream.get_ref()).set_tcp_notsent_lowat(bytes)?;
+            self.low_water = bytes;
+        }
+        Ok(())
+    }
+
+    /// Before an answer's bytes go to the kernel.
+    fn before_write(&mut self) -> std::io::Result<()> {
+        if self.sending.counted() { self.set_low_water(UNSENT) } else { Ok(()) }
+    }
+
+    /// The kernel has all of a counted answer: its place is given back once it has sent it.
+    fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.set_low_water(NOTHING_UNSENT)?;
+        loop {
+            let stream = self.stream.get_ref();
+            ready!(stream.poll_write_ready(cx))?;
+            match stream.try_io(Interest::WRITABLE, || writable(stream)) {
+                Ok(()) => break,
+                // Now the next word of the kernel is waited for.
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+        self.sending.keep(None);
+        Poll::Ready(self.set_low_water(0))
+    }
+}
+
+/// Asks the kernel, not what is remembered of its last word.
+fn writable(stream: &TcpStream) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut asked = [PollFd::new(stream, PollFlags::OUT)];
+    let at_once = Timespec { tv_sec: 0, tv_nsec: 0 };
+    if poll(&mut asked, Some(&at_once))? == 0 { Err(std::io::ErrorKind::WouldBlock.into()) } else { Ok(()) }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        self.stream.set_limit(READ);
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Connection {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        Pin::new(self.0.get_mut()).poll_write(cx, buf)
+        self.before_write()?;
+        Pin::new(self.stream.get_mut()).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -65,19 +141,24 @@ impl AsyncWrite for Evenly {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(self.0.get_mut()).poll_write_vectored(cx, bufs)
+        self.before_write()?;
+        Pin::new(self.stream.get_mut()).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.0.get_ref().is_write_vectored()
+        self.stream.get_ref().is_write_vectored()
     }
 
+    /// hyper asks for this when it has given an answer away whole, and begins with the next request only after it.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_flush(cx)
+        if self.sending.counted() {
+            ready!(self.poll_sent(cx))?;
+        }
+        Pin::new(self.stream.get_mut()).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_shutdown(cx)
+        Pin::new(self.stream.get_mut()).poll_shutdown(cx)
     }
 }
 
@@ -186,13 +267,18 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                 let (app, leaving) = (app.clone(), leaving.clone());
                 let asked = Arc::new(AtomicBool::new(false));
                 let asks = asked.clone();
+                let sending = Arc::new(Sending::default());
+                let conn = Connection::new(stream, sending.clone());
                 let service = tower::service_fn(move |mut req: http::Request<Incoming>| {
                     asks.store(true, Ordering::Relaxed);
                     req.extensions_mut().insert(PeerAddr(peer));
                     own_head(&mut req);
-                    let (answer, leaving) = (app.clone().oneshot(req), leaving.clone());
+                    let (answer, leaving, sending) = (app.clone().oneshot(req), leaving.clone(), sending.clone());
                     async move {
                         let mut answer = answer.await?;
+                        if let Some(place) = answer.extensions_mut().remove::<Place>() {
+                            sending.keep(Some(place));
+                        }
                         if leaving.load(Ordering::Relaxed) && answer.status() != StatusCode::SWITCHING_PROTOCOLS {
                             answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
                         }
@@ -200,7 +286,7 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                     }
                 });
                 let conn = builder
-                    .serve_connection(TokioIo::new(Evenly(stream.take(READ))), TowerToHyperService::new(service))
+                    .serve_connection(TokioIo::new(conn), TowerToHyperService::new(service))
                     .with_upgrades();
                 let mut stop = stop_rx.clone();
                 let alive = alive_rx.clone();
@@ -277,8 +363,10 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use axum::body::Bytes;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::http::answers::Answers;
 
     #[test]
     fn a_value_that_is_kept_does_not_keep_its_head() {
@@ -296,5 +384,119 @@ mod tests {
             let kept = |name| req.headers()[name].to_str().unwrap().to_owned();
             assert_eq!(format!("{}{}{}", req.uri(), kept(header::ORIGIN), kept(header::COOKIE)), said);
         }
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A listener whose every answer has a place and is as long as the path says, and the count of its places.
+    async fn counted() -> (SocketAddr, Answers) {
+        let answers = Answers::default();
+        let count = answers.clone();
+        let app = Router::new().fallback(move |uri: Uri| async move {
+            let length = uri.path()[1..].parse().unwrap();
+            let place = count.take([198, 51, 100, 1].into(), length).unwrap();
+            (axum::Extension(place), vec![b'a'; length])
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, app, std::future::pending()));
+        (addr, answers)
+    }
+
+    /// A client for which its own kernel takes no more than about `buffer`, whatever the machine allows.
+    async fn client_of(addr: SocketAddr, buffer: u32) -> TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(buffer).unwrap();
+        socket.connect(addr).await.unwrap()
+    }
+
+    async fn ask(client: &mut TcpStream, length: usize) {
+        let head = format!("GET /{length} HTTP/1.1\r\nhost: a\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+    }
+
+    /// Reads an answer to its end: the length of its body.
+    async fn take(client: &mut TcpStream) -> usize {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+        let mut body = vec![0; length];
+        client.read_exact(&mut body).await.unwrap();
+        assert!(body.iter().all(|byte| *byte == b'a'));
+        length
+    }
+
+    async fn until(answers: &Answers, held: usize) {
+        for _ in 0..200 {
+            if answers.held() == held {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{} bytes held, not {held}", answers.held());
+    }
+
+    #[tokio::test]
+    async fn an_answer_keeps_its_place_until_it_is_sent() {
+        let (addr, answers) = counted().await;
+        let mut client = client_of(addr, 200_000).await;
+        // One after the other on the same connection, short ones and long ones.
+        for length in [20_000, 8 * MIB, 200_000, 0, 8 * MIB] {
+            ask(&mut client, length).await;
+            assert_eq!(take(&mut client).await, length);
+            until(&answers, 0).await;
+        }
+        // Two requests at once are answered in turn, the first one while nobody reads.
+        ask(&mut client, MIB).await;
+        ask(&mut client, 30_000).await;
+        client.readable().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(answers.held(), MIB);
+        assert_eq!((take(&mut client).await, take(&mut client).await), (MIB, 30_000));
+        until(&answers, 0).await;
+        // The kernel has taken all of this one and cannot send it: the place stays.
+        let mut idle = client_of(addr, 4_096).await;
+        ask(&mut idle, 100_000).await;
+        idle.readable().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(answers.held(), 100_000);
+        drop(idle);
+        until(&answers, 0).await;
+        // The client goes in the middle of its answer.
+        ask(&mut client, 8 * MIB).await;
+        client.read_u8().await.unwrap();
+        assert_eq!(answers.held(), 8 * MIB);
+        drop(client);
+        until(&answers, 0).await;
+    }
+
+    #[tokio::test]
+    async fn the_kernel_takes_little_of_an_answer_that_nobody_reads() {
+        let (addr, answers) = counted().await;
+        let mut client = client_of(addr, 200_000).await;
+        // Read once, fast: from then on the kernel would take megabytes ahead of the client.
+        ask(&mut client, 32 * MIB).await;
+        take(&mut client).await;
+        until(&answers, 0).await;
+        ask(&mut client, 32 * MIB).await;
+        client.readable().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let unsent = unsent_at(addr);
+        assert!(unsent <= 4 * u64::from(UNSENT), "{unsent} bytes wait in the kernel");
+        assert_eq!(answers.held(), 32 * MIB);
+    }
+
+    /// What the kernel holds of the answers sent from `addr`, from its own list.
+    fn unsent_at(addr: SocketAddr) -> u64 {
+        let here = format!("0100007F:{:04X}", addr.port());
+        let list = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        list.lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|fields| fields[1] == here)
+            .map(|fields| u64::from_str_radix(fields[4].split_once(':').unwrap().0, 16).unwrap())
+            .sum()
     }
 }

@@ -126,6 +126,10 @@ impl InFlight {
     }
 }
 
+/// On the answer of a request that has changed something and must not be sent again (a response extension).
+#[derive(Clone, Copy, Debug)]
+pub struct Changed;
+
 /// A write that names an `Idempotency-Key` can be sent again without doing
 /// its work twice, so a pool timeout is `503` with `Retry-After` for it too.
 pub fn is_keyed(headers: &http::HeaderMap) -> bool {
@@ -191,9 +195,11 @@ pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next
     // a write that runs to its end keeps one ([`crate::http::to_end`]).
     let slot = Slot { permit: Arc::new(Mutex::new(Some(permit))), limiter };
     req.extensions_mut().insert(slot.clone());
-    let (response, recorded) = run_tracked(req, next).await;
+    let (mut response, recorded) = run_tracked(req, next).await;
     drop(slot);
-    if (retryable || !recorded) && response.extensions().get::<PoolExhausted>().is_some() {
+    if recorded && !retryable {
+        response.extensions_mut().insert(Changed);
+    } else if response.extensions().get::<PoolExhausted>().is_some() {
         return AppError::overloaded().into_response();
     }
     response
