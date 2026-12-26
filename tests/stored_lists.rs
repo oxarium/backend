@@ -19,6 +19,7 @@ use oxarium_backend::http::extract::PeerAddr;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sqlx::PgConnection;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -84,6 +85,21 @@ impl Shop {
     }
 }
 
+/// So many attributes, of 50 for the workspace and 50 for the project at the most.
+async fn define(admin: &mut PgConnection, project: Uuid, many: i32, default: Option<String>) {
+    sqlx::query(
+        "INSERT INTO auth.attributes (id, name, type, scope, project_id, default_value) \
+         SELECT uuidv7(), 'a' || n, 'json', CASE WHEN n > 50 THEN 'project' ELSE 'workspace' END, \
+                CASE WHEN n > 50 THEN $1::uuid END, $2::jsonb FROM generate_series(1, $3) AS n",
+    )
+    .bind(project)
+    .bind(default)
+    .bind(many)
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn users_and_definitions_are_listed_as_text() {
     if !memory::alone("users_and_definitions_are_listed_as_text") {
@@ -136,20 +152,56 @@ async fn users_and_definitions_are_listed_as_text() {
     let auth = shop.stack.owner.auth.clone();
     let path = format!("/v1/projects/{}/attributes", shop.project);
     console(&shop.stack.app, &path, &auth).await;
-    sqlx::query(
-        "INSERT INTO auth.attributes (id, name, type, scope, project_id, default_value) \
-         SELECT uuidv7(), 'a' || n, 'json', CASE WHEN n > 50 THEN 'project' ELSE 'workspace' END, \
-                CASE WHEN n > 50 THEN $1::uuid END, $2::jsonb FROM generate_series(1, 99) AS n",
-    )
-    .bind(shop.project)
-    .bind(dense(ATTRIBUTE_MAX))
-    .execute(&mut admin)
-    .await
-    .unwrap();
+    define(&mut admin, shop.project, 99, Some(dense(ATTRIBUTE_MAX))).await;
     let (answer, took) = memory::most(console(&shop.stack.app, &path, &auth)).await;
     let (list, as_values) = memory::most(async { serde_json::from_slice::<Value>(&answer).unwrap() }).await;
     check("a project's attributes", answer.len(), took, as_values);
     assert_eq!(list["data"].as_array().unwrap().len(), 100);
+    shop.stack.teardown().await;
+}
+
+/// A user may have a hundred attributes, 800 KiB as they were written.
+#[tokio::test]
+async fn a_page_of_users_ends_early_when_they_are_long() {
+    #[derive(Deserialize)]
+    struct User {
+        id: Uuid,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        data: Vec<User>,
+        next_cursor: Option<String>,
+    }
+    let shop = Shop::open().await;
+    let mut people = shop.stack.users(12).await;
+    shop.stack.join(shop.project, &people).await;
+    let mut admin = shop.stack.admin().await;
+    define(&mut admin, shop.project, 100, None).await;
+    sqlx::query(
+        "INSERT INTO auth.user_attributes (user_id, attribute_id, project_id, value) \
+         SELECT person, a.id, a.project_id, $2::jsonb FROM unnest($1::uuid[]) AS person CROSS JOIN auth.attributes a",
+    )
+    .bind(&people)
+    .bind(dense(ATTRIBUTE_MAX))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let (mut listed, mut next, mut pages) = (Vec::new(), String::new(), 0);
+    loop {
+        let answer = shop.server(&format!("/v1/users?limit=100{next}")).await;
+        let page: Page = serde_json::from_slice(&answer).unwrap();
+        println!("a page of {} users: {} KiB", page.data.len(), answer.len() >> 10);
+        assert!(!page.data.is_empty() && answer.len() < (4 << 20) + 1024);
+        listed.extend(page.data.iter().map(|user| user.id));
+        pages += 1;
+        let Some(cursor) = page.next_cursor else { break };
+        next = format!("&cursor={cursor}");
+    }
+    assert!(pages >= 3, "{pages}");
+    // They have all joined at once: by id then, the highest first.
+    people.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(listed, people, "each of them once");
     shop.stack.teardown().await;
 }
 
@@ -249,15 +301,15 @@ async fn a_page_of_imports_ends_early_when_their_reports_are_long() {
     assert!(page.data.len() == 8 && page.next_cursor.is_none(), "short reports are all on one page");
     sqlx::query("DELETE FROM imports").execute(&app.owner_db).await.unwrap();
 
-    // Two of them are more than a page is to hold.
-    add(format!(r#"{{"database":{{"failed":{}}}}}"#, dense(2 << 20))).execute(&app.owner_db).await.unwrap();
+    // Four of them are more than a page is to hold.
+    add(format!(r#"{{"database":{{"failed":{}}}}}"#, dense(1 << 20))).execute(&app.owner_db).await.unwrap();
     let (mut listed, mut next) = (Vec::new(), String::new());
     loop {
         let (answer, took) = memory::most(console(&app, &format!("{path}{next}"), &owner.auth)).await;
         println!("a page of imports, {} KiB long: {took} KiB", answer.len() >> 10);
         assert!(took <= 64 << 10, "{took} KiB");
         let page: Page = serde_json::from_slice(&answer).unwrap();
-        assert!(page.data.len() <= 2 && page.data.iter().all(|import| import.report.get().len() > 2 << 20));
+        assert!(page.data.len() <= 3 && page.data.iter().all(|import| import.report.get().len() > 1 << 20));
         listed.extend(page.data.iter().map(|import| import.id));
         let Some(cursor) = page.next_cursor else { break };
         next = format!("&cursor={cursor}");

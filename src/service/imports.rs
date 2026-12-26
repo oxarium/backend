@@ -28,7 +28,7 @@ use crate::repo::{self, audit::Resource, environments::EnvironmentRef, imports::
 use crate::service::AuditCtx;
 use crate::service::projects::project_access;
 use crate::state::AppState;
-use crate::validation::{Page, PageRequest, VARIABLE_VALUE_MAX_BYTES, Validator, is_variable_key};
+use crate::validation::{Page, PageRequest, VARIABLE_VALUE_MAX_BYTES, Validator, id_cursor, is_variable_key};
 
 /// Days an import waits for its cutover after `ready`.
 const EXPIRES_DAYS: i64 = 7;
@@ -264,8 +264,7 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
     if let Some((source, _)) = &parsed.supabase {
         check_source(state, source, parsed.biome).await?;
     }
-    let newest = repo::imports::list(&state.db, project.id, PageRequest { limit: 1, before: None }).await?;
-    if newest.data.first().is_some_and(|r| !r.ended()) {
+    if repo::imports::is_open(&state.db, project.id).await? {
         return Err(in_progress());
     }
     state.limits.import_workspace.check(&project.workspace_id)?;
@@ -630,7 +629,8 @@ async fn import_access(state: &AppState, caller: &Caller, id: Uuid, action: Acti
 pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid, page: PageRequest) -> AppResult<Page<Import>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ImportRead, project.id)?;
-    let page = repo::imports::list(&state.db, project.id, page).await?;
+    let rows = repo::imports::list(&state.db, project.id, page.before, page.fetch_limit()).await?;
+    let page = rows.page(page.limit, |r| id_cursor(r.id));
     Ok(Page { data: page.data.into_iter().map(view).collect(), next_cursor: page.next_cursor })
 }
 

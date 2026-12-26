@@ -9,10 +9,12 @@
 //! created_at }`, built by Postgres ([`user_object`]) so that every caller
 //! gets the same shape.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -20,7 +22,13 @@ use crate::db::pgwire::Statement;
 use crate::enduser::attributes::{Definition, Write};
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
-use crate::wsdb::{Conn, DbResult, ToParam, epoch, rows, statement};
+use crate::validation::LongRows;
+use crate::wsdb::{Conn, DbError, DbResult, ToParam, epoch, rows, statement};
+
+/// A JSON object of which some fields are read or changed. The others stay the text that Postgres has written: an
+/// attribute may hold any JSON, a user may have a hundred of them, and values take many times the text they are read
+/// from.
+pub type Fields = BTreeMap<String, Box<RawValue>>;
 
 /// The attributes a project sees of the user `user` (SQL expressions):
 /// workspace scope and its own, the project's shadowing a workspace
@@ -174,24 +182,34 @@ pub fn like_prefix(prefix: &str) -> String {
     out
 }
 
-/// The user of an access token (`sub`, session) for `GET /v1/me`: while
-/// the token's session lasts, the person may sign in, and the account is
-/// still in the token's project and not banned there.
-pub async fn me(conn: &mut Conn, sub: Uuid, session_id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
-    static ME: LazyLock<String> = LazyLock::new(|| {
-        format!(
-            "SELECT {} FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-              WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-                AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3 AND {act})",
-            user_object("$3::uuid"),
-            act = may_act(Some("$1")),
-        )
-    });
+/// The SQL that answers `what` of the user `u` of an access token (`$1` its
+/// `sub`, `$2` its session, `$3` its project): while the token's session
+/// lasts, the person may sign in, and the account is still in the token's
+/// project and not banned there.
+fn of_token_sql(what: &str) -> String {
+    format!(
+        "SELECT {what} FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
+            AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3 AND {act})",
+        act = may_act(Some("$1")),
+    )
+}
+
+/// The user of an access token (`sub`, session) for `GET /v1/me`
+/// ([`of_token_sql`]).
+pub async fn me(conn: &mut Conn, sub: Uuid, session_id: Uuid, project_id: Uuid) -> DbResult<Option<Box<RawValue>>> {
+    static ME: LazyLock<String> = LazyLock::new(|| of_token_sql(&user_object("$3::uuid")));
     conn.query_opt(&ME, params![sub, session_id, project_id]).await
 }
 
+/// Whether [`me`] has an answer: what a change by the user asks first.
+pub async fn is_there(conn: &mut Conn, sub: Uuid, session_id: Uuid, project_id: Uuid) -> DbResult<bool> {
+    static THERE: LazyLock<String> = LazyLock::new(|| of_token_sql("'true'::jsonb"));
+    Ok(conn.query_opt::<bool>(&THERE, params![sub, session_id, project_id]).await?.is_some())
+}
+
 /// The account `id` of the project, else `None`.
-pub async fn of_project(conn: &mut Conn, id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
+pub async fn of_project(conn: &mut Conn, id: Uuid, project_id: Uuid) -> DbResult<Option<Box<RawValue>>> {
     static OF_PROJECT: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -280,8 +298,9 @@ crate::columns! {
 
 /// Accounts of a project, the newest first: by when they joined, then by
 /// id (an imported account keeps its old id and its old time). Served by
-/// `consents_project_idx (project_id, granted_at)`.
-pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<Vec<Listed>> {
+/// `consents_project_idx (project_id, granted_at)`. An account may have a
+/// hundred attributes of 8 KiB: a page of long ones ends early.
+pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<LongRows<Listed>> {
     let mut params = params![project_id];
     let mut filters = filter_sql(f, ACCOUNT_ID, "c.user_id", "c.email", &mut params);
     filters.push_str(&joined_before(f, ACCOUNT_ID, &mut params));
@@ -293,9 +312,10 @@ pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> D
         Listed::select("$1::uuid"),
         params.len()
     );
-    let mut listed = Vec::new();
+    let mut listed = LongRows::default();
     let each = |account: Listed| {
-        listed.push(account);
+        let bytes = account.user.get().len();
+        listed.push(account, bytes);
         Ok(())
     };
     conn.run_each(&[statement(&sql, params)], each).await?;
@@ -372,7 +392,7 @@ pub async fn writable(
             consented("c")
         ),
     );
-    let requested = Value::Object(requested.clone()).to_string();
+    let requested = serde_json::to_string(requested).map_err(|err| DbError::Decode(err.to_string()))?;
     conn.query_one(&sql, params![user_id, requested, project_id, require_consent]).await
 }
 
@@ -382,17 +402,18 @@ pub async fn writable(
 pub async fn write_attributes(
     conn: &mut Conn,
     user_id: Uuid,
-    writes: &[Write],
+    writes: &[Write<'_>],
     view: Option<Uuid>,
-) -> DbResult<Option<Value>> {
-    let w = AttributeWrites::new(writes);
-    let view_sql = format!("SELECT {} FROM auth.users u WHERE u.id = $1", user_object("$2::uuid"));
+) -> DbResult<Option<Box<RawValue>>> {
+    let w = AttributeWrites::new(writes)?;
     let [change, announce] = w.statements(user_id);
+    let Some(view) = view else {
+        conn.run(&[change, announce]).await?;
+        return Ok(None);
+    };
+    let view_sql = format!("SELECT {} FROM auth.users u WHERE u.id = $1", user_object("$2::uuid"));
     let results = conn.run(&[change, announce, statement(&view_sql, params![user_id, view])]).await?;
-    match view {
-        Some(_) => Ok(results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next())),
-        None => Ok(None),
-    }
+    Ok(results.last().map(rows::<Box<RawValue>>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
 // The user's `updated_at` moves only when a value changed; the outbox
@@ -421,22 +442,13 @@ pub struct AttributeWrites {
 }
 
 impl AttributeWrites {
-    pub fn new(writes: &[Write]) -> Self {
-        let input: Vec<Value> = writes
-            .iter()
-            .map(|w| {
-                let mut e = json!({ "attribute_id": w.attribute_id, "project_id": w.project_id });
-                if let Some(v) = &w.value {
-                    e["value"] = v.clone();
-                }
-                e
-            })
-            .collect();
+    pub fn new(writes: &[Write<'_>]) -> DbResult<Self> {
+        let input = serde_json::to_string(writes).map_err(|err| DbError::Decode(err.to_string()))?;
         let workspace_scope = writes.iter().any(|w| w.project_id.is_none());
         let projects: Vec<String> = writes.iter().filter_map(|w| w.project_id).map(|p| p.to_string()).collect();
         let projects = format!("{{{}}}", projects.join(","));
         let announce = updated_events("c.user_id = $1 AND ($2::boolean OR c.project_id = ANY($3::uuid[]))");
-        Self { input: Value::Array(input).to_string(), workspace_scope, projects, announce }
+        Ok(Self { input, workspace_scope, projects, announce })
     }
 
     pub fn statements(&self, user_id: Uuid) -> [Statement<'_>; 2] {
@@ -527,7 +539,7 @@ pub async fn admin_list(conn: &mut Conn, project: Option<Uuid>, f: &Filter) -> D
 /// A user with the projects they used (ids; the control plane adds the
 /// names), the attributes the workspace (and `project`) sees, and the
 /// number of open sessions.
-pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>) -> DbResult<Option<Value>> {
+pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>) -> DbResult<Option<Fields>> {
     let sql = format!(
         "SELECT {} || jsonb_build_object( \
                 'used_projects', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', c.project_id, \
@@ -680,10 +692,22 @@ pub struct ErasedAccount {
     pub id: Uuid,
 }
 
-/// Everything stored about a user, as JSON (UU PDP; the admin's export and
-/// the user's own are the same): profile, sign-in methods, attributes,
+/// Everything stored about a user (UU PDP; the admin's export and the
+/// user's own are the same): profile, sign-in methods, attributes,
 /// consents, sessions. Never a hash, code or token.
-pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Value>> {
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Export {
+    attributes: Vec<Fields>,
+    consents: Vec<Fields>,
+    identities: Vec<Fields>,
+    password: Option<Fields>,
+    sessions: Vec<Fields>,
+    user: Fields,
+}
+
+/// The [`Export`] of a user, else `None`.
+pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Export>> {
     let sql = format!(
         "SELECT jsonb_build_object( \
            'user', jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \

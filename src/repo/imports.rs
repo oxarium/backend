@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::crypto::Sealed;
 use crate::domain::Actor;
-use crate::validation::{Page, PageRequest};
+use crate::validation::LongRows;
 
 /// States in which a worker holds the import.
 pub const RUNNING: &[&str] = &["importing", "verifying", "cutting_over"];
@@ -20,8 +20,6 @@ pub const RUNNING: &[&str] = &["importing", "verifying", "cutting_over"];
 pub const ENDED: &[&str] = &["completed", "failed", "canceled", "expired"];
 /// A worker's lease, renewed while it runs.
 pub const LEASE_S: i32 = 60;
-/// Bytes of reports after which a page of imports ends.
-const PAGE_REPORTS: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct ImportRow {
@@ -124,34 +122,36 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<Option<ImportRow>
         .await
 }
 
-/// Newest first (`id` is a UUIDv7), keyset-paginated. A page whose reports pass [`PAGE_REPORTS`] ends there, however
-/// many imports it was to have.
+/// Whether the project has an import that has not ended.
+pub async fn is_open(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM imports WHERE project_id = $1 AND state <> ALL ($2::text[]))")
+        .bind(project_id)
+        .bind(ENDED)
+        .fetch_one(db)
+        .await
+}
+
+/// Newest first (`id` is a UUIDv7), keyset-paginated. A page of long reports ends early.
 pub async fn list(
     db: impl PgExecutor<'_>,
     project_id: Uuid,
-    mut page: PageRequest,
-) -> Result<Page<ImportRow>, sqlx::Error> {
+    before: Option<Uuid>,
+    limit: i64,
+) -> Result<LongRows<ImportRow>, sqlx::Error> {
     let sql = format!(
         "SELECT {COLUMNS} FROM imports WHERE project_id = $1 AND ($2::uuid IS NULL OR id < $2) \
          ORDER BY id DESC LIMIT $3"
     );
-    let mut found = sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(sql))
-        .bind(project_id)
-        .bind(page.before)
-        .bind(page.fetch_limit())
-        .fetch(db);
-    let (mut rows, mut reports) = (Vec::new(), 0);
+    let mut found =
+        sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(sql)).bind(project_id).bind(before).bind(limit).fetch(db);
+    let mut rows = LongRows::default();
     while let Some(row) = found.try_next().await? {
-        let full = reports > PAGE_REPORTS;
-        reports += row.report.get().len();
-        rows.push(row);
-        if full {
-            // This row is no part of the page: it says that there is more.
-            page.limit = i64::try_from(rows.len() - 1).unwrap_or(page.limit);
+        let bytes = row.report.get().len();
+        if !rows.push(row, bytes) {
             break;
         }
     }
-    Ok(Page::from_rows(rows, page, |r| r.id))
+    Ok(rows)
 }
 
 /// Takes the oldest queued job, or one whose worker stopped renewing its
