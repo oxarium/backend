@@ -674,7 +674,10 @@ pub async fn install(
     let mut effects = made.effects;
     effects.merge(Effects { attention: vec![env.id], ..Effects::default() });
     effects.commit(state, tx).await?;
-    Ok(AppInstalled { project: made.project.into(), deployment_id: deployment.id })
+    // It became an app after it was read.
+    let (app_slug, app_name) = (app.from.map(|(slug, _)| slug), app.draft.settings.and_then(|settings| settings.name));
+    let project = ProjectRow { is_app: true, app_slug, app_name, ..made.project };
+    Ok(AppInstalled { project: projects::shown(state, project).await, deployment_id: deployment.id })
 }
 
 /// `POST /v1/projects/{id}/app/update`: the newest revision of the catalogue, a changed file of one's

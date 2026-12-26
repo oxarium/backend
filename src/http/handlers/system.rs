@@ -20,6 +20,9 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     if config.databases.enabled() {
         features.push("databases");
     }
+    if crate::apps::on(config) {
+        features.push("apps");
+    }
     if config.compute.enabled() {
         features.push("compute");
         // Analytics collects through the HTTP router.

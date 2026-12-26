@@ -1,11 +1,14 @@
+use std::sync::Arc;
+
 use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::apps::catalogue::{self, Catalogue};
 use crate::domain::EnvironmentKind;
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
-use crate::models::Project;
+use crate::models::{InstalledApp, Project};
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo::{self, audit::Resource, projects::ProjectRow};
@@ -35,6 +38,32 @@ fn name_taken() -> AppError {
     AppError::conflict(ErrorCode::NameTaken, "A project with this name already exists in the workspace.")
 }
 
+/// The catalogue, when one of these projects is an app of it: it has their pictures. A picture that
+/// cannot be had is left out, and nothing fails for it.
+async fn pictures(state: &AppState, rows: &[ProjectRow]) -> Option<Arc<Catalogue>> {
+    if rows.iter().any(|row| row.app_slug.is_some()) { catalogue::list(state).await.ok() } else { None }
+}
+
+/// A project with the app that it is, on a server that has apps.
+fn with_app(state: &AppState, mut row: ProjectRow, catalogue: Option<&Catalogue>) -> Project {
+    if !crate::apps::on(&state.config) {
+        return row.into();
+    }
+    let (slug, name) = (row.app_slug.take(), row.app_name.take());
+    let app = row.is_app.then(|| InstalledApp {
+        logo_url: slug.as_deref().and_then(|slug| Some(catalogue?.get(slug)?.logo_url())),
+        slug,
+        name: name.unwrap_or_else(|| row.name.clone()),
+    });
+    Project { app: Some(app), ..Project::from(row) }
+}
+
+/// A project as the API shows it.
+pub async fn shown(state: &AppState, row: ProjectRow) -> Project {
+    let catalogue = pictures(state, std::slice::from_ref(&row)).await;
+    with_app(state, row, catalogue.as_deref())
+}
+
 pub async fn list(
     state: &AppState,
     caller: &Caller,
@@ -45,8 +74,9 @@ pub async fn list(
     access.require(Action::ProjectsList)?;
     let rows =
         repo::projects::list(&state.db, workspace_id, access.project_filter(), page.before, page.fetch_limit()).await?;
-    let rows: Vec<Project> = rows.into_iter().map(Project::from).collect();
-    Ok(Page::from_rows(rows, page, |p| p.id))
+    let catalogue = pictures(state, &rows).await;
+    let rows = rows.into_iter().map(|row| with_app(state, row, catalogue.as_deref())).collect();
+    Ok(Page::from_rows(rows, page, |p: &Project| p.id))
 }
 
 /// Creates a project together with its `production` environment.
@@ -59,7 +89,7 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     let audit = AuditCtx::from_caller(caller);
     let made = create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
     made.effects.commit(state, tx).await?;
-    Ok(made.project.into())
+    Ok(shown(state, made.project).await)
 }
 
 /// A new project whose transaction goes on.
@@ -115,7 +145,7 @@ pub async fn create_in(
 pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Project> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ProjectRead, project.id)?;
-    Ok(project.into())
+    Ok(shown(state, project).await)
 }
 
 pub async fn rename(state: &AppState, caller: &Caller, project_id: Uuid, req: NameRequest) -> AppResult<Project> {
@@ -140,7 +170,7 @@ pub async fn rename(state: &AppState, caller: &Caller, project_id: Uuid, req: Na
     )
     .await?;
     tx.commit().await?;
-    Ok(updated.into())
+    Ok(shown(state, updated).await)
 }
 
 pub async fn delete(state: &AppState, caller: &Caller, project_id: Uuid, req: ConfirmNameRequest) -> AppResult<()> {
