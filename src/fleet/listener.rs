@@ -18,7 +18,7 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderValue, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioTimer;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
@@ -38,6 +38,7 @@ use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
 use crate::http::extract::{ApiJson, JsonBytes, PeerAddr, parse_json};
 use crate::http::{inflight, middleware};
+use crate::in_turn::in_turn;
 use crate::state::AppState;
 
 pub const BODY_LIMIT: usize = 1024 * 1024;
@@ -584,7 +585,8 @@ async fn serve_app(
                         req.extensions_mut().insert(PeerAddr(peer));
                         app.clone().oneshot(req)
                     });
-                    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(service));
+                    let (io, service) = in_turn(tls, TowerToHyperService::new(service));
+                    let connection = builder.serve_connection(io, service);
                     if let Err(err) = watcher.watch(connection).await {
                         tracing::debug!(error = %err, "agent connection closed with error");
                     }

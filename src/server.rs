@@ -17,7 +17,7 @@ use axum::Router;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioTimer;
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,6 +25,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tower::ServiceExt;
 
 use crate::http::extract::PeerAddr;
+use crate::in_turn::in_turn;
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 64;
@@ -238,9 +239,8 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                         Ok::<_, std::convert::Infallible>(answer)
                     }
                 });
-                let conn = builder
-                    .serve_connection(TokioIo::new(Evenly::new(stream, &WIDE)), TowerToHyperService::new(service))
-                    .with_upgrades();
+                let (io, service) = in_turn(Evenly::new(stream, &WIDE), TowerToHyperService::new(service));
+                let conn = builder.serve_connection(io, service).with_upgrades();
                 let mut stop = stop_rx.clone();
                 let alive = alive_rx.clone();
                 tokio::spawn(async move {
@@ -319,6 +319,7 @@ mod tests {
     use axum::extract::Request;
     use axum::routing::get;
     use futures_util::StreamExt;
+    use hyper_util::rt::TokioIo;
     use tokio::io::AsyncWriteExt;
 
     use super::*;
@@ -368,6 +369,37 @@ mod tests {
             let kept = |name| req.headers()[name].to_str().unwrap().to_owned();
             assert_eq!(format!("{}{}{}", req.uri(), kept(header::ORIGIN), kept(header::COOKIE)), said);
         }
+    }
+
+    #[tokio::test]
+    async fn requests_sent_ahead_are_answered_in_their_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(|uri: Uri| async move {
+            let path = uri.path().to_owned();
+            // Not every answer has a body.
+            let text = if path.len() == 2 { path.clone() } else { String::new() };
+            ([("path", path)], text)
+        });
+        tokio::spawn(serve(listener, app, std::future::pending()));
+        let requests: String = (1..=30)
+            .map(|n| {
+                let last = if n == 30 { "connection: close\r\n" } else { "" };
+                let (method, body) = match n % 3 {
+                    0 => ("GET", "\r\n"),
+                    1 => ("POST", "content-length: 4\r\n\r\nbody"),
+                    _ => ("POST", "transfer-encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"),
+                };
+                format!("{method} /{n} HTTP/1.1\r\nhost: a\r\n{last}{body}")
+            })
+            .collect();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(requests.as_bytes()).await.unwrap();
+        let mut answers = String::new();
+        client.read_to_string(&mut answers).await.unwrap();
+        let paths: Vec<&str> = answers.lines().filter_map(|line| line.strip_prefix("path: ")).collect();
+        let all: Vec<String> = (1..=30).map(|n| format!("/{n}")).collect();
+        assert_eq!(paths, all);
     }
 
     #[cfg(target_os = "linux")]

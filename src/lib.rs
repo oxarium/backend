@@ -23,6 +23,7 @@ pub mod files;
 pub mod fleet;
 pub mod http;
 pub mod imports;
+pub mod in_turn;
 pub mod jobs;
 pub mod lang;
 pub mod limits;

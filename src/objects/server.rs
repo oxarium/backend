@@ -43,7 +43,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioTimer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
@@ -60,6 +60,7 @@ use super::request::{self, Body, OBJECT_MAX, Operation, XML_MAX};
 use super::sigv4::{self, Payload, Verified};
 use super::store::{self, Reader, Store, Writer};
 use super::xml;
+use crate::in_turn::in_turn;
 
 /// Threads for file work, whatever the number of transfers.
 pub const FILE_THREADS: usize = 4;
@@ -488,7 +489,7 @@ async fn accept_now(listeners: &[TcpListener]) -> Option<Accepted> {
 async fn connection(shared: Arc<Shared>, stream: TcpStream, place: Place<IpAddr>, mut stopping: watch::Receiver<()>) {
     let peer = place.key;
     let _ = stream.set_nodelay(true);
-    let io = TokioIo::new(Taken::new(stream, shared.stalled));
+    let stream = Taken::new(stream, shared.stalled);
     let asked = Arc::new(Notify::new());
     let service = hyper::service::service_fn({
         let asked = asked.clone();
@@ -498,6 +499,7 @@ async fn connection(shared: Arc<Shared>, stream: TcpStream, place: Place<IpAddr>
             async move { Ok::<_, Infallible>(handle(shared, peer, req).await) }
         }
     });
+    let (io, service) = in_turn(stream, service);
     let mut conn = std::pin::pin!(
         http1::Builder::new()
             .timer(TokioTimer::new())
