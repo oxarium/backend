@@ -248,6 +248,8 @@ SELECT e.workspace_id, w.id::text AS key, 'webhook' AS target_type, w.id::text A
 /// whose `system` node nobody else watches. Without backup storage there is no
 /// backup to miss, and a storage that came later has 26 hours for its first one; after a
 /// start, a night in which the server was off is made up for first.
+/// A sleeping database with nothing new leaves its nights out, and its agent says up to when the
+/// last backup holds everything: the hours count from there, or they would be over at every waking.
 /// Backups on the server itself: at once when the disk has no room for the next one, also with
 /// fewer kept (the agent has tried both), until one succeeds, asleep or not.
 const DATABASE_FAILED: &str = "\
@@ -281,14 +283,15 @@ SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text 
   CROSS JOIN LATERAL (
        SELECT w.last, i.postgres->>'archive_failing' = 'true' AND (d.tier::text = 'paid' OR n.pool::text = 'system')
                       AND coalesce(w.last, d.backup_since, d.created_at) < now() - interval '15 minutes' AS failing,
-              coalesce(i.postgres->>'backup_no_room' = 'true' AND jsonb_typeof(i.spec->'backup') = 'object', false) AS no_room
+              coalesce(i.postgres->>'backup_no_room' = 'true' AND jsonb_typeof(i.spec->'backup') = 'object', false) AS no_room,
+              CASE WHEN b.last IS NOT NULL THEN (i.postgres->>'backup_unchanged_at')::timestamptz END AS unchanged
          FROM (SELECT (i.postgres->>'last_archived_wal_at')::timestamptz AS last) w) a
  WHERE d.deleted_at IS NULL AND d.status::text NOT IN ('archived', 'deleting')
    AND (e.id IS NULL OR e.kind = 'production')
    AND (d.status::text = 'failed'
         OR (d.status::text = 'ready' AND i.state = 'running' AND jsonb_typeof(i.spec->'backup') = 'object'
             AND d.created_at < now() - interval '26 hours'
-            AND coalesce(b.last, d.backup_since, d.created_at) < now() - interval '26 hours')
+            AND coalesce(greatest(b.last, a.unchanged), d.backup_since, d.created_at) < now() - interval '26 hours')
         OR (d.status::text = 'ready' AND i.state = 'running' AND a.failing)
         OR (d.status::text = 'ready' AND a.no_room))";
 
