@@ -88,11 +88,15 @@ struct Due {
 
 /// Takes the first message of each channel, if its time has come. Nobody else gets it for a minute,
 /// which is longer than a try lasts.
+///
+/// When there are more than can be sent at once, chance decides and not their age: a slow server
+/// for which fifty wait would come before everybody else's one. Channels that fail come last.
 async fn claim(db: &Db, room: usize) -> Result<Vec<Due>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH first AS (SELECT DISTINCT ON (channel_id) id FROM alert_messages ORDER BY channel_id, id), \
-              due AS (SELECT m.id FROM alert_messages m JOIN first f ON f.id = m.id WHERE m.next_at <= now() \
-                       ORDER BY m.next_at LIMIT $1 FOR UPDATE OF m SKIP LOCKED) \
+              due AS (SELECT m.id FROM alert_messages m JOIN first f ON f.id = m.id \
+                        JOIN alert_channels o ON o.id = m.channel_id WHERE m.next_at <= now() \
+                       ORDER BY o.failures > 0, random() LIMIT $1 FOR UPDATE OF m SKIP LOCKED) \
          UPDATE alert_messages m SET tries = m.tries + 1, next_at = now() + interval '60 seconds' \
            FROM due, alert_channels c WHERE m.id = due.id AND c.id = m.channel_id \
          RETURNING m.id, m.message, m.tries, c.enabled, c.status, c.missed, {WAY}"
