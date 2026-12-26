@@ -19,7 +19,14 @@ pub struct News {
 }
 
 pub enum About {
-    Alert { rule: String, to: Audience },
+    /// `by_news`: a deployment that is told as well has ended it.
+    Alert {
+        rule: String,
+        to: Audience,
+        by_news: bool,
+    },
+    Deployment,
+    Approval,
 }
 
 /// A channel that takes messages.
@@ -31,6 +38,8 @@ struct Listener {
     kind: String,
     rules: Option<Vec<String>>,
     project_ids: Option<Vec<Uuid>>,
+    deployments: bool,
+    approvals: bool,
 }
 
 impl Listener {
@@ -48,14 +57,17 @@ impl Listener {
         self.workspace_id == news.fact.workspace.id
             && self.covers(project)
             && match &news.about {
-                About::Alert { rule, to } => {
+                About::Alert { rule, to, by_news } => {
                     self.wants(rule)
+                        && !(*by_news && self.deployments)
                         && match to {
                             Audience::Everyone => true,
                             Audience::Without(other) => !self.wants(other),
                             Audience::Only(other) => self.wants(other),
                         }
                 }
+                About::Deployment => self.deployments,
+                About::Approval => self.approvals,
             }
     }
 
@@ -82,10 +94,16 @@ pub fn link(config: &Config, slug: &str, page: &str) -> String {
     format!("{}/w/{slug}{page}", config.public_dashboard_url.trim_end_matches('/'))
 }
 
-/// Writes down what the channels hear of `changes`; how many messages that makes. The caller's
-/// transaction decides whether it is true, and wakes the queue when it is over.
-pub async fn tell(conn: &mut PgConnection, config: &Config, changes: &[Change]) -> Result<usize, sqlx::Error> {
-    let news = alerts(conn, config, changes).await?;
+/// Writes down what the channels hear of `changes` and `others`; how many messages that makes. The
+/// caller's transaction decides whether it is true, and wakes the queue when it is over.
+pub async fn tell(
+    conn: &mut PgConnection,
+    config: &Config,
+    changes: &[Change],
+    others: Vec<News>,
+) -> Result<usize, sqlx::Error> {
+    let mut news = alerts(conn, config, changes).await?;
+    news.extend(others);
     if news.is_empty() {
         return Ok(0);
     }
@@ -93,7 +111,7 @@ pub async fn tell(conn: &mut PgConnection, config: &Config, changes: &[Change]) 
     workspaces.sort_unstable();
     workspaces.dedup();
     let listeners: Vec<Listener> = sqlx::query_as(
-        "SELECT id, workspace_id, type, rules, project_ids FROM alert_channels \
+        "SELECT id, workspace_id, type, rules, project_ids, deployments, approvals FROM alert_channels \
           WHERE workspace_id = ANY($1) AND enabled AND status <> 'pending' ORDER BY id",
     )
     .bind(&workspaces)
@@ -126,12 +144,20 @@ struct AlertRow {
     project_name: Option<String>,
     environment_id: Option<Uuid>,
     environment_name: Option<String>,
+    by_news: bool,
 }
 
 const ALERTS: &str = "\
 SELECT a.id, a.rule, a.target_type, a.target_id, a.target_name, a.summary, a.started_at, a.resolved_at,
        w.id AS workspace_id, w.slug AS workspace_slug, w.name AS workspace_name,
-       p.id AS project_id, p.name AS project_name, e.id AS environment_id, e.name AS environment_name
+       p.id AS project_id, p.name AS project_name, e.id AS environment_id, e.name AS environment_name,
+       CASE WHEN a.rule = 'deploy_failed' AND a.resolved_at IS NOT NULL
+            THEN coalesce((SELECT d.status = 'ready' AND d.source_kind IS DISTINCT FROM 'restart'
+                                  AND d.finished_at > now() - interval '1 hour'
+                             FROM deployments d
+                            WHERE d.environment_id = a.environment_id AND d.status IN ('ready', 'failed')
+                            ORDER BY d.id DESC LIMIT 1), false)
+            ELSE false END AS by_news
   FROM alerts a
   JOIN workspaces w ON w.id = a.workspace_id
   LEFT JOIN projects p ON p.id = a.project_id
@@ -164,7 +190,7 @@ async fn alerts(conn: &mut PgConnection, config: &Config, changes: &[Change]) ->
             deployment: None,
             approval: None,
         };
-        Some(News { fact, about: About::Alert { rule: a.rule.clone(), to: change.to } })
+        Some(News { fact, about: About::Alert { rule: a.rule.clone(), to: change.to, by_news: a.by_news } })
     };
     Ok(changes.iter().filter_map(news).collect())
 }
@@ -174,7 +200,15 @@ mod tests {
     use super::*;
 
     fn listener(kind: &str) -> Listener {
-        Listener { id: Uuid::nil(), workspace_id: Uuid::nil(), kind: kind.into(), rules: None, project_ids: None }
+        Listener {
+            id: Uuid::nil(),
+            workspace_id: Uuid::nil(),
+            kind: kind.into(),
+            rules: None,
+            project_ids: None,
+            deployments: false,
+            approvals: false,
+        }
     }
 
     fn news(rule: &str, to: Audience, project: Option<Uuid>) -> News {
@@ -190,7 +224,7 @@ mod tests {
             deployment: None,
             approval: None,
         };
-        News { fact, about: About::Alert { rule: rule.into(), to } }
+        News { fact, about: About::Alert { rule: rule.into(), to, by_news: false } }
     }
 
     #[test]
@@ -217,5 +251,38 @@ mod tests {
         assert!(!l.hears(&without) && l.hears(&only));
         l.rules = Some(vec!["database_failed".into()]);
         assert!(l.hears(&without) && !l.hears(&only));
+    }
+
+    /// News comes to those who asked for it, whatever rules they chose, and ends the alert before it.
+    #[test]
+    fn news_is_for_those_who_asked() {
+        let ours = Uuid::now_v7();
+        let of = |about: About| News { about, ..news("", Audience::Everyone, Some(ours)) };
+        let mut l = listener("discord");
+        l.rules = Some(Vec::new());
+        assert!(!l.hears(&of(About::Deployment)) && !l.hears(&of(About::Approval)));
+        l.deployments = true;
+        assert!(l.hears(&of(About::Deployment)) && !l.hears(&of(About::Approval)));
+        l.approvals = true;
+        assert!(l.hears(&of(About::Approval)));
+        l.project_ids = Some(vec![Uuid::now_v7()]);
+        assert!(!l.hears(&of(About::Deployment)) && !l.hears(&of(About::Approval)));
+
+        let over = || About::Alert { rule: "deploy_failed".into(), to: Audience::Everyone, by_news: true };
+        let mut l = listener("discord");
+        assert!(l.hears(&of(over())));
+        l.deployments = true;
+        assert!(!l.hears(&of(over())), "the deployment says it");
+    }
+
+    /// A program gets one after the other, everybody else one message when there are many.
+    #[test]
+    fn many_are_one_message_for_people() {
+        let messages = |kind: &str, n: usize| {
+            let facts = vec![news("crash_loop", Audience::Everyone, None).fact; n];
+            listener(kind).messages(facts, |w| w.slug.clone()).len()
+        };
+        assert_eq!([messages("slack", 5), messages("slack", 6)], [5, 1]);
+        assert_eq!([messages("webhook", 0), messages("webhook", 40)], [0, 40]);
     }
 }

@@ -152,7 +152,7 @@ pub async fn acknowledge(state: &AppState, caller: &Caller, workspace_id: Uuid, 
     )
     .await?;
     let closed = alerts::Change { alert_id, fired: false, to: alerts::Audience::Everyone };
-    alerts::tell(&mut tx, &state.config, &[closed]).await?;
+    alerts::tell(&mut tx, &state.config, &[closed], Vec::new()).await?;
     tx.commit().await?;
     state.alerts.kick();
     Ok(alert_view(row))

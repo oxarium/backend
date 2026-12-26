@@ -59,7 +59,7 @@ impl NewEvent<'_> {
 }
 
 pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sqlx::Error> {
-    // Events that may fire or resolve an alert (OB-02): evaluate soon.
+    // Events that may fire or resolve an alert, or that are news (OB-02): look soon.
     if matches!(
         e.action,
         "deployment.failed"
@@ -68,6 +68,7 @@ pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sql
             | "database.ready"
             | "webhook.disabled"
             | "ledger.integrity_failed"
+            | "approval.requested"
     ) {
         crate::alerts::poke();
     }

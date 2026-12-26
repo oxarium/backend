@@ -1,7 +1,8 @@
 //! Alerts (OB-02, contract insights.md "Alerts"): ten fixed rules, one
 //! alert per (rule, target) while its condition holds, one message to the
 //! workspace's channels when it fires and one when it resolves. Two alerts
-//! of one fault are one message ([`one_message`]).
+//! of one fault are one message ([`one_message`]). And news that is no fault,
+//! for the channels that want it ([`news`]).
 //!
 //! Cheap on a small box: one pass a minute (a single transaction holding an
 //! advisory lock, so one replica evaluates), and at once, two seconds after
@@ -12,6 +13,7 @@
 pub mod address;
 pub mod links;
 pub mod message;
+mod news;
 pub mod queue;
 pub mod send;
 pub mod telegram;
@@ -407,7 +409,8 @@ pub async fn pass(state: &AppState) -> Result<Vec<Change>, sqlx::Error> {
         reconcile(&mut tx, rule, &holding, &mut changes).await?;
     }
     one_message(&mut tx, &mut changes).await?;
-    let told = tell(&mut tx, &state.config, &changes).await?;
+    let news = news::take(&mut tx, &state.config).await?;
+    let told = tell(&mut tx, &state.config, &changes, news).await?;
     tx.commit().await?;
     if told > 0 {
         state.alerts.kick();
