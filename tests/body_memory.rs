@@ -1,9 +1,12 @@
-//! What a long body of somebody who is signed in takes of memory once it is parsed: it counts by its length
-//! (`http/uploads.rs`), so its values must not take many times that. Each route that takes long ones, at the worst that
-//! fits into its limit.
+//! What long bodies of people who are signed in take of memory (`http/uploads.rs`).
 //!
-//! Each case has a process of its own (this binary again), whose memory is the measure, so that nothing freed earlier
-//! is used again uncounted. What it took stands in the log of a run that is green, too.
+//! Once it is parsed: a body counts by its length, so its values must not take many times that. Each route that takes
+//! long ones, at the worst that fits into its limit, in a process of its own (this binary again), whose memory is the
+//! measure, so that nothing freed earlier is used again uncounted.
+//!
+//! While it waits for room: nobody reads it, so the kernel holds what has come of it, and counts that to the server.
+//!
+//! What it took stands in the log of a run that is green, too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
@@ -11,14 +14,26 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::Command;
+use std::time::Duration;
 
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::middleware::from_fn_with_state;
+use axum::routing::post;
 use oxarium_backend::compute::model::{CreateDeploymentRequest, MigrationFileInput};
 use oxarium_backend::db::model::{MigrationFilesRequest, QueryRequest};
-use oxarium_backend::http::extract::parse_json;
+use oxarium_backend::error::AppResult;
+use oxarium_backend::http::answers::{Answers, BYTES_MAX};
+use oxarium_backend::http::extract::{parse_json, read_body};
+use oxarium_backend::http::inflight::{InFlight, Slot, limit};
+use oxarium_backend::http::uploads::WAITING_MAX;
 use oxarium_backend::http::{DEPLOYMENT_BODY_LIMIT, QUERY_BODY_LIMIT, VARIABLE_BODY_LIMIT};
 use oxarium_backend::service::variables::SetVariableRequest;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
 
 /// The server's allocator (`main.rs`).
 #[global_allocator]
@@ -163,6 +178,11 @@ fn kib(what: &str) -> usize {
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
+/// Not through `print!`: the harness shows that of a red test only.
+fn say(line: &str) {
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
 #[test]
 fn a_parsed_body_is_about_as_long_as_it_was() {
     if let Ok(case) = std::env::var(CASE) {
@@ -200,12 +220,93 @@ fn a_parsed_body_is_about_as_long_as_it_was() {
             mib(most),
             mib(then)
         );
-        // Not through `print!`: the harness shows that of a red test only.
-        std::io::stderr().write_all(line.as_bytes()).unwrap();
+        say(&line);
         // A text with an escape is written once on its way and once where it stays.
         if case.ours && (most > 2 * body + 2_048 || then > body + 1_024) {
             wrong.push(line);
         }
     }
     assert!(wrong.is_empty(), "too much memory: {wrong:#?}");
+}
+
+/// Answers how long the body was.
+async fn read(req: Request) -> AppResult<String> {
+    if let (Some(slot), Some(name)) = (req.extensions().get::<Slot>(), req.headers().get("x-person")) {
+        slot.note_person(Uuid::from_bytes([name.as_bytes()[0]; 16]));
+    }
+    Ok(read_body(req).await?.len().to_string())
+}
+
+/// KiB that the kernel holds for each connection of the server at `port`: what has come and nobody has read, and what
+/// it keeps ready for more. `None` where there is no `ss`.
+fn in_the_kernel(port: u16) -> Option<Vec<usize>> {
+    let said = Command::new("ss").args(["-tmnH", "sport", "=", &format!(":{port}")]).output().ok()?;
+    let said = String::from_utf8(said.stdout).unwrap();
+    let held = said.split("skmem:(").skip(1).map(|rest| {
+        let numbers = rest.split(')').next().unwrap();
+        let bytes = |name| -> usize {
+            numbers.split(',').find_map(|number| number.strip_prefix(name)?.parse().ok()).unwrap_or(0)
+        };
+        (bytes("r") + bytes("f") + bytes("w")) >> 10
+    });
+    Some(held.collect())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bodies_that_wait_for_room_take_little() {
+    let answers = Answers::default();
+    let in_flight = InFlight::new("test", "/", 1_024).with_answers(answers.clone());
+    let app = Router::new()
+        .route("/", post(read))
+        .layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT))
+        .layer(from_fn_with_state(in_flight.clone(), limit));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(oxarium_backend::server::serve(listener, app, std::future::pending()));
+    let until = async |waiting: usize| {
+        while in_flight.in_flight() != waiting {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    // As many as may wait, and few where a connection takes a while; the bytes that each sends at once.
+    for (clients, piece) in [(WAITING_MAX, 1 << 20), (WAITING_MAX, 1_448), (8, 100), (8, 1)] {
+        let room = answers.begin(None);
+        assert!(room.grow(BYTES_MAX));
+        let before = kib("VmRSS:");
+        let mut waiting = Vec::new();
+        for n in 0..clients {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            let name = ["a", "b", "c", "d"][n * 4 / clients];
+            let head = format!(
+                "POST / HTTP/1.1\r\nhost: a\r\nx-person: {name}\r\ncontent-length: {DEPLOYMENT_BODY_LIMIT}\r\n\r\n"
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            waiting.push(client);
+        }
+        until(clients).await;
+        let sends = vec![b'a'; piece];
+        for client in &mut waiting {
+            // As much as the kernel takes; what this side's own holds counts to the client.
+            for _ in 0..(1 << 20) / piece.max(8) {
+                let sent = tokio::time::timeout(Duration::from_millis(20), client.write(&sends)).await;
+                if !sent.is_ok_and(|sent| sent.is_ok()) {
+                    break;
+                }
+            }
+        }
+        let process = kib("VmRSS:").saturating_sub(before) / clients;
+        let Some(held) = in_the_kernel(addr.port()) else { return say("no `ss` here: not measured\n") };
+        assert_eq!((held.len(), in_flight.in_flight()), (clients, clients));
+        let (most, sum) = (held.iter().max().unwrap(), held.iter().sum::<usize>());
+        say(&format!(
+            "a body that waits, sent {piece} bytes at a time: {most} KiB of the kernel at the most, {} on average, and \
+             {process} KiB of the process\n",
+            sum / clients
+        ));
+        assert!(*most <= 256, "{held:?}");
+        drop((waiting, room));
+        until(0).await;
+    }
 }
