@@ -293,8 +293,9 @@ pub async fn link_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(ra
     }
 }
 
+/// The first pairs of a query: an app sends about ten.
 fn pairs_of(raw: Option<&str>) -> Vec<(String, String)> {
-    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()).into_owned().collect()
+    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()).into_owned().take(100).collect()
 }
 
 /// `302` to `location`, not kept by any cache.
