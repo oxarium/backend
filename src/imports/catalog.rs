@@ -62,6 +62,10 @@ pub const SUPABASE_EXTENSIONS: &[&str] = &[
 const ROWS_MAX: usize = 20_000;
 const ANSWER_MAX: usize = 16 * 1024 * 1024;
 const CATALOG_MAX: usize = 32 * 1024 * 1024;
+/// And values in the JSON of an answer, of the catalog's and of any other: those have a few hundred rows. The shortest
+/// take many times their length once they are read, up to 36 bytes in the catalog's types and 640 as a [`Value`].
+const CATALOG_VALUES_MAX: usize = 1024 * 1024;
+const VALUES_MAX: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct Extension {
@@ -271,28 +275,35 @@ pub async fn rows_with<T: DeserializeOwned>(
     params: Vec<Option<String>>,
 ) -> Result<Vec<T>, JobError> {
     let mut left = ANSWER_MAX;
-    answer(&mut left, conn, Statement { sql, params }).await
+    answer(&mut left, VALUES_MAX, conn, Statement { sql, params }).await
 }
 
-/// [`rows`] of one of several answers that have `left` bytes together.
+/// [`rows`] of one of the catalog's answers, which have `left` bytes together.
 async fn rows_of<T: DeserializeOwned>(left: &mut usize, conn: &mut SourceConn, sql: &str) -> Result<Vec<T>, JobError> {
-    answer(left, conn, Statement { sql, params: Vec::new() }).await
+    answer(left, CATALOG_VALUES_MAX, conn, Statement { sql, params: Vec::new() }).await
+}
+
+/// How many values the JSON `text` has at the most: each of them opens a list or an object, or follows another one.
+fn values_of(text: &str) -> usize {
+    text.bytes().filter(|byte| matches!(byte, b'{' | b'[' | b',')).count()
 }
 
 /// The first column of each row. An answer that passes a limit is left there, however much of it would still come; the
 /// connection serves nothing after that.
 async fn answer<T: DeserializeOwned>(
     left: &mut usize,
+    values_max: usize,
     conn: &mut SourceConn,
     ask: Statement<'_>,
 ) -> Result<Vec<T>, JobError> {
     let most = ANSWER_MAX.min(*left);
-    let (mut texts, mut rows, mut bytes) = (Vec::new(), 0, 0);
+    let (mut texts, mut rows, mut bytes, mut values, mut over) = (Vec::new(), 0, 0, 0, false);
     let full = Notify::new();
     let mut take = |row: Vec<Option<String>>| {
         let text = row.into_iter().next().flatten().unwrap_or_else(|| "null".to_owned());
-        (rows, bytes) = (rows + 1, bytes + text.len());
-        if rows > ROWS_MAX || bytes > most {
+        (rows, bytes, values) = (rows + 1, bytes + text.len(), values + values_of(&text));
+        over = rows > ROWS_MAX || bytes > most || values > values_max;
+        if over {
             full.notify_one();
         } else {
             texts.push(text);
@@ -304,7 +315,7 @@ async fn answer<T: DeserializeOwned>(
         () = full.notified() => Ok(Vec::new()),
         answered = conn.pipeline_into(&asked, 0, Some(&mut take)) => answered,
     };
-    if rows > ROWS_MAX || bytes > most {
+    if over {
         return Err(JobError::new("source_invalid", "The source's catalog is larger than an import handles."));
     }
     answered.map_err(|e| query_error(&e))?;
@@ -603,9 +614,13 @@ mod tests {
     /// A source that answers each request with `rows` JSON strings of `len` bytes. The task ends with its connection
     /// and says how many rows went out.
     fn source(rows: usize, len: usize) -> (SourceConn, tokio::task::JoinHandle<usize>) {
+        source_of(rows, format!("\"{}\"", "x".repeat(len - 2)))
+    }
+
+    /// The same with this JSON in each row.
+    fn source_of(rows: usize, text: String) -> (SourceConn, tokio::task::JoinHandle<usize>) {
         let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
-        let text = format!("\"{}\"", "x".repeat(len - 2));
-        let size = u32::try_from(len).unwrap_or(0);
+        let size = u32::try_from(text.len()).unwrap_or(0);
         let row = message(b'D', &[&[0, 1][..], &size.to_be_bytes(), text.as_bytes()].concat());
         let served = tokio::spawn(async move {
             let (mut sent, mut request) = (0, Vec::new());
@@ -657,5 +672,34 @@ mod tests {
         for of_both in [Ok(12), Ok(12), Err("source_invalid")] {
             assert_eq!(count(rows_of(&mut left, &mut conn, "SELECT").await), of_both);
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_very_many_values_is_not_read() {
+        let labels =
+            |many: usize| format!(r#"{{"schema":"a","name":"b","kind":"e","labels":[{}""]}}"#, "\"\",".repeat(many));
+        let count = |answer: Result<Vec<TypeRow>, JobError>| {
+            let labels = |found: Vec<TypeRow>| found.iter().flat_map(|t| &t.labels).map(Vec::len).sum::<usize>();
+            answer.map(labels).map_err(|e| e.code)
+        };
+        // As many as a catalog may have, and a few more.
+        for (many, read) in [(500_000, Ok(1_000_002)), (530_000, Err("source_invalid"))] {
+            let (mut conn, _) = source_of(2, labels(many));
+            let mut left = CATALOG_MAX;
+            assert_eq!(count(rows_of(&mut left, &mut conn, "SELECT").await), read);
+        }
+
+        // As any JSON they would take hundreds of MiB.
+        let any = |answer: Result<Vec<Value>, JobError>| answer.map(|found| found.len()).map_err(|e| e.code);
+        let short = |many: usize| format!("[{}0]", "{\"\":0},".repeat(many));
+        let (mut conn, _) = source_of(1, short(30_000));
+        assert_eq!(any(rows(&mut conn, "SELECT").await), Ok(1));
+        let (mut conn, _) = source_of(1, short(MIB));
+        assert_eq!(any(rows(&mut conn, "SELECT").await), Err("source_invalid"));
+        // The largest batch: 500 people of twelve fields, with five identities each.
+        let identities = "{\"a\":0,\"b\":0},".repeat(5);
+        let person = format!("{{{}\"identities\":[{identities}0]}}", "\"field\":\"text\",".repeat(12));
+        let (mut conn, _) = source_of(500, person);
+        assert_eq!(any(rows(&mut conn, "SELECT").await), Ok(500));
     }
 }
