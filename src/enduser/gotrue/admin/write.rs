@@ -35,7 +35,6 @@ use crate::enduser::store::{self, KeyAccount, NewAccount, USER_HELD};
 use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{connect, member, notices, signin, token};
-use crate::error::AppError;
 use crate::params;
 use crate::password;
 use crate::state::AppState;
@@ -107,25 +106,24 @@ fn refused_fields(b: &UserBody) -> Result<(), Error> {
 
 /// A metadata object of the body, merged at the top level into `{}`: `null`
 /// removes a key, so it is not kept. `None`: not an object.
-fn top_level(value: Option<&Value>, ours: &[&str]) -> Option<Map<String, Value>> {
+fn top_level(value: Option<Value>, ours: &[&str]) -> Option<Map<String, Value>> {
     match value {
         None | Some(Value::Null) => Some(Map::new()),
-        Some(Value::Object(map)) => Some(
-            map.iter()
-                .filter(|(k, v)| !v.is_null() && !ours.contains(&k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        ),
+        Some(Value::Object(mut map)) => {
+            map.retain(|k, v| !v.is_null() && !ours.contains(&k.as_str()));
+            Some(map)
+        }
         Some(_) => None,
     }
 }
 
 /// `user_metadata` and `app_metadata` of a new account; `provider` and
 /// `providers` of `app_metadata` are ours, writes to them are ignored.
-fn metadata(b: &UserBody) -> Result<(Value, Value), Error> {
-    let user = top_level(b.user_metadata.as_ref(), &[]).ok_or(bad("user_metadata must be an object"))?;
+/// Taken out of the body: it counts once, so it is there once.
+fn metadata(b: &mut UserBody) -> Result<(Value, Value), Error> {
+    let user = top_level(b.user_metadata.take(), &[]).ok_or(bad("user_metadata must be an object"))?;
     let app =
-        top_level(b.app_metadata.as_ref(), &["provider", "providers"]).ok_or(bad("app_metadata must be an object"))?;
+        top_level(b.app_metadata.take(), &["provider", "providers"]).ok_or(bad("app_metadata must be an object"))?;
     let (user, app) = (Value::Object(user), Value::Object(app));
     if !token::user_metadata_fits(&user) {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB"));
@@ -234,7 +232,7 @@ pub(super) async fn create_user(
 
 async fn create(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) -> Result<Account, Refused> {
     let project = project_of(ctx)?;
-    let b: UserBody = body(raw_body)?;
+    let mut b: UserBody = body(raw_body)?;
     refused_fields(&b)?;
     let id = match b.id.as_deref() {
         None => None,
@@ -247,7 +245,7 @@ async fn create(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) ->
         None => return Err(bad("Cannot create a user without either an email or phone").into()),
         Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
     };
-    let (user_metadata, app_metadata) = metadata(&b)?;
+    let (user_metadata, app_metadata) = metadata(&mut b)?;
     let banned_until = ban_of(&b)?.flatten();
     let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
     if let Some(hash) = b.password_hash.as_deref() {
@@ -337,8 +335,8 @@ fn first_today(address: &str) -> bool {
 
 /// A metadata object of `updateUserById` merged into `read` at the top
 /// level: `null` removes a key, `ours` are ignored. `None`: not an object.
-fn merged(read: &Value, patch: Option<&Value>, ours: &[&str]) -> Option<Value> {
-    let mut out = read.as_object().cloned().unwrap_or_default();
+fn merged(read: &RawValue, patch: Option<&Value>, ours: &[&str]) -> Option<Value> {
+    let mut out: Map<String, Value> = serde_json::from_str(read.get()).unwrap_or_default();
     match patch {
         None | Some(Value::Null) => {}
         Some(Value::Object(map)) => {
@@ -377,28 +375,12 @@ struct Current {
     email: Option<String>,
     /// The holder is a person (it has an address of its own).
     person: bool,
+    /// As their text: parsed they may take a hundred times as much, and
+    /// they are there while a hash and connections are waited for.
     user_metadata: Box<RawValue>,
     app_metadata: Box<RawValue>,
     /// The new address has an account here already.
     taken: bool,
-}
-
-/// Refuses what `b` would make of the account's metadata when it is too
-/// long. The merge itself is the `UPDATE`'s; the values made here, many
-/// times as long as their text, end here too.
-fn metadata_fits(current: &Current, b: &UserBody) -> Result<(), Refused> {
-    let stored = |text: &RawValue| serde_json::from_str::<Value>(text.get()).map_err(AppError::internal);
-    let user = merged(&stored(&current.user_metadata)?, b.user_metadata.as_ref(), &[])
-        .ok_or(bad("user_metadata must be an object"))?;
-    let app = merged(&stored(&current.app_metadata)?, b.app_metadata.as_ref(), &["provider", "providers"])
-        .ok_or(bad("app_metadata must be an object"))?;
-    if !token::user_metadata_fits(&user) {
-        return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
-    }
-    if app.to_string().len() > APP_METADATA_MAX_BYTES {
-        return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
-    }
-    Ok(())
 }
 
 /// `PUT /admin/users/{id}`: `updateUserById`. Everything is checked
@@ -459,7 +441,19 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     if new_email.is_some() && current.taken {
         return Err(email_exists().into());
     }
-    metadata_fits(&current, &b)?;
+    // Only how long they will be: they are merged where they are stored.
+    let user_metadata = merged(&current.user_metadata, b.user_metadata.as_ref(), &[])
+        .ok_or(bad("user_metadata must be an object"))?
+        .to_string();
+    let app_metadata = merged(&current.app_metadata, b.app_metadata.as_ref(), &["provider", "providers"])
+        .ok_or(bad("app_metadata must be an object"))?
+        .to_string();
+    if user_metadata.len() > token::USER_METADATA_MAX_BYTES {
+        return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
+    }
+    if app_metadata.len() > APP_METADATA_MAX_BYTES {
+        return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
+    }
     let address = new_email.as_deref().or(current.email.as_deref()).unwrap_or("");
     let hash = match password {
         None => None,
@@ -821,7 +815,7 @@ async fn invite(
         None => return Err(bad("Missing email address").into()),
         Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
     };
-    let metadata = Value::Object(top_level(b.data.as_ref(), &[]).ok_or(bad("data must be an object"))?);
+    let metadata = Value::Object(top_level(b.data, &[]).ok_or(bad("data must be an object"))?);
     if !token::user_metadata_fits(&metadata) {
         return Err(unprocessable("validation_failed", "data is larger than 16 KiB").into());
     }
@@ -1057,7 +1051,7 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
         None => return Err(bad("Missing email address").into()),
         Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
     };
-    let metadata = Value::Object(top_level(b.data.as_ref(), &[]).ok_or(bad("data must be an object"))?);
+    let metadata = Value::Object(top_level(b.data, &[]).ok_or(bad("data must be an object"))?);
     if !token::user_metadata_fits(&metadata) {
         return Err(unprocessable("validation_failed", "data is larger than 16 KiB").into());
     }
@@ -1279,11 +1273,12 @@ mod tests {
     #[test]
     fn metadata_merges_at_the_top_level_and_null_removes() {
         let read = serde_json::json!({ "a": 1, "b": { "x": 1 }, "c": 3 });
+        let stored = serde_json::value::to_raw_value(&read).unwrap();
         let patch = serde_json::json!({ "b": { "y": 2 }, "c": null, "provider": "x" });
-        let out = merged(&read, Some(&patch), &["provider", "providers"]);
+        let out = merged(&stored, Some(&patch), &["provider", "providers"]);
         assert_eq!(out, Some(serde_json::json!({ "a": 1, "b": { "y": 2 } })));
-        assert_eq!(merged(&read, None, &[]), Some(read.clone()));
-        assert_eq!(merged(&read, Some(&serde_json::json!([1])), &[]), None);
+        assert_eq!(merged(&stored, None, &[]), Some(read));
+        assert_eq!(merged(&stored, Some(&serde_json::json!([1])), &[]), None);
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //! most a quarter of either; a body is whole within its deadline or the
 //! request ends `408`. A body that came with its head is never counted:
 //! two polls of the stream, no lock and no allocation beyond its bytes.
+//! What JSON becomes once it is parsed counts too, where that is much
+//! ([`Bodies::with_values`]).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -22,6 +24,7 @@ use http::HeaderValue;
 use http_body_util::{BodyExt, Limited};
 
 use crate::error::AppError;
+use crate::http::weight::{self, Weight};
 
 /// Requests whose body is arriving, on the listener.
 pub const ARRIVING_MAX: usize = 1_024;
@@ -187,6 +190,28 @@ impl Bodies {
             counts.addresses.entry(ip).or_insert((0, 0)).0 += 1;
         }
         Ok(Held { counts: Arc::clone(&self.counts), ip, bytes: 0, large, arriving })
+    }
+
+    /// Counts what the values of `json`, a whole body of `ip`, will take once they are parsed, with what is `held` of
+    /// it already: `limit` is its route's. Head, body and values are not counted up to [`UNCOUNTED_MAX`] together: as
+    /// many of them may be there as there are requests in flight. Without room `503`, and the values are never made.
+    /// Nothing is made of what only stands in a text.
+    pub fn with_values(
+        &self,
+        held: Option<Held>,
+        head: usize,
+        json: &[u8],
+        limit: usize,
+        ip: IpAddr,
+    ) -> Result<Option<Held>, Refused> {
+        let much = |takes: &Weight| takes.all > 0 && (held.is_some() || head + takes.all > UNCOUNTED_MAX);
+        let Some(takes) = weight::parsed(json, much) else { return Ok(held) };
+        let mut held = match held {
+            Some(held) => held,
+            None => self.hold(ip, limit > SMALL_MAX, false)?,
+        };
+        held.add(takes.all)?;
+        Ok(Some(held))
     }
 
     /// Bodies arriving now, and the bytes held (tests, metrics).
@@ -437,6 +462,53 @@ pub(crate) mod tests {
         assert!(matches!(reading.await, Ok(Err(Refused::Timeout))));
         let small = bodies.read_beside(1_024, Body::from("whole"), 64, ip(50), DEADLINE).await;
         assert!(matches!(small, Ok((_, None))));
+        assert_eq!(bodies.arriving(), (0, 0));
+    }
+
+    #[test]
+    fn the_values_of_a_body_count_before_they_are_made() {
+        let bodies = Bodies::default();
+        let take = |json: &[u8], last| bodies.with_values(None, 1_024, json, SMALL_MAX, ip(last));
+        let few = br#"{"email":"ana@example.com","password":"a long and unusual one","data":{"name":"Ana"}}"#;
+        assert!(matches!(take(few, 60), Ok(None)));
+        assert_eq!(bodies.arriving(), (0, 0));
+        // Four KiB that become 400.
+        let many = format!("[{}0]", "{\"\":0},".repeat(600));
+        let all = |json: &[u8]| weight::parsed(json, |_| true).unwrap().all;
+        let bytes = all(many.as_bytes());
+        assert!(bytes > 400 * 1024, "{bytes}");
+        let held: Vec<_> = std::iter::from_fn(|| take(many.as_bytes(), 60).ok()?).collect();
+        assert_eq!(held.len(), BYTES_MAX / 4 / bytes, "a quarter for one address");
+        assert_eq!(bodies.arriving(), (0, held.len() * bytes));
+        assert_eq!(take(many.as_bytes(), 60).err(), Some(Refused::Overloaded));
+        assert!(matches!(take(few, 60), Ok(None)), "an ordinary one gets in");
+        assert!(matches!(take(many.as_bytes(), 61), Ok(Some(_))), "and somebody else");
+        drop(held);
+        assert_eq!(bodies.arriving(), (0, 0));
+        // With a head and a body that are counted already.
+        let mut place = bodies.hold(ip(62), false, false).ok();
+        assert_eq!(place.as_mut().map(|place| place.add(UNCOUNTED_MAX + 1)), Some(Ok(())));
+        let place = bodies.with_values(place, 1_024, few, SMALL_MAX, ip(62));
+        assert_eq!(bodies.arriving(), (0, UNCOUNTED_MAX + 1 + all(few)));
+        drop(place);
+        assert_eq!(bodies.arriving(), (0, 0));
+    }
+
+    #[test]
+    fn what_looks_like_values_in_a_text_counts_as_its_length() {
+        let bodies = Bodies::default();
+        let sign_up = |signs: usize| {
+            let note = "{[,".repeat(signs);
+            format!(r#"{{"email":"ana@example.com","password":"a long and unusual one","data":{{"note":"{note}"}}}}"#)
+        };
+        let take = |json: &str| bodies.with_values(None, 1_024, json.as_bytes(), SMALL_MAX, ip(63));
+        // Four KiB of them are not counted, sixteen are: with the text that is made of them.
+        assert!(matches!(take(&sign_up(1_400)), Ok(None)));
+        let long = sign_up(5_400);
+        let held = take(&long);
+        let (_, bytes) = bodies.arriving();
+        assert!(held.is_ok() && bytes > 2 * long.len() && bytes < 3 * long.len(), "{bytes} of {}", long.len());
+        drop(held);
         assert_eq!(bodies.arriving(), (0, 0));
     }
 

@@ -640,8 +640,8 @@ impl Configured {
     /// (`signInWithIdToken`): signed with the provider's keys (fetched as
     /// for the callback, an unknown `kid` at most once a minute), `aud` our
     /// client or one of `extra`, the app's own ids, which count for this
-    /// call only. The nonce is the caller's to check. The claims and the
-    /// person.
+    /// call only. The nonce is the caller's to check. Its claims `nonce`,
+    /// `at_hash` and `exp`, and the person.
     pub async fn app_id_token(
         &self,
         state: &AppState,
@@ -664,7 +664,12 @@ impl Configured {
         };
         oidc::check(&claims, &expected, now)?;
         let person = self.person(&claims, None, None, now)?;
-        Ok((claims, person))
+        // Nothing else of them is kept while databases are asked: whoever runs the provider writes them.
+        let asked = ["nonce", "at_hash", "exp"].into_iter().filter_map(|name| {
+            let claim = claims.get(name)?;
+            Some((name, if claim.is_array() || claim.is_object() { Value::Null } else { claim.clone() }))
+        });
+        Ok((asked.collect(), person))
     }
 
     /// The person of an ID token's claims or a user answer, through the

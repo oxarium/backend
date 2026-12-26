@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use http::request::Parts;
@@ -174,10 +174,12 @@ async fn me(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json<Value>> {
         .ok_or_else(AppError::unauthenticated)
 }
 
-/// `PATCH /v1/me/attributes` `{ attributes: { name: value | null } }`.
-async fn patch_me(State(state): State<AppState>, ctx: Ctx, ApiJson(body): ApiJson<Value>) -> AppResult<Json<Value>> {
+/// `PATCH /v1/me/attributes` `{ attributes: { name: value | null } }`. Who asks comes first: nothing is made of what
+/// anybody else sends.
+async fn patch_me(State(state): State<AppState>, ctx: Ctx, req: Request) -> AppResult<Json<Value>> {
     let (token, project_id) = token_user(&state, &ctx).await?;
     token.writes_to_production()?;
+    let ApiJson(body) = ApiJson::<Value>::from_request(req, &state).await?;
     let requested = attributes::requested(&body, true)?;
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     // The session must still be live, as for `GET /v1/me`.

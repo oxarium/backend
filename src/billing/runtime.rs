@@ -419,7 +419,8 @@ async fn provider_notification(
         }
         Err(err) => return err.into_response(),
     };
-    let (body, _landed) = match unread.read(&state, body, NOTIFICATION_MAX, crate::http::bodies::DEADLINE).await {
+    let read = unread.read_json(&state, body, NOTIFICATION_MAX, crate::http::bodies::DEADLINE).await;
+    let (body, _landed) = match read {
         Ok(read) => read,
         Err(response) => return response,
     };

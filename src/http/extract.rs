@@ -4,7 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::RequestExt;
-use axum::body::{Bytes, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use http::request::Parts;
@@ -216,14 +216,22 @@ const ALONE: usize = 32 * 1024;
 /// in ([`crate::http::bodies::whole`]). The buffer has room at once for the length the request names, within that
 /// limit too: a body that outgrows its buffer is copied into a larger one each time. Room that nothing was written to
 /// takes no memory; where there is none, the buffer grows with what comes. One of [`ALONE`] or more that came in one
-/// piece is taken as it is. A long one of somebody who is signed in is read once there is room for it ([`Upload`]).
+/// piece is taken as it is. A long one of somebody who is signed in is read once there is room for it ([`Upload`]), and
+/// what a short one of theirs is parsed into needs room where that is much ([`Upload::of_values`]).
 pub async fn read_body(req: Request) -> AppResult<Bytes> {
     let req = req.with_limited_body();
-    let upload = Upload::of(&req);
-    let mut body = req.into_body();
-    if let Some(upload) = upload {
-        return Box::pin(upload.read(body)).await;
+    if let Some(upload) = Upload::of(&req) {
+        return Box::pin(upload.read(req.into_body())).await;
     }
+    let (head, body) = req.into_parts();
+    let whole = read_short(body).await?;
+    if let Some(values) = Upload::of_values(&head.extensions, &whole) {
+        Box::pin(values.kept()).await?;
+    }
+    Ok(whole)
+}
+
+async fn read_short(mut body: Body) -> AppResult<Bytes> {
     let named = usize::try_from(body.size_hint().lower()).unwrap_or(0);
     let mut whole = Vec::new();
     while let Some(frame) = body.frame().await {
