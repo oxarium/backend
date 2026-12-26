@@ -34,6 +34,7 @@ struct ApprovalRow {
     service_id: Option<Uuid>,
     data_api: Option<Value>,
     detail: Option<String>,
+    exec: Option<Value>,
     #[sqlx(try_from = "String")]
     status: ApprovalStatus,
     requested_by_type: String,
@@ -74,6 +75,7 @@ impl From<ApprovalRow> for Approval {
                 service_id: r.service_id,
                 data_api: r.data_api,
                 detail: r.detail,
+                exec: r.exec,
             },
             requested_by: Actor::from_columns(&r.requested_by_type, r.requested_by_id, r.requested_by_name),
             requested_at: r.requested_at,
@@ -136,8 +138,10 @@ pub struct ComputeTarget {
     pub service_id: Option<Uuid>,
     /// Shown to approvers ([`DETAIL_MAX`]).
     pub detail: String,
-    /// What to apply on approval.
+    /// What to apply on approval. Of a `service.exec`: what approvers read of it, whole.
     pub params: Value,
+    /// `service.exec`: the MAC of the call that it fits.
+    pub fingerprint: Option<[u8; 32]>,
 }
 
 /// What a `database.*` approval is about.
@@ -191,7 +195,13 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
             .or(a.billing.as_ref().map(|b| &b.params))
             .or(a.end_user.as_ref().map(|e| &e.params)),
     )
-    .bind(a.database.as_ref().and_then(|d| d.fingerprint.map(|f| f.to_vec())))
+    .bind(
+        a.database
+            .as_ref()
+            .and_then(|d| d.fingerprint)
+            .or(a.compute.as_ref().and_then(|c| c.fingerprint))
+            .map(|f| f.to_vec()),
+    )
     .bind(a.compute.as_ref().and_then(|c| c.deployment_id))
     .bind(a.compute.as_ref().and_then(|c| c.service_id))
     .execute(&mut *conn)
@@ -206,7 +216,8 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, 
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
                 a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
-                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.detail, CASE WHEN a.action = 'service.exec' THEN a.params END AS exec, \
+                CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
@@ -230,7 +241,8 @@ pub async fn list(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
                 a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
-                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.detail, NULL::jsonb AS exec, \
+                CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
@@ -382,24 +394,24 @@ pub async fn pending_with_dedupe(
 }
 
 /// Consumes an approved retry-gated approval (`X-Approval-Id`): single use,
-/// within 1 h of approval, same action, database, request and requester.
+/// within 1 h of approval, same action, database or service, request and requester.
 pub async fn consume_retry(
     db: impl PgExecutor<'_>,
     id: Uuid,
     action: ApprovalAction,
-    database_id: Uuid,
+    of: Uuid,
     fingerprint: &[u8; 32],
     requester: &Actor,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE approvals SET consumed_at = now() \
          WHERE id = $1 AND status = 'approved' AND consumed_at IS NULL AND decided_at > now() - interval '1 hour' \
-           AND action = $2 AND database_id = $3 AND fingerprint = $4 \
+           AND action = $2 AND $3 IN (database_id, service_id) AND fingerprint = $4 \
            AND requested_by_type = $5 AND requested_by_id IS NOT DISTINCT FROM $6",
     )
     .bind(id)
     .bind(action.as_str())
-    .bind(database_id)
+    .bind(of)
     .bind(fingerprint.as_slice())
     .bind(requester.kind.as_str())
     .bind(requester.id)

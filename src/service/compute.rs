@@ -485,7 +485,11 @@ async fn compute_env(state: &AppState, environment_id: Uuid) -> AppResult<EnvRow
 
 /// [`environment_access`] for compute: the environment as compute needs it
 /// and the caller's access, from one read of the row (404 if invisible).
-async fn compute_access(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<(EnvRow, Access)> {
+pub(super) async fn compute_access(
+    state: &AppState,
+    caller: &Caller,
+    environment_id: Uuid,
+) -> AppResult<(EnvRow, Access)> {
     let env = compute_env(state, environment_id).await?;
     let access = workspace_access(&state.db, &caller.principal, env.workspace_id).await?;
     access.ensure_project_visible(env.project_id)?;
@@ -879,20 +883,27 @@ pub async fn sizes(state: &AppState, caller: &Caller, workspace_id: Option<Uuid>
 }
 
 /// Whether a token must be held for approval here.
-fn token_on_production(caller: &Caller, kind: EnvironmentKind) -> bool {
+pub(super) fn token_on_production(caller: &Caller, kind: EnvironmentKind) -> bool {
     caller.principal.is_token() && kind == EnvironmentKind::Production
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn hold(
+/// What a person is asked, and what a yes does.
+pub(super) struct Ask {
+    pub detail: String,
+    pub params: Value,
+    /// `service.exec`: the MAC of the call that a yes fits.
+    pub fingerprint: Option<[u8; 32]>,
+}
+
+pub(super) async fn hold(
     state: &AppState,
     audit: &AuditCtx,
     env: &EnvRow,
     action: ApprovalAction,
     rt: &RuntimeRow,
-    detail: String,
-    params: Value,
+    ask: Ask,
 ) -> AppResult<Approval> {
+    let Ask { detail, params, fingerprint } = ask;
     let mut tx = state.db.begin().await?;
     let approval = repo::approvals::insert(
         &mut tx,
@@ -913,6 +924,7 @@ async fn hold(
                 service_id: Some(rt.service_id),
                 detail,
                 params,
+                fingerprint,
             }),
             billing: None,
             end_user: None,
@@ -1028,7 +1040,8 @@ pub async fn update_runtime(
         if token_on_production(caller, env.kind) {
             let detail = format!("{} in {}: {}", rt.service_name, env.name, change.summary());
             let params = serde_json::to_value(&change).map_err(AppError::internal)?;
-            let approval = hold(state, &audit, &env, ApprovalAction::ServiceUpdate, &rt, detail, params).await?;
+            let ask = Ask { detail, params, fingerprint: None };
+            let approval = hold(state, &audit, &env, ApprovalAction::ServiceUpdate, &rt, ask).await?;
             return Ok(Outcome::HeldForApproval(Box::new(approval)));
         }
         let mut tx = state.db.begin().await?;
@@ -1088,7 +1101,8 @@ pub async fn remove_runtime(
     let audit = AuditCtx::from_caller(caller);
     if token_on_production(caller, env.kind) {
         let detail = format!("Stop running {} in {}", rt.service_name, env.name);
-        let approval = hold(state, &audit, &env, ApprovalAction::ServiceRemove, &rt, detail, json!({})).await?;
+        let ask = Ask { detail, params: json!({}), fingerprint: None };
+        let approval = hold(state, &audit, &env, ApprovalAction::ServiceRemove, &rt, ask).await?;
         return Ok(Outcome::HeldForApproval(Box::new(approval)));
     }
     let mut tx = state.db.begin().await?;
@@ -1158,7 +1172,8 @@ pub async fn run_now(
     let audit = AuditCtx::from_caller(caller);
     if token_on_production(caller, env.kind) {
         let detail = format!("Run {} now in {}", rt.service_name, env.name);
-        let approval = hold(state, &audit, &env, ApprovalAction::ServiceRun, &rt, detail, json!({})).await?;
+        let ask = Ask { detail, params: json!({}), fingerprint: None };
+        let approval = hold(state, &audit, &env, ApprovalAction::ServiceRun, &rt, ask).await?;
         return Ok(Outcome::HeldForApproval(Box::new(approval)));
     }
     let mut tx = state.db.begin().await?;
@@ -1396,6 +1411,9 @@ pub async fn apply_approved(
     locked: &repo::approvals::Locked,
     requester: &Actor,
 ) -> AppResult<(Value, Effects)> {
+    if locked.action.is_retry_gated() {
+        return Ok((json!({ "retry_with": "X-Approval-Id" }), Effects::default()));
+    }
     let service_id = locked.service_id.ok_or_else(|| AppError::internal("service approval without a service"))?;
     let Some(env) = repo::compute::lock_environment(conn, locked.environment()?).await? else {
         return Ok((json!({ "applied": false }), Effects::default()));

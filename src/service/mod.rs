@@ -19,6 +19,7 @@ pub mod attributes;
 pub mod audit;
 pub mod auth;
 pub mod billing;
+pub mod commands;
 pub mod compute;
 pub mod console_signin;
 pub mod data_api;

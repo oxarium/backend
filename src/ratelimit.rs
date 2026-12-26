@@ -69,6 +69,8 @@ pub struct RateLimits {
     pub import_workspace: Limiter<Uuid>,
     /// Images that one person has looked up at strangers' registries ([`crate::apps::images`]).
     pub app_images_person: Limiter<Uuid>,
+    /// Commands and terminals in containers per workspace (exec.md: 30 a minute).
+    pub commands_workspace: Limiter<Uuid>,
     /// Alert messages sent on demand (confirmations, test sends) per
     /// workspace and per account (insights.md "Alerts").
     pub alert_message_workspace: Limiter<Uuid>,
@@ -104,6 +106,7 @@ impl RateLimits {
             sensitive_account: Limiter::new(5, Duration::from_secs(30)),
             import_workspace: Limiter::new(10, Duration::from_secs(360)),
             app_images_person: Limiter::new(crate::apps::images::AT_ONCE, crate::apps::images::ONE_MORE),
+            commands_workspace: Limiter::new(30, Duration::from_secs(2)),
             alert_message_workspace: Limiter::new(20, Duration::from_secs(180)),
             alert_message_account: Limiter::new(30, Duration::from_secs(120)),
             webhook_send_endpoint: Limiter::new(10, Duration::from_secs(6)),
@@ -126,6 +129,7 @@ impl RateLimits {
         self.sensitive_account.prune();
         self.import_workspace.prune();
         self.app_images_person.prune();
+        self.commands_workspace.prune();
         self.alert_message_workspace.prune();
         self.webhook_send_endpoint.prune();
         self.sender_dns_workspace.prune();

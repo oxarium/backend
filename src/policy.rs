@@ -90,6 +90,11 @@ pub enum Action {
     RuntimeWriteProduction,
     /// Stop running a service in an environment (admin+).
     RuntimeRemove,
+    /// Run a command in a service's container, or open a terminal in it: whoever may, reads every variable of the
+    /// service. Tokens on production are held for approval, and get no terminal there.
+    CommandRun,
+    /// The same on production for humans (admin+), and what others have run there or anywhere.
+    CommandRunProduction,
     /// Read the compose file of a project's app and how to sign in to it: humans only, because
     /// people paste passwords into such files.
     AppSourceRead,
@@ -277,6 +282,8 @@ fn rule(action: Action) -> Rule {
         RuntimeWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeWriteProduction => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeRemove => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        CommandRun => r(Developer, TokenRule::Scope(Scope::ServicesExec), Project),
+        CommandRunProduction => r(Admin, TokenRule::Scope(Scope::ServicesExec), Project),
         AppSourceRead => r(Developer, Denied, Project),
         AppVolumeDelete => r(Admin, Denied, Project),
         WorkspaceAuthRead => r(Viewer, TokenRule::Scope(Scope::AuthRead), Workspace),
@@ -628,6 +635,8 @@ mod tests {
         assert_eq!(humans(RuntimeWrite), [false, true, true, true]);
         assert_eq!(humans(RuntimeWriteProduction), [false, false, true, true]);
         assert_eq!(humans(RuntimeRemove), [false, false, true, true]);
+        assert_eq!(humans(CommandRun), [false, true, true, true]);
+        assert_eq!(humans(CommandRunProduction), [false, false, true, true]);
         assert_eq!(humans(AppSourceRead), [false, true, true, true]);
         assert_eq!(humans(AppVolumeDelete), [false, false, true, true]);
 
@@ -638,6 +647,10 @@ mod tests {
         assert!(ok(&write, DeploymentWrite) && ok(&write, ServiceWrite) && ok(&write, RuntimeWrite));
         assert!(!ok(&write, ComputeRead), "write does not imply read");
         assert!(!ok(&logs, ComputeRead) && !ok(&logs, DeploymentWrite));
+        // No other scope runs a command, and that one does nothing else.
+        let exec = Access::for_token(ws, [Scope::ServicesExec].into_iter().collect(), Role::Developer, None);
+        assert!(ok(&exec, CommandRun) && !ok(&exec, ComputeRead) && !ok(&exec, RuntimeWrite));
+        assert!(!ok(&write, CommandRun) && !ok(&logs, CommandRun));
         // Deleting a service definition is human-only, and so are an app's file and its disks.
         let all = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
         for a in [ServiceDelete, AppSourceRead, AppVolumeDelete] {

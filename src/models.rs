@@ -255,7 +255,11 @@ pub struct ApprovalResource {
     pub service_id: Option<Uuid>,
     /// `data_api.update` only: the whole setting as it was asked for.
     pub data_api: Option<serde_json::Value>,
+    /// One line that says what will happen. A long one is only the beginning, and says so.
     pub detail: Option<String>,
+    /// `service.exec` only: the whole command, the names in `env`, how long its input is and how much time it has.
+    /// Only in the answer for one approval.
+    pub exec: Option<serde_json::Value>,
 }
 
 /// Approvals never carry the pending value.

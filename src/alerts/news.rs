@@ -233,6 +233,7 @@ impl Waiting {
             ApprovalAction::ServiceUpdate => format!("change {}", service()),
             ApprovalAction::ServiceRemove => format!("remove {}", service()),
             ApprovalAction::ServiceRun => format!("run {} now", service()),
+            ApprovalAction::ServiceExec => format!("run a command in {}", service()),
             ApprovalAction::UserBan => "ban a user".into(),
             ApprovalAction::UserUnban => "lift a user's ban".into(),
             ApprovalAction::BillingConnection => "change a payment connection".into(),
