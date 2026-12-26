@@ -1311,6 +1311,10 @@ pub async fn restart_locked(
     {
         return Ok(None);
     }
+    // An app whose disks are gone begins anew when a person says so, and not because of a password.
+    if !explicit && repo::apps::volumes(&mut *conn, env.id).await?.iter().any(|disk| disk.lost_at.is_some()) {
+        return Ok(None);
+    }
     let source = runtimes.iter().find_map(|r| r.deployment_id).or(env.active_deployment_id);
     // Services of a compose file get their containers from the file that runs now.
     let of_a_file = |r: &&RuntimeRow| {

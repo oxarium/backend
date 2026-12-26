@@ -986,15 +986,23 @@ async fn place_instances(
 /// The server of an app: that of its disks, else the one where its containers are, else one with room
 /// for all of them, `(cpu, memory)` of `each`. They find each other by their names only there. Else the
 /// scheduler's word for what is missing.
+///
+/// `asked_at`: when somebody asked for the deployment that starts them. What runs already begins on no
+/// other server after the one with its disks is gone: with empty disks it would be a new app, and
+/// whoever opened it first could set it up as its owner.
 async fn home(
     conn: &mut PgConnection,
     cx: &mut Cx<'_>,
     cap: &Capacity,
     world: &World,
     each: &[(i64, i64)],
+    asked_at: Option<OffsetDateTime>,
 ) -> AppResult<Result<Uuid, &'static str>> {
     if cx.home.is_none() {
         let disks = repo::apps::volumes(&mut *conn, world.env.id).await?;
+        if disks.iter().filter_map(|disk| disk.lost_at).any(|lost_at| asked_at.is_none_or(|at| at < lost_at)) {
+            return Ok(Err(DISK_LOST));
+        }
         let there =
             |i: &&AppInstanceRow| spec::of_a_stack(&i.spec) && !cap.is_down(i.node_id) && !cap.is_draining(i.node_id);
         let known = disks.iter().find_map(|disk| disk.node_id);
@@ -1007,9 +1015,16 @@ async fn home(
     Ok(cx.home.ok_or("no_ready_nodes"))
 }
 
+/// The status message of the services of an app whose disks went with their server.
+pub const DISK_LOST: &str = "disk_lost";
+
 /// The scheduler's word for what an app has not found, in words for a person.
 fn no_home(code: &str) -> &'static str {
     match code {
+        DISK_LOST => {
+            "the server with the app's disks is gone, and this deployment began before that. A new one starts \
+             the app with empty disks"
+        }
         "insufficient_memory" => "the server has not enough free memory for all containers of the app",
         "insufficient_cpu" => "the server has not enough free CPU for all containers of the app",
         "agent_too_old" => "the server's agent is too old for apps from compose files: upgrade the server first",
@@ -1188,13 +1203,16 @@ async fn release_step(
                         (wanted(rt, config, true) > 0).then_some((i64::from(compose.cpu_millis), compose.memory_bytes))
                     })
                     .collect();
-                match home(conn, cx, cap, world, &each).await? {
+                match home(conn, cx, cap, world, &each, Some(d.created_at)).await? {
                     Ok(node) if cap.is_silent(node) => {
                         cx.again(CAPACITY_RETRY_S);
                         return Ok(false);
                     }
                     Ok(_) => {}
-                    Err(code) => return fail(conn, cx, cap, world, d, "insufficient_capacity", no_home(code)).await,
+                    Err(code) => {
+                        let message = if code == DISK_LOST { "config_invalid" } else { "insufficient_capacity" };
+                        return fail(conn, cx, cap, world, d, message, no_home(code)).await;
+                    }
                 }
             }
             for service_id in ids {
@@ -1526,6 +1544,10 @@ async fn steady(
         if rt.status_message.as_deref() == Some(crate::platform_backup::recover::IMAGE_LOST) {
             continue;
         }
+        // The app went with its disks, and a deployment starts it anew: not the containers of before beside it.
+        if rt.status_message.as_deref() == Some(DISK_LOST) && releasing.is_some() {
+            continue;
+        }
         // Instances on a draining node, and instances built with resources
         // or a sandbox the runtime no longer has, are replaced
         // make-before-break: they leave once their replacements serve.
@@ -1536,6 +1558,7 @@ async fn steady(
         let (mut leaving, mut staying): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
             alive.into_iter().partition(|i| cap.is_draining(i.node_id) || stale(i));
         let want = wanted(rt, &config, false);
+        let mut disk_lost = false;
         if config.compose.is_some() {
             if config.recreate() {
                 // A second one beside it would wait for its end, because of the disk.
@@ -1545,7 +1568,8 @@ async fn steady(
             }
             if staying.len() < want {
                 // Without one nothing is placed, and the runtime says so below.
-                let _ = home(conn, cx, cap, world, &all_of_the_app(world)).await?;
+                let home = home(conn, cx, cap, world, &all_of_the_app(world), None).await?;
+                disk_lost = home == Err(DISK_LOST);
             }
         }
 
@@ -1566,9 +1590,10 @@ async fn steady(
                 git_sha.as_deref(),
             )
             .await?;
-            let message = (!placed).then_some("unschedulable");
+            let message = (!placed).then_some(if disk_lost { DISK_LOST } else { "unschedulable" });
             repo::compute::set_runtime_message(&mut *conn, rt.id, message).await?;
-            if !placed {
+            // For a disk that is gone it waits until somebody deploys.
+            if !placed && !disk_lost {
                 cx.again(CAPACITY_RETRY_S);
             }
         } else {

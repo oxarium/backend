@@ -14,7 +14,7 @@ use common::agent::SimAgent;
 use common::catalogue::{archive, made};
 use common::http_router::{HttpRouterSim, Routes};
 use common::web::{Answer, FakeWeb, Seen};
-use common::{Auth, TestApp, User};
+use common::{Auth, Fleet, PASSWORD, TestApp, User};
 use http::StatusCode;
 use oxarium_backend::apps::catalogue;
 use oxarium_backend::compute::controller;
@@ -22,6 +22,7 @@ use oxarium_backend::compute::spec::DB_HOST;
 use oxarium_backend::crypto::sha256;
 use oxarium_backend::db;
 use oxarium_backend::fleet::scheduler;
+use oxarium_backend::platform_backup::recover;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -118,6 +119,7 @@ fn name_of(instance: &Value) -> String {
 
 struct Server {
     app: TestApp,
+    fleet: Fleet,
     owner: User,
     node: SimAgent,
     router: HttpRouterSim,
@@ -151,13 +153,18 @@ impl Server {
         .await;
         let owner = app.setup_owner().await;
         let fleet = app.start_fleet().await;
+        let (node, router) = Self::joined(&app, &owner, &fleet, "server-1").await;
+        Self { app, fleet, owner, node, router, registry: web, goes: Mutex::default() }
+    }
+
+    /// The console starts, and a server with an agent and a router joins it, as the installer leaves them.
+    async fn joined(app: &TestApp, owner: &User, fleet: &Fleet, hostname: &str) -> (SimAgent, HttpRouterSim) {
         db::ensure_router_workload(&app.state).await.unwrap();
         oxarium_backend::compute::startup(&app.state).await.unwrap();
-
         let token = app.join_token(&owner.auth, "system").await.body["token"].as_str().unwrap().to_owned();
-        let mut node = app.agent(&fleet);
+        let mut node = app.agent(fleet);
         node.version = "0.6.0-sim".to_owned();
-        node.join(&token, "server-1").await.assert(201, "");
+        node.join(&token, hostname).await.assert(201, "");
         node.report(0, json!([]), json!([])).await.assert(200, "");
         let mut skipped = true;
         for _ in 0..100 {
@@ -173,7 +180,18 @@ impl Server {
         let instances = desired["instances"].as_array().unwrap();
         let router = instances.iter().find(|i| i["spec"]["identity"] == "http-router").expect("a router");
         let router = HttpRouterSim::start(&node, router["id"].as_str().unwrap().parse().unwrap()).await;
-        Self { app, owner, node, router, registry: web, goes: Mutex::default() }
+        (node, router)
+    }
+
+    /// This server is gone, and another one got the backup of the platform.
+    async fn restored(&mut self) -> recover::Recovered {
+        let app = &self.app;
+        let done = recover::recover(&app.state.config, &app.db, OffsetDateTime::now_utc(), None).await.unwrap();
+        // Nobody stays signed in on a copy.
+        let r = app.login(&self.owner.email, PASSWORD).await;
+        self.owner.auth = Auth::Cookie(r.session_cookie().expect("a session"));
+        (self.node, self.router) = Self::joined(app, &self.owner, &self.fleet, "server-2").await;
+        done
     }
 
     /// A file with the images of this server's registry.
@@ -835,6 +853,40 @@ async fn a_restart_takes_the_variables_of_now() {
     let r = server.app.post(&update, &owner.auth, json!({})).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     assert_eq!(r.body["errors"], json!([{ "field": "values.WELCOME", "code": "required" }]));
+}
+
+/// The status messages of an environment's services, by their names.
+async fn messages(server: &Server, environment: Uuid) -> Vec<(String, Value)> {
+    let services = server.services(environment).await.into_iter();
+    let mut all: Vec<_> =
+        services.map(|s| (s["service_name"].as_str().unwrap().to_owned(), s["status_message"].clone())).collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+#[tokio::test]
+async fn an_app_without_its_disks_waits_for_somebody() {
+    let mut server = Server::start().await;
+    let (_, environment, deployment) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+    let before = server.rest().await;
+
+    // Its disks were on the server that is gone. By itself it would be a new app that belongs to whoever comes first.
+    let done = server.restored().await;
+    assert_eq!((done.nodes.len(), done.disk_lost), (1, 1), "{done:?}");
+    assert!(server.rest().await.names().is_empty());
+    let named = |message: Value| {
+        [("db", message.clone()), ("setup", Value::Null), ("web", message)].map(|(name, m)| (name.to_owned(), m))
+    };
+    assert_eq!(messages(&server, environment).await, named(json!("disk_lost")));
+
+    // Somebody says that it begins anew, with the passwords that it had.
+    let d = server.finish(server.restart(environment, json!({})).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert_eq!(after.names(), ["db", "web"]);
+    assert_eq!(password_in(after.spec("web")), password_in(before.spec("web")));
+    assert_eq!(messages(&server, environment).await, named(Value::Null));
 }
 
 /// `NOTES` with a plain Postgres, as Oxarium has one for the apps.

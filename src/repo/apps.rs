@@ -283,6 +283,9 @@ pub struct VolumeRow {
     /// None: no container has been placed with it yet.
     pub node_id: Option<Uuid>,
     pub bytes_used: Option<i64>,
+    /// Its server is gone since then, and what was on it too. It begins empty with the next deployment
+    /// that somebody asks for, and not by itself.
+    pub lost_at: Option<OffsetDateTime>,
 }
 
 /// The disks that a deployment mounts, `(key, name)`, made where they are missing. The caller holds
@@ -302,7 +305,7 @@ pub async fn ensure_volumes(
         "INSERT INTO service_volumes (id, project_id, environment_id, key, name) \
          SELECT v.id, $1, $2, v.key, v.name FROM UNNEST($3::uuid[], $4::text[], $5::text[]) AS v(id, key, name) \
          ON CONFLICT (environment_id, key) WHERE deleted_at IS NULL DO UPDATE SET name = EXCLUDED.name \
-         RETURNING id, environment_id, key, name, node_id, bytes_used",
+         RETURNING id, environment_id, key, name, node_id, bytes_used, lost_at",
     )
     .bind(project_id)
     .bind(environment_id)
@@ -316,7 +319,7 @@ pub async fn ensure_volumes(
 /// The disks of an environment, by name.
 pub async fn volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<VolumeRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, environment_id, key, name, node_id, bytes_used FROM service_volumes \
+        "SELECT id, environment_id, key, name, node_id, bytes_used, lost_at FROM service_volumes \
          WHERE environment_id = $1 AND deleted_at IS NULL ORDER BY name, id",
     )
     .bind(environment_id)
@@ -327,7 +330,7 @@ pub async fn volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Ve
 /// The disks of an environment that have no server yet are on this one from now on: all containers of
 /// an app run on one.
 pub async fn place_volumes(db: impl PgExecutor<'_>, environment_id: Uuid, node_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE service_volumes SET node_id = $2 WHERE environment_id = $1 AND node_id IS NULL")
+    sqlx::query("UPDATE service_volumes SET node_id = $2, lost_at = NULL WHERE environment_id = $1 AND node_id IS NULL")
         .bind(environment_id)
         .bind(node_id)
         .execute(db)
@@ -448,19 +451,20 @@ pub async fn record_volume_reports(
     .map(|_| ())
 }
 
-/// A server is gone, and the disks on it with it: those that are still wanted begin empty wherever
-/// their app runs next.
-pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<(), sqlx::Error> {
+/// A server is gone, and the disks on it with it. Answers with the environments that had some.
+pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query("DELETE FROM service_volumes WHERE node_id = $1 AND deleted_at IS NOT NULL")
         .bind(node_id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "UPDATE service_volumes SET node_id = NULL, driver = NULL, bytes_used = NULL, reported_at = NULL \
-         WHERE node_id = $1",
+    sqlx::query_scalar(
+        "WITH lost AS ( \
+           UPDATE service_volumes \
+           SET node_id = NULL, driver = NULL, bytes_used = NULL, reported_at = NULL, lost_at = now() \
+           WHERE node_id = $1 RETURNING environment_id) \
+         SELECT DISTINCT environment_id FROM lost",
     )
     .bind(node_id)
-    .execute(conn)
+    .fetch_all(conn)
     .await
-    .map(|_| ())
 }
