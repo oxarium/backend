@@ -775,7 +775,7 @@ pub async fn deploy_file(
     if repo::apps::app(&state.db, env.project_id).await?.is_some_and(|app| app.slug.is_some()) {
         return Err(AppError::conflict(
             ErrorCode::Conflict,
-            "This project is an app of the catalogue and is updated as one. A file of your own needs a project of its own.",
+            "This project is an app of the catalogue and is updated as one. Your own file needs a project of its own.",
         ));
     }
     let known = known(state, env, caller.principal.is_token()).await?;
