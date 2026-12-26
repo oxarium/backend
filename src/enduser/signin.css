@@ -51,6 +51,7 @@ footer{display:flex;gap:16px;margin-top:20px;font-size:14px}
 .wide{justify-content:flex-start}
 .wide main{max-width:760px;padding:0;border:0;background:none}
 .top{display:flex;align-items:start;justify-content:space-between;gap:16px;margin:16px 0 24px}
+.top .button{flex:none}
 .wide section{display:grid;gap:16px;padding:24px;background:var(--card);border:1px solid var(--line);border-radius:12px}
 section+section{margin-top:16px}
 header p{margin:4px 0 0}
@@ -63,7 +64,7 @@ main>:last-child,section>div>:last-child{margin-bottom:0}
 .rows li:first-child{padding-top:0;border-top:0}
 .rows div{flex:1 1 55%;min-width:0}
 .rows strong{display:block;font-weight:600;overflow-wrap:anywhere}
-.rows span{display:inline-block;margin-right:8px}
+.rows span{display:inline-block;margin-right:8px;text-wrap:balance}
 .rows li:last-child{padding-bottom:0}
 .rows+form{margin-top:20px}
 .rows .tag{margin:0}
