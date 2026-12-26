@@ -250,7 +250,7 @@ impl From<Refusal> for Not {
 
 impl From<AppError> for Not {
     fn from(err: AppError) -> Self {
-        Self::Code(Refusal::Failed(err))
+        Self::Code(err.into())
     }
 }
 
@@ -267,7 +267,7 @@ impl Refused {
         let (text, status) = match self.why {
             Not::Recent => (a(lang, A::NeedsConfirm), StatusCode::FORBIDDEN),
             Not::Says(text, status) => (text, status),
-            Not::Code(Refusal::Failed(err)) => return failure_page(ctx, lang, err),
+            Not::Code(Refusal::Failed(err)) => return failure_page(ctx, lang, *err),
             Not::Code(Refusal::Closed) => (t(lang, T::Expired), StatusCode::BAD_REQUEST),
             Not::Code(Refusal::Locked(wait)) => {
                 let text = t(lang, T::StepLocked);
@@ -676,7 +676,7 @@ async fn passed_once(
             me.conn.rollback().await?;
         }
         let (text, status, wait) = match refusal {
-            Refusal::Failed(err) => return Err(err),
+            Refusal::Failed(err) => return Err(*err),
             Refusal::Locked(wait) => (S::AccountLocked, StatusCode::TOO_MANY_REQUESTS, Some(wait)),
             Refusal::Wrong(_) | Refusal::Used(_) => (S::AccountWrong, StatusCode::UNAUTHORIZED, None),
             Refusal::Nothing | Refusal::Closed | Refusal::Slow(_) => (S::AccountMissing, StatusCode::BAD_REQUEST, None),

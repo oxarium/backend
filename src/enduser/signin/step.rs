@@ -340,12 +340,13 @@ pub(crate) enum Refusal {
     Locked(i64),
     /// There is nothing to answer any more ([`Step::open`]).
     Closed,
-    Failed(AppError),
+    /// Behind a pointer: it is the largest by far, and every answer to a code would carry its room.
+    Failed(Box<AppError>),
 }
 
 impl From<AppError> for Refusal {
     fn from(err: AppError) -> Self {
-        Self::Failed(err)
+        Self::Failed(Box::new(err))
     }
 }
 
@@ -661,7 +662,7 @@ impl<'a> Step<'a> {
             }
         };
         let (wrong, wait) = match refusal {
-            Refusal::Failed(err) => return failure_page(ctx, c.lang, err),
+            Refusal::Failed(err) => return failure_page(ctx, c.lang, *err),
             Refusal::Nothing | Refusal::Closed | Refusal::Slow(_) => (None, None),
             Refusal::Wrong(kind) | Refusal::Used(kind) => {
                 let text = if kind == Kind::RecoveryCode { T::StepWrongRecovery } else { T::StepWrong };
