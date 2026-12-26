@@ -1,0 +1,176 @@
+# A side branch, not for main. Large answers that keep their place until their clients have taken them: the console's
+# answers a second before the change (the file that the release run of 46a20a5 made) and after it, built the same way
+# (tests/console/speed.py); and what each holds for clients that do not take their answers and come back when they are
+# cut off (tests/console/held.py again). `one` is the program after it, where a long body that came in one piece is not
+# copied.
+name: bench-speed
+
+on:
+  push:
+    branches: ["bench/speed*"]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  RELEASE: v0.1.0-rc.4
+  BEFORE: "51896555772"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  build:
+    name: build, ${{ matrix.program }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - program: after
+            ref: 01ec62903a9d500327d604452df52b4b0909b984
+          - program: one
+            ref: 62b0b9a61ba5e4ecf22157cfc7572dfba625c094
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=local,dest=out
+          cache-from: type=gha,scope=oxarium-backend
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-${{ matrix.program }}
+          path: out/oxarium-backend
+          retention-days: 3
+
+  speed:
+    name: speed, ${{ matrix.group }} ${{ matrix.runner }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [files, api, bodies, lists]
+        # Two machines for each: one alone may be a slow one, or a restless one.
+        runner: [1, 2]
+    services:
+      postgres: &postgres
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: oxarium
+        ports: ["127.0.0.1:5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - &release
+        name: The release, for its dashboard, its units and its roles
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP"
+          base="https://github.com/oxarium/oxarium/releases/download/$RELEASE" name="oxarium-${RELEASE#v}-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -O "$base/$name" -O "$base/SHA256SUMS"
+          grep -F " $name" SHA256SUMS | sha256sum -c -
+          tar -xzf "$name" -C release --no-same-owner
+          rm "$name"
+          [ -f release/manifest.json ] || { mv release release.outer; mv release.outer/* release; }
+      - &before
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: oxarium-backend-linux-amd64
+          path: ${{ runner.temp }}/programs/backend-before
+          run-id: ${{ env.BEFORE }}
+          github-token: ${{ github.token }}
+      - &built
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: backend-*
+          path: ${{ runner.temp }}/programs
+      - &programs
+        name: The programs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/programs"
+          mv backend-before/oxarium-backend-*-linux-amd64 backend-before/oxarium-backend
+          chmod a+x */oxarium-backend
+          for program in before after one; do "backend-$program/oxarium-backend" version; done
+      - name: Measure
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq --no-install-recommends wrk && { wrk -v || true; } | head -n 1
+          nproc; lscpu | grep 'Model name'; free -m | head -n 2
+          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" "${{ matrix.group }}" 12 3 \
+            "before=$RUNNER_TEMP/programs/backend-before/oxarium-backend" "after=$RUNNER_TEMP/programs/backend-after/oxarium-backend" \
+            "one=$RUNNER_TEMP/programs/backend-one/oxarium-backend"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 -I -B tests/console/speed.py report "$RUNNER_TEMP/speed.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: speed-${{ matrix.group }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/speed.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
+
+  held:
+    name: held, ${{ matrix.program }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [before, after]
+    services:
+      postgres: *postgres
+    steps:
+      - *checkout
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: oxarium/http-router
+          ref: 34417f7cee458eea3717c9f4e3f228a7c064b359
+          path: http-router
+          persist-credentials: false
+      - *release
+      - *before
+      - *built
+      - *programs
+      - name: The router and its routes
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+          cp tests/console/routes.rs http-router/testkit/src/bin/console.rs
+          cd http-router && cargo build --locked --release --workspace --bin oxarium-http-router --bin console
+      - name: Measure
+        run: |
+          set -euo pipefail
+          nproc; free -m | head -n 2; uname -r
+          sudo python3 -I -B tests/console/held.py again "$RUNNER_TEMP/release" "$RUNNER_TEMP/programs/backend-${{ matrix.program }}/oxarium-backend" \
+            http-router/target/release/console "$RUNNER_TEMP/held.jsonl" "${{ matrix.program }}=http-router/target/release/oxarium-http-router"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 -I -B tests/console/held.py report "$RUNNER_TEMP/held.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What the kernel said
+        if: ${{ !cancelled() }}
+        run: sudo dmesg | grep -i -E 'oom|killed process|tcp. out of memory|too many orphaned' | tail -n 60 || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: held-${{ matrix.program }}
+          path: ${{ runner.temp }}/held.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
