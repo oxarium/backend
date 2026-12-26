@@ -91,6 +91,8 @@ pub struct Terminals {
     pub console: Uuid,
     /// The open ones of each person and token.
     pub open: TunnelSlots,
+    /// Those that are told that they have too many.
+    pub refused: TunnelSlots,
     waiting: Arc<Mutex<Waiting>>,
     /// Tests are in more of a hurry.
     pub pace: OnceLock<Pace>,
@@ -98,7 +100,13 @@ pub struct Terminals {
 
 impl Default for Terminals {
     fn default() -> Self {
-        Self { console: Uuid::now_v7(), open: TunnelSlots::default(), waiting: Arc::default(), pace: OnceLock::new() }
+        Self {
+            console: Uuid::now_v7(),
+            open: TunnelSlots::default(),
+            refused: TunnelSlots::default(),
+            waiting: Arc::default(),
+            pace: OnceLock::new(),
+        }
     }
 }
 

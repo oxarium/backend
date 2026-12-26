@@ -404,14 +404,22 @@ async fn whoever_may_not_have_one_reads_why() {
     assert!(s.audited("service.terminal_opened").await.is_empty());
     assert!(s.listed().await.is_empty());
 
-    // Those who may, four at once each. The fifth hears it before it has said what it wants.
+    // Those who may, four at once each. One more hears it before it has said what it wants, and a program that goes on
+    // and on before the upgrade.
     let mut open = Vec::new();
     for who in [&developer, &token] {
         for _ in 0..4 {
             open.push(joined(&s, at, who, s.staging).await);
         }
-        let (refused, problem) = Person::comes(at, &staging, who).await.refused().await;
-        assert_eq!((refused.as_str(), &problem["status"]), ("rate_limited", &json!(429)));
+        let mut told = Vec::new();
+        for _ in 0..4 {
+            told.push(Person::comes(at, &staging, who).await);
+        }
+        assert_eq!(status(connect_async(asks(at, &staging, who, origin, protocol)).await).0, 429);
+        for person in told {
+            let (refused, problem) = person.refused().await;
+            assert_eq!((refused.as_str(), &problem["status"]), ("rate_limited", &json!(429)));
+        }
     }
     // And eight in one instance, with the commands.
     let (refused, _) = Person::opens(at, &staging, owner, json!({})).await.refused().await;
@@ -711,6 +719,7 @@ async fn a_slow_reader_slows_the_program_down_and_nothing_piles_up() {
     }
     const PIECE: usize = 32 * 1024;
     const PIECES: usize = 100 * 1024 * 1024 / PIECE;
+    const PINGS: usize = 600;
     let s = Site::start().await;
     let at = listen(&s.app).await;
     let (mut person, server) = joined(&s, at, &s.owner.auth, s.staging).await;
@@ -738,14 +747,28 @@ async fn a_slow_reader_slows_the_program_down_and_nothing_piles_up() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         assert!(before < PIECES / 2, "{before} of {PIECES} pieces have gone somewhere");
-        // What is typed gets there all the same.
+        // What is typed gets there all the same, and pings do. Of the answers that find no room the newest is kept.
+        let ping = |n: usize| format!("{n:125}").into_bytes();
+        for n in 1..=PINGS {
+            person.ws.feed(Message::Ping(ping(n).into())).await.unwrap();
+        }
         person.types(0, b"\x03").await;
         assert_eq!(soon(heard(&mut from)).await, Some((0, b"\x03".to_vec())));
 
-        for n in 0..PIECES {
-            let Said::Bytes(1, bytes) = person.hears().await else { panic!("no output") };
-            assert_eq!((bytes.len(), &bytes[..8]), (PIECE, &(n as u64).to_be_bytes()[..]));
+        let (mut pieces, mut pongs, mut newest) = (0, 0, Vec::new());
+        while pieces < PIECES {
+            match soon(person.ws.next()).await.unwrap().unwrap() {
+                Message::Binary(piece) => {
+                    let which = (pieces as u64).to_be_bytes();
+                    assert_eq!((piece.len(), piece[0], &piece[1..9]), (1 + PIECE, 1, &which[..]));
+                    pieces += 1;
+                }
+                Message::Pong(answer) => (pongs, newest) = (pongs + 1, answer.to_vec()),
+                Message::Ping(_) => {}
+                other => panic!("{other:?}"),
+            }
         }
+        assert!(pongs < PINGS && newest == ping(PINGS), "{pongs} of {PINGS} answers waited");
         assert_eq!(person.ends().await, ended(Some(0), None));
         program.await.unwrap();
         before

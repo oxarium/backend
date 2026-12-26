@@ -40,8 +40,8 @@ pub struct Opening {
     pub audit: AuditCtx,
     pub environment_id: Uuid,
     pub service_id: Uuid,
-    /// `None`: this person or token has as many open as they may.
-    pub place: Option<Slot>,
+    /// `Err`: this person or token has as many open as they may, and a place to read that.
+    pub place: Result<Slot, Slot>,
     pub request_id: String,
 }
 
@@ -130,7 +130,7 @@ async fn refuse(state: &AppState, client: Client, refusal: &AppError, request_id
 
 /// `None`: the client has gone.
 async fn open(state: &AppState, opening: &Opening, client: &mut Client) -> Option<AppResult<Open>> {
-    if opening.place.is_none() {
+    if opening.place.is_err() {
         let why = format!("At most {PER_ACTOR} terminals may be open at once.");
         return Some(Err(AppError::rate_limited(60).with_detail(why)));
     }
