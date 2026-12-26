@@ -10,6 +10,7 @@ pub mod inflight;
 pub mod middleware;
 pub mod spa;
 pub mod to_end;
+pub mod uploads;
 
 use std::time::Duration;
 

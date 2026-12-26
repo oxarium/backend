@@ -14,8 +14,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -25,9 +25,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http::{Method, StatusCode};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 use crate::error::AppError;
+use crate::http::uploads;
 
 /// Every method but GET, HEAD and OPTIONS may write.
 pub fn writes(method: &Method) -> bool {
@@ -114,12 +116,68 @@ fn exempt(route: Option<&MatchedPath>) -> bool {
     route.is_some_and(|r| r.as_str() == "/v1/databases/{database_id}/query")
 }
 
+/// Since when a request with a long body takes its time ([`deadline`]): from its start on, and anew once the body is
+/// whole. Not while the body is on its way, that has limits of its own ([`uploads`]).
+#[derive(Clone, Debug)]
+pub struct Clock(Arc<watch::Sender<Option<Instant>>>);
+
+impl Clock {
+    fn start() -> Self {
+        Self(Arc::new(watch::Sender::new(Some(Instant::now()))))
+    }
+
+    /// Stands until what it gives is dropped.
+    pub fn stop(self) -> Stopped {
+        self.0.send_replace(None);
+        Stopped(self)
+    }
+
+    fn stands(&self) -> bool {
+        self.0.borrow().is_none()
+    }
+
+    /// What `work` answers, or `None` when it takes longer than `limit`.
+    async fn within(&self, limit: Duration, work: impl Future<Output = Response>) -> Option<Response> {
+        let mut clock = self.0.subscribe();
+        let late = async {
+            loop {
+                let since = *clock.borrow_and_update();
+                let late = async {
+                    match since {
+                        Some(since) => tokio::time::sleep_until(since + limit).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    () = late => return,
+                    _ = clock.changed() => {}
+                }
+            }
+        };
+        tokio::select! {
+            response = work => Some(response),
+            () = late => None,
+        }
+    }
+}
+
+/// A [`Clock`] that stands.
+pub struct Stopped(Clock);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.0.send_replace(Some(Instant::now()));
+    }
+}
+
 /// A request body that fails once its deadline has passed: a write's work
 /// reads its body in the task, and a client that sends it slowly must not
 /// keep the request's place for longer than the request may take.
 struct Until {
     inner: Body,
     deadline: Pin<Box<tokio::time::Sleep>>,
+    /// Of a request with a long body.
+    clock: Option<Clock>,
 }
 
 impl HttpBody for Until {
@@ -130,10 +188,11 @@ impl HttpBody for Until {
         if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
             return Poll::Ready(frame);
         }
-        match self.deadline.as_mut().poll(cx) {
-            Poll::Ready(()) => Poll::Ready(Some(Err(axum::Error::new("the body did not arrive in time")))),
-            Poll::Pending => Poll::Pending,
+        let in_time = self.deadline.as_mut().poll(cx).is_pending();
+        if in_time || self.clock.as_ref().is_some_and(Clock::stands) {
+            return Poll::Pending;
         }
+        Poll::Ready(Some(Err(axum::Error::new("the body did not arrive in time"))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -149,11 +208,18 @@ impl HttpBody for Until {
 /// answered `503`. A write is answered `503` as well, but its work goes on to
 /// its end in its own task, with the request's place in flight and its place
 /// among running requests ([`crate::http::hold`]); its statements have their
-/// own limits, and its body this one.
-pub async fn deadline(State(Deadline(limit)): State<Deadline>, req: Request, next: Next) -> Response {
+/// own limits, and its body this one, unless it is a long one ([`Clock`]).
+pub async fn deadline(State(Deadline(limit)): State<Deadline>, mut req: Request, next: Next) -> Response {
     let late = || StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let clock = uploads::may_be_long(&req).then(Clock::start);
+    if let Some(clock) = &clock {
+        req.extensions_mut().insert(clock.clone());
+    }
     if !writes(req.method()) || exempt(req.extensions().get::<MatchedPath>()) {
-        return tokio::time::timeout(limit, next.run(req)).await.unwrap_or_else(|_| late());
+        return match clock {
+            None => tokio::time::timeout(limit, next.run(req)).await.unwrap_or_else(|_| late()),
+            Some(clock) => Box::pin(clock.within(limit, next.run(req))).await.unwrap_or_else(late),
+        };
     }
     let keep = (
         req.extensions().get::<crate::http::inflight::Slot>().cloned(),
@@ -162,9 +228,12 @@ pub async fn deadline(State(Deadline(limit)): State<Deadline>, req: Request, nex
     // The body has the same limit as the answer: past it, reading fails and
     // the work ends there.
     let (parts, body) = req.into_parts();
-    let body = Body::new(Until { inner: body, deadline: Box::pin(tokio::time::sleep(limit)) });
-    let req = Request::from_parts(parts, body);
-    tokio::time::timeout(limit, to_its_end(next.run(req), keep)).await.unwrap_or_else(|_| late())
+    let body = Until { inner: body, deadline: Box::pin(tokio::time::sleep(limit)), clock: clock.clone() };
+    let req = Request::from_parts(parts, Body::new(body));
+    match clock {
+        None => tokio::time::timeout(limit, to_its_end(next.run(req), keep)).await.unwrap_or_else(|_| late()),
+        Some(clock) => Box::pin(clock.within(limit, to_its_end(next.run(req), keep))).await.unwrap_or_else(late),
+    }
 }
 
 #[cfg(test)]
@@ -242,12 +311,14 @@ mod tests {
         let slow = Body::new(Until {
             inner: Body::from_stream(never),
             deadline: Box::pin(tokio::time::sleep(Duration::from_millis(20))),
+            clock: None,
         });
         let read = tokio::time::timeout(Duration::from_secs(2), to_bytes(slow, 1024)).await;
         assert!(read.is_ok_and(|r| r.is_err()), "fails at the deadline, not later");
         let whole = Body::new(Until {
             inner: Body::from("abc"),
             deadline: Box::pin(tokio::time::sleep(Duration::from_millis(20))),
+            clock: None,
         });
         assert_eq!(to_bytes(whole, 1024).await.unwrap_or_default(), "abc");
     }

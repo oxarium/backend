@@ -21,7 +21,9 @@
 //! as the floor), so the agent listener answers all of them `503 overloaded`.
 //!
 //! A slot is given back when the answer is made. What a large one holds until
-//! its client has taken it is counted beside ([`InFlight::with_answers`]).
+//! its client has taken it is counted beside ([`InFlight::with_answers`]). So is
+//! a long body of somebody who is signed in, and its request has no slot while
+//! the body is on its way ([`crate::http::uploads`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -34,7 +36,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, PoolExhausted};
-use crate::http::answers::Answers;
+use crate::http::answers::{Answers, Place};
 
 /// How long a long-poll that woke up may wait for a slot before it is shed.
 const REACQUIRE_WAIT: Duration = Duration::from_secs(10);
@@ -103,16 +105,34 @@ struct Held {
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     limiter: InFlight,
     person: OnceLock<Uuid>,
+    /// Of its long body.
+    body: OnceLock<Place>,
 }
 
 impl Slot {
     fn new(permit: OwnedSemaphorePermit, limiter: InFlight) -> Self {
-        Self(Arc::new(Held { permit: Mutex::new(Some(permit)), limiter, person: OnceLock::new() }))
+        let permit = Mutex::new(Some(permit));
+        Self(Arc::new(Held { permit, limiter, person: OnceLock::new(), body: OnceLock::new() }))
     }
 
     /// Notes who the request is from, once that is known: a large answer counts among that person's.
     pub fn note_person(&self, person: Uuid) {
         let _ = self.0.person.set(person);
+    }
+
+    /// Who the request is from, once that is known.
+    pub fn person(&self) -> Option<Uuid> {
+        self.0.person.get().copied()
+    }
+
+    /// Where its listener counts what is large, if it does.
+    pub fn answers(&self) -> Option<&Answers> {
+        self.0.limiter.0.answers.as_ref()
+    }
+
+    /// Keeps the place of the request's body: what the body was parsed into lives until the answer is made.
+    pub fn keep(&self, body: Place) {
+        let _ = self.0.body.set(body);
     }
 
     fn permit(&self) -> MutexGuard<'_, Option<OwnedSemaphorePermit>> {
@@ -219,12 +239,18 @@ pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next
     let retryable = req.method().is_safe() || limiter.0.retryable_writes || is_keyed(req.headers());
     // The place is given back when the last copy of the slot is dropped:
     // a write that runs to its end keeps one ([`crate::http::to_end`]).
-    let slot = Slot::new(permit, limiter);
+    let mut slot = Slot::new(permit, limiter);
     req.extensions_mut().insert(slot.clone());
     let (response, recorded) = run_tracked(req, next).await;
     let again = retryable || !recorded;
     if again && response.extensions().get::<PoolExhausted>().is_some() {
         return AppError::overloaded().into_response();
+    }
+    // The answer is made: its body's place goes first, unless a write still works with it.
+    if slot.0.body.get().is_some()
+        && let Some(held) = Arc::get_mut(&mut slot.0)
+    {
+        drop(held.body.take());
     }
     match &slot.0.limiter.0.answers {
         Some(answers) => answers.keep(response, slot.0.person.get().copied(), again),

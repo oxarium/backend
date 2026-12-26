@@ -6,6 +6,8 @@
 //! request can be sent again without doing its work twice ([`crate::http::inflight::limit`]). What a database answers to
 //! the SQL console is counted from its first rows on, while it is read ([`Place::grow`]) and written ([`JsonText`]).
 //!
+//! The long bodies of people who are signed in take of the same room ([`crate::http::uploads`]).
+//!
 //! Not here: what the kernel holds of an answer, each connection has a limit for that ([`crate::server`]); what is the
 //! same for everybody (the dashboard's files and all else outside `/v1/`); files that are passed on ([`InPieces`]).
 
@@ -33,6 +35,8 @@ pub const BYTES_MAX: usize = 48 * 1024 * 1024;
 pub const PERSON_MAX: usize = BYTES_MAX / 3;
 /// An answer is not counted up to this.
 pub const UNCOUNTED_MAX: usize = 16 * 1024;
+/// What bodies leave of the room, so that those who send some slowly hold up no answers.
+const FOR_ANSWERS: usize = 4 * 1024 * 1024;
 /// What an answer's place grows by at least.
 const STEP: usize = 256 * 1024;
 
@@ -57,11 +61,37 @@ fn may_take(used: usize, mine: usize, own: usize, more: usize) -> bool {
     mine + more <= PERSON_MAX && used + more <= BYTES_MAX / 4 * 3
 }
 
+/// What one person has of it.
+#[derive(Debug, Default)]
+struct Mine {
+    answers: usize,
+    /// Of the long bodies they send.
+    bodies: usize,
+    /// How many more of those wait for room.
+    waiting: usize,
+}
+
+impl Mine {
+    fn of(&mut self, body: bool) -> &mut usize {
+        if body { &mut self.bodies } else { &mut self.answers }
+    }
+
+    /// What counts when an answer that has `own` bytes takes more, or when a body takes its own. Somebody's first
+    /// answer is the first one whatever they send meanwhile.
+    fn beside(&self, own: usize, body: bool) -> usize {
+        if !body && self.answers == own { own } else { self.answers + self.bodies }
+    }
+
+    fn is_nothing(&self) -> bool {
+        self.answers + self.bodies + self.waiting == 0
+    }
+}
+
 #[derive(Debug, Default)]
 struct Counts {
     bytes: usize,
     /// By account; all who are not signed in are one.
-    people: HashMap<Option<Uuid>, usize>,
+    people: HashMap<Option<Uuid>, Mine>,
 }
 
 /// The large answers under way on one listener.
@@ -70,9 +100,12 @@ pub struct Answers {
     counts: Arc<Mutex<Counts>>,
 }
 
+#[derive(Debug)]
 struct Held {
     answers: Answers,
     person: Option<Uuid>,
+    /// Of a body, not of an answer.
+    body: bool,
     /// Changed only while the counts are locked.
     bytes: AtomicUsize,
 }
@@ -83,8 +116,9 @@ impl Held {
         let bytes = self.bytes.swap(0, Ordering::Relaxed);
         counts.bytes = counts.bytes.saturating_sub(bytes);
         if let Some(mine) = counts.people.get_mut(&self.person) {
-            *mine = mine.saturating_sub(bytes);
-            if *mine == 0 {
+            let of = mine.of(self.body);
+            *of = of.saturating_sub(bytes);
+            if mine.is_nothing() {
                 counts.people.remove(&self.person);
             }
         }
@@ -97,8 +131,26 @@ impl Drop for Held {
     }
 }
 
-/// An answer's bytes, given back when its last copy is dropped.
-#[derive(Clone)]
+/// A body that waits for room, counted as long as this is there.
+pub(super) struct Waits {
+    answers: Answers,
+    person: Option<Uuid>,
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        let mut counts = self.answers.counts();
+        if let Some(mine) = counts.people.get_mut(&self.person) {
+            mine.waiting = mine.waiting.saturating_sub(1);
+            if mine.is_nothing() {
+                counts.people.remove(&self.person);
+            }
+        }
+    }
+}
+
+/// The bytes of an answer or of a long body, given back when its last copy is dropped.
+#[derive(Clone, Debug)]
 pub struct Place {
     held: Arc<Held>,
 }
@@ -117,16 +169,17 @@ impl Place {
 
     /// `anyway`: whether there is room or not.
     fn hold(&self, bytes: usize, anyway: bool) -> bool {
-        let Held { answers, person, bytes: held } = &*self.held;
+        let Held { answers, person, body, bytes: held } = &*self.held;
         let mut counts = answers.counts();
         let own = held.load(Ordering::Relaxed);
         let more = bytes.saturating_sub(own);
-        let mine = counts.people.get(person).copied().unwrap_or(0);
-        if !anyway && !may_take(counts.bytes, mine, own, more) {
+        let mine = counts.people.get(person).map_or(0, |mine| mine.beside(own, *body));
+        let leaves = !*body || counts.bytes + more <= BYTES_MAX - FOR_ANSWERS;
+        if !anyway && !(leaves && may_take(counts.bytes, mine, own, more)) {
             return false;
         }
         counts.bytes += more;
-        *counts.people.entry(*person).or_insert(0) += more;
+        *counts.people.entry(*person).or_default().of(*body) += more;
         held.store(own + more, Ordering::Relaxed);
         true
     }
@@ -249,10 +302,31 @@ impl Answers {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn place(&self, person: Option<Uuid>, body: bool) -> Place {
+        Place { held: Arc::new(Held { answers: self.clone(), person, body, bytes: AtomicUsize::new(0) }) }
+    }
+
     /// A place without bytes, for an answer that is counted while it is read ([`Place::grow`]) and then goes out in any
     /// case: it goes with the answer as an extension.
     pub fn begin(&self, person: Option<Uuid>) -> Place {
-        Place { held: Arc::new(Held { answers: self.clone(), person, bytes: AtomicUsize::new(0) }) }
+        self.place(person, false)
+    }
+
+    /// A place for a body of `bytes` that `person` sends, or `None` when there is no room.
+    pub(super) fn take_body(&self, person: Uuid, bytes: usize) -> Option<Place> {
+        let place = self.place(Some(person), true);
+        place.hold(bytes, false).then_some(place)
+    }
+
+    /// One more body of `person` waits for room, or `None` when `most` of theirs do so already.
+    pub(super) fn waits(&self, person: Uuid, most: usize) -> Option<Waits> {
+        let mut counts = self.counts();
+        let mine = counts.people.entry(Some(person)).or_default();
+        if mine.waiting >= most {
+            return None;
+        }
+        mine.waiting += 1;
+        Some(Waits { answers: self.clone(), person: Some(person) })
     }
 
     /// A place for `bytes` of an answer to `person`, or `None` when there is no room. `anyway`: it goes out whether
