@@ -395,27 +395,33 @@ struct Summary<'a> {
     managed: &'static [&'static str],
     logo_url: String,
     revision: &'a str,
-    translations: BTreeMap<&'a str, Translated<'a>>,
+    translations: Translations,
 }
 
+/// `AppTranslations` of the API: what a person reads of an app in other languages, by their codes.
+pub type Translations = BTreeMap<String, Translated>;
+
 #[derive(Serialize)]
-struct Translated<'a> {
+pub struct Translated {
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<&'a str>,
+    description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'a str>,
+    note: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    ask: BTreeMap<&'a str, &'a str>,
+    ask: BTreeMap<String, String>,
+}
+
+pub fn translations(settings: &Settings) -> Translations {
+    let of = |(language, texts): &(String, oxa_compose::Translation)| {
+        let (description, note) = (texts.description.clone(), texts.note.clone());
+        (language.clone(), Translated { description, note, ask: texts.ask.iter().cloned().collect() })
+    };
+    settings.translations.iter().map(of).collect()
 }
 
 impl<'a> Summary<'a> {
     fn of(entry: &'a Entry, settings: &'a Settings) -> Self {
         let category = settings.category.as_deref().unwrap_or_default();
-        let translations = settings.translations.iter().map(|(language, texts)| {
-            let ask = texts.ask.iter().map(|(name, label)| (name.as_str(), label.as_str())).collect();
-            let translated = Translated { description: texts.description.as_deref(), note: texts.note.as_deref(), ask };
-            (language.as_str(), translated)
-        });
         Self {
             slug: &entry.slug,
             name: &entry.name,
@@ -426,7 +432,7 @@ impl<'a> Summary<'a> {
             managed: if settings.managed.as_ref().is_some_and(|m| !m.is_empty()) { &["postgres"] } else { &[] },
             logo_url: entry.logo_url(),
             revision: &entry.revision,
-            translations: translations.collect(),
+            translations: translations(settings),
         }
     }
 }
