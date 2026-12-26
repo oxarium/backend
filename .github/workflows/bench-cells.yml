@@ -1,0 +1,90 @@
+# A side branch, not for main: what the answers of the SQL console and of the schema browser take of the server's memory
+# and of its time (tests/databases.rs, `what_one_answer_of_the_console_takes`), in three stages on one machine: before
+# (FIRST), with the limit that counts every value (SECOND), and with rows that are written while they arrive (THIRD).
+name: bench-cells
+
+on:
+  push:
+    branches: ["bench/cells*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  FIRST: 0a7495be47c333adaa9e50492caacd292c1a7fa4
+  SECOND: 744b81f5eb7c968b481d9294e48fb7eabd6ce287
+  THIRD: 8f5399375f454587a229dd4508581d2b7d331a36
+  # The third together with the reading of long bodies: what would go to main.
+  MERGED: c5d86d8ec196d790d1cfcbfd64e47ba4ead34ace
+
+jobs:
+  cells:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres: &postgres
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+      # The stages are compared with each other, not with a release: without its link time.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # As the unit has it.
+      MIMALLOC_PURGE_DELAY: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Build
+        run: |
+          set -euo pipefail
+          for stage in FIRST SECOND THIRD; do
+            git checkout -q "${!stage}" -- src Cargo.toml Cargo.lock
+            cargo test --locked --release --test databases --no-run --message-format=json \
+              | jq -r 'select(.profile.test == true and .target.name == "databases") | .executable' > bin.txt
+            cp "$(cat bin.txt)" "$RUNNER_TEMP/$stage"
+          done
+      - name: Measure
+        run: |
+          set -euo pipefail
+          run() { "$RUNNER_TEMP/$1" --exact what_one_answer_of_the_console_takes --nocapture 2>&1 | grep -E '^(TOOK|TIME|SAME|test result|thread|assertion)' | sed "s/^/$1 /" | tee -a "$RUNNER_TEMP/cells.txt"; }
+          for stage in FIRST SECOND THIRD; do run "$stage"; done
+          export ONLY_TIME=1
+          for stage in THIRD SECOND FIRST SECOND THIRD FIRST FIRST THIRD SECOND; do run "$stage"; done
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          sort -s -t: -k1,1 "$RUNNER_TEMP/cells.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  merged:
+    name: the merged stage's own checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres: *postgres
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.MERGED }}
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Its unit tests
+        run: cargo test --locked --lib -- http::answers http::inflight server::tests db::console db::pgwire
+      - name: Large answers
+        run: cargo test --locked --test bodies -- --nocapture
