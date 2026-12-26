@@ -152,6 +152,8 @@ pub struct SchedNode {
     pub memory_bytes: i64,
     /// Its agent knows `egress_to` ([`crate::fleet::EGRESS_TO_SINCE`]); an older one refuses the instance.
     pub knows_egress_to: bool,
+    /// Its agent knows the containers of a compose file ([`crate::fleet::APPS_SINCE`]).
+    pub knows_apps: bool,
 }
 
 impl SchedNode {
@@ -419,6 +421,24 @@ pub fn place_as(
     excluded.place_as(&probe, None, Some(placed)).map_err(NoPlacement::code)
 }
 
+/// [`place_as`] for a container of a compose file: only a node whose agent knows what it may have,
+/// and only `node` when its disks or the others of its app are there.
+pub fn place_app(
+    nodes: &[SchedNode],
+    used: &HashMap<Uuid, (i64, i64)>,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    placed: Placed,
+    node: Option<Uuid>,
+) -> Result<Uuid, &'static str> {
+    let there: Vec<&SchedNode> = nodes.iter().filter(|n| node.is_none_or(|id| n.id == id)).collect();
+    let able: Vec<SchedNode> = there.iter().copied().filter(|n| n.knows_apps).cloned().collect();
+    if able.is_empty() && there.iter().any(|n| n.accepts(Pool::Compute)) {
+        return Err(NoPlacement::AgentTooOld.code());
+    }
+    place_as(&able, used, Pool::Compute, cpu_millis, memory_bytes, placed, &[])
+}
+
 /// The pool of `node` (`None`: not among `nodes`).
 pub fn pool_of(nodes: &[SchedNode], node: Uuid) -> Option<Pool> {
     nodes.iter().find(|n| n.id == node).map(|n| n.pool)
@@ -439,6 +459,8 @@ pub struct Room {
     pub memory: i64,
     pub alone_memory: i64,
     pub system: bool,
+    /// A ready node there starts the containers of a compose file.
+    pub apps: bool,
 }
 
 impl Room {
@@ -458,6 +480,7 @@ pub fn most_room(nodes: &[SchedNode], used: &HashMap<Uuid, (i64, i64)>, pool: Po
             memory: room.memory.max(memory_limit - used_memory),
             alone_memory: room.alone_memory.max(alone(n)),
             system: room.system || n.pool == Pool::System,
+            apps: room.apps || n.knows_apps,
         }
     })
 }
@@ -885,6 +908,7 @@ mod tests {
             cpu_millis: cpu,
             memory_bytes: memory,
             knows_egress_to: true,
+            knows_apps: true,
         }
     }
 
