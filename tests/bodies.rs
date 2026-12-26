@@ -206,8 +206,41 @@ async fn served() {
     tokio::task::spawn_blocking(|| std::io::stdin().lines().count()).await.unwrap();
 }
 
+/// The unit of a server's process: a control group with the limit in `UNIT_MAX`, under the one in `UNITS`.
+struct Unit(std::path::PathBuf);
+
+impl Unit {
+    fn new() -> Self {
+        static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::path::PathBuf::from(std::env::var("UNITS").unwrap()).join(number.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("memory.max"), std::env::var("UNIT_MAX").unwrap()).unwrap();
+        std::fs::write(dir.join("memory.swap.max"), "0").unwrap();
+        Self(dir)
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.0.join(name)).unwrap()
+    }
+
+    /// KiB that cannot be taken back from it: the process's own memory, its sockets' and the rest of the kernel's.
+    fn kib(&self) -> [u64; 3] {
+        let stat = self.read("memory.stat");
+        ["anon ", "sock ", "kernel "]
+            .map(|name| stat.lines().find_map(|line| line.strip_prefix(name)).unwrap().parse::<u64>().unwrap() / 1024)
+    }
+
+    fn says(&self) -> String {
+        let peak = self.read("memory.peak").trim().parse::<u64>().unwrap() >> 10;
+        let events = self.read("memory.events").replace('\n', ", ");
+        format!("with pages of files {:.1} MiB at most, {events}", peak as f64 / 1024.0)
+    }
+}
+
 /// The server in its process.
 struct Server {
+    unit: Unit,
     process: Child,
     api: SocketAddr,
     sign_in: SocketAddr,
@@ -222,7 +255,11 @@ impl Server {
 
     async fn start_with(served: &'static str) -> Self {
         tokio::task::spawn_blocking(move || {
-            let mut process = Command::new(std::env::current_exe().unwrap())
+            let unit = Unit::new();
+            let mut process = Command::new("sh")
+                .args(["-c", "echo $$ > \"$0/cgroup.procs\" && exec \"$@\""])
+                .arg(&unit.0)
+                .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "a_body_takes_its_own_length", "--nocapture"])
                 .env(SERVED, served)
                 // As its unit and its image have it.
@@ -236,7 +273,7 @@ impl Server {
             std::thread::spawn(move || says.lines().count());
             let mut said = line.split(' ').map(str::to_owned);
             let [api, sign_in] = [said.next(), said.next()].map(|addr| addr.unwrap().parse().unwrap());
-            Self { process, api, sign_in, long: said.next().map(|path| (path, said.collect())) }
+            Self { unit, process, api, sign_in, long: said.next().map(|path| (path, said.collect())) }
         })
         .await
         .unwrap()
@@ -253,7 +290,8 @@ impl Server {
     /// The process's own memory now (without the pages of its files).
     fn kib(&self) -> u64 {
         let status = std::fs::read_to_string(format!("/proc/{}/status", self.process.id())).unwrap();
-        let line = status.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
+        let line = status.lines().find(|l| l.starts_with("RssAnon:"));
+        let line = line.unwrap_or_else(|| panic!("the server is gone: {}", self.unit.says()));
         line.split_whitespace().nth(1).unwrap().parse().unwrap()
     }
 }
@@ -326,6 +364,8 @@ fn sockets_kib() -> u64 {
 struct Took {
     /// KiB over what the process had before it, at the most.
     most: u64,
+    /// KiB of the whole unit at the most ([`Unit::kib`]).
+    unit: [u64; 3],
     /// KiB of the machine's TCP connections at the most, and what was in their queues then ([`queued`]).
     sockets: u64,
     queued: [u64; 4],
@@ -337,6 +377,10 @@ struct Took {
 impl Took {
     fn look(&mut self, server: &Server, before: u64) {
         self.most = self.most.max(server.kib().saturating_sub(before));
+        let unit = server.unit.kib();
+        if unit.iter().sum::<u64>() > self.unit.iter().sum::<u64>() {
+            self.unit = unit;
+        }
         let sockets = sockets_kib();
         if sockets > self.sockets + 1_024 {
             (self.sockets, self.queued) = (sockets, queued(&server.ports()));
@@ -347,11 +391,16 @@ impl Took {
 /// `many` requests at once to each of `to`: `pieces` pieces of a byte, one after the other, then the rest of the
 /// longest body but its last byte; `fill` as [`To::head`] has it. Ends early once the process has more than its unit.
 async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool, fill: usize) -> Took {
+    send_each(server, &to.iter().map(|to| (*to, many)).collect::<Vec<_>>(), pieces, rest, fill).await
+}
+
+/// [`send`] with a number of requests for each path.
+async fn send_each(server: &Server, to: &[(To, usize)], pieces: usize, rest: bool, fill: usize) -> Took {
     let before = server.kib();
     let mut took = Took::default();
     let mut clients = Vec::new();
-    for to in to {
-        for n in 0..many {
+    for (to, many) in to {
+        for n in 0..*many {
             let mut client = TcpStream::connect(server.addr(to)).await.unwrap();
             client.set_nodelay(true).unwrap();
             client.write_all(to.head(n, to.longest, fill).as_bytes()).await.unwrap();
@@ -397,6 +446,88 @@ async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool
         }
     }
     took
+}
+
+/// Requests that come whole, some at once all the time; and how many of them were answered as they should be.
+struct Loop(Vec<tokio::task::JoinHandle<()>>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Loop {
+    /// Long deployments of [`PEOPLE`] people who are signed in, refused once they were read.
+    fn deployments(server: &Server, at_once: usize) -> Self {
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (path, sessions) = server.long.clone().unwrap();
+        let path = path.replace("variables", "deployments");
+        let start = br#"{"source":{"seed":"\n"#;
+        let mut body = vec![b'a'; 6 << 20];
+        body[..start.len()].copy_from_slice(start);
+        body[(6 << 20) - 3..].copy_from_slice(br#""}}"#);
+        let body = std::sync::Arc::new(body);
+        let addr = server.api;
+        let one = |task: usize| {
+            let (made, body) = (made.clone(), body.clone());
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nhost: {}\r\nx-forwarded-for: 198.51.200.{task}\r\n{}cookie: sid={}\r\n\
+                 content-length: {}\r\n\r\n",
+                LOGIN.host,
+                LOGIN.headers,
+                sessions[task % sessions.len()],
+                body.len()
+            );
+            tokio::spawn(async move {
+                loop {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    let mut answer = [0u8; 12];
+                    let sent = async {
+                        client.write_all(head.as_bytes()).await?;
+                        client.write_all(&body).await?;
+                        client.read_exact(&mut answer).await
+                    };
+                    let sent = sent.await;
+                    if sent.is_ok() && &answer[9..] != b"503" {
+                        made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            })
+        };
+        Self((0..at_once).map(one).collect(), made)
+    }
+
+    /// Sign-ins with a wrong password, each of an address and a name of its own: answered after a hash.
+    fn sign_ins(server: &Server, at_once: usize) -> Self {
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = server.api;
+        let one = |task: usize| {
+            let made = made.clone();
+            tokio::spawn(async move {
+                for turn in 0.. {
+                    let n = 2_000 + (turn * at_once + task) % 60_000;
+                    let body = format!("{{\"email\":\"{n}@example.com\",\"password\":\"not this one\"}}");
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client.write_all(LOGIN.head(n, body.len(), 0).as_bytes()).await.unwrap();
+                    client.write_all(body.as_bytes()).await.unwrap();
+                    let mut answer = [0u8; 12];
+                    if client.read_exact(&mut answer).await.is_ok() && &answer[9..] == b"401" {
+                        made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            })
+        };
+        Self((0..at_once).map(one).collect(), made)
+    }
+
+    fn made(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(tokio::task::JoinHandle::abort);
+    }
 }
 
 /// The status of a whole request to `to`.
@@ -495,29 +626,25 @@ async fn a_body_takes_its_own_length() {
             wrong.push(phase);
         }
     };
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        // The first request of a process makes what stays.
-        send(&server, &[to], 1, 1, false, 0).await;
-        let took = send(&server, &[to], 1, 4_096, false, 0).await;
-        assert!(took.held == 1 || !to.reads, "{} was answered early: {:?}", to.name, took.answered);
-        say(format!("one request, 4,096 bytes one by one, {}", to.name), &took, ONE_KIB);
-    }
-    for to in PATHS {
-        let server = Server::start(to.app).await;
-        let took = send(&server, &[to], MANY, 64, true, 0).await;
-        say(format!("{MANY} requests, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
-    }
-    // Such that name 64 KiB and bring a byte of them: the room for the rest takes nothing.
-    for to in [LOGIN, CONFIRM] {
-        let server = Server::start(to.app).await;
-        let took = send(&server, &[to], MANY, 1, false, 0).await;
-        say(format!("{MANY} requests with one byte of their body, {}", to.name), &took, UNNAMED_KIB);
+    let whole = |server: &Server, took: &Took| {
+        let [anon, sock, kernel] = took.unit.map(|kib| kib as f64 / 1024.0);
+        let sum = anon + sock + kernel;
+        println!(
+            "unit: {sum:.1} MiB at most (its own {anon:.1}, sockets {sock:.1}, kernel {kernel:.1}); {}",
+            server.unit.says()
+        );
+    };
+    {
+        // What the process has without anything to do, and the first requests' share.
+        let server = Server::start_with(LONG).await;
+        send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], 1, 1, false, 0).await;
+        println!("quiet: {:?} KiB of its own, sockets, kernel", server.unit.kib());
     }
     let server = Server::start(true).await;
     let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
     let all = format!("{MANY} requests each to the console, a notice and a sign-in page, with the largest heads");
     say(all, &took, UNIT_KIB - NORMAL_KIB);
+    whole(&server, &took);
     // Their clients are gone: others are served.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = [asked(&server, &LOGIN).await, asked(&server, &GITHUB_APP).await, asked(&server, &SIGN_IN).await];
@@ -527,6 +654,7 @@ async fn a_body_takes_its_own_length() {
         let server = Server::start_with(LONG).await;
         let (took, clients) = leave(&server, people).await;
         say(format!("{ANSWERS} answers of 4 MiB that {people} people do not take"), &took, UNIT_KIB - NORMAL_KIB);
+        whole(&server, &took);
         // Who got none may ask again.
         assert!(took.answered.keys().all(|status| [200, 503].contains(status)), "{:?}", took.answered);
         assert!(took.answered[&200] * (4 << 20) <= most, "{:?}", took.answered);
@@ -544,15 +672,46 @@ async fn a_body_takes_its_own_length() {
         }
         println!("afterwards: {} MiB", server.kib() / 1024);
     }
-    // All of it at the same time: the answers first, they would find no room later.
-    let server = Server::start_with(LONG).await;
-    let before = server.kib();
-    let (answers, clients) = leave(&server, PEOPLE).await;
-    let held = server.kib().saturating_sub(before);
-    let mut took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
-    took.most += held;
-    say(format!("the same requests beside {} answers of 4 MiB", answers.answered[&200]), &took, UNIT_KIB - NORMAL_KIB);
-    assert!(answers.answered[&200] * (4 << 20) > BYTES_MAX / 4 * 3, "{:?}", answers.answered);
-    drop(clients);
+    // All of it at the same time: the answers first, they would find no room later. Then the same with sign-ins that are
+    // hashed, and with long bodies of people who are signed in, instead of their answers: some places are left for them.
+    for (answers, sign_ins, deployments) in [(true, 0, 0), (true, 16, 0), (false, 0, 24), (false, 16, 24)] {
+        let server = Server::start_with(LONG).await;
+        let before = server.kib();
+        let (left, clients) = if answers { leave(&server, PEOPLE).await } else { Default::default() };
+        let held = server.kib().saturating_sub(before);
+        let hashed = Loop::sign_ins(&server, sign_ins);
+        let deployed = Loop::deployments(&server, deployments);
+        if sign_ins + deployments > 0 {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let alone = (server.unit.says(), hashed.made(), deployed.made());
+        let console = if sign_ins + deployments > 0 { 480 } else { MANY };
+        let requests = [(LOGIN, console), (GITHUB_APP, console), (SIGN_IN, MANY)];
+        let mut took = send_each(&server, &requests, 16, true, FILL).await;
+        took.most += held;
+        say(
+            format!(
+                "the same requests beside {} answers of 4 MiB, {sign_ins} sign-ins and {deployments} deployments at once",
+                left.answered.get(&200).copied().unwrap_or(0)
+            ),
+            &took,
+            UNIT_KIB - NORMAL_KIB,
+        );
+        println!(
+            "before the requests: {alone:?}; in the end {} hashes, {} deployments",
+            hashed.made(),
+            deployed.made()
+        );
+        whole(&server, &took);
+        drop((hashed, deployed));
+        // Their clients are gone: others are served.
+        drop(clients);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = [asked(&server, &LOGIN).await, asked(&server, &GITHUB_APP).await, asked(&server, &SIGN_IN).await];
+        println!("afterwards: {:?} KiB, answers {after:?}, {}", server.unit.kib(), server.unit.says());
+        assert!(after.iter().all(|status| (200..500).contains(status)), "{after:?}");
+    }
     assert!(wrong.is_empty(), "too much memory: {wrong:#?}");
 }

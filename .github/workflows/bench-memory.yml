@@ -1,0 +1,91 @@
+# A side branch, not for main. What the whole unit of the console takes with all the worst cases at the same time
+# (tests/bodies.rs, each server process in a control group of its own): heads and bodies of strangers, long answers that
+# nobody takes or long bodies of people who are signed in, and passwords that are hashed. With room for all of it, and
+# then with limits.
+name: bench-memory
+
+on:
+  push:
+    branches: ["bench/memory*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: bench-memory
+      - name: Build as it is released, but in more pieces at once
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --test bodies --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "bodies") | .executable' > bin.txt
+          mkdir out && cp "$(cat bin.txt)" out/bodies
+          strip --strip-debug out/bodies; ls -l out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bodies
+          path: out/bodies
+          retention-days: 3
+
+  unit:
+    name: unit of ${{ matrix.max }}, ${{ matrix.round }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { max: 1G, round: 1 }
+          - { max: 1G, round: 2 }
+          - { max: 368M, round: 1 }
+          - { max: 352M, round: 1 }
+          - { max: 336M, round: 1 }
+          - { max: 320M, round: 1 }
+          - { max: 304M, round: 1 }
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: oxarium
+        ports: ["127.0.0.1:5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+      UNIT_MAX: ${{ matrix.max }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bodies
+      - name: Measure
+        run: |
+          set -euo pipefail
+          chmod +x bodies
+          nproc; free -m | head -n 2; uname -r
+          grep -q memory /sys/fs/cgroup/cgroup.subtree_control || echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+          sudo mkdir /sys/fs/cgroup/units
+          echo +memory | sudo tee /sys/fs/cgroup/units/cgroup.subtree_control
+          sudo env "TEST_DATABASE_URL=$TEST_DATABASE_URL" "UNIT_MAX=$UNIT_MAX" UNITS=/sys/fs/cgroup/units ./bodies --nocapture 2>&1 | tee said.txt || true
+          grep -c '^unit: ' said.txt
