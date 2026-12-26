@@ -719,10 +719,32 @@ async fn a_restore_under_other_names_gives_apps_the_new_sign_in_address() {
     .execute(&mut *tx)
     .await
     .unwrap();
+    // One from a compose file has its address among the values of the file.
+    let of_a_file = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, label, \
+                                       deployment_id, config) \
+         VALUES (uuidv7(), uuidv7(), $1, uuidv7(), 250, 268435456, 'notes', uuidv7(), '{\"compose\":{}}')",
+    )
+    .bind(of_a_file)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let was = json!({
+        "console": "203.0.113.5", "apps": "apps.203-0-113-5.nip.io", "auth": "auth.203-0-113-5.nip.io",
+        "registry": null, "port": 443,
+    });
+    sqlx::query("UPDATE platform_installation SET names = $1").bind(was).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
 
     let at = time::OffsetDateTime::from_unix_timestamp(1_798_092_000).unwrap();
-    recover::recover(&app.state.config, &app.db, at, None).await.unwrap();
+    let mut config = app.state.config.clone();
+    config.public_dashboard_url = "https://console.example.com".to_owned();
+    config.console_upstreams = vec!["127.0.0.1:8080".parse().unwrap()];
+    recover::recover(&config, &app.db, at, None).await.unwrap();
+    let again: Vec<Uuid> =
+        sqlx::query_scalar("SELECT unnest(names_restart) FROM platform_installation").fetch_all(&app.db).await.unwrap();
+    assert_eq!(again, [of_a_file], "its containers are made again with the address of now");
 
     let now = addresses("example.com");
     let stored = repo::compute::sealed_managed_variables(&app.owner_db, prod).await.unwrap();

@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::config::{Config, edge_url};
 use crate::crypto::Keyring;
+use crate::domain::Pool;
 use crate::error::AppResult;
 use crate::platform_backup::recover::IMAGE_LOST;
 use crate::pool::Db;
@@ -35,6 +36,8 @@ const FORMER_MAX: usize = 2;
 const RESTART_MAX: Duration = Duration::from_secs(180);
 const RESTART_LOOK: Duration = Duration::from_secs(2);
 const RESTART_AGAIN: Duration = Duration::from_secs(30);
+/// How often it looks whether a server is ready: after a restore one joins later.
+const SERVER_LOOK: Duration = Duration::from_secs(5);
 /// What the columns of typed addresses hold (migrations 0015 and 0017).
 const URL_MAX: usize = 500;
 
@@ -251,19 +254,29 @@ async fn readdress(conn: &mut PgConnection, was: &Names, now: &Names) -> AppResu
 }
 
 /// `recover`'s step, inside its transaction. Nothing runs yet, so what the apps' releases took
-/// changes at once; and the lost server's names do not lead here. Returns in how many
-/// environments the sign-in address changed.
+/// changes at once; and the lost server's names do not lead here. The containers of compose files
+/// have their addresses in the values of the file: those are made again after the start. Returns in
+/// how many environments the sign-in address changed.
 pub async fn recovered(conn: &mut PgConnection, config: &Config, keyring: &Keyring) -> AppResult<usize> {
     let now = Names::of(config);
     let was: Option<Json<Names>> =
         sqlx::query_scalar("SELECT names FROM platform_installation").fetch_one(&mut *conn).await?;
+    let mut others = false;
     if let (Some(Json(was)), Some(now)) = (&was, &now)
         && was != now
     {
         readdress(&mut *conn, was, now).await?;
+        others = true;
     }
     store(&mut *conn, now.as_ref(), &[]).await?;
-    sqlx::query("UPDATE platform_installation SET names_restart = '{}'").execute(&mut *conn).await?;
+    sqlx::query(
+        "UPDATE platform_installation SET names_restart = ARRAY( \
+           SELECT DISTINCT r.environment_id FROM service_runtimes r \
+           WHERE $1 AND r.deployment_id IS NOT NULL AND jsonb_typeof(r.config->'compose') = 'object')",
+    )
+    .bind(others)
+    .execute(&mut *conn)
+    .await?;
     enduser_auth::rename_issuers(conn, config, keyring, enduser_auth::Running::Nothing).await
 }
 
@@ -282,12 +295,19 @@ pub fn spawn_restarts(state: &AppState) {
 }
 
 /// One environment after another: on a small server not all apps fit beside their old instances
-/// at once.
+/// at once. Without a server that is ready a restart would find no place and be over: it waits.
 pub async fn restart_apps(state: &AppState) -> AppResult<()> {
     loop {
         let next: Option<Uuid> =
             sqlx::query_scalar("SELECT names_restart[1] FROM platform_installation").fetch_one(&state.db).await?;
         let Some(id) = next else { return Ok(()) };
+        let mut conn = state.db.acquire().await?;
+        let room = crate::db::controller::free_room(&mut conn, Pool::Compute).await?;
+        conn.done();
+        if room.alone_memory <= 0 {
+            tokio::time::sleep(SERVER_LOOK).await;
+            continue;
+        }
         deployments::restart_after_rotation(state, &[id]).await;
         let give_up = tokio::time::Instant::now() + RESTART_MAX;
         while repo::compute::rotation_restart_open(&state.db, id).await? && tokio::time::Instant::now() < give_up {
