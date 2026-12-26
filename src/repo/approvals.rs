@@ -1,8 +1,6 @@
 //! Approvals. The sealed pending value is written once and only ever read by
 //! [`lock_for_decision`]; it is cleared whenever an approval leaves `pending`.
 
-use std::borrow::Cow;
-
 use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
@@ -11,6 +9,7 @@ use uuid::Uuid;
 use crate::crypto::Sealed;
 use crate::domain::{Actor, ApprovalAction, ApprovalStatus, EnvironmentKind};
 use crate::models::{Approval, ApprovalResource};
+use crate::text;
 
 pub const TTL_DAYS: i32 = 7;
 /// As much as an approval says, in characters.
@@ -116,7 +115,7 @@ pub struct NewApproval<'a> {
 /// for the project's passkeys. A `data_api.update` is about the project's
 /// setting for its end users.
 pub struct EndUserTarget {
-    /// Shown to approvers ([`told`]).
+    /// Shown to approvers ([`DETAIL_MAX`]).
     pub detail: String,
     /// What to apply on approval: the account and the ban, the name, or the setting before and after.
     pub params: Value,
@@ -125,7 +124,7 @@ pub struct EndUserTarget {
 /// What a money write held for approval is about (billing.md "Approvals of a
 /// token's money writes"). Credentials go in [`NewApproval::value`], sealed.
 pub struct BillingTarget {
-    /// Shown to approvers ([`told`]); never a credential.
+    /// Shown to approvers ([`DETAIL_MAX`]); never a credential.
     pub detail: String,
     /// The request to run on approval, without credentials.
     pub params: Value,
@@ -135,7 +134,7 @@ pub struct BillingTarget {
 pub struct ComputeTarget {
     pub deployment_id: Option<Uuid>,
     pub service_id: Option<Uuid>,
-    /// Shown to approvers ([`told`]).
+    /// Shown to approvers ([`DETAIL_MAX`]).
     pub detail: String,
     /// What to apply on approval.
     pub params: Value,
@@ -145,7 +144,7 @@ pub struct ComputeTarget {
 pub struct DatabaseTarget<'a> {
     pub id: Uuid,
     pub db_ref: &'a str,
-    /// Shown to approvers ([`told`]).
+    /// Shown to approvers ([`DETAIL_MAX`]).
     pub detail: String,
     /// What to apply on approval (restore target, role, extension).
     pub params: Value,
@@ -153,24 +152,12 @@ pub struct DatabaseTarget<'a> {
     pub fingerprint: Option<[u8; 32]>,
 }
 
-/// What approvers read of `detail`. Of a longer one it is the beginning, and that is the first thing it says: nobody
-/// shall take a part for the whole, and a note at its end could be out of sight.
-fn told(detail: &str) -> Cow<'_, str> {
-    let all = detail.chars().count();
-    if all <= DETAIL_MAX {
-        return Cow::Borrowed(detail);
-    }
-    let shown = DETAIL_MAX - 60;
-    let part: String = detail.chars().take(shown).collect();
-    Cow::Owned(format!("[the first {shown} of {all} characters] {part}"))
-}
-
 pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Approval, sqlx::Error> {
     let detail = (a.database.as_ref().map(|d| d.detail.as_str()))
         .or(a.compute.as_ref().map(|c| c.detail.as_str()))
         .or(a.billing.as_ref().map(|b| b.detail.as_str()))
         .or(a.end_user.as_ref().map(|e| e.detail.as_str()))
-        .map(told);
+        .map(|detail| text::beginning(detail, DETAIL_MAX));
     sqlx::query(
         "INSERT INTO approvals (id, workspace_id, project_id, environment_id, action, key, replaces_existing, \
                                 value_key_id, value_sealed, requested_by_type, requested_by_id, requested_by_name, \
@@ -419,18 +406,4 @@ pub async fn consume_retry(
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_part_is_never_shown_as_the_whole() {
-        assert_eq!(told("restart api"), "restart api");
-        assert_eq!(told(&"é".repeat(DETAIL_MAX)), "é".repeat(DETAIL_MAX));
-        let long = told(&"é".repeat(102_400)).into_owned();
-        assert!(long.starts_with("[the first 240 of 102400 characters] éé"), "{long}");
-        assert!(long.chars().count() <= DETAIL_MAX);
-    }
 }
