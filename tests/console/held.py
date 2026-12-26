@@ -1,7 +1,8 @@
 """What the console holds for clients that do not take their answers, as on an installed server: the backend in the unit
 of the release, the HTTP router with the host's network in front of it, clients in a network of their own (not for main).
 
-  held.py run RELEASE BACKEND ROUTES OUT.jsonl NAME=ROUTER...   as root; RELEASE is an unpacked release
+  held.py run RELEASE BACKEND ROUTES OUT.jsonl NAME=ROUTER...   as root; RELEASE is an unpacked release, NAME stands in
+                                                                the table for this backend behind this router
   held.py client JSON                                           one client process, started in its network
   held.py report OUT.jsonl                                      the table, in Markdown
 
@@ -220,7 +221,7 @@ def install(release, backend):
         "LOG_FORMAT": "json", "BIND_ADDR": "127.0.0.1:8080", "PUBLIC_DASHBOARD_URL": f"https://{HOST}", "ALLOWED_ORIGINS": f"https://{HOST}",
         "CONSOLE_UPSTREAMS": "127.0.0.1:8080", "TRUSTED_PROXIES": f"127.0.0.1/32,{IP}/32", "FLEET_OVERLAY_CIDR": "10.90.0.0/16",
         "FLEET_INSTANCE_CIDR": "10.96.0.0/12", "AGENT_BIND_ADDR": "127.0.0.1:8443", "AGENT_PUBLIC_URL": "https://127.0.0.1:8443",
-        "AGENT_PUBLIC_HOSTS": f"{IP},127.0.0.1,localhost", "ROUTER_CONTROL_ADDR": "127.0.0.1", "DATA_ADDR": "127.0.0.1:8444",
+        "AGENT_PUBLIC_HOSTS": f"{IP},127.0.0.1,localhost", "ROUTER_CONTROL_ADDR": "127.0.0.1", "DATA_ADDR": ":8444",
         "APPS_DOMAIN": "apps.example.test", "APPS_TLS_CERT_FILE": f"{ETC}/tls/cert.pem", "APPS_TLS_KEY_FILE": f"{ETC}/tls/key.pem",
         "COMPUTE_SANDBOX": "runc", "AUTH_DOMAIN": "auth.example.test", "AUTH_BIND_ADDR": "127.0.0.1:8081", "AUTH_UPSTREAMS": "127.0.0.1:8081",
         "AUTH_TLS_CERT_FILE": f"{ETC}/tls/cert.pem", "AUTH_TLS_KEY_FILE": f"{ETC}/tls/key.pem", "REQUIRE_MFA": "false",
@@ -238,9 +239,10 @@ def install(release, backend):
 def ready():
     subprocess.run(("systemctl", "reset-failed", UNIT), stderr=subprocess.DEVNULL)
     run("systemctl", "restart", UNIT)
-    for _ in range(300):
+    restarts, end = number("NRestarts"), time.time() + 60
+    while time.time() < end and number("NRestarts") - restarts < 3:
         try:
-            if ask("GET", "/readyz")[0] == 200:
+            if ask("GET", "/readyz", wait=2)[0] == 200:
                 return
         except OSError:
             pass
@@ -249,8 +251,8 @@ def ready():
     raise SystemExit("the backend does not start")
 
 
-def ask(method, path, body=None, cookie=None):
-    c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
+def ask(method, path, body=None, cookie=None, wait=10):
+    c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=wait)
     heads = {"Host": HOST, "Origin": f"https://{HOST}"}
     if cookie:
         heads["Cookie"] = cookie
@@ -355,6 +357,9 @@ def one(case, seconds):
     before, restarts = memory(), number("NRestarts")
     guest = client({"kind": "visit", "from": ["10.77.2.1"], "paths": case["normal"], "seconds": seconds + 1})
     time.sleep(0.5)
+    wanted = [case["also"]] if "also" in case else []
+    first = [client({"kind": "hold", **also, "seconds": seconds + 0.5}) for also in wanted]
+    time.sleep(0.5 if first else 0)
     others = client({"kind": "hold", **{k: case[k] for k in ("from", "paths", "asks")}, "cookie": case.get("cookie"), "seconds": seconds})
     most, seen, says, look = dict(before), (0, 0, 0.0), {}, 0
     while others.poll() is None:
@@ -368,7 +373,8 @@ def one(case, seconds):
             says = {k: said_now.get(k) for k in ("connections", "request_bytes_in_flight", "overloaded", "memory_pressure")} if said_now else says
         time.sleep(0.015)
     held, visits = json.loads(others.stdout.read() or "{}"), json.loads(guest.communicate()[0] or "{}")
-    row = {"before": before, "most": most, "killed": number("NRestarts") - restarts + (said("systemctl", "show", UNIT, "-p", "SubState", "--value") == "auto-restart"), "connections": seen, "holder": held, "visitor": visits, "says": says}
+    also = [json.loads(c.communicate()[0] or "{}") for c in first]
+    row = {"before": before, "most": most, "also": also, "killed": number("NRestarts") - restarts + (said("systemctl", "show", UNIT, "-p", "SubState", "--value") == "auto-restart"), "connections": seen, "holder": held, "visitor": visits, "says": says}
     try:
         row["router"] = memory(pathlib.Path("/sys/fs/cgroup/system.slice/bench-router.service"))
     except OSError:
@@ -403,6 +409,8 @@ def measure(release, backend, routes, out, routers):
         {"what": "a file of 1 MiB (the release has none)", "from": many[:1], "paths": ["/bench-large.js"], "asks": 1500},
         {"what": "a file of 1 MiB (the release has none)", "from": many, "paths": ["/bench-large.js"], "asks": 4000},
         *({"what": "4 MiB for somebody signed in", "from": many[:1], "paths": [path], "asks": n, "cookie": cookie} for n in (16, 32, 64, 128)),
+        {"what": "the stylesheet, and 64 answers of 4 MiB for somebody signed in", "from": many[1:], "paths": [style], "asks": 4000,
+         "also": {"from": many[:1], "paths": [path], "asks": 64, "cookie": cookie}},
     ]
     with open(out, "a", encoding="utf-8") as rows:
         for server, (megabytes, pages) in SERVERS.items():
@@ -411,7 +419,7 @@ def measure(release, backend, routes, out, routers):
             for name, binary in routers:
                 for case in cases:
                     router(binary, megabytes)
-                    row = {"server": server, "behind": name, "what": case["what"], "addresses": len(case["from"]), "asks": case["asks"], **one({**case, **normal}, 8)}
+                    row = {"server": server, "behind": name, "what": case["what"], "addresses": len(case["from"]), "asks": case["asks"], "asks_also": case.get("also", {}).get("asks"), **one({**case, **normal}, 8)}
                     print(json.dumps(row), file=rows, flush=True)
                     print(row, flush=True)
 
@@ -419,12 +427,13 @@ def measure(release, backend, routes, out, routers):
 def report(path):
     rows = [json.loads(line) for line in open(path, encoding="utf-8")]
     print("Memory in MiB, each the most in 8 s; the unit may have 256.\n")
-    print("| server | router | what is asked for | addresses | answers open | the process (before) | the kernel for it | the unit | killed | bytes not taken from the console, MiB | "
+    print("| server | console | what is asked for | addresses | answers open | the process (before) | the kernel for it | the unit | killed | bytes not taken from the console, MiB | "
           "a visitor: visits, failed, p50 and slowest in ms |\n|" + " --- |" * 11)
     for r in rows:
         most, guest, holder = r["most"], r["visitor"], r["holder"]
         times = f", {guest['p50']:.0f} and {guest['slowest']:.0f}" if guest.get("p50") else ""
-        print(f"| {r['server']} | {r['behind']} | {r['what']} | {r['addresses']} | {holder.get('open')} of {r['asks']} | {most['process']:.0f} ({r['before']['process']:.0f}) | "
+        more = f", {r['also'][0].get('open')} of {r['asks_also']}" if r["also"] else ""
+        print(f"| {r['server']} | {r['behind']} | {r['what']} | {r['addresses']} | {holder.get('open')} of {r['asks']}{more} | {most['process']:.0f} ({r['before']['process']:.0f}) | "
               f"{most['sockets']:.0f} | {most['unit']:.0f} | {r['killed'] or 'no'} | {r['connections'][2]:.0f} on {r['connections'][1]} of {r['connections'][0]} | "
               f"{guest.get('visits')}, {len(guest.get('failed') or [])}{times} |")
 

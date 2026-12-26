@@ -1,5 +1,6 @@
 # A side branch, not for main: what the console holds for clients that do not take their answers, as on an installed
-# server (tests/console/held.py says what is measured). One runner for each of the two routers.
+# server (tests/console/held.py says what is measured), as it is and with this branch's change; and tests/bodies.rs on
+# both.
 name: bench-console
 
 on:
@@ -13,21 +14,17 @@ env:
   RUST_VERSION: "1.100.1"
   CARGO_TERM_COLOR: never
   RELEASE: v0.1.0-rc.4
+  BEFORE: 0a7495be47c333adaa9e50492caacd292c1a7fa4
 
 jobs:
   held:
-    name: held, router ${{ matrix.router }}
+    name: held, ${{ matrix.console }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        router: ["6a4387f", "9ae9b5b"]
-        include:
-          - router: "6a4387f"
-            commit: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
-          - router: "9ae9b5b"
-            commit: 9ae9b5bcf753066dc5c2da2bc48017653f34b148
+        console: [before, after]
     services:
       postgres:
         image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
@@ -44,8 +41,13 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ matrix.console == 'before' && env.BEFORE || github.sha }}
+          path: console
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
           repository: oxarium/http-router
-          ref: ${{ matrix.commit }}
+          ref: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
           path: http-router
           persist-credentials: false
       - name: The release, for its dashboard, its units and its roles
@@ -58,7 +60,6 @@ jobs:
           tar -xzf "$name" -C release --no-same-owner
           rm "$name"
           [ -f release/manifest.json ] || { mv release release.outer; mv release.outer/* release; }
-          ls release release/selfhost | head -n 60
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       # Nothing here is compared with a release's speed: without its link time.
@@ -70,14 +71,14 @@ jobs:
           set -euo pipefail
           cp tests/console/routes.rs http-router/testkit/src/bin/console.rs
           (cd http-router && cargo build --locked --release --workspace --bin oxarium-http-router --bin console)
-          cargo build --locked --release --bin oxarium-backend
+          (cd console && cargo build --locked --release --bin oxarium-backend)
       - name: Measure
         run: |
           set -euo pipefail
           nproc; free -m; uname -r; systemctl --version | head -n 1
           sysctl net.ipv4.tcp_wmem net.ipv4.tcp_rmem net.ipv4.tcp_mem
-          sudo python3 -I -B tests/console/held.py run "$RUNNER_TEMP/release" target/release/oxarium-backend \
-            http-router/target/release/console "$RUNNER_TEMP/held.jsonl" "${{ matrix.router }}=http-router/target/release/oxarium-http-router"
+          sudo python3 -I -B tests/console/held.py run "$RUNNER_TEMP/release" console/target/release/oxarium-backend \
+            http-router/target/release/console "$RUNNER_TEMP/held.jsonl" "${{ matrix.console }}=http-router/target/release/oxarium-http-router"
       - name: Report
         if: ${{ !cancelled() }}
         run: python3 -I -B tests/console/held.py report "$RUNNER_TEMP/held.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -89,7 +90,62 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: held-${{ matrix.router }}
+          name: held-${{ matrix.console }}
           path: ${{ runner.temp }}/held.jsonl
           retention-days: 14
           if-no-files-found: ignore
+
+  tests:
+    name: tests, ${{ matrix.console }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        console: [before, after]
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.console == 'before' && env.BEFORE || github.sha }}
+          path: console
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+      - name: Clippy
+        if: matrix.console == 'after'
+        working-directory: console
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: The change's own tests
+        if: ${{ !cancelled() && matrix.console == 'after' }}
+        working-directory: console
+        run: cargo test --locked --lib -- http::answers http::inflight server::tests
+      # The same test on both: it fails before the change, and it passes with it.
+      - name: tests/bodies.rs
+        if: ${{ !cancelled() }}
+        working-directory: console
+        run: |
+          set -euo pipefail
+          cp ../tests/bodies.rs tests/bodies.rs
+          cargo test --locked --test bodies --no-run
+          passed=true
+          cargo test --locked --test bodies -- --nocapture | tee "$RUNNER_TEMP/bodies.txt" || passed=false
+          grep -E 'MiB|test result' "$RUNNER_TEMP/bodies.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          case "${{ matrix.console }} $passed" in
+            "before false") grep -q 'answers of 4 MiB.*TOO MUCH' "$RUNNER_TEMP/bodies.txt" ;;
+            "after true") ;;
+            *) echo "::error::not what was expected"; exit 1 ;;
+          esac
