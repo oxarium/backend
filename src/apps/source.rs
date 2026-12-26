@@ -81,6 +81,21 @@ impl Source {
     pub fn images_of(&self) -> BTreeMap<String, Image> {
         self.images.iter().map(|(service, image)| (service.clone(), image.known())).collect()
     }
+
+    /// The same file planned once more, with the same images and its databases where they are, and what
+    /// is wrong in its settings. What the project has by now is still missing in it.
+    pub fn draft(&self, catalogue: bool) -> (Draft, Vec<Finding>) {
+        let (settings, unread) = settings(self.settings.as_deref(), catalogue);
+        let draft = Draft {
+            compose: self.compose.clone(),
+            settings,
+            catalogue,
+            placed: self.placed(),
+            images_of: self.images_of(),
+            ..Draft::default()
+        };
+        (draft, unread)
+    }
 }
 
 impl SourceImage {
@@ -272,19 +287,13 @@ services:
         let id = Uuid::from_u128(1);
         let Sealed { key_id, blob } = source.seal(&ring, id).unwrap_or_else(|e| panic!("{e:?}"));
         assert!(!blob.windows(8).any(|part| part == b"services"));
-        let row = |id| SourceRow {
-            id,
-            deployment_id: Uuid::from_u128(2),
-            serves: true,
-            slug: None,
-            revision: None,
-            key_id: key_id.clone(),
-            sealed: blob.clone(),
-        };
+        let row = |id| SourceRow { id, slug: None, revision: None, key_id: key_id.clone(), sealed: blob.clone() };
         let opened = Source::open(&ring, &row(id)).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!((opened.compose.as_str(), &opened.images["My_Web"]), ("services: {}", &image));
         assert_eq!(opened.placed(), [("db".to_owned(), None), ("old".to_owned(), Some(Reason::Chosen))].into());
-        assert_eq!(opened.images_of()["My_Web"].volumes, ["/data"]);
+        let (again, unread) = opened.draft(false);
+        assert_eq!((again.images_of["My_Web"].volumes.as_slice(), unread.len()), (["/data".to_owned()].as_slice(), 0));
+        assert_eq!((again.compose.as_str(), again.placed["old"]), ("services: {}", Some(Reason::Chosen)));
         assert!(Source::open(&ring, &row(Uuid::from_u128(3))).is_err());
     }
 

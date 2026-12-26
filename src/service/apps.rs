@@ -174,21 +174,31 @@ struct Known {
     placed: BTreeMap<String, Option<Reason>>,
 }
 
+/// The variables of an environment. `withheld`: only that they are there.
+pub(super) fn variables_of(
+    state: &AppState,
+    environment_id: Uuid,
+    sealed: Vec<(String, String, Vec<u8>)>,
+    withheld: bool,
+) -> AppResult<Values> {
+    if withheld {
+        return Ok(sealed.into_iter().map(|(name, ..)| (name, WITHHELD.into())).collect());
+    }
+    let variables = spec::open_variables(state, environment_id, sealed)?;
+    Ok(variables.into_iter().map(|(name, value)| (name, value.into())).collect())
+}
+
 /// `by_token`: an API token reads nothing of production's variables, neither here nor in what a file
 /// makes of them. Its deployments there wait for a person's yes, and until then it has seen nothing.
 async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
     let withheld = by_token && env.kind == EnvironmentKind::Production;
     let rows = repo::compute::services_of_project(&state.db, env.project_id).await?;
     let sealed = repo::compute::sealed_variables(&state.db, env.id).await?;
-    let kept = if withheld {
-        sealed.into_iter().map(|(name, ..)| (name, WITHHELD.into())).collect()
-    } else {
-        let variables = spec::open_variables(state, env.id, sealed)?;
-        variables.into_iter().map(|(name, value)| (name, value.into())).collect()
-    };
+    let kept = variables_of(state, env.id, sealed, withheld)?;
     let mut known = Known { withheld, names: source::names_of(&rows), kept, ..Known::default() };
     // The newest one first: where it has put a database counts before what serves now.
-    for row in repo::apps::sources_of(&state.db, env.id).await? {
+    for version in repo::apps::sources_of(&state.db, env.id).await? {
+        let row = version.source;
         if known.newest == Some(row.id) {
             continue;
         }

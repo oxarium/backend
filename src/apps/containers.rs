@@ -136,27 +136,21 @@ pub async fn prepare(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_
         return Ok(Prepared::Again);
     }
     let rows = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
-    let (settings, unread) = source::settings(source.settings.as_deref(), row.slug.is_some());
+    let (mut draft, unread) = source.draft(row.slug.is_some());
     if let Some(first) = unread.first() {
         return Ok(Prepared::Failed(first.to_string()));
     }
     // Where the data of this environment are goes before where another one has them: a promotion takes
     // the file along, and not that.
-    let mut placed = source.placed();
-    for serving in repo::apps::sources_of(&mut *conn, env.id).await?.iter().filter(|row| row.serves) {
-        placed.extend(Source::open(&state.keyring, serving)?.placed());
+    for serving in repo::apps::sources_of(&mut *conn, env.id).await?.iter().filter(|version| version.serves) {
+        draft.placed.extend(Source::open(&state.keyring, &serving.source)?.placed());
     }
     let draft = Draft {
-        images_of: source.images_of(),
-        compose: source.compose,
-        settings,
-        catalogue: row.slug.is_some(),
         kept,
-        placed,
         databases: app_databases::available(state),
         names: source::names_of(&rows),
         addresses: addresses(&rows, b.addresses),
-        ..Draft::default()
+        ..draft
     };
     let plan = match draft.plan() {
         Ok(plan) => plan,

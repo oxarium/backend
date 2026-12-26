@@ -89,27 +89,52 @@ pub async fn insert_source(db: impl PgExecutor<'_>, s: &NewSource<'_>) -> Result
     .map(|_| ())
 }
 
-/// A deployment and the source that it was made from ([`crate::apps::source`]).
+/// What a deployment was made from ([`crate::apps::source`]).
 #[derive(FromRow)]
 pub struct SourceRow {
     pub id: Uuid,
-    pub deployment_id: Uuid,
-    /// It serves the environment now.
-    pub serves: bool,
     pub slug: Option<String>,
     pub revision: Option<String>,
     pub key_id: String,
     pub sealed: Vec<u8>,
 }
 
+/// One of the sources that count in an environment, and what its deployment is there.
+#[derive(FromRow)]
+pub struct VersionRow {
+    #[sqlx(flatten)]
+    pub source: SourceRow,
+    /// It serves the environment now.
+    pub serves: bool,
+    /// It is on its way.
+    pub open: bool,
+    /// Nobody took it back, and it needs no yes, or a person has said so.
+    pub wanted: bool,
+}
+
+macro_rules! wanted {
+    ($deployment:literal) => {
+        concat!(
+            "(",
+            $deployment,
+            ".status NOT IN ('canceled', 'superseded') AND COALESCE(",
+            $deployment,
+            ".status_message, '') NOT IN ('approval_rejected', 'approval_expired') AND NOT (",
+            $deployment,
+            ".needs_approval AND ",
+            $deployment,
+            ".status IN ('queued', 'planned', 'awaiting_approval')))"
+        )
+    };
+}
+
 macro_rules! newest_source {
     () => {
-        "(SELECT n.id FROM deployments n \
-          WHERE n.environment_id = e.id AND n.app_source_id IS NOT NULL \
-          ORDER BY (n.status NOT IN ('canceled', 'superseded') \
-                    AND COALESCE(n.status_message, '') NOT IN ('approval_rejected', 'approval_expired') \
-                    AND NOT (n.needs_approval AND n.status IN ('queued', 'planned', 'awaiting_approval'))) DESC, \
-                   n.number DESC LIMIT 1)"
+        concat!(
+            "(SELECT n.id FROM deployments n WHERE n.environment_id = e.id AND n.app_source_id IS NOT NULL ORDER BY ",
+            wanted!("n"),
+            " DESC, n.number DESC LIMIT 1)"
+        )
     };
 }
 
@@ -119,10 +144,13 @@ macro_rules! newest_source {
 /// Not wanted is what somebody canceled or replaced before it began, and what still needs a
 /// person's yes or got a no: an agent's proposal is not what the next change begins with, unless
 /// there is nothing else.
-pub async fn sources_of(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<SourceRow>, sqlx::Error> {
+pub async fn sources_of(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<VersionRow>, sqlx::Error> {
     sqlx::query_as(concat!(
-        "SELECT s.id, d.id AS deployment_id, (d.id = e.active_deployment_id) IS TRUE AS serves, \
-                s.slug, s.revision, s.key_id, s.sealed \
+        "SELECT s.id, s.slug, s.revision, s.key_id, s.sealed, \
+                (d.id = e.active_deployment_id) IS TRUE AS serves, \
+                d.status NOT IN ('ready', 'failed', 'canceled', 'superseded') AS open, ",
+        wanted!("d"),
+        " AS wanted \
          FROM environments e \
          JOIN deployments d ON d.environment_id = e.id \
          JOIN app_sources s ON s.id = d.app_source_id \
@@ -152,7 +180,7 @@ pub async fn newest_source(db: impl PgExecutor<'_>, environment_id: Uuid) -> Res
 /// The source of one deployment.
 pub async fn source_of(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<SourceRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id, d.id AS deployment_id, false AS serves, s.slug, s.revision, s.key_id, s.sealed \
+        "SELECT s.id, s.slug, s.revision, s.key_id, s.sealed \
          FROM deployments d JOIN app_sources s ON s.id = d.app_source_id WHERE d.id = $1",
     )
     .bind(deployment_id)
