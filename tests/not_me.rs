@@ -787,6 +787,8 @@ async fn no_sign_in_that_is_under_way_on_the_pages_outlives_a_press() {
             ("google", StatusCode::BAD_REQUEST),
         ] {
             let mut thief = Browser::home(&site).await;
+            // This one was known before the change, so it would stay known.
+            site.sql("DELETE FROM auth_private.devices").await;
             thief.send("/account/password", &[("password", NEW_PASSWORD)]).await;
             assert_eq!(thief.at, "/account?done=password", "{}", thief.page.text);
             let link = site.link("Your password for Acme was changed");
@@ -818,7 +820,6 @@ async fn no_sign_in_that_is_under_way_on_the_pages_outlives_a_press() {
             // The browser that comes in is written down after its session, which the press may see as little as it.
             let left = site.has(ana).await;
             assert!(left.is_empty() || (!press_first && left == "Acme browser"), "{way}: {left}");
-            site.sql("DELETE FROM auth_private.devices").await;
         }
     }
     site.stack.teardown().await;
