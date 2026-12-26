@@ -301,10 +301,22 @@ fn instance_view(inst: &AppInstanceRow) -> ServiceInstance {
     }
 }
 
-/// `ServiceStatus` and `status_message` from the runtime's own instances.
-fn status_of(rt: &RuntimeRow, own: &[&AppInstanceRow]) -> (&'static str, Option<String>) {
+/// The most instances a service can have, whatever its tier allows.
+fn max_replicas(kind: ServiceKind, config: &ServiceConfig) -> i32 {
+    // Two containers of a compose file would write to one disk at once.
+    let writes = config.compose.is_some() && config.recreate();
+    if kind == ServiceKind::Cron || config.job() || writes { 1 } else { crate::limits::SELF_HOST_MAX_REPLICAS }
+}
+
+/// `ServiceStatus` and `status_message` from the runtime's own instances. `job`: it runs once per
+/// deployment, to its end.
+fn status_of(rt: &RuntimeRow, job: bool, own: &[&AppInstanceRow]) -> (&'static str, Option<String>) {
     if rt.deployment_id.is_none() {
         return ("not_deployed", None);
+    }
+    // Its deployment would not be there without its good end.
+    if job {
+        return ("stopped", None);
     }
     if rt.paused_at.is_some() {
         return ("paused", None);
@@ -368,20 +380,29 @@ fn runtime_view(
         .filter(|i| i.service_id == rt.service_id && Some(i.deployment_id) == rt.deployment_id)
         .filter(|i| i.draining_since.is_none())
         .collect();
-    let (status, status_message) = status_of(rt, &own);
+    let config = ServiceConfig::from_stored(&rt.config);
+    let (status, status_message) = status_of(rt, config.job(), &own);
     let routed = rt.kind.routed();
     let url = (routed && rt.public).then(|| {
         let domain = compute.apps_domain.as_deref().unwrap_or_default();
         crate::config::edge_url(edge_port, &hostnames::hostname(&rt.label, domain))
     });
     let is_static = rt.runtime.as_deref() == Some(spec::STATIC_RUNTIME);
-    let resources = if is_static {
-        ServiceResources { cpu_millis: compute.static_cpu_millis, memory_bytes: compute.static_memory_bytes }
+    let (cpu_millis, memory_bytes) = if is_static {
+        (compute.static_cpu_millis, compute.static_memory_bytes)
     } else {
-        ServiceResources { cpu_millis: rt.cpu_millis, memory_bytes: rt.memory_bytes }
+        (rt.cpu_millis, rt.memory_bytes)
+    };
+    let of_the_file = config.compose.as_deref();
+    let resources = ServiceResources {
+        cpu_millis,
+        memory_bytes,
+        cpu_max_millis: of_the_file.map(|c| c.cpu_max_millis),
+        memory_max_bytes: of_the_file.map(|c| c.memory_max_bytes),
     };
     let cron = rt.kind == ServiceKind::Cron;
-    let schedule = ServiceConfig::from_stored(&rt.config).schedule;
+    let max_replicas = max_replicas(rt.kind, &config);
+    let schedule = config.schedule;
     ServiceRuntime {
         service_id: rt.service_id,
         service_name: rt.service_name.clone(),
@@ -396,6 +417,7 @@ fn runtime_view(
         url,
         internal_host: routed.then(|| format!("{}.internal", rt.service_name)),
         replicas: rt.replicas,
+        max_replicas,
         resources,
         size: if is_static { None } else { rt.size.clone() },
         size_pending: if is_static { None } else { rt.size_pending.clone() },
@@ -565,18 +587,20 @@ impl RuntimeChange {
 }
 
 /// Shape and absolute ranges (`422 validation_failed`).
-fn parse_change(req: &UpdateRuntimeRequest, kind: ServiceKind) -> AppResult<RuntimeChange> {
+fn parse_change(req: &UpdateRuntimeRequest, kind: ServiceKind, config: &ServiceConfig) -> AppResult<RuntimeChange> {
     let mut errors = Vec::new();
     let mut change = RuntimeChange::default();
     if let Some(replicas) = req.replicas {
-        let max = if kind == ServiceKind::Cron { 1 } else { 10 };
-        if (0..=max).contains(&replicas) {
+        if (0..=i64::from(max_replicas(kind, config))).contains(&replicas) {
             change.replicas = i32::try_from(replicas).ok();
         } else {
             errors.push(FieldError::new("replicas", "out_of_range"));
         }
     }
-    if let Some(resources) = req.resources {
+    if config.compose.is_some() && req.resources.is_some() {
+        // Its compose file says it.
+        errors.push(FieldError::new("resources", "not_supported"));
+    } else if let Some(resources) = req.resources {
         match resources.cpu_millis {
             Some(cpu) if RESOURCES_CPU.contains(&cpu) => change.cpu_millis = i32::try_from(cpu).ok(),
             Some(_) => errors.push(FieldError::new("resources.cpu_millis", "out_of_range")),
@@ -990,7 +1014,7 @@ pub async fn update_runtime(
         access.require_in_project(Action::RuntimeWriteProduction, env.project_id)?;
     }
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
-    let mut change = parse_change(&req, rt.kind)?;
+    let mut change = parse_change(&req, rt.kind, &ServiceConfig::from_stored(&rt.config))?;
     size_change(state, &env, &rt, &req, &mut change).await?;
     check_tier(crate::limits::app(&state.config, rt.tier), &change)?;
     let audit = AuditCtx::from_caller(caller);
@@ -1261,7 +1285,7 @@ pub async fn restart(state: &AppState, caller: &Caller, environment_id: Uuid, re
 }
 
 /// `PATCH /v1/admin/environments/{id}/services/{service_id}` (operators):
-/// tier, resources beyond the tier, sandbox.
+/// tier, resources beyond the tier, sandbox. A compose file says itself what its services have.
 pub async fn admin_update_runtime(
     state: &AppState,
     operator: &Caller,
@@ -1592,6 +1616,10 @@ pub fn new_runtime(
     let tier = limits.map_or(ServiceTier::Free, |l| l.service_tier());
     let defaults = compute.tier(tier);
     let size = limits.map(|l| sizes::catalog().default_for(&l.plan));
+    // A compose file says itself what its containers count, and nobody expects them to sleep.
+    let compose = cfg.compose.as_deref();
+    let of_the_plan = size.map_or(defaults.cpu_millis, |s| s.cpu_millis);
+    let memory_of_the_plan = size.map_or(defaults.memory_bytes, |s| s.memory_bytes);
     repo::compute::NewRuntime {
         id: Uuid::now_v7(),
         service_id,
@@ -1599,9 +1627,9 @@ pub fn new_runtime(
         project_id: env.project_id,
         tier,
         replicas: 1,
-        cpu_millis: size.map_or(defaults.cpu_millis, |s| s.cpu_millis),
-        memory_bytes: size.map_or(defaults.memory_bytes, |s| s.memory_bytes),
-        sleep_after_s: defaults.sleep_after_s,
+        cpu_millis: compose.map_or(of_the_plan, |c| c.cpu_millis),
+        memory_bytes: compose.map_or(memory_of_the_plan, |c| c.memory_bytes),
+        sleep_after_s: if compose.is_some() { None } else { defaults.sleep_after_s },
         public: cfg.public_default(kind),
     }
 }

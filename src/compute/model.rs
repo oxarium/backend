@@ -49,6 +49,12 @@ pub struct UpdateServiceRequest {
 pub struct ServiceResources {
     pub cpu_millis: i32,
     pub memory_bytes: i64,
+    /// Only of a service from a compose file: the caps that stand there (null: none). The two above
+    /// are what it counts on its server then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_max_millis: Option<Option<i32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<Option<i64>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -100,6 +106,8 @@ pub struct ServiceRuntime {
     pub url: Option<String>,
     pub internal_host: Option<String>,
     pub replicas: i32,
+    /// 1 for what can only run once: a cron service, a job, and one that writes to a disk.
+    pub max_replicas: i32,
     pub resources: ServiceResources,
     /// The compute size (compute.md "Compute sizes"); null with platform
     /// billing off and for static services.
