@@ -11,12 +11,14 @@ mod common;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use common::stack::{HOST, Stack};
-use common::{Auth, build, memory};
+use common::{Auth, TestApp, build, memory};
 use http::{Method, Request, StatusCode};
 use oxarium_backend::billing::jobs;
 use oxarium_backend::enduser::runtime;
 use oxarium_backend::http::extract::PeerAddr;
+use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -38,6 +40,13 @@ async fn ask(router: Router, request: Request<Body>) -> Bytes {
     let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     axum::body::to_bytes(response.into_body(), 16 << 20).await.unwrap()
+}
+
+/// The answer to the console.
+async fn console(app: &TestApp, path: &str, auth: &Auth) -> Bytes {
+    let mut request = build(Method::GET, path, auth, None);
+    request.extensions_mut().insert(PeerAddr(app.peer));
+    ask(app.router.clone(), request).await
 }
 
 /// What a page of `length` bytes took, held to a part of what its values take.
@@ -72,13 +81,6 @@ impl Shop {
     async fn server(&self, path: &str) -> Bytes {
         let request = Request::get(path).header("host", HOST).header("authorization", format!("Bearer {}", self.key));
         ask(runtime::router(self.stack.app.state.clone()), request.body(Body::empty()).unwrap()).await
-    }
-
-    /// As the console asks.
-    async fn console(&self, path: &str, auth: &Auth) -> Bytes {
-        let mut request = build(Method::GET, path, auth, None);
-        request.extensions_mut().insert(PeerAddr(self.stack.app.peer));
-        ask(self.stack.app.router.clone(), request).await
     }
 }
 
@@ -133,7 +135,7 @@ async fn users_and_definitions_are_listed_as_text() {
     // As many definitions as a workspace and a project may have, each with the longest default.
     let auth = shop.stack.owner.auth.clone();
     let path = format!("/v1/projects/{}/attributes", shop.project);
-    shop.console(&path, &auth).await;
+    console(&shop.stack.app, &path, &auth).await;
     sqlx::query(
         "INSERT INTO auth.attributes (id, name, type, scope, project_id, default_value) \
          SELECT uuidv7(), 'a' || n, 'json', CASE WHEN n > 50 THEN 'project' ELSE 'workspace' END, \
@@ -144,7 +146,7 @@ async fn users_and_definitions_are_listed_as_text() {
     .execute(&mut admin)
     .await
     .unwrap();
-    let (answer, took) = memory::most(shop.console(&path, &auth)).await;
+    let (answer, took) = memory::most(console(&shop.stack.app, &path, &auth)).await;
     let (list, as_values) = memory::most(async { serde_json::from_slice::<Value>(&answer).unwrap() }).await;
     check("a project's attributes", answer.len(), took, as_values);
     assert_eq!(list["data"].as_array().unwrap().len(), 100);
@@ -204,4 +206,61 @@ async fn payments_are_read_with_their_metadata_as_text() {
     assert_eq!(whole, 201, "each event has the metadata that was stored");
     drop(kept);
     shop.stack.teardown().await;
+}
+
+/// An import's report names what its source has, and a page is not to hold a hundred long ones.
+#[tokio::test]
+async fn a_page_of_imports_ends_early_when_their_reports_are_long() {
+    if !memory::alone("a_page_of_imports_ends_early_when_their_reports_are_long") {
+        return;
+    }
+    #[derive(Deserialize)]
+    struct Import<'a> {
+        id: Uuid,
+        #[serde(borrow)]
+        report: &'a RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Page<'a> {
+        #[serde(borrow)]
+        data: Vec<Import<'a>>,
+        next_cursor: Option<&'a str>,
+    }
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let path = format!("/v1/projects/{project}/imports?limit=100");
+    let mut kept: Vec<Uuid> = (0..8).map(|_| Uuid::now_v7()).collect();
+    kept.sort_unstable_by(|a, b| b.cmp(a));
+    let add = |report: String| {
+        sqlx::query(
+            "INSERT INTO imports (id, workspace_id, project_id, sources, state, report, created_by_type, \
+                                  created_by_name) \
+             SELECT id, $2, $3, '{supabase}', 'failed', $4::jsonb, 'system', 'test' FROM unnest($1::uuid[]) AS id",
+        )
+        .bind(kept.clone())
+        .bind(owner.workspace_id)
+        .bind(project)
+        .bind(report)
+    };
+    add("{}".to_owned()).execute(&app.owner_db).await.unwrap();
+    let short = console(&app, &path, &owner.auth).await;
+    let page: Page = serde_json::from_slice(&short).unwrap();
+    assert!(page.data.len() == 8 && page.next_cursor.is_none(), "short reports are all on one page");
+    sqlx::query("DELETE FROM imports").execute(&app.owner_db).await.unwrap();
+
+    // Two of them are more than a page is to hold.
+    add(format!(r#"{{"database":{{"failed":{}}}}}"#, dense(2 << 20))).execute(&app.owner_db).await.unwrap();
+    let (mut listed, mut next) = (Vec::new(), String::new());
+    loop {
+        let (answer, took) = memory::most(console(&app, &format!("{path}{next}"), &owner.auth)).await;
+        println!("a page of imports, {} KiB long: {took} KiB", answer.len() >> 10);
+        assert!(took <= 64 << 10, "{took} KiB");
+        let page: Page = serde_json::from_slice(&answer).unwrap();
+        assert!(page.data.len() <= 2 && page.data.iter().all(|import| import.report.get().len() > 2 << 20));
+        listed.extend(page.data.iter().map(|import| import.id));
+        let Some(cursor) = page.next_cursor else { break };
+        next = format!("&cursor={cursor}");
+    }
+    assert_eq!(listed, kept, "each of them once, the newest first");
 }
