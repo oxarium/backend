@@ -44,6 +44,8 @@ const MAX_REPORTED_INSTANCES: usize = 1000;
 const MAX_REPORTED_OPERATIONS: usize = 1000;
 const MESSAGE_MAX: usize = 1024;
 const RESULT_MAX_BYTES: usize = 16 * 1024;
+/// A desired state longer than this is worth a line in the log.
+const DESIRED_LONG: usize = 1024 * 1024;
 const MAX_REPORTED_VOLUMES: usize = 1000;
 /// `retain_full` + 2 per the protocol; generous for older agents.
 const MAX_REPORTED_BACKUPS: usize = 64;
@@ -485,6 +487,7 @@ fn serialize_desired(head: &DesiredState, peers: &PeerCache, node_id: Uuid) -> A
 pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u8>>> {
     let peer_set;
     let desired;
+    let hostname;
     {
         let mut conn = state.db.acquire().await?;
         let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
@@ -494,6 +497,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         if node.status == NodeStatus::Removed {
             return Ok(None);
         }
+        hostname = node.hostname;
         let mut instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
         let operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
         let db_ids: Vec<Uuid> =
@@ -545,7 +549,15 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         };
     }
     // Serialized after the connection went back to the pool.
-    serialize_desired(&desired, &peer_set, node_id).map(Some)
+    let body = serialize_desired(&desired, &peer_set, node_id)?;
+    if body.len() > DESIRED_LONG {
+        tracing::warn!(
+            %hostname, %node_id, bytes = body.len(), instances = desired.instances.len(),
+            "the state of this server is long: an agent takes 8 MiB, one from before v0.1.0-rc.4.2 takes 1 MiB and \
+             changes nothing on its server until the state is shorter or the agent newer"
+        );
+    }
+    Ok(Some(body))
 }
 
 /// `resources.cpu_max_millis` (fleet-protocol.md "CPU is a share"): `0`, no cap, for the two

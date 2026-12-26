@@ -15,6 +15,7 @@
 pub mod agent;
 pub mod github;
 pub mod http_router;
+pub mod memory;
 pub mod providers;
 pub mod router;
 pub mod s3;

@@ -638,6 +638,7 @@ pub async fn silence(db: impl PgExecutor<'_>) -> Result<(i64, i64), sqlx::Error>
 
 #[derive(FromRow)]
 pub struct SnapshotNode {
+    pub hostname: String,
     pub generation: i64,
     #[sqlx(try_from = "String")]
     pub pool: Pool,
@@ -655,8 +656,8 @@ pub struct SnapshotNode {
 
 pub async fn snapshot_node(conn: &mut PgConnection, id: Uuid) -> Result<Option<SnapshotNode>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT n.generation, n.pool, n.status, n.labels, n.overlay_address, n.instance_subnet, n.wg_listen_port, \
-                s.peers_version, n.agent_version, n.memory_bytes \
+        "SELECT n.hostname, n.generation, n.pool, n.status, n.labels, n.overlay_address, n.instance_subnet, \
+                n.wg_listen_port, s.peers_version, n.agent_version, n.memory_bytes \
          FROM nodes n CROSS JOIN fleet_state s WHERE n.id = $1",
     )
     .bind(id)

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -196,8 +197,9 @@ pub struct Deployment {
     pub trigger: String,
     pub git: Option<Value>,
     pub builds: Vec<DeploymentBuild>,
-    /// The migration plan; `null` until the deployment is planned.
-    pub migrations: Option<Value>,
+    /// The migration plan; `null` until the deployment is planned. In a list
+    /// without its findings and warnings, only how many there are.
+    pub migrations: Option<Box<RawValue>>,
     pub release_command: Option<Value>,
     pub approval_id: Option<Uuid>,
     pub schema_newer: bool,
