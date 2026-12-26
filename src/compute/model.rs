@@ -3,12 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::db::user_migrations::MAX_FILES;
 use crate::domain::{Actor, DeploymentStatus, ServiceKind, ServiceTier};
+use crate::http::first;
 
 // ------------------------------------------------------------------ services
 
@@ -222,10 +224,23 @@ pub struct MigrationFileInput {
     pub sql: Option<String>,
 }
 
+/// The files of a request, as many as it may have and one more ([`first`]).
+pub fn migration_files<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<MigrationFileInput>>, D::Error> {
+    first::list(from, MAX_FILES)
+}
+
+/// Images that one deployment brings.
+pub const MAX_IMAGES: usize = 10;
+
+fn images<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    first::texts(from, MAX_IMAGES)
+}
+
 #[derive(Default, Deserialize)]
 pub struct SourceInput {
     #[serde(rename = "type")]
     pub kind: Option<String>,
+    #[serde(default, deserialize_with = "images")]
     pub images: Option<BTreeMap<String, String>>,
     /// git: the commit, or the branch whose head is deployed.
     pub sha: Option<String>,
@@ -234,6 +249,7 @@ pub struct SourceInput {
     pub sha256: Option<String>,
     pub size_bytes: Option<i64>,
     pub config: Option<String>,
+    #[serde(default, deserialize_with = "migration_files")]
     pub migrations: Option<Vec<MigrationFileInput>>,
     pub seed: Option<String>,
 }
@@ -248,12 +264,17 @@ pub struct GitInput {
     pub pull_request: Option<i64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PreviewInput {
+    pub branch: Option<String>,
+}
+
 /// Deliberately no `Debug`: migration SQL stays out of logs.
 #[derive(Default, Deserialize)]
 pub struct CreateDeploymentRequest {
     pub source: Option<SourceInput>,
     pub git: Option<GitInput>,
-    pub preview: Option<Value>,
+    pub preview: Option<PreviewInput>,
 }
 
 #[derive(Debug, Default, Deserialize)]

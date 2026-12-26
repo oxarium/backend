@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::compute::config::{self, File, ServiceConfig};
 use crate::compute::model::{
-    CreateDeploymentRequest, Deployment, DeploymentBuild, DeploymentCreated, DeploymentSource, GitInput,
+    CreateDeploymentRequest, Deployment, DeploymentBuild, DeploymentCreated, DeploymentSource, GitInput, MAX_IMAGES,
     PromoteRequest, RollbackRequest,
 };
 use crate::compute::{ensure_enabled, spec};
@@ -36,7 +36,6 @@ use crate::service::environments::environment_access;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest, parse_uuid};
 
-const MAX_IMAGES: usize = 10;
 const IMAGE_MAX: usize = 512;
 const SQL_MAX: usize = 1024 * 1024;
 
@@ -465,12 +464,12 @@ pub async fn create(
     // `preview { branch }` on the production environment: the deployment
     // goes to that branch's preview environment.
     let preview_branch = match req.preview.as_ref() {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(_) if env_ref.kind != EnvironmentKind::Production => {
             errors.push(FieldError::new("preview", "invalid_value"));
             None
         }
-        Some(preview) => match preview.get("branch").and_then(Value::as_str) {
+        Some(preview) => match preview.branch.as_deref() {
             Some(branch) if crate::service::previews::is_branch(branch) => Some(branch.to_owned()),
             Some(_) => {
                 errors.push(FieldError::new("preview.branch", "invalid_format"));
