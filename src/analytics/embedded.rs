@@ -15,6 +15,8 @@
 //!   [`MAX_VALUES`] values per dimension; more count in the totals only) and
 //!   of all together ([`HOURS_ROOM`]), sessions not yet over ([`MAX_OPEN`]),
 //!   and the ring ([`RING_ROOM`]). Rows are written [`ROWS`] at a time.
+//!   An overview reads its rows one after another, of each dimension those of
+//!   [`LISTED`] values, and two are read at once ([`READING`]).
 //!
 //! **Sessions** follow the shard: 30 minutes without an event end one;
 //! a session is written once it has been idle for 31 minutes, by the hour it
@@ -29,11 +31,14 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use oxa_rollup::span::{Compare, Range, Span};
-use oxa_rollup::{HOUR_US, Period, Sessions, Sketch, hours, live, overview_answer, register};
+use oxa_rollup::{Events, HOUR_US, Period, Sessions, Sketch, hours, live, overview_answer, register};
 use serde::Deserialize;
 use serde_json::Value;
+use sqlx::Row;
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::event::Chunk;
@@ -56,6 +61,12 @@ const RING_ROOM: usize = 8 << 20;
 const VALUE: usize = 192;
 /// About how many rows are written at a time.
 const ROWS: usize = 2_000;
+/// Values of a dimension that an overview looks at: those with the most page views and goals in its
+/// period, of the entry pages those with the most sessions. Its lists have ten.
+const LISTED: i64 = 200;
+/// Overviews that are read at once, in the whole console. The others wait, [`READING_WAIT`] at the most.
+static READING: Semaphore = Semaphore::const_new(2);
+const READING_WAIT: Duration = Duration::from_secs(15);
 /// Sessions tracked at once.
 const MAX_OPEN: usize = 20_000;
 /// The shard's session gap (oxa-analytics event.rs).
@@ -85,10 +96,12 @@ type Over = HashMap<OverKey, Sessions>;
 type OverKey = (Uuid, i64, u8, Option<Box<str>>);
 /// A stored hour row: dimension, value, sketch, page views, events, newest.
 type HourRow = (String, Option<String>, Vec<u8>, i64, i64, Option<i64>);
-/// An hour row as a period reads it, with its series bucket.
-type PeriodRow = (String, Option<String>, Option<String>, Vec<u8>, i64, i64, Option<i64>);
-/// A session row as a period reads it, with its series bucket.
-type SessionRow = (String, Option<String>, Option<String>, i64, i64, i64, f64);
+/// An hour's row of all events, as a period reads it: series bucket, sketch, page views, events, newest.
+type TotalRow = (String, Vec<u8>, i64, i64, Option<i64>);
+/// A value of a period: dimension, value, page views, events, newest.
+type ValueRow = (String, Option<String>, i64, i64, Option<i64>);
+/// And its sessions: how many, how many bounced, their page views and seconds.
+type SessionRow = (String, Option<String>, i64, i64, i64, f64);
 
 #[derive(Default)]
 struct Cell {
@@ -519,13 +532,17 @@ impl Embedded {
             ));
         }
         let span = Span::of(&ask.range, now).map_err(|b| AppError::unprocessable(ErrorCode::ValidationFailed, b.0))?;
+        let Ok(Ok(_place)) = tokio::time::timeout(READING_WAIT, READING.acquire()).await else {
+            return Err(AppError::analytics_unavailable(5));
+        };
         let main = bounds(db, &ask.time_zone, span).await?;
         let unit = if main.1 - main.0 <= 2 * 24 * HOUR_US { "hour" } else { "day" };
-        let mut p = read_period(db, env, &ask.time_zone, unit, hours(main)).await?;
+        let read = Read { db, env, tz: &ask.time_zone, unit };
+        let mut p = read.totals(hours(main)).await?;
+        read.values(hours(main), &mut p).await?;
+        // Of the compared period the answer has the totals and the series.
         let mut q = match span.compared(ask.compare) {
-            Some(c) => {
-                Some(read_period(db, env, &ask.time_zone, unit, hours(bounds(db, &ask.time_zone, c).await?)).await?)
-            }
+            Some(c) => Some(read.totals(hours(bounds(db, &ask.time_zone, c).await?)).await?),
             None => None,
         };
         Ok(overview_answer(&mut p, q.as_mut(), self.refreshed()))
@@ -665,55 +682,138 @@ fn time_zone_error(err: sqlx::Error) -> AppError {
     }
 }
 
-/// One period from the rollups: the hours `[first, last]` (hour numbers), and
-/// the sessions that started in them; series buckets of `unit` in `tz`.
-async fn read_period(
-    db: &crate::pool::Db,
+/// What a period of an environment is read from the rollups with: series buckets of `unit` in `tz`.
+struct Read<'a> {
+    db: &'a crate::pool::Db,
     env: Uuid,
-    tz: &str,
-    unit: &str,
-    (first, last): (i64, i64),
-) -> AppResult<Period> {
-    let (start, end) = (first * HOUR_US, (last + 1) * HOUR_US);
-    let mut p = Period::default();
-    let rows: Vec<PeriodRow> = sqlx::query_as(
-        "SELECT dim, value, CASE WHEN dim = '' THEN to_char(date_trunc($4, to_timestamp(hour / 1000000.0) \
-         AT TIME ZONE $5), 'YYYY-MM-DD\"T\"HH24:MI:SS') END, visitors, pageviews, events, newest FROM analytics_rollup_hours \
-         WHERE environment_id = $1 AND hour >= $2 AND hour < $3",
-    )
-    .bind(env)
-    .bind(start)
-    .bind(end)
-    .bind(unit)
-    .bind(tz)
-    .fetch_all(db)
-    .await
-    .map_err(time_zone_error)?;
-    let mut sketch = Sketch::default();
-    for (dim, value, bucket, blob, pageviews, events, newest) in rows {
-        sketch.clear();
-        if sketch.merge_blob(&blob).is_err() {
-            continue;
+    tz: &'a str,
+    unit: &'a str,
+}
+
+impl Read<'_> {
+    /// The totals and the series of the hours `[first, last]` (hour numbers), and of the sessions that
+    /// started in them.
+    async fn totals(&self, (first, last): (i64, i64)) -> AppResult<Period> {
+        let mut p = Period::default();
+        let mut sketch = Sketch::default();
+        // One after another: a sketch has 4 KiB, and a year has 8,760 hours.
+        let mut rows = sqlx::query_as::<_, TotalRow>(
+            "SELECT to_char(date_trunc($4, to_timestamp(hour / 1000000.0) AT TIME ZONE $5), \
+                            'YYYY-MM-DD\"T\"HH24:MI:SS'), \
+                    visitors, pageviews, events, newest \
+             FROM analytics_rollup_hours WHERE environment_id = $1 AND hour >= $2 AND hour < $3 AND dim = ''",
+        )
+        .bind(self.env)
+        .bind(first * HOUR_US)
+        .bind((last + 1) * HOUR_US)
+        .bind(self.unit)
+        .bind(self.tz)
+        .fetch(self.db);
+        while let Some((bucket, blob, pageviews, events, newest)) = rows.try_next().await.map_err(time_zone_error)? {
+            sketch.clear();
+            if sketch.merge_blob(&blob).is_ok() {
+                p.add("", None, Some(bucket), &sketch, [pageviews, events], newest);
+            }
         }
-        p.add(&dim, value.as_deref(), bucket, &sketch, [pageviews, events], newest);
+        drop(rows);
+        let sessions: Vec<(String, i64, i64, i64, f64)> = sqlx::query_as(
+            "SELECT to_char(date_trunc($4, to_timestamp(hour / 1000000.0) AT TIME ZONE $5), \
+                            'YYYY-MM-DD\"T\"HH24:MI:SS'), \
+                    sum(sessions)::bigint, sum(bounced)::bigint, sum(pv)::bigint, sum(dur) \
+             FROM analytics_rollup_sessions WHERE environment_id = $1 AND hour >= $2 AND hour < $3 AND dim = '' \
+             GROUP BY 1",
+        )
+        .bind(self.env)
+        .bind(first * HOUR_US)
+        .bind((last + 1) * HOUR_US)
+        .bind(self.unit)
+        .bind(self.tz)
+        .fetch_all(self.db)
+        .await
+        .map_err(time_zone_error)?;
+        for (bucket, sessions, bounced, pv, dur) in sessions {
+            p.add_sessions("", None, Some(bucket), Sessions { sessions, bounced, pv, dur });
+        }
+        Ok(p)
     }
-    let rows: Vec<SessionRow> = sqlx::query_as(
-        "SELECT dim, value, CASE WHEN dim = '' THEN to_char(date_trunc($4, to_timestamp(hour / 1000000.0) \
-         AT TIME ZONE $5), 'YYYY-MM-DD\"T\"HH24:MI:SS') END, sessions, bounced, pv, dur FROM analytics_rollup_sessions \
-         WHERE environment_id = $1 AND hour >= $2 AND hour < $3",
-    )
-    .bind(env)
-    .bind(start)
-    .bind(end)
-    .bind(unit)
-    .bind(tz)
-    .fetch_all(db)
-    .await
-    .map_err(time_zone_error)?;
-    for (dim, value, bucket, sessions, bounced, pv, dur) in rows {
-        p.add_sessions(&dim, value.as_deref(), bucket, Sessions { sessions, bounced, pv, dur });
+
+    /// The values of the same hours into `p`, [`LISTED`] of each dimension: anybody can make up as many
+    /// as they like.
+    async fn values(&self, (first, last): (i64, i64), p: &mut Period) -> AppResult<()> {
+        let values: Vec<ValueRow> = sqlx::query_as(
+            "SELECT dim, value, pageviews, events, newest FROM ( \
+               SELECT dim, value, sum(pageviews)::bigint AS pageviews, sum(events)::bigint AS events, \
+                      max(newest) AS newest, \
+                      row_number() OVER (PARTITION BY dim ORDER BY sum(pageviews + events) DESC, value) AS place \
+               FROM analytics_rollup_hours \
+               WHERE environment_id = $1 AND hour >= $2 AND hour < $3 AND dim <> '' GROUP BY dim, value) v \
+             WHERE place <= $4",
+        )
+        .bind(self.env)
+        .bind(first * HOUR_US)
+        .bind((last + 1) * HOUR_US)
+        .bind(LISTED)
+        .fetch_all(self.db)
+        .await
+        .map_err(AppError::internal)?;
+        // By dimension and value in one text (`path:/pricing`): a value is never empty, a dimension has no colon.
+        let mut listed: HashMap<String, (String, Option<String>, Events)> = values
+            .into_iter()
+            .map(|(dim, value, pageviews, events, newest)| {
+                let key = format!("{dim}:{}", value.as_deref().unwrap_or(""));
+                (key, (dim, value, Events { sketch: Sketch::default(), pageviews, events, newest }))
+            })
+            .collect();
+        let keys: Vec<String> = listed.keys().cloned().collect();
+        // Not kept as prepared: with the list at hand the plan looks up in it, a plan for any list goes through it.
+        let mut rows = sqlx::query(
+            "SELECT dim || ':' || coalesce(value, ''), visitors FROM analytics_rollup_hours \
+             WHERE environment_id = $1 AND hour >= $2 AND hour < $3 AND dim || ':' || coalesce(value, '') = ANY($4)",
+        )
+        .bind(self.env)
+        .bind(first * HOUR_US)
+        .bind((last + 1) * HOUR_US)
+        .bind(&keys)
+        .persistent(false)
+        .fetch(self.db);
+        while let Some(row) = rows.try_next().await.map_err(AppError::internal)? {
+            let (key, blob): (&str, &[u8]) =
+                (row.try_get(0).map_err(AppError::internal)?, row.try_get(1).map_err(AppError::internal)?);
+            if let Some((_, _, events)) = listed.get_mut(key) {
+                // One of another format says nothing.
+                let _ = events.sketch.merge_blob(blob);
+            }
+        }
+        drop(rows);
+        for (dim, value, events) in listed.into_values() {
+            p.put(dim, value, events);
+        }
+        // The same sources first, so that a list has both numbers of each.
+        let sessions: Vec<SessionRow> = sqlx::query_as(
+            "SELECT dim, value, sessions, bounced, pv, dur FROM ( \
+               SELECT dim, value, sum(sessions)::bigint AS sessions, sum(bounced)::bigint AS bounced, \
+                      sum(pv)::bigint AS pv, sum(dur) AS dur, \
+                      row_number() OVER (PARTITION BY dim \
+                                         ORDER BY (dim || ':' || coalesce(value, '') = ANY($4)) DESC, \
+                                                  sum(sessions) DESC, value) AS place \
+               FROM analytics_rollup_sessions \
+               WHERE environment_id = $1 AND hour >= $2 AND hour < $3 AND dim <> '' GROUP BY dim, value) v \
+             WHERE place <= $5",
+        )
+        .bind(self.env)
+        .bind(first * HOUR_US)
+        .bind((last + 1) * HOUR_US)
+        .bind(&keys)
+        .bind(LISTED)
+        .persistent(false)
+        .fetch_all(self.db)
+        .await
+        .map_err(AppError::internal)?;
+        for (dim, value, sessions, bounced, pv, dur) in sessions {
+            p.add_sessions(&dim, value.as_deref(), None, Sessions { sessions, bounced, pv, dur });
+        }
+        Ok(())
     }
-    Ok(p)
 }
 
 #[cfg(test)]
