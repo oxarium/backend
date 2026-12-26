@@ -1,0 +1,73 @@
+# The console with the agent that servers have, on a real kernel: commands and terminals
+# (tests/real_agent.rs). A branch of its own, never merged.
+name: real agent
+on:
+  push:
+    branches: ["bench/real-agent"]
+permissions:
+  contents: read
+concurrency:
+  group: real-agent
+  cancel-in-progress: true
+env:
+  RUST_VERSION: "1.100.1"
+  TARGET: x86_64-unknown-linux-musl
+  CARGO_TERM_COLOR: never
+jobs:
+  real:
+    name: Commands with a real agent (${{ matrix.sandbox }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        sandbox: [gvisor, runc]
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: backend
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: oxarium/node
+          ref: 317f902633d90b40e4c4c153bbbd2ac5d67c7d2b
+          path: node
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET" && rustup default "$RUST_VERSION"
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools nftables
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            backend
+            node
+      - name: The agent as it is released
+        run: cargo build --release --locked --target "$TARGET" --bin oxarium-node
+        working-directory: node
+      - name: The test's program
+        run: cargo test --locked --test real_agent --no-run
+        working-directory: backend
+      - name: containerd and gVisor
+        run: sudo node/dev/ci-gvisor-runtime.sh "$RUNNER_TEMP/gvisor-runtime"
+      - name: Commands and terminals
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+          OXA_REAL_AGENT: ${{ github.workspace }}/node/target/x86_64-unknown-linux-musl/release/oxarium-node
+          OXA_REAL_SANDBOX: ${{ matrix.sandbox }}
+          OXA_TEST_CONTAINERD_SOCKET: ${{ runner.temp }}/gvisor-runtime/containerd.sock
+          OXA_TEST_SHIM_DIR: ${{ runner.temp }}/gvisor-runtime/bin
+          OXA_TEST_CNI_DIR: ${{ runner.temp }}/gvisor-runtime/cni
+        run: cargo test --locked --test real_agent -- --ignored --nocapture
+        working-directory: backend
+      - name: containerd's log
+        if: ${{ failure() }}
+        run: sudo tail -n 100 "$RUNNER_TEMP/gvisor-runtime/containerd.log"
