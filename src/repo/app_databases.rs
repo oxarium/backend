@@ -119,6 +119,16 @@ pub async fn of_environment(db: impl PgExecutor<'_>, environment_id: Uuid) -> Re
     .await
 }
 
+/// The services of an environment that have a database here now, by name.
+pub async fn services(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT service FROM app_databases WHERE environment_id = $1 AND locked_at IS NULL ORDER BY service",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
 pub struct NewAppDatabase<'a> {
     pub id: Uuid,
     pub workspace_id: Uuid,

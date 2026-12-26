@@ -507,6 +507,8 @@ pub struct BackupRow {
     pub whole: Option<bool>,
     pub stood_still_ms: Option<i64>,
     pub disks: Option<Json<Vec<SavedDisk>>>,
+    /// Those of the shared Postgres that are in it. No agent saves one yet.
+    pub databases: Option<Value>,
     pub files: Option<i64>,
     pub bytes: Option<i64>,
     pub new_bytes: Option<i64>,
@@ -523,7 +525,8 @@ pub struct BackupRow {
 macro_rules! backup_select {
     () => {
         "SELECT b.id, b.why, b.state, b.deployment_id, b.created_at, b.started_at, b.finished_at, b.moment, b.whole, \
-                b.stood_still_ms, b.disks, b.files, b.bytes, b.new_bytes, o.progress, s.delete_after, b.error \
+                b.stood_still_ms, b.disks, CASE WHEN b.disks IS NOT NULL THEN '[]'::jsonb END AS databases, \
+                b.files, b.bytes, b.new_bytes, o.progress, s.delete_after, b.error \
          FROM app_backups b JOIN app_backup_sets s ON s.id = b.set_id \
          LEFT JOIN operations o ON o.id = b.operation_id AND b.state = 'running' "
     };
