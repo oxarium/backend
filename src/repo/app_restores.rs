@@ -220,6 +220,8 @@ pub struct Shown {
     pub deployment_id: Uuid,
     /// The names of the disks.
     pub disks: Json<Vec<String>>,
+    /// The services whose database comes back with them.
+    pub databases: Json<Vec<String>>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -243,7 +245,7 @@ pub async fn shown(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Opti
         gone!(),
         " THEN 'failed' ELSE r.state END AS state, \
                 (SELECT coalesce(jsonb_agg(x.disk->'name' ORDER BY x.disk->>'name'), '[]') \
-                 FROM jsonb_array_elements(r.disks) AS x(disk)) AS disks \
+                 FROM jsonb_array_elements(r.disks) AS x(disk)) AS disks, '[]'::jsonb AS databases \
          FROM app_restores r LEFT JOIN deployments d ON d.id = r.deployment_id \
          LEFT JOIN operations o ON o.id = r.operation_id AND r.state = 'running' \
          WHERE r.environment_id = $1 ORDER BY r.id DESC LIMIT 1"

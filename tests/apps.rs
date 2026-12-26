@@ -135,6 +135,12 @@ struct Server {
     images: Mutex<HashMap<&'static str, Value>>,
 }
 
+/// What a server needs to have databases.
+const DATABASES: [(&str, &str); 2] = [
+    ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.7-2"),
+    ("ROUTER_IMAGE", "registry.example/oxarium-router:0.6.0"),
+];
+
 impl Server {
     /// One that has no databases to give.
     async fn start() -> Self {
@@ -142,8 +148,7 @@ impl Server {
     }
 
     async fn with_databases() -> Self {
-        let postgres = ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.7-2");
-        Self::with(&[postgres, ("ROUTER_IMAGE", "registry.example/oxarium-router:0.6.0")]).await
+        Self::with(&DATABASES).await
     }
 
     async fn with(more: &[(&str, &str)]) -> Self {
@@ -1349,7 +1354,7 @@ async fn two_apps_have_one_postgres() {
 
 // ------------------------------------------------------------------ disks that come back from a backup
 
-/// A server that backs its apps up into a bucket, with `NOTES` on it.
+/// A server that backs its apps up into a bucket, with one on it.
 struct BackedUp {
     server: Server,
     _bucket: FakeS3,
@@ -1373,6 +1378,11 @@ fn disks_in(orders: &[Value]) -> Vec<String> {
 
 impl BackedUp {
     async fn start() -> Self {
+        Self::of(NOTES, &[]).await
+    }
+
+    /// `file` on a server with `more`.
+    async fn of(file: &str, more: &[(&str, &str)]) -> Self {
         let bucket = FakeS3::start().await;
         let to = [
             ("BACKUP_S3_ENDPOINT", &*bucket.endpoint),
@@ -1380,9 +1390,9 @@ impl BackedUp {
             ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key"),
             ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789"),
         ];
-        let mut server = Server::with(&to).await;
+        let mut server = Server::with(&[&to[..], more].concat()).await;
         server.node.version = "0.7.0-sim".to_owned();
-        let (project, _, deployment) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+        let (project, _, deployment) = server.install(json!({ "compose": server.file(file), "name": "Notes" })).await;
         assert_eq!(server.finish(deployment).await["status"], "ready");
         server.rest().await;
         Self { server, _bucket: bucket, project }
@@ -1481,6 +1491,7 @@ async fn disks_come_back_from_a_backup() {
     let r = notes.asks(&owner.auth, json!({ "backup_id": backup })).await;
     r.assert(StatusCode::CREATED, "");
     assert_eq!((&r.body["kept_disks"], &r.body["empty_disks"]), (&json!([]), &json!([])));
+    assert_eq!(r.body["kept_databases"], json!([]), "its database is on its own disk");
     let deployment = r.id_at("/deployment_id");
     let order = notes.order("disks.restore").await;
     assert_eq!((&order["params"]["backup_id"], &order["params"]["newest"]), (&json!(backup), &Value::Null));
@@ -1616,6 +1627,38 @@ async fn a_restore_that_goes_wrong_changes_nothing() {
     let deleted = disks_in(&notes.orders("volume.delete").await);
     assert_eq!(deleted.len(), 8);
     assert!(gone.iter().all(|id| deleted.contains(id)), "{gone:?} {deleted:?}");
+}
+
+#[tokio::test]
+async fn a_restore_says_that_the_database_stays() {
+    let notes = BackedUp::of(&on_postgres(), &DATABASES).await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let backup = notes.back_up(50_000_000).await;
+    let page = notes.page().await;
+    assert_eq!(page["databases"], json!([{ "service": "db", "backed_up": false, "reason": null }]));
+    assert_eq!((&page["data"][0]["databases"], &page["restore"]), (&json!([]), &Value::Null));
+
+    // Whoever has to say yes reads it before.
+    let ask = json!({ "backup_id": backup });
+    let scopes = ["projects:read", "deployments:write"];
+    let (_, token) = server.app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+    let r = notes.asks(&token, ask.clone()).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let words = r.body["resource"]["detail"].as_str().unwrap();
+    assert!(words.ends_with("with the version that ran then. Its database stays as it is now"), "{words}");
+
+    let r = notes.asks(&owner.auth, ask).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["kept_databases"], &r.body["kept_disks"]), (&json!(["db"]), &json!([])));
+    let deployment = r.id_at("/deployment_id");
+    notes.fills(&notes.order("disks.restore").await).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+    server.rest().await;
+    let back = notes.page().await["restore"].clone();
+    assert_eq!((&back["disks"], &back["databases"]), (&json!(["files"]), &json!([])));
+    let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["kept_databases"], json!(["db"]));
 }
 
 #[tokio::test]

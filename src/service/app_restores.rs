@@ -93,6 +93,8 @@ pub struct Begun {
     kept_disks: Vec<String>,
     /// Those that this version has, and neither the backup nor the app does: they begin empty.
     empty_disks: Vec<String>,
+    /// The services whose database in the shared Postgres stays as it is, because the backup does not have it.
+    kept_databases: Vec<String>,
 }
 
 fn conflict(detail: impl Into<String>) -> AppError {
@@ -191,6 +193,7 @@ struct Plan {
     comes: Vec<Comes>,
     kept: Vec<String>,
     empty: Vec<String>,
+    kept_databases: Vec<String>,
     /// The keys of those that the app has in no backup.
     not_backed_up: Vec<String>,
     /// Those that the app has stay beside them for a day. They are not there when they went with a lost server.
@@ -206,7 +209,8 @@ impl Plan {
             Version::Then => "the version that ran then",
             Version::Now => "the version that runs now",
         };
-        format!("Bring the disks of {} back from its backup{from}, with {version}", app.project_name)
+        let database = if self.kept_databases.is_empty() { "" } else { ". Its database stays as it is now" };
+        format!("Bring the disks of {} back from its backup{from}, with {version}{database}", app.project_name)
     }
 }
 
@@ -235,12 +239,9 @@ async fn plan(conn: &mut PgConnection, state: &AppState, app: &AppRow, ask: &Ask
         Version::Now if app.deployment_id.is_none() => return Err(no_version("No version of this app runs now.")),
         Version::Now => None,
     };
-    let runs = version.as_ref().map(|d| d.id).or(app.deployment_id);
-    let named = match runs {
-        Some(id) => mounts(conn, state, app, id).await?,
-        None => None,
-    };
-    let plan = disks_of(from, node, version, &disks, named.as_deref())?;
+    let needs = needs(conn, state, app, version.as_ref()).await?;
+    let mut plan = disks_of(from, node, version, &disks, needs.as_ref().map(|needs| &*needs.disks))?;
+    plan.kept_databases = databases_that_stay(conn, app, needs.as_ref()).await?;
     has_room(conn, &plan).await?;
     Ok(plan)
 }
@@ -295,13 +296,22 @@ async fn version(conn: &mut PgConnection, app: &AppRow, wanted: Option<Uuid>) ->
     Ok(Some(wanted))
 }
 
-/// The disks that a version has, `(key, name)`. None: with the variables of now nobody can say it.
-async fn mounts(
+/// What a version has.
+struct Needs {
+    /// `(key, name)`
+    disks: Vec<(String, String)>,
+    /// The services with a database in the shared Postgres.
+    databases: Vec<String>,
+}
+
+/// `version`: another one than the one that runs. None: with the variables of now nobody can say it.
+async fn needs(
     conn: &mut PgConnection,
     state: &AppState,
     app: &AppRow,
-    deployment_id: Uuid,
-) -> AppResult<Option<Vec<(String, String)>>> {
+    version: Option<&DeploymentRow>,
+) -> AppResult<Option<Needs>> {
+    let Some(deployment_id) = version.map(|d| d.id).or(app.deployment_id) else { return Ok(None) };
     let Some(row) = repo::apps::source_of(&mut *conn, deployment_id).await? else { return Ok(None) };
     let services = repo::compute::services_of_project(&mut *conn, app.project_id).await?;
     let sealed = repo::compute::sealed_variables(&mut *conn, app.environment_id).await?;
@@ -309,8 +319,18 @@ async fn mounts(
     let (draft, _) = Source::open(&state.keyring, &row)?.draft(row.slug.is_some());
     let databases = app_databases::available(state);
     let draft = Draft { kept, databases, names: source::names_of(&services), ..draft };
-    let volumes = |plan: oxa_compose::Plan| plan.volumes.into_iter().map(|volume| (volume.key, volume.name)).collect();
-    Ok(draft.plan().ok().map(volumes))
+    let of = |plan: oxa_compose::Plan| Needs {
+        disks: plan.volumes.into_iter().map(|volume| (volume.key, volume.name)).collect(),
+        databases: plan.databases.into_iter().filter(|db| db.reason.is_none()).map(|db| db.service).collect(),
+    };
+    Ok(draft.plan().ok().map(of))
+}
+
+/// The services whose database stays as it is, whatever the disks become: no backup has one yet.
+async fn databases_that_stay(conn: &mut PgConnection, app: &AppRow, needs: Option<&Needs>) -> AppResult<Vec<String>> {
+    let mut stay = repo::app_databases::services(&mut *conn, app.environment_id).await?;
+    stay.retain(|service| needs.is_none_or(|needs| needs.databases.contains(service)));
+    Ok(stay)
 }
 
 /// Which disks come, which stay and which begin empty. `disks`: what the app has, or had on a lost server. `named`:
@@ -344,7 +364,7 @@ fn disks_of(
     };
     let (kept, beside) = (kept.collect(), !there.is_empty());
     let not_backed_up = disks.iter().filter(|disk| !disk.backed_up).map(|disk| disk.key.clone()).collect();
-    Ok(Plan { from, node, version, comes, kept, empty, not_backed_up, beside })
+    Ok(Plan { from, node, version, comes, kept, empty, kept_databases: Vec::new(), not_backed_up, beside })
 }
 
 /// The old disks stay for a day, so there has to be room for both. The agent looks once more, and stops before
@@ -380,7 +400,8 @@ async fn begin(
     ask: &Ask,
     extra: Value,
 ) -> AppResult<(Begun, Effects)> {
-    let Plan { from, node, version, comes, kept, empty, not_backed_up, .. } = plan(conn, state, app, ask).await?;
+    let Plan { from, node, version, comes, kept, empty, kept_databases, not_backed_up, .. } =
+        plan(conn, state, app, ask).await?;
     let deployment_id = deploy(conn, state, audit, env, version.as_ref()).await?;
     let restore = RestoreRow {
         id: Uuid::now_v7(),
@@ -396,10 +417,13 @@ async fn begin(
         error: None,
         finished_at: None,
     };
-    let meta = json!({ "backup_id": ask.backup_id, "version": ask.version, "kept_disks": kept, "empty_disks": empty });
+    let meta = json!({
+        "backup_id": ask.backup_id, "version": ask.version, "kept_disks": kept, "empty_disks": empty,
+        "kept_databases": kept_databases,
+    });
     let effects = fill(conn, state, app, &restore, &not_backed_up).await?;
     say(conn, audit, app, &restore, meta, extra).await?;
-    Ok((Begun { deployment_id, kept_disks: kept, empty_disks: empty }, effects))
+    Ok((Begun { deployment_id, kept_disks: kept, empty_disks: empty, kept_databases }, effects))
 }
 
 /// The disks of a restore are the next thing that its server does.
@@ -441,6 +465,8 @@ async fn take_back(
         Some(before) => version(conn, app, Some(before)).await?,
         None => None,
     };
+    let needs = needs(conn, state, app, version.as_ref()).await?;
+    let kept_databases = databases_that_stay(conn, app, needs.as_ref()).await?;
     let deployment_id = deploy(conn, state, audit, env, version.as_ref()).await?;
     let back = |disk: &Comes| Comes { key: disk.key.clone(), name: disk.name.clone(), new: disk.old, old: None };
     let restore = RestoreRow {
@@ -465,7 +491,7 @@ async fn take_back(
     repo::app_restores::insert(&mut *conn, &restore).await?;
     say(conn, audit, app, &restore, json!({ "undo": true }), extra).await?;
     let effects = Effects { attention: vec![env.id], ..Effects::default() };
-    Ok((Begun { deployment_id, kept_disks: Vec::new(), empty_disks: Vec::new() }, effects))
+    Ok((Begun { deployment_id, kept_disks: Vec::new(), empty_disks: Vec::new(), kept_databases }, effects))
 }
 
 /// The deployment that waits for the disks. `version`: another one than the one that runs.

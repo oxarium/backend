@@ -46,6 +46,7 @@ pub struct AppBackups {
     check: Check,
     stop_app: bool,
     disks: Vec<BackedUp>,
+    databases: Vec<Database>,
     /// The newest time that disks came back from one, or were to.
     restore: Option<Shown>,
     /// Until then the last one that came to a good end can be taken back.
@@ -76,6 +77,24 @@ struct BackedUp {
 impl From<DiskRow> for BackedUp {
     fn from(DiskRow { id, key, name, backed_up, .. }: DiskRow) -> Self {
         Self { id, key, name, backed_up }
+    }
+}
+
+/// One of the app's databases in the shared Postgres.
+#[derive(Serialize)]
+struct Database {
+    /// Its name in the compose file.
+    service: String,
+    /// Whether the next backup has it. That Postgres has backups of its own.
+    backed_up: bool,
+    /// Why not: `agent_too_old`, `elsewhere`.
+    reason: Option<&'static str>,
+}
+
+impl Database {
+    /// No agent saves one yet.
+    fn of(service: String) -> Self {
+        Self { service, backed_up: false, reason: None }
     }
 }
 
@@ -149,6 +168,7 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
     };
     let set = set.as_ref();
     let check = repo::app_backups::last_check(&mut *conn, app.environment_id).await?;
+    let databases = repo::app_databases::services(&mut *conn, app.environment_id).await?;
     Ok(AppBackups {
         data,
         reason,
@@ -164,6 +184,7 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
         },
         stop_app: app.stop_for_backup,
         disks: disks.into_iter().map(BackedUp::from).collect(),
+        databases: databases.into_iter().map(Database::of).collect(),
         restore: repo::app_restores::shown(&mut *conn, app.environment_id).await?,
         undo_until: repo::app_restores::last(&mut *conn, app.environment_id).await?.and_then(|last| last.undo_until()),
     })
