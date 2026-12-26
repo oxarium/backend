@@ -17,6 +17,8 @@ mod guess;
 mod interpolate;
 mod json;
 mod names;
+#[cfg(test)]
+mod offered;
 mod order;
 mod plan;
 mod postgres;

@@ -57,6 +57,18 @@ jobs:
             echo "COMPOSE_BIN=$RUNNER_TEMP/docker-compose"
             echo "COMPOSE_FILES=$RUNNER_TEMP/templates/blueprints:$RUNNER_TEMP/coolify/templates/compose"
           } >> "$GITHUB_ENV"
+      # The newest catalogue of our own: whatever is in it can be installed.
+      - name: The catalogue of apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/apps"
+          cd "$RUNNER_TEMP/apps"
+          gh release download --repo oxarium/apps --pattern catalog.tar.gz --pattern SHA256SUMS
+          sha256sum --check --strict --ignore-missing SHA256SUMS
+          tar -xzf catalog.tar.gz catalog.json
+          echo "COMPOSE_CATALOG=$RUNNER_TEMP/apps/catalog.json" >> "$GITHUB_ENV"
       - name: Formatting
         run: cargo fmt -p oxa-compose --check
       - name: Clippy
