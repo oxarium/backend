@@ -21,9 +21,9 @@ pub async fn list(
 }
 
 pub async fn back_up(State(state): State<AppState>, Auth(caller): Auth, Path(id): Path<String>) -> AppResult<Response> {
-    // `202` with the backup, or with the approval that it waits for.
+    // `201` with the backup, or `202` with the approval that it waits for.
     Ok(match app_backups::back_up(&state, &caller, path_id(&id)?).await? {
-        Outcome::Applied(made) => (StatusCode::ACCEPTED, Json(made)).into_response(),
+        Outcome::Applied(made) => (StatusCode::CREATED, Json(made)).into_response(),
         Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
     })
 }

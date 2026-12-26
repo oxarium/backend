@@ -373,6 +373,25 @@ pub struct SavedDisk {
     pub left_out: Option<i64>,
 }
 
+/// Why something has failed, as the API shows it: a word that a console has a sentence of its own for, and
+/// what its server has said. Kept as `<word>: <text>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Trouble {
+    pub problem: Option<String>,
+    pub problem_detail: Option<String>,
+}
+
+impl From<Option<String>> for Trouble {
+    fn from(error: Option<String>) -> Self {
+        let Some(error) = error else { return Self::default() };
+        let (word, text) = error.split_once(": ").map_or((&*error, None), |(word, text)| (word, Some(text)));
+        if !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_') {
+            return Self { problem: Some(word.to_owned()), problem_detail: text.map(ToOwned::to_owned) };
+        }
+        Self { problem: Some("unknown".to_owned()), problem_detail: Some(error) }
+    }
+}
+
 /// A backup as the API shows it.
 #[derive(Clone, Debug, FromRow, Serialize)]
 pub struct BackupRow {
@@ -400,8 +419,9 @@ pub struct BackupRow {
     /// Nobody writes to its set any more, and it goes then.
     #[serde(with = "time::serde::rfc3339::option")]
     pub delete_after: Option<OffsetDateTime>,
-    /// `<code>: <text>`
-    pub error: Option<String>,
+    #[serde(flatten)]
+    #[sqlx(rename = "error", try_from = "Option<String>")]
+    pub trouble: Trouble,
 }
 
 macro_rules! backup_select {
@@ -483,7 +503,7 @@ pub async fn begin(
 pub async fn give_up_waiting(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE app_backups SET state = 'failed', finished_at = now(), \
-                error = 'server_away: the server did not answer for a day' \
+                error = 'server_away: the server has not come to it within a day' \
          WHERE state = 'waiting' AND created_at < now() - interval '1 day'",
     )
     .execute(db)
@@ -751,4 +771,25 @@ pub async fn nodes(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     ))
     .fetch_all(db)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_is_a_word_and_a_text() {
+        for (error, problem, detail) in [
+            ("no_room: the disks need 3 MB: too much", "no_room", Some("the disks need 3 MB: too much")),
+            ("interrupted", "interrupted", None),
+            ("deadline exceeded", "unknown", Some("deadline exceeded")),
+            ("Error: no", "unknown", Some("Error: no")),
+            ("", "unknown", Some("")),
+        ] {
+            let trouble = Trouble::from(Some(error.to_owned()));
+            let said = (trouble.problem.as_deref(), trouble.problem_detail.as_deref());
+            assert_eq!(said, (Some(problem), detail), "{error}");
+        }
+        assert_eq!(Trouble::from(None), Trouble::default());
+    }
 }

@@ -244,7 +244,7 @@ async fn each_night_an_app_is_backed_up() {
     assert!(world.orders().await.is_empty());
     let page = world.page(&notes).await;
     let row = &page["data"][0];
-    assert_eq!((&row["state"], &row["progress"], &row["error"]), (&json!("done"), &Value::Null, &Value::Null));
+    assert_eq!((&row["state"], &row["progress"], &row["problem"]), (&json!("done"), &Value::Null, &Value::Null));
     assert_eq!((&row["whole"], &row["stood_still_ms"], &row["files"]), (&json!(true), &json!(612), &json!(21)));
     assert_eq!((&row["bytes"], &row["new_bytes"], &page["bytes_stored"]), (&json!(2000), &json!(1200), &json!(5000)));
     let disks = json!([
@@ -298,11 +298,12 @@ async fn a_night_that_fails_is_tried_again_and_said_once() {
     for n in 1..=5 {
         world.tick().await;
         let order = world.order().await;
-        world.fails(&order, "store: the bucket does not answer").await;
+        world.fails(&order, "storage_unreachable: the bucket does not answer").await;
         let page = world.page(&notes).await;
         assert_eq!(page["data"].as_array().unwrap().len(), n);
         assert_eq!(page["data"][0]["state"], "failed");
-        assert_eq!(page["data"][0]["error"], "store: the bucket does not answer");
+        assert_eq!(page["data"][0]["problem"], "storage_unreachable");
+        assert_eq!(page["data"][0]["problem_detail"], "the bucket does not answer");
         assert_eq!(said().await, 1);
         world.tick().await;
         assert!(world.orders().await.is_empty(), "not at once");
@@ -358,7 +359,7 @@ async fn somebody_asks_for_one() {
     }
 
     let r = app.post_empty(&notes.path(), &owner.auth).await;
-    r.assert(StatusCode::ACCEPTED, "");
+    r.assert(StatusCode::CREATED, "");
     assert_eq!((&r.body["state"], &r.body["why"]), (&json!("running"), &json!("asked")));
     let order = world.order().await;
     assert_eq!((&order["params"]["backup_id"], &order["params"]["why"]), (&r.body["id"], &json!("asked")));
@@ -366,7 +367,7 @@ async fn somebody_asks_for_one() {
 
     // That of another app waits, once.
     let r = app.post_empty(&shop.path(), &owner.auth).await;
-    r.assert(StatusCode::ACCEPTED, "");
+    r.assert(StatusCode::CREATED, "");
     assert_eq!(r.body["state"], "waiting");
     let again = app.post_empty(&shop.path(), &owner.auth).await;
     assert_eq!((&again.body["id"], &again.body["state"]), (&r.body["id"], &json!("waiting")));
@@ -572,7 +573,8 @@ async fn another_server_or_another_bucket_begins_another_set() {
     let third = World::only(world.orders_of(&other).await);
     assert!(!sets.contains(&third["params"]["set_id"]));
     let page = world.page(&notes).await;
-    assert_eq!(page["data"][1]["error"], "moved: the backups of this app go to another place now");
+    assert_eq!(page["data"][1]["problem"], "moved");
+    assert_eq!(page["data"][1]["problem_detail"], "the backups of this app go to another place now");
 }
 
 #[tokio::test]
@@ -648,7 +650,7 @@ async fn a_server_that_is_away_for_a_day_gets_no_order_for_later() {
     world.tick().await;
     let row = world.page(&notes).await["data"][0].clone();
     assert_eq!(
-        (&row["state"], &row["error"]),
-        (&json!("failed"), &json!("server_away: the server did not answer for a day"))
+        (&row["state"], &row["problem"], &row["problem_detail"]),
+        (&json!("failed"), &json!("server_away"), &json!("the server has not come to it within a day"))
     );
 }
