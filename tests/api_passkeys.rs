@@ -12,7 +12,7 @@ mod devices;
 #[path = "common/two_projects.rs"]
 mod two_projects;
 
-use app::{NAME, OF_PR_7, PAGE, REDIRECTS, SHOP, Session, WAITING, WWW, id_of, refused};
+use app::{ADD, ASK, ASK_ANYBODY, NAME, OF_PR_7, PAGE, REDIRECTS, SHOP, SIGN_IN, Session, WAITING, WWW, refused, said};
 use common::authenticator::{BACKUP_ELIGIBLE, PRESENT, Passkey, Says, VERIFIED, decode, encode};
 use common::sign_in_host::{node, serve};
 use common::stack::{APPS_DOMAIN, HOST, api_host};
@@ -28,16 +28,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
 use time::{Duration, OffsetDateTime};
-use two_projects::{Answer, EMAIL, PASSWORD, Site, claims_of, site};
+use two_projects::{EMAIL, PASSWORD, Site, claims_of, site};
 use uuid::Uuid;
-
-/// The two halves of `registerPasskey`.
-const ASK: &str = "/passkeys/registration/options";
-const ADD: &str = "/passkeys/registration/verify";
-
-/// The two halves of `signInWithPasskey`.
-const ASK_ANYBODY: &str = "/passkeys/authentication/options";
-const SIGN_IN: &str = "/passkeys/authentication/verify";
 
 /// What the app hears of an answer that a page of another origin has asked for.
 const ORIGIN: &str = "Credential verification failed: the page that asked is on none of the hostnames that may";
@@ -106,35 +98,6 @@ impl Site {
         self.stack.scalar("SELECT count(*) FROM auth_private.sessions").await
     }
 
-    /// A page of Shop's app, where nobody has signed in, calls its API.
-    async fn page(&self, path: &str, body: Option<Value>) -> Answer {
-        let (path, key) = (format!("/auth/v1{path}"), [("apikey", self.a.as_str())]);
-        self.call(&api_host(&self.a), Method::POST, &path, &key, body).await
-    }
-
-    /// What the app gets for the browser of somebody who signs in.
-    async fn asked(&self) -> Value {
-        let r = self.page(ASK_ANYBODY, None).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        r.body
-    }
-
-    /// Hands in what a device has signed for it.
-    async fn answer(&self, asked: &Value, signed: &Value) -> Answer {
-        self.page(SIGN_IN, Some(said(asked, signed))).await
-    }
-
-    /// Both.
-    async fn use_passkey(&self, device: &mut Passkey, says: &Says) -> Answer {
-        let asked = self.asked().await;
-        self.answer(&asked, &device.sign(&asked["options"], says)).await
-    }
-
-    /// The session that it opens.
-    async fn entered(&self, device: &mut Passkey, says: &Says) -> Session<'_> {
-        Session::of(self, "", &self.use_passkey(device, says).await)
-    }
-
     /// Origins whose pages may not ask for the passkeys of Shop's accounts.
     fn elsewhere(&self) -> Vec<String> {
         let origins = [
@@ -168,38 +131,12 @@ impl Site {
 }
 
 impl Session<'_> {
-    /// What the app gets for the browser of somebody who adds a passkey.
-    async fn asked(&self) -> Value {
-        let r = self.post(ASK, json!({})).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        r.body
-    }
-
-    /// Hands in what a device has said to it.
-    async fn add(&self, asked: &Value, credential: &Value) -> Answer {
-        self.post(ADD, said(asked, credential)).await
-    }
-
-    /// Both: a new device, and the passkey that the account has of it.
-    async fn new_passkey(&self) -> (Passkey, Uuid) {
-        let asked = self.asked().await;
-        let (device, made) = Passkey::create(&asked["options"], &Says::at(PAGE));
-        let r = self.add(&asked, &made).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        (device, id_of(&r))
-    }
-
     /// The account's passkeys, as its app lists them.
     async fn listed(&self) -> Vec<Value> {
         let r = self.call(Method::GET, "/passkeys", None).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         r.body.as_array().unwrap().clone()
     }
-}
-
-/// What a page sends back of what it was `asked`.
-fn said(asked: &Value, credential: &Value) -> Value {
-    json!({ "challenge_id": asked["challenge_id"], "credential": credential })
 }
 
 /// What an answer says of itself that does not fit, and what the app hears of it. It is for `other` than was asked.

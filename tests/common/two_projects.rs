@@ -35,6 +35,8 @@ pub struct Site {
     pub preview_secret: String,
     /// B's production secret key.
     pub b_secret: String,
+    /// The language that its users' browsers and apps ask for. None at first.
+    pub lang: Mutex<Option<&'static str>>,
 }
 
 pub struct Answer {
@@ -97,7 +99,8 @@ pub async fn site_with(more: impl FnOnce(&mut std::collections::HashMap<String, 
         .await
         .unwrap();
     let (b, a) = (keys.pop().unwrap(), keys.pop().unwrap());
-    Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret, b_secret: b.2 }
+    let lang = Mutex::new(None);
+    Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret, b_secret: b.2, lang }
 }
 
 /// [`site`] whose workspace signs people in with GitHub too, which is a stand-in.
@@ -144,6 +147,9 @@ impl Site {
         let version = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("x-supabase-api-version"));
         if version.is_none() {
             req = req.header("x-supabase-api-version", "2024-01-01");
+        }
+        if let Some(lang) = *self.lang.lock().unwrap() {
+            req = req.header("accept-language", lang);
         }
         for (name, value) in headers.iter().filter(|(_, value)| *value != "none") {
             req = req.header(*name, *value);
