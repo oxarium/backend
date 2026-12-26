@@ -1120,6 +1120,7 @@ async fn record_database_reports(
         })
         .collect();
     repo::databases::record_volume_reports(conn, node_id, &volumes).await?;
+    repo::apps::record_volume_reports(conn, node_id, &volumes).await?;
     Ok((changes.iter().any(|c| c.max_connections_before != c.max_connections_after), on_its_own))
 }
 

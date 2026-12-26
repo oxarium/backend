@@ -40,6 +40,7 @@ pub mod analytics;
 pub mod analytics_annotations;
 pub mod analytics_shards;
 pub mod approvals;
+pub mod apps;
 pub mod audit;
 pub mod autoscale;
 pub mod billing;

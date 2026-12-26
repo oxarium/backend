@@ -505,6 +505,7 @@ pub async fn evict_node(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::E
     sqlx::query("DELETE FROM instances WHERE node_id = $1").bind(id).execute(&mut *conn).await?;
     // Volumes left on the node go with it.
     sqlx::query("DELETE FROM volumes WHERE node_id = $1").bind(id).execute(&mut *conn).await?;
+    crate::repo::apps::forget_node(&mut *conn, id).await?;
     sqlx::query(
         "UPDATE operations SET state = 'failed', message = 'node removed', updated_at = now(), completed_at = now() \
          WHERE node_id = $1 AND state IN ('pending', 'running')",

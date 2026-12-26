@@ -242,6 +242,14 @@ pub enum Aad<'a> {
     DeploymentEnv {
         deployment_id: Uuid,
     },
+    /// What an app was made from: its compose file, its settings and its images (JSON).
+    AppSource {
+        source_id: Uuid,
+    },
+    /// The containers of an app with every value filled in (JSON object).
+    DeploymentContainers {
+        deployment_id: Uuid,
+    },
     /// The private key of a certificate the HTTP routers serve (PEM).
     CertificateKey {
         certificate_id: Uuid,
@@ -375,6 +383,14 @@ impl Aad<'_> {
             Self::ScramMock => out.extend_from_slice(b"scram-mock/v1"),
             Self::DeploymentEnv { deployment_id } => {
                 out.extend_from_slice(b"deployment-env/v1/");
+                out.extend_from_slice(deployment_id.as_bytes());
+            }
+            Self::AppSource { source_id } => {
+                out.extend_from_slice(b"app-source/v1/");
+                out.extend_from_slice(source_id.as_bytes());
+            }
+            Self::DeploymentContainers { deployment_id } => {
+                out.extend_from_slice(b"deployment-containers/v1/");
                 out.extend_from_slice(deployment_id.as_bytes());
             }
             Self::CertificateKey { certificate_id } => {

@@ -1291,6 +1291,8 @@ async fn handle_operations(conn: &mut PgConnection, state: &AppState, effects: &
                     } else {
                         repo::databases::volume_delete_failed(&mut *tx, volume).await?;
                     }
+                    // Or it is a disk of an app.
+                    repo::apps::volume_delete_ended(&mut *tx, volume, succeeded).await?;
                 }
             }
             _ => {}

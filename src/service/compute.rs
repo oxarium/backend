@@ -1392,7 +1392,8 @@ pub async fn apply_approved(
 
 /// Hook (before an environment, a project or a workspace is deleted, and
 /// before any other lock of that transaction): its app instances leave
-/// their nodes' desired state. The rows themselves go with the cascade.
+/// their nodes' desired state, and its disks are deleted a day later. The
+/// other rows go with the cascade.
 pub async fn on_owner_deleting(
     conn: &mut PgConnection,
     workspace_id: Option<Uuid>,
@@ -1405,6 +1406,7 @@ pub async fn on_owner_deleting(
         None => repo::compute::instance_nodes(&mut *conn, project_id, environment_id, None).await?,
     };
     if placed.is_empty() {
+        repo::apps::delete_volumes_of(&mut *conn, workspace_id, project_id, environment_id).await?;
         return Ok(Effects::default());
     }
     let mut nodes: Vec<Uuid> = placed.iter().map(|(_, node)| *node).collect();
@@ -1413,6 +1415,7 @@ pub async fn on_owner_deleting(
     repo::fleet::lock_nodes(conn, &nodes).await?;
     let ids: Vec<Uuid> = placed.iter().map(|(id, _)| *id).collect();
     repo::compute::delete_instances(conn, &ids).await?;
+    repo::apps::delete_volumes_of(&mut *conn, workspace_id, project_id, environment_id).await?;
     let bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
     Ok(Effects { bumped, http_routes_changed: true, kick: true, ..Effects::default() })
 }
