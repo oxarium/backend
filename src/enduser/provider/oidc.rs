@@ -16,6 +16,7 @@ use serde_json::Value;
 use subtle::ConstantTimeEq;
 
 use super::{Error, fetch_json};
+use crate::enduser::keys::Header;
 use crate::state::AppState;
 
 /// Discovery and keys are fetched again after this long.
@@ -178,12 +179,11 @@ pub async fn verified_claims(state: &AppState, issuer: &str, entry: Arc<Entry>, 
         return Err(Error::Rejected("id_token shape"));
     };
     let decode = |s: &str| BASE64URL_NOPAD.decode(s.as_bytes()).map_err(|_| Error::Rejected("id_token encoding"));
-    let header: Value = serde_json::from_slice(&decode(header)?).map_err(|_| Error::Rejected("id_token header"))?;
-    let alg = header.get("alg").and_then(Value::as_str).unwrap_or("");
+    let header: Header = serde_json::from_slice(&decode(header)?).map_err(|_| Error::Rejected("id_token header"))?;
+    let (alg, kid) = (header.alg.as_str(), header.kid.as_str());
     if !matches!(alg, "RS256" | "ES256" | "EdDSA") {
         return Err(Error::Rejected("id_token alg"));
     }
-    let kid = header.get("kid").and_then(Value::as_str).unwrap_or("");
     let signed = &token[..token.len() - signature.len() - 1];
     let signature = decode(signature)?;
     let verified = match entry.keys.get(kid) {

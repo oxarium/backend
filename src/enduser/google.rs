@@ -30,6 +30,7 @@ use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
 use crate::crypto::{Aad, sha256};
+use crate::enduser::keys::Header;
 use crate::outbound::{self, Request};
 use crate::state::AppState;
 
@@ -263,12 +264,12 @@ async fn verified_claims(state: &AppState, issuer: &str, entry: Arc<Entry>, toke
         return Err(GoogleError::Rejected("id_token shape"));
     };
     let decode = |s: &str| BASE64URL_NOPAD.decode(s.as_bytes()).map_err(|_| GoogleError::Rejected("id_token encoding"));
-    let header: Value =
+    let header: Header =
         serde_json::from_slice(&decode(header)?).map_err(|_| GoogleError::Rejected("id_token header"))?;
-    if header.get("alg").and_then(Value::as_str) != Some("RS256") {
+    if header.alg != "RS256" {
         return Err(GoogleError::Rejected("id_token alg"));
     }
-    let kid = header.get("kid").and_then(Value::as_str).unwrap_or("");
+    let kid = header.kid.as_str();
     let key = match entry.keys.get(kid) {
         Some(key) => key.clone(),
         None if entry.fetched.elapsed() >= REFRESH_MIN => {

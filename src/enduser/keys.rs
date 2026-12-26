@@ -152,8 +152,16 @@ impl KeySet {
     }
 }
 
-/// What a compact JWS says that nobody has checked yet. Whatever else it
+/// What a compact JWS's header says about its signature. Whatever else it
 /// says is passed over: anybody may have written it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Header {
+    pub alg: String,
+    pub kid: String,
+}
+
+/// What a compact JWS says that nobody has checked yet, as [`Header`].
 #[derive(Deserialize)]
 pub struct Unverified {
     pub iss: String,
@@ -373,6 +381,9 @@ mod tests {
         for claims in [json!({ "iss": "https://a" }), json!({ "iss": "https://a", "aud": ["shop"] }), json!("shop")] {
             assert!(unverified(&token(&claims)).is_none(), "{claims}");
         }
+        let header = |text| serde_json::from_str::<Header>(text).ok().map(|header| (header.alg, header.kid));
+        assert_eq!(header(r#"{"typ":"JWT","alg":"ES256","other":[{"":0}]}"#), Some(("ES256".into(), String::new())));
+        assert_eq!(header(r#"{"alg":["ES256"]}"#), None);
     }
 
     fn set(keys: &[&NewKey]) -> KeySet {
