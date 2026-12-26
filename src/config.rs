@@ -1989,7 +1989,11 @@ mod tests {
     #[test]
     fn the_catalogue_of_apps_has_an_address_or_is_off() {
         let read = |vars: &[(&str, &str)]| {
-            let mut all = vec![("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+            let mut all = vec![
+                ("DATABASE_URL", "postgres://u:p@localhost/db"),
+                ("ENCRYPTION_KEY", KEY),
+                ("ALLOWED_ORIGINS", "https://c.example"),
+            ];
             all.extend_from_slice(vars);
             config(&all).map(|config| config.apps_catalog_url).map_err(|e| e.0)
         };
