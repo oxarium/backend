@@ -130,18 +130,28 @@ pub struct TokenAuth {
     pub creator_role: Role,
 }
 
+macro_rules! live {
+    ($by:literal) => {
+        concat!(
+            "SELECT t.id, t.workspace_id, t.name, t.scopes, t.project_id, t.expires_at, t.last_used_at, t.created_by, \
+                    m.role AS creator_role \
+             FROM api_tokens t \
+             JOIN memberships m ON m.workspace_id = t.workspace_id AND m.account_id = t.created_by \
+             JOIN accounts a ON a.id = t.created_by AND a.disabled_at IS NULL \
+             WHERE t.",
+            $by,
+            " = $1 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())"
+        )
+    };
+}
+
 pub async fn authenticate(db: impl PgExecutor<'_>, token_hash: &[u8; 32]) -> Result<Option<TokenAuth>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT t.id, t.workspace_id, t.name, t.scopes, t.project_id, t.expires_at, t.last_used_at, t.created_by, \
-                m.role AS creator_role \
-         FROM api_tokens t \
-         JOIN memberships m ON m.workspace_id = t.workspace_id AND m.account_id = t.created_by \
-         JOIN accounts a ON a.id = t.created_by AND a.disabled_at IS NULL \
-         WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())",
-    )
-    .bind(&token_hash[..])
-    .fetch_optional(db)
-    .await
+    sqlx::query_as(live!("token_hash")).bind(&token_hash[..]).fetch_optional(db).await
+}
+
+/// The same one again, later.
+pub async fn by_id(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<TokenAuth>, sqlx::Error> {
+    sqlx::query_as(live!("id")).bind(id).fetch_optional(db).await
 }
 
 /// Sets `last_used_at` only if the token was never used; `true` exactly once

@@ -46,22 +46,32 @@ pub async fn insert(
     Ok(id)
 }
 
-/// Looks up a live session (absolute and idle expiry enforced in SQL).
+/// A live session (absolute and idle expiry enforced in SQL) by one of its columns.
+macro_rules! live {
+    ($by:literal) => {
+        concat!(
+            "SELECT s.id AS session_id, s.account_id, a.email, a.name, s.last_seen_at, s.expires_at, s.confirmed_at, \
+                    a.mfa_enabled, \
+                    EXISTS (SELECT 1 FROM operators o WHERE o.account_id = a.id) AS operator, \
+                    EXISTS (SELECT 1 FROM memberships m WHERE m.account_id = a.id AND m.role IN ('owner', 'admin')) \
+                        AS privileged \
+             FROM sessions s JOIN accounts a ON a.id = s.account_id \
+             WHERE s.",
+            $by,
+            " = $1 AND s.expires_at > now() AND a.disabled_at IS NULL \
+               AND s.last_seen_at > now() - make_interval(days => $2)"
+        )
+    };
+}
+
+/// Looks up a live session.
 pub async fn lookup(db: impl PgExecutor<'_>, token_hash: &[u8; 32]) -> Result<Option<SessionLookup>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT s.id AS session_id, s.account_id, a.email, a.name, s.last_seen_at, s.expires_at, s.confirmed_at, \
-                a.mfa_enabled, \
-                EXISTS (SELECT 1 FROM operators o WHERE o.account_id = a.id) AS operator, \
-                EXISTS (SELECT 1 FROM memberships m WHERE m.account_id = a.id AND m.role IN ('owner', 'admin')) \
-                    AS privileged \
-         FROM sessions s JOIN accounts a ON a.id = s.account_id \
-         WHERE s.token_hash = $1 AND s.expires_at > now() AND a.disabled_at IS NULL \
-           AND s.last_seen_at > now() - make_interval(days => $2)",
-    )
-    .bind(&token_hash[..])
-    .bind(IDLE_TTL_DAYS)
-    .fetch_optional(db)
-    .await
+    sqlx::query_as(live!("token_hash")).bind(&token_hash[..]).bind(IDLE_TTL_DAYS).fetch_optional(db).await
+}
+
+/// The same one again, later.
+pub async fn by_id(db: impl PgExecutor<'_>, session_id: Uuid) -> Result<Option<SessionLookup>, sqlx::Error> {
+    sqlx::query_as(live!("id")).bind(session_id).bind(IDLE_TTL_DAYS).fetch_optional(db).await
 }
 
 /// A recent sign-in for this session (`POST /v1/auth/confirm`): the time it was stored.

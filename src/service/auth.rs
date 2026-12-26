@@ -358,6 +358,47 @@ fn session_alive(cached: &CachedSession, now: OffsetDateTime) -> bool {
     cached.expires_at > now && cached.last_seen_at > now - Duration::days(i64::from(repo::sessions::IDLE_TTL_DAYS))
 }
 
+fn account_of(state: &AppState, row: repo::sessions::SessionLookup) -> AccountPrincipal {
+    let require = state.config.require_mfa;
+    AccountPrincipal {
+        account_id: row.account_id,
+        session_id: row.session_id,
+        email: row.email,
+        name: row.name,
+        mfa_required: repo::accounts::mfa_required(require, row.mfa_enabled, row.operator, row.privileged),
+        confirmed_at: row.confirmed_at,
+    }
+}
+
+fn token_of(row: repo::tokens::TokenAuth) -> TokenPrincipal {
+    TokenPrincipal {
+        token_id: row.id,
+        workspace_id: row.workspace_id,
+        name: row.name,
+        scopes: row.scopes.intersect(row.creator_role.grantable_scopes()),
+        project_id: row.project_id,
+        creator_id: row.created_by,
+        creator_role: row.creator_role,
+        expires_at: row.expires_at,
+    }
+}
+
+/// The caller of something that stays open longer than a request, as they are now: `401` when their session or token
+/// has ended. This does not count as use of the session.
+pub async fn renewed(state: &AppState, caller: &Caller) -> AppResult<Caller> {
+    let principal = match &caller.principal {
+        Principal::Account(account) => {
+            let row = repo::sessions::by_id(&state.db, account.session_id).await?;
+            Principal::Account(account_of(state, row.ok_or_else(AppError::session_expired)?))
+        }
+        Principal::Token(token) => {
+            let row = repo::tokens::by_id(&state.db, token.token_id).await?;
+            Principal::Token(token_of(row.ok_or_else(AppError::unauthenticated)?))
+        }
+    };
+    Ok(Caller { principal, ip: caller.ip })
+}
+
 /// Resolves a session cookie value to its account (`401 session_expired` otherwise).
 pub async fn authenticate_session(state: &AppState, cookie_value: &str) -> AppResult<AccountPrincipal> {
     if !looks_like_opaque_token(cookie_value) {
@@ -370,23 +411,8 @@ pub async fn authenticate_session(state: &AppState, cookie_value: &str) -> AppRe
         None => {
             let epoch = state.sessions.epoch();
             let row = repo::sessions::lookup(&state.db, &hash).await?.ok_or_else(AppError::session_expired)?;
-            let cached = CachedSession {
-                principal: AccountPrincipal {
-                    account_id: row.account_id,
-                    session_id: row.session_id,
-                    email: row.email,
-                    name: row.name,
-                    mfa_required: repo::accounts::mfa_required(
-                        state.config.require_mfa,
-                        row.mfa_enabled,
-                        row.operator,
-                        row.privileged,
-                    ),
-                    confirmed_at: row.confirmed_at,
-                },
-                last_seen_at: row.last_seen_at,
-                expires_at: row.expires_at,
-            };
+            let (last_seen_at, expires_at) = (row.last_seen_at, row.expires_at);
+            let cached = CachedSession { principal: account_of(state, row), last_seen_at, expires_at };
             state.sessions.insert_if_epoch(epoch, hash, cached.clone());
             cached
         }
@@ -555,17 +581,9 @@ pub async fn authenticate_token(state: &AppState, raw: &str, ip: Option<IpAddr>)
     }
     let epoch = state.tokens.epoch();
     let row = repo::tokens::authenticate(&state.db, &hash).await?.ok_or_else(AppError::unauthenticated)?;
-    let principal = TokenPrincipal {
-        token_id: row.id,
-        workspace_id: row.workspace_id,
-        name: row.name,
-        scopes: row.scopes.intersect(row.creator_role.grantable_scopes()),
-        project_id: row.project_id,
-        creator_id: row.created_by,
-        creator_role: row.creator_role,
-        expires_at: row.expires_at,
-    };
-    match row.last_used_at {
+    let last_used_at = row.last_used_at;
+    let principal = token_of(row);
+    match last_used_at {
         None => {
             if repo::tokens::mark_first_use(&state.db, principal.token_id).await? {
                 let audit = AuditCtx::new(Actor::token(principal.token_id, &principal.name), ip);
