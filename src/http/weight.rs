@@ -50,7 +50,7 @@ pub fn parsed(json: &[u8], much: impl Fn(&Weight) -> bool) -> Option<Weight> {
 
 /// How many `{`, `[` and `,` stand outside of texts, which is where they mean something. In a body that is not JSON
 /// that holds up to where it stops to be: nothing is made of the rest.
-fn opened_outside_texts(json: &[u8]) -> [usize; 3] {
+pub fn opened_outside_texts(json: &[u8]) -> [usize; 3] {
     let [mut objects, mut lists, mut entries] = [0; 3];
     let mut bytes = json.iter();
     while let Some(byte) = bytes.next() {

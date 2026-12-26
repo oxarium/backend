@@ -38,6 +38,23 @@ const OPEN_WAIT: Duration = Duration::from_secs(60);
 /// Domains an environment takes (`service::domains`' limit).
 pub const DOMAINS_MAX: usize = 20;
 
+/// Bytes of a stored report. Its lists are capped, so real names stay far below this.
+const REPORT_MAX: usize = 8 * 1024 * 1024;
+
+/// Takes so many bytes at the most, and keeps none.
+struct Room(usize);
+
+impl std::io::Write for Room {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(piece.len()).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The worker's lease on a job, renewed in the background.
 struct Lease {
     lost: Arc<AtomicBool>,
@@ -119,8 +136,11 @@ fn parse_report(row: &ImportRow) -> Report {
 
 async fn save(state: &AppState, row: &ImportRow, lease: &Lease, report: &Report) -> Result<(), JobError> {
     lease.check()?;
-    let value = serde_json::to_value(report).map_err(JobError::internal)?;
-    if !repo::imports::save_report(&state.db, row.id, row.attempts, &value).await? {
+    // Not in a cutover: that adds little, and is not to end half-way.
+    if report.cutover.is_none() && serde_json::to_writer(Room(REPORT_MAX), report).is_err() {
+        return Err(JobError::new("source_invalid", "The source's catalog is larger than an import handles."));
+    }
+    if !repo::imports::save_report(&state.db, row.id, row.attempts, report).await? {
         return Err(JobError::new("interrupted", "The job was canceled or taken over."));
     }
     Ok(())
@@ -822,4 +842,15 @@ async fn cutover_biome(
     cut.history = Some(history);
     report.cutover = Some(cut.clone());
     save(state, row, lease, report).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_that_is_too_long_is_not_written() {
+        let fits = |text: &str| serde_json::to_writer(Room(6), text).is_ok();
+        assert!(fits("") && fits("four") && !fits("five5"));
+    }
 }
