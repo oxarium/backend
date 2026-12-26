@@ -1,7 +1,8 @@
 //! Image retention (compute.md "Images and the registry"): the images of
 //! the most recent successful deployments of an environment are kept; older
 //! deployments stop being rollback targets and their manifests are deleted
-//! from the instance's registry.
+//! from the instance's registry. The compose files of an app's versions go
+//! with that.
 
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,7 @@ pub async fn run(state: &AppState) -> AppResult<(usize, usize)> {
         }
         tx.commit().await?;
     }
+    repo::apps::forget_sources(&state.db, BATCH).await?;
     let mut deleted = 0;
     let Some(host) = state.config.compute.registry_host.as_deref() else { return Ok((marked, deleted)) };
     for deployment_id in repo::settings::to_delete(&state.db, BATCH).await? {

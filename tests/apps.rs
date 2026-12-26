@@ -1100,6 +1100,59 @@ async fn what_was_before_comes_back() {
     same(&server.rest().await);
 }
 
+/// People paste passwords into a compose file.
+#[tokio::test]
+async fn a_file_goes_when_nothing_is_made_from_it_any_more() {
+    let server = Server::with(&[("IMAGE_RETENTION", "1")]).await;
+    let (app, owner) = (&server.app, &server.owner);
+    let files = async || -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT id FROM app_sources ORDER BY id").fetch_all(&app.owner_db).await.unwrap()
+    };
+    let a_day_later = async || {
+        let older = "UPDATE app_sources SET created_at = created_at - interval '25 hours'";
+        sqlx::query(older).execute(&app.owner_db).await.unwrap();
+        oxarium_backend::compute::retention::run(&app.state).await.unwrap();
+    };
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+
+    // One serves, and the next change begins with the other, although it has failed.
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1" });
+    server.goes.lock().unwrap().insert("web", fails);
+    let update = server.update(project, json!({ "compose": server.file(&second_version()) })).await;
+    assert_eq!(server.finish(update).await["status"], "failed");
+    server.goes.lock().unwrap().clear();
+    server.rest().await;
+    a_day_later().await;
+    let both = files().await;
+    assert_eq!(both.len(), 2);
+
+    // That one goes well now. Of as many versions as this console keeps the first is none any more.
+    assert_eq!(server.finish(server.update(project, json!({})).await).await["status"], "ready");
+    server.rest().await;
+    oxarium_backend::compute::retention::run(&app.state).await.unwrap();
+    let last = files().await.pop().unwrap();
+    assert!(!both.contains(&last), "this change has a file of its own");
+    a_day_later().await;
+    assert_eq!(files().await, [last]);
+    let r = app.post_empty(&format!("/v1/environments/{environment}/rollback"), &owner.auth).await;
+    r.assert(StatusCode::CONFLICT, "no_rollback_target");
+
+    // Whatever comes next has what it needs, and the versions of before are still listed.
+    assert_eq!(server.finish(server.restart(environment, json!({})).await).await["status"], "ready");
+    server.rest().await;
+    a_day_later().await;
+    assert_eq!(files().await, [last]);
+    assert_eq!(server.finish(server.update(project, json!({})).await).await["status"], "ready");
+    let after = server.rest().await;
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
+    let all = app.get(&format!("/v1/environments/{environment}/deployments"), &owner.auth).await;
+    all.assert(StatusCode::OK, "");
+    assert_eq!(all.body["data"].as_array().unwrap().len(), 5, "{}", all.text);
+    assert_eq!(server.deployment(deployment).await["status"], "ready");
+}
+
 #[tokio::test]
 async fn a_server_that_is_too_old_is_said_before() {
     let mut server = Server::start().await;

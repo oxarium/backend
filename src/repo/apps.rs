@@ -188,6 +188,30 @@ pub async fn source_of(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<O
     .await
 }
 
+/// Deletes the files that no deployment is made from any more, with whatever people have pasted into them: those of
+/// versions that neither serve nor are on their way, that nobody can go back to, and that the next change does not
+/// begin with. A day is left to look at one that failed.
+pub async fn forget_sources(db: impl PgExecutor<'_>, limit: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(concat!(
+        "DELETE FROM app_sources WHERE id IN ( \
+             SELECT s.id FROM app_sources s \
+             WHERE s.created_at < now() - interval '1 day' AND NOT EXISTS ( \
+                 SELECT 1 FROM deployments d JOIN environments e ON e.id = d.environment_id \
+                 WHERE d.app_source_id = s.id \
+                   AND (d.id = e.active_deployment_id \
+                        OR d.status NOT IN ('ready', 'failed', 'canceled', 'superseded') \
+                        OR (d.status = 'ready' AND d.images_pruned_at IS NULL) \
+                        OR d.id = ",
+        newest_source!(),
+        ")) \
+             ORDER BY s.id LIMIT $1)"
+    ))
+    .bind(limit)
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected())
+}
+
 // ------------------------------------------------------------------ containers
 
 pub async fn put_containers(db: impl PgExecutor<'_>, deployment_id: Uuid, sealed: &Sealed) -> Result<(), sqlx::Error> {
