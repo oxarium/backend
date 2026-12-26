@@ -24,6 +24,7 @@ use crate::fleet::model::{
 };
 use crate::fleet::pki;
 use crate::fleet::pki::{NodeCsr, NodeIdentity, PeerIdentity};
+use crate::fleet::prefetch;
 use crate::http::inflight::Slot;
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
@@ -43,6 +44,8 @@ pub const RENEWAL_GRACE: time::Duration = time::Duration::days(7);
 const MAX_REPORTED_INSTANCES: usize = 1000;
 const MAX_REPORTED_OPERATIONS: usize = 1000;
 const MESSAGE_MAX: usize = 1024;
+/// So often a node has tried to fetch an image before a release that waits for it gives up.
+const PULL_TRIES: u32 = 3;
 const RESULT_MAX_BYTES: usize = 16 * 1024;
 /// That of a backup of an app's disks names the others of its set.
 const DISKS_RESULT_MAX_BYTES: usize = 256 * 1024;
@@ -898,7 +901,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let DatabaseChanges { pools: pools_changed, on_its_own, apps: app_databases_changed } =
         record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
     // Releases that wait for a database of theirs in one of these.
-    let attention = if app_databases_changed || changed.postgres_changed {
+    let mut attention = if app_databases_changed || changed.postgres_changed {
         let with_apps: Vec<Uuid> =
             postgres.iter().filter(|(_, block, _)| block.get("apps").is_some()).map(|(id, _, _)| *id).collect();
         repo::app_databases::waiting(&mut *tx, &with_apps).await?
@@ -955,6 +958,28 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
                 .meta(json!({ "from": NodeHealth::Down, "to": NodeHealth::Healthy })),
         )
         .await?;
+    }
+    // The images on the node's list: a release may wait for one of them.
+    let mut images: Vec<(&str, Option<String>)> = Vec::new();
+    for p in report.prefetch.iter().take(prefetch::MAX_ENTRIES) {
+        match p.state.as_str() {
+            "held" => images.push((&p.image, None)),
+            "failed" if p.tries >= PULL_TRIES => {
+                let why = p.message.clone().filter(|m| !m.is_empty());
+                images.push((&p.image, clip(why.or_else(|| Some("the image could not be fetched".to_owned())))));
+            }
+            _ => {}
+        }
+    }
+    if !images.is_empty() {
+        let (names, failed): (Vec<&str>, Vec<Option<&str>>) = images.iter().map(|(n, f)| (*n, f.as_deref())).unzip();
+        let waited = repo::prefetch::record_awaited(&mut *tx, node_id, &names, &failed).await?;
+        if !waited.is_empty() {
+            // On a list that is full the next ones take the place of those that are there.
+            bump |= repo::prefetch::awaited_on(&mut *tx, node_id, prefetch::MAX_ENTRIES + 1).await?.len()
+                > prefetch::MAX_ENTRIES;
+            attention.extend(waited);
+        }
     }
     let bumped = if bump { repo::fleet::bump_generations(&mut tx, &[node_id], false).await? } else { Vec::new() };
     if schedule {

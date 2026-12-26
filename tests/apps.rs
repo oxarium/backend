@@ -128,6 +128,9 @@ struct Server {
     registry: FakeWeb,
     /// What the agent says of a container that does not go well, by its name in the file.
     goes: Mutex<HashMap<&'static str, Value>>,
+    /// What it says of an image that it fetches ahead, by a part of its name: `null` while it is on its way.
+    /// It holds every other one.
+    images: Mutex<HashMap<&'static str, Value>>,
 }
 
 impl Server {
@@ -156,7 +159,7 @@ impl Server {
         let owner = app.setup_owner().await;
         names::settle(app.state.config.clone(), &app.db).await;
         let (node, router) = Self::joined(&app, &owner, "server-1").await;
-        Self { app, owner, node, router, registry: web, goes: Mutex::default() }
+        Self { app, owner, node, router, registry: web, goes: Mutex::default(), images: Mutex::default() }
     }
 
     /// The console starts, and a server with an agent and a router joins it, as the installer leaves them.
@@ -308,9 +311,25 @@ impl Server {
         };
         let reports: Vec<Value> = r.body["instances"].as_array().unwrap().iter().map(report).collect();
         let generation = r.body["generation"].as_i64().unwrap();
+        let mut body = SimAgent::report_body(generation, json!(reports), json!([]));
+        body["agent_version"] = json!(self.node.version);
+        if let Some(ahead) = r.body["prefetch"].as_array() {
+            let images = self.images.lock().unwrap();
+            let said = |p: &Value| {
+                let name = p["image"].as_str().unwrap();
+                let mut said = match images.iter().find(|(part, _)| name.contains(*part)) {
+                    Some((_, Value::Null)) => return None,
+                    Some((_, said)) => said.clone(),
+                    None => json!({ "state": "held" }),
+                };
+                said["image"] = json!(name);
+                Some(said)
+            };
+            body["prefetch"] = ahead.iter().filter_map(said).collect();
+        }
         // A real one reports every ten seconds. More than two in one second are too many.
         loop {
-            let answer = self.node.report(generation, json!(reports), json!([])).await;
+            let answer = self.node.call("POST", "/agent/v1/report", Some(&body)).await;
             if answer.status != 429 {
                 answer.assert(200, "");
                 return Containers::of(&r.body);
@@ -449,7 +468,8 @@ async fn a_pasted_file_becomes_a_running_app() {
         server.settle().await;
         let ahead = server.node.desired(0, 0).await.body["prefetch"].clone();
         let all_started = expected.contains(&"web");
-        assert_eq!(ahead, if all_started { Value::Null } else { json!([{ "image": page, "kind": "app" }]) });
+        let awaited = json!([{ "image": page, "kind": "app", "awaited": true }]);
+        assert_eq!(ahead, if all_started { Value::Null } else { awaited });
         let asked = server.run().await;
         assert_eq!(asked.names(), expected, "{}", server.deployment(deployment).await);
     }
@@ -675,6 +695,102 @@ async fn a_version_that_does_not_start_leaves_the_one_before() {
     assert_eq!(d["status"], "ready", "{d}");
     let after = server.rest().await;
     assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
+}
+
+#[tokio::test]
+async fn an_update_waits_for_its_images() {
+    let server = Server::start().await;
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    server.finish(deployment).await;
+    let ids = |asked: &Containers| asked.0.iter().map(|(_, i)| i["id"].to_string()).collect::<Vec<_>>();
+    let before = ids(&server.rest().await);
+    let services = server.services(environment).await;
+    let page = services.iter().find(|s| s["service_name"] == "web").unwrap()["url"].as_str().unwrap();
+    let page = url::Url::parse(page).unwrap();
+    let leads_to = async || {
+        let routes = server.router.snapshot().await;
+        format!("{:?}", Routes::upstreams(routes.service_for(page.host_str().unwrap()).unwrap()))
+    };
+    let served = leads_to().await;
+    let says = |said: Value| drop(server.images.lock().unwrap().insert("acme/web:2", said));
+
+    // While the new page is on its way, and while the registry has not answered twice, nothing changes.
+    says(Value::Null);
+    let update = server.update(project, json!({ "compose": server.file(&second_version()) })).await;
+    for said in [Value::Null, json!({ "state": "failed", "tries": 2, "message": "no answer" })] {
+        says(said);
+        for _ in 0..3 {
+            server.settle().await;
+            assert_eq!(ids(&server.run().await), before);
+        }
+        assert_eq!(server.deployment(update).await["status"], "releasing");
+    }
+    let ahead = server.node.desired(0, 0).await.body["prefetch"].clone();
+    let ahead: Vec<_> = ahead.as_array().unwrap().iter().map(|p| (&p["image"], &p["awaited"])).collect();
+    assert_eq!(ahead.len(), 2, "{ahead:?}");
+    assert!(ahead[0].0.as_str().unwrap().contains("/acme/web:2@"), "what is not there yet comes first: {ahead:?}");
+    assert!(ahead.iter().all(|(_, awaited)| **awaited == true), "{ahead:?}");
+
+    // It cannot be fetched. The page has been there all the time, and nothing is left of the try.
+    says(json!({ "state": "failed", "tries": 3, "message": "pull access denied for acme/web" }));
+    let d = server.finish(update).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("image_pull_failed")), "{d}");
+    assert_eq!(d["status_detail"], "service `web`: pull access denied for acme/web");
+    assert_eq!(ids(&server.rest().await), before);
+    assert_eq!(leads_to().await, served);
+    assert_eq!(server.node.desired(0, 0).await.body["prefetch"], Value::Null);
+
+    // Nor does it when the server says nothing of the image for an hour.
+    says(Value::Null);
+    let update = server.update(project, json!({})).await;
+    server.settle().await;
+    server.run().await;
+    for later in [
+        "UPDATE awaited_images SET asked_at = asked_at - interval '1 hour'",
+        "UPDATE compute_attention SET due_at = now()",
+    ] {
+        sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    }
+    let d = server.finish(update).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("image_pull_failed")), "{d}");
+    assert_eq!(d["status_detail"], "service `web`: its server did not get the image within an hour");
+    assert_eq!(ids(&server.rest().await), before);
+
+    server.images.lock().unwrap().clear();
+    let update = server.update(project, json!({})).await;
+    let d = server.finish(update).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
+    // The same again needs no image that is not in use: it does not ask.
+    says(Value::Null);
+    let restart = server.restart(environment, json!({})).await;
+    let d = server.finish(restart).await;
+    assert_eq!(d["status"], "ready", "{d}");
+}
+
+#[tokio::test]
+async fn an_update_of_many_images_gets_them_all() {
+    let server = Server::start().await;
+    let file = |version: usize| {
+        let one = |n: usize| format!("  s{n}:\n    image: REGISTRY/acme/s{n}:{version}\n    mem_limit: 32m\n");
+        server.file(&format!("services:\n{}", (1..=15).map(one).collect::<String>()))
+    };
+    let (project, _, deployment) = server.install(json!({ "compose": file(1), "name": "Many" })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    server.rest().await;
+    // More than one list has place for.
+    let update = server.update(project, json!({ "compose": file(2) })).await;
+    server.settle().await;
+    let ahead = server.node.desired(0, 0).await.body["prefetch"].clone();
+    assert_eq!(ahead.as_array().map(Vec::len), Some(12), "{ahead}");
+    let d = server.finish(update).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert_eq!(after.0.len(), 15);
+    assert!(after.0.iter().all(|(_, i)| i["spec"]["image"].as_str().unwrap().contains(":2@")), "{:?}", after.names());
 }
 
 #[tokio::test]

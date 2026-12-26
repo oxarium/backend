@@ -34,6 +34,7 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),
     ("import_follows", "the connection to a moved app's old database, kept for a day: a copy must not keep it longer"),
     ("alert_messages", "messages on their way: a copy must not tell old news"),
+    ("awaited_images", "what releases have asked the old node for: they ask the new one again"),
     ("app_catalogue", "the newest catalogue of apps: a release carries one, and it is downloaded again"),
 ];
 

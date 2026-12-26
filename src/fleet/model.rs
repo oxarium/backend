@@ -1032,6 +1032,18 @@ pub struct OperationReport {
     pub result: Option<Value>,
 }
 
+/// What a node says of an image on its `prefetch` list. One without an entry is on its way.
+#[derive(Debug, Deserialize)]
+pub struct PrefetchReport {
+    pub image: String,
+    /// `held`, `failed` or `not_now`.
+    pub state: String,
+    #[serde(default)]
+    pub tries: u32,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WireguardReport {
     pub public_key: String,
@@ -1065,6 +1077,8 @@ pub struct Report {
     pub log_chunks: Vec<String>,
     #[serde(default)]
     pub disks: Vec<DisksReport>,
+    #[serde(default)]
+    pub prefetch: Vec<PrefetchReport>,
 }
 
 #[derive(Debug, Serialize)]
