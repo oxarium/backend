@@ -6876,3 +6876,111 @@ async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
     std::fs::remove_dir_all(&dir).unwrap();
     c.drop_test_databases().await;
 }
+
+// ==================================================================== a side branch: what one answer takes, not for main
+
+/// The console's allocator, as in `main.rs`.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// The answers of `requests` sent at once, and the most that this process had over what it had before them, in KiB: at
+/// any time, and once the answers were ready (their bytes not taken by anybody).
+async fn took(c: &Cluster, requests: Vec<http::Request<axum::body::Body>>) -> (Vec<(StatusCode, u64)>, u64, u64) {
+    use hyper::body::Body as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tower::ServiceExt;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = rss_kib();
+    let (most, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let watch = {
+        let (most, done) = (most.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                most.fetch_max(rss_kib(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        })
+    };
+    let answers = futures_util::future::join_all(requests.into_iter().map(|mut request| {
+        request.extensions_mut().insert(oxarium_backend::http::extract::PeerAddr(c.app.peer));
+        let router = c.app.router.clone();
+        async move { tokio::spawn(async move { router.oneshot(request).await.unwrap() }).await.unwrap() }
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let held = rss_kib().saturating_sub(before);
+    done.store(true, Ordering::Relaxed);
+    watch.join().unwrap();
+    let said = answers.iter().map(|a| (a.status(), a.body().size_hint().exact().unwrap_or(0))).collect();
+    (said, most.load(Ordering::Relaxed).saturating_sub(before), held)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_answer_of_the_console_takes() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let mut ids = Vec::new();
+    for name in ["shop", "blog"] {
+        let (_, prod) = app.create_project(auth, c.owner.workspace_id, name).await;
+        ids.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
+    }
+    let ask = |id: Uuid, sql: &str| {
+        let body = json!({ "sql": sql, "max_rows": 5000, "timeout_ms": 60_000 });
+        common::build(http::Method::POST, &format!("/v1/databases/{id}/query"), auth, Some(body))
+    };
+    let wide =
+        |cell: &str, columns: usize| format!("SELECT {} FROM generate_series(1, 5000)", vec![cell; columns].join(","));
+    let show = |what: &str, (said, most, held): (Vec<(StatusCode, u64)>, u64, u64)| {
+        let said: Vec<_> = said
+            .iter()
+            .map(|(status, bytes)| format!("{} {:.2}", status.as_u16(), *bytes as f64 / 1048576.0))
+            .collect();
+        println!(
+            "TOOK {what}: most {:.1} MiB, held {:.1}; answers (MiB) {said:?}",
+            most as f64 / 1024.0,
+            held as f64 / 1024.0
+        );
+    };
+    let queries = [
+        ("500 rows of 4 columns", "SELECT g, 'name ' || g, now(), NULL FROM generate_series(1, 500) g".to_owned()),
+        ("5,000 rows of 1 column of 830 bytes", "SELECT repeat('x', 830) FROM generate_series(1, 5000)".to_owned()),
+        ("5,000 rows of 20 columns, one character each", wide("'x'", 20)),
+        ("5,000 rows of 100 columns, one character each", wide("'x'", 100)),
+        ("5,000 rows of 100 columns, NULL", wide("NULL", 100)),
+        ("5,000 rows of 1,600 columns, one character each", wide("'x'", 1600)),
+        ("5,000 rows of 1,600 columns, empty", wide("''", 1600)),
+        ("5,000 rows of 1,600 columns, NULL", wide("NULL", 1600)),
+        ("one cell of 15 MiB", "SELECT repeat('x', 15 << 20)".to_owned()),
+    ];
+    // The first request of a process makes what stays.
+    took(&c, vec![ask(ids[0], "SELECT 1")]).await;
+    for (what, sql) in &queries {
+        show(what, took(&c, vec![ask(ids[0], sql)]).await);
+    }
+    let nulls = &queries[7].1;
+    show("the NULL one twice at once", took(&c, vec![ask(ids[0], nulls), ask(ids[0], nulls)]).await);
+    show(
+        "and in two databases",
+        took(&c, ids.iter().flat_map(|id| [ask(*id, nulls), ask(*id, nulls)]).collect()).await,
+    );
+    let schema = |id: Uuid| common::build(http::Method::GET, &format!("/v1/databases/{id}/schema"), auth, None);
+    show("the schema of an empty database", took(&c, vec![schema(ids[0])]).await);
+    let long = "DO $$ BEGIN CREATE TABLE long (id int); FOR i IN 1..600 LOOP \
+                EXECUTE format('ALTER TABLE long ADD c%s text DEFAULT %L', i, repeat('x', 100000)); END LOOP; END $$";
+    let made = c.query(auth, ids[0], json!({ "sql": long, "read_only": false, "timeout_ms": 60_000 })).await;
+    println!(
+        "TOOK the statement that makes 600 columns with a default of 100,000 bytes: {} {}",
+        made.status, made.text
+    );
+    show("the schema with these", took(&c, vec![schema(ids[0])]).await);
+    show("the schema with these, twice at once", took(&c, vec![schema(ids[0]), schema(ids[0])]).await);
+    c.drop_test_databases().await;
+}

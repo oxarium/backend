@@ -1,0 +1,59 @@
+# A side branch, not for main: what one answer of the SQL console takes of the server's memory, before the change and
+# with it (tests/databases.rs, `what_one_answer_of_the_console_takes`).
+name: bench-cells
+
+on:
+  push:
+    branches: ["bench/cells*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  # Nothing here is compared with a release's speed: without its link time.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # As the unit has it.
+  MIMALLOC_PURGE_DELAY: "0"
+
+jobs:
+  cells:
+    name: cells, ${{ matrix.what }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [before, after]
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: The sources before the change
+        if: matrix.what == 'before'
+        run: git checkout HEAD~3 -- src && git status --short
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Measure
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --test databases -- --exact what_one_answer_of_the_console_takes --nocapture \
+            | tee "$RUNNER_TEMP/cells.txt"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: grep '^TOOK' "$RUNNER_TEMP/cells.txt" | tee -a "$GITHUB_STEP_SUMMARY"
