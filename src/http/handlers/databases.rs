@@ -283,7 +283,7 @@ pub async fn schema(
 ) -> AppResult<impl IntoResponse> {
     let place = state.answers.begin(Some(caller.principal.person()));
     let schema = service::schema(&state, &caller, path_id(&database_id)?, &place).await?;
-    Ok((Extension(place), Json(schema)))
+    Ok((Extension(place), schema))
 }
 
 pub async fn query(

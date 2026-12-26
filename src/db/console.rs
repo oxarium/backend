@@ -1,7 +1,7 @@
 //! SQL console and schema browser (database.md "SQL console and table
 //! viewer"), run through a router's `control` listener in trusted mode.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -412,68 +412,60 @@ pub async fn extension_in_use(state: &AppState, db_ref: &str, ext: crate::domain
 
 // ------------------------------------------------------------------ schema
 
-#[derive(Debug, Serialize)]
-pub struct SchemaColumn {
-    pub name: String,
+/// A schema and a table as they are answered, but for the list that comes last: the tables of the one, the columns of
+/// the other.
+#[derive(Serialize)]
+struct SchemaHead<'a> {
+    name: &'a str,
+    locked: bool,
+}
+
+#[derive(Serialize)]
+struct TableHead<'a> {
+    name: &'a str,
+    kind: &'static str,
+    rows_estimate: Option<i64>,
+    size_bytes: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct SchemaColumn<'a> {
+    name: &'a str,
     #[serde(rename = "type")]
-    pub type_name: String,
-    pub nullable: bool,
-    pub primary_key: bool,
-    pub default: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SchemaTable {
-    pub name: String,
-    pub kind: &'static str,
-    pub rows_estimate: Option<i64>,
-    pub size_bytes: Option<i64>,
-    pub columns: Vec<SchemaColumn>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SchemaEntry {
-    pub name: String,
-    pub locked: bool,
-    pub tables: Vec<SchemaTable>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct DatabaseSchema {
-    pub schemas: Vec<SchemaEntry>,
+    type_name: &'a str,
+    nullable: bool,
+    primary_key: bool,
+    default: Option<&'a str>,
 }
 
 /// What the table viewer lists: only what its role (`readonly`) can read,
 /// so a locked schema it has no access to is not offered at all.
-const SCHEMAS_SQL: &str = "SELECT n.nspname::text FROM pg_catalog.pg_namespace n \
-    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-      AND n.nspname NOT LIKE 'pg\\_temp\\_%' AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
-      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') \
-    ORDER BY 1";
-
+/// By schema and table, in the order of their names; a schema without a table has one row too.
 const COLUMNS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind::text, \
            CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::int8 END, \
            CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_catalog.pg_total_relation_size(c.oid) END, \
            a.attname::text, t.typname::text, NOT a.attnotnull, \
            EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisprimary \
                    AND a.attnum = ANY (i.indkey)), \
-           pg_catalog.pg_get_expr(d.adbin, d.adrelid) \
-    FROM pg_catalog.pg_class c \
-    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+           pg_catalog.left(pg_catalog.pg_get_expr(d.adbin, d.adrelid), 501) \
+    FROM pg_catalog.pg_namespace n \
+    LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'v', 'm', 'p') \
+         AND pg_catalog.has_table_privilege(c.oid, 'SELECT') \
     LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
     LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
     LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
-    WHERE c.relkind IN ('r', 'v', 'm', 'p') \
-      AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-      AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
-      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT') \
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+      AND n.nspname NOT LIKE 'pg\\_temp\\_%' AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
+      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') \
     ORDER BY n.nspname, c.relname, a.attnum";
 
+/// So many characters of a column's default are answered, and `…` where there is more ([`COLUMNS_SQL`] asks for one
+/// more).
+const DEFAULT_MAX: usize = 500;
 /// At most this many columns are listed.
 const SCHEMA_MAX_ROWS: u32 = 50_000;
-/// And at most this much of them, as they lie in memory: about 100 bytes of names and defaults for each of so many. It
-/// is what one person may have of the large answers ([`crate::http::answers`]), so that there is always room for it once
-/// the others are gone.
+/// And at most this much of them, as they are answered: about 300 bytes for each of so many. It is what one person may
+/// have of the large answers ([`crate::http::answers`]), so that there is always room for it once the others are gone.
 const SCHEMA_MAX_BYTES: usize = 4 * RESULT_MAX_BYTES;
 
 fn kind_name(relkind: &str) -> &'static str {
@@ -485,69 +477,128 @@ fn kind_name(relkind: &str) -> &'static str {
     }
 }
 
-pub async fn schema(state: &AppState, db_ref: &str, place: &Place) -> AppResult<DatabaseSchema> {
+/// The schema as text of the answer, written while its columns arrive in the order of [`COLUMNS_SQL`]: as values they
+/// would be there beside it.
+struct Schemas<'a> {
+    text: JsonText,
+    place: &'a Place,
+    /// The schema that is being written, and its table.
+    schema: Option<String>,
+    table: Option<String>,
+    /// The server had no room for them.
+    shed: bool,
+}
+
+impl<'a> Schemas<'a> {
+    fn new(place: &'a Place) -> Self {
+        Self { text: JsonText::default(), place, schema: None, table: None, shed: false }
+    }
+
+    /// An object up to the `list` that comes last in it.
+    fn begin(&mut self, object: &impl Serialize, list: &str) -> std::io::Result<()> {
+        let object = serde_json::to_vec(object)?;
+        self.text.write_all(&object[..object.len() - 1])?;
+        write!(self.text, ",\"{list}\":[")
+    }
+
+    /// What ends the schema that is being written.
+    fn end(&self) -> &'static [u8] {
+        match (&self.schema, &self.table) {
+            (None, _) => b"",
+            (Some(_), None) => b"]}",
+            (Some(_), Some(_)) => b"]}]}",
+        }
+    }
+
+    fn put(&mut self, row: Vec<Option<String>>) -> std::io::Result<()> {
+        let mut row = row.into_iter();
+        let mut next = || row.next().flatten();
+        let (Some(schema), table, relkind) = (next(), next(), next()) else { return Ok(()) };
+        let locked = LOCKED_SCHEMAS.contains(&schema.as_str());
+        if locked && table.is_none() {
+            // A platform schema with nothing the viewer may read is not offered.
+            return Ok(());
+        }
+        if self.schema.as_ref() != Some(&schema) {
+            self.text.write_all(self.end())?;
+            if self.schema.is_some() {
+                self.text.write_all(b",")?;
+            }
+            self.begin(&SchemaHead { name: &schema, locked }, "tables")?;
+            (self.schema, self.table) = (Some(schema), None);
+        }
+        let Some(table) = table else { return Ok(()) };
+        let rows_estimate = next().and_then(|v| v.parse().ok());
+        let size_bytes = next().and_then(|v| v.parse().ok());
+        let first = self.table.as_ref() != Some(&table);
+        if first {
+            if self.table.is_some() {
+                self.text.write_all(b"]},")?;
+            }
+            let kind = kind_name(relkind.as_deref().unwrap_or_default());
+            self.begin(&TableHead { name: &table, kind, rows_estimate, size_bytes }, "columns")?;
+            self.table = Some(table);
+        }
+        let (name, type_name, nullable, primary_key, mut default) = (next(), next(), next(), next(), next());
+        let Some(name) = name else { return Ok(()) };
+        if !first {
+            self.text.write_all(b",")?;
+        }
+        if let Some(text) = &mut default
+            && let Some((end, _)) = text.char_indices().nth(DEFAULT_MAX)
+        {
+            text.replace_range(end.., "…");
+        }
+        let column = SchemaColumn {
+            name: &name,
+            type_name: type_name.as_deref().unwrap_or_default(),
+            nullable: nullable.as_deref() == Some("t"),
+            primary_key: primary_key.as_deref() == Some("t"),
+            default: default.as_deref(),
+        };
+        Ok(serde_json::to_writer(&mut self.text, &column)?)
+    }
+
+    fn finish(mut self) -> std::io::Result<JsonText> {
+        self.text.before.extend_from_slice(br#"{"schemas":["#);
+        self.text.write_all(self.end())?;
+        self.text.write_all(b"]}")?;
+        Ok(self.text)
+    }
+}
+
+impl TakeRows for Schemas<'_> {
+    fn keep(&mut self, _: &[Column], row: Vec<Option<String>>) -> bool {
+        // One column more is some KiB at most: its names have up to 63 bytes each, and its default is cut.
+        if self.text.length() > SCHEMA_MAX_BYTES || self.put(row).is_err() {
+            return false;
+        }
+        self.shed = !self.place.grow(self.text.length());
+        if self.shed {
+            self.text = JsonText::default();
+            self.place.leave();
+        }
+        !self.shed
+    }
+
+    fn gives_up(&self) -> bool {
+        self.shed
+    }
+}
+
+pub async fn schema(state: &AppState, db_ref: &str, place: &Place) -> AppResult<JsonText> {
     // It holds one of the router's session connections like any console query.
     let _turn = turn(db_ref).await?;
     let work = async {
         let mut conn = open(state, db_ref, "readonly").await?;
-        let names = conn.run(&[SCHEMAS_SQL], 0, 10_000, RESULT_MAX_BYTES).await.map_err(map_error)?;
-        let (mut columns, mut bytes, mut shed) = (Vec::new(), 0, false);
-        let mut keep = |_: &[Column], row: Vec<Option<String>>| {
-            bytes += row.iter().map(|value| size_of_val(value) + value.as_ref().map_or(0, String::len)).sum::<usize>();
-            shed = !place.grow(bytes.min(SCHEMA_MAX_BYTES));
-            let room = bytes <= SCHEMA_MAX_BYTES && !shed;
-            if room {
-                columns.push(row);
-            } else if shed {
-                columns = Vec::new();
-                place.leave();
-            }
-            room
-        };
-        conn.run_into(&[COLUMNS_SQL], 0, SCHEMA_MAX_ROWS, SCHEMA_MAX_BYTES, &mut keep).await.map_err(map_error)?;
-        conn.close().await;
-        if shed {
+        let mut schemas = Schemas::new(place);
+        let result = conn.run_into(&[COLUMNS_SQL], 0, SCHEMA_MAX_ROWS, SCHEMA_MAX_BYTES, &mut schemas).await;
+        if schemas.shed {
             return Err(no_room());
         }
-        let mut schemas: BTreeMap<String, Vec<SchemaTable>> = BTreeMap::new();
-        for row in names.rows {
-            if let Some(Some(name)) = row.into_iter().next() {
-                schemas.entry(name).or_default();
-            }
-        }
-        for row in columns {
-            let mut it = row.into_iter();
-            let mut next = || it.next().flatten();
-            let (Some(schema), Some(table), Some(relkind)) = (next(), next(), next()) else { continue };
-            let rows_estimate = next().and_then(|v| v.parse().ok());
-            let size_bytes = next().and_then(|v| v.parse().ok());
-            let column = next();
-            let type_name = next().unwrap_or_default();
-            let nullable = next().as_deref() == Some("t");
-            let primary_key = next().as_deref() == Some("t");
-            let default = next();
-            let tables = schemas.entry(schema).or_default();
-            if tables.last().is_none_or(|t| t.name != table) {
-                tables.push(SchemaTable {
-                    name: table,
-                    kind: kind_name(&relkind),
-                    rows_estimate,
-                    size_bytes,
-                    columns: Vec::new(),
-                });
-            }
-            if let (Some(name), Some(last)) = (column, tables.last_mut()) {
-                last.columns.push(SchemaColumn { name, type_name, nullable, primary_key, default });
-            }
-        }
-        Ok(DatabaseSchema {
-            schemas: schemas
-                .into_iter()
-                .map(|(name, tables)| SchemaEntry { locked: LOCKED_SCHEMAS.contains(&name.as_str()), name, tables })
-                // A platform schema with nothing the viewer may read is not offered.
-                .filter(|s| !(s.locked && s.tables.is_empty()))
-                .collect(),
-        })
+        result.map_err(map_error)?;
+        conn.close().await;
+        schemas.finish().map_err(AppError::internal)
     };
     tokio::time::timeout(Duration::from_secs(30), work)
         .await
@@ -627,6 +678,108 @@ mod tests {
             said(Rows::new(&place, true), &[]).await,
             r#"{"columns":[],"rows":[],"row_count":0,"truncated":true,"command_tag":"SELECT","duration_ms":3}"#
         );
+    }
+
+    /// Rows as [`COLUMNS_SQL`] answers them.
+    fn columns() -> Vec<Vec<Option<String>>> {
+        [
+            "app|",
+            "app_2|t \"1\"|r|7|8192|id|int4|f|t|nextval('t'::regclass)",
+            "app_2|t \"1\"|r|7|8192|n\u{1}|text|t|f|",
+            "app_2|t2|p|||at|timestamptz|t|f|now()",
+            "auth|",
+            "billing|orders|v|||id|int8|t|f|",
+            "public|empty|r|0|0|||||",
+            "public|seen|m|1|16384|n|int4|t|f|",
+        ]
+        .iter()
+        .map(|row| row.split('|').map(|value| (!value.is_empty()).then(|| value.to_owned())).collect())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn a_schema_is_written_as_its_columns_arrive() {
+        let answers = Answers::default();
+        let place = answers.begin(None);
+        let read = async |rows: Vec<Vec<Option<String>>>| -> Value {
+            let mut schemas = Schemas::new(&place);
+            assert!(rows.into_iter().all(|row| schemas.keep(&[], row)));
+            let answer = schemas.finish().unwrap().into_response();
+            serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        let column = |name: &str, kind: &str, nullable: bool, primary_key: bool, default: Option<&str>| {
+            serde_json::json!({
+                "name": name, "type": kind, "nullable": nullable, "primary_key": primary_key, "default": default,
+            })
+        };
+        assert_eq!(
+            read(columns()).await,
+            serde_json::json!({ "schemas": [
+                { "name": "app", "locked": false, "tables": [] },
+                { "name": "app_2", "locked": false, "tables": [
+                    { "name": "t \"1\"", "kind": "table", "rows_estimate": 7, "size_bytes": 8192, "columns": [
+                        column("id", "int4", false, true, Some("nextval('t'::regclass)")),
+                        column("n\u{1}", "text", true, false, None),
+                    ] },
+                    { "name": "t2", "kind": "partitioned_table", "rows_estimate": null, "size_bytes": null, "columns": [
+                        column("at", "timestamptz", true, false, Some("now()")),
+                    ] },
+                ] },
+                { "name": "billing", "locked": true, "tables": [
+                    { "name": "orders", "kind": "view", "rows_estimate": null, "size_bytes": null, "columns": [
+                        column("id", "int8", true, false, None),
+                    ] },
+                ] },
+                { "name": "public", "locked": false, "tables": [
+                    { "name": "empty", "kind": "table", "rows_estimate": 0, "size_bytes": 0, "columns": [] },
+                    { "name": "seen", "kind": "materialized_view", "rows_estimate": 1, "size_bytes": 16384, "columns": [
+                        column("n", "int4", true, false, None),
+                    ] },
+                ] },
+            ] })
+        );
+        for (sent, answered) in [(500, "é".repeat(500)), (501, "é".repeat(500) + "…")] {
+            let mut row = columns()[1].clone();
+            row[9] = Some("é".repeat(sent));
+            assert_eq!(read(vec![row]).await["schemas"][0]["tables"][0]["columns"][0]["default"], answered);
+        }
+        assert_eq!(read(Vec::new()).await, serde_json::json!({ "schemas": [] }));
+        assert_eq!(read(columns()[4..5].to_vec()).await, serde_json::json!({ "schemas": [] }));
+    }
+
+    #[test]
+    fn a_schema_is_counted_as_it_is_written() {
+        // Six bytes of the answer for each of its own.
+        let row = |at: usize| {
+            let text = |value: &str| Some(value.to_owned());
+            let default = Some("\u{1}".repeat(500));
+            vec![
+                text("s"),
+                text("t"),
+                text("r"),
+                None,
+                None,
+                Some(at.to_string()),
+                text("int4"),
+                text("t"),
+                None,
+                default,
+            ]
+        };
+        let answers = Answers::default();
+        let place = answers.begin(None);
+        let mut schemas = Schemas::new(&place);
+        let kept = (0..50_000).take_while(|at| schemas.keep(&[], row(*at))).count();
+        let length = schemas.text.length();
+        assert!(!schemas.shed && (SCHEMA_MAX_BYTES..SCHEMA_MAX_BYTES + 4000).contains(&length), "{kept}: {length}");
+        assert!(kept * 3000 < length && length <= answers.held());
+        // Somebody else has nearly all: there is no answer, and nothing of it is held.
+        place.leave();
+        let other = answers.begin(Some(uuid::Uuid::nil()));
+        assert!(other.grow(BYTES_MAX - 2 * FOR_SHORT));
+        let mut schemas = Schemas::new(&place);
+        assert!((0..50_000).any(|at| !schemas.keep(&[], row(at))) && schemas.gives_up());
+        assert_eq!((schemas.text.length(), answers.held()), (0, BYTES_MAX - 2 * FOR_SHORT));
     }
 
     #[test]

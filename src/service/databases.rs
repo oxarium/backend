@@ -772,12 +772,7 @@ fn ensure_serving(row: &DatabaseRow) -> AppResult<()> {
     }
 }
 
-pub async fn schema(
-    state: &AppState,
-    caller: &Caller,
-    database_id: Uuid,
-    place: &Place,
-) -> AppResult<console::DatabaseSchema> {
+pub async fn schema(state: &AppState, caller: &Caller, database_id: Uuid, place: &Place) -> AppResult<JsonText> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
     ensure_serving(&row)?;
