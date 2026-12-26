@@ -27,6 +27,7 @@ ALTER TABLE approvals
         'billing.connection', 'billing.product', 'billing.entitlement', 'ledger.adjust',
         'migration.cutover', 'auth.passkeys', 'data_api.update',
         'app.backup', 'app.restore', 'app.backup_settings')) NOT VALID;
+ALTER TABLE approvals VALIDATE CONSTRAINT approvals_action_check;
 
 ALTER TABLE service_volumes ADD COLUMN backed_up boolean NOT NULL DEFAULT true;
 ALTER TABLE project_apps
