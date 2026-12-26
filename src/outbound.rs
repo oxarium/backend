@@ -24,6 +24,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
+use crate::http::weight;
 use crate::state::AppState;
 
 const AGENT: &str = "oxarium-control-plane";
@@ -39,8 +40,8 @@ const UNCOUNTED_MAX: usize = 16 * 1024;
 /// within its request's time: users name the servers, and those say how much comes and how slowly.
 const ROOM_KIB: usize = 8 * 1024;
 static ROOM: Semaphore = Semaphore::const_new(ROOM_KIB);
-/// One JSON value for so many bytes that an answer may have: a short one takes a hundred times the memory of its text.
-const BYTES_PER_VALUE: usize = 16;
+/// So many times the memory that an answer may have as text it may take as JSON: a short one takes a hundred times.
+const PARSED_MAX: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FetchError {
@@ -130,8 +131,7 @@ impl Response {
 
     /// The body as JSON; `None` where it is not, or has far more values than an answer of its kind.
     pub fn json(&self) -> Option<serde_json::Value> {
-        let values = self.body.iter().filter(|b| matches!(b, b'{' | b'[' | b',')).count();
-        if values > self.max_bytes / BYTES_PER_VALUE {
+        if weight::parsed(&self.body) > PARSED_MAX * self.max_bytes {
             return None;
         }
         serde_json::from_slice(&self.body).ok()
@@ -668,10 +668,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_of_very_many_values_is_no_json() {
-        let of = |values: usize| format!("[{}0]", "{},".repeat(values));
+        let of = |piece: &str, times: usize| format!("[{}0]", piece.repeat(times));
         let max = 64 * 1024;
-        assert!(asked(saying(&of(2_000)), max).await.unwrap().json().is_some());
-        assert!(asked(saying(&of(2_100)), max).await.unwrap().json().is_none());
+        // By the reckoning for the bodies of requests ([`weight`]).
+        for (piece, most) in [("{},", 1_000), (r#"{"":0},"#, 590), ("0,", 3_000)] {
+            assert!(asked(saying(&of(piece, most)), max).await.unwrap().json().is_some(), "{piece}");
+            assert!(asked(saying(&of(piece, most + most / 10)), max).await.unwrap().json().is_none(), "{piece}");
+        }
     }
 
     #[tokio::test]
