@@ -50,6 +50,11 @@ const READ: u64 = 8 * 1024 - 1;
 #[cfg(target_os = "linux")]
 const UNSENT: u32 = 32 * 1024;
 
+/// How long a connection keeps an answer of which its other side takes nothing, as long as the HTTP router waits for a
+/// client. Then the kernel ends it. One that is quiet because there is nothing to send stays open.
+#[cfg(target_os = "linux")]
+const STANDS_STILL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+
 /// So many connections are read as hyper would read them, up to [`MAX_BUF_SIZE`] at a time: the first that fill a read,
 /// each until it ends. Every piece of a body costs its connection a turn, and a body of 1 MiB comes in 128 pieces of
 /// [`READ`], in 16 of these. The number is what holds the memory: 7 MiB for all of them, whoever they are.
@@ -210,8 +215,12 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                 }
                 // Not once on the listener: whoever had connected before that would have no limit.
                 #[cfg(target_os = "linux")]
-                if let Err(err) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(UNSENT) {
-                    tracing::debug!(error = %err, "cannot limit how much of an answer the kernel holds");
+                {
+                    let socket = socket2::SockRef::from(&stream);
+                    let much = socket.set_tcp_notsent_lowat(UNSENT);
+                    if let Err(err) = much.and_then(|()| socket.set_tcp_user_timeout(Some(STANDS_STILL))) {
+                        tracing::debug!(error = %err, "cannot limit how much of an answer the kernel holds and how long");
+                    }
                 }
                 let (app, leaving) = (app.clone(), leaving.clone());
                 let asked = Arc::new(AtomicBool::new(false));
@@ -306,7 +315,10 @@ pub async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Bytes;
+    use axum::body::{Body, Bytes};
+    use axum::extract::Request;
+    use axum::routing::get;
+    use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
     use super::*;
@@ -381,6 +393,46 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let unsent = unsent_at(addr);
         assert!(unsent <= u64::from(UNSENT) + 128 * 1024, "{unsent} bytes wait in the kernel");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_that_is_quiet_stays_open() {
+        const QUIET: Duration = Duration::from_secs(2 * STANDS_STILL.as_secs() + 1);
+        async fn after(said: &'static str) -> Result<&'static str, std::convert::Infallible> {
+            tokio::time::sleep(QUIET).await;
+            Ok(said)
+        }
+        let app = Router::new()
+            .route("/long-poll", get(|| after("the last")))
+            .route(
+                "/log",
+                get(|| async { Body::from_stream(futures_util::stream::iter(["first", "the last"]).then(after)) }),
+            )
+            .route(
+                "/tunnel",
+                get(|mut req: Request| async move {
+                    let tunnel = hyper::upgrade::on(&mut req);
+                    tokio::spawn(async move {
+                        let mut tunnel = TokioIo::new(tunnel.await.unwrap());
+                        tunnel.write_all(after("the last").await.unwrap().as_bytes()).await.unwrap();
+                    });
+                    (StatusCode::SWITCHING_PROTOCOLS, [(header::CONNECTION, "upgrade"), (header::UPGRADE, "tunnel")])
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, app, std::future::pending()));
+        let all = ["/long-poll", "/log", "/tunnel"].map(|path| async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let head = format!("GET {path} HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: tunnel\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut said = Vec::new();
+            while !said.windows(8).any(|some| some == b"the last") {
+                assert!(client.read_buf(&mut said).await.unwrap() > 0, "{path} has ended");
+            }
+        });
+        futures_util::future::join_all(all).await;
     }
 
     /// What the kernel holds of the answers sent from `addr`, from its own list.

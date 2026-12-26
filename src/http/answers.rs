@@ -443,7 +443,7 @@ mod tests {
     }
 
     async fn until(answers: &Answers, held: usize) {
-        for _ in 0..200 {
+        for _ in 0..1_000 {
             if answers.held() == held {
                 return;
             }
@@ -479,5 +479,19 @@ mod tests {
         assert_eq!(answers.held(), 8 * MIB);
         drop(client);
         until(&answers, 0).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_answer_that_nobody_takes_is_let_go_of() {
+        let (addr, answers) = listening().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Longer than what the client's own kernel may take of it.
+        ask(&mut client, 32 * MIB).await;
+        client.read_u8().await.unwrap();
+        assert_eq!(answers.held(), 32 * MIB);
+        // The client is still there.
+        until(&answers, 0).await;
+        assert!(client.peer_addr().is_ok());
     }
 }
