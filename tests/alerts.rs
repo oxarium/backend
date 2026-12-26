@@ -87,7 +87,7 @@ async fn alerts_rules_channels_firing_and_resolving() {
     let r = app.get(&format!("/v1/workspaces/{ws}/alert-rules"), auth).await;
     r.assert(StatusCode::OK, "");
     let rules = r.body["data"].as_array().unwrap().clone();
-    assert_eq!(rules.len(), 8);
+    assert_eq!(rules.len(), 10);
     let spike = rules.iter().find(|r| r["rule"] == "error_spike").unwrap();
     assert_eq!(spike["thresholds"], json!({ "error_rate": 0.05, "min_errors": 20.0 }));
     let ledger = rules.iter().find(|r| r["rule"] == "ledger_integrity_failed").unwrap();

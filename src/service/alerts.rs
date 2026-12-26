@@ -167,29 +167,32 @@ async fn stored_settings(state: &AppState, workspace_id: Uuid) -> AppResult<Vec<
         .await?)
 }
 
-/// The rules a workspace sees: `credit_low` only with platform billing on (cloud mode),
-/// `sign_in_unavailable` only on a server that has sign-in.
-fn rules_view(state: &AppState, stored: &[(String, bool, Value)]) -> Vec<Value> {
-    RULES
-        .iter()
-        .filter(|rule| match rule.name {
-            "credit_low" => state.config.platform.enabled,
-            "sign_in_unavailable" => state.config.auth_enabled(),
-            _ => true,
-        })
+/// The rules a workspace sees: those that apply here, and `server_disk_low` only where somebody who
+/// runs the installation is an owner.
+async fn rules_view(state: &AppState, workspace_id: Uuid) -> AppResult<Vec<Value>> {
+    let stored = stored_settings(state, workspace_id).await?;
+    let runs_it: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM memberships m JOIN operators o ON o.account_id = m.account_id \
+                         WHERE m.workspace_id = $1 AND m.role::text = 'owner')",
+    )
+    .bind(workspace_id)
+    .fetch_one(&state.db)
+    .await?;
+    let shown = RULES.iter().filter(|r| r.applies(&state.config) && (runs_it || r.name != "server_disk_low"));
+    Ok(shown
         .map(|rule| {
             let s = stored.iter().find(|(name, _, _)| name == rule.name).map(|(_, e, t)| (*e, t.clone()));
             let setting = Setting::of(rule, s);
             json!({ "rule": rule.name, "enabled": setting.enabled, "locked": rule.locked,
                     "thresholds": setting.thresholds })
         })
-        .collect()
+        .collect())
 }
 
 pub async fn rules(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Vec<Value>> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::AlertRead)?;
-    Ok(rules_view(state, &stored_settings(state, workspace_id).await?))
+    rules_view(state, workspace_id).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,7 +281,7 @@ pub async fn put_rules(
     .await?;
     tx.commit().await?;
     alerts::poke();
-    Ok(rules_view(state, &stored_settings(state, workspace_id).await?))
+    rules_view(state, workspace_id).await
 }
 
 // ------------------------------------------------------------------ channels

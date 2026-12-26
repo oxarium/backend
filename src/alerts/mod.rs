@@ -1,4 +1,4 @@
-//! Alerts (OB-02, contract insights.md "Alerts"): ten fixed rules, one
+//! Alerts (OB-02, contract insights.md "Alerts"): twelve fixed rules, one
 //! alert per (rule, target) while its condition holds, one message to the
 //! workspace's channels when it fires and one when it resolves. Two alerts
 //! of one fault are one message ([`one_message`]). And news that is no fault,
@@ -29,6 +29,7 @@ use time::OffsetDateTime;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::config::Config;
 use crate::http::inflight::{PassGate, starved};
 use crate::state::AppState;
 
@@ -51,7 +52,7 @@ pub struct Rule {
 
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 
-pub static RULES: [Rule; 10] = [
+pub static RULES: [Rule; 12] = [
     Rule { name: "deploy_failed", locked: false, thresholds: &[], quiet: None, manual: false, sql: DEPLOY_FAILED },
     Rule {
         name: "error_spike",
@@ -103,8 +104,36 @@ pub static RULES: [Rule; 10] = [
         manual: true,
         sql: LEDGER_INTEGRITY,
     },
+    Rule {
+        name: "cron_failed",
+        locked: false,
+        thresholds: &[],
+        quiet: Some(TEN_MINUTES),
+        manual: false,
+        sql: CRON_FAILED,
+    },
+    Rule {
+        name: "server_disk_low",
+        locked: false,
+        thresholds: &[("used", 0.85, 0.5, 0.98)],
+        quiet: Some(TEN_MINUTES),
+        manual: false,
+        sql: SERVER_DISK_LOW,
+    },
     Rule { name: "credit_low", locked: false, thresholds: &[], quiet: None, manual: false, sql: CREDIT_LOW },
 ];
+
+impl Rule {
+    /// Whether this installation has what the rule is about.
+    pub fn applies(&self, config: &Config) -> bool {
+        match self.name {
+            "credit_low" => config.platform.enabled,
+            "sign_in_unavailable" => config.auth_enabled(),
+            "server_disk_low" => !config.platform.enabled,
+            _ => true,
+        }
+    }
+}
 
 pub fn rule(name: &str) -> Option<&'static Rule> {
     RULES.iter().find(|r| r.name == name)
@@ -125,6 +154,9 @@ struct Condition {
     /// Since when it holds, for a rule that knows it: the alert begins there, not with the pass.
     #[sqlx(default)]
     since: Option<OffsetDateTime>,
+    /// Whether its alert is open, for a rule that ends one later than it begins one ([`holds`]).
+    #[sqlx(default)]
+    open: bool,
 }
 
 // Environment-scoped rules look at production only: preview environments
@@ -288,6 +320,49 @@ SELECT l.workspace_id, l.id::text AS key, 'ledger' AS target_type, l.id::text AS
                     WHERE a.rule = 'ledger_integrity_failed' AND a.key = l.id::text AND a.status = 'resolved'
                       AND a.resolved_at > coalesce(l.integrity_checked_at, '-infinity'))";
 
+/// The last run of a cron job of production that has ended did not succeed; the next one that does
+/// resolves it. One that ended more than a day ago begins no alert: a job that nobody has looked at
+/// for a year is not news on the day of an update.
+const CRON_FAILED: &str = "\
+SELECT s.workspace_id, r.id::text AS key, 'service' AS target_type, s.id::text AS target_id,
+       s.name AS target_name, s.project_id, r.environment_id,
+       CASE WHEN c.state = 'timeout' THEN format('The cron job %s ran out of time', s.name)
+            WHEN c.started_at IS NULL THEN format('The cron job %s did not start', s.name)
+            WHEN c.exit_code IS NOT NULL THEN format('The cron job %s failed with exit code %s', s.name, c.exit_code)
+            ELSE format('The cron job %s was stopped before it ended', s.name) END AS summary,
+       jsonb_build_object('scheduled_for', c.scheduled_for, 'finished_at', c.finished_at, 'state', c.state,
+                          'exit_code', c.exit_code) AS details
+  FROM services s
+  JOIN service_runtimes r ON r.service_id = s.id
+  JOIN environments e ON e.id = r.environment_id AND e.kind = 'production'
+ CROSS JOIN LATERAL (
+       SELECT x.state, x.exit_code, x.scheduled_for, x.started_at, x.finished_at FROM cron_runs x
+        WHERE x.runtime_id = r.id AND x.state IN ('succeeded', 'failed', 'timeout')
+        ORDER BY x.scheduled_for DESC LIMIT 1) c
+ WHERE s.kind = 'cron' AND c.state <> 'succeeded'
+   AND (c.finished_at > now() - interval '1 day'
+        OR EXISTS (SELECT 1 FROM alerts o
+                    WHERE o.rule = 'cron_failed' AND o.key = r.id::text AND o.status = 'firing'))";
+
+/// How full a server of a self-hosted installation is, for the workspaces of those who run it; the
+/// threshold is the workspace's ([`holds`]). In the cloud no workspace has servers of its own.
+const SERVER_DISK_LOW: &str = "\
+SELECT m.workspace_id, m.workspace_id::text || '/' || n.id::text AS key, 'server' AS target_type, n.id::text AS target_id,
+       n.hostname AS target_name, NULL::uuid AS project_id, NULL::uuid AS environment_id,
+       format('The disk of the server %s is %s%% full, %s left', n.hostname, round(100 * u.used / (u.used + u.free)),
+              pg_size_pretty(u.free)) AS summary,
+       jsonb_build_object('used', round(u.used / (u.used + u.free), 4), 'bytes_left', u.free) AS details,
+       EXISTS (SELECT 1 FROM alerts o
+                WHERE o.rule = 'server_disk_low' AND o.key = m.workspace_id::text || '/' || n.id::text
+                   AND o.status = 'firing')
+         AS open
+  FROM nodes n
+ CROSS JOIN LATERAL (SELECT (n.usage->>'disk_bytes_used')::numeric AS used,
+                            (n.usage->>'disk_bytes_available')::numeric AS free) u
+ CROSS JOIN (SELECT DISTINCT o.workspace_id FROM memberships o JOIN operators p ON p.account_id = o.account_id
+              WHERE o.role::text = 'owner') m
+ WHERE n.status <> 'removed' AND u.used + u.free > 0";
+
 /// Nobody could sign in to a workspace's apps for five minutes, because its database does not
 /// answer ([`crate::reach`]). An open one ends when the database answers, not when somebody begins
 /// to restore or move it.
@@ -363,6 +438,11 @@ fn holds(rule: &Rule, c: &Condition, settings: &Settings) -> bool {
         let errors = c.details["errors_5xx"].as_f64().unwrap_or(0.0);
         return errors >= setting.number("min_errors") && errors >= setting.number("error_rate") * requests;
     }
+    if rule.name == "server_disk_low" {
+        // Five points below, so that an alert does not come and go with every build.
+        let until = setting.number("used") - if c.open { 0.05 } else { 0.0 };
+        return c.details["used"].as_f64().is_some_and(|used| used >= until);
+    }
     true
 }
 
@@ -404,7 +484,9 @@ pub async fn pass(state: &AppState) -> Result<Vec<Change>, sqlx::Error> {
     let settings = settings(&mut tx).await?;
     let mut changes = Vec::new();
     for rule in &RULES {
-        let rows: Vec<Condition> = sqlx::query_as(rule.sql).fetch_all(&mut *tx).await?;
+        // What does not apply here, or not any more, holds nowhere.
+        let rows: Vec<Condition> =
+            if rule.applies(&state.config) { sqlx::query_as(rule.sql).fetch_all(&mut *tx).await? } else { Vec::new() };
         let holding: Vec<Condition> = rows.into_iter().filter(|c| holds(rule, c, &settings)).collect();
         reconcile(&mut tx, rule, &holding, &mut changes).await?;
     }
@@ -641,12 +723,39 @@ mod tests {
 
     #[test]
     fn defaults_fill_in_and_locked_rules_stay_on() {
-        let [_, spike, _, crash, _, _, _, _, ledger, credit] = &RULES;
+        let [_, spike, _, crash, _, _, _, _, ledger, cron, disk, credit] = &RULES;
         assert_eq!((spike.name, crash.name, ledger.name), ("error_spike", "crash_loop", "ledger_integrity_failed"));
-        assert_eq!(credit.name, "credit_low");
+        assert_eq!((cron.name, disk.name, credit.name), ("cron_failed", "server_disk_low", "credit_low"));
         let s = Setting::of(spike, Some((true, json!({ "min_errors": 5 }))));
         assert_eq!(Value::Object(s.thresholds), json!({ "error_rate": 0.05, "min_errors": 5.0 }));
         assert!(Setting::of(ledger, Some((false, json!({})))).enabled);
         assert!(!Setting::of(crash, Some((false, json!({})))).enabled);
+    }
+
+    #[test]
+    fn a_disk_alert_ends_five_points_below() {
+        let [.., disk, _] = &RULES;
+        let full = |used: f64, open: bool, setting: Option<Value>| {
+            let workspace_id = Uuid::nil();
+            let c = Condition {
+                workspace_id,
+                key: String::new(),
+                target_type: "server".into(),
+                target_id: String::new(),
+                target_name: "home".into(),
+                project_id: None,
+                environment_id: None,
+                summary: String::new(),
+                details: json!({ "used": used }),
+                since: None,
+                open,
+            };
+            let stored = setting.map(|t| ((workspace_id, disk.name.to_owned()), (true, t)));
+            holds(disk, &c, &stored.into_iter().collect())
+        };
+        assert!(!full(0.84, false, None) && full(0.85, false, None));
+        assert!(full(0.84, true, None) && full(0.81, true, None) && !full(0.79, true, None));
+        let strict = || Some(json!({ "used": 0.6 }));
+        assert!(full(0.61, false, strict()) && full(0.56, true, strict()) && !full(0.54, true, strict()));
     }
 }
