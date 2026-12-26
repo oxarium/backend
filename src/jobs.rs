@@ -127,6 +127,7 @@ async fn steps(state: &AppState) {
     // A bucket that came later or changed, or a server recovered elsewhere (its databases stop archiving).
     step(state, "db::storage::follow", crate::db::storage::follow(state)).await;
     step(state, "db::storage::clear_left", crate::db::storage::clear_left(state)).await;
+    step(state, "apps::backups::tick", crate::apps::backups::tick(state)).await;
     state.limits.prune();
     state.apps.catalogue.forget_unused(crate::apps::catalogue::UNUSED);
     state.sessions.purge_expired();

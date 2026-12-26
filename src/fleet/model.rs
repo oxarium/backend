@@ -1038,6 +1038,16 @@ pub struct WireguardReport {
     pub peers_up: u32,
 }
 
+/// How far a server is with something that it does for the disks of an app (app-backups.md "Server agent").
+#[derive(Debug, Deserialize)]
+pub struct DisksReport {
+    pub operation_id: Uuid,
+    pub phase: String,
+    pub done_bytes: u64,
+    /// Of so many. `0`: nobody knows yet.
+    pub bytes: u64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Report {
     pub observed_generation: u64,
@@ -1053,6 +1063,8 @@ pub struct Report {
     /// Chunks whose upload is complete.
     #[serde(default)]
     pub log_chunks: Vec<String>,
+    #[serde(default)]
+    pub disks: Vec<DisksReport>,
 }
 
 #[derive(Debug, Serialize)]

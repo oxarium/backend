@@ -44,6 +44,8 @@ const MAX_REPORTED_INSTANCES: usize = 1000;
 const MAX_REPORTED_OPERATIONS: usize = 1000;
 const MESSAGE_MAX: usize = 1024;
 const RESULT_MAX_BYTES: usize = 16 * 1024;
+/// That of a backup of an app's disks names the others of its set.
+const DISKS_RESULT_MAX_BYTES: usize = 256 * 1024;
 /// A desired state longer than this is worth a line in the log.
 const DESIRED_LONG: usize = 1024 * 1024;
 const MAX_REPORTED_VOLUMES: usize = 1000;
@@ -499,7 +501,9 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         }
         hostname = node.hostname;
         let mut instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
-        let operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
+        let mut operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
+        let sets: Vec<Uuid> = operations.iter().filter_map(crate::apps::backups::set_of).collect();
+        let sets = if sets.is_empty() { Vec::new() } else { repo::app_backups::sets(&mut *tx, &sets).await? };
         let db_ids: Vec<Uuid> =
             instances.iter().filter(|i| i.kind == "postgres").filter_map(|i| spec::database_id(&i.spec)).collect();
         let keys = if db_ids.is_empty() { Vec::new() } else { repo::databases::backup_keys(&mut *tx, &db_ids).await? };
@@ -520,6 +524,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         // Back before the injections below, which take connections of their own.
         conn.done();
         inject_backup_secrets(state, &mut instances, &keys)?;
+        crate::apps::backups::inject(state, &mut operations, &sets);
         inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
         inject_database_memory(state, &mut instances, node.agent_version.as_deref(), node.memory_bytes);
         inject_app_memory(&mut instances, node.pool, node.memory_bytes);
@@ -837,18 +842,16 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
             app: i.app.as_ref().map(crate::fleet::model::AppReport::stored),
         })
         .collect();
-    let operations: Vec<(Uuid, &'static str, Option<String>, Option<Value>)> = report
-        .operations
-        .into_iter()
-        .map(|o| {
-            let result = o.result.map(|r| {
-                if serde_json::to_vec(&r).map(|b| b.len()).unwrap_or(usize::MAX) > RESULT_MAX_BYTES {
-                    json!({ "truncated": true })
-                } else {
-                    r
-                }
-            });
-            (o.id, o.state.as_state().as_str(), clip(o.message), result)
+    let mut operations: Vec<OperationResult> =
+        report.operations.into_iter().map(|o| (o.id, o.state.as_state().as_str(), clip(o.message), o.result)).collect();
+
+    let disks: Vec<(Uuid, Value)> = report
+        .disks
+        .iter()
+        .take(MAX_REPORTED_OPERATIONS)
+        .map(|of| {
+            let phase: String = of.phase.chars().take(32).collect();
+            (of.operation_id, json!({ "phase": phase, "done_bytes": of.done_bytes, "bytes": of.bytes }))
         })
         .collect();
 
@@ -885,7 +888,13 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         })
         .collect();
     repo::service_metrics::record_app_reports(&mut tx, &apps_before, &apps_after).await?;
+    leave_out_long(&mut tx, node_id, &mut operations).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
+    repo::app_backups::record_progress(&mut *tx, node_id, &disks).await?;
+    if finished > 0 && crate::apps::on(&state.config) {
+        // What it does next is in its state at once: the generation goes up below.
+        crate::apps::backups::turn(&mut tx, state, node_id).await?;
+    }
     let DatabaseChanges { pools: pools_changed, on_its_own, apps: app_databases_changed } =
         record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
     // Releases that wait for a database of theirs in one of these.
@@ -970,6 +979,36 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         state.fleet.forget_node(node_id);
     }
     Ok(ReportResponse { server_time: OffsetDateTime::now_utc(), report_interval_seconds: REPORT_INTERVAL_SECONDS })
+}
+
+/// `(id, state, message, result)`
+type OperationResult = (Uuid, &'static str, Option<String>, Option<Value>);
+
+/// A result that is longer than one of its kind may be is not kept.
+async fn leave_out_long(
+    conn: &mut sqlx::PgConnection,
+    node_id: Uuid,
+    operations: &mut [OperationResult],
+) -> AppResult<()> {
+    let bytes = |result: &Value| serde_json::to_vec(result).map_or(usize::MAX, |b| b.len());
+    let results = operations.iter_mut().filter_map(|(id, _, _, result)| Some((*id, result.as_mut()?)));
+    let long: Vec<(Uuid, usize, &mut Value)> = results
+        .map(|(id, result)| (id, bytes(result), result))
+        .filter(|(_, bytes, _)| *bytes > RESULT_MAX_BYTES)
+        .collect();
+    if long.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = long.iter().map(|(id, ..)| *id).collect();
+    let kinds = repo::fleet::operation_kinds(conn, node_id, &ids).await?;
+    for (id, bytes, result) in long {
+        let of_disks = kinds.iter().any(|(of, kind)| *of == id && kind.starts_with("disks."));
+        let most = if of_disks { DISKS_RESULT_MAX_BYTES } else { RESULT_MAX_BYTES };
+        if bytes > most {
+            *result = json!({ "truncated": true });
+        }
+    }
+    Ok(())
 }
 
 fn unique_names(backups: &[crate::fleet::model::BackupReport]) -> bool {

@@ -1886,7 +1886,8 @@ pub async fn unhandled_operations(db: impl PgExecutor<'_>, limit: i64) -> Result
     sqlx::query_as(
         "SELECT id, kind, state, database_id, volume_id, params, message FROM operations \
          WHERE handled_at IS NULL AND state IN ('succeeded', 'failed') \
-           AND kind NOT IN ('instance.restart', 'instance.run', 'image.prune') \
+           AND kind NOT IN ('instance.restart', 'instance.run', 'image.prune', 'disks.backup', 'disks.restore', \
+                            'disks.check') \
          ORDER BY id LIMIT $1",
     )
     .bind(limit)

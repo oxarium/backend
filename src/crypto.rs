@@ -255,6 +255,10 @@ pub enum Aad<'a> {
     DeploymentContainers {
         deployment_id: Uuid,
     },
+    /// What the backups of an app's disks are sealed with (32 bytes).
+    AppBackupKey {
+        set_id: Uuid,
+    },
     /// The private key of a certificate the HTTP routers serve (PEM).
     CertificateKey {
         certificate_id: Uuid,
@@ -420,6 +424,10 @@ impl Aad<'_> {
             Self::DeploymentContainers { deployment_id } => {
                 out.extend_from_slice(b"deployment-containers/v1/");
                 out.extend_from_slice(deployment_id.as_bytes());
+            }
+            Self::AppBackupKey { set_id } => {
+                out.extend_from_slice(b"app-backup-key/v1/");
+                out.extend_from_slice(set_id.as_bytes());
             }
             Self::CertificateKey { certificate_id } => {
                 out.extend_from_slice(b"certificate-key/v1/");
