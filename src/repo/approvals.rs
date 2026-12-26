@@ -407,3 +407,8 @@ pub async fn consume_retry(
     .await?;
     Ok(done.rows_affected() == 1)
 }
+
+/// Somebody has said yes to something that certainly did not happen: these can be used within their hour after all.
+pub async fn give_back(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE approvals SET consumed_at = NULL WHERE id = ANY($1)").bind(ids).execute(db).await.map(|_| ())
+}

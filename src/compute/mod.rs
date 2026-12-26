@@ -8,6 +8,7 @@ pub mod builds;
 pub mod config;
 pub mod controller;
 pub mod domains;
+pub mod exec;
 pub mod hostnames;
 pub mod image_lookup;
 pub mod jobs;
@@ -37,6 +38,8 @@ use crate::state::AppState;
 
 #[derive(Default)]
 pub struct Compute {
+    /// The calls of this process that wait for a command in a container.
+    pub exec: exec::Exec,
     /// The HTTP routes generation and its cached snapshot.
     pub routes: RoutesHub,
     /// The controller owes the HTTP routers a routes-generation bump.
@@ -427,6 +430,7 @@ pub async fn maintenance(state: &AppState) {
         tracing::warn!(error = ?err, "queueing image prunes failed");
     }
     retention::maintenance(state).await;
+    exec::maintenance(state).await;
     domains::spawn_maintenance(state);
     logs::maintenance(state).await;
     builds::run(state).await;

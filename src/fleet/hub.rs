@@ -203,6 +203,7 @@ pub async fn run_listener(state: AppState) {
             crate::service::data_revocations::PROJECTS_CHANNEL,
             crate::service::data_revocations::REVOCATIONS_CHANNEL,
             crate::repo::data_api::GENERATION_CHANNEL,
+            repo::commands::CHANNEL,
         ];
         if let Err(err) = listener.listen_all(channels).await {
             tracing::warn!(error = %err, "LISTEN failed; retrying");
@@ -233,6 +234,11 @@ pub async fn run_listener(state: AppState) {
                             // still answer at their deadline).
                             if let Ok(seq) = notification.payload().parse::<i64>() {
                                 state.data_on.heard(seq);
+                            }
+                        } else if notification.channel() == repo::commands::CHANNEL {
+                            // Whoever waits for one looks by themselves too.
+                            if let Ok(id) = Uuid::parse_str(notification.payload()) {
+                                state.compute.exec.news(&[id]);
                             }
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {

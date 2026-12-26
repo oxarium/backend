@@ -3311,6 +3311,7 @@ async fn approvals_allow_every_contract_action() {
         "service.update",
         "service.remove",
         "service.run",
+        "service.exec",
         "user.ban",
         "user.unban",
         "billing.connection",

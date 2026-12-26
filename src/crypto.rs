@@ -91,6 +91,18 @@ pub fn derive(key: &[u8], label: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// HMAC-SHA256 of several parts under `key`, each with its length: `ab` and `c` are not `a` and `bc`.
+#[allow(clippy::expect_used, reason = "HMAC accepts keys of any length")]
+fn mac_of<'a>(key: &[u8], parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    for part in parts {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
 /// `X-Oxarium-Source` for a request of the control plane to `environment_id`
 /// on a router's internal listener: `<environment_id>;<unix_seconds>;<signature>`.
 pub fn internal_source(key: &[u8; 32], environment_id: Uuid, unix_seconds: i64) -> String {
@@ -254,6 +266,10 @@ pub enum Aad<'a> {
     /// The containers of an app with every value filled in (JSON object).
     DeploymentContainers {
         deployment_id: Uuid,
+    },
+    /// What is secret of a command in a container: `env` and `stdin` (JSON object).
+    ServiceCommand {
+        command_id: Uuid,
     },
     /// The private key of a certificate the HTTP routers serve (PEM).
     CertificateKey {
@@ -421,6 +437,10 @@ impl Aad<'_> {
                 out.extend_from_slice(b"deployment-containers/v1/");
                 out.extend_from_slice(deployment_id.as_bytes());
             }
+            Self::ServiceCommand { command_id } => {
+                out.extend_from_slice(b"service-command/v1/");
+                out.extend_from_slice(command_id.as_bytes());
+            }
             Self::CertificateKey { certificate_id } => {
                 out.extend_from_slice(b"certificate-key/v1/");
                 out.extend_from_slice(certificate_id.as_bytes());
@@ -551,6 +571,8 @@ pub struct Keyring {
     /// MAC key of the links to files (`files.rs`), and those of the previous encryption keys.
     file_link_key: [u8; 32],
     previous_file_link_keys: Vec<[u8; 32]>,
+    /// MAC key of commands that wait for a person's yes (`service/commands.rs`).
+    command_key: [u8; 32],
 }
 
 impl Keyring {
@@ -566,6 +588,7 @@ impl Keyring {
             internal_source_key: derive(&current.key, b"http-router-internal-source/v1"),
             file_link_key: file_link(current),
             previous_file_link_keys: previous.iter().map(file_link).collect(),
+            command_key: derive(&current.key, b"service-command/v1"),
         }
     }
 
@@ -579,6 +602,11 @@ impl Keyring {
     pub fn is_file_link_mac(&self, said: &[u8], mac: &[u8]) -> bool {
         let keys = std::iter::once(&self.file_link_key).chain(&self.previous_file_link_keys);
         bool::from(keys.fold(Choice::from(0), |ours, key| ours | derive(key, said).as_slice().ct_eq(mac)))
+    }
+
+    /// The MAC of a command that waits for a person's yes, secrets included: with it alone nobody can try values.
+    pub fn command_mac<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
+        mac_of(&self.command_key, parts)
     }
 
     /// The key the HTTP routers verify `X-Oxarium-Source` with: derived from

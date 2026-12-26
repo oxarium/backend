@@ -51,6 +51,8 @@ pub const EGRESS_TO_SINCE: (u64, u64, u64) = (0, 5, 0);
 /// The first agent version that runs the containers of a compose file and the databases of apps
 /// (fleet-protocol.md "Containers of a compose file"). An older one refuses each of these fields.
 pub const APPS_SINCE: (u64, u64, u64) = (0, 6, 0);
+/// The first agent version that runs a command in a container (exec.md, "The server agent").
+pub const EXEC_SINCE: (u64, u64, u64) = (0, 7, 0);
 
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.
