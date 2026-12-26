@@ -12,6 +12,7 @@ use http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
 
 use crate::error::{AppError, AppResult, FieldError};
+use crate::http::inflight::Slot;
 use crate::netutil;
 use crate::principal::{AccountPrincipal, Caller, Principal};
 use crate::service::{ClientMeta, auth};
@@ -88,6 +89,14 @@ pub fn enforce_mfa(parts: &Parts, account: &AccountPrincipal) -> AppResult<()> {
     Ok(())
 }
 
+/// The caller of `parts`, whose slot learns who that is.
+fn caller(parts: &Parts, principal: Principal, ip: Option<IpAddr>) -> Caller {
+    if let Some(slot) = parts.extensions.get::<Slot>() {
+        slot.note_person(principal.person());
+    }
+    Caller { principal, ip }
+}
+
 /// Any authenticated caller: an API token (`Authorization: Bearer oxt_...`,
 /// takes precedence) or a session cookie.
 pub struct Auth(pub Caller);
@@ -99,13 +108,13 @@ impl FromRequestParts<AppState> for Auth {
         let ip = client_ip(parts, state);
         if let Some(token) = bearer(&parts.headers) {
             let principal = auth::authenticate_token(state, token?, ip).await?;
-            return Ok(Auth(Caller { principal: Principal::Token(principal), ip }));
+            return Ok(Auth(caller(parts, Principal::Token(principal), ip)));
         }
         let cookie =
             session_cookie(&parts.headers, state.config.cookie_name()).ok_or_else(AppError::unauthenticated)?;
         let account = auth::authenticate_session(state, &cookie).await?;
         enforce_mfa(parts, &account)?;
-        Ok(Auth(Caller { principal: Principal::Account(account), ip }))
+        Ok(Auth(caller(parts, Principal::Account(account), ip)))
     }
 }
 
@@ -131,7 +140,7 @@ impl FromRequestParts<AppState> for Human {
             session_cookie(&parts.headers, state.config.cookie_name()).ok_or_else(AppError::unauthenticated)?;
         let account = auth::authenticate_session(state, &cookie).await?;
         enforce_mfa(parts, &account)?;
-        Ok(Human { caller: Caller { principal: Principal::Account(account.clone()), ip }, account, cookie })
+        Ok(Human { caller: caller(parts, Principal::Account(account.clone()), ip), account, cookie })
     }
 }
 
@@ -160,7 +169,7 @@ impl FromRequestParts<AppState> for OperatorAuth {
             return Err(AppError::not_found());
         }
         enforce_mfa(parts, &account)?;
-        Ok(OperatorAuth { caller: Caller { principal: Principal::Account(account.clone()), ip }, account })
+        Ok(OperatorAuth { caller: caller(parts, Principal::Account(account.clone()), ip), account })
     }
 }
 

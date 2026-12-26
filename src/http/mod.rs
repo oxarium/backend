@@ -1,5 +1,6 @@
 //! HTTP layer: router, middleware stack, extractors and handlers.
 
+pub mod answers;
 pub mod bodies;
 pub mod cookies;
 pub mod extract;

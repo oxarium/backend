@@ -19,17 +19,22 @@
 //! after its commit) stays `500`: the contract lets clients retry `503`s.
 //! Agents treat every `5xx` alike (fleet-protocol.md: backoff, `Retry-After`
 //! as the floor), so the agent listener answers all of them `503 overloaded`.
+//!
+//! A slot is given back when the answer is made. What a large one holds until
+//! its client has taken it is counted beside ([`InFlight::with_answers`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, PoolExhausted};
+use crate::http::answers::Answers;
 
 /// How long a long-poll that woke up may wait for a slot before it is shed.
 const REACQUIRE_WAIT: Duration = Duration::from_secs(10);
@@ -49,6 +54,7 @@ struct Limits {
     reacquire_wait: Duration,
     /// Pool timeouts of unsafe requests become `503 overloaded` too.
     retryable_writes: bool,
+    answers: Option<Answers>,
 }
 
 impl InFlight {
@@ -61,12 +67,19 @@ impl InFlight {
             semaphore: Arc::new(Semaphore::new(limit)),
             reacquire_wait: REACQUIRE_WAIT,
             retryable_writes: false,
+            answers: None,
         }))
     }
 
     /// For clients that retry every `5xx` the same way (node agents).
     pub fn with_retryable_writes(mut self) -> Self {
         Arc::make_mut(&mut self.0).retryable_writes = true;
+        self
+    }
+
+    /// Counts the listener's large answers in `answers`.
+    pub fn with_answers(mut self, answers: Answers) -> Self {
+        Arc::make_mut(&mut self.0).answers = Some(answers);
         self
     }
 
@@ -89,11 +102,17 @@ pub struct Slot(Arc<Held>);
 struct Held {
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     limiter: InFlight,
+    person: OnceLock<Uuid>,
 }
 
 impl Slot {
     fn new(permit: OwnedSemaphorePermit, limiter: InFlight) -> Self {
-        Self(Arc::new(Held { permit: Mutex::new(Some(permit)), limiter }))
+        Self(Arc::new(Held { permit: Mutex::new(Some(permit)), limiter, person: OnceLock::new() }))
+    }
+
+    /// Notes who the request is from, once that is known: a large answer counts among that person's.
+    pub fn note_person(&self, person: Uuid) {
+        let _ = self.0.person.set(person);
     }
 
     fn permit(&self) -> MutexGuard<'_, Option<OwnedSemaphorePermit>> {
@@ -203,11 +222,14 @@ pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next
     let slot = Slot::new(permit, limiter);
     req.extensions_mut().insert(slot.clone());
     let (response, recorded) = run_tracked(req, next).await;
-    drop(slot);
-    if (retryable || !recorded) && response.extensions().get::<PoolExhausted>().is_some() {
+    let again = retryable || !recorded;
+    if again && response.extensions().get::<PoolExhausted>().is_some() {
         return AppError::overloaded().into_response();
     }
-    response
+    match &slot.0.limiter.0.answers {
+        Some(answers) => answers.keep(response, slot.0.person.get().copied(), again),
+        None => response,
+    }
 }
 
 /// Background passes deferred in a row at most, before one runs anyway.

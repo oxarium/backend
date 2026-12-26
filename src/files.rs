@@ -11,6 +11,7 @@
 use std::fmt::Display;
 use std::time::Duration;
 
+use axum::Extension;
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use data_encoding::BASE64URL_NOPAD;
@@ -25,6 +26,7 @@ use uuid::Uuid;
 use crate::crypto::Keyring;
 use crate::db::s3::{ChannelBody, S3Client};
 use crate::error::{AppError, AppResult};
+use crate::http::answers::InPieces;
 use crate::state::AppState;
 
 /// Files this process passes on at a time.
@@ -171,7 +173,7 @@ fn attachment(name: &str, length: u64, body: Body) -> Response {
         (CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
         (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
     ];
-    (headers, body).into_response()
+    (headers, Extension(InPieces), body).into_response()
 }
 
 /// The `length` bytes of `from` as an answer: a piece is taken from the storage once there is room
