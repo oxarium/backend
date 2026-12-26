@@ -447,7 +447,8 @@ services:
     let settings = settings(r#"{"values": {"MAILDB": {"ask": "Password", "optional": true}}}"#);
     let given = Given { settings: Some(&settings), ..Given::default() };
     let open = plan(file, &given);
-    assert_eq!((said(&open.errors), asked(&open)[0].1), (vec!["- values.MAILDB needs_answer"], false));
+    assert_eq!(said(&open.errors), ["- values.MAILDB needs_answer"]);
+    assert!(!asked(&open)[0].1);
     let answers = values(&[("MAILDB", "x")]);
     let answered = plan(file, &Given { answers: &answers, ..given });
     assert_eq!((said(&answered.errors), asked(&answered)), (vec![], asked(&open)));
