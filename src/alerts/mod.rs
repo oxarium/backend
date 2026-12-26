@@ -10,6 +10,7 @@
 //! is one indexed query; nothing is kept per project.
 
 pub mod links;
+pub mod message;
 pub mod telegram;
 
 use std::collections::{HashMap, HashSet};
