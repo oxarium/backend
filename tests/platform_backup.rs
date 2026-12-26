@@ -17,8 +17,10 @@ use std::time::Duration;
 
 use common::TestApp;
 use common::s3::{BUCKET, FakeS3};
+use oxarium_backend::apps::backups;
 use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
 use oxarium_backend::platform_backup::{Reader, RecoveryKey, Refused, bundle, recover, retention, tables};
+use oxarium_backend::repo::app_backups::{self, Place};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -205,6 +207,56 @@ async fn a_backup_goes_to_the_bucket_once_and_opens_with_its_key_only() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let rotated = run::run(config, &app.db, &scratch.options(&pg_dump, &other, Trigger::Timer)).await.unwrap();
     assert!(matches!(rotated, Outcome::Written { .. }), "{rotated:?}");
+}
+
+/// The disks of apps are backed up with keys that only this database has. Should the server be lost, nobody
+/// could read what the bucket holds, unless a backup of the platform has them too.
+#[tokio::test]
+async fn the_key_of_an_apps_backups_is_safe_when_the_bucket_has_it() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let node = app.ready_node(&fleet, &owner.auth, "system", "server-1").await.node_id.unwrap();
+    let (project, environment) = app.create_project(&owner.auth, owner.workspace_id, "Notes").await;
+    let installed = "INSERT INTO project_apps (project_id, installed_by_type, installed_by_name) \
+                     VALUES ($1, 'system', 'system')";
+    sqlx::query(installed).bind(project).execute(&app.owner_db).await.unwrap();
+    let path = format!("/v1/projects/{project}/app/backups");
+    let is_safe = async || app.get(&path, &owner.auth).await.body["key_saved"].clone();
+    let (scratch, key) = (Scratch::new(), RecoveryKey::generate().unwrap());
+    let run = async |trigger| {
+        // Names are never used twice, and have whole seconds.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, trigger)).await
+    };
+
+    assert!(matches!(run(Trigger::Timer).await.unwrap(), Outcome::Written { .. }));
+    assert_eq!(run(Trigger::Timer).await.unwrap(), Outcome::Unchanged);
+    assert_eq!(is_safe().await, serde_json::Value::Null, "there is no key yet");
+    let mut tx = app.db.begin().await.unwrap();
+    let of = app_backups::app(&mut *tx, environment).await.unwrap().unwrap();
+    let place = Place::of(app.state.config.databases.backup.as_ref().unwrap());
+    let set = backups::set_for(&mut tx, &app.state, &of, node, &place).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(is_safe().await, false, "the last backup of the platform is from before");
+
+    // A file lies wherever somebody put it, and one that did not arrive is none.
+    run(Trigger::File(scratch.0.join("by-hand"))).await.unwrap();
+    s3.cut_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(run(Trigger::Timer).await.is_err());
+    s3.cut_uploads.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(is_safe().await, false);
+
+    // The next one is due because of it.
+    let Outcome::Written { object, .. } = run(Trigger::Timer).await.unwrap() else { panic!("nothing has changed") };
+    let body = s3.bodies.lock().unwrap()[&object].clone();
+    let rows = rows_of(&pg_dump, &open(&body, &key).unwrap()[2].1, &scratch.0);
+    let sealed = data_encoding::HEXLOWER.encode(&set.sealed);
+    assert!(rows.lines().any(|row| row.contains(&set.id.to_string()) && row.contains(&sealed)), "it has the key");
+    assert_eq!(is_safe().await, true);
+    assert_eq!(run(Trigger::Timer).await.unwrap(), Outcome::Unchanged, "that alone is no change");
 }
 
 #[tokio::test]

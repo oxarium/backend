@@ -299,8 +299,13 @@ async fn attempt(config: &Config, db: &Db, opts: &Options, row: &mut Option<Uuid
         .await
         .map_err(|e| format!("database: {e}"))?;
     *row = Some(id);
+    // The keys of the apps' backups that this one is the first to have: read before the dump begins.
+    let keys = crate::repo::app_backups::unsaved_keys(db).await.map_err(|e| format!("database: {e}"))?;
     let started = OffsetDateTime::now_utc();
     let (object, bytes) = write(config, db, opts, s3.as_ref(), &ours, started).await?;
+    if s3.is_some() {
+        crate::repo::app_backups::keys_saved(db, &keys).await.map_err(|e| format!("database: {e}"))?;
+    }
     let object_key = s3.is_some().then_some(object.as_str());
     sqlx::query(
         "UPDATE platform_backups SET finished_at = now(), object_key = $2, bytes = $3, fingerprint = $4 WHERE id = $1",
