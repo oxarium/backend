@@ -72,7 +72,7 @@ async fn variables_crud_and_validation() {
     assert!(set.body.get("value").is_none());
     assert_eq!(set.body["updated_by"]["type"], "account");
 
-    for bad in ["lower", "1ABC", "WITH-DASH", &"A".repeat(129)] {
+    for bad in ["1ABC", "WITH-DASH", "with.dot", &"A".repeat(129)] {
         app.put(&format!("/v1/environments/{preview}/variables/{bad}"), &owner.auth, json!({ "value": "v" }))
             .await
             .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
@@ -95,14 +95,20 @@ async fn variables_crud_and_validation() {
         .await
         .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 
+    // Compose files have names in small letters. Such a one is another variable than that in capitals.
+    app.put(&format!("/v1/environments/{preview}/variables/database_url"), &owner.auth, json!({ "value": "other" }))
+        .await
+        .assert(StatusCode::OK, "");
+
     let list = app.get(&format!("/v1/environments/{preview}/variables"), &owner.auth).await;
-    let keys: Vec<&str> = list.body["data"].as_array().unwrap().iter().map(|v| v["key"].as_str().unwrap()).collect();
-    assert_eq!(keys, vec!["DATABASE_URL", "MAX"]);
+    let mut keys: Vec<_> = list.body["data"].as_array().unwrap().iter().map(|v| v["key"].as_str().unwrap()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["DATABASE_URL", "MAX", "database_url"]);
 
     let envs = app.get(&format!("/v1/projects/{project}/environments"), &owner.auth).await;
     let names: Vec<&str> = envs.body["data"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["production", "pr-42"]);
-    assert_eq!(envs.body["data"][1]["variables_count"], 2);
+    assert_eq!(envs.body["data"][1]["variables_count"], 3);
 
     app.delete(&format!("/v1/environments/{preview}/variables/MAX"), &owner.auth)
         .await

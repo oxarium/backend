@@ -135,13 +135,13 @@ pub fn is_environment_name(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// `^[A-Z_][A-Z0-9_]{0,127}$`
+/// `^[A-Za-z_][A-Za-z0-9_]{0,127}$`
 pub fn is_variable_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 128
-        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
-        && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        && !bytes[0].is_ascii_digit()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 pub fn parse_uuid(raw: &str) -> Option<Uuid> {
@@ -387,8 +387,11 @@ mod tests {
     fn patterns() {
         assert!(is_variable_key("DATABASE_URL"));
         assert!(is_variable_key("_X1"));
-        assert!(!is_variable_key("1X"));
-        assert!(!is_variable_key("lower"));
+        assert!(is_variable_key("lower"));
+        assert!(is_variable_key("mixedCase_2"));
+        for bad in ["", "1X", "a-b", "a.b", "a b", "ä"] {
+            assert!(!is_variable_key(bad), "{bad}");
+        }
         assert!(!is_variable_key(&"A".repeat(129)));
         assert!(is_environment_name("pr-12"));
         assert!(!is_environment_name("-x"));

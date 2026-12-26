@@ -128,7 +128,7 @@ fn number(value: &Value, range: std::ops::RangeInclusive<u32>) -> Result<u32, &'
     }
 }
 
-/// `^[A-Z_][A-Z0-9_]{0,127}$`
+/// `^[A-Za-z_][A-Za-z0-9_]{0,127}$`
 fn is_env_name(name: &str) -> bool {
     crate::validation::is_variable_key(name)
 }
