@@ -272,7 +272,7 @@ async fn a_pasted_file_becomes_a_running_app() {
     assert_eq!(check.body["web"], json!([{ "service": "web", "port": 3000 }]), "{}", check.text);
     let volumes: Vec<&str> =
         check.body["volumes"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap()).collect();
-    assert_eq!(volumes, ["data", "files"], "{}", check.text);
+    assert_eq!(volumes, ["files", "data"], "{}", check.text);
 
     let (_, environment, deployment) = server.install(json!({ "compose": file, "name": "Notes" })).await;
     // The database first, then the job that sets it up, then the page.
