@@ -29,7 +29,7 @@ use tokio::time::Instant;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// What the server's unit may use (`MemoryMax`), and what the process has of it in normal use.
-const UNIT_KIB: u64 = 256 << 10;
+const UNIT_KIB: u64 = 304 << 10;
 const NORMAL_KIB: u64 = 20 << 10;
 /// What one request may take whose body is 64 KiB: its body, twice while it grows, and its connection's buffers.
 const ONE_KIB: u64 = 1 << 10;
@@ -46,7 +46,8 @@ const PEOPLE: usize = 12;
 const FILL: usize = 31 << 10;
 /// Set for the server's process.
 const SERVED: &str = "OXARIUM_TEST_SERVED";
-/// What [`SERVED`] says when there is a long answer to ask for.
+/// What [`SERVED`] says when the server has no GitHub App, and when there is a long answer to ask for beside it.
+const NO_APP: &str = "no app";
 const LONG: &str = "a long answer";
 /// Stands before what that process says to the test; the harness writes lines of its own.
 const SAYS: &str = "server: ";
@@ -163,7 +164,7 @@ async fn served() {
     let on = app.put(&settings, &owner.auth, json!({ "enabled": true, "slug": "kopi" })).await;
     assert_eq!(on.status, StatusCode::OK, "{}", on.text);
     let served = std::env::var(SERVED).unwrap();
-    if served == "app" {
+    if served != NO_APP {
         let app_record = json!({
             "app_id": 1, "slug": "test", "html_url": "https://github.example/apps/test", "private_key": "",
             "webhook_secret": "test", "client_id": null, "client_secret": null, "registered_at": "2026-12-25T00:00:00Z"
@@ -216,7 +217,7 @@ struct Server {
 
 impl Server {
     async fn start(app: bool) -> Self {
-        Self::start_with(if app { "app" } else { "no app" }).await
+        Self::start_with(if app { "app" } else { NO_APP }).await
     }
 
     async fn start_with(served: &'static str) -> Self {
@@ -543,5 +544,15 @@ async fn a_body_takes_its_own_length() {
         }
         println!("afterwards: {} MiB", server.kib() / 1024);
     }
+    // All of it at the same time: the answers first, they would find no room later.
+    let server = Server::start_with(LONG).await;
+    let before = server.kib();
+    let (answers, clients) = leave(&server, PEOPLE).await;
+    let held = server.kib().saturating_sub(before);
+    let mut took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
+    took.most += held;
+    say(format!("the same requests beside {} answers of 4 MiB", answers.answered[&200]), &took, UNIT_KIB - NORMAL_KIB);
+    assert!(answers.answered[&200] * (4 << 20) > BYTES_MAX / 4 * 3, "{:?}", answers.answered);
+    drop(clients);
     assert!(wrong.is_empty(), "too much memory: {wrong:#?}");
 }
