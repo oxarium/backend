@@ -47,6 +47,7 @@ const READ: u64 = 8 * 1024 - 1;
 
 /// How much of an answer the kernel takes ahead of what it can send, beside one segment. For a client that does not read
 /// it would hold up to 4 MiB, and nobody counts that ([`crate::http::answers`]).
+#[cfg(target_os = "linux")]
 const UNSENT: u32 = 32 * 1024;
 
 /// So many connections are read as hyper would read them, up to [`MAX_BUF_SIZE`] at a time: the first that fill a read,
@@ -173,10 +174,6 @@ pub async fn listener(name: &str, addr: SocketAddr) -> Result<tokio::net::TcpLis
 }
 
 pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>) {
-    // Every connection has it from its listener.
-    if let Err(err) = socket2::SockRef::from(&listener).set_tcp_notsent_lowat(UNSENT) {
-        tracing::warn!(error = %err, "cannot limit how much of an answer the kernel holds");
-    }
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -210,6 +207,11 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                 };
                 if let Err(err) = stream.set_nodelay(true) {
                     tracing::debug!(error = %err, "set_nodelay failed");
+                }
+                // Not once on the listener: whoever had connected before that would have no limit.
+                #[cfg(target_os = "linux")]
+                if let Err(err) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(UNSENT) {
+                    tracing::debug!(error = %err, "cannot limit how much of an answer the kernel holds");
                 }
                 let (app, leaving) = (app.clone(), leaving.clone());
                 let asked = Arc::new(AtomicBool::new(false));
@@ -356,6 +358,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_kernel_takes_little_of_an_answer_that_nobody_reads() {
         const LONG: usize = 32 * 1024 * 1024;
@@ -365,6 +368,7 @@ mod tests {
         // What the client's own kernel takes is no part of it.
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(200_000).unwrap();
+        // It is connected before the server's own task has begun.
         let mut client = socket.connect(addr).await.unwrap();
         // Read once, fast: from then on the kernel would take megabytes ahead of the client.
         for read in [true, false] {
@@ -380,6 +384,7 @@ mod tests {
     }
 
     /// What the kernel holds of the answers sent from `addr`, from its own list.
+    #[cfg(target_os = "linux")]
     fn unsent_at(addr: SocketAddr) -> u64 {
         let here = format!("0100007F:{:04X}", addr.port());
         let list = std::fs::read_to_string("/proc/net/tcp").unwrap();
