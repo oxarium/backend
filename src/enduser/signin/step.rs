@@ -25,7 +25,7 @@ use crate::enduser::factors::{
 use crate::enduser::flow::{self, Flow, token_hash};
 use crate::enduser::pages::{APP_CODE, Page, T, html_to};
 use crate::enduser::provider::Person;
-use crate::enduser::store::{self, Attempt, NewSession, Rehash, Session, User, Way};
+use crate::enduser::store::{self, Attempt, Login, NewSession, Rehash, Session, User, Way};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, limit_tripped, notices, passkeys};
 use crate::error::{AppError, AppResult};
@@ -155,7 +155,8 @@ enum Waits {
 
 /// Signs `proven` in and goes on with the flow, or asks for their second step first. `None`: the attempt of their
 /// password is over ([`Attempt`]). It is counted, and the caller answers exactly like a wrong one. Or their passkey is
-/// gone, or what it has signed was used before: then nothing more is asked, for it was to be both steps.
+/// gone, or what it has signed was used before: then nothing more is asked, for it was to be both steps. Or the login
+/// that they came with is gone.
 pub(super) async fn sign_in(
     state: &AppState,
     ctx: &Ctx,
@@ -181,7 +182,7 @@ pub(super) async fn sign_in(
             Waits::Not => {}
         }
     }
-    Err(AppError::internal("sign-in session not opened"))
+    if proven.way.login.is_some() { Ok(None) } else { Err(AppError::internal("sign-in session not opened")) }
 }
 
 /// [`sign_in`] of somebody who typed no password.
@@ -194,7 +195,7 @@ pub(super) async fn signed_in(
 ) -> Response {
     match sign_in(state, ctx, conn, (c, pre), proven).await {
         Ok(Some(page)) => page,
-        Ok(None) => failure_page(ctx, c.lang, AppError::internal("sign-in session not opened")),
+        Ok(None) => start_over(ctx, c, T::Expired),
         Err(err) => failure_page(ctx, c.lang, err),
     }
 }
@@ -203,11 +204,15 @@ pub(super) async fn signed_in(
 #[derive(Serialize, Deserialize)]
 struct Waiting {
     amr: String,
+    /// The login that they came with: its provider, issuer and subject.
     provider: Option<String>,
+    issuer: Option<String>,
+    subject: Option<String>,
     /// Since when the password that they typed is the password: with another one meanwhile the ticket is good for
     /// nothing.
     set_at: Option<String>,
     password: Option<NewPassword>,
+    /// The login that is connected with it.
     login: Option<Person>,
 }
 
@@ -225,9 +230,12 @@ impl Waiting {
             // The page has the flow.
             Then::Login(person) => (None, Some(Person { flow: String::new(), ..person.clone() })),
         };
+        let came = proven.way.login;
         Self {
             amr: proven.way.amr.to_owned(),
-            provider: proven.way.provider.map(str::to_owned),
+            provider: came.map(|login| login.provider.to_owned()),
+            issuer: came.and_then(|login| login.issuer).map(str::to_owned),
+            subject: came.map(|login| login.subject.to_owned()),
             set_at: proven.attempt.and_then(|attempt| attempt.set_at.clone()),
             password,
             login,
@@ -244,7 +252,9 @@ impl Waiting {
             (None, Some(person)) => Then::Login(person),
             (None, None) => Then::Nothing,
         };
-        let way = Way { provider: self.provider.as_deref(), ..Way::from(self.amr.as_str()) };
+        let login = self.provider.as_deref().zip(self.subject.as_deref());
+        let login = login.map(|(provider, subject)| Login { provider, issuer: self.issuer.as_deref(), subject });
+        let way = Way { login, ..Way::from(self.amr.as_str()) };
         Proven { user, email, way, attempt, rehash: None, then }
     }
 }
@@ -625,7 +635,7 @@ impl<'a> Step<'a> {
                         let proven = waiting.proven(user, &email, None);
                         return proven.entered(state, ctx, conn, c, &token, written).await;
                     }
-                    // The password that they came with is another one by now.
+                    // The password that they came with is another one by now, or the login is gone.
                     Ok(_) => Refusal::Closed,
                     Err(refusal) => refusal,
                 }

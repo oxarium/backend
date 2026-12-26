@@ -2295,6 +2295,14 @@ async fn every_way_in_on_the_pages_asks_for_the_persons_second_step() {
     let mut browser = Browser::at(&site, &site.a).await;
     github(&mut browser, 8).await;
     passes(&site, &mut browser, &tablet, "oauth").await;
+    // A login that is gone by then opens nothing.
+    let mut browser = Browser::at(&site, &site.a).await;
+    github(&mut browser, 7).await;
+    assert!(browser.asks("/signin/step"), "{}", browser.page.text);
+    site.sql("DELETE FROM auth.identities WHERE subject = '7'").await;
+    shut(browser.step(&tablet.code(0)).await, StatusCode::BAD_REQUEST, EXPIRED);
+    assert_eq!((site.signed_in().await, logins().await), (0, 1));
+    site.later().await;
 
     let kept = || site.stack.text("SELECT hash FROM auth_private.passwords".to_owned());
     let (before, mut browser) = (kept().await, Browser::at(&site, &site.a).await);
@@ -2325,10 +2333,14 @@ async fn every_way_in_on_the_pages_asks_for_the_persons_second_step() {
         site.sql("UPDATE auth.users SET status = 'active', banned_until = NULL").await;
         site.forget_steps().await;
     }
-    // Without a second step there is no question.
+    // Without a second step there is no question, and nothing either for a login that goes meanwhile.
     let mut browser = Browser::at(&site, &site.a).await;
     browser.send("/signin/password", &[("email", EMAIL), ("password", NEW_PASSWORD)]).await;
     assert!(browser.sso().is_some() && browser.onward().await.is_some(), "{}", browser.page.text);
+    let mut browser = Browser::at(&site, &site.a).await;
+    let goes = "DELETE FROM auth.identities WHERE provider = 'github'";
+    site.stack.meanwhile(goes, github(&mut browser, 8)).await;
+    shut(&browser, StatusCode::BAD_REQUEST, EXPIRED);
     site.stack.teardown().await;
 }
 

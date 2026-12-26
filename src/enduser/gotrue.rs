@@ -538,7 +538,7 @@ async fn open(
 ) -> Result<String, Error> {
     let session_id = Uuid::now_v7();
     let mut writes = Writes::default();
-    store::enter(
+    let opened = store::enter(
         &mut writes,
         &NewSession {
             id: session_id,
@@ -553,7 +553,10 @@ async fn open(
             step: None,
         },
     );
-    writes.run(conn).await?;
+    if !writes.run(conn).await?.wrote(opened) {
+        // The login that they came with is gone.
+        return Err(Error::invalid_credentials());
+    }
     // The user typed their credentials into the app itself: that is the
     // consent (the first one announces the user to the project).
     let consented =
@@ -733,7 +736,7 @@ async fn link_exchange(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { step_of: Some(waiting.session), ..Proof::of(&user, Way::oauth(&waiting.provider)) };
+    let proof = Proof { step_of: Some(waiting.session), ..Proof::of(&user, Way::oauth(waiting.login())) };
     signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
 }
 

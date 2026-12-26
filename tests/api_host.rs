@@ -6231,6 +6231,57 @@ async fn an_apps_own_id_token_signs_in_with_the_callbacks_rules() {
     assert_eq!(claims_of(r.body["access_token"].as_str().unwrap())["env"], "preview");
 }
 
+/// A login that is gone when the session is written opens nothing, also when it goes while its sign-in is under way: a
+/// person's and an account's own, for tokens and for a code that the app would redeem.
+#[tokio::test]
+async fn a_login_that_goes_during_its_sign_in_opens_nothing() {
+    let (site, google) = google_site().await;
+    let api = api_host(&site.a);
+    let mut admin = site.stack.admin().await;
+    let back: String = url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect();
+    let authorize = format!(
+        "/auth/v1/authorize?provider=google&redirect_to={back}&code_challenge={CHALLENGE}&code_challenge_method=s256"
+    );
+    let hashed = data_encoding::HEXLOWER.encode(&oxarium_backend::crypto::sha256(b"n"));
+    let sessions = || site.stack.scalar("SELECT count(*) FROM auth_private.sessions");
+    // Google owns the first address, so that login is the person's. The second one is only confirmed there.
+    for (sub, email, own) in [("g-1", "nadia@gmail.com", 0), ("g-2", "nadia@example.test", 1)] {
+        let sign_in = async || {
+            let mut claims = google_claims(&google, IOS, sub, email);
+            claims["nonce"] = json!(hashed);
+            let body = json!({ "provider": "google", "id_token": google.sign(&claims), "nonce": "n" });
+            let key = [("apikey", site.a.as_str())];
+            site.call(&api, Method::POST, "/auth/v1/token?grant_type=id_token", &key, Some(body)).await
+        };
+        let r = sign_in().await;
+        assert_eq!(r.status, StatusCode::OK, "{email}: {}", r.text);
+        let accounts = "SELECT count(*) FROM auth.identities WHERE provider = 'google' AND project_id IS NOT NULL";
+        assert_eq!(site.stack.scalar(accounts).await, own, "{email}");
+        let r = site.stack.meanwhile("UPDATE auth.identities SET updated_at = now()", sign_in()).await;
+        assert_eq!((r.status, sessions().await), (StatusCode::OK, 2), "{email}: {}", r.text);
+        let r = site.stack.meanwhile("UPDATE auth.identities SET subject = 'x' || subject", sign_in()).await;
+        assert_eq!((r.status, sessions().await), (StatusCode::BAD_REQUEST, 2), "{email}: {}", r.text);
+        assert_eq!(r.body["code"], "invalid_credentials", "{email}: {}", r.text);
+        let again = "UPDATE auth.identities SET subject = substr(subject, 2) WHERE subject LIKE 'x%'";
+        sqlx::raw_sql(again).execute(&mut admin).await.unwrap();
+
+        let r = site.call(&api, Method::GET, &authorize, &[], None).await;
+        assert_eq!(r.status, StatusCode::FOUND, "{}", r.text);
+        let (to_google, cookies) = through_start(&site, r.headers["location"].to_str().unwrap()).await;
+        let callback = format!("/signin/google/callback?{}", google.approve(&to_google, sub, email, true));
+        let cookies = [("cookie", cookies.as_str())];
+        let answer = site.call(HOST, Method::GET, &callback, &cookies, None);
+        let r = site.stack.meanwhile("DELETE FROM auth.identities WHERE provider = 'google'", answer).await;
+        assert_eq!((r.status, sessions().await), (StatusCode::SEE_OTHER, 2), "{email}: {}", r.text);
+        let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+        let said = |name: &str| to.query_pairs().find(|(k, _)| k == name).map(|(_, value)| value.into_owned());
+        assert_eq!((said("error_code").as_deref(), said("code")), (Some("unexpected_failure"), None), "{email}: {to}");
+        sqlx::raw_sql("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+    }
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
 /// `linkIdentity({ token })`: the user's token names the account, the ID token the login; manual linking, never
 /// at a preview, and a login that another account has is `identity_already_exists`.
 #[tokio::test]

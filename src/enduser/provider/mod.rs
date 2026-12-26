@@ -25,6 +25,7 @@ use uuid::Uuid;
 use crate::crypto::{Aad, sha256};
 use crate::enduser::Tenant;
 use crate::enduser::providers::{self, Claims, ClientAuth, Custom, EmailTrust, Kind, Quirk, Record};
+use crate::enduser::store::Login;
 use crate::outbound::{self, Request};
 use crate::repo::enduser::ProviderRow;
 use crate::service::enduser_providers::{Field, secret_name};
@@ -167,6 +168,12 @@ pub struct Person {
     /// The app's flow it came in, whose end is at the app.
     #[serde(rename = "ap", default, skip_serializing_if = "Option::is_none")]
     pub app: Option<crate::enduser::gotrue::oauth::AppFlow>,
+}
+
+impl Person {
+    pub fn login(&self) -> Login<'_> {
+        Login { provider: &self.key, issuer: self.issuer.as_deref(), subject: &self.subject }
+    }
 }
 
 /// The provider's own tokens from the code's exchange: given to an app only

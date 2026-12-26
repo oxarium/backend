@@ -497,19 +497,29 @@ pub struct Way<'a> {
     /// `pwd`, `otp`, `recovery`, `admin_link`, `anonymous`, `passkey`, `fed` (a provider at the pages) or `oauth` (one
     /// that an app asked for).
     pub amr: &'a str,
-    /// The key of that provider.
-    pub provider: Option<&'a str>,
+    /// The login with that provider.
+    pub login: Option<Login<'a>>,
     /// What that passkey has signed, which opens one session.
     pub passkey: Option<&'a Used>,
 }
 
+/// A provider's login, as `auth.identities` keeps it.
+#[derive(Clone, Copy)]
+pub struct Login<'a> {
+    /// The key of the provider.
+    pub provider: &'a str,
+    /// `None` for a preset.
+    pub issuer: Option<&'a str>,
+    pub subject: &'a str,
+}
+
 impl<'a> Way<'a> {
-    pub fn fed(provider: &'a str) -> Self {
-        Self { provider: Some(provider), ..Self::from("fed") }
+    pub fn fed(login: Login<'a>) -> Self {
+        Self { login: Some(login), ..Self::from("fed") }
     }
 
-    pub fn oauth(provider: &'a str) -> Self {
-        Self { provider: Some(provider), ..Self::from("oauth") }
+    pub fn oauth(login: Login<'a>) -> Self {
+        Self { login: Some(login), ..Self::from("oauth") }
     }
 
     pub fn passkey(used: &'a Used) -> Self {
@@ -519,7 +529,7 @@ impl<'a> Way<'a> {
 
 impl<'a> From<&'a str> for Way<'a> {
     fn from(amr: &'a str) -> Self {
-        Self { amr, provider: None, passkey: None }
+        Self { amr, login: None, passkey: None }
     }
 }
 
@@ -626,18 +636,18 @@ pub struct NewSession<'a> {
     pub step: Option<&'a Proof>,
 }
 
-/// Adds the statements that open session `s`, in this order: with a password
-/// or a passkey and on the pages the user's row held ([`USER_HELD`]; whoever
-/// removes a passkey holds it too, before the passkey), the session, the
-/// replaced one ended (only when there is one: a statement whose key is
+/// Adds the statements that open session `s`, in this order: with a password,
+/// a login or a passkey and on the pages the user's row held ([`USER_HELD`];
+/// whoever removes a passkey holds it too, before the passkey), the session,
+/// the replaced one ended (only when there is one: a statement whose key is
 /// mostly NULL would never get a generic plan), the user's `last_seen_at`.
 /// Returns the place of the session's own: it writes nothing when the
-/// [`Attempt`] is over or the passkey's answer was used before, nor on the
-/// pages for a person whose second step is not passed ([`pages_gate`]), and
-/// then no later statement does anything.
+/// [`Attempt`] is over, the login is gone or the passkey's answer was used
+/// before, nor on the pages for a person whose second step is not passed
+/// ([`pages_gate`]), and then no later statement does anything.
 pub(crate) fn enter(writes: &mut Writes, s: &NewSession<'_>) -> usize {
-    let Way { amr, provider, passkey } = s.way;
-    if s.attempt.is_some() || passkey.is_some() || s.project_id.is_none() {
+    let Way { amr, login, passkey } = s.way;
+    if s.attempt.is_some() || login.is_some() || passkey.is_some() || s.project_id.is_none() {
         writes.add(USER_HELD, params![s.user_id]);
     }
     let mut session = params![s.id, s.user_id, s.token_hash, amr, s.ip, s.user_agent, s.project_id];
@@ -645,9 +655,10 @@ pub(crate) fn enter(writes: &mut Writes, s: &NewSession<'_>) -> usize {
         session.extend(used.params());
         writes.add(PASSKEY_SESSION_INSERT.as_str(), session)
     } else {
-        session.extend(params![provider]);
+        session.extend(params![login.map(|login| login.provider)]);
         session.extend(Attempt::params(s.attempt));
         session.extend(params![s.step.map(|step| step.factor), s.step.map(|step| step.kind.method())]);
+        session.extend(params![login.and_then(|login| login.issuer), login.map(|login| login.subject)]);
         writes.add(SESSION_INSERT.as_str(), session)
     };
     if let Some(replaces) = s.replaces {
@@ -669,7 +680,8 @@ fn session_insert(methods: &str, step: &str, from: &str) -> String {
     )
 }
 
-/// `$8` the key of a provider, `$9` to `$12` the [`Attempt`], `$13` and `$14` the second step's factor and method.
+/// `$8`, `$15` and `$16` the [`Login`], which still has to be the user's, `$9` to `$12` the [`Attempt`], `$13` and
+/// `$14` the second step's factor and method.
 static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     session_insert(
         "CASE WHEN $8::text IS NULL THEN '[]'::jsonb \
@@ -677,7 +689,12 @@ static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
                                                         'timestamp', floor(extract(epoch FROM now()))::bigint)) END",
         "$13::uuid, $14::text, CASE WHEN $13::uuid IS NOT NULL THEN now() END",
         &format!(
-            "WHERE {good} AND ($7::uuid IS NOT NULL OR {gate})",
+            "WHERE {good} AND ($7::uuid IS NOT NULL OR {gate}) \
+               AND ($16::text IS NULL \
+                    OR EXISTS (SELECT 1 FROM auth.identities i \
+                                WHERE i.provider = $8::text AND i.issuer IS NOT DISTINCT FROM $15::text \
+                                  AND i.subject = $16::text AND i.user_id = $2::uuid \
+                                  AND (i.project_id IS NULL OR i.project_id = $7::uuid)))",
             good = Attempt::good_sql("$2::uuid", 9),
             gate = pages_gate("$2::uuid", "$13::uuid"),
         ),
@@ -1246,7 +1263,7 @@ pub struct NewAccount<'a> {
     /// Made by a provider's word in an app's own flow (auth.md "Phase A
     /// provider calls (A6)", who signs in 4): confirmed outside, with this
     /// identity of the account's own.
-    pub outside: Option<Outside<'a>>,
+    pub outside: Option<Login<'a>>,
     /// Made by the project's key (`createUser`).
     pub key: Option<KeyAccount<'a>>,
 }
@@ -1267,15 +1284,6 @@ pub struct KeyAccount<'a> {
     /// Who made it: `key`, or `admin` (a person in the console). Its
     /// `made_by` and its password's `set_by`.
     pub by: &'static str,
-}
-
-/// The identity a provider's account is made with: key, issuer (`None`
-/// for a preset), subject.
-#[derive(Clone, Copy)]
-pub struct Outside<'a> {
-    pub provider: &'a str,
-    pub issuer: Option<&'a str>,
-    pub subject: &'a str,
 }
 
 /// What [`create_account`] made.
@@ -3105,6 +3113,10 @@ pub struct WaitingLink {
 }
 
 impl WaitingLink {
+    pub fn login(&self) -> Login<'_> {
+        Login { provider: &self.provider, issuer: self.issuer.as_deref(), subject: &self.subject }
+    }
+
     pub fn identity(&self, project: Uuid) -> LinkIdentity<'_> {
         LinkIdentity {
             project,

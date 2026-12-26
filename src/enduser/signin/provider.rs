@@ -297,7 +297,7 @@ async fn finish(
     // for it, or the person's address is unproven, a code proves it first.
     match known(&mut conn, &ctx.macs, &person, Place::Pages { signup_open: c.signup_open(ctx) }).await {
         Ok(Known::Linked(user)) | Ok(Known::Created(user)) if user.active() && user.email_verified => {
-            signed_in(state, ctx, conn, (c, pre), &Proven::of(&user, Way::fed(&pending.key))).await
+            signed_in(state, ctx, conn, (c, pre), &Proven::of(&user, Way::fed(person.login()))).await
         }
         Ok(Known::Linked(user)) if user.active() && person.email.is_some() => {
             link_page(ctx, c, pre, &person, &name, &mut conn, None, StatusCode::OK).await
@@ -450,7 +450,7 @@ async fn app_signed_in(
         }
     };
     let location = match user {
-        Ok(user) => app_finish(state, app_ctx, &mut conn, client, (app, tokens), &user).await,
+        Ok(user) => app_finish(state, app_ctx, &mut conn, client, (app, person, tokens), &user).await,
         Err(failed) => Err(failed),
     };
     to_app(location.or_else(|failed| oauth::failed_location(app, name, &failed).ok_or(())).ok())
@@ -659,7 +659,7 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         _ => return end(Failed::Unavailable),
     };
     let back_to = app.redirect();
-    let way = Way::oauth(&app.key);
+    let way = Way::oauth(waiting.login());
     let finish = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: None, way, provider_tokens: None };
     match app_end(&state, &app_ctx, &mut conn, &client, &user, &finish, None).await {
         Ok(location) => web::to_app(&ctx, c.lang, &location, &[]),
@@ -667,13 +667,13 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     }
 }
 
-/// The session of `user` for the app of the flow, and where its end is.
+/// The session of `user` for the app of the flow, whose login `person` is, and where its end is.
 async fn app_finish(
     state: &AppState,
     app_ctx: &Ctx,
     conn: &mut Conn,
     client: &Client,
-    (app, tokens): (&AppFlow, Option<&ProviderTokens>),
+    (app, person, tokens): (&AppFlow, &Person, Option<&ProviderTokens>),
     user: &User,
 ) -> Result<String, Failed> {
     // A proven person takes over the account that waits here for the
@@ -692,7 +692,7 @@ async fn app_finish(
         redirect: &app.redirect,
         back_to: &back_to,
         challenge: app.challenge.as_deref(),
-        way: Way::oauth(&app.key),
+        way: Way::oauth(person.login()),
         provider_tokens: tokens,
     };
     match app_end(state, app_ctx, conn, client, user, &end, None).await {
@@ -752,7 +752,7 @@ async fn app_verified(
         Err(_) => Err(Failed::Unavailable),
     };
     let location = match user {
-        Ok(user) => app_finish(state, app_ctx, conn, client, (app, None), &user).await,
+        Ok(user) => app_finish(state, app_ctx, conn, client, (app, p, None), &user).await,
         Err(failed) => Err(failed),
     };
     match location.or_else(|failed| oauth::failed_location(app, &name, &failed).ok_or(())) {
@@ -930,7 +930,7 @@ async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, place: Place) -> 
         password_hash: None,
         scopes: crate::enduser::gotrue::SCOPE,
         preview,
-        outside: Some(store::Outside { provider: &p.key, issuer: p.issuer.as_deref(), subject: &p.subject }),
+        outside: Some(p.login()),
         key: None,
     };
     Ok(match store::create_account(conn, macs, &account).await? {
