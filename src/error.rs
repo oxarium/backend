@@ -91,6 +91,13 @@ pub enum ErrorCode {
     MailQuotaExceeded,
     MigrationChanged,
     MigrationLockTimeout,
+    // Apps from compose files (apps.md).
+    /// Docker Compose would not read the file either.
+    ComposeInvalid,
+    /// Something in the file stands in the way of an install.
+    ComposeNotSupported,
+    /// The app's newest file still names this disk.
+    VolumeInUse,
     // Imports (migration.md).
     ImportInProgress,
     ImportNotReady,
@@ -195,6 +202,9 @@ impl ErrorCode {
             Self::MailQuotaExceeded => "mail_quota_exceeded",
             Self::MigrationChanged => "migration_changed",
             Self::MigrationLockTimeout => "migration_lock_timeout",
+            Self::ComposeInvalid => "compose_invalid",
+            Self::ComposeNotSupported => "compose_not_supported",
+            Self::VolumeInUse => "volume_in_use",
             Self::AuthNotReady => "auth_not_ready",
             Self::AuthDisabled => "auth_disabled",
             Self::NotInPreview => "not_in_preview",
@@ -285,6 +295,31 @@ impl FieldError {
     }
 }
 
+/// What stands in the way of a compose file, or is worth knowing about it (`AppFinding`, apps.md).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AppFinding {
+    /// The service's name in the file.
+    pub service: Option<String>,
+    /// A key of the file, `values.<NAME>`, `web` or `settings.<path>`.
+    pub key: Option<String>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl From<oxa_compose::Finding> for AppFinding {
+    fn from(finding: oxa_compose::Finding) -> Self {
+        let oxa_compose::Finding { service, key, place, code, message } = finding;
+        let (line, column) = place.map(|place| (place.line, place.column)).unzip();
+        Self { service, key, line, column, code: code.as_str(), message }
+    }
+}
+
+/// Behind one pointer: every `Result` in the application carries a [`Problem`].
+#[derive(Clone, Debug)]
+pub struct Findings(Vec<AppFinding>);
+
 /// Problem details carried in response extensions until `finalize` renders them.
 #[derive(Clone, Debug)]
 pub struct Problem {
@@ -298,6 +333,8 @@ pub struct Problem {
     /// balance the debit met. One field: every `Result` in the application
     /// carries this struct, and it must stay small.
     pub number: Option<i64>,
+    /// `compose_invalid` and `compose_not_supported` only.
+    pub findings: Option<Box<Findings>>,
 }
 
 /// `{API}/llms-full.txt`: every problem's `doc_url` points to the section
@@ -321,6 +358,8 @@ struct ProblemBody<'a> {
     doc_url: Option<String>,
     #[serde(skip_serializing_if = "<[FieldError]>::is_empty")]
     errors: &'a [FieldError],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    findings: Option<&'a [AppFinding]>,
     request_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     sqlstate: Option<&'a str>,
@@ -339,6 +378,7 @@ impl Problem {
             errors: Vec::new(),
             sqlstate: None,
             number: None,
+            findings: None,
         }
     }
 
@@ -351,6 +391,7 @@ impl Problem {
             code: self.code.as_str(),
             doc_url: DOC_BASE.get().map(|base| format!("{base}#{}", self.code.as_str())),
             errors: &self.errors,
+            findings: self.findings.as_deref().map(|findings| findings.0.as_slice()),
             request_id,
             sqlstate: self.sqlstate.as_deref(),
             position: self.number.filter(|_| self.code == ErrorCode::QueryFailed).and_then(|n| u32::try_from(n).ok()),
@@ -389,6 +430,7 @@ impl AppError {
                 errors: Vec::new(),
                 sqlstate: None,
                 number: None,
+                findings: None,
             },
             retry_after: None,
             pool_exhausted: false,
@@ -403,7 +445,15 @@ impl AppError {
 
     fn bare(status: StatusCode, code: ErrorCode) -> Self {
         Self {
-            problem: Problem { status, code, detail: None, errors: Vec::new(), sqlstate: None, number: None },
+            problem: Problem {
+                status,
+                code,
+                detail: None,
+                errors: Vec::new(),
+                sqlstate: None,
+                number: None,
+                findings: None,
+            },
             retry_after: None,
             pool_exhausted: false,
         }
@@ -429,6 +479,13 @@ impl AppError {
             "The service's tier does not allow these values.",
         );
         err.problem.errors = errors;
+        err
+    }
+
+    /// `422 compose_invalid` and `422 compose_not_supported`, with what in the file is meant.
+    pub fn compose(code: ErrorCode, detail: impl Into<String>, findings: Vec<AppFinding>) -> Self {
+        let mut err = Self::unprocessable(code, detail);
+        err.problem.findings = Some(Box::new(Findings(findings)));
         err
     }
 
@@ -855,6 +912,27 @@ mod tests {
             assert_eq!(err.problem.errors.len(), named);
             assert!(err.problem.to_json("1").len() < 8 * 1024);
         }
+    }
+
+    #[test]
+    fn what_stands_in_the_way_of_a_compose_file() {
+        let finding = oxa_compose::Finding {
+            service: Some("db".into()),
+            key: None,
+            place: Some(oxa_compose::Place { line: 3, column: 5 }),
+            code: oxa_compose::Code::HostPath,
+            message: "No folder of the server".into(),
+        };
+        let detail = "This file cannot be installed.";
+        let err = AppError::compose(ErrorCode::ComposeNotSupported, detail, vec![finding.into()]);
+        let body: serde_json::Value = serde_json::from_slice(&err.problem.to_json("1")).unwrap();
+        assert_eq!((&body["code"], &body["status"]), (&"compose_not_supported".into(), &422.into()));
+        let said = serde_json::json!([{ "service": "db", "key": null, "line": 3, "column": 5, "code": "host_path",
+                                        "message": "No folder of the server" }]);
+        assert_eq!(body["findings"], said);
+        assert!(AppError::not_found().problem.to_json("1").windows(8).all(|w| w != b"findings"));
+        // Every `Result` carries one.
+        assert!(size_of::<AppError>() < 128, "{}", size_of::<AppError>());
     }
 
     #[test]
