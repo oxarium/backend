@@ -794,7 +794,8 @@ fn done(ctx: &Ctx, client: Option<&Client>, found: &Found) -> Response {
         Lang::En => "Everybody is signed out",
         Lang::Id => "Semua sudah dikeluarkan",
     };
-    page.h1(title).p(&is_done(lang, found.whole, &ctx.tenant.workspace_name, name)).p(come_back(lang));
+    let forgot = page.t(T::Forgot);
+    page.h1(title).p(&is_done(lang, found.whole, &ctx.tenant.workspace_name, name)).p(&come_back(lang, forgot));
     if found.persons {
         page.p(&persons_password(lang, &ctx.tenant.workspace_name));
     }
@@ -888,11 +889,14 @@ fn is_done(lang: Lang, whole: bool, workspace: &str, app: &str) -> String {
     }
 }
 
-fn come_back(lang: Lang) -> &'static str {
+/// `forgot` is the link on the sign-in page, in the words that it has there.
+fn come_back(lang: Lang, forgot: &str) -> String {
     match lang {
-        Lang::En => "To come back, sign in with a code by email, or choose \"Forgot password\" and set a new password.",
+        Lang::En => {
+            format!("To come back, sign in with a code by email, or choose \"{forgot}\" and set a new password.")
+        }
         Lang::Id => {
-            "Untuk masuk lagi, gunakan kode lewat email, atau pilih \"Lupa kata sandi\" dan buat kata sandi baru."
+            format!("Untuk masuk lagi, gunakan kode lewat email, atau pilih \"{forgot}\" dan buat kata sandi baru.")
         }
     }
 }
