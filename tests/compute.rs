@@ -348,6 +348,76 @@ async fn schedule(app: &TestApp) {
 
 // ---------------------------------------------------------------------------
 
+/// Deployments of 6 MiB, as long as they may be: those of one person share a room, wait for it and get their answer,
+/// and nobody else notices.
+#[tokio::test]
+async fn long_deployments_of_one_person_wait_for_each_other() {
+    use oxarium_backend::http::DEPLOYMENT_BODY_LIMIT as LONG;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let c = Cluster::start().await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "shop").await;
+    let other = c.app.add_member(&c.owner.auth, c.owner.workspace_id, "other@example.com", "admin").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(oxarium_backend::server::serve(listener, c.app.router.clone(), std::future::pending()));
+    let source = json!({ "type": "images", "images": { "web": image("web", 1) }, "config": WEB_ONLY });
+    let mut body = json!({ "source": source }).to_string().into_bytes();
+    body.resize(LONG, b' ');
+    let send = async |auth: &Auth, bytes: usize| {
+        let Auth::Cookie(session) = auth else { panic!("no session") };
+        let head = format!(
+            "POST /v1/environments/{prod}/deployments HTTP/1.1\r\nhost: localhost:5180\r\norigin: {}\r\n\
+             cookie: sid={session}\r\ncontent-type: application/json\r\ncontent-length: {LONG}\r\n\r\n",
+            common::ORIGIN_OK
+        );
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&body[..bytes]).await.unwrap();
+        client
+    };
+    let status = async |client: &mut TcpStream| {
+        let mut start = [0; 12];
+        client.read_exact(&mut start).await.unwrap();
+        String::from_utf8(start[9..].to_vec()).unwrap()
+    };
+    // One that waits has its place in flight, one that is on its way has only its room.
+    let until = async |held: usize, waiting: usize| {
+        let now = || (c.app.state.answers.held(), c.app.state.api_in_flight.in_flight());
+        for _ in 0..3_000 {
+            if now() == (held, waiting) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{:?}, not {:?}", now(), (held, waiting));
+    };
+
+    // Forty left open: two of them are on their way, the others wait unread.
+    let mut left = Vec::new();
+    for _ in 0..40 {
+        left.push(send(&c.owner.auth, 10_000).await);
+    }
+    until(2 * LONG, 38).await;
+    assert_eq!(status(&mut send(&other.auth, LONG).await).await, "201", "somebody else deploys meanwhile");
+    until(2 * LONG, 38).await;
+    drop(left);
+    until(0, 0).await;
+
+    // A third one is answered once there is room.
+    let two = [send(&c.owner.auth, 1).await, send(&c.owner.auth, 1).await];
+    until(2 * LONG, 0).await;
+    let mut third = send(&c.owner.auth, 1_000).await;
+    let early = tokio::time::timeout(Duration::from_millis(500), third.readable()).await;
+    assert!(early.is_err(), "it waits");
+    drop(two);
+    third.write_all(&body[1_000..]).await.unwrap();
+    assert_eq!(status(&mut third).await, "201");
+    until(0, 0).await;
+    assert_eq!(deployments(&c.app).await, 2);
+}
+
 /// Deploy pre-built images, release them rank by rank, route them, replace
 /// them make-before-break, survive a bad deployment, roll back. And no
 /// secret in any answer, audit row or log line on the way.
