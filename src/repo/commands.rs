@@ -77,22 +77,31 @@ pub async fn targets(
 pub struct Busy {
     /// Commands that may run in the instance.
     pub in_instance: i64,
-    /// And on the whole node.
+    /// Those of the workspace on the whole node.
+    pub of_workspace: i64,
+    /// And everybody's there.
     pub on_node: i64,
     /// What those that wait make its desired state longer by.
     pub bytes: i64,
 }
 
 /// What the node, which the caller has locked, is busy with.
-pub async fn busy(db: impl PgExecutor<'_>, node_id: Uuid, instance_id: Uuid) -> Result<Busy, sqlx::Error> {
+pub async fn busy(
+    db: impl PgExecutor<'_>,
+    node_id: Uuid,
+    instance_id: Uuid,
+    workspace_id: Uuid,
+) -> Result<Busy, sqlx::Error> {
     sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE instance_id = $2) AS in_instance, count(*) AS on_node, \
+        "SELECT count(*) FILTER (WHERE instance_id = $2) AS in_instance, \
+                count(*) FILTER (WHERE workspace_id = $3) AS of_workspace, count(*) AS on_node, \
                 COALESCE(sum(octet_length(params::text) + octet_length(secret_sealed)) \
                          FILTER (WHERE state = 'waiting'), 0)::bigint AS bytes \
          FROM service_commands WHERE node_id = $1 AND NOT settled",
     )
     .bind(node_id)
     .bind(instance_id)
+    .bind(workspace_id)
     .fetch_one(db)
     .await
 }

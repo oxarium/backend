@@ -443,25 +443,47 @@ async fn a_container_a_server_and_a_workspace_have_their_limits() {
     }
     s.run(owner, s.staging, &body).await.assert(StatusCode::CONFLICT, "too_many_commands");
     s.run(owner, s.prod, &body).await.assert(StatusCode::CREATED, "");
-    // As many as a server takes, in other containers.
-    sqlx::query(
-        "INSERT INTO service_commands \
-         SELECT (jsonb_populate_record(NULL::service_commands, to_jsonb(c) || jsonb_build_object( \
-                    'id', gen_random_uuid(), 'instance_id', gen_random_uuid()))).* \
-         FROM (SELECT * FROM service_commands ORDER BY id LIMIT 1) c, generate_series(1, 23)",
-    )
-    .execute(&s.app.owner_db)
-    .await
-    .unwrap();
-    assert_eq!(s.count(KEPT).await, 32);
-    s.run(owner, s.prod, &body).await.assert(StatusCode::CONFLICT, "too_many_commands");
-    // One that has ended makes room.
-    let given = s.given().await;
-    s.says(&given, "failed", Some("not_found"), Value::Null).await;
+    // The same in other containers of the server.
+    let others = async |workspace: Uuid, times: i32| {
+        sqlx::query(
+            "INSERT INTO service_commands \
+             SELECT (jsonb_populate_record(NULL::service_commands, to_jsonb(c) || jsonb_build_object( \
+                        'id', gen_random_uuid(), 'instance_id', gen_random_uuid(), 'workspace_id', $1::uuid))).* \
+             FROM (SELECT * FROM service_commands WHERE NOT settled LIMIT 1) c, generate_series(1, $2)",
+        )
+        .bind(workspace)
+        .bind(times)
+        .execute(&s.app.owner_db)
+        .await
+        .unwrap();
+    };
+    // Half of a server's places are one workspace's at most.
+    others(s.owner.workspace_id, 7).await;
+    assert_eq!(s.count(KEPT).await, 16);
+    let full = s.run(owner, s.prod, &body).await;
+    full.assert(StatusCode::CONFLICT, "too_many_commands");
+    assert_eq!(full.body["detail"], "16 commands of this workspace run on this server already.");
+    // One that has ended makes room, until the server has as many as it takes.
+    let ends = async || {
+        let given = s.given().await;
+        s.says(&given, "failed", Some("not_found"), Value::Null).await;
+    };
+    ends().await;
+    let other = Uuid::now_v7();
+    sqlx::query("INSERT INTO workspaces (id, name, slug) VALUES ($1, 'Other', 'other')")
+        .bind(other)
+        .execute(&s.app.owner_db)
+        .await
+        .unwrap();
+    others(other, 17).await;
+    let full = s.run(owner, s.prod, &body).await;
+    full.assert(StatusCode::CONFLICT, "too_many_commands");
+    assert!(full.body["detail"].as_str().unwrap().starts_with("The server of this service"), "{}", full.text);
+    ends().await;
     s.run(owner, s.prod, &body).await.assert(StatusCode::CREATED, "");
 
     // Thirty at once in a workspace, then one more every two seconds.
-    let mut asked = 12;
+    let mut asked = 13;
     let refused = loop {
         asked += 1;
         let r = s.run(owner, s.prod, &body).await;

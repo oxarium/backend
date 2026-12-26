@@ -37,8 +37,9 @@ const ENV_MAX_BYTES: usize = 32 * 1024;
 const STDIN_MAX_BYTES: usize = 64 * 1024;
 const TIMEOUT_S: RangeInclusive<i64> = 1..=3600;
 const WAIT_S: RangeInclusive<i64> = 0..=25;
-/// Processes at once, in one instance and on one server.
+/// Processes at once, in one instance and on one server: half of the server's places are one workspace's at most.
 const PER_INSTANCE: i64 = 8;
+const PER_WORKSPACE: i64 = 16;
 const PER_SERVER: i64 = 32;
 /// What waits at once for one server: an agent takes a desired state of 8 MiB at most.
 const WAITING_MAX_BYTES: i64 = 2 * 1024 * 1024;
@@ -268,9 +269,12 @@ pub(super) async fn send(state: &AppState, going: Going<'_>) -> AppResult<Comman
         }
     }
     repo::fleet::lock_nodes(&mut tx, &[target.node_id]).await?;
-    let busy = repo::commands::busy(&mut *tx, target.node_id, target.id).await?;
+    let busy = repo::commands::busy(&mut *tx, target.node_id, target.id, env.workspace_id).await?;
     if busy.in_instance >= PER_INSTANCE {
         return Err(too_many(format!("{PER_INSTANCE} commands run in this instance already.")));
+    }
+    if busy.of_workspace >= PER_WORKSPACE {
+        return Err(too_many(format!("{PER_WORKSPACE} commands of this workspace run on this server already.")));
     }
     if busy.on_node >= PER_SERVER || busy.bytes > WAITING_MAX_BYTES {
         return Err(server_is_full());
