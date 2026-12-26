@@ -413,6 +413,9 @@ def measure(release, out, group, rounds, seconds, programs):
             {"what": "signed in: a list of 100 KiB", "path": lists[1], "heads": member, "people": people},
             {"what": "signed in: a list of 4 MiB", "path": lists[2], "heads": member, "people": people, "clients": CLIENTS[:1]},
         ]
+        if group == "check":
+            # Whether anything else has moved: whose account it is, and two lists.
+            lines = [{"what": "signed in: /v1/me", "path": "/v1/me", "heads": member, "people": people}, *lines[:2]]
         if group == "long":
             # What a connection to the database keeps of a very long list, with and without a plan for every value.
             lines = [{**lines[0], "people": people[:-21], "clients": (CLIENTS[0], CLIENTS[2])}, *lines[1:]]

@@ -15,8 +15,8 @@ env:
   RELEASE: v0.1.0-rc.4
   # The release run of rc.4.1's commit.
   LAST: "51896555772"
-  # The dry run of bd439ec4395fb43134da45f6db55e88f913dba9d.
-  NEXT: "51933957499"
+  # The dry run of d6233e5d023311d548d874d557ac61d9c60ad32c.
+  NEXT: "51936596763"
 
 jobs:
   speed:
@@ -31,7 +31,8 @@ jobs:
           - {group: again, runner: 2}
           - {group: again, runner: 3}
           - {group: again, runner: 4}
-          - {group: long, runner: 1}
+          - {group: check, runner: 1}
+          - {group: check, runner: 2}
     services:
       postgres:
         image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
@@ -83,6 +84,7 @@ jobs:
           if [ "$GROUP" = unread ]; then programs=("plain=$RUNNER_TEMP/next/oxarium-backend" "fixed=$RUNNER_TEMP/next/oxarium-backend"); fi
           # What a connection to the database keeps of a very long list: with a plan for every value, and without one.
           rounds=3
+          if [ "$GROUP" = check ]; then rounds=4; fi
           if [ "$GROUP" = long ]; then
             rounds=6 programs=()
             for one in empty taken full planned-empty planned-taken planned-full; do programs+=("$one=$RUNNER_TEMP/next/oxarium-backend"); done
