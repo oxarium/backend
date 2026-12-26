@@ -13017,6 +13017,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### `src/apps/catalog.tar.gz`
+
+- The app catalogue. Names and logos of the apps belong to their owners.
+- Source: https://github.com/oxarium/apps
+- Licence: Apache-2.0
+
+Licence text: see the SPDX licence Apache-2.0.
+
 ## Rust standard library and musl libc
 
 Every static binary also contains the Rust standard library (MIT OR Apache-2.0, Copyright The Rust Project Contributors; its components' notices are in the Rust distribution's COPYRIGHT-library file, https://github.com/rust-lang/rust) and musl libc (MIT, https://musl.libc.org), whose notice follows.

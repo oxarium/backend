@@ -16,7 +16,7 @@ Also, when they apply:
 - DuckDB (`libduckdb-sys`): the licence headers of the third-party components DuckDB bundles,
   read from the crate's duckdb.tar.gz.
 - Data files compiled into a binary (DATA_FILES below): their source and licence, read from
-  the file's own header.
+  the file's own header, or given here for one that has no header (DATA_ARCHIVES).
 - The Rust standard library and musl libc, linked into every static musl binary.
 
 Python 3 standard library only.
@@ -56,6 +56,13 @@ SOFTWARE."""
 DATA_FILES = [
     ("src/enduser/common_passwords.txt",
      "Common-password list refused at sign-up (derived from SecLists' xato-net list)"),
+]
+
+# Data built into a binary that has no header to read: what it is, its source and its licence.
+DATA_ARCHIVES = [
+    ("src/apps/catalog.tar.gz",
+     "The app catalogue. Names and logos of the apps belong to their owners.",
+     "https://github.com/oxarium/apps", "Apache-2.0"),
 ]
 
 # Licences of the components in DuckDB's third_party/ directory, as their upstreams declare them.
@@ -272,6 +279,11 @@ def data_section(root):
             out.append(block(normalise("\n".join(licence))))
         else:
             out.append("Licence: not stated in the file's header.\n")
+    for rel, what, source, licence in DATA_ARCHIVES:
+        if os.path.isfile(os.path.join(root, rel)):
+            out.append(f"### `{rel}`\n")
+            out.append(f"- {what}\n- Source: {source}\n- Licence: {licence}\n")
+            out.append(f"Licence text: see the SPDX licence {licence}.\n")
     if out:
         out.insert(0, "## Data\n")
     return out
