@@ -169,6 +169,11 @@ pub struct PgConn<S> {
     /// What came from the server and was not taken out yet: only whole
     /// messages are, so a read that is cut off loses nothing.
     input: BytesMut,
+    /// The longest row that is read into memory. Of a longer one only the
+    /// message's head is: it comes without a body.
+    row_max: usize,
+    /// Bytes of such a row that are still to come, or to be taken out.
+    passed_over: usize,
     /// The answer that is owed, while one is ([`TxStatus::Owed`]).
     owed: Option<Owed>,
     /// Pending `CopyData` of a `COPY … FROM STDIN`.
@@ -396,6 +401,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         Self {
             stream,
             input: BytesMut::with_capacity(8192),
+            row_max: MAX_MESSAGE,
+            passed_over: 0,
             owed: None,
             out: Vec::new(),
             tx_status: TxStatus::Idle,
@@ -452,6 +459,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             doubt: false,
         });
         self.tx_status = TxStatus::Owed;
+        self.row_max = MAX_MESSAGE;
         Ok(())
     }
 
@@ -541,6 +549,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
 
     /// Takes one whole message out of the input, if one is there.
     fn take_message(&mut self) -> Result<Option<(u8, Bytes)>, PgError> {
+        let over = self.passed_over.min(self.input.len());
+        self.input.advance(over);
+        self.passed_over -= over;
         if self.input.len() < 5 {
             return Ok(None);
         }
@@ -548,11 +559,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         if !(4..=MAX_MESSAGE).contains(&len) {
             return Err(protocol(format!("message of {len} bytes")));
         }
+        let tag = self.input[0];
+        if tag == b'D' && len - 4 > self.row_max {
+            self.input.advance(5);
+            self.passed_over = len - 4;
+            return Ok(Some((tag, Bytes::new())));
+        }
         if self.input.len() < len + 1 {
             self.input.reserve(len + 1 - self.input.len());
             return Ok(None);
         }
-        let tag = self.input[0];
         self.input.advance(5);
         Ok(Some((tag, self.input.split_to(len - 4).freeze())))
     }
@@ -682,7 +698,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
 
     /// [`PgConn::run`], with the rows given to `keep` one by one instead of
     /// kept in the result. What it was given counts for nothing when this
-    /// returns an error.
+    /// returns an error. A row longer than `max_bytes` is not read into
+    /// memory.
     pub async fn run_into(
         &mut self,
         statements: &[&str],
@@ -699,6 +716,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             Self::queue_statement(&mut out, sql, limit, i == capture);
         }
         put_message(&mut out, b'S', &[]);
+        self.row_max = max_bytes;
         self.send_request(&out).await?;
 
         let mut index = 0usize;
@@ -720,7 +738,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                         continue;
                     }
                     bytes += msg.body.len();
-                    if rows < max_rows && bytes <= max_bytes && keep(&result.columns, parse_data_row(&msg.body)?) {
+                    let room = rows < max_rows && bytes <= max_bytes && !msg.body.is_empty();
+                    if room && keep(&result.columns, parse_data_row(&msg.body)?) {
                         rows += 1;
                     } else {
                         result.truncated = true;
@@ -1323,6 +1342,27 @@ mod tests {
                 let result = conn.run(&["SELECT"], 0, 10, max_bytes).await;
                 assert!(result.is_ok_and(|r| (r.rows.len(), r.truncated) == (kept, kept < 5)), "{max_bytes}");
             }
+        }
+    }
+
+    /// A row that is longer than the result may be is passed over, and what follows it is read as ever.
+    #[tokio::test]
+    async fn a_row_without_room_is_not_read_into_memory() {
+        const MOST: usize = 1 << 16;
+        let (near, mut far) = tokio::io::duplex(4096);
+        let mut conn = PgConn::new(near);
+        for (lengths, kept) in [(&[10u32, 1 << 20, 10][..], (1, true)), (&[10, 10][..], (2, false))] {
+            let mut answer = Vec::new();
+            for length in lengths {
+                let mut row = [&1u16.to_be_bytes()[..], &length.to_be_bytes()[..]].concat();
+                row.resize(row.len() + *length as usize, b'x');
+                put_message(&mut answer, b'D', &row);
+            }
+            put_message(&mut answer, b'C', b"SELECT 3\0");
+            put_message(&mut answer, b'Z', b"I");
+            let (sent, result) = tokio::join!(far.write_all(&answer), conn.run(&["SELECT"], 0, 10, MOST));
+            assert!(sent.is_ok() && result.is_ok_and(|r| (r.rows.len(), r.truncated) == kept), "{lengths:?}");
+            assert!(conn.input.capacity() < MOST, "{} bytes kept for reading", conn.input.capacity());
         }
     }
 
