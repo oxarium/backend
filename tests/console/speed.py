@@ -68,13 +68,15 @@ def use(binary):
 
 
 def sockets(fixed):
-    """The unit's sockets with a size for what the kernel holds of requests that nobody reads, or as the release has them."""
+    """The unit's sockets with a size for what the kernel holds of requests that nobody reads, or as the release has them.
+    Not 64K: the kernel makes twice as much of it, a socket has that by itself, and systemd sets no size that is there
+    already. Only one that was set stays as it is."""
     names = ("oxarium-api.socket", "oxarium-auth.socket")
     held.subprocess.run(("systemctl", "stop", held.UNIT, *names), check=True)
     for name in names:
         more = pathlib.Path(f"/etc/systemd/system/{name}.d/bench.conf")
         more.parent.mkdir(exist_ok=True)
-        more.write_text("[Socket]\nReceiveBuffer=64K\n" if fixed else "")
+        more.write_text("[Socket]\nReceiveBuffer=65K\n" if fixed else "")
     held.subprocess.run(("systemctl", "daemon-reload"), check=True)
     held.subprocess.run(("systemctl", "start", *names), check=True)
 
@@ -265,6 +267,16 @@ def take(path, cookies):
         assert status == 200 and len(data) > 4_000_000, (status, len(data))
 
 
+def plans(short, long):
+    """What the database does for the short list on a connection that has read short ones before, and on one that has read
+    long ones: it keeps one plan for every value once it takes that for no dearer than a new one each time."""
+    text = ("PREPARE list (uuid) AS SELECT key, managed, updated_at, updated_by_type, updated_by_id, updated_by_name "
+            "FROM variables WHERE environment_id = $1 ORDER BY key;\n")
+    for name, first in (("short", short), ("long", long)):
+        said = held.sql(f"{text}\\o /dev/null\n" + f"EXECUTE list('{first}');\n" * 8 + f"\\o\nEXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) EXECUTE list('{short}');\n")
+        print(f"the short list after eight {name} ones:\n{said}", flush=True)
+
+
 def check(line):
     """The answer to one request of this line, before anything is measured."""
     c = held.http.client.HTTPConnection("127.0.0.1", line.get("port", 8080), timeout=10)
@@ -365,6 +377,19 @@ def measure(release, out, group, rounds, seconds, programs):
             {"what": "signed in: a deployment with 1 MiB of migrations, refused for its images", "path": f"/v1/environments/{environment}/deployments",
              "heads": {**member, **change}, "body": migrations(), "refused": 422, "clients": CLIENTS[:2], "people": members(workspace, cookie)},
         ]
+    elif group == "again":
+        # What was slower in the first look at the next one, alone: bodies that are counted, and more long ones at the same
+        # moment than there is room for, each of somebody else.
+        status, data, _ = held.ask("POST", f"/v1/workspaces/{workspace}/projects", {"name": "Shop"}, cookie)
+        assert status == 201, (status, data)
+        environment = json.loads(held.ask("GET", f"/v1/projects/{json.loads(data)['id']}/environments", None, cookie)[1])["data"][0]["id"]
+        lines = [
+            *({"what": f"signed in: a change with a body of {name}, refused for its name", "path": f"/v1/workspaces/{workspace}/projects",
+               "heads": {**member, **change}, "body": json.dumps({"name": text}), "refused": 422}
+              for name, text in (("12 KiB", "x" * 12_000), ("60 KiB", "x" * 60_000), ("60 KiB of SQL", "(1, 'one', '{\"a\": [1, 2]}', now()), " * 1_600))),
+            {"what": "signed in: a deployment with 1 MiB of migrations, refused for its images", "path": f"/v1/environments/{environment}/deployments",
+             "heads": {**member, **change}, "body": migrations(), "refused": 422, "clients": CLIENTS[:2], "people": members(workspace, cookie)},
+        ]
     elif group == "bodies":
         # What a change brings: a word, a long text, near the most there is, and as much of SQL with the signs of JSON.
         row = "(1, 'one', '{\"a\": [1, 2]}', now()), "
@@ -388,6 +413,10 @@ def measure(release, out, group, rounds, seconds, programs):
             {"what": "signed in: a list of 100 KiB", "path": lists[1], "heads": member, "people": people},
             {"what": "signed in: a list of 4 MiB", "path": lists[2], "heads": member, "people": people, "clients": CLIENTS[:1]},
         ]
+        if group == "long":
+            # What a connection to the database keeps of a very long list, with and without a plan for every value.
+            lines = [{**lines[0], "people": people[:-21], "clients": (CLIENTS[0], CLIENTS[2])}, *lines[1:]]
+            plans(*(path.split("/")[3] for path in (lists[0], lists[2])))
         if group == "full":
             # The room for large answers taken by people who do not take theirs, in the rounds of the program `full`:
             # what everybody else gets then. In those of `taken` they have taken them: the database has read as much.
@@ -408,15 +437,17 @@ def measure(release, out, group, rounds, seconds, programs):
                 begun = time.time()
                 if group == "unread":
                     sockets(name == "fixed")
+                if group == "long":
+                    held.sql("ALTER ROLE oxarium_app " + ("SET plan_cache_mode = force_custom_plan" if name.startswith("planned") else "RESET plan_cache_mode"))
                 use(binary)
                 left = []
-                if name == "full":
+                if name.endswith("full"):
                     left, refused = leave(lists[2], people[-20:])
                     print(f"full {round_}: {len(left)} answers of 4 MiB that nobody takes, {refused} refused", flush=True)
                     assert left and refused, "the room is not full"
-                elif name == "taken":
+                elif name.endswith("taken"):
                     take(lists[2], people[-20:])
-                for line in lines:
+                for line in lines[:1 if group == "long" else None]:
                     wrk(line, 10, 1)
                     for many in line.get("clients", CLIENTS):
                         row = {"program": name, "round": round_, "what": line["what"], "clients": many, **wrk(line, many, seconds)}
@@ -424,10 +455,11 @@ def measure(release, out, group, rounds, seconds, programs):
                         place = {programs[0][0]: "base", programs[1][0]: "head"}.get(name, name)
                         print(f"{place} {round_} speed {re.sub('[^a-z0-9/]+', '-', line['what'].lower())} {many} {row['rate']:.1f} p50 {row['p50']} p99 {row['p99']} "
                               f"cpu {row['cpu']:.1f} wrong {row['wrong']} broken {row['broken']}", flush=True)
-                if group == "carried" and round_ < 3:
+                if group in ("carried", "again") and round_ < 3:
                     # And what one person gets who sends as many at the same moment. Not in the count of what was refused.
-                    before, (said, _) = shed(begun), at_once(lines[1], CLIENTS[1])
-                    row = {"program": name, "round": round_, "what": lines[1]["what"], "at_once": CLIENTS[1], "statuses": said, "shed_before": before}
+                    long = next(line for line in lines if "deployment" in line["what"])
+                    before, (said, _) = shed(begun), at_once(long, CLIENTS[1])
+                    row = {"program": name, "round": round_, "what": long["what"], "at_once": CLIENTS[1], "statuses": said, "shed_before": before}
                     print(json.dumps(row), file=rows, flush=True)
                     print(row, flush=True)
                 if left:

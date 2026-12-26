@@ -15,8 +15,8 @@ env:
   RELEASE: v0.1.0-rc.4
   # The release run of rc.4.1's commit.
   LAST: "51896555772"
-  # The dry run of 1037ba7d9a540c9a401ed4832c703b277f901798.
-  NEXT: "51929609531"
+  # The dry run of bd439ec4395fb43134da45f6db55e88f913dba9d.
+  NEXT: "51933957499"
 
 jobs:
   speed:
@@ -26,17 +26,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Two machines where a body or a long answer is in it: one alone may be a slow one, or a restless one.
         include:
-          - {group: files, runner: 1}
-          - {group: api, runner: 1}
-          - {group: bodies, runner: 1}
-          - {group: bodies, runner: 2}
-          - {group: lists, runner: 1}
-          - {group: lists, runner: 2}
-          - {group: carried, runner: 1}
-          - {group: full, runner: 1}
-          - {group: full, runner: 2}
+          - {group: again, runner: 1}
+          - {group: again, runner: 2}
+          - {group: again, runner: 3}
+          - {group: again, runner: 4}
+          - {group: long, runner: 1}
     services:
       postgres:
         image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
@@ -86,9 +81,16 @@ jobs:
           if [ "$GROUP" = full ]; then programs=("empty=$RUNNER_TEMP/next/oxarium-backend" "taken=$RUNNER_TEMP/next/oxarium-backend" "full=$RUNNER_TEMP/next/oxarium-backend"); fi
           # And with its sockets as the release has them, and with a size for what the kernel holds of requests.
           if [ "$GROUP" = unread ]; then programs=("plain=$RUNNER_TEMP/next/oxarium-backend" "fixed=$RUNNER_TEMP/next/oxarium-backend"); fi
+          # What a connection to the database keeps of a very long list: with a plan for every value, and without one.
+          rounds=3
+          if [ "$GROUP" = long ]; then
+            rounds=6 programs=()
+            for one in empty taken full planned-empty planned-taken planned-full; do programs+=("$one=$RUNNER_TEMP/next/oxarium-backend"); done
+            for one in empty taken; do programs+=("rc.4.1-$one=$RUNNER_TEMP/last/oxarium-backend"); done
+          fi
           sudo apt-get install -y -qq --no-install-recommends wrk && { wrk -v || true; } | head -n 1
           nproc; lscpu | grep 'Model name'; free -m | head -n 2
-          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" "$GROUP" 12 3 "${programs[@]}"
+          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" "$GROUP" "$rounds" 3 "${programs[@]}"
       - name: Report
         if: ${{ !cancelled() }}
         run: python3 -I -B tests/console/speed.py report "$RUNNER_TEMP/speed.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
