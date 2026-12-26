@@ -223,9 +223,10 @@ pub async fn read_body(req: Request) -> AppResult<Bytes> {
     if let Some(upload) = Upload::of(&req) {
         return Box::pin(upload.read(req.into_body())).await;
     }
-    let (head, body) = req.into_parts();
-    let whole = read_short(body).await?;
-    if let Some(values) = Upload::of_values(&head.extensions, &whole) {
+    // The rest of the head is not kept while the body arrives.
+    let slot = req.extensions().get::<Slot>().cloned();
+    let whole = read_short(req.into_body()).await?;
+    if let Some(values) = slot.and_then(|slot| Upload::of_values(slot, &whole)) {
         Box::pin(values.kept()).await?;
     }
     Ok(whole)
@@ -351,6 +352,17 @@ mod tests {
         let pieces = crate::http::bodies::tests::Pieces::default();
         let read = read_body(Request::new(pieces.body(3_000))).await;
         assert_eq!((read.ok().map(|bytes| bytes.len()), pieces.most()), (Some(3_000), 1));
+    }
+
+    #[tokio::test]
+    async fn the_head_goes_before_the_body_comes() {
+        let head = std::sync::Arc::new(());
+        let nothing_yet = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let mut req = Request::new(axum::body::Body::from_stream(nothing_yet));
+        req.extensions_mut().insert(std::sync::Arc::clone(&head));
+        let mut reads = std::pin::pin!(read_body(req));
+        assert!(futures_util::FutureExt::now_or_never(reads.as_mut()).is_none());
+        assert_eq!(std::sync::Arc::strong_count(&head), 1);
     }
 
     #[tokio::test]

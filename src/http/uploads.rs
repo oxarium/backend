@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
-use http::Extensions;
 use http_body_util::BodyExt;
 use uuid::Uuid;
 
@@ -77,11 +76,10 @@ impl Upload {
     /// What `json`, a short body that is there, will take once it is parsed; `None` when its values are few, or nobody
     /// is signed in: what such a request is parsed into has only texts. The body and its texts alone are not counted,
     /// as long as they may be: somebody's SQL waits for its database, not for room.
-    pub fn of_values(head: &Extensions, json: &[u8]) -> Option<Self> {
-        let slot = head.get::<Slot>()?;
-        let (answers, person) = (slot.answers()?, slot.person()?);
+    pub fn of_values(slot: Slot, json: &[u8]) -> Option<Self> {
+        let person = slot.person()?;
         let bytes = weight::parsed(json, |takes| takes.values > bodies::UNCOUNTED_MAX)?.all;
-        Some(Self { answers: answers.clone(), person, bytes, slot: slot.clone(), clock: None })
+        Some(Self { answers: slot.answers()?.clone(), person, bytes, slot, clock: None })
     }
 
     /// Keeps room for them until the answer is made, once there is some.
