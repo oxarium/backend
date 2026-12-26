@@ -29,8 +29,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, admin_console, agents, analytics, approvals, attributes, auth, billing, compute, data_api, databases,
-    enduser, imports, instance, ledgers, me, platform, projects, system, users, webhooks, workspaces,
+    admin, admin_console, agents, analytics, app_catalogue, approvals, apps, attributes, auth, billing, compute,
+    data_api, databases, enduser, imports, instance, ledgers, me, platform, projects, system, users, webhooks,
+    workspaces,
 };
 
 /// Default request body limit.
@@ -44,6 +45,8 @@ pub const QUERY_BODY_LIMIT: usize = 640 * 1024;
 /// `POST .../deployments`: `oxarium.toml`, the migration files and the seed
 /// travel in the request (compute.md "Sources").
 pub const DEPLOYMENT_BODY_LIMIT: usize = 6 * 1024 * 1024;
+/// `POST .../apps` and its check: a compose file of 256 KiB with its settings and values, escaped.
+pub const APP_BODY_LIMIT: usize = 1024 * 1024;
 /// Console queries run up to 60 s; the router connection and the result
 /// transfer get the rest.
 const LONG_TIMEOUT: Duration = Duration::from_secs(75);
@@ -105,6 +108,10 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/me/sessions", get(me::list_sessions))
         .route("/v1/me/sessions/{session_id}", delete(me::revoke_session))
         .route("/v1/compute/sizes", get(compute::sizes))
+        // the catalogue of apps
+        .route("/v1/apps", get(app_catalogue::list))
+        .route("/v1/apps/{app_slug}", get(app_catalogue::get))
+        .route("/v1/apps/{app_slug}/logo", get(app_catalogue::logo))
         // workspaces
         .route("/v1/workspaces", get(workspaces::list).post(workspaces::create))
         .route(
@@ -246,6 +253,7 @@ fn api_routes() -> Router<AppState> {
             "/v1/workspaces/{workspace_id}/database",
             get(databases::workspace_database).post(databases::create_workspace_database),
         )
+        .route("/v1/workspaces/{workspace_id}/apps/database", get(databases::apps_database))
         .route("/v1/workspaces/{workspace_id}/database/access", get(databases::list_access))
         .route("/v1/workspaces/{workspace_id}/database/access/{project_id}", put(databases::put_access))
         // end-user sign-in (iteration 5, auth.md)
@@ -367,6 +375,9 @@ fn api_routes() -> Router<AppState> {
         )
         // compute and deploy (iteration 4, slice 1)
         .route("/v1/projects/{project_id}/summary", get(compute::project_summary))
+        .route("/v1/projects/{project_id}/app", get(apps::get))
+        .route("/v1/projects/{project_id}/app/source", get(apps::source))
+        .route("/v1/projects/{project_id}/app/volumes/{volume_id}", delete(apps::delete_volume))
         .route("/v1/projects/{project_id}/services", get(compute::list_services).post(compute::create_service))
         .route(
             "/v1/services/{service_id}",
@@ -385,12 +396,6 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/environments/{environment_id}/services/{service_id}/pause", post(compute::pause))
         .route("/v1/environments/{environment_id}/services/{service_id}/resume", post(compute::resume))
         .route("/v1/environments/{environment_id}/restart", post(compute::restart))
-        .route(
-            "/v1/environments/{environment_id}/deployments",
-            get(compute::list_deployments)
-                .post(compute::create_deployment)
-                .layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
-        )
         .route("/v1/deployments/{deployment_id}", get(compute::get_deployment))
         .route("/v1/deployments/{deployment_id}/start", post(compute::start_deployment))
         .route("/v1/projects/{project_id}/registry-credentials", get(compute::list_registry_credentials))
@@ -491,6 +496,19 @@ fn long_routes() -> Router<AppState> {
         .route("/v1/environments/{environment_id}/logs", get(compute::environment_logs))
         .route("/v1/environments/{environment_id}/logs/stream", get(compute::stream_logs))
         .route("/v1/deployments/{deployment_id}/logs", get(compute::deployment_logs))
+        // The images of a compose file are looked up at their registries.
+        .route(
+            "/v1/workspaces/{workspace_id}/apps/check",
+            post(apps::check).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)),
+        )
+        .route("/v1/workspaces/{workspace_id}/apps", post(apps::install).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)))
+        .route("/v1/projects/{project_id}/app/update", post(apps::update).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)))
+        .route(
+            "/v1/environments/{environment_id}/deployments",
+            get(compute::list_deployments)
+                .post(compute::create_deployment)
+                .layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
+        )
         // Migrations talk to the database (which may have to wake first).
         .route("/v1/databases/{database_id}/migrations", get(databases::list_migrations))
         .route(

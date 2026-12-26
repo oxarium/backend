@@ -136,6 +136,9 @@ impl Conn {
     }
 }
 
+/// The version of an agent that a test says nothing else of.
+const VERSION: &str = "0.3.0-sim";
+
 /// A node: its key, and after joining its id and certificate.
 pub struct SimAgent {
     pub addr: SocketAddr,
@@ -144,13 +147,16 @@ pub struct SimAgent {
     pub node_id: Option<Uuid>,
     pub cert_pem: Option<String>,
     pub join: Value,
+    /// What it says it is, when it joins and in each report.
+    pub version: String,
     connector: TlsConnector,
 }
 
 impl SimAgent {
     pub fn new(addr: SocketAddr, ca: CertificateDer<'static>) -> Self {
         let connector = connector(&ca, None);
-        Self { addr, ca, key: new_key(), node_id: None, cert_pem: None, join: Value::Null, connector }
+        let version = VERSION.to_owned();
+        Self { addr, ca, key: new_key(), node_id: None, cert_pem: None, join: Value::Null, version, connector }
     }
 
     /// Presents `cert_pem` (signed for this agent's key) from now on.
@@ -182,7 +188,7 @@ impl SimAgent {
             "token": token,
             "csr_pem": csr_pem(&self.key),
             "hostname": hostname,
-            "agent_version": "0.3.0-sim",
+            "agent_version": self.version,
             "os": "linux",
             "arch": "x86_64",
             "capacity": { "cpu_millis": 4000, "memory_bytes": 8_i64 << 30, "disk_bytes": 100_i64 << 30 },
@@ -215,7 +221,7 @@ impl SimAgent {
     pub fn report_body(observed: i64, instances: Value, operations: Value) -> Value {
         json!({
             "observed_generation": observed,
-            "agent_version": "0.3.0-sim",
+            "agent_version": VERSION,
             "usage": {
                 "cpu_millis_used": 250, "memory_bytes_used": 1_i64 << 30, "memory_bytes_available": 7_i64 << 30,
                 "disk_bytes_used": 5_i64 << 30, "disk_bytes_available": 95_i64 << 30, "load1": 0.25
@@ -227,7 +233,9 @@ impl SimAgent {
     }
 
     pub async fn report(&self, observed: i64, instances: Value, operations: Value) -> AgentResp {
-        self.call("POST", "/agent/v1/report", Some(&Self::report_body(observed, instances, operations))).await
+        let mut body = Self::report_body(observed, instances, operations);
+        body["agent_version"] = json!(self.version);
+        self.call("POST", "/agent/v1/report", Some(&body)).await
     }
 
     /// Reports every instance of `desired` as running at its generation.

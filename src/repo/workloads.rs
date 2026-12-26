@@ -294,6 +294,7 @@ pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>,
                 cpu_millis: r.cpu_millis,
                 memory_bytes: r.memory_bytes,
                 knows_egress_to: crate::fleet::agent_knows(r.agent_version.as_deref(), crate::fleet::EGRESS_TO_SINCE),
+                knows_apps: crate::fleet::agent_knows(r.agent_version.as_deref(), crate::fleet::APPS_SINCE),
             })
         })
         .collect())

@@ -6,6 +6,7 @@
 
 pub mod alerts;
 pub mod analytics;
+pub mod apps;
 pub mod audit_queue;
 pub mod background;
 pub mod billing;

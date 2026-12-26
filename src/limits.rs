@@ -5,7 +5,7 @@
 
 use crate::compute::routes::FREE_MAX_REQUESTS;
 use crate::config::{Config, Edition};
-use crate::domain::{DatabaseTier, ServiceTier};
+use crate::domain::{DatabaseTier, Pool, ServiceTier};
 use serde_json::{Value, json};
 
 /// Instances of one app on a self-hosted server.
@@ -106,6 +106,16 @@ pub fn database_memory_max(
     Some(half.max(memory_bytes))
 }
 
+/// `resources.memory_max_bytes` of a container from a compose file (apps.md "Memory and CPU"): the
+/// limit of the file, and never more than the server has beside what it keeps for itself; without one
+/// in the file exactly that. `memory_bytes`, which the scheduler counts, is the least.
+pub fn app_memory_max(memory_bytes: i64, of_the_file: Option<i64>, pool: Pool, node_memory_bytes: i64) -> i64 {
+    /// The largest that an agent takes.
+    const MOST: i64 = 1 << 40;
+    let server = (node_memory_bytes - pool.reserve_bytes()).min(MOST);
+    of_the_file.map_or(server, |max| max.min(server)).max(memory_bytes)
+}
+
 /// `max_connections` of a self-hosted server's databases, whatever the server has, so that more
 /// CPUs need no restart (database.md "Self-hosted servers", *Connections and settings*): 60 for the
 /// pool, 6 for the platform, 32 for the Data API and 9 for the rest. A running server takes it at
@@ -139,6 +149,27 @@ pub fn database_settings(edition: Edition, memory_bytes: i64) -> Option<Value> {
         "max_wal_size": "1GB",
         "autovacuum_max_workers": 3,
     }))
+}
+
+/// `max_connections` of the Postgres that the apps of a workspace share. An app from a compose file
+/// keeps its connections (session mode), and each of them is one of the server's: most open ten,
+/// some a hundred. Whatever the server has, as [`SELF_HOST_MAX_CONNECTIONS`]; in the cloud one for
+/// each 8 MiB that the plan has.
+pub fn app_max_connections(edition: Edition, memory_bytes: i64) -> i64 {
+    match edition {
+        Edition::SelfHost => APP_MAX_CONNECTIONS,
+        Edition::Cloud => (memory_bytes.max(0) >> 23).clamp(APP_MIN_CONNECTIONS, APP_MAX_CONNECTIONS),
+    }
+}
+
+const APP_MAX_CONNECTIONS: i64 = 300;
+const APP_MIN_CONNECTIONS: i64 = 40;
+
+/// The route's pool of that Postgres: what the running server has, but for the ten of superusers,
+/// the agent and the backups. Until its agent has said how many: as if it had the fewest.
+pub fn app_pool(running_max_connections: Option<i64>) -> u32 {
+    let running = running_max_connections.unwrap_or(APP_MIN_CONNECTIONS);
+    u32::try_from((running - 10).clamp(1, 1000)).unwrap_or(1)
 }
 
 /// The route's pool of a database, `(size, platform)`. On a self-hosted server 10 and 5 for each
@@ -199,6 +230,21 @@ mod tests {
             sleep_after_s: Some(1800),
             max_replicas: 1,
         }
+    }
+
+    /// A file's limit counts as far as the server goes, and without one an app may take what is there.
+    #[test]
+    fn a_container_of_a_file_may_take_what_the_server_has() {
+        const GIB: i64 = 1 << 30;
+        let server = 2 * GIB - Pool::System.reserve_bytes();
+        let max = |of_the_file| app_memory_max(256 << 20, of_the_file, Pool::System, 2 * GIB);
+        assert_eq!(max(None), server);
+        assert_eq!(max(Some(GIB)), GIB);
+        assert_eq!(max(Some(64 * GIB)), server);
+        // Never less than what it counts, on whatever server, and never more than an agent takes.
+        assert_eq!(app_memory_max(512 << 20, Some(256 << 20), Pool::System, 2 * GIB), 512 << 20);
+        assert_eq!(app_memory_max(256 << 20, None, Pool::System, 0), 256 << 20);
+        assert_eq!(app_memory_max(256 << 20, None, Pool::Compute, i64::MAX), 1024 * GIB);
     }
 
     #[test]
@@ -303,6 +349,17 @@ mod tests {
         // A quarter of the guarantee, at least 32 MB.
         assert_eq!(database_settings(Edition::SelfHost, 64 << 20).unwrap_or_default()["shared_buffers"], "32MB");
         assert!(database_settings(Edition::Cloud, 1 << 30).is_none());
+    }
+
+    #[test]
+    fn the_postgres_of_the_apps_has_room_for_the_connections_they_keep() {
+        assert_eq!(app_max_connections(Edition::SelfHost, 256 << 20), 300);
+        assert_eq!(app_pool(Some(300)), 290);
+        assert_eq!(app_max_connections(Edition::Cloud, 256 << 20), 40);
+        assert_eq!(app_max_connections(Edition::Cloud, 1 << 30), 128);
+        assert_eq!(app_max_connections(Edition::Cloud, 64 << 30), 300);
+        // A server that has not said how many it runs with, or says something odd.
+        assert_eq!((app_pool(None), app_pool(Some(3)), app_pool(Some(i64::MAX))), (30, 1, 1000));
     }
 
     #[test]

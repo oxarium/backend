@@ -102,6 +102,7 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
     if repo::databases::live_count(&mut *tx, None, None, Some(env.id)).await? > 0 {
         return Err(crate::service::databases::has_databases("environment"));
     }
+    effects.merge(crate::service::app_databases::end(&mut tx, None, Some(env.id)).await?);
     crate::analytics::erasure::record_drops(&mut tx, crate::analytics::erasure::Scope::Environment(env.id)).await?;
     repo::environments::delete(&mut *tx, env.id)
         .await

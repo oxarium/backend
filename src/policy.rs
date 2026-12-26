@@ -90,6 +90,11 @@ pub enum Action {
     RuntimeWriteProduction,
     /// Stop running a service in an environment (admin+).
     RuntimeRemove,
+    /// Read the compose file of a project's app and how to sign in to it: humans only, because
+    /// people paste passwords into such files.
+    AppSourceRead,
+    /// Delete a disk that the app no longer uses: admins, humans only.
+    AppVolumeDelete,
     /// Read the workspace's end-user sign-in settings (auth.md "Permissions").
     WorkspaceAuthRead,
     /// Enable sign-in, methods, Google client, sender, sign-in host: admins, humans only.
@@ -272,6 +277,8 @@ fn rule(action: Action) -> Rule {
         RuntimeWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeWriteProduction => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeRemove => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        AppSourceRead => r(Developer, Denied, Project),
+        AppVolumeDelete => r(Admin, Denied, Project),
         WorkspaceAuthRead => r(Viewer, TokenRule::Scope(Scope::AuthRead), Workspace),
         WorkspaceAuthWrite => r(Admin, Denied, Workspace),
         ProjectAuthRead => r(Viewer, TokenRule::Scope(Scope::AuthRead), Project),
@@ -621,6 +628,8 @@ mod tests {
         assert_eq!(humans(RuntimeWrite), [false, true, true, true]);
         assert_eq!(humans(RuntimeWriteProduction), [false, false, true, true]);
         assert_eq!(humans(RuntimeRemove), [false, false, true, true]);
+        assert_eq!(humans(AppSourceRead), [false, true, true, true]);
+        assert_eq!(humans(AppVolumeDelete), [false, false, true, true]);
 
         let read = Access::for_token(ws, [Scope::DeploymentsRead].into_iter().collect(), Role::Developer, None);
         let write = Access::for_token(ws, [Scope::DeploymentsWrite].into_iter().collect(), Role::Developer, None);
@@ -629,9 +638,11 @@ mod tests {
         assert!(ok(&write, DeploymentWrite) && ok(&write, ServiceWrite) && ok(&write, RuntimeWrite));
         assert!(!ok(&write, ComputeRead), "write does not imply read");
         assert!(!ok(&logs, ComputeRead) && !ok(&logs, DeploymentWrite));
-        // Deleting a service definition is human-only.
+        // Deleting a service definition is human-only, and so are an app's file and its disks.
         let all = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
-        assert_eq!(all.require(ServiceDelete).err().map(|e| e.code()), Some(ErrorCode::Forbidden));
+        for a in [ServiceDelete, AppSourceRead, AppVolumeDelete] {
+            assert_eq!(all.require(a).err().map(|e| e.code()), Some(ErrorCode::Forbidden), "{a:?}");
+        }
         // A token never has more than its creator: a viewer's token cannot deploy.
         let viewer_token = Access::for_token(ws, ScopeSet::all(), Role::Viewer, None);
         assert!(ok(&viewer_token, ComputeRead) && !ok(&viewer_token, DeploymentWrite));

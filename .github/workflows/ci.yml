@@ -117,6 +117,14 @@ jobs:
             echo "TEST_ACME_MANAGEMENT_URL=https://localhost:15000"
             echo "TEST_ACME_CA_FILE=$RUNNER_TEMP/pebble.pem"
           } >> "$GITHUB_ENV"
+      # tests/app_catalogue.rs reads the newest catalogue of the public repository oxarium/apps.
+      - name: The catalogue of apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo oxarium/apps --pattern catalog.tar.gz --pattern SHA256SUMS --dir "$RUNNER_TEMP/apps"
+          (cd "$RUNNER_TEMP/apps" && sha256sum --check --strict --ignore-missing SHA256SUMS)
+          echo "TEST_APPS_CATALOG=$RUNNER_TEMP/apps/catalog.tar.gz" >> "$GITHUB_ENV"
       - name: Build
         run: cargo test --locked --all-targets --no-run
       # The cloud journey has its own workflow (journey.yml).

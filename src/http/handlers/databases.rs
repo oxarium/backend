@@ -440,6 +440,15 @@ pub async fn workspace_database(
     Ok(Json(service::workspace_database(&state, &caller, path_id(&workspace_id)?).await?))
 }
 
+/// The Postgres that the workspace's apps share (apps.md).
+pub async fn apps_database(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::service::app_databases::shared(&state, &caller, path_id(&workspace_id)?).await?))
+}
+
 pub async fn create_workspace_database(
     State(state): State<AppState>,
     Auth(caller): Auth,

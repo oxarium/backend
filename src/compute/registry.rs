@@ -357,7 +357,7 @@ pub fn split_image(image: &str) -> Option<(&str, &str)> {
 }
 
 /// Docker Hub's image names carry `docker.io`; its registry is elsewhere.
-fn endpoint_of(host: &str) -> &str {
+pub(super) fn endpoint_of(host: &str) -> &str {
     match host {
         "docker.io" | "index.docker.io" => "registry-1.docker.io",
         other => other,
@@ -429,24 +429,58 @@ pub async fn pull_secret(state: &AppState, image: &str, credentials: &[Credentia
     }
 }
 
-/// `Bearer realm="…",service="…"` of a `WWW-Authenticate` header.
-fn challenge(header: &str) -> Option<(String, Option<String>)> {
-    let (scheme, params) = header.split_once(' ')?;
+/// Who gives out a registry's tokens, and for what one was needed.
+pub(super) struct Challenge {
+    realm: String,
+    service: Option<String>,
+    pub scope: Option<String>,
+}
+
+/// `Bearer realm="…",service="…",scope="…"` of a `WWW-Authenticate` header. There may be a comma
+/// inside of the quotes.
+pub(super) fn challenge(header: &str) -> Option<Challenge> {
+    let (scheme, mut rest) = header.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
     }
-    let mut realm = None;
-    let mut service = None;
-    for param in params.split(',') {
-        let (key, value) = param.trim().split_once('=')?;
-        let value = value.trim().trim_matches('"').to_owned();
+    let (mut realm, mut service, mut scope) = (None, None, None);
+    while let Some((key, after)) = rest.split_once('=') {
+        let after = after.trim_start();
+        let (value, next) = match after.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"')?,
+            None => after.split_at(after.find(',').unwrap_or(after.len())),
+        };
+        let value = Some(value.trim().to_owned());
         match key.trim() {
-            "realm" => realm = Some(value),
-            "service" => service = Some(value),
+            "realm" => realm = value,
+            "service" => service = value,
+            "scope" => scope = value,
             _ => {}
         }
+        rest = next.trim_start_matches([',', ' ']);
     }
-    Some((realm?, service))
+    Some(Challenge { realm: realm?, service, scope })
+}
+
+/// Where a token for `scope` is to be had.
+pub(super) fn token_url(challenge: &Challenge, scope: &str) -> Option<url::Url> {
+    let mut url: url::Url = challenge.realm.parse().ok()?;
+    {
+        let mut query = url.query_pairs_mut();
+        if let Some(service) = &challenge.service {
+            query.append_pair("service", service);
+        }
+        query.append_pair("scope", scope);
+    }
+    Some(url)
+}
+
+/// The token in the answer of a token endpoint.
+pub(super) fn token_in(answer: &outbound::Response) -> Option<String> {
+    let body = answer.json()?;
+    let token = body.get("token").or_else(|| body.get("access_token")).and_then(Value::as_str)?;
+    let usable = !token.is_empty() && token.len() <= EXTERNAL_MAX && token.bytes().all(|b| b.is_ascii_graphic());
+    usable.then(|| token.to_owned())
 }
 
 /// The registry's own token exchange: ask `/v2/` who issues tokens, then
@@ -457,15 +491,9 @@ async fn exchange(state: &AppState, host: &str, repository: &str, credential: &C
     let probe = format!("{scheme}://{}/v2/", endpoint_of(host));
     let answer = outbound::fetch(state, outbound::Request::get(&probe)).await.map_err(|e| e.to_string())?;
     let header = answer.header("www-authenticate").ok_or("the registry asks for no token")?;
-    let (realm, service) = challenge(header).ok_or("the registry does not use token authentication")?;
-    let mut url: url::Url = realm.parse().map_err(|_| "the registry names an invalid token realm")?;
-    {
-        let mut query = url.query_pairs_mut();
-        if let Some(service) = &service {
-            query.append_pair("service", service);
-        }
-        query.append_pair("scope", &format!("repository:{repository}:pull"));
-    }
+    let challenge = challenge(header).ok_or("the registry does not use token authentication")?;
+    let url = token_url(&challenge, &format!("repository:{repository}:pull"))
+        .ok_or("the registry names an invalid token realm")?;
     let basic = BASE64.encode(format!("{}:{}", credential.username, credential.password).as_bytes());
     let mut request = outbound::Request::get(url.as_str()).header("authorization", format!("Basic {basic}"));
     request.max_bytes = TOKEN_ANSWER_MAX;
@@ -473,16 +501,7 @@ async fn exchange(state: &AppState, host: &str, repository: &str, credential: &C
     if !answer.status.is_success() {
         return Err(format!("the token endpoint answered {}", answer.status.as_u16()));
     }
-    let body = answer.json().ok_or("the token endpoint did not answer JSON")?;
-    let token = body.get("token").or_else(|| body.get("access_token")).and_then(Value::as_str);
-    match token {
-        Some(token)
-            if !token.is_empty() && token.len() <= EXTERNAL_MAX && token.bytes().all(|b| b.is_ascii_graphic()) =>
-        {
-            Ok(token.to_owned())
-        }
-        _ => Err("the token endpoint answered no usable token".to_owned()),
-    }
+    token_in(&answer).ok_or_else(|| "the token endpoint answered no usable token".to_owned())
 }
 
 /// Operator-listed hosts are reached as configured, also over plain HTTP.
@@ -619,12 +638,25 @@ mod tests {
 
     #[test]
     fn challenges_name_realm_and_service() {
+        let named = |header: &str| challenge(header).map(|c| (c.realm, c.service, c.scope));
+        let realm = || "https://auth.example/token".to_owned();
         assert_eq!(
-            challenge(r#"Bearer realm="https://auth.example/token",service="registry.example""#),
-            Some(("https://auth.example/token".into(), Some("registry.example".into())))
+            named(r#"Bearer realm="https://auth.example/token",service="registry.example""#),
+            Some((realm(), Some("registry.example".into()), None))
         );
-        assert_eq!(challenge(r#"Basic realm="x""#), None);
-        assert_eq!(challenge("Bearer service=\"x\""), None);
+        assert_eq!(
+            named(r#"bearer scope="repository:acme/web:pull,push", realm="https://auth.example/token", error=x"#),
+            Some((realm(), None, Some("repository:acme/web:pull,push".into())))
+        );
+        assert_eq!(named(r#"Bearer realm="https://auth.example/token"#), None);
+        let url = challenge(r#"Bearer realm="https://auth.example/token?a=b",service="a registry""#)
+            .and_then(|challenge| token_url(&challenge, "repository:acme/web:pull"));
+        assert_eq!(
+            url.map(String::from).as_deref(),
+            Some("https://auth.example/token?a=b&service=a+registry&scope=repository%3Aacme%2Fweb%3Apull")
+        );
+        assert!(challenge(r#"Basic realm="x""#).is_none());
+        assert!(challenge("Bearer service=\"x\"").is_none());
         assert_eq!(
             basic(Some("Basic b3hhOnNlY3JldDp3aXRoOmNvbG9ucw==")),
             Some(("oxa".into(), "secret:with:colons".into()))

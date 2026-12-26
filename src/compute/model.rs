@@ -49,6 +49,12 @@ pub struct UpdateServiceRequest {
 pub struct ServiceResources {
     pub cpu_millis: i32,
     pub memory_bytes: i64,
+    /// Only of a service from a compose file: the caps that stand there (null: none). The two above
+    /// are what it counts on its server then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_max_millis: Option<Option<i32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<Option<i64>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -100,6 +106,8 @@ pub struct ServiceRuntime {
     pub url: Option<String>,
     pub internal_host: Option<String>,
     pub replicas: i32,
+    /// 1 for what can only run once: a cron service, a job, and one that writes to a disk.
+    pub max_replicas: i32,
     pub resources: ServiceResources,
     /// The compute size (compute.md "Compute sizes"); null with platform
     /// billing off and for static services.
@@ -235,9 +243,23 @@ pub fn migration_files<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<
 pub const MAX_IMAGES: usize = 10;
 
 fn images<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
-    first::texts(from, MAX_IMAGES)
+    first::by_name(from, MAX_IMAGES)
 }
 
+/// Values that one request gives for an app.
+pub const MAX_VALUES: usize = 200;
+/// Services of an app that one request decides about.
+pub const MAX_MANAGED: usize = 30;
+
+pub fn values<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    first::by_name(from, MAX_VALUES)
+}
+
+pub fn managed<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, bool>>, D::Error> {
+    first::by_name(from, MAX_MANAGED)
+}
+
+/// Deliberately no `Debug`: people paste passwords into compose files.
 #[derive(Default, Deserialize)]
 pub struct SourceInput {
     #[serde(rename = "type")]
@@ -254,6 +276,14 @@ pub struct SourceInput {
     #[serde(default, deserialize_with = "migration_files")]
     pub migrations: Option<Vec<MigrationFileInput>>,
     pub seed: Option<String>,
+    /// compose: the file, its `oxarium.json`, and what somebody says about the app
+    /// ([`crate::service::apps`]).
+    pub compose: Option<String>,
+    pub settings: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "values")]
+    pub values: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "managed")]
+    pub managed: Option<BTreeMap<String, bool>>,
 }
 
 #[derive(Debug, Default, Deserialize)]

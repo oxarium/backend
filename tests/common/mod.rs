@@ -14,6 +14,7 @@
 
 pub mod agent;
 pub mod authenticator;
+pub mod catalogue;
 pub mod data_api;
 pub mod github;
 pub mod http_router;
@@ -208,6 +209,8 @@ pub fn base_env(database_url: &str) -> HashMap<String, String> {
         ("REQUIRE_MFA".to_owned(), "false".to_owned()),
         // Only read (no test binds it): without it the Data API cannot be switched on.
         ("DATA_ADDR".to_owned(), "127.0.0.1:18444".to_owned()),
+        // No test asks the public one.
+        ("APPS_CATALOG_URL".to_owned(), "off".to_owned()),
     ])
 }
 

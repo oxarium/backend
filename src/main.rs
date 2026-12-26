@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         Some("platform-open") => platform_open(),
         Some("recovery-key") => recovery_key(),
         Some("storage") => storage(),
+        Some("apps") => apps(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -40,9 +41,24 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!(
                 "unknown command {other:?}; usage: oxarium-backend \
-                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|storage|version]"
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|storage|apps|version]"
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `oxarium-backend apps`: the catalogue of apps that this binary carries (the release workflow looks at it).
+fn apps() -> ExitCode {
+    match oxarium_backend::apps::catalogue::carried() {
+        Ok((catalogue, left_out)) => {
+            left_out.iter().for_each(|(app, why)| eprintln!("left out: {app}: {why}"));
+            println!("{} apps", catalogue.len());
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("no catalogue of apps: {why}");
+            ExitCode::FAILURE
         }
     }
 }

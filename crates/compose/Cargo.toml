@@ -1,0 +1,21 @@
+[package]
+name = "oxa-compose"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.94"
+publish = false
+description = "Reads docker-compose files as Docker Compose does, and says what Oxarium makes of them"
+
+[dependencies]
+# Events with their places, and no recursion: the limits of `yaml.rs` hold while the text is read.
+saphyr-parser = "0.4.1"
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

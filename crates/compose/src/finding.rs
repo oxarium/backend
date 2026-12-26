@@ -1,0 +1,110 @@
+//! What is said about a file: notes and errors, with the place they are about.
+
+use std::fmt;
+
+/// A line and a column of the file, both counted from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Place {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// What a finding is about. The words of the API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Code {
+    /// Docker Compose would refuse it as well.
+    Invalid,
+    HostPath,
+    DockerSocket,
+    Privileged,
+    HostNetwork,
+    Capability,
+    BuildNotHere,
+    FileNotHere,
+    ImageMissing,
+    NotAllowed,
+    NotManageable,
+    NeedsAnswer,
+    // Notes only, from here on.
+    PortNotOpened,
+    NotFollowed,
+    NotStarted,
+    /// Two services have the same disk.
+    SharedDisk,
+    /// `./data:/data` is a disk of the app here.
+    FolderToDisk,
+    /// A volume that the file does not list.
+    DiskAdded,
+    EnvFile,
+}
+
+impl Code {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::HostPath => "host_path",
+            Self::DockerSocket => "docker_socket",
+            Self::Privileged => "privileged",
+            Self::HostNetwork => "host_network",
+            Self::Capability => "capability",
+            Self::BuildNotHere => "build_not_here",
+            Self::FileNotHere => "file_not_here",
+            Self::ImageMissing => "image_missing",
+            Self::NotAllowed => "not_allowed",
+            Self::NotManageable => "not_manageable",
+            Self::NeedsAnswer => "needs_answer",
+            Self::PortNotOpened => "port_not_opened",
+            Self::NotFollowed => "not_followed",
+            Self::NotStarted => "not_started",
+            Self::SharedDisk => "shared_disk",
+            Self::FolderToDisk => "folder_to_disk",
+            Self::DiskAdded => "disk_added",
+            Self::EnvFile => "env_file",
+        }
+    }
+}
+
+/// A note or an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// The service's name in the file. None for what stands outside of the services.
+    pub service: Option<String>,
+    /// The key inside the service (`volumes[1]`, `deploy.replicas`), else from the top of the file.
+    pub key: Option<String>,
+    pub place: Option<Place>,
+    pub code: Code,
+    /// A sentence for a person. It names keys and services, never a value.
+    pub message: String,
+}
+
+impl Finding {
+    pub(crate) fn invalid(place: Place, message: impl Into<String>) -> Self {
+        Self { service: None, key: None, place: Some(place), code: Code::Invalid, message: message.into() }
+    }
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(Place { line, column }) = self.place {
+            write!(f, "line {line}, column {column}: ")?;
+        }
+        match (&self.service, &self.key) {
+            (Some(service), Some(key)) => write!(f, "{service}, {key}: ")?,
+            (Some(name), None) | (None, Some(name)) => write!(f, "{name}: ")?,
+            (None, None) => {}
+        }
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Finding {}
+
+/// A key or a name of the file as it may stand in a message: short, and on one line.
+pub(crate) fn shown(name: &str) -> String {
+    const LONGEST: usize = 60;
+    let mut out: String = name.chars().take(LONGEST).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if name.chars().nth(LONGEST).is_some() {
+        out.push('…');
+    }
+    out
+}

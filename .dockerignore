@@ -6,6 +6,8 @@
 !migrations/
 !analytics/rollup/Cargo.toml
 !analytics/rollup/src/
+!crates/compose/Cargo.toml
+!crates/compose/src/
 !release/
 !LICENSE
 !THIRD-PARTY-NOTICES.md

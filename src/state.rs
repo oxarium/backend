@@ -91,6 +91,8 @@ pub struct AppInner {
     pub alerts: crate::alerts::queue::Queue,
     /// The import worker's wake-up (migration.md).
     pub imports: Arc<crate::imports::Imports>,
+    /// The catalogue of apps while people look at it (apps.md).
+    pub apps: crate::apps::Apps,
     /// Which projects have the Data API on, for its revocations (read again on a NOTIFY).
     pub data_on: crate::service::data_revocations::OnProjects,
     /// `GET /agent/v1/data/projects`: the newest generation heard of and the last snapshot built.
@@ -192,6 +194,7 @@ impl AppState {
             webhooks: crate::webhooks::Webhooks::default(),
             alerts: Default::default(),
             imports: Arc::default(),
+            apps: Default::default(),
             data_on: Default::default(),
             data_snapshots: Default::default(),
             billing: crate::billing::Billing::new(cloud),

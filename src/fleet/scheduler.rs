@@ -152,6 +152,8 @@ pub struct SchedNode {
     pub memory_bytes: i64,
     /// Its agent knows `egress_to` ([`crate::fleet::EGRESS_TO_SINCE`]); an older one refuses the instance.
     pub knows_egress_to: bool,
+    /// Its agent knows the containers of a compose file ([`crate::fleet::APPS_SINCE`]).
+    pub knows_apps: bool,
 }
 
 impl SchedNode {
@@ -419,6 +421,52 @@ pub fn place_as(
     excluded.place_as(&probe, None, Some(placed)).map_err(NoPlacement::code)
 }
 
+/// [`place_as`] for a container of a compose file: only a node whose agent knows what it may have,
+/// and only `node` when its disks or the others of its app are there.
+pub fn place_app(
+    nodes: &[SchedNode],
+    used: &HashMap<Uuid, (i64, i64)>,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    placed: Placed,
+    node: Option<Uuid>,
+) -> Result<Uuid, &'static str> {
+    let there: Vec<&SchedNode> = nodes.iter().filter(|n| node.is_none_or(|id| n.id == id)).collect();
+    let able: Vec<SchedNode> = there.iter().copied().filter(|n| n.knows_apps).cloned().collect();
+    if able.is_empty() && there.iter().any(|n| n.accepts(Pool::Compute)) {
+        return Err(NoPlacement::AgentTooOld.code());
+    }
+    place_as(&able, used, Pool::Compute, cpu_millis, memory_bytes, placed, &[])
+}
+
+/// A server with room for all containers of an app, `(cpu, memory)` of each: they find each other by
+/// their names on one only. The one with the most free memory of those.
+pub fn place_apps(
+    nodes: &[SchedNode],
+    used: &HashMap<Uuid, (i64, i64)>,
+    each: &[(i64, i64)],
+) -> Result<Uuid, &'static str> {
+    let free = |n: &SchedNode| n.limits().1 - used.get(&n.id).map_or(0, |(_, memory)| *memory);
+    let mut ready: Vec<&SchedNode> = nodes.iter().filter(|n| n.accepts(Pool::Compute)).collect();
+    ready.sort_by_key(|n| (std::cmp::Reverse(free(n)), n.id));
+    let mut why = None;
+    for node in ready {
+        let mut used = used.clone();
+        let fits = each.iter().try_for_each(|&(cpu, memory)| {
+            place_app(nodes, &used, cpu, memory, Placed::App, Some(node.id))?;
+            let (cpu, memory) = Share::on(node.pool, Placed::App).count(cpu, memory);
+            let entry = used.entry(node.id).or_insert((0, 0));
+            *entry = (entry.0 + cpu, entry.1 + memory);
+            Ok(())
+        });
+        match fits {
+            Ok(()) => return Ok(node.id),
+            Err(code) => why = why.or(Some(code)),
+        }
+    }
+    Err(why.unwrap_or(NoPlacement::NoReadyNodes.code()))
+}
+
 /// The pool of `node` (`None`: not among `nodes`).
 pub fn pool_of(nodes: &[SchedNode], node: Uuid) -> Option<Pool> {
     nodes.iter().find(|n| n.id == node).map(|n| n.pool)
@@ -439,6 +487,8 @@ pub struct Room {
     pub memory: i64,
     pub alone_memory: i64,
     pub system: bool,
+    /// A ready node there starts the containers of a compose file.
+    pub apps: bool,
 }
 
 impl Room {
@@ -458,6 +508,7 @@ pub fn most_room(nodes: &[SchedNode], used: &HashMap<Uuid, (i64, i64)>, pool: Po
             memory: room.memory.max(memory_limit - used_memory),
             alone_memory: room.alone_memory.max(alone(n)),
             system: room.system || n.pool == Pool::System,
+            apps: room.apps || n.knows_apps,
         }
     })
 }
@@ -885,6 +936,7 @@ mod tests {
             cpu_millis: cpu,
             memory_bytes: memory,
             knows_egress_to: true,
+            knows_apps: true,
         }
     }
 
@@ -950,6 +1002,30 @@ mod tests {
             });
         }
         next
+    }
+
+    /// The containers of an app find each other by their names on one server only, and only an agent that
+    /// knows them can start them.
+    #[test]
+    fn an_app_has_one_server() {
+        let id = Uuid::from_u128;
+        let mut nodes = vec![node(1, Pool::System, 4000, 4 * GIB), node(2, Pool::System, 4000, 2 * GIB)];
+        let (none, two) = (HashMap::new(), [(250, GIB); 2]);
+        assert_eq!(place_apps(&nodes, &none, &two), Ok(id(1)), "the one with the most free memory");
+        let taken = HashMap::from([(id(1), (0, 3 * GIB))]);
+        assert_eq!(place_apps(&nodes, &taken, &two), Ok(id(2)));
+        // Each one fits by itself, and all of them nowhere.
+        let one = |node| place_app(&nodes, &none, 250, GIB, Placed::App, node);
+        assert_eq!((one(None), one(Some(id(2)))), (Ok(id(1)), Ok(id(2))));
+        assert_eq!(place_apps(&nodes, &none, &[(250, GIB); 9]), Err("insufficient_memory"));
+        assert_eq!(place_apps(&nodes, &none, &[(4000, 64 << 20); 9]), Err("insufficient_cpu"));
+
+        nodes[0].knows_apps = false;
+        assert_eq!(place_apps(&nodes, &none, &two), Ok(id(2)));
+        assert_eq!(place_app(&nodes, &none, 250, GIB, Placed::App, Some(id(1))), Err("agent_too_old"));
+        nodes[1].knows_apps = false;
+        assert_eq!(place_apps(&nodes, &none, &two), Err("agent_too_old"));
+        assert_eq!(place_apps(&[], &none, &two), Err("no_ready_nodes"));
     }
 
     #[test]

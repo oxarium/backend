@@ -1124,6 +1124,7 @@ pub struct RouteRow {
     pub id: Uuid,
     #[sqlx(rename = "ref")]
     pub db_ref: String,
+    pub kind: String,
     pub status: String,
     pub tier: String,
     pub instance_id: Option<Uuid>,
@@ -1152,7 +1153,7 @@ pub struct RouteRow {
 
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
-        "SELECT d.id, d.ref, \
+        "SELECT d.id, d.ref, d.kind, \
                 CASE WHEN d.status = 'ready' AND i.state = 'sleeping' THEN 'sleeping' ELSE d.status END AS status, \
                 d.tier, d.instance_id, i.node_id, i.address, n.overlay_address, \
                 c.role, c.client_key_key_id, c.client_key_sealed, c.iterations, c.salt, c.stored_key, c.server_key, \
@@ -1691,6 +1692,8 @@ pub struct ReportChange {
     /// `max_connections` of the running server: a change moves the database's route pool.
     pub max_connections_before: Option<i64>,
     pub max_connections_after: Option<i64>,
+    /// One of the apps in it came, went, or is now ready or not.
+    pub apps_changed: bool,
 }
 
 /// Stores each postgres instance's report block. Returns, for every block
@@ -1722,7 +1725,9 @@ pub async fn record_postgres_reports(
                    COALESCE((old.postgres->>'disk_full')::boolean, false) AS disk_full_before, \
                    COALESCE((new.postgres->>'disk_full')::boolean, false) AS disk_full_after, \
                    (old.postgres->>'max_connections')::bigint AS max_connections_before, \
-                   (new.postgres->>'max_connections')::bigint AS max_connections_after",
+                   (new.postgres->>'max_connections')::bigint AS max_connections_after, \
+                   jsonb_path_query_array(old.postgres, '$.apps[*].state') \
+                     IS DISTINCT FROM jsonb_path_query_array(new.postgres, '$.apps[*].state') AS apps_changed",
     )
     .bind(node_id)
     .bind(&ids)
@@ -1988,7 +1993,7 @@ pub async fn migration_candidates(
          FROM databases d JOIN instances i ON i.id = d.instance_id JOIN nodes n ON n.id = i.node_id \
          LEFT JOIN workspace_auth a ON a.workspace_id = d.workspace_id AND a.enabled AND d.kind = 'workspace' \
          WHERE d.status = 'ready' AND d.op IS NULL AND i.state = 'running' AND i.state_generation = i.generation \
-           AND n.health = 'healthy' \
+           AND n.health = 'healthy' AND d.kind <> 'apps' \
            AND (SELECT count(*) FROM database_system_migrations m WHERE m.database_id = d.id) \
                < CASE WHEN d.kind <> 'workspace' THEN $1 WHEN a.workspace_id IS NOT NULL THEN $3 ELSE $2 END \
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.database_id = d.id \
@@ -2023,7 +2028,8 @@ pub async fn attention(db: impl PgExecutor<'_>, after: Option<Uuid>, limit: i64)
              OR (d.status = 'provisioning' AND i.state_generation = i.generation) \
              OR (d.status = 'ready' AND i.state = 'failed' AND i.state_generation = i.generation) \
              OR (d.status = 'failed' AND i.state IN ('running', 'sleeping') AND i.state_generation = i.generation \
-                 AND (d.status_message IS NULL OR d.status_message = 'node_down')) \
+                 AND (d.status_message IS NULL OR d.status_message = 'node_down' \
+                      OR (d.kind = 'apps' AND d.status_message IN ('provision_failed', 'image_pull_failed')))) \
              OR (d.maintenance->>'reason' = 'node_lost' \
                  AND NOT coalesce((d.maintenance->>'started')::boolean, false))) \
          ORDER BY d.id LIMIT $2",

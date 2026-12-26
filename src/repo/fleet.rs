@@ -505,6 +505,7 @@ pub async fn evict_node(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::E
     sqlx::query("DELETE FROM instances WHERE node_id = $1").bind(id).execute(&mut *conn).await?;
     // Volumes left on the node go with it.
     sqlx::query("DELETE FROM volumes WHERE node_id = $1").bind(id).execute(&mut *conn).await?;
+    crate::repo::apps::forget_node(&mut *conn, id).await?;
     sqlx::query(
         "UPDATE operations SET state = 'failed', message = 'node removed', updated_at = now(), completed_at = now() \
          WHERE node_id = $1 AND state IN ('pending', 'running')",
@@ -827,7 +828,9 @@ pub async fn record_instance_reports(
                         OR u.state_generation IS DISTINCT FROM u.old_generation)), \
                 EXISTS (SELECT 1 FROM u JOIN databases d ON d.instance_id = u.id \
                         WHERE u.address IS DISTINCT FROM u.old_address \
-                           OR (u.state = 'sleeping') <> (u.old_state = 'sleeping')), \
+                           OR (u.state = 'sleeping') <> (u.old_state = 'sleeping')) \
+                  OR EXISTS (SELECT 1 FROM u JOIN app_databases ad ON ad.environment_id = u.environment_id \
+                             WHERE ad.locked_at IS NULL AND u.address <> COALESCE(u.old_address, '')), \
                 EXISTS (SELECT 1 FROM a), \
                 EXISTS (SELECT 1 FROM u JOIN system_workloads sw ON sw.id = u.workload_id \
                         WHERE sw.spec->>'identity' = 'db-router' AND u.state = 'running' \

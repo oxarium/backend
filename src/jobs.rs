@@ -128,6 +128,7 @@ async fn steps(state: &AppState) {
     step(state, "db::storage::follow", crate::db::storage::follow(state)).await;
     step(state, "db::storage::clear_left", crate::db::storage::clear_left(state)).await;
     state.limits.prune();
+    state.apps.catalogue.forget_unused(crate::apps::catalogue::UNUSED);
     state.sessions.purge_expired();
     state.tokens.purge_expired();
     state.fleet.prune();

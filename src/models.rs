@@ -171,6 +171,18 @@ pub struct Project {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    /// The app that it was made for, null for every other project. Absent on a server without apps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<Option<InstalledApp>>,
+}
+
+/// The app of a project, as every list of projects shows it.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstalledApp {
+    /// None: a compose file of somebody's own.
+    pub slug: Option<String>,
+    pub name: String,
+    pub logo_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

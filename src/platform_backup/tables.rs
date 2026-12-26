@@ -34,6 +34,7 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),
     ("import_follows", "the connection to a moved app's old database, kept for a day: a copy must not keep it longer"),
     ("alert_messages", "messages on their way: a copy must not tell old news"),
+    ("app_catalogue", "the newest catalogue of apps: a release carries one, and it is downloaded again"),
 ];
 
 /// Tables saved with their rows.
@@ -64,6 +65,8 @@ pub const SAVED: &[&str] = &[
     "analytics_settings",
     "analytics_shards",
     "api_tokens",
+    "app_databases",
+    "app_sources",
     "approvals",
     "audit_events",
     "auth_numbers",
@@ -92,6 +95,7 @@ pub const SAVED: &[&str] = &[
     "database_system_migrations",
     "database_verifications",
     "databases",
+    "deployment_containers",
     "deployment_env",
     "deployment_files",
     "deployment_services",
@@ -130,6 +134,7 @@ pub const SAVED: &[&str] = &[
     "platform_usage",
     "product_prices",
     "products",
+    "project_apps",
     "project_auth",
     "project_billing_numbers",
     "project_data_api",
@@ -140,6 +145,7 @@ pub const SAVED: &[&str] = &[
     "removed_instances",
     "repository_links",
     "service_runtimes",
+    "service_volumes",
     "services",
     "status_components",
     "status_days",

@@ -25,6 +25,7 @@ pub fn spawn(state: &AppState) -> Background {
     // Imports are leased the same way: a job cut off here is taken over
     // after its lease and run again (migration.md).
     tasks.push(crate::imports::spawn_worker(state));
+    tasks.extend(crate::apps::catalogue::spawn(state));
     let analytics = crate::analytics::spawn_worker(state);
     tasks.extend(crate::mailer::spawn_worker(state));
     tasks.extend(crate::http::hold::spawn_signals(state.hold.clone()));

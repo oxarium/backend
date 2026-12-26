@@ -1,9 +1,14 @@
+use std::sync::Arc;
+
 use serde_json::json;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::apps::catalogue::{self, Catalogue};
 use crate::domain::EnvironmentKind;
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
-use crate::models::Project;
+use crate::models::{InstalledApp, Project};
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo::{self, audit::Resource, projects::ProjectRow};
@@ -20,7 +25,7 @@ pub async fn project_access(state: &AppState, caller: &Caller, project_id: Uuid)
     Ok((project, access))
 }
 
-fn name_and_slug(name: Option<&str>) -> AppResult<(String, String)> {
+pub fn name_and_slug(name: Option<&str>) -> AppResult<(String, String)> {
     let name = validate_name(name)?;
     let slug = slugify(&name);
     if slug.is_empty() {
@@ -33,6 +38,32 @@ fn name_taken() -> AppError {
     AppError::conflict(ErrorCode::NameTaken, "A project with this name already exists in the workspace.")
 }
 
+/// The catalogue, when one of these projects is an app of it: it has their pictures. A picture that
+/// cannot be had is left out, and nothing fails for it.
+async fn pictures(state: &AppState, rows: &[ProjectRow]) -> Option<Arc<Catalogue>> {
+    if rows.iter().any(|row| row.app_slug.is_some()) { catalogue::list(state).await.ok() } else { None }
+}
+
+/// A project with the app that it is, on a server that has apps.
+fn with_app(state: &AppState, mut row: ProjectRow, catalogue: Option<&Catalogue>) -> Project {
+    if !crate::apps::on(&state.config) {
+        return row.into();
+    }
+    let (slug, name) = (row.app_slug.take(), row.app_name.take());
+    let app = row.is_app.then(|| InstalledApp {
+        logo_url: slug.as_deref().and_then(|slug| Some(catalogue?.get(slug)?.logo_url())),
+        slug,
+        name: name.unwrap_or_else(|| row.name.clone()),
+    });
+    Project { app: Some(app), ..Project::from(row) }
+}
+
+/// A project as the API shows it.
+pub async fn shown(state: &AppState, row: ProjectRow) -> Project {
+    let catalogue = pictures(state, std::slice::from_ref(&row)).await;
+    with_app(state, row, catalogue.as_deref())
+}
+
 pub async fn list(
     state: &AppState,
     caller: &Caller,
@@ -43,8 +74,9 @@ pub async fn list(
     access.require(Action::ProjectsList)?;
     let rows =
         repo::projects::list(&state.db, workspace_id, access.project_filter(), page.before, page.fetch_limit()).await?;
-    let rows: Vec<Project> = rows.into_iter().map(Project::from).collect();
-    Ok(Page::from_rows(rows, page, |p| p.id))
+    let catalogue = pictures(state, &rows).await;
+    let rows = rows.into_iter().map(|row| with_app(state, row, catalogue.as_deref())).collect();
+    Ok(Page::from_rows(rows, page, |p: &Project| p.id))
 }
 
 /// Creates a project together with its `production` environment.
@@ -54,11 +86,33 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     crate::platform::prepaid::require_running(&state.db, workspace_id).await?;
     let (name, slug) = name_and_slug(req.name.as_deref())?;
     let mut tx = state.db.begin().await?;
+    let audit = AuditCtx::from_caller(caller);
+    let made = create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
+    made.effects.commit(state, tx).await?;
+    Ok(shown(state, made.project).await)
+}
+
+/// A new project whose transaction goes on.
+pub struct Made {
+    pub project: ProjectRow,
+    pub production_id: Uuid,
+    pub effects: Effects,
+}
+
+/// Creates it in the caller's transaction, whose first lock is the one of the workspace.
+pub async fn create_in(
+    tx: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    workspace_id: Uuid,
+    name: &str,
+    slug: &str,
+) -> AppResult<Made> {
     // The plan's projects (prd.md "Cloud plans"); the lock keeps the count true.
-    repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
-    crate::platform::limits::ensure_project_room(&mut tx, state, workspace_id).await?;
+    repo::workspaces::lock(&mut *tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    crate::platform::limits::ensure_project_room(&mut *tx, state, workspace_id).await?;
     let project_ref = crate::crypto::new_project_ref()?;
-    let project = match repo::projects::insert(&mut *tx, workspace_id, &name, &slug, &project_ref).await {
+    let project = match repo::projects::insert(&mut *tx, workspace_id, name, slug, &project_ref).await {
         Ok(p) => p,
         Err(err) if unique_violation(&err) == Some(repo::projects::SLUG_CONSTRAINT) => return Err(name_taken()),
         Err(err) => return Err(err.into()),
@@ -71,7 +125,6 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
         EnvironmentKind::Production,
     )
     .await?;
-    let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,
         &audit
@@ -82,18 +135,17 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     )
     .await?;
     // A role in the Workspace DB and `WORKSPACE_DATABASE_URL` in production.
-    let effects = crate::service::databases::on_project_created(&mut tx, state, workspace_id, project.id).await?;
+    let effects = crate::service::databases::on_project_created(&mut *tx, state, workspace_id, project.id).await?;
     // `OXARIUM_*` of end-user sign-in when the workspace has it on.
-    crate::service::enduser_auth::on_environment_created(&mut tx, state, workspace_id, project.id, production.id)
+    crate::service::enduser_auth::on_environment_created(&mut *tx, state, workspace_id, project.id, production.id)
         .await?;
-    effects.commit(state, tx).await?;
-    Ok(project.into())
+    Ok(Made { project, production_id: production.id, effects })
 }
 
 pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Project> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ProjectRead, project.id)?;
-    Ok(project.into())
+    Ok(shown(state, project).await)
 }
 
 pub async fn rename(state: &AppState, caller: &Caller, project_id: Uuid, req: NameRequest) -> AppResult<Project> {
@@ -118,7 +170,7 @@ pub async fn rename(state: &AppState, caller: &Caller, project_id: Uuid, req: Na
     )
     .await?;
     tx.commit().await?;
-    Ok(updated.into())
+    Ok(shown(state, updated).await)
 }
 
 pub async fn delete(state: &AppState, caller: &Caller, project_id: Uuid, req: ConfirmNameRequest) -> AppResult<()> {

@@ -3,14 +3,17 @@
 //!
 //! The stored spec carries no secret: `secret_env` (the environment's
 //! variables as the deployment's release took them) and `image_pull` are
-//! added when a node's desired state is serialized ([`inject`]).
+//! added when a node's desired state is serialized ([`inject`]). A container
+//! of a compose file gets its own environment then, and everything else in
+//! which its file may have a value ([`crate::apps::containers`]).
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::compute::config::ServiceConfig;
+use crate::apps::containers::{self, Containers};
+use crate::compute::config::{Compose, ServiceConfig};
 use crate::crypto::{Aad, Keyring};
 use crate::domain::{EnvironmentKind, ServiceKind};
 use crate::error::{AppError, AppResult};
@@ -172,7 +175,45 @@ pub fn build(i: &SpecInput<'_>) -> Value {
         // No user code runs: no variables (compute.md "Resource model").
         spec["secret_env"] = json!({});
     }
+    if let Some(compose) = i.config.compose.as_deref() {
+        as_its_file_says(&mut spec, i, compose);
+    }
     spec
+}
+
+/// What is different for a container of a compose file: it sees the environment of its file and nothing
+/// of ours, and the other containers of the app by their names.
+fn as_its_file_says(spec: &mut Value, i: &SpecInput<'_>, compose: &Compose) {
+    spec["env"] = json!({});
+    if compose.job {
+        spec["restart"] = json!("never");
+    }
+    if let Some(retries) = compose.retries {
+        let health = i.config.health.clone().unwrap_or_default();
+        spec["health"] = json!({
+            "interval_s": health.interval_s.unwrap_or(30),
+            "timeout_s": health.timeout_s.unwrap_or(30),
+            "failure_threshold": retries,
+            "start_timeout_s": i.config.start_timeout_s(),
+        });
+    }
+    if let Some(max) = compose.cpu_max_millis {
+        spec["resources"]["cpu_max_millis"] = json!(max);
+    }
+    if let Some(max) = compose.memory_max_bytes {
+        spec["resources"]["memory_max_bytes"] = json!(max);
+    }
+    spec["stack"] = json!({ "id": i.environment_id, "names": compose.names });
+    if let Some(router) = Routers::pick(&i.routers.db, i.instance_id) {
+        for name in &compose.databases {
+            spec["hosts"][name.as_str()] = json!(router);
+        }
+    }
+}
+
+/// Whether a spec is one of a container from a compose file.
+pub fn of_a_stack(spec: &Value) -> bool {
+    spec.get("stack").is_some_and(Value::is_object)
 }
 
 /// The deployment an app instance's spec belongs to (`None`: not an app
@@ -212,20 +253,48 @@ pub fn open_variables(
     Ok(out)
 }
 
+/// What a deployment keeps sealed: its id, the key's, and the text.
+pub type SealedRow = (Uuid, String, Vec<u8>);
+
+/// Completes a container of a compose file with what its deployment has sealed.
+fn complete(spec: &mut Value, containers: Option<&Containers>) {
+    let service = spec.pointer("/service/id").and_then(Value::as_str).and_then(|id| Uuid::try_parse(id).ok());
+    match service.and_then(|id| containers?.services.get(&id)) {
+        Some(own) => containers::complete(spec, own),
+        // Without its values and its disks it would begin anew, as another app: better not at all. The
+        // agent refuses an instance without an image, says so, and leaves alone what runs.
+        None => {
+            tracing::error!(service = ?service, "a container from a compose file has lost what it is started with");
+            spec["image"] = json!("");
+        }
+    }
+}
+
 /// Adds `secret_env` and `image_pull` to app instance specs. `envs`: the
 /// sealed snapshots of the deployments the instances belong to;
-/// `credentials`: the registry credentials of their projects.
+/// `containers`: the same of those from compose files; `credentials`: the
+/// registry credentials of their projects.
 pub async fn inject(
     state: &AppState,
     specs: &mut [(&mut Value, Uuid)],
-    envs: &[(Uuid, String, Vec<u8>)],
+    envs: &[SealedRow],
+    containers: &[SealedRow],
     credentials: &[crate::repo::registry::SealedCredential],
 ) -> AppResult<()> {
     use crate::compute::registry::{self, Credential};
     let mut pulls: HashMap<(Uuid, String), Option<Value>> = HashMap::new();
     let mut opened: HashMap<Uuid, Value> = HashMap::new();
+    let mut stacks: HashMap<Uuid, Containers> = HashMap::new();
+    for (id, key_id, blob) in containers {
+        // One that cannot be read is no reason to keep its orders from the whole server.
+        match Containers::open(&state.keyring, *id, key_id, blob) {
+            Ok(all) => drop(stacks.insert(*id, all)),
+            Err(err) => tracing::error!(deployment_id = %id, error = ?err, "an app's containers cannot be read"),
+        }
+    }
     for (spec, deployment_id) in specs.iter_mut() {
-        if !opened.contains_key(deployment_id) {
+        let stack = of_a_stack(spec);
+        if !stack && !opened.contains_key(deployment_id) {
             let value = match envs.iter().find(|(id, _, _)| id == deployment_id) {
                 Some((_, key_id, blob)) => {
                     let plain =
@@ -236,7 +305,9 @@ pub async fn inject(
             };
             opened.insert(*deployment_id, value);
         }
-        if let Some(env) = opened.get(deployment_id) {
+        if stack {
+            complete(spec, stacks.get(deployment_id));
+        } else if let Some(env) = opened.get(deployment_id) {
             spec["secret_env"] = env.clone();
         }
         let image = spec.get("image").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -299,6 +370,59 @@ mod tests {
             own_names: names,
             routers,
         }
+    }
+
+    #[test]
+    fn a_container_of_a_compose_file_has_what_its_file_says() {
+        let compose = Compose {
+            names: vec!["db".to_owned(), "database".to_owned()],
+            databases: vec!["pg".to_owned()],
+            retries: Some(5),
+            cpu_max_millis: Some(1500),
+            memory_max_bytes: Some(1 << 30),
+            ..Compose::default()
+        };
+        let checked = r#"{ "health": { "interval_s": 10, "timeout_s": 90, "start_timeout_s": 400 } }"#;
+        let mut config: ServiceConfig = serde_json::from_str(checked).unwrap();
+        config.compose = Some(Box::new(compose));
+        let routers = Routers { http: vec!["10.90.0.3".into()], db: vec!["10.90.0.4".into()], edge: None };
+        let names = vec!["web".to_owned()];
+        let mut spec = build(&input(&config, &routers, &names, ServiceKind::Worker));
+        assert!(of_a_stack(&spec));
+        assert_eq!(spec["env"], json!({}), "nothing of ours");
+        assert_eq!((&spec["restart"], &spec["sleep_after_s"]), (&json!("always"), &Value::Null));
+        let mut health = json!({ "interval_s": 10, "timeout_s": 90, "failure_threshold": 5, "start_timeout_s": 400 });
+        assert_eq!(spec["health"], health);
+        let resources = json!({
+            "cpu_millis": 250, "memory_bytes": 256 << 20, "cpu_max_millis": 1500, "memory_max_bytes": 1 << 30
+        });
+        assert_eq!(spec["resources"], resources);
+        assert_eq!(spec["stack"], json!({ "id": spec["isolation"]["group"], "names": ["db", "database"] }));
+        assert_eq!(spec["hosts"]["pg"], "10.90.0.4", "the database that it is given");
+
+        // The rest is added when the state is sent.
+        let own = json!({ "secret_env": { "A": "b" }, "health_command": ["pg_isready"], "hostname": "db" });
+        let Value::Object(own) = own else { unreachable!() };
+        let containers = Containers { services: [(Uuid::from_u128(2), own)].into(), ..Containers::default() };
+        let image = spec["image"].clone();
+        complete(&mut spec, Some(&containers));
+        health["command"] = json!(["pg_isready"]);
+        assert_eq!((&spec["health"], &spec["image"]), (&health, &image));
+        assert_eq!((&spec["secret_env"], &spec["hostname"]), (&json!({ "A": "b" }), &json!("db")));
+        assert_eq!(spec.get("health_command"), None);
+        // Without it the container is not started with less: no agent takes one without an image.
+        complete(&mut spec, Some(&Containers::default()));
+        assert_eq!(spec["image"], "");
+
+        // A job runs once, and a page without a check of its file has to answer at its port.
+        config.compose = Some(Box::new(Compose { job: true, ..Compose::default() }));
+        let job = build(&input(&config, &routers, &names, ServiceKind::Worker));
+        assert_eq!((&job["restart"], &job["health"]), (&json!("never"), &Value::Null));
+        config.compose = Some(Box::default());
+        config.port = Some(3000);
+        let page = build(&input(&config, &routers, &names, ServiceKind::Web));
+        assert_eq!((&page["health"]["port"], &page["health"]["start_timeout_s"]), (&json!(3000), &json!(400)));
+        assert_eq!(page["env"], json!({}));
     }
 
     #[test]

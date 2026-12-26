@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::crypto::{Aad, ct_eq_secret, parse_join_token, sha256};
 use crate::db::spec;
-use crate::domain::{Actor, NodeHealth, NodeStatus};
+use crate::domain::{Actor, NodeHealth, NodeStatus, Pool};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::model::{
@@ -512,6 +512,8 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         deployments.sort_unstable();
         deployments.dedup();
         let envs = repo::compute::deployment_envs(&mut *tx, &deployments).await?;
+        // Those from compose files have a whole container each instead.
+        let containers = repo::apps::containers(&mut *tx, &deployments).await?;
         let pull_credentials = repo::registry::credentials_of_deployments(&mut *tx, &deployments).await?;
         peer_set = peers(state, &mut tx, node.peers_version).await?;
         tx.commit().await?;
@@ -520,13 +522,14 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         inject_backup_secrets(state, &mut instances, &keys)?;
         inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
         inject_database_memory(state, &mut instances, node.agent_version.as_deref(), node.memory_bytes);
+        inject_app_memory(&mut instances, node.pool, node.memory_bytes);
         crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances
             .iter_mut()
             .filter(|i| i.kind == "container")
             .filter_map(|i| crate::compute::spec::env_source(&i.spec).map(|d| (&mut i.spec, d)))
             .collect();
-        crate::compute::spec::inject(state, &mut apps, &envs, &pull_credentials).await?;
+        crate::compute::spec::inject(state, &mut apps, &envs, &containers, &pull_credentials).await?;
         drop(apps);
 
         let log_tails = crate::compute::logs::desired_tails(state, node_id).await?;
@@ -576,8 +579,11 @@ fn inject_cpu_share(state: &AppState, instances: &mut [DesiredInstance], agent_v
                 inst.spec.get("identity").and_then(Value::as_str),
                 Some(crate::compute::ROUTER_WORKLOAD | crate::db::ROUTER_WORKLOAD | crate::db::DATA_WORKLOAD)
             );
+        // A compose file may limit its containers itself.
+        let own = crate::compute::spec::of_a_stack(&inst.spec);
         if let Some(max) = crate::limits::cpu_max_millis(capped && !platform, knows)
             && let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut)
+            && !(own && resources.contains_key("cpu_max_millis"))
         {
             resources.insert("cpu_max_millis".to_owned(), json!(max));
         }
@@ -597,6 +603,7 @@ fn inject_database_memory(
     let knows = crate::fleet::agent_knows(agent_version, crate::fleet::CPU_SHARE_SINCE);
     let edition = state.config.console.edition;
     for inst in instances.iter_mut().filter(|i| i.kind == "postgres") {
+        let apps = inst.spec["kind"] == "apps";
         let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut) else { continue };
         let Some(memory_bytes) = resources.get("memory_bytes").and_then(Value::as_i64) else { continue };
         if let Some(max) = crate::limits::database_memory_max(edition, memory_bytes, node_memory_bytes, knows) {
@@ -613,7 +620,26 @@ fn inject_database_memory(
             own.remove("effective_cache_size");
             own.remove("autovacuum_naptime");
             own.extend(server);
+            if apps {
+                own.insert(
+                    "max_connections".to_owned(),
+                    json!(crate::limits::app_max_connections(edition, memory_bytes)),
+                );
+            }
         }
+    }
+}
+
+/// `resources.memory_max_bytes` of the containers from compose files ([`crate::limits::app_memory_max`]):
+/// added when the state is sent, so that a larger server needs no new release.
+fn inject_app_memory(instances: &mut [DesiredInstance], pool: Pool, node_memory_bytes: i64) {
+    let apps = instances.iter_mut().filter(|i| i.kind == "container" && crate::compute::spec::of_a_stack(&i.spec));
+    for inst in apps {
+        let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut) else { continue };
+        let number = |key: &str| resources.get(key).and_then(Value::as_i64);
+        let Some(memory_bytes) = number("memory_bytes") else { continue };
+        let max = crate::limits::app_memory_max(memory_bytes, number("memory_max_bytes"), pool, node_memory_bytes);
+        resources.insert("memory_max_bytes".to_owned(), json!(max));
     }
 }
 
@@ -750,7 +776,8 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     // Postgres blocks: parsed for what the control plane reads, kept as JSON.
     let mut postgres: Vec<(Uuid, Value, PostgresReport)> = Vec::new();
     for (i, inst) in report.instances.iter_mut().enumerate() {
-        let Some(block) = inst.postgres.take() else { continue };
+        let Some(mut block) = inst.postgres.take() else { continue };
+        let apps = block.as_object_mut().and_then(|b| b.remove("apps"));
         match serde_json::from_value::<PostgresReport>(block.clone()) {
             Ok(parsed)
                 if parsed.backups.len() <= MAX_REPORTED_BACKUPS
@@ -761,6 +788,10 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
                     && parsed.exits_are_valid()
                     && serde_json::to_vec(&block).map(|b| b.len()).unwrap_or(usize::MAX) <= RESULT_MAX_BYTES =>
             {
+                // Limited on its own: one entry for each database there, and none may cost the report.
+                if let Some(apps) = apps {
+                    block["apps"] = repo::app_databases::reported(&apps);
+                }
                 postgres.push((inst.id, block, parsed));
             }
             _ => v.error(&format!("instances[{i}].postgres"), "invalid_format"),
@@ -855,8 +886,16 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         .collect();
     repo::service_metrics::record_app_reports(&mut tx, &apps_before, &apps_after).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
-    let (pools_changed, on_its_own) =
+    let DatabaseChanges { pools: pools_changed, on_its_own, apps: app_databases_changed } =
         record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
+    // Releases that wait for a database of theirs in one of these.
+    let attention = if app_databases_changed || changed.postgres_changed {
+        let with_apps: Vec<Uuid> =
+            postgres.iter().filter(|(_, block, _)| block.get("apps").is_some()).map(|(id, _, _)| *id).collect();
+        repo::app_databases::waiting(&mut *tx, &with_apps).await?
+    } else {
+        Vec::new()
+    };
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
     let mut builds_changed = false;
     for i in report.instances.iter().filter(|i| i.build.is_some()) {
@@ -920,6 +959,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         kick: schedule,
         routes_changed: changed.routes_changed || pools_changed,
         http_routes_changed: changed.apps_changed,
+        attention,
         ..Effects::default()
     };
     effects.commit(state, tx).await?;
@@ -938,16 +978,25 @@ fn unique_names(backups: &[crate::fleet::model::BackupReport]) -> bool {
     names.windows(2).all(|w| w[0] != w[1])
 }
 
+/// What a report changed about databases.
+struct DatabaseChanges {
+    /// A running server's `max_connections`: its route's pool follows it.
+    pools: bool,
+    /// A database made from another's backups now has one of its own.
+    on_its_own: bool,
+    /// A database of an app came, went, or is now ready or not.
+    apps: bool,
+}
+
 /// Postgres report blocks, the serving instances' backup catalogues, and
-/// volume usage. Returns whether a running server's `max_connections` changed (its route's pool
-/// follows it), and whether a database made from another's backups now has one of its own.
+/// volume usage.
 async fn record_database_reports(
     conn: &mut sqlx::PgConnection,
     node_id: Uuid,
     postgres: &[(Uuid, Value, PostgresReport)],
     volumes: &[VolumeReport],
     usage: &Value,
-) -> AppResult<(bool, bool)> {
+) -> AppResult<DatabaseChanges> {
     let blocks: Vec<repo::databases::PostgresReport<'_>> = postgres
         .iter()
         .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
@@ -1120,7 +1169,12 @@ async fn record_database_reports(
         })
         .collect();
     repo::databases::record_volume_reports(conn, node_id, &volumes).await?;
-    Ok((changes.iter().any(|c| c.max_connections_before != c.max_connections_after), on_its_own))
+    repo::apps::record_volume_reports(conn, node_id, &volumes).await?;
+    Ok(DatabaseChanges {
+        pools: changes.iter().any(|c| c.max_connections_before != c.max_connections_after),
+        on_its_own,
+        apps: changes.iter().any(|c| c.apps_changed),
+    })
 }
 
 #[cfg(test)]

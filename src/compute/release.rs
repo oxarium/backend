@@ -5,10 +5,14 @@
 //! healthy before the next rank starts. Only when every service is healthy
 //! are the routes switched, all in one routes generation; until then a
 //! failure removes every new instance and the old ones keep serving.
+//!
+//! The services of a compose file start as Docker Compose starts them
+//! (apps.md "Release"): each one when what it waits for is there.
 
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::compute::config::{Compose, Until};
 use crate::domain::ServiceKind;
 
 /// Old instances keep their in-flight requests this long after the switch.
@@ -16,6 +20,9 @@ pub const DRAIN: Duration = Duration::seconds(30);
 /// On top of `health.start_timeout_s`: the agent has to fetch its desired
 /// state and pull the image before the container's own start timeout runs.
 pub const PLACEMENT_GRACE: Duration = Duration::seconds(120);
+/// A service of a compose file may end again and again for so long. Such files count on that: an app
+/// that finds no database yet ends, and Docker starts it again.
+pub const PATIENCE_S: u32 = 240;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -77,6 +84,57 @@ pub fn observe(
     }
 }
 
+/// What an agent says of one instance.
+#[derive(Clone, Copy, Debug)]
+pub struct Report<'a> {
+    /// It is about the instance as it is wanted now.
+    pub current: bool,
+    pub state: &'a str,
+    pub healthy: Option<bool>,
+    pub message: Option<&'a str>,
+    /// How it ended, if it was to run once.
+    pub exit_code: Option<i64>,
+}
+
+impl Report<'_> {
+    /// Its process has been started, whether all is well with it or not.
+    pub fn started(&self) -> bool {
+        let state = matches!(self.state, "starting" | "running" | "restarting" | "sleeping" | "stopped");
+        self.current && (state || self.crashes())
+    }
+
+    /// It ended a few times in a row and is still started again.
+    fn crashes(&self) -> bool {
+        self.state == "failed" && self.message.is_some_and(|message| message.starts_with("crash_loop"))
+    }
+}
+
+/// [`observe`] for a service of a compose file. `patient`: less than [`PATIENCE_S`] has passed since it
+/// was placed.
+pub fn observe_app(kind: ServiceKind, compose: &Compose, report: &Report<'_>, patient: bool) -> Observed {
+    if !report.current {
+        return Observed::Waiting;
+    }
+    let ready = |well: bool| if well { Observed::Ready } else { Observed::Waiting };
+    let failed = |message: Option<String>| Observed::Failed { message };
+    match report.state {
+        "failed" if patient && report.crashes() => Observed::Waiting,
+        "failed" => failed(report.message.map(str::to_owned)),
+        "stopped" if compose.job => match (report.exit_code, report.message) {
+            (Some(0), _) => Observed::Ready,
+            (_, Some(message)) => failed(Some(message.to_owned())),
+            (Some(code), None) => failed(Some(format!("it ended with code {code}"))),
+            (None, None) => failed(Some("it ended without an exit code".to_owned())),
+        },
+        _ if compose.job => Observed::Waiting,
+        "sleeping" => Observed::Ready,
+        // For a moment after the agent's own start nothing is known of a check: that is no success.
+        "running" if kind.routed() || compose.retries.is_some() => ready(report.healthy == Some(true)),
+        "running" => ready(report.healthy != Some(false)),
+        _ => Observed::Waiting,
+    }
+}
+
 /// One service of the deployment being released.
 #[derive(Clone, Debug)]
 pub struct ServiceState {
@@ -90,7 +148,12 @@ pub struct ServiceState {
     pub new: Vec<Observed>,
     /// When the health gate of this service gives up.
     pub deadline: Option<OffsetDateTime>,
-    pub start_timeout_s: u32,
+    /// What it has not done by then: `did not pass its health check within 60 s`.
+    pub late: String,
+    /// Of a service from a compose file: what it waits for. None: the rank of its kind decides.
+    pub after: Option<Vec<(Uuid, Until)>>,
+    /// Its new containers have been started, well or not.
+    pub started: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +181,16 @@ fn failure(service: &ServiceState, message: Option<&str>) -> Step {
     }
 }
 
+/// Whether what a service waits for is there. A service that this deployment does not release runs
+/// already.
+fn holds(services: &[ServiceState], id: Uuid, until: Until) -> bool {
+    services.iter().find(|s| s.service_id == id).is_none_or(|s| match (s.phase, until) {
+        (Phase::Healthy, _) => true,
+        (Phase::Starting, Until::Started) => s.started,
+        _ => false,
+    })
+}
+
 /// The next step of a release.
 pub fn next(services: &[ServiceState], now: OffsetDateTime) -> Step {
     // A failed or late instance fails the whole deployment.
@@ -134,23 +207,20 @@ pub fn next(services: &[ServiceState], now: OffsetDateTime) -> Step {
     }
     for service in services.iter().filter(|s| s.phase == Phase::Starting) {
         if service.deadline.is_some_and(|deadline| deadline <= now) {
-            return Step::Fail {
-                message: "unhealthy",
-                detail: format!(
-                    "service `{}` did not pass its health check within {} s",
-                    service.name, service.start_timeout_s
-                ),
-            };
+            return Step::Fail { message: "unhealthy", detail: format!("service `{}` {}", service.name, service.late) };
         }
     }
-    let Some(rank) = services.iter().filter(|s| s.phase != Phase::Healthy).map(|s| s.kind.release_rank()).min() else {
+    if services.iter().all(|s| s.phase == Phase::Healthy) {
         return Step::Switch;
+    }
+    let ranked = services.iter().filter(|s| s.after.is_none() && s.phase != Phase::Healthy);
+    let rank = ranked.map(|s| s.kind.release_rank()).min();
+    let its_turn = |s: &ServiceState| match &s.after {
+        Some(after) => after.iter().all(|(id, until)| holds(services, *id, *until)),
+        None => Some(s.kind.release_rank()) == rank,
     };
-    let pending: Vec<Uuid> = services
-        .iter()
-        .filter(|s| s.kind.release_rank() == rank && s.phase == Phase::Pending)
-        .map(|s| s.service_id)
-        .collect();
+    let pending: Vec<Uuid> =
+        services.iter().filter(|s| s.phase == Phase::Pending && its_turn(s)).map(|s| s.service_id).collect();
     if !pending.is_empty() {
         return Step::Start(pending);
     }
@@ -226,8 +296,15 @@ mod tests {
             wanted: 1,
             new,
             deadline: None,
-            start_timeout_s: 60,
+            late: "did not pass its health check within 60 s".to_owned(),
+            after: None,
+            started: false,
         }
+    }
+
+    fn waits(n: u128, phase: Phase, after: &[(u128, Until)]) -> ServiceState {
+        let after = after.iter().map(|(n, until)| (Uuid::from_u128(*n), *until)).collect();
+        ServiceState { after: Some(after), ..service(n, ServiceKind::Worker, phase, vec![]) }
     }
 
     fn now() -> OffsetDateTime {
@@ -337,6 +414,99 @@ mod tests {
         assert_eq!(observe(Cron, true, "stopped", None, None), Observed::Ready);
         assert_eq!(observe(Cron, true, "pulling", None, None), Observed::Waiting);
         assert_eq!(observe(Cron, true, "failed", None, Some("no such image")), failed("no such image"));
+    }
+
+    /// `web` waits for a healthy database, for a cache that has started and for a job that has ended.
+    #[test]
+    fn a_compose_file_says_who_waits_for_whom() {
+        use Phase::*;
+        let id = Uuid::from_u128;
+        let mut s = vec![
+            waits(1, Pending, &[(2, Until::Healthy), (3, Until::Started), (4, Until::Completed)]),
+            waits(2, Pending, &[]),
+            waits(3, Pending, &[]),
+            // The job needs the database too.
+            waits(4, Pending, &[(2, Until::Healthy)]),
+        ];
+        assert_eq!(next(&s, now()), Step::Start(vec![id(2), id(3)]));
+        for n in [1, 2] {
+            s[n].phase = Starting;
+            s[n].new = vec![Observed::Waiting];
+        }
+        // Both run, and nobody waits for that alone.
+        (s[1].started, s[2].started) = (true, true);
+        assert_eq!(next(&s, now()), Step::Wait(None));
+        s[1].phase = Healthy;
+        assert_eq!(next(&s, now()), Step::Start(vec![id(4)]));
+        s[3].phase = Starting;
+        s[3].new = vec![Observed::Waiting];
+        s[3].started = true;
+        assert_eq!(next(&s, now()), Step::Wait(None), "a job that runs has not ended");
+        s[3].phase = Healthy;
+        // The cache has only started: that is enough.
+        assert_eq!(next(&s, now()), Step::Start(vec![id(1)]));
+        s[2].started = false;
+        assert_eq!(next(&s, now()), Step::Wait(None));
+        // Without the cache in this deployment there is nothing to wait for.
+        s.remove(2);
+        assert_eq!(next(&s, now()), Step::Start(vec![id(1)]));
+        s[0].phase = Healthy;
+        assert_eq!(next(&s, now()), Step::Switch);
+    }
+
+    /// Services that somebody made beside the file keep their ranks, and the two do not wait for each other.
+    #[test]
+    fn a_compose_file_and_other_services_are_released_together() {
+        use Phase::*;
+        let mut s = vec![
+            service(1, ServiceKind::Web, Pending, vec![]),
+            service(2, ServiceKind::Api, Pending, vec![]),
+            waits(3, Pending, &[]),
+        ];
+        assert_eq!(next(&s, now()), Step::Start(vec![Uuid::from_u128(2), Uuid::from_u128(3)]));
+        s[1].phase = Healthy;
+        s[2].phase = Starting;
+        s[2].new = vec![Observed::Waiting];
+        assert_eq!(next(&s, now()), Step::Start(vec![Uuid::from_u128(1)]));
+    }
+
+    #[test]
+    fn what_an_agent_says_of_a_container_from_a_compose_file() {
+        use ServiceKind::{Web, Worker};
+        let says = |state, healthy, message| Report { current: true, state, healthy, message, exit_code: None };
+        let plain = Compose::default();
+        let checked = Compose { retries: Some(3), ..Compose::default() };
+        let job = Compose { job: true, ..Compose::default() };
+        let of = |kind, compose: &Compose, report: Report<'_>| observe_app(kind, compose, &report, true);
+
+        assert_eq!(of(Worker, &plain, says("running", None, None)), Observed::Ready);
+        assert_eq!(of(Web, &plain, says("running", None, None)), Observed::Waiting);
+        assert_eq!(of(Web, &plain, says("running", Some(true), None)), Observed::Ready);
+        // A check of the file's own: only its success counts.
+        assert_eq!(of(Worker, &checked, says("starting", None, None)), Observed::Waiting);
+        assert_eq!(of(Worker, &checked, says("running", None, None)), Observed::Waiting);
+        assert_eq!(of(Worker, &checked, says("running", Some(true), None)), Observed::Ready);
+        let old = Report { current: false, ..says("running", Some(true), None) };
+        assert_eq!(of(Worker, &checked, old), Observed::Waiting);
+
+        let ended = |code, message| Report { exit_code: code, ..says("stopped", None, message) };
+        assert_eq!(of(Worker, &job, says("running", None, None)), Observed::Waiting);
+        assert_eq!(of(Worker, &job, ended(Some(0), None)), Observed::Ready);
+        assert_eq!(of(Worker, &job, ended(Some(3), Some("exited with code 3"))), failed("exited with code 3"));
+        assert_eq!(of(Worker, &job, ended(Some(3), None)), failed("it ended with code 3"));
+        assert_eq!(of(Worker, &plain, ended(None, None)), Observed::Waiting);
+
+        // It may end a few times while others come up, but not for ever.
+        let crashes = says("failed", None, Some("crash_loop: exited with code 1 (5 failures in 10 minutes)"));
+        assert_eq!(of(Web, &plain, crashes), Observed::Waiting);
+        assert!(matches!(observe_app(Web, &plain, &crashes, false), Observed::Failed { .. }));
+        let pull = says("failed", None, Some("image_pull_failed: no such image"));
+        assert_eq!(of(Web, &plain, pull), failed("image_pull_failed: no such image"));
+
+        let begun = ["starting", "running", "restarting", "stopped"].map(|state| says(state, None, None).started());
+        assert_eq!((begun, crashes.started()), ([true; 4], true));
+        let not_begun = [says("pending", None, None), says("pulling", None, None), pull, old].map(|r| r.started());
+        assert_eq!(not_begun, [false; 4]);
     }
 
     #[test]

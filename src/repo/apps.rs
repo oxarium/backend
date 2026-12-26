@@ -1,0 +1,466 @@
+//! The SQL of apps from compose files (contract apps.md "Model"): what each deployment was made
+//! from, its containers, and the disks that outlive them.
+
+use sqlx::{FromRow, PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::crypto::Sealed;
+use crate::domain::Actor;
+use crate::repo::databases::VolumeReport;
+
+// ------------------------------------------------------------------ projects
+
+/// What a project was made for.
+#[derive(Clone, Debug, FromRow)]
+pub struct AppRow {
+    pub project_id: Uuid,
+    /// None: a file of one's own.
+    pub slug: Option<String>,
+    /// None: as the project is called.
+    pub name: Option<String>,
+    pub installed_at: OffsetDateTime,
+}
+
+/// The app of a project becomes this one; who installed it first stays.
+pub async fn put_app(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    slug: Option<&str>,
+    name: Option<&str>,
+    by: &Actor,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO project_apps (project_id, slug, name, installed_by_type, installed_by_id, installed_by_name) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (project_id) DO UPDATE SET slug = EXCLUDED.slug, name = EXCLUDED.name",
+    )
+    .bind(project_id)
+    .bind(slug)
+    .bind(name)
+    .bind(by.kind.as_str())
+    .bind(by.id)
+    .bind(&by.name)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn app(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<AppRow>, sqlx::Error> {
+    sqlx::query_as("SELECT project_id, slug, name, installed_at FROM project_apps WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// Which of these projects are apps.
+pub async fn apps_of(db: impl PgExecutor<'_>, project_ids: &[Uuid]) -> Result<Vec<AppRow>, sqlx::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT project_id, slug, name, installed_at FROM project_apps WHERE project_id = ANY($1)")
+        .bind(project_ids)
+        .fetch_all(db)
+        .await
+}
+
+// ------------------------------------------------------------------ sources
+
+pub struct NewSource<'a> {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    /// The app of the catalogue and its revision. None: a file of one's own.
+    pub from: Option<(&'a str, &'a str)>,
+    pub sealed: &'a Sealed,
+}
+
+pub async fn insert_source(db: impl PgExecutor<'_>, s: &NewSource<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO app_sources (id, project_id, slug, revision, key_id, sealed) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(s.id)
+    .bind(s.project_id)
+    .bind(s.from.map(|(slug, _)| slug))
+    .bind(s.from.map(|(_, revision)| revision))
+    .bind(&s.sealed.key_id)
+    .bind(&s.sealed.blob)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// What a deployment was made from ([`crate::apps::source`]).
+#[derive(FromRow)]
+pub struct SourceRow {
+    pub id: Uuid,
+    pub slug: Option<String>,
+    pub revision: Option<String>,
+    pub key_id: String,
+    pub sealed: Vec<u8>,
+}
+
+/// One of the sources that count in an environment, and what its deployment is there.
+#[derive(FromRow)]
+pub struct VersionRow {
+    #[sqlx(flatten)]
+    pub source: SourceRow,
+    /// It serves the environment now.
+    pub serves: bool,
+    /// It is on its way.
+    pub open: bool,
+    /// Nobody took it back, and it needs no yes, or a person has said so.
+    pub wanted: bool,
+}
+
+macro_rules! wanted {
+    ($deployment:literal) => {
+        concat!(
+            "(",
+            $deployment,
+            ".status NOT IN ('canceled', 'superseded') AND COALESCE(",
+            $deployment,
+            ".status_message, '') NOT IN ('approval_rejected', 'approval_expired') AND NOT (",
+            $deployment,
+            ".needs_approval AND ",
+            $deployment,
+            ".status IN ('queued', 'planned', 'awaiting_approval')))"
+        )
+    };
+}
+
+macro_rules! newest_source {
+    () => {
+        concat!(
+            "(SELECT n.id FROM deployments n WHERE n.environment_id = e.id AND n.app_source_id IS NOT NULL ORDER BY ",
+            wanted!("n"),
+            " DESC, n.number DESC LIMIT 1)"
+        )
+    };
+}
+
+/// The source of the newest deployment of an environment that somebody wanted, whatever became of
+/// it, and the source of the one that serves. The newest one is first; often they are the same one.
+///
+/// Not wanted is what somebody canceled or replaced before it began, and what still needs a
+/// person's yes or got a no: an agent's proposal is not what the next change begins with, unless
+/// there is nothing else.
+pub async fn sources_of(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<VersionRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT s.id, s.slug, s.revision, s.key_id, s.sealed, \
+                (d.id = e.active_deployment_id) IS TRUE AS serves, \
+                d.status NOT IN ('ready', 'failed', 'canceled', 'superseded') AS open, ",
+        wanted!("d"),
+        " AS wanted \
+         FROM environments e \
+         JOIN deployments d ON d.environment_id = e.id \
+         JOIN app_sources s ON s.id = d.app_source_id \
+         WHERE e.id = $1 AND (d.id = e.active_deployment_id OR d.id = ",
+        newest_source!(),
+        ") ORDER BY (d.id = ",
+        newest_source!(),
+        ") DESC"
+    ))
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+/// The first of [`sources_of`] by its id: the one that the next change begins with.
+pub async fn newest_source(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT d.app_source_id FROM environments e JOIN deployments d ON d.id = ",
+        newest_source!(),
+        " WHERE e.id = $1"
+    ))
+    .bind(environment_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// The source of one deployment.
+pub async fn source_of(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<SourceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.slug, s.revision, s.key_id, s.sealed \
+         FROM deployments d JOIN app_sources s ON s.id = d.app_source_id WHERE d.id = $1",
+    )
+    .bind(deployment_id)
+    .fetch_optional(db)
+    .await
+}
+
+// ------------------------------------------------------------------ containers
+
+pub async fn put_containers(db: impl PgExecutor<'_>, deployment_id: Uuid, sealed: &Sealed) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO deployment_containers (deployment_id, key_id, sealed) VALUES ($1, $2, $3) \
+         ON CONFLICT (deployment_id) DO UPDATE SET key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed",
+    )
+    .bind(deployment_id)
+    .bind(&sealed.key_id)
+    .bind(&sealed.blob)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The sealed containers of those of `deployment_ids` that are of a compose file.
+pub async fn containers(
+    db: impl PgExecutor<'_>,
+    deployment_ids: &[Uuid],
+) -> Result<Vec<(Uuid, String, Vec<u8>)>, sqlx::Error> {
+    if deployment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT deployment_id, key_id, sealed FROM deployment_containers WHERE deployment_id = ANY($1)")
+        .bind(deployment_ids)
+        .fetch_all(db)
+        .await
+}
+
+/// The sealed containers of one deployment, and since when they are written down.
+pub async fn containers_of(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+) -> Result<Option<(String, Vec<u8>, OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as("SELECT key_id, sealed, created_at FROM deployment_containers WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// A deployment has failed: nothing runs with its containers.
+pub async fn delete_containers(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM deployment_containers WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The newest released deployment of an environment, once: as soon as no container of a compose file
+/// is left there but those that serve. None: not yet, or it was said before.
+pub async fn settled(conn: &mut PgConnection, environment_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    let settled: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE deployment_containers c SET settled_at = now() FROM deployments d \
+         WHERE d.id = c.deployment_id AND d.environment_id = $1 AND d.status = 'ready' AND c.settled_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM instances i JOIN deployment_containers o ON o.deployment_id = i.deployment_id \
+                           WHERE i.environment_id = $1 \
+                             AND NOT EXISTS (SELECT 1 FROM service_runtimes r \
+                                             WHERE r.service_id = i.service_id AND r.environment_id = $1 \
+                                               AND r.deployment_id = i.deployment_id)) \
+         RETURNING c.deployment_id",
+    )
+    .bind(environment_id)
+    .fetch_all(conn)
+    .await?;
+    // Their ids are in the order of their time.
+    Ok(settled.into_iter().max())
+}
+
+/// Deletes the containers of those deployments of an environment that serve no more.
+pub async fn forget_containers(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM deployment_containers c USING deployments d \
+         WHERE c.deployment_id = d.id AND d.environment_id = $1 \
+           AND d.status IN ('ready', 'failed', 'canceled', 'superseded') \
+           AND NOT EXISTS (SELECT 1 FROM service_runtimes r WHERE r.deployment_id = d.id)",
+    )
+    .bind(environment_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+// ------------------------------------------------------------------ disks
+
+#[derive(Clone, Debug, FromRow)]
+pub struct VolumeRow {
+    pub id: Uuid,
+    pub environment_id: Uuid,
+    /// What it is known by over all versions of the file.
+    pub key: String,
+    pub name: String,
+    /// None: no container has been placed with it yet.
+    pub node_id: Option<Uuid>,
+    pub bytes_used: Option<i64>,
+}
+
+/// The disks that a deployment mounts, `(key, name)`, made where they are missing. The caller holds
+/// the environment's lock.
+pub async fn ensure_volumes(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    environment_id: Uuid,
+    volumes: &[(&str, &str)],
+) -> Result<Vec<VolumeRow>, sqlx::Error> {
+    if volumes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = volumes.iter().map(|_| Uuid::now_v7()).collect();
+    let (keys, names): (Vec<&str>, Vec<&str>) = volumes.iter().copied().unzip();
+    sqlx::query_as(
+        "INSERT INTO service_volumes (id, project_id, environment_id, key, name) \
+         SELECT v.id, $1, $2, v.key, v.name FROM UNNEST($3::uuid[], $4::text[], $5::text[]) AS v(id, key, name) \
+         ON CONFLICT (environment_id, key) WHERE deleted_at IS NULL DO UPDATE SET name = EXCLUDED.name \
+         RETURNING id, environment_id, key, name, node_id, bytes_used",
+    )
+    .bind(project_id)
+    .bind(environment_id)
+    .bind(&ids)
+    .bind(&keys)
+    .bind(&names)
+    .fetch_all(conn)
+    .await
+}
+
+/// The disks of an environment, by name.
+pub async fn volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<VolumeRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, environment_id, key, name, node_id, bytes_used FROM service_volumes \
+         WHERE environment_id = $1 AND deleted_at IS NULL ORDER BY name, id",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+/// The disks of an environment that have no server yet are on this one from now on: all containers of
+/// an app run on one.
+pub async fn place_volumes(db: impl PgExecutor<'_>, environment_id: Uuid, node_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_volumes SET node_id = $2 WHERE environment_id = $1 AND node_id IS NULL")
+        .bind(environment_id)
+        .bind(node_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// Deletes one disk of an environment, a day from now; `false`: it has no such disk.
+pub async fn delete_volume(db: impl PgExecutor<'_>, environment_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE service_volumes SET deleted_at = now(), delete_after = now() + interval '24 hours' \
+         WHERE id = $1 AND environment_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(environment_id)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// The same of every disk of a workspace, a project or an environment that is deleted. The caller's
+/// transaction may lock nodes after this: those of the disks are locked first, as a report has its
+/// node locked when it writes here.
+pub async fn delete_volumes_of(
+    db: impl PgExecutor<'_>,
+    workspace_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    environment_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH ended AS MATERIALIZED \
+           (SELECT v.id, v.node_id FROM service_volumes v \
+            JOIN environments e ON e.id = v.environment_id JOIN projects p ON p.id = e.project_id \
+            WHERE v.deleted_at IS NULL AND ($1::uuid IS NULL OR p.workspace_id = $1) \
+              AND ($2::uuid IS NULL OR p.id = $2) AND ($3::uuid IS NULL OR e.id = $3)), \
+         held AS MATERIALIZED \
+           (SELECT id FROM nodes WHERE id IN (SELECT node_id FROM ended) ORDER BY id FOR NO KEY UPDATE) \
+         UPDATE service_volumes SET deleted_at = now(), delete_after = now() + interval '24 hours' \
+         WHERE id IN (SELECT id FROM ended) AND (SELECT count(*) FROM held) >= 0",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(environment_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Disks whose day is over, with their servers. Those that no server has got yet go at once.
+pub async fn volumes_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH unplaced AS (DELETE FROM service_volumes \
+                           WHERE deleted_at IS NOT NULL AND delete_after <= now() AND node_id IS NULL) \
+         SELECT v.id, v.node_id FROM service_volumes v JOIN nodes n ON n.id = v.node_id \
+         WHERE v.deleted_at IS NOT NULL AND v.delete_after <= now() AND n.status <> 'removed' \
+         ORDER BY v.delete_after LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Its server has been told to delete it. Without an answer it is told again later.
+pub async fn volume_deleting(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_volumes SET delete_after = now() + interval '2 hours' WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// What became of it: gone, or tried again after an hour. Any id that is no disk of an app is passed over.
+pub async fn volume_delete_ended(db: impl PgExecutor<'_>, id: Uuid, succeeded: bool) -> Result<(), sqlx::Error> {
+    let statement = if succeeded {
+        "DELETE FROM service_volumes WHERE id = $1 AND deleted_at IS NOT NULL"
+    } else {
+        "UPDATE service_volumes SET delete_after = now() + interval '1 hour' WHERE id = $1 AND deleted_at IS NOT NULL"
+    };
+    sqlx::query(statement).bind(id).execute(db).await.map(|_| ())
+}
+
+/// The answers that nobody has acted on yet: `(operation, disk, succeeded)`. With databases on,
+/// their controller acts on them.
+pub async fn volume_deletes_ended(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, Uuid, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, volume_id, state = 'succeeded' FROM operations \
+         WHERE handled_at IS NULL AND state IN ('succeeded', 'failed') \
+           AND kind = 'volume.delete' AND volume_id IS NOT NULL \
+         ORDER BY id LIMIT 100",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// How much the disks on a server take (from its reports).
+pub async fn record_volume_reports(
+    conn: &mut PgConnection,
+    node_id: Uuid,
+    reports: &[VolumeReport<'_>],
+) -> Result<(), sqlx::Error> {
+    if reports.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = reports.iter().map(|r| r.id).collect();
+    let drivers: Vec<&str> = reports.iter().map(|r| r.driver).collect();
+    let used: Vec<i64> = reports.iter().map(|r| r.bytes_used).collect();
+    sqlx::query(
+        "UPDATE service_volumes v SET driver = r.driver, bytes_used = r.bytes_used, reported_at = now() \
+         FROM UNNEST($2::uuid[], $3::text[], $4::bigint[]) AS r(id, driver, bytes_used) \
+         WHERE v.id = r.id AND v.node_id = $1",
+    )
+    .bind(node_id)
+    .bind(&ids)
+    .bind(&drivers)
+    .bind(&used)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// A server is gone, and the disks on it with it: those that are still wanted begin empty wherever
+/// their app runs next.
+pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM service_volumes WHERE node_id = $1 AND deleted_at IS NOT NULL")
+        .bind(node_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE service_volumes SET node_id = NULL, driver = NULL, bytes_used = NULL, reported_at = NULL \
+         WHERE node_id = $1",
+    )
+    .bind(node_id)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
