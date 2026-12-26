@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
+use crate::enduser::accounts::{events_exported, events_shown};
 use crate::enduser::attributes::{Definition, Write};
 use crate::enduser::factors::{listed_sql, passkey_ways_sql, passkeys_export_sql};
 use crate::enduser::store::PERSON_STATUS;
@@ -556,8 +557,8 @@ pub(crate) fn opens_sql() -> String {
 
 /// A user with the projects they used (ids; the control plane adds the
 /// names), their ways in and second step on the sign-in pages, the
-/// attributes the workspace (and `project`) sees, and the number of open
-/// sessions.
+/// attributes the workspace (and `project`) sees, the number of open
+/// sessions, and the events that are the person's own and no account's.
 pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>) -> DbResult<Option<Value>> {
     let sql = format!(
         "SELECT {} || jsonb_build_object( \
@@ -568,6 +569,7 @@ pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>)
                 'factors', {}, \
                 'recoverable', {}, \
                 'attributes', {}, \
+                'events', {}, \
                 'sessions', (SELECT count(*) FROM auth_private.sessions s WHERE s.user_id = u.id AND s.expires_at > now())) \
            FROM auth.users u WHERE u.id = $1",
         admin_object("(SELECT c.granted_at FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2::uuid)"),
@@ -575,6 +577,7 @@ pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>)
         listed_sql("f.user_id = u.id AND f.project_id IS NULL", ""),
         recoverable(),
         attributes_sql("u.id", "$2::uuid"),
+        events_shown("e.user_id = u.id AND e.project_id IS NULL"),
     );
     conn.query_opt(&sql, params![user_id, project]).await
 }
@@ -720,8 +723,9 @@ pub struct ErasedAccount {
 /// Everything stored about a user, as JSON (UU PDP; the admin's export and
 /// the user's own are the same): profile, sign-in methods, second steps and
 /// passkeys (`project_id`: `null` for those of the sign-in pages),
-/// attributes, consents, sessions. Never a hash, key, secret, code or
-/// token. Nothing of the accounts in the projects `without`.
+/// attributes, consents, sessions, and what happened to all of it
+/// (`project_id`: `null` for the person's own). Never a hash, key, secret,
+/// code or token. Nothing of the accounts in the projects `without`.
 pub async fn export(conn: &mut Conn, user_id: Uuid, without: &[Uuid]) -> DbResult<Option<Value>> {
     const PLACE: &str = ", 'project_id', f.project_id";
     let without = format!("{{{}}}", without.iter().map(Uuid::to_string).collect::<Vec<_>>().join(","));
@@ -751,7 +755,8 @@ pub async fn export(conn: &mut Conn, user_id: Uuid, without: &[Uuid]) -> DbResul
            'sessions', COALESCE((SELECT jsonb_agg(jsonb_build_object('created_at', s.created_at, \
                                    'last_seen_at', s.last_seen_at, 'expires_at', s.expires_at, 'ip', s.ip, \
                                    'user_agent', s.user_agent, 'methods', s.amr) ORDER BY s.created_at) \
-                                   FROM auth_private.sessions s WHERE s.user_id = u.id AND {sessions}), '[]'::jsonb)) \
+                                   FROM auth_private.sessions s WHERE s.user_id = u.id AND {sessions}), '[]'::jsonb), \
+           'events', {events}) \
       FROM auth.users u WHERE u.id = $1",
         identities = shown("i.project_id"),
         factors = listed_sql(&theirs, PLACE),
@@ -759,6 +764,8 @@ pub async fn export(conn: &mut Conn, user_id: Uuid, without: &[Uuid]) -> DbResul
         attributes = shown("a.project_id"),
         consents = shown("c.project_id"),
         sessions = shown("s.project_id"),
+        events =
+            events_exported(&format!("e.user_id = u.id AND {}", shown("e.project_id")), "'project_id', e.project_id"),
     );
     conn.query_opt(&sql, params![user_id, without]).await
 }

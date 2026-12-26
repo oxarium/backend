@@ -161,12 +161,7 @@ fn detail_object(project: &str) -> String {
                                                  OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
                                                              WHERE t.session_id = s.id AND t.project_id = {project})) \
                                           ORDER BY s.last_seen_at DESC LIMIT {SESSIONS_MAX}) s), '[]'::jsonb), \
-           'events', coalesce((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', e.id, 'kind', e.kind, \
-                                                    'at', e.at, 'by', e.data ->> 'by', 'way', e.data ->> 'way')) \
-                                ORDER BY e.at DESC) \
-                                 FROM (SELECT * FROM auth_private.account_events e \
-                                        WHERE e.project_id = {project} AND e.user_id = c.user_id \
-                                        ORDER BY e.at DESC LIMIT {EVENTS_KEPT}) e), '[]'::jsonb), \
+           'events', {events}, \
            'attributes', {attributes}, \
            'user_metadata', coalesce(c.user_metadata, '{{}}'::jsonb), \
            'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb), \
@@ -183,7 +178,30 @@ fn detail_object(project: &str) -> String {
         ways = ways_in(project),
         factors = factors_of(project),
         recoverable = recoverable(project),
+        events = events_shown(&format!("e.project_id = {project} AND e.user_id = c.user_id")),
         attributes = crate::enduser::users::attributes_sql("c.user_id", project),
+    )
+}
+
+/// An event `e` (`EndUserEvent`), SQL of its JSON: a field that it does not have is left out.
+const EVENT: &str = "jsonb_strip_nulls(jsonb_build_object( \
+    'id', e.id, 'kind', e.kind, 'at', e.at, 'by', e.data ->> 'by', 'way', e.data ->> 'way', \
+    'about', e.data ->> 'about', 'changed_at', e.data ->> 'changed_at'))";
+
+/// The newest events that are `whose` (SQL of a condition on `e`), the newest first.
+pub(super) fn events_shown(whose: &str) -> String {
+    format!(
+        "coalesce((SELECT jsonb_agg({EVENT} ORDER BY e.at DESC) \
+                     FROM (SELECT * FROM auth_private.account_events e WHERE {whose} \
+                            ORDER BY e.at DESC LIMIT {EVENTS_KEPT}) e), '[]'::jsonb)"
+    )
+}
+
+/// All of them for an export, the oldest first, each with the fields `more`.
+pub(super) fn events_exported(whose: &str, more: &str) -> String {
+    format!(
+        "coalesce((SELECT jsonb_agg(({EVENT} - 'id') || jsonb_build_object({more}) ORDER BY e.at) \
+                     FROM auth_private.account_events e WHERE {whose}), '[]'::jsonb)"
     )
 }
 
@@ -290,11 +308,7 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
                                     AND (s.project_id = $1 \
                                          OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
                                                      WHERE t.session_id = s.id AND t.project_id = $1))), '[]'::jsonb), \
-           'events', coalesce((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('kind', e.kind, 'at', e.at, \
-                                                    'by', e.data ->> 'by', 'way', e.data ->> 'way')) \
-                                ORDER BY e.at) \
-                                 FROM auth_private.account_events e \
-                                WHERE e.project_id = $1 AND e.user_id = c.user_id), '[]'::jsonb), \
+           'events', {events}, \
            'attributes', {attributes}, \
            'user_metadata', coalesce(c.user_metadata, '{{}}'::jsonb), \
            'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb)) \
@@ -303,6 +317,7 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
         account = account_object("$1::uuid"),
         factors = factors_of("$1::uuid"),
         passkeys = passkeys_export_sql("f.user_id = c.user_id AND f.project_id = $1", ""),
+        events = events_exported("e.project_id = $1 AND e.user_id = c.user_id", ""),
         attributes = crate::enduser::users::attributes_sql("c.user_id", "$1::uuid"),
         live = live(),
     );
