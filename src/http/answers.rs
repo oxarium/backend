@@ -31,6 +31,9 @@ use crate::http::inflight::note_shed;
 pub const BYTES_MAX: usize = 48 * 1024 * 1024;
 /// And of one person's, with every session and API token of theirs.
 pub const PERSON_MAX: usize = BYTES_MAX / 3;
+/// The last of [`BYTES_MAX`]: only for people who have [`STEP`] at most, so that the console's pages go on while there
+/// is no room for one long result more.
+pub const FOR_SHORT: usize = 4 * 1024 * 1024;
 /// An answer is not counted up to this.
 pub const UNCOUNTED_MAX: usize = 16 * 1024;
 /// What an answer's place grows by at least.
@@ -46,12 +49,17 @@ pub struct InPieces;
 /// [`BYTES_MAX`] is in use. A first answer needs nothing but room, and with nobody else's beside it, it may be longer
 /// than all of it: a database's schema is one answer, however large it is. More of them go up to [`PERSON_MAX`], and
 /// only into three quarters of the room: a few who do not take theirs leave the rest for the first ones of everybody
-/// else.
+/// else, and those leave [`FOR_SHORT`].
 fn may_take(used: usize, mine: usize, own: usize, more: usize) -> bool {
-    if mine == own {
-        return used == own || used + more <= BYTES_MAX;
-    }
-    mine + more <= PERSON_MAX && used + more <= BYTES_MAX / 4 * 3
+    let first = mine == own;
+    let room = if mine + more <= STEP {
+        BYTES_MAX
+    } else if first {
+        BYTES_MAX - FOR_SHORT
+    } else {
+        BYTES_MAX / 4 * 3
+    };
+    used == own || (used + more <= room && (first || mine + more <= PERSON_MAX))
 }
 
 #[derive(Debug, Default)]
@@ -331,14 +339,17 @@ mod tests {
         // However many do so, whoever has nothing yet gets an answer while there is room.
         let others = [person(2), None, person(3), person(4)].map(|person| fill(&answers, person));
         assert_eq!(others.each_ref().map(Vec::len), [4, 1, 1, 1]);
-        assert_eq!(answers.held(), BYTES_MAX - 4 * MIB);
-        assert!(answers.take(person(5), 5 * MIB, false).is_none());
-        let last = answers.take(person(5), 4 * MIB, false);
-        assert!(last.is_some() && answers.take(person(6), 1, false).is_none());
+        assert_eq!(answers.held(), BYTES_MAX - FOR_SHORT);
+        // The last of it is for short ones, and for no one's second long one.
+        assert!(answers.take(person(5), STEP + 1, false).is_none());
+        let short = [answers.take(person(5), STEP / 2, false), answers.take(person(5), STEP / 2, false)];
+        assert!(short.iter().all(Option::is_some) && answers.take(person(5), 1, false).is_none());
+        let more: Vec<_> = (6..100).filter_map(|number| answers.take(person(number), STEP, false)).collect();
+        assert_eq!((more.len(), answers.held()), (FOR_SHORT / STEP - 1, BYTES_MAX));
         // What is given back is there for the next.
         drop((first, others));
         assert_eq!(fill(&answers, person(5)).len(), 3);
-        drop(last);
+        drop((short, more));
         assert!(answers.held() == 0 && answers.counts().people.is_empty());
     }
 
@@ -351,7 +362,8 @@ mod tests {
         assert!(place.grow(4 * MIB) && place.grow(MIB) && answers.held() == 4 * MIB, "it keeps what it has");
         // The only one of its person: up to the last of the room. Another of theirs has what one person may have.
         let other = answers.take(person(2), 4 * MIB, false);
-        assert!(place.grow(BYTES_MAX - 4 * MIB) && !place.grow(BYTES_MAX - 4 * MIB + 1));
+        let room = BYTES_MAX - FOR_SHORT - 4 * MIB;
+        assert!(place.grow(room) && !place.grow(room + 1));
         drop((place, other));
         let two = [answers.begin(person(1)), answers.begin(person(1))];
         assert!(two[0].grow(4 * MIB) && two[1].grow(PERSON_MAX - 4 * MIB) && !two[1].grow(PERSON_MAX));

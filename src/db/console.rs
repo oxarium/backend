@@ -559,7 +559,7 @@ mod tests {
     use axum::response::IntoResponse;
 
     use super::*;
-    use crate::http::answers::{Answers, BYTES_MAX};
+    use crate::http::answers::{Answers, BYTES_MAX, FOR_SHORT};
 
     #[tokio::test]
     async fn console_queries_take_turns_per_database() {
@@ -636,14 +636,15 @@ mod tests {
         // Somebody else leaves a mebibyte of the room.
         let answers = Answers::default();
         let other = answers.begin(Some(uuid::Uuid::nil()));
-        assert!(other.grow(BYTES_MAX - 2 * HALF));
+        let used = BYTES_MAX - FOR_SHORT - 2 * HALF;
+        assert!(other.grow(used));
         for read_only in [true, false] {
             let place = answers.begin(None);
             let mut rows = Rows::new(&place, read_only);
             let mut push = |bytes: usize| rows.keep(&columns, vec![Some("x".repeat(bytes))]);
             assert!(push(10) && push(HALF) && !push(HALF), "read only: {read_only}");
             let kept = if read_only { (0, true, 0) } else { (HALF + 10 + 2 * 4 + 1, false, 3 * HALF / 2) };
-            assert_eq!((rows.text.length(), rows.shed, answers.held() - (BYTES_MAX - 2 * HALF)), kept);
+            assert_eq!((rows.text.length(), rows.shed, answers.held() - used), kept);
             // A long row is there twice.
             let mut rows = Rows::new(&place, read_only);
             assert_eq!((rows.room(HALF), rows.room(HALF + 1), rows.gives_up()), (true, false, read_only));
