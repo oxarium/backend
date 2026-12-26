@@ -1,4 +1,4 @@
-//! Alerts (OB-02, contract insights.md "Alerts"): twelve fixed rules, one
+//! Alerts (OB-02, contract insights.md "Alerts"): fourteen fixed rules, one
 //! alert per (rule, target) while its condition holds, one message to the
 //! workspace's channels when it fires and one when it resolves. Two alerts
 //! of one fault are one message ([`one_message`]). And news that is no fault,
@@ -21,7 +21,7 @@ mod tell;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -52,7 +52,7 @@ pub struct Rule {
 
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 
-pub static RULES: [Rule; 12] = [
+pub static RULES: [Rule; 14] = [
     Rule { name: "deploy_failed", locked: false, thresholds: &[], quiet: None, manual: false, sql: DEPLOY_FAILED },
     Rule {
         name: "error_spike",
@@ -112,6 +112,15 @@ pub static RULES: [Rule; 12] = [
         manual: false,
         sql: CRON_FAILED,
     },
+    Rule { name: "app_backup_late", locked: false, thresholds: &[], quiet: None, manual: false, sql: APP_BACKUP_LATE },
+    Rule {
+        name: "app_backup_damaged",
+        locked: false,
+        thresholds: &[],
+        quiet: None,
+        manual: false,
+        sql: APP_BACKUP_DAMAGED,
+    },
     Rule {
         name: "server_disk_low",
         locked: false,
@@ -130,6 +139,7 @@ impl Rule {
             "credit_low" => config.platform.enabled,
             "sign_in_unavailable" => config.auth_enabled(),
             "server_disk_low" => !config.platform.enabled,
+            "app_backup_late" | "app_backup_damaged" => crate::apps::on(config),
             _ => true,
         }
     }
@@ -344,6 +354,74 @@ SELECT s.workspace_id, r.id::text AS key, 'service' AS target_type, s.id::text A
         OR EXISTS (SELECT 1 FROM alerts o
                     WHERE o.rule = 'cron_failed' AND o.key = r.id::text AND o.status = 'firing'))";
 
+/// The apps whose disks are backed up, where there is a storage for it: since when, and whether their server
+/// is away. What went with a lost server is not late: its app says so itself.
+macro_rules! backed_up_apps {
+    () => {
+        "
+  FROM project_apps a
+  JOIN projects p ON p.id = a.project_id
+  JOIN environments e ON e.project_id = p.id AND e.kind = 'production'
+  JOIN platform_installation i ON i.bucket_since IS NOT NULL AND i.superseded_at IS NULL
+ CROSS JOIN LATERAL (SELECT min(v.backed_up_since) AS since, bool_or(n.health <> 'healthy') AS away
+                       FROM service_volumes v JOIN nodes n ON n.id = v.node_id
+                      WHERE v.environment_id = e.id AND v.backed_up AND v.deleted_at IS NULL AND v.lost_at IS NULL
+                     HAVING count(*) > 0) d"
+    };
+}
+
+/// Two nights without a good backup, the second one with all of its tries: a night that fails is tried again
+/// for five hours. One whose key is in no backup of the platform is lost with the server, so it is no good
+/// one; where the platform was never backed up at all, those who run it hear of that.
+const APP_BACKUP_LATE: &str = concat!(
+    "\
+SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, p.id::text AS target_id, p.name AS target_name,
+       p.id AS project_id, e.id AS environment_id,
+       concat(p.name, ' has had no good backup for two days.',
+              CASE WHEN g.last IS NOT NULL
+                   THEN to_char(g.last AT TIME ZONE 'UTC', '\" The last one is from\" YYYY-MM-DD HH24:MI \"UTC.\"')
+                   WHEN l.state IS DISTINCT FROM 'done' THEN ' It has none yet.' END,
+              CASE WHEN l.state = 'done' AND NOT l.safe
+                   THEN ' No backup of Oxarium itself has the key of its newest one.'
+                   WHEN d.away THEN ' Its server does not answer.'
+                   WHEN l.state IN ('waiting', 'running') THEN ' One is on its way.'
+                   WHEN l.word = 'storage_unreachable' THEN ' The storage does not answer.'
+                   WHEN l.word = 'storage_refused' THEN ' The storage does not accept the key.'
+                   WHEN l.word = 'no_room' THEN ' There is no room for it.'
+                   WHEN l.state = 'failed' THEN ' The last try failed.' END) AS summary,
+       jsonb_build_object('last_backup_at', g.last, 'problem', l.word) AS details",
+    backed_up_apps!(),
+    "
+ CROSS JOIN (SELECT EXISTS (SELECT 1 FROM platform_backups WHERE object_key IS NOT NULL) AS is_saved) o
+ CROSS JOIN LATERAL (SELECT max(b.finished_at) AS last FROM app_backup_sets s JOIN app_backups b ON b.set_id = s.id
+                      WHERE s.environment_id = e.id AND b.state = 'done'
+                        AND (s.key_saved_at IS NOT NULL OR NOT o.is_saved)) g
+  LEFT JOIN LATERAL (SELECT b.state, substring(b.error FROM '^[a-z_]+(?=:|$)') AS word,
+                            s.key_saved_at IS NOT NULL OR NOT o.is_saved AS safe
+                       FROM app_backup_sets s JOIN app_backups b ON b.set_id = s.id
+                      WHERE s.environment_id = e.id ORDER BY b.id DESC LIMIT 1) l ON true
+ WHERE greatest(d.since, i.bucket_since, g.last) < now() - interval '54 hours'"
+);
+
+/// A check has found something of a backup that is not as it was stored, and there is no good one in a newer
+/// set yet. That one is made at once.
+const APP_BACKUP_DAMAGED: &str = concat!(
+    "\
+SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, p.id::text AS target_id, p.name AS target_name,
+       p.id AS project_id, e.id AS environment_id,
+       format('The backups of %s are damaged: the storage has lost or changed a part of them. All of its disks are '
+              'backed up once more.', p.name) AS summary,
+       jsonb_build_object('checked_at', c.checked_at, 'places', jsonb_array_length(c.damaged)) AS details,
+       c.checked_at AS since",
+    backed_up_apps!(),
+    "
+ CROSS JOIN LATERAL (SELECT s.checked_at, s.damaged FROM app_backup_sets s
+                      WHERE s.environment_id = e.id AND s.damaged IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM app_backup_sets n JOIN app_backups b ON b.set_id = n.id
+                                         WHERE n.environment_id = e.id AND n.id > s.id AND b.state = 'done')
+                      ORDER BY s.id DESC LIMIT 1) c"
+);
+
 /// How full a server of a self-hosted installation is, for the workspaces of those who run it; the
 /// threshold is the workspace's ([`holds`]). In the cloud no workspace has servers of its own.
 const SERVER_DISK_LOW: &str = "\
@@ -476,6 +554,11 @@ const LOCK: i64 = 0x0A1E_0B02;
 
 /// Evaluates every rule once; the alerts that fired or resolved. Their messages wait in the queue.
 pub async fn pass(state: &AppState) -> Result<Vec<Change>, sqlx::Error> {
+    look(state, true).await
+}
+
+/// `nights`: whether it is time to ask for the backups of the last nights ([`CATCHES_UP`]).
+pub async fn look(state: &AppState, nights: bool) -> Result<Vec<Change>, sqlx::Error> {
     let mut tx = state.db.begin().await?;
     let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)").bind(LOCK).fetch_one(&mut *tx).await?;
     if !mine {
@@ -484,6 +567,10 @@ pub async fn pass(state: &AppState) -> Result<Vec<Change>, sqlx::Error> {
     let settings = settings(&mut tx).await?;
     let mut changes = Vec::new();
     for rule in &RULES {
+        // An open one stays open until then.
+        if rule.name == "app_backup_late" && !nights {
+            continue;
+        }
         // What does not apply here, or not any more, holds nowhere.
         let rows: Vec<Condition> =
             if rule.applies(&state.config) { sqlx::query_as(rule.sql).fetch_all(&mut *tx).await? } else { Vec::new() };
@@ -672,6 +759,8 @@ pub fn poke() {
 const EVERY: Duration = Duration::from_secs(60);
 /// After a poke: the event's transaction commits first.
 const SETTLE: Duration = Duration::from_secs(2);
+/// A server that was off over a weekend makes the backups of its nights first.
+const CATCHES_UP: Duration = Duration::from_secs(3 * 3600);
 
 pub fn spawn(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = vec![tokio::spawn(run(state.clone())), tokio::spawn(queue::run(state.clone()))];
@@ -699,14 +788,14 @@ pub fn spawn(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
 }
 
 async fn run(state: AppState) {
-    let gate = PassGate::default();
+    let (gate, since) = (PassGate::default(), Instant::now());
     loop {
         tokio::select! {
             () = POKE.notified() => tokio::time::sleep(SETTLE).await,
             () = tokio::time::sleep(EVERY) => {}
         }
         let Some(turn) = gate.enter(&state, "alerts pass").await else { continue };
-        let passed = pass(&state).await;
+        let passed = look(&state, since.elapsed() > CATCHES_UP).await;
         drop(turn);
         if let Err(e) = passed {
             let err = crate::error::AppError::from(e);
@@ -723,7 +812,7 @@ mod tests {
 
     #[test]
     fn defaults_fill_in_and_locked_rules_stay_on() {
-        let [_, spike, _, crash, _, _, _, _, ledger, cron, disk, credit] = &RULES;
+        let [_, spike, _, crash, _, _, _, _, ledger, cron, _, _, disk, credit] = &RULES;
         assert_eq!((spike.name, crash.name, ledger.name), ("error_spike", "crash_loop", "ledger_integrity_failed"));
         assert_eq!((cron.name, disk.name, credit.name), ("cron_failed", "server_disk_low", "credit_low"));
         let s = Setting::of(spike, Some((true, json!({ "min_errors": 5 }))));

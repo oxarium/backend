@@ -81,7 +81,9 @@ pub async fn set_backed_up(
     backed_up: &[bool],
 ) -> Result<u64, sqlx::Error> {
     sqlx::query(
-        "UPDATE service_volumes v SET backed_up = w.backed_up FROM UNNEST($2::uuid[], $3::bool[]) AS w(id, backed_up) \
+        "UPDATE service_volumes v SET backed_up = w.backed_up, \
+                backed_up_since = CASE WHEN w.backed_up AND NOT v.backed_up THEN now() ELSE v.backed_up_since END \
+         FROM UNNEST($2::uuid[], $3::bool[]) AS w(id, backed_up) \
          WHERE v.id = w.id AND v.environment_id = $1 AND v.deleted_at IS NULL",
     )
     .bind(environment_id)

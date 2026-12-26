@@ -339,7 +339,8 @@ pub async fn place_volumes(
     deployment_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE service_volumes v SET node_id = $2, lost_at = NULL WHERE v.environment_id = $1 AND v.node_id IS NULL \
+        "UPDATE service_volumes v SET node_id = $2, lost_at = NULL, backed_up_since = now() \
+         WHERE v.environment_id = $1 AND v.node_id IS NULL \
            AND NOT EXISTS (SELECT 1 FROM app_restores r CROSS JOIN LATERAL jsonb_array_elements(r.disks) AS x(disk) \
                            WHERE r.deployment_id = $3 AND r.state = 'filled' AND x.disk->>'key' = v.key)",
     )

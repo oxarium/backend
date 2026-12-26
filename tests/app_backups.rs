@@ -14,6 +14,7 @@ use common::{Auth, Fleet, TestApp, User};
 use http::StatusCode;
 use oxarium_backend::apps::backups;
 use oxarium_backend::objects::keys::Root;
+use oxarium_backend::{alerts, platform_backup};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -200,6 +201,13 @@ impl World {
         let order = Self::only(orders.filter(|of| of["kind"] == "disks.backup").collect());
         self.ends(&order, made(&order, &[])).await;
         order
+    }
+
+    /// The newest alert of a rule, after a look: its state, and what it says.
+    async fn alert(&self, rule: &str) -> Option<(String, String)> {
+        alerts::pass(&self.app.state).await.unwrap();
+        let newest = "SELECT status, summary FROM alerts WHERE rule = $1 ORDER BY id DESC LIMIT 1";
+        sqlx::query_as(newest).bind(rule).fetch_optional(&self.app.owner_db).await.unwrap()
     }
 }
 
@@ -777,12 +785,14 @@ async fn a_check_that_comes_to_no_end_is_made_another_night() {
 async fn what_is_damaged_is_saved_anew_at_once() {
     let (world, _s3) = World::new().await;
     let notes = world.app("Notes", &["data"]).await;
+    platform_backup::console::sweep(&world.app.state).await;
     world.tick().await;
     world.backs_up().await;
     for times in 1..=2 {
         world.a_month_later().await;
         world.tick().await;
         let before = world.backs_up().await;
+        assert!(world.alert("app_backup_damaged").await.is_none_or(|(status, _)| status == "resolved"));
         let check = world.order().await;
         let bytes = if times == 1 {
             world.ends(&check, read(&check, json!([{ "object": "packs/x", "place": 4711 }]))).await;
@@ -799,14 +809,87 @@ async fn what_is_damaged_is_saved_anew_at_once() {
         }
         let check = world.page(&notes).await["check"].clone();
         assert_eq!((&check["ok"], &check["bytes"]), (&json!(false), &bytes));
+        let text = "The backups of Notes are damaged: the storage has lost or changed a part of them. All of its disks \
+                    are backed up once more.";
+        assert_eq!(world.alert("app_backup_damaged").await, Some(("firing".to_owned(), text.to_owned())));
         assert_eq!(world.count("SELECT count(*) FROM audit_events WHERE action = 'app.backup_damaged'").await, times);
 
         world.ends(&anew, made(&anew, &[])).await;
+        assert_eq!(world.alert("app_backup_damaged").await.unwrap().0, "resolved");
         assert_eq!(world.page(&notes).await["check"]["last_at"], Value::Null, "nobody has read the new one yet");
         assert!(world.orders().await.is_empty());
         let ended = "SELECT count(*) FROM app_backup_sets WHERE ended_at IS NOT NULL AND damaged IS NOT NULL";
         assert_eq!(world.count(ended).await, times);
     }
+}
+
+#[tokio::test]
+async fn two_nights_without_a_good_backup_are_said() {
+    let (world, _s3) = World::new().await;
+    let (app, owner) = (&world.app, &world.owner);
+    let notes = world.app("Notes", &["data", "files"]).await;
+    let rules = app.get(&format!("/v1/workspaces/{}/alert-rules", owner.workspace_id), &owner.auth).await;
+    let rules: Vec<&str> =
+        rules.body["data"].as_array().unwrap().iter().map(|rule| rule["rule"].as_str().unwrap()).collect();
+    assert!(rules.contains(&"app_backup_late") && rules.contains(&"app_backup_damaged"), "{rules:?}");
+    let alert = async || world.alert("app_backup_late").await;
+    let says = |more: &str| Some(("firing".to_owned(), format!("Notes has had no good backup for two days. {more}")));
+
+    assert_eq!(alert().await, None);
+    platform_backup::console::sweep(&app.state).await;
+    assert_eq!(alert().await, None, "there is a storage since now");
+    world.sql("UPDATE platform_installation SET bucket_since = now() - interval '55 hours'").await;
+    // A console that has just begun waits for the backups of the nights in which it was off.
+    assert!(alerts::look(&app.state, false).await.unwrap().is_empty());
+    assert_eq!(alert().await, says("It has none yet."));
+    world.sql("UPDATE nodes SET health = 'down'").await;
+    assert_eq!(alert().await, says("It has none yet. Its server does not answer."));
+    world.sql("UPDATE nodes SET health = 'healthy'").await;
+    world.tick().await;
+    assert_eq!(alert().await, says("It has none yet. One is on its way."));
+    world.fails(&world.order().await, "storage_unreachable: the bucket does not answer").await;
+    assert_eq!(alert().await, says("It has none yet. The storage does not answer."));
+    world.sql("UPDATE app_backups SET finished_at = finished_at - interval '61 minutes'").await;
+    world.tick().await;
+    world.fails(&world.order().await, "Something nobody has a word for: 7").await;
+    assert_eq!(alert().await, says("It has none yet. The last try failed."));
+    world.sql("UPDATE app_backups SET finished_at = finished_at - interval '61 minutes'").await;
+    world.tick().await;
+    world.backs_up().await;
+    assert_eq!(alert().await.unwrap().0, "resolved");
+
+    // A lost server would take the key with it, although there are backups of the platform.
+    world
+        .sql("INSERT INTO platform_backups (trigger, finished_at, object_key) VALUES ('now', now(), 'platform/1')")
+        .await;
+    assert_eq!(alert().await, says("No backup of Oxarium itself has the key of its newest one."));
+    world.sql("UPDATE app_backup_sets SET key_saved_at = now()").await;
+    assert_eq!(alert().await.unwrap().0, "resolved");
+
+    world.sql("UPDATE app_backups SET finished_at = now() - interval '53 hours' WHERE state = 'done'").await;
+    assert_eq!(alert().await.unwrap().0, "resolved");
+    world.sql("UPDATE app_backups SET finished_at = now() - interval '55 hours' WHERE state = 'done'").await;
+    let last = "SELECT to_char(max(finished_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') FROM app_backups \
+                WHERE state = 'done'";
+    let last: String = sqlx::query_scalar(last).fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(alert().await, says(&format!("The last one is from {last} UTC.")));
+
+    // Nothing of it is backed up any more.
+    let all = |backed_up: bool| {
+        let disks = notes.disks.iter().map(|id| json!({ "id": id, "backed_up": backed_up }));
+        json!({ "disks": disks.collect::<Vec<_>>() })
+    };
+    app.patch(&notes.path(), &owner.auth, all(false)).await.assert(StatusCode::OK, "");
+    assert!(alerts::look(&app.state, false).await.unwrap().is_empty(), "it stays open as long as nobody looks");
+    assert_eq!(alert().await.unwrap().0, "resolved");
+    world.sql("DELETE FROM app_backups").await;
+    app.patch(&notes.path(), &owner.auth, all(true)).await.assert(StatusCode::OK, "");
+    assert_eq!(alert().await.unwrap().0, "resolved", "two nights begin anew");
+    world.sql("UPDATE service_volumes SET backed_up_since = now() - interval '55 hours'").await;
+    assert_eq!(alert().await, says("It has none yet."));
+    // What went with a lost server cannot be backed up.
+    world.sql("UPDATE service_volumes SET node_id = NULL, lost_at = now()").await;
+    assert_eq!(alert().await.unwrap().0, "resolved");
 }
 
 #[tokio::test]
