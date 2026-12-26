@@ -9,7 +9,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
@@ -152,9 +152,20 @@ impl KeySet {
     }
 }
 
+/// What a compact JWS says that nobody has checked yet. Whatever else it
+/// says is passed over: anybody may have written it.
+#[derive(Deserialize)]
+pub struct Unverified {
+    pub iss: String,
+    pub aud: String,
+    pub scope: Option<String>,
+    pub env: Option<String>,
+    pub sid: Option<String>,
+}
+
 /// The claims of a compact JWS that nobody has checked yet: good for
 /// choosing whose keys check it, and for nothing else.
-pub fn unverified(token: &str) -> Option<Value> {
+pub fn unverified(token: &str) -> Option<Unverified> {
     if token.len() > MAX_JWT_LEN {
         return None;
     }
@@ -352,6 +363,17 @@ pub async fn rotate_due(state: &AppState) -> AppResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_that_nobody_checked_names_its_issuer_and_its_client() {
+        let token = |claims: &Value| format!("e30.{}.c2ln", BASE64URL_NOPAD.encode(claims.to_string().as_bytes()));
+        let said = unverified(&token(&json!({ "iss": "https://a", "aud": "shop", "sid": "1", "other": [{ "": 0 }] })));
+        let said = said.map(|said| (said.iss, said.aud, said.sid, said.scope, said.env));
+        assert_eq!(said, Some(("https://a".into(), "shop".into(), Some("1".into()), None, None)));
+        for claims in [json!({ "iss": "https://a" }), json!({ "iss": "https://a", "aud": ["shop"] }), json!("shop")] {
+            assert!(unverified(&token(&claims)).is_none(), "{claims}");
+        }
+    }
 
     fn set(keys: &[&NewKey]) -> KeySet {
         let Ok(signer) = Signer::from_pkcs8(keys[0].kid.clone(), &keys[0].pkcs8) else { panic!("signer") };

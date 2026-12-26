@@ -495,8 +495,7 @@ async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<H
     let token = token?;
     // What it says unproved chooses the client and the keys, no more.
     let said = keys::unverified(token)?;
-    let text = |name: &str| said.get(name).and_then(serde_json::Value::as_str);
-    let (client_id, iss) = (text("aud")?, text("iss")?);
+    let (client_id, iss) = (said.aud.as_str(), said.iss.as_str());
     let client = web::client_of(state, ctx, client_id).await.ok()??;
     let (config, project) = (&state.config, client.row.project_id);
     let is = |issuer: &str| crate::names::is_issuer(config, iss, issuer);
@@ -506,10 +505,11 @@ async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<H
     let (keys, production) = if is(&ctx.tenant.issuer) {
         // One issuer, key and audience for all: `scope` is an access token's,
         // and `env` tells production's ID tokens from a preview's.
-        if text("scope").is_some() {
+        if said.scope.is_some() {
             return None;
         }
-        (key_set(state, ctx.tenant.workspace_id).await.ok()?, text("env") == Some(EnvironmentKind::Production.as_str()))
+        let production = said.env.as_deref() == Some(EnvironmentKind::Production.as_str());
+        (key_set(state, ctx.tenant.workspace_id).await.ok()?, production)
     } else if of_project(None) {
         (project_key_set(state, project, KeyKind::Production).await.ok()?, true)
     } else if keys::preview_named(iss).is_some_and(|name| of_project(Some(name))) {
@@ -518,7 +518,7 @@ async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<H
         return None;
     };
     keys.verify(token)?;
-    let session = text("sid").filter(|_| production).and_then(|sid| Uuid::try_parse(sid).ok());
+    let session = said.sid.filter(|_| production).and_then(|sid| Uuid::try_parse(&sid).ok());
     Some(Hint { client_id: client_id.to_owned(), session })
 }
 
