@@ -3,7 +3,8 @@
 //! rescheduled app does not wait for a pull (the order-05 recovery drill
 //! spent 206 of 217 s of a database restore and 171 s of an app's move
 //! pulling images). An app from a compose file starts in waves: while the
-//! first one starts, the images of the others come already.
+//! first one starts, the images of the others come already, and an update
+//! stops nothing before all of its images are there.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,6 +30,9 @@ pub struct Prefetch {
     pub image: String,
     /// `postgres` or `app`.
     pub kind: &'static str,
+    /// A release has still to start it on this node (from agent 0.6.0 on): it is fetched at once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_pull: Option<Value>,
     /// The deployment whose registry credential pulls it (apps).
@@ -53,7 +57,7 @@ pub fn entries(node: Uuid, pool: Pool, postgres_image: Option<&str>, images: &[P
     let mut out: Vec<Prefetch> = Vec::new();
     let push = |out: &mut Vec<Prefetch>, image: &str, kind: &'static str, deployment_id: Option<Uuid>| {
         if !out.iter().any(|p| p.image == image) {
-            out.push(Prefetch { image: image.to_owned(), kind, image_pull: None, deployment_id });
+            out.push(Prefetch { image: image.to_owned(), kind, awaited: false, image_pull: None, deployment_id });
         }
     };
     match pool {
@@ -114,8 +118,9 @@ pub async fn for_node(state: &AppState, node: Uuid, pool: Pool) -> AppResult<Vec
     let mut list: Vec<Prefetch> = Vec::new();
     if runs_apps(pool) {
         // From public registries: a compose file knows no other ones.
-        let awaited = repo::prefetch::awaited_images(&mut conn, node).await?.into_iter();
-        list.extend(awaited.map(|image| Prefetch { image, kind: "app", image_pull: None, deployment_id: None }));
+        let awaited = repo::prefetch::awaited_on(&mut *conn, node, MAX_ENTRIES).await?.into_iter();
+        let entry = |image| Prefetch { image, kind: "app", awaited: true, image_pull: None, deployment_id: None };
+        list.extend(awaited.map(entry));
     }
     if prefetch_pools(pool) {
         let images = repo::prefetch::pool_images(&mut conn, pool.as_str()).await?;
