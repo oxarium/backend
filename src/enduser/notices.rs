@@ -533,7 +533,9 @@ pub async fn device_seen(
         }
     };
     // One statement, one snapshot: what was known before this sign-in,
-    // then the cookie recorded and the user's stale ones dropped.
+    // then the cookie recorded and the user's stale ones dropped. It is not
+    // recorded when the session has ended since: whoever ended it with "that
+    // was not me" had the browsers forgotten too.
     let sql = format!(
         "WITH seen AS ( \
             SELECT EXISTS (SELECT 1 FROM auth_private.devices WHERE user_id = $1 AND hash = decode($2, 'hex') \
@@ -541,7 +543,9 @@ pub async fn device_seen(
                    NOT EXISTS (SELECT 1 FROM auth_private.devices WHERE user_id = $1) AS first), \
          stale AS (DELETE FROM auth_private.devices WHERE user_id = $1 AND hash <> decode($2, 'hex') \
                      AND last_seen_at < now() - interval '{DEVICE_DAYS} days'), \
-         up AS (INSERT INTO auth_private.devices (user_id, hash) VALUES ($1, decode($2, 'hex')) \
+         up AS (INSERT INTO auth_private.devices (user_id, hash) \
+                SELECT $1::uuid, decode($2, 'hex') \
+                 WHERE EXISTS (SELECT 1 FROM auth_private.sessions WHERE token_hash = decode($3, 'hex')) \
                 ON CONFLICT (user_id, hash) DO UPDATE SET last_seen_at = now()) \
          SELECT jsonb_build_object('known', known, 'first', first, \
                                    'since', CASE WHEN NOT known AND NOT first THEN ({since}) END) FROM seen",
