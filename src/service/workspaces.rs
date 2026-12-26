@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::domain::Role;
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::http::extract::Flat;
 use crate::models::{Workspace, WorkspaceSummary};
 use crate::policy::{Action, workspace_access};
 use crate::principal::{AccountPrincipal, Caller, Principal};
@@ -18,6 +19,8 @@ pub struct NameRequest {
     /// `PATCH`: the billing currency, until the first platform payment.
     pub currency: Option<String>,
 }
+
+impl Flat for NameRequest {}
 
 /// `POST /v1/workspaces`: a name and, with platform billing on, the plan to start on.
 #[derive(Debug, Default, Deserialize)]

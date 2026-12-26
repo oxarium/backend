@@ -19,7 +19,7 @@ use crate::db::model::{
 };
 use crate::db::{control, tunnel};
 use crate::error::{AppError, AppResult};
-use crate::http::extract::{ApiJson, Auth, OperatorAuth, OptionalJson};
+use crate::http::extract::{ApiJson, Auth, FlatJson, OperatorAuth, OptionalJson};
 use crate::http::handlers::path_id;
 use crate::models::DataList;
 use crate::principal::Principal;
@@ -291,7 +291,7 @@ pub async fn query(
     Auth(caller): Auth,
     approval: Option<ApprovalId>,
     Path(database_id): Path<String>,
-    ApiJson(req): ApiJson<QueryRequest>,
+    FlatJson(req): FlatJson<QueryRequest>,
 ) -> AppResult<Response> {
     let approval = approval.map(|a| a.0);
     let place = state.answers.begin(Some(caller.principal.person()));

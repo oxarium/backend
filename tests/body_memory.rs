@@ -27,7 +27,7 @@ use oxarium_backend::compute::model::{CreateDeploymentRequest, MigrationFileInpu
 use oxarium_backend::db::model::{MigrationFilesRequest, PutAccessRequest, QueryRequest};
 use oxarium_backend::error::AppResult;
 use oxarium_backend::http::answers::{Answers, BYTES_MAX};
-use oxarium_backend::http::extract::{parse_json, read_body};
+use oxarium_backend::http::extract::{Flat, parse_json, read_body};
 use oxarium_backend::http::inflight::{InFlight, Slot, limit};
 use oxarium_backend::http::uploads::WAITING_MAX;
 use oxarium_backend::http::weight;
@@ -36,6 +36,7 @@ use oxarium_backend::service::alerts::RulesUpdate;
 use oxarium_backend::service::enduser_auth::WorkspaceAuthUpdate;
 use oxarium_backend::service::tokens::CreateTokenRequest;
 use oxarium_backend::service::variables::SetVariableRequest;
+use oxarium_backend::service::workspaces::NameRequest;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -247,8 +248,9 @@ fn a_parsed_body_is_about_as_long_as_it_was() {
     assert!(wrong.is_empty(), "too much memory: {wrong:#?}");
 }
 
+type Parse = fn(&[u8]) -> Box<dyn Any>;
 /// What a request's JSON may look like at its worst: a name, its parts, and what it is parsed into.
-type Shape = (&'static str, [String; 3], fn(&[u8]) -> Box<dyn Any>);
+type Shape = (&'static str, [String; 3], Parse);
 
 /// Our own types stand here where one has a list of them: such an entry is as large as the type.
 fn shapes() -> [Shape; 15] {
@@ -305,6 +307,44 @@ fn no_values_take_more_than_is_counted_for_them() {
         }
     }
     assert!(wrong.is_empty(), "more than is counted: {wrong:#?}");
+}
+
+fn flat<T: Flat + 'static>(body: &[u8]) -> Box<dyn Any> {
+    parsed::<T>(body)
+}
+
+/// The requests whose values nobody counts: whatever a body has beside theirs, nothing of it is kept.
+#[test]
+fn a_flat_request_keeps_no_values() {
+    let types: [(&str, Parse); 3] = [
+        ("a name", flat::<NameRequest>),
+        ("a variable", flat::<SetVariableRequest>),
+        ("a query", flat::<QueryRequest>),
+    ];
+    // Each worst shape as a field that the type does not have.
+    let shapes: Vec<_> = shapes().into_iter().filter(|(_, [start, ..], _)| start.len() == 1).collect();
+    let longest = SHORT[1];
+    if let Some(case) = case() {
+        let (_, [start, piece, end], _) = &shapes[case % shapes.len()];
+        let (start, end) = (format!("{{\"other\":{start}"), format!("{end}}}"));
+        return measure([&start, piece, &end], longest, COPIES, types[case / shapes.len()].1);
+    }
+    let took = processes("a_flat_request_keeps_no_values", types.len() * shapes.len());
+    let mut wrong = Vec::new();
+    for (case, [most, then]) in took.into_iter().enumerate() {
+        let (name, shape) = (types[case / shapes.len()].0, shapes[case % shapes.len()].0);
+        let line = format!(
+            "{name} beside {shape}: {} KiB beside it while it is parsed, {} then\n",
+            most / COPIES,
+            then / COPIES
+        );
+        say(&line);
+        // No more than the body once over: a text of it may be written down on its way.
+        if most / COPIES > longest >> 10 {
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "values are kept: {wrong:#?}");
 }
 
 /// The same count as [`weight::opened_outside_texts`], sign by sign.

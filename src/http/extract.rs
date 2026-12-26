@@ -219,12 +219,17 @@ const ALONE: usize = 32 * 1024;
 /// piece is taken as it is. A long one of somebody who is signed in is read once there is room for it ([`Upload`]), and
 /// what a short one of theirs is parsed into needs room where that is much ([`Upload::of_values`]).
 pub async fn read_body(req: Request) -> AppResult<Bytes> {
+    read(req, true).await
+}
+
+/// [`read_body`]; `keeps`: whether what it is parsed into keeps whatever values it has ([`Flat`]).
+async fn read(req: Request, keeps: bool) -> AppResult<Bytes> {
     let req = req.with_limited_body();
     if let Some(upload) = Upload::of(&req) {
         return Box::pin(upload.read(req.into_body())).await;
     }
     // The rest of the head is not kept while the body arrives.
-    let slot = req.extensions().get::<Slot>().cloned();
+    let slot = req.extensions().get::<Slot>().filter(|_| keeps).cloned();
     let whole = read_short(req.into_body()).await?;
     if let Some(values) = slot.and_then(|slot| Upload::of_values(slot, &whole)) {
         Box::pin(values.kept()).await?;
@@ -289,15 +294,33 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
     type Rejection = AppError;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        if !is_json_content_type(req.headers()) {
-            return Err(AppError::unsupported_media_type());
-        }
-        let bytes = read_body(req).await?;
-        if bytes.is_empty() {
-            return Err(AppError::bad_request("A JSON body is required."));
-        }
-        parse_json(&bytes).map(ApiJson)
+        json(req, true).await.map(ApiJson)
     }
+}
+
+/// A request of texts, numbers and switches alone: of a body with other values it keeps none, however many they are.
+pub trait Flat: DeserializeOwned {}
+
+/// [`ApiJson`] for such a request: nothing in its body has to be counted.
+pub struct FlatJson<T>(pub T);
+
+impl<T: Flat, S: Send + Sync> FromRequest<S> for FlatJson<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        json(req, false).await.map(FlatJson)
+    }
+}
+
+async fn json<T: DeserializeOwned>(req: Request, keeps: bool) -> AppResult<T> {
+    if !is_json_content_type(req.headers()) {
+        return Err(AppError::unsupported_media_type());
+    }
+    let bytes = read(req, keeps).await?;
+    if bytes.is_empty() {
+        return Err(AppError::bad_request("A JSON body is required."));
+    }
+    parse_json(&bytes)
 }
 
 /// A required JSON body as bytes, for types that borrow from it

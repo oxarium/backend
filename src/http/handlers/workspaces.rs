@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::domain::ActorType;
 use crate::error::AppResult;
-use crate::http::extract::{ApiJson, Auth, Human};
+use crate::http::extract::{ApiJson, Auth, FlatJson, Human};
 use crate::http::handlers::{PageQuery, path_id};
 use crate::models::DataList;
 use crate::repo::audit::Filter;
@@ -46,7 +46,7 @@ pub async fn rename(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(workspace_id): Path<String>,
-    ApiJson(req): ApiJson<NameRequest>,
+    FlatJson(req): FlatJson<NameRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(workspaces::rename(&state, &caller, path_id(&workspace_id)?, req).await?))
 }

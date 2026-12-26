@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 
 use crate::error::AppResult;
-use crate::http::extract::{ApiJson, Auth};
+use crate::http::extract::{ApiJson, Auth, FlatJson};
 use crate::http::handlers::{PageQuery, path_id};
 use crate::models::DataList;
 use crate::service::environments::{self, EnvironmentNameRequest};
@@ -33,7 +33,7 @@ pub async fn create(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(workspace_id): Path<String>,
-    ApiJson(req): ApiJson<NameRequest>,
+    FlatJson(req): FlatJson<NameRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok((StatusCode::CREATED, Json(projects::create(&state, &caller, path_id(&workspace_id)?, req).await?)))
 }
@@ -50,7 +50,7 @@ pub async fn rename(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(project_id): Path<String>,
-    ApiJson(req): ApiJson<NameRequest>,
+    FlatJson(req): FlatJson<NameRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(projects::rename(&state, &caller, path_id(&project_id)?, req).await?))
 }
@@ -109,7 +109,7 @@ pub async fn set_variable(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path((environment_id, key)): Path<(String, String)>,
-    ApiJson(req): ApiJson<SetVariableRequest>,
+    FlatJson(req): FlatJson<SetVariableRequest>,
 ) -> AppResult<Response> {
     Ok(match variables::set(&state, &caller, path_id(&environment_id)?, &key, req).await? {
         Outcome::Applied(variable) => Json(variable).into_response(),

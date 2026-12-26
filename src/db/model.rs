@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::db::spec;
 use crate::domain::{Actor, DatabaseKind, DatabaseTier};
+use crate::http::extract::Flat;
 use crate::repo::databases::{BackupRow, DatabaseRow, SessionRow, UserProject};
 
 #[derive(Clone, Debug, Serialize)]
@@ -528,6 +529,8 @@ pub struct QueryRequest {
     pub max_rows: Option<i64>,
     pub timeout_ms: Option<i64>,
 }
+
+impl Flat for QueryRequest {}
 
 #[derive(Default, Deserialize)]
 pub struct MigrationFilesRequest {

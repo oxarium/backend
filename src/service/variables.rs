@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::crypto::Aad;
 use crate::domain::{ApprovalAction, EnvironmentKind};
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::http::extract::Flat;
 use crate::models::{Approval, Variable};
 use crate::policy::Action;
 use crate::principal::Caller;
@@ -26,6 +27,8 @@ use crate::validation::{VARIABLE_VALUE_MAX_BYTES, is_variable_key};
 pub struct SetVariableRequest {
     pub value: Option<String>,
 }
+
+impl Flat for SetVariableRequest {}
 
 pub enum Outcome<T> {
     Applied(T),
