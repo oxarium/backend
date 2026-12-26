@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -38,9 +37,6 @@ const POLL: Duration = Duration::from_millis(500);
 const OPEN_WAIT: Duration = Duration::from_secs(60);
 /// Domains an environment takes (`service::domains`' limit).
 pub const DOMAINS_MAX: usize = 20;
-
-/// Bytes of a report. Its lists are capped, so real names stay far below this.
-const REPORT_MAX: usize = 8 * 1024 * 1024;
 
 /// The worker's lease on a job, renewed in the background.
 struct Lease {
@@ -123,11 +119,8 @@ fn parse_report(row: &ImportRow) -> Report {
 
 async fn save(state: &AppState, row: &ImportRow, lease: &Lease, report: &Report) -> Result<(), JobError> {
     lease.check()?;
-    let text = to_raw_value(report).map_err(JobError::internal)?;
-    if text.get().len() > REPORT_MAX {
-        return Err(JobError::new("source_invalid", "The source's catalog is larger than an import handles."));
-    }
-    if !repo::imports::save_report(&state.db, row.id, row.attempts, &text).await? {
+    let value = serde_json::to_value(report).map_err(JobError::internal)?;
+    if !repo::imports::save_report(&state.db, row.id, row.attempts, &value).await? {
         return Err(JobError::new("interrupted", "The job was canceled or taken over."));
     }
     Ok(())
