@@ -11,6 +11,9 @@
 //! - a service whose image was in the server's own registry says `image_lost` and starts
 //!   nothing until a deployment (`--registry-was`: that registry's host, when the names of the
 //!   restored server are others because they are made of its address);
+//! - an app from a compose file whose disks were on the old server says `disk_lost` and starts nothing
+//!   until a deployment as well: they are not in the backup, and with empty ones it would be a new app
+//!   that belongs to whoever opens it first;
 //! - apps get the address of the sign-in pages under the names this server has now;
 //! - an operation under way at backup time (a move, a resize, a restore) ends with an audit line
 //!   and its database is queued like the others; a restore into a new database starts again;
@@ -65,6 +68,8 @@ pub struct Recovered {
     pub ended: Vec<String>,
     /// Services (in environments) that wait for a deployment.
     pub image_lost: u64,
+    /// Environments whose app waits for one because its disks were on the old server.
+    pub disk_lost: usize,
     /// This backup was recovered before: nothing changed.
     pub again: bool,
     /// `platform/owner.json` could not be written (the timer will).
@@ -160,6 +165,7 @@ pub async fn recover(
             no_backup: Vec::new(),
             ended: Vec::new(),
             image_lost: 0,
+            disk_lost: 0,
             again: true,
             owner_error,
         });
@@ -260,8 +266,10 @@ pub async fn recover(
             no_backup.push(row.db_ref);
         }
     }
+    let mut disk_lost: HashSet<Uuid> = HashSet::new();
     for (node_id, hostname) in &nodes {
         repo::fleet::set_status(&mut tx, *node_id, NodeStatus::Removed).await.map_err(database)?;
+        disk_lost.extend(repo::apps::forget_node(&mut tx, *node_id).await.map_err(database)?);
         sqlx::query(
             "UPDATE operations SET state = 'failed', message = 'node removed', updated_at = now(), \
                     completed_at = now() WHERE node_id = $1 AND state IN ('pending', 'running')",
@@ -329,6 +337,7 @@ pub async fn recover(
             "no_backup": no_backup,
             "operations_ended": ended,
             "image_lost": image_lost,
+            "disk_lost": disk_lost.len(),
             "sign_in_renamed": sign_in_renamed,
         })),
     )
@@ -349,6 +358,7 @@ pub async fn recover(
         no_backup,
         ended,
         image_lost,
+        disk_lost: disk_lost.len(),
         again: false,
         owner_error,
     })

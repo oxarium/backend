@@ -241,6 +241,7 @@ fn recover() -> ExitCode {
                         "no_backup": done.no_backup,
                         "operations_ended": done.ended,
                         "image_lost": done.image_lost,
+                        "disk_lost": done.disk_lost,
                     })
                 );
                 ExitCode::SUCCESS
