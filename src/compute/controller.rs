@@ -340,6 +340,15 @@ struct World {
     edge_port: u16,
 }
 
+/// Where a service is found from outside, once it is routed and public. `primary`: the custom
+/// domains that go before the default hostnames, by service.
+pub fn address(primary: &[(Uuid, String)], edge_port: u16, rt: &RuntimeRow, apps_domain: &str) -> String {
+    match primary.iter().find(|(id, _)| *id == rt.service_id) {
+        Some((_, hostname)) => crate::config::edge_url(edge_port, hostname),
+        None => crate::config::edge_url(edge_port, &hostnames::hostname(&rt.label, apps_domain)),
+    }
+}
+
 impl World {
     fn runtime(&self, service_id: Uuid) -> Option<&RuntimeRow> {
         self.runtimes.iter().find(|r| r.service_id == service_id)
@@ -351,12 +360,8 @@ impl World {
         (rt.kind.routed() && rt.public).then(|| self.address(rt, apps_domain))
     }
 
-    /// Where a service is found from outside, once it is routed and public.
     fn address(&self, rt: &RuntimeRow, apps_domain: &str) -> String {
-        match self.primary.iter().find(|(id, _)| *id == rt.service_id) {
-            Some((_, hostname)) => crate::config::edge_url(self.edge_port, hostname),
-            None => crate::config::edge_url(self.edge_port, &hostnames::hostname(&rt.label, apps_domain)),
-        }
+        address(&self.primary, self.edge_port, rt, apps_domain)
     }
 
     /// `OXARIUM_URL`: the `web` service's URL, else the first public
