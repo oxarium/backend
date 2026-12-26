@@ -18,6 +18,8 @@ use crate::repo;
 use crate::repo::app_backups::Ended;
 use crate::repo::app_restores::RestoreRow;
 use crate::repo::apps::VolumeRow;
+use crate::repo::audit::Resource;
+use crate::service::AuditCtx;
 
 pub const RESTORE: &str = "disks.restore";
 
@@ -129,9 +131,22 @@ pub async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<Option<
         let came = ended.result.as_ref().and_then(|result| Came::deserialize(result).ok()).unwrap_or_default();
         repo::app_restores::filled(&mut *conn, of.id, came.backup_id).await?;
     } else {
-        repo::app_restores::failed(&mut *conn, &of, ended.why()).await?;
+        fail(conn, &of, ended.why()).await?;
     }
     Ok(Some(of.environment_id))
+}
+
+/// Nothing comes of it, and nobody has wanted that.
+async fn fail(conn: &mut PgConnection, of: &RestoreRow, error: &str) -> AppResult<()> {
+    repo::app_restores::failed(&mut *conn, of, error).await?;
+    let Some(app) = repo::app_backups::app(&mut *conn, of.environment_id).await? else { return Ok(()) };
+    let audit = AuditCtx::system();
+    let event = audit
+        .event(Some(app.workspace_id), "app.restore_failed")
+        .resource(Resource::new("app", app.project_id, &app.project_name))
+        .project(app.project_id)
+        .meta(json!({ "environment_id": of.environment_id, "deployment_id": of.deployment_id, "error": error }));
+    Ok(repo::audit::insert(&mut *conn, &event).await?)
 }
 
 /// Ends what waits for a server in vain. The caller holds it. Answers with the environments whose deployments
@@ -140,8 +155,7 @@ pub async fn give_up_waiting(conn: &mut PgConnection, node: Uuid) -> AppResult<V
     end_over(conn, node).await?;
     let stranded = repo::app_restores::stranded(&mut *conn, node).await?;
     for of in &stranded {
-        let error = "server_away: the server has not come to it within a day";
-        repo::app_restores::failed(&mut *conn, of, error).await?;
+        fail(conn, of, "server_away: the server has not come to it within a day").await?;
     }
     Ok(stranded.iter().map(|of| of.environment_id).collect())
 }
@@ -152,7 +166,10 @@ pub async fn end_over(conn: &mut PgConnection, node: Uuid) -> AppResult<()> {
         let error = match over.became.as_deref() {
             Some("canceled") => "canceled: somebody canceled its deployment",
             Some("superseded") => "superseded: another deployment has begun meanwhile",
-            Some(_) => "not_started: the app did not start with these disks",
+            Some(_) => {
+                fail(conn, &over.restore, "not_started: the app did not start with these disks").await?;
+                continue;
+            }
             None => "gone: the app is not there any more",
         };
         repo::app_restores::failed(&mut *conn, &over.restore, error).await?;

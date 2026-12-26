@@ -1482,6 +1482,10 @@ async fn a_restore_that_goes_wrong_changes_nothing() {
     let why = "server_away: the server has not come to it within a day";
     assert_eq!(failed(deployment, "restore_failed", why).await, why);
 
+    let failed = "SELECT split_part(metadata->>'error', ':', 1) FROM audit_events \
+                  WHERE action = 'app.restore_failed' ORDER BY id";
+    let failed: Vec<String> = sqlx::query_scalar(failed).fetch_all(&server.app.owner_db).await.unwrap();
+    assert_eq!(failed, ["no_room", "not_started", "server_away"], "what a person ends has not failed");
     server.settle().await;
     let deleted = disks_in(&notes.orders("volume.delete").await);
     assert_eq!(deleted.len(), 8);
