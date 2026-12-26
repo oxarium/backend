@@ -111,12 +111,19 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
     let runtimes = repo::compute::runtimes_of_environment(&mut *conn, environment_id).await?;
     let primary = repo::domains::primary_domains(&mut *conn, environment_id).await?;
     let disks = repo::apps::volumes(&mut *conn, environment_id).await?;
-    conn.done();
 
     // Shown is what serves; an app that never has is shown as it will be.
     let serving = versions.iter().find(|version| version.row.serves);
     let shown = serving.or(versions.first());
     let plan = shown.and_then(|version| version.plan.as_ref());
+    let mut databases = plan.map(views::databases).unwrap_or_default();
+    if databases.iter().any(|database| database.shared) {
+        let sizes = repo::app_databases::sizes(&mut *conn, environment_id).await?;
+        for database in databases.iter_mut().filter(|database| database.shared) {
+            database.bytes_used = sizes.iter().find(|(of, _)| *of == database.service).map(|(_, bytes)| *bytes);
+        }
+    }
+    conn.done();
     let reads_file = access.allows_in_project(Action::AppSourceRead, project.id);
 
     let web = plan.into_iter().flat_map(|plan| &plan.web).filter_map(|web| {
@@ -157,7 +164,7 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
         installed_at: app.installed_at,
         web: web.collect(),
         volumes: volumes.collect(),
-        databases: plan.map(views::databases).unwrap_or_default(),
+        databases,
         variables: plan.map(|plan| views::variables(plan, reads_file || app.slug.is_some())).unwrap_or_default(),
         notes: shown.into_iter().flat_map(|version| version.wrong.iter().cloned()).chain(notes).collect(),
         // As long as its passwords are not made there are only stand-ins for them.

@@ -1195,8 +1195,12 @@ async fn two_apps_have_one_postgres() {
     let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
     let check = app.post(&format!("{path}/check"), &owner.auth, json!({ "compose": file })).await;
     check.assert(StatusCode::OK, "");
-    let shared = json!([{ "service": "db", "type": "postgres", "shared": true, "reason": null }]);
-    assert_eq!((&check.body["databases"], &check.body["errors"]), (&shared, &json!([])), "{}", check.text);
+    let shared = |bytes: Option<i64>| {
+        let mut db = json!({ "service": "db", "type": "postgres", "shared": true, "reason": null });
+        db["bytes_used"] = json!(bytes);
+        json!([db])
+    };
+    assert_eq!((&check.body["databases"], &check.body["errors"]), (&shared(None), &json!([])), "{}", check.text);
 
     let (one, _, deployment) = server.install(json!({ "compose": file, "name": "One" })).await;
     let d = server.finish(deployment).await;
@@ -1214,7 +1218,8 @@ async fn two_apps_have_one_postgres() {
         assert_eq!(disks_of(&web["spec"]).len(), 1);
     }
     let seen = server.seen_by(&owner.auth, one).await;
-    assert_eq!((&seen["databases"], disks_seen(&seen)), (&shared, vec![("files", json!(["web"]), true)]));
+    let disks = vec![("files", json!(["web"]), true)];
+    assert_eq!((&seen["databases"], disks_seen(&seen)), (&shared(Some(8_000_000)), disks));
     let in_it = async || {
         let r = app.get(&format!("{path}/database"), &owner.auth).await;
         r.assert(StatusCode::OK, "");
