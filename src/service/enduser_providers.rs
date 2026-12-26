@@ -6,18 +6,24 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::crypto::Aad;
 use crate::enduser::providers::{self, Custom, PRESETS};
 use crate::error::{AppResult, FieldError};
+use crate::http::first;
 use crate::repo::enduser::{ProviderAppRow, ProviderRow, WorkspaceAuthRow};
 use crate::state::AppState;
 
 /// The most entries `providers` may have.
 pub const MAX_PROVIDERS: usize = 20;
+
+/// Of `providers`, no more than show that there are too many: an entry takes a hundred times what it is long.
+pub fn updates<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<ProviderUpdate>>, D::Error> {
+    first::list(from, MAX_PROVIDERS)
+}
 
 /// Apple's signing key, as the settings send it.
 #[derive(Debug, Default, Deserialize)]

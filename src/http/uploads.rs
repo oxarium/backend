@@ -7,6 +7,10 @@
 //! every [`QUIET`]: its request has no slot then, there can be only as many of them as there is room for, and its
 //! time runs again once the body is whole ([`Clock`]).
 //!
+//! What a short body is parsed into takes of that room as well where it is much ([`Upload::of_values`]): few bytes can
+//! make many values ([`crate::http::weight`]). The routes that take long ones make of them no more than they are long
+//! (`tests/body_memory.rs`).
+//!
 //! Not here: what somebody sends who is not signed in ([`crate::http::bodies`]). Strangers must not be able to take the
 //! room that a deployment needs.
 
@@ -14,6 +18,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
+use http::Extensions;
 use http_body_util::BodyExt;
 use uuid::Uuid;
 
@@ -22,6 +27,7 @@ use crate::http::answers::{Answers, Place};
 use crate::http::extract::data;
 use crate::http::inflight::{Slot, note_shed};
 use crate::http::to_end::Clock;
+use crate::http::{bodies, weight};
 
 /// A body is not counted up to this, what every route takes.
 pub const UNCOUNTED_MAX: usize = crate::http::BODY_LIMIT;
@@ -65,6 +71,24 @@ impl Upload {
             slot: slot.clone(),
             clock: req.extensions().get::<Clock>().cloned(),
         })
+    }
+
+    /// What `json`, a short body that is there, and its values will take once they are parsed; `None` when that is
+    /// little, or nobody is signed in: what such a request is parsed into has only texts.
+    pub fn of_values(head: &Extensions, json: &[u8]) -> Option<Self> {
+        let slot = head.get::<Slot>()?;
+        let (answers, person) = (slot.answers()?, slot.person()?);
+        let bytes = weight::parsed(json);
+        if bytes <= bodies::UNCOUNTED_MAX {
+            return None;
+        }
+        Some(Self { answers: answers.clone(), person, bytes, slot: slot.clone(), clock: None })
+    }
+
+    /// Keeps room for them until the answer is made, once there is some.
+    pub async fn kept(self) -> AppResult<()> {
+        self.slot.keep(room(&self.answers, self.person, self.bytes).await?);
+        Ok(())
     }
 
     /// The whole body, once there is room for it.
@@ -290,6 +314,34 @@ mod tests {
         assert_eq!((slow.status, slow.text.as_str()), (200, "6291456"));
         assert!(began.elapsed() > 2 * LIMIT - Duration::from_millis(1), "{:?}", began.elapsed());
         assert_eq!(to.answers.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn what_a_short_one_is_parsed_into_needs_room_too() {
+        let to = listening(1_024).await;
+        let many = format!("[{}0]", "{\"\":0},".repeat(2_000));
+        let bytes = weight::parsed(many.as_bytes());
+        assert!(many.len() < UNCOUNTED_MAX && bytes > MIB, "{bytes}");
+        let send = async |path: &str, json: &str| {
+            let mut client = to.ask(path, 'a', Some(json.len())).await;
+            client.write_all(json.as_bytes()).await.unwrap();
+            client
+        };
+        // Somebody else has all that bodies may have: it waits, and little ones do not.
+        let all = to.answers.take_body(person('b'), BYTES_MAX - 4 * MIB).unwrap();
+        let mut waits = send("/", &many).await;
+        let waits = tokio::spawn(async move { answer(&mut waits).await });
+        assert_eq!(answer(&mut send("/", r#"{"name":"shop","config":{"port":3000}}"#).await).await.status, 200);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waits.is_finished());
+        drop(all);
+        let waited = waits.await.unwrap();
+        assert_eq!((waited.status, waited.text), (200, many.len().to_string()));
+        to.until("over", |to| to.answers.held() == 0).await;
+        // As long as its request works with them.
+        let _late = send("/late", &many).await;
+        to.until("there", |to| to.answers.held() == bytes).await;
+        to.until("over", |to| to.answers.held() == 0 && to.in_flight.in_flight() == 0).await;
     }
 
     #[tokio::test]

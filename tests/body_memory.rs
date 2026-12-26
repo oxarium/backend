@@ -1,8 +1,11 @@
-//! What long bodies of people who are signed in take of memory (`http/uploads.rs`).
+//! What bodies take of memory (`http/uploads.rs`, `http/weight.rs`).
 //!
-//! Once it is parsed: a body counts by its length, so its values must not take many times that. Each route that takes
-//! long ones, at the worst that fits into its limit, in a process of its own (this binary again), whose memory is the
-//! measure, so that nothing freed earlier is used again uncounted.
+//! A long one once it is parsed: it counts by its length, so its values must not take many times that. Each route that
+//! takes long ones, at the worst that fits into its limit, in a process of its own (this binary again), whose memory is
+//! the measure, so that nothing freed earlier is used again uncounted.
+//!
+//! A short one once it is parsed: its values may take a hundred times its length, and never more than is counted for
+//! them.
 //!
 //! While it waits for room: nobody reads it, so the kernel holds what has come of it, and counts that to the server.
 //!
@@ -21,13 +24,17 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::middleware::from_fn_with_state;
 use axum::routing::post;
 use oxarium_backend::compute::model::{CreateDeploymentRequest, MigrationFileInput};
-use oxarium_backend::db::model::{MigrationFilesRequest, QueryRequest};
+use oxarium_backend::db::model::{MigrationFilesRequest, PutAccessRequest, QueryRequest};
 use oxarium_backend::error::AppResult;
 use oxarium_backend::http::answers::{Answers, BYTES_MAX};
 use oxarium_backend::http::extract::{parse_json, read_body};
 use oxarium_backend::http::inflight::{InFlight, Slot, limit};
 use oxarium_backend::http::uploads::WAITING_MAX;
+use oxarium_backend::http::weight;
 use oxarium_backend::http::{DEPLOYMENT_BODY_LIMIT, QUERY_BODY_LIMIT, VARIABLE_BODY_LIMIT};
+use oxarium_backend::service::alerts::RulesUpdate;
+use oxarium_backend::service::enduser_auth::WorkspaceAuthUpdate;
+use oxarium_backend::service::tokens::CreateTokenRequest;
 use oxarium_backend::service::variables::SetVariableRequest;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -140,36 +147,65 @@ static CASES: [Case; 11] = [
     },
 ];
 
-impl Case {
-    fn body(&self, longest: usize) -> Vec<u8> {
-        let [start, piece, end] = self.parts;
-        let mut body = Vec::with_capacity(longest);
-        body.extend_from_slice(start.as_bytes());
-        for n in 0.. {
-            let numbered = piece.contains('#').then(|| piece.replace('#', &n.to_string()));
-            let piece = numbered.as_deref().unwrap_or(piece);
-            if body.len() + piece.len() + end.len() > longest {
-                break;
-            }
-            body.extend_from_slice(piece.as_bytes());
+/// A body of `longest` bytes at the most: a start, a piece as often as there is room for it, and an end.
+fn filled([start, piece, end]: [&str; 3], longest: usize) -> Vec<u8> {
+    let mut body = Vec::with_capacity(longest);
+    body.extend_from_slice(start.as_bytes());
+    for n in 0.. {
+        let numbered = piece.contains('#').then(|| piece.replace('#', &n.to_string()));
+        let piece = numbered.as_deref().unwrap_or(piece);
+        if body.len() + piece.len() + end.len() > longest {
+            break;
         }
-        body.extend_from_slice(end.as_bytes());
-        body
+        body.extend_from_slice(piece.as_bytes());
     }
+    body.extend_from_slice(end.as_bytes());
+    body
+}
 
-    /// Parses the longest body: KiB beside the body at the most, and once it is parsed.
-    fn measure(&self) {
-        // What the first one of a process makes stays.
-        drop((self.parse)(&self.body(1_000)));
-        let body = self.body(self.longest);
-        // The peak counts from here; where that is not allowed, from the start: there was no higher one.
-        let _ = std::fs::write("/proc/self/clear_refs", "5");
-        let before = kib("VmRSS:");
-        let value = (self.parse)(&body);
-        let (most, then) = (kib("VmHWM:"), kib("VmRSS:"));
-        println!("{SAYS}{} {}", most.saturating_sub(before), then.saturating_sub(before));
-        drop((value, body));
-    }
+/// Parses the longest body `copies` times and keeps all of them: KiB beside the body at the most, and once they are
+/// parsed.
+fn measure(parts: [&str; 3], longest: usize, copies: usize, parse: fn(&[u8]) -> Box<dyn Any>) {
+    // What the first one of a process makes stays.
+    drop(parse(&filled(parts, 1_000)));
+    let body = filled(parts, longest);
+    let mut values = Vec::with_capacity(copies);
+    // The peak counts from here; where that is not allowed, from the start: there was no higher one.
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    let before = kib("VmRSS:");
+    values.extend((0..copies).map(|_| parse(&body)));
+    let (most, then) = (kib("VmHWM:"), kib("VmRSS:"));
+    println!("{SAYS}{} {}", most.saturating_sub(before), then.saturating_sub(before));
+    drop((values, body));
+}
+
+/// What `cases` processes say, each of which runs the test `name` for one of them ([`measure`]).
+fn processes(name: &str, cases: usize) -> Vec<[usize; 2]> {
+    std::thread::scope(|threads| {
+        let processes: Vec<_> = (0..cases)
+            .map(|case| {
+                threads.spawn(move || {
+                    let said = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", name, "--nocapture"])
+                        .env(CASE, case.to_string())
+                        // As the server's unit and its image have it.
+                        .env("MIMALLOC_PURGE_DELAY", "0")
+                        .output()
+                        .unwrap();
+                    let said = String::from_utf8(said.stdout).unwrap();
+                    let (_, took) = said.split_once(SAYS).unwrap_or_else(|| panic!("case {case}: {said}"));
+                    let mut took = took.split_whitespace().map(|kib| kib.parse::<usize>().unwrap());
+                    [took.next().unwrap(), took.next().unwrap()]
+                })
+            })
+            .collect();
+        processes.into_iter().map(|process| process.join().unwrap()).collect()
+    })
+}
+
+/// The case that this process is started for, if it is.
+fn case() -> Option<usize> {
+    std::env::var(CASE).ok().map(|case| case.parse().unwrap())
 }
 
 fn kib(what: &str) -> usize {
@@ -185,29 +221,11 @@ fn say(line: &str) {
 
 #[test]
 fn a_parsed_body_is_about_as_long_as_it_was() {
-    if let Ok(case) = std::env::var(CASE) {
-        return CASES[case.parse::<usize>().unwrap()].measure();
+    if let Some(case) = case() {
+        let Case { longest, parts, parse, .. } = &CASES[case];
+        return measure(*parts, *longest, 1, *parse);
     }
-    let took = std::thread::scope(|threads| {
-        let processes: Vec<_> = (0..CASES.len())
-            .map(|case| {
-                threads.spawn(move || {
-                    let said = Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", "a_parsed_body_is_about_as_long_as_it_was", "--nocapture"])
-                        .env(CASE, case.to_string())
-                        // As the server's unit and its image have it.
-                        .env("MIMALLOC_PURGE_DELAY", "0")
-                        .output()
-                        .unwrap();
-                    let said = String::from_utf8(said.stdout).unwrap();
-                    let (_, took) = said.split_once(SAYS).unwrap_or_else(|| panic!("{}: {said}", CASES[case].name));
-                    let mut took = took.split_whitespace().map(|kib| kib.parse::<usize>().unwrap());
-                    [took.next().unwrap(), took.next().unwrap()]
-                })
-            })
-            .collect();
-        processes.into_iter().map(|process| process.join().unwrap()).collect::<Vec<_>>()
-    });
+    let took = processes("a_parsed_body_is_about_as_long_as_it_was", CASES.len());
     let mut wrong = Vec::new();
     for (case, [most, then]) in CASES.iter().zip(took) {
         let body = case.longest >> 10;
@@ -227,6 +245,66 @@ fn a_parsed_body_is_about_as_long_as_it_was() {
         }
     }
     assert!(wrong.is_empty(), "too much memory: {wrong:#?}");
+}
+
+/// What a request's JSON may look like at its worst: a name, its parts, and what it is parsed into.
+type Shape = (&'static str, [String; 3], fn(&[u8]) -> Box<dyn Any>);
+
+/// Our own types stand here where one has a list of them: such an entry is as large as the type.
+fn shapes() -> [Shape; 15] {
+    let any = parsed::<Value>;
+    let list = |piece: &str| ["[".to_owned(), piece.to_owned(), "0]".to_owned()];
+    let within = |open: &str, close: &str| list(&format!("{}0{},", open.repeat(100), close.repeat(100)));
+    let of = |field: &str, piece: &str, end: &str| [format!("{{\"{field}\":["), piece.to_owned(), format!("{end}]}}")];
+    [
+        ("objects of one name", list("{\"\":0},"), any),
+        ("objects in objects", within("{\"\":", "}"), any),
+        ("lists of one entry", list("[0],"), any),
+        ("lists in lists", within("[", "]"), any),
+        ("lists of five", list("[0,0,0,0,0],"), any),
+        ("numbers", list("0,"), any),
+        ("texts of one letter", list("\"a\","), any),
+        ("texts", list(&format!("\"{}\",", "a".repeat(65))), any),
+        ("empty objects", list("{},"), any),
+        ("names in one object", ["{".into(), "\"#\":0,".into(), "\"last\":0}".into()], any),
+        ("names with texts", ["{".into(), "\"#\":\"a\",".into(), "\"last\":0}".into()], any),
+        ("rules of alerts", of("data", "{},", "{}"), parsed::<RulesUpdate>),
+        ("grants", of("grants", "{},", "{}"), parsed::<PutAccessRequest>),
+        ("scopes", of("scopes", "\"\",", "\"\""), parsed::<CreateTokenRequest>),
+        ("providers", of("providers", "{\"key\":\"\"},", "{\"key\":\"\"}"), parsed::<WorkspaceAuthUpdate>),
+    ]
+}
+
+/// The longest that a stranger may send to a project's sign-in, and the longest short one anywhere.
+const SHORT: [usize; 2] = [24 << 10, 64 << 10];
+/// So many at once: more than what the allocator takes for its own.
+const COPIES: usize = 8;
+
+#[test]
+fn no_values_take_more_than_is_counted_for_them() {
+    let shapes = shapes();
+    if let Some(case) = case() {
+        let (_, [start, piece, end], parse) = &shapes[case / SHORT.len()];
+        return measure([start, piece, end], SHORT[case % SHORT.len()], COPIES, *parse);
+    }
+    let took = processes("no_values_take_more_than_is_counted_for_them", shapes.len() * SHORT.len());
+    let mut wrong = Vec::new();
+    for (case, [most, then]) in took.into_iter().enumerate() {
+        let (name, [start, piece, end], _) = &shapes[case / SHORT.len()];
+        let body = filled([start, piece, end], SHORT[case % SHORT.len()]);
+        // The body itself is counted with them, and is not in the measure.
+        let counted = (weight::parsed(&body) - body.len()) >> 10;
+        let (most, then) = (most / COPIES, then / COPIES);
+        let line = format!(
+            "{name}, {} KiB: {counted} KiB counted, {most} beside it while it is parsed, {then} then\n",
+            body.len() >> 10
+        );
+        say(&line);
+        if most > counted {
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "more than is counted: {wrong:#?}");
 }
 
 /// Answers how long the body was.
