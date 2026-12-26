@@ -96,6 +96,20 @@ pub(crate) struct Variable {
     pub uses: Vec<Use>,
 }
 
+impl Variable {
+    /// The names in it that have no value and no default.
+    pub fn open(&self) -> impl Iterator<Item = &str> {
+        let open = |one: &&Use| matches!(one.how, How::Missing | How::Required(_) | How::Handed);
+        self.uses.iter().filter(open).map(|one| one.name.as_str())
+    }
+
+    /// The same, when that one name is all of the text.
+    pub fn whole(&self) -> Option<&str> {
+        let empty = self.value.as_deref().unwrap_or_default().is_empty();
+        self.open().next().filter(|_| empty && self.uses.len() == 1)
+    }
+}
+
 pub(crate) struct ServiceMount {
     /// The key of the volume, or a folder beside the file (`./data`). None: an anonymous one.
     pub volume: Option<String>,

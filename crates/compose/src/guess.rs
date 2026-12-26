@@ -31,6 +31,16 @@ const URLS: &str = "APP_BASE_URL APP_ORIGIN APP_URL BASE_URL BETTER_AUTH_URL EXT
 const HOSTS: &str = "APP_DOMAIN APP_HOSTNAME BASE_DOMAIN DOMAIN DOMAIN_NAME FQDN MAIN_DOMAIN PUBLIC_DOMAIN \
     PUBLIC_HOST SERVER_DOMAIN SITE_DOMAIN VIRTUAL_HOST";
 
+/// Variables with which the image of a database gets the password of a user.
+const PASSWORDS: &str = "MARIADB_PASSWORD MARIADB_ROOT_PASSWORD MONGO_INITDB_ROOT_PASSWORD MYSQL_PASSWORD \
+    MYSQL_ROOT_PASSWORD POSTGRES_PASSWORD REDIS_PASSWORD";
+
+/// Whether this variable sets the password of a database that begins empty: whatever stands in it,
+/// nobody has to know it.
+pub(crate) fn sets_a_password(variable: &str) -> bool {
+    among(variable, PASSWORDS)
+}
+
 fn among(word: &str, words: &str) -> bool {
     words.split(' ').any(|w| w == word)
 }

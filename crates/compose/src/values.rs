@@ -27,6 +27,10 @@ struct Seen {
     open: bool,
     /// The text of `${NAME:?text}`.
     required: Option<String>,
+    /// It is the password of a database that begins with the app.
+    password: bool,
+    /// And Oxarium provides that one: an empty password would let everybody in.
+    needed: bool,
 }
 
 /// The names of a file in the order in which they are met.
@@ -54,6 +58,14 @@ impl Names {
                 How::Missing | How::Handed => seen.open = true,
                 How::Set | How::Without => {}
             }
+        }
+    }
+
+    /// `name` is the password of a database, one that Oxarium provides or another one.
+    pub fn password(&mut self, name: &str, provided: bool) {
+        if let Some(seen) = self.seen.get_mut(name) {
+            seen.password = true;
+            seen.needed |= provided;
         }
     }
 
@@ -140,7 +152,7 @@ impl<'g> Values<'g> {
                     kind: ask.kind,
                     choices: ask.choices.clone(),
                     default: ask.default.clone().or_else(|| seen.default.clone()),
-                    optional: ask.optional,
+                    optional: ask.optional && !seen.needed,
                     generated: false,
                 };
                 return Fate::Asked(question, None);
@@ -161,12 +173,13 @@ impl<'g> Values<'g> {
             kind: guess::kind(name),
             choices: Vec::new(),
             default: seen.default.clone(),
-            optional: seen.required.is_none() || seen.default.is_some(),
+            optional: seen.default.is_some() || !(seen.required.is_some() || seen.needed),
             generated: false,
         };
         // An app of the catalogue says all of it itself.
         if question.default.is_none() && !self.given.catalogue {
-            match guess::guess(name) {
+            let password = seen.password.then_some(Guess::Secret(Secret::Password(32)));
+            match password.or_else(|| guess::guess(name)) {
                 Some(Guess::Secret(secret)) => {
                     (question.kind, question.optional, question.generated) = (Kind::Secret, true, true);
                     return Fate::Asked(question, Some(secret));

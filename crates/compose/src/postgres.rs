@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::interpolate::How;
-use crate::service::Service;
+use crate::service::{Service, Variable};
 
 /// The plain image, or the one with `vector` in it: the same Postgres, which takes its user, its
 /// password and its database from the environment.
@@ -42,6 +41,11 @@ pub(crate) struct Access {
 /// The variables that say it.
 pub(crate) const ACCESS: [&str; 3] = ["POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"];
 
+/// The variable with its password.
+pub(crate) fn password(service: &Service) -> Option<&Variable> {
+    service.environment.iter().find(|v| &*v.name == "POSTGRES_PASSWORD")
+}
+
 /// What a container of this service would be more than a database with a user and a password. `value`
 /// gives its variables, `alone` is false when another service has its disk as well.
 pub(crate) fn access<'v>(
@@ -67,12 +71,8 @@ pub(crate) fn access<'v>(
     if !alone {
         return Err("Another service has its disk as well");
     }
-    // One that somebody is still asked for is no missing one.
-    let asked = service
-        .environment
-        .iter()
-        .find(|v| &*v.name == "POSTGRES_PASSWORD")
-        .is_some_and(|v| v.uses.iter().any(|one| matches!(one.how, How::Missing | How::Required(_) | How::Handed)));
+    // One that somebody is still asked for is no missing one. While it is empty, the install waits.
+    let asked = password(service).is_some_and(|v| v.open().next().is_some());
     let Some(password) = given("POSTGRES_PASSWORD").or_else(|| asked.then(|| "".into())) else {
         return Err("It has no password");
     };

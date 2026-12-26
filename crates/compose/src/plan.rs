@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::built::{Built, SERVICES_MAX};
 use crate::file::File;
 use crate::finding::{Code, Finding, Place, shown};
+use crate::guess;
 use crate::postgres::{self, Access};
 use crate::secret::Secret;
 use crate::service::{self, Start};
@@ -552,6 +553,9 @@ impl<'f> Shape<'f> {
                 if !provided || postgres::ACCESS.contains(&&*variable.name) {
                     names.add(&variable.uses);
                 }
+                if let Some(name) = variable.whole().filter(|_| guess::sets_a_password(&variable.name)) {
+                    names.password(name, provided);
+                }
             }
         }
         names
@@ -581,6 +585,15 @@ impl<'f> Shape<'f> {
                 Wrong::Unknown => continue,
             };
             self.errors.push(open(format!("values.{name}"), message));
+        }
+        for (service, database) in self.services.iter().zip(&self.databases) {
+            // Its image would not start without one either.
+            let empty = matches!(database, Some(Postgres::Provided(access, _)) if access.password.is_empty());
+            let name = postgres::password(service).filter(|_| empty).and_then(|v| v.open().next());
+            if let Some(name) = name.filter(|name| !told.wrong.iter().any(|(known, _)| known == name)) {
+                let message = "This is the password of a database, and it cannot be empty";
+                self.errors.push(open(format!("values.{name}"), message));
+            }
         }
         let postgres = |name: &str| {
             let at = self.services.iter().position(|s| *s.name == *name);

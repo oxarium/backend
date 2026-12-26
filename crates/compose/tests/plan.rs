@@ -387,6 +387,44 @@ fn which_postgres_is_provided() {
     }
 }
 
+/// Whatever the name is: a database that begins with the app has a password.
+#[test]
+fn passwords_of_databases() {
+    let file = "
+services:
+  app: { image: x, ports: [80], environment: { URL: 'postgres://postgres:${MAILDB}@db/postgres' } }
+  db: { image: postgres, environment: { POSTGRES_PASSWORD: '${MAILDB}' } }
+  other: { image: mysql, environment: { MYSQL_ROOT_PASSWORD: '${ROOT:?}', MYSQL_PASSWORD: 'my-${USER}' } }
+";
+    let first = plan(file, &Given::default());
+    let made: Vec<_> = first.make.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!((made, said(&first.errors)), (vec!["MAILDB", "ROOT"], vec![]));
+    let asked =
+        |plan: &Plan| -> Vec<_> { plan.questions.iter().map(|q| (q.name.clone(), q.optional, q.generated)).collect() };
+    let is = |name: &str, optional, generated| (name.to_owned(), optional, generated);
+    assert_eq!(asked(&first), [is("MAILDB", true, true), is("ROOT", true, true), is("USER", true, false)]);
+
+    // Settings that let it be empty: not while Oxarium provides the database.
+    let settings = settings(r#"{"values": {"MAILDB": {"ask": "Password", "optional": true}}}"#);
+    let given = Given { settings: Some(&settings), ..Given::default() };
+    let open = plan(file, &given);
+    assert_eq!((said(&open.errors), asked(&open)[0].1), (vec!["- values.MAILDB needs_answer"], false));
+    let answers = values(&[("MAILDB", "x")]);
+    let answered = plan(file, &Given { answers: &answers, ..given });
+    assert_eq!((said(&answered.errors), asked(&answered)), (vec![], asked(&open)));
+    let own = BTreeMap::from([("db".to_owned(), false)]);
+    let container = plan(file, &Given { managed: &own, ..given });
+    assert_eq!((said(&container.errors), asked(&container)[0].1), (vec![], true));
+
+    // An app of the catalogue has to say it, and a password in two pieces is asked for as well.
+    let apart = file.replace("POSTGRES_PASSWORD: '${MAILDB}'", "POSTGRES_PASSWORD: '${A}${B}'");
+    for (file, catalogue, wanted) in [(file, true, "- values.MAILDB"), (&apart, false, "- values.A")] {
+        let managed = BTreeMap::from([("db".to_owned(), true)]);
+        let errors = plan(file, &Given { catalogue, managed: &managed, ..Given::default() }).errors;
+        assert!(said(&errors).contains(&format!("{wanted} needs_answer")), "{:?}", said(&errors));
+    }
+}
+
 #[test]
 fn two_of_the_same_postgres() {
     let file = |user: &str| {
