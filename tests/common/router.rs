@@ -119,6 +119,8 @@ impl FakeRouter {
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { continue };
+                // As the real one: what it says next does not wait until the last of it has arrived.
+                tcp.set_nodelay(true).ok();
                 let acceptor = acceptor.clone();
                 let (routes, seen, connections, pg) = (routes.clone(), seen.clone(), connections.clone(), pg.clone());
                 let ended = ended.clone();
@@ -303,6 +305,7 @@ async fn serve(
             seen.lock().unwrap().startup_users.push(user);
             let key = client_key(&routes.lock().unwrap(), &db_ref, &role)?;
             let tcp = TcpStream::connect(&pg.addr).await.ok()?;
+            tcp.set_nodelay(true).ok()?;
             let mut upstream = PgConn::new(tcp);
             let user = pg_role(&db_ref, &role);
             let database = pg_database(&db_ref);
