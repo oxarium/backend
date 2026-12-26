@@ -11,14 +11,19 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use common::agent::SimAgent;
+use common::catalogue::{archive, made};
 use common::http_router::{HttpRouterSim, Routes};
 use common::web::{Answer, FakeWeb, Seen};
-use common::{TestApp, User};
+use common::{Auth, TestApp, User};
 use http::StatusCode;
+use oxarium_backend::apps::catalogue;
 use oxarium_backend::compute::controller;
+use oxarium_backend::compute::spec::DB_HOST;
 use oxarium_backend::crypto::sha256;
+use oxarium_backend::db;
 use oxarium_backend::fleet::scheduler;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// A web page with a database of its own, which is set up before the page starts. `REGISTRY` is the test's.
@@ -57,21 +62,21 @@ fn digest(text: &str) -> String {
     format!("sha256:{}", data_encoding::HEXLOWER.encode(&sha256(text.as_bytes())))
 }
 
-/// A registry that has every image in one version, for this platform.
+/// The manifest and the configuration of an image, the same for all of its tags.
+fn image(repository: &str) -> (String, String) {
+    let config = json!({ "os": "linux", "architecture": "amd64", "config": { "Cmd": [repository] } }).to_string();
+    let layers = json!([{ "digest": digest("a layer"), "size": 32_000 }]);
+    let about = json!({ "digest": digest(&config), "size": 100 });
+    (json!({ "schemaVersion": 2, "config": about, "layers": layers }).to_string(), config)
+}
+
+/// A registry that has every image there can be, for this platform.
 fn registry(seen: &Seen) -> Answer {
     let Some(path) = seen.path.strip_prefix("/v2/") else { return Answer::empty(404) };
-    let (repository, manifest) = match (path.split_once("/manifests/"), path.split_once("/blobs/")) {
-        (Some((repository, _)), _) => (repository, true),
-        (_, Some((repository, _))) => (repository, false),
+    let body = match (path.split_once("/manifests/"), path.split_once("/blobs/")) {
+        (Some((repository, _)), _) => image(repository).0,
+        (_, Some((repository, _))) => image(repository).1,
         _ => return Answer::empty(404),
-    };
-    let config = json!({ "os": "linux", "architecture": "amd64", "config": { "Cmd": [repository] } }).to_string();
-    let body = if manifest {
-        let layers = json!([{ "digest": digest("a layer"), "size": 32_000 }]);
-        let config = json!({ "digest": digest(&config), "size": 100 });
-        json!({ "schemaVersion": 2, "config": config, "layers": layers }).to_string()
-    } else {
-        config
     };
     Answer { status: 200, headers: vec![("docker-content-digest", digest(&body))], body: body.into_bytes() }
 }
@@ -122,18 +127,31 @@ struct Server {
 }
 
 impl Server {
+    /// One that has no databases to give.
     async fn start() -> Self {
+        Self::with(&[]).await
+    }
+
+    async fn with_databases() -> Self {
+        let postgres = ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.7-2");
+        Self::with(&[postgres, ("ROUTER_IMAGE", "registry.example/oxarium-router:0.6.0")]).await
+    }
+
+    async fn with(more: &[(&str, &str)]) -> Self {
         let web = FakeWeb::start().await;
         web.on(registry);
-        let host = web.host.clone();
+        let (host, catalogue) = (web.host.clone(), web.url("/catalog.tar.gz"));
         let app = TestApp::spawn_with(|env| {
             env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
             env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/http-router:0.4.0".to_owned());
             env.insert("OUTBOUND_ALLOW_HOSTS".to_owned(), host);
+            env.insert("APPS_CATALOG_URL".to_owned(), catalogue);
+            env.extend(more.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
         })
         .await;
         let owner = app.setup_owner().await;
         let fleet = app.start_fleet().await;
+        db::ensure_router_workload(&app.state).await.unwrap();
         oxarium_backend::compute::startup(&app.state).await.unwrap();
 
         let token = app.join_token(&owner.auth, "system").await.body["token"].as_str().unwrap().to_owned();
@@ -163,9 +181,50 @@ impl Server {
         text.replace("REGISTRY", &self.registry.host)
     }
 
-    /// The controller goes on until nothing is due right now.
+    /// From now on this file is the newest revision of the app `notes` in the catalogue.
+    async fn offers(&self, revision: &str, file: &str) {
+        let mut images = Map::new();
+        for (name, version) in [("acme/web", "1"), ("acme/web", "2"), ("acme/database", "17")] {
+            let text = format!("{}/{name}:{version}", self.registry.host);
+            if file.contains(&text) {
+                images.insert(text, json!({ "digest": digest(&image(name).0), "bytes": 32_100 }));
+            }
+        }
+        let notes = json!({
+            "slug": "notes", "revision": revision, "updated_at": "2026-12-20T08:00:00Z", "compose": file,
+            "settings": {
+                "name": "Notes", "description": "Notes for everybody", "category": "documents", "tags": ["notes"],
+                "website": "https://notes.example.com", "source": "https://github.com/example/notes", "memory": 200,
+                "web": [{ "service": "web", "port": 3000, "path": "/start" }],
+                "values": {
+                    "DB_PASSWORD": { "generate": "password" },
+                    "PUBLIC_URL": { "value": "${url}" },
+                    "ADMIN_EMAIL": { "ask": "Your email address", "type": "email" },
+                },
+                "translations": { "id": { "ask": { "ADMIN_EMAIL": "Alamat email Anda" } } },
+            },
+            "logo": "logos/notes.svg", "images": images,
+        });
+        let packed = archive(&made(OffsetDateTime::now_utc(), &[notes]));
+        self.registry.on(move |seen| match seen.path.as_str() {
+            "/catalog.tar.gz" => Answer { body: packed.clone(), ..Answer::empty(200) },
+            _ => registry(seen),
+        });
+        sqlx::query("UPDATE app_catalogue SET ask_at = now()").execute(&self.app.owner_db).await.unwrap();
+        catalogue::ask(&self.app.state, &self.registry.url("/catalog.tar.gz")).await.unwrap();
+        self.app.state.apps.catalogue.forget_unused(Duration::ZERO);
+        assert!(catalogue::get(&self.app.state, "notes").await.unwrap().is_some(), "the catalogue has no such app");
+    }
+
+    /// The controllers go on until nothing is due right now.
     async fn settle(&self) {
         for _ in 0..20 {
+            if self.app.state.config.databases.enabled() {
+                db::controller::run_pass(&self.app.state).await.unwrap();
+                // What looks again in some seconds does it now.
+                let due = "UPDATE compute_attention SET due_at = now()";
+                sqlx::query(due).execute(&self.app.owner_db).await.unwrap();
+            }
             if !controller::run_pass(&self.app.state).await.unwrap().more {
                 return;
             }
@@ -199,6 +258,15 @@ impl Server {
             if job {
                 said["app"] = json!({ "exit_code": 0 });
             }
+            if i["kind"] == "postgres" {
+                let apps = i["spec"]["apps"].as_array().into_iter().flatten().map(|app| {
+                    let state = if app["locked"] == true { "locked" } else { "ready" };
+                    json!({ "name": app["name"], "state": state, "bytes_used": 8_000_000 })
+                });
+                let (apps, most) = (apps.collect::<Vec<_>>(), &i["spec"]["settings"]["max_connections"]);
+                said["postgres"] =
+                    json!({ "size_bytes": 20_000_000, "connections": 1, "apps": apps, "max_connections": most });
+            }
             if let Some(other) = goes.get(name_of(i).as_str()).and_then(Value::as_object) {
                 other.iter().for_each(|(key, value)| said[key] = value.clone());
             }
@@ -206,8 +274,15 @@ impl Server {
         };
         let reports: Vec<Value> = r.body["instances"].as_array().unwrap().iter().map(report).collect();
         let generation = r.body["generation"].as_i64().unwrap();
-        self.node.report(generation, Value::Array(reports), json!([])).await.assert(200, "");
-        Containers::of(&r.body)
+        // A real one reports every ten seconds. More than two in one second are too many.
+        loop {
+            let answer = self.node.report(generation, json!(reports), json!([])).await;
+            if answer.status != 429 {
+                answer.assert(200, "");
+                return Containers::of(&r.body);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     async fn deployment(&self, id: Uuid) -> Value {
@@ -221,12 +296,53 @@ impl Server {
         for _ in 0..12 {
             self.settle().await;
             let d = self.deployment(id).await;
-            if matches!(d["status"].as_str().unwrap(), "ready" | "failed" | "canceled" | "superseded") {
+            if matches!(d["status"].as_str().unwrap(), "ready" | "failed" | "awaiting_approval") {
                 return d;
             }
             self.run().await;
         }
         panic!("deployment {id} never finished: {}", self.deployment(id).await);
+    }
+
+    /// Goes on until nothing changes any more: what has done its work is gone then.
+    async fn rest(&self) -> Containers {
+        for _ in 0..4 {
+            self.run().await;
+            self.settle().await;
+        }
+        self.asked().await
+    }
+
+    /// Changes the app of a project and answers with the deployment.
+    async fn update(&self, project: Uuid, body: Value) -> Uuid {
+        let r = self.app.post(&format!("/v1/projects/{project}/app/update"), &self.owner.auth, body).await;
+        r.assert(StatusCode::CREATED, "");
+        r.id_at("/deployment_id")
+    }
+
+    /// Sets a variable of an environment, or deletes it.
+    async fn sets(&self, environment: Uuid, name: &str, value: Option<&str>) {
+        let (path, auth) = (format!("/v1/environments/{environment}/variables/{name}"), &self.owner.auth);
+        let r = match value {
+            Some(value) => self.app.put(&path, auth, json!({ "value": value })).await,
+            None => self.app.delete(&path, auth).await,
+        };
+        assert!(r.status.is_success(), "{}", r.text);
+    }
+
+    /// Starts containers of an environment again and answers with the deployment that does it.
+    async fn restart(&self, environment: Uuid, body: Value) -> Uuid {
+        let r = self.app.post(&format!("/v1/environments/{environment}/restart"), &self.owner.auth, body).await;
+        assert!(r.status.is_success(), "{}", r.text);
+        let r = self.app.get(&format!("/v1/environments/{environment}/deployments"), &self.owner.auth).await;
+        r.id_at("/data/0/id")
+    }
+
+    /// The app of a project, as somebody sees it.
+    async fn seen_by(&self, auth: &Auth, project: Uuid) -> Value {
+        let r = self.app.get(&format!("/v1/projects/{project}/app"), auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
     }
 
     /// Installs an app and answers with its project, its production environment, and its deployment.
@@ -253,6 +369,18 @@ fn password_in(spec: &Value) -> String {
     rest.split_once('@').unwrap().0.to_owned()
 }
 
+/// The disks of a container: `(id, path)`.
+fn disks_of(spec: &Value) -> Vec<(&str, &str)> {
+    let volumes = spec["volumes"].as_array().into_iter().flatten();
+    volumes.map(|v| (v["id"].as_str().unwrap(), v["path"].as_str().unwrap())).collect()
+}
+
+/// The disks of a project's app, by their names: the services that use each, and whether any does.
+fn disks_seen(seen: &Value) -> Vec<(&str, Value, bool)> {
+    let volumes = seen["volumes"].as_array().unwrap().iter();
+    volumes.map(|v| (v["name"].as_str().unwrap(), v["service_names"].clone(), v["in_use"] == true)).collect()
+}
+
 /// Whether a text has 16 equal letters in a row, as what stands in a plan for a password that is not made yet.
 fn has_a_stand_in(text: &str) -> bool {
     text.as_bytes().windows(16).any(|letters| letters.iter().all(|letter| *letter == letters[0]))
@@ -275,9 +403,13 @@ async fn a_pasted_file_becomes_a_running_app() {
     assert_eq!(volumes, ["files", "data"], "{}", check.text);
 
     let (_, environment, deployment) = server.install(json!({ "compose": file, "name": "Notes" })).await;
-    // The database first, then the job that sets it up, then the page.
+    // The database first, then the job that sets it up, then the page. Its image comes meanwhile.
+    let page = format!("{}/acme/web:1@{}", server.registry.host, digest(&image("acme/web").0));
     for expected in [vec!["db"], vec!["db", "setup"], vec!["db", "setup", "web"]] {
         server.settle().await;
+        let ahead = server.node.desired(0, 0).await.body["prefetch"].clone();
+        let all_started = expected.contains(&"web");
+        assert_eq!(ahead, if all_started { Value::Null } else { json!([{ "image": page, "kind": "app" }]) });
         let asked = server.run().await;
         assert_eq!(asked.names(), expected, "{}", server.deployment(deployment).await);
     }
@@ -328,4 +460,431 @@ async fn a_pasted_file_becomes_a_running_app() {
         let environment = instance["spec"]["secret_env"].as_object().unwrap();
         assert!(environment.values().all(|value| !has_a_stand_in(value.as_str().unwrap())), "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_project_shows_its_app() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let settings = json!({
+        "name": "My notes",
+        "web": [{ "service": "web", "port": 3000, "path": "/start" }],
+        "login": { "user": "admin", "password": "${DB_PASSWORD}", "note": "Change it" },
+    });
+    let file = server.file(NOTES);
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": file, "settings": settings, "name": "Notes" })).await;
+
+    // While it is on its way: how to sign in, and no address yet.
+    let seen = server.seen_by(&owner.auth, project).await;
+    assert_eq!((&seen["name"], &seen["slug"], &seen["revision"]), (&json!("My notes"), &Value::Null, &Value::Null));
+    assert_eq!((&seen["web"][0]["service_name"], &seen["web"][0]["url"]), (&json!("web"), &Value::Null), "{seen}");
+    assert_eq!((&seen["login"]["user"], &seen["login"]["note"]), (&json!("admin"), &json!("Change it")));
+    server.finish(deployment).await;
+    let asked = server.rest().await;
+
+    // Afterwards it has the address with the path that opens it, and its disks.
+    let seen = server.seen_by(&owner.auth, project).await;
+    let services = server.services(environment).await;
+    let web = services.iter().find(|s| s["service_name"] == "web").unwrap();
+    assert_eq!(seen["web"][0]["url"], format!("{}/start", web["url"].as_str().unwrap()), "{seen}");
+    assert_eq!(seen["web"][0]["service_id"], web["service_id"]);
+    assert_eq!(disks_seen(&seen), [("data", json!(["db"]), true), ("files", json!(["web"]), true)]);
+    assert_eq!(seen["login"]["password"], password_in(asked.spec("web")));
+    assert_eq!(seen["variables"], json!([{ "name": "PUBLIC_URL", "default": "http://localhost" }]));
+    assert_eq!((&seen["update"], &seen["databases"], &seen["translations"]), (&Value::Null, &json!([]), &json!({})));
+
+    // Its file can be read by whoever may change it, and by nobody's token.
+    let source = format!("/v1/projects/{project}/app/source");
+    let r = app.get(&source, &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["compose"], &r.body["settings"]), (&json!(file), &settings));
+    let viewer = app.add_member(&owner.auth, owner.workspace_id, "viewer@example.com", "viewer").await;
+    let (_, token) =
+        app.create_token(&owner.auth, owner.workspace_id, &["projects:read", "deployments:write"], None).await;
+    for other in [&viewer.auth, &token] {
+        app.get(&source, other).await.assert(StatusCode::FORBIDDEN, "forbidden");
+        // They see what it is and where, without a password: a default of somebody's own file can be one.
+        let seen = server.seen_by(other, project).await;
+        assert_eq!((&seen["web"][0]["service_name"], &seen["login"]), (&json!("web"), &Value::Null));
+        assert_eq!(seen["variables"], json!([{ "name": "PUBLIC_URL", "default": null }]));
+    }
+
+    // Every list of projects says which one is an app.
+    let (other, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let r = app.get(&format!("/v1/workspaces/{}/projects", owner.workspace_id), &owner.auth).await;
+    let named = |name: &str| r.body["data"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap();
+    assert_eq!(named("Notes")["app"], json!({ "slug": null, "name": "My notes", "logo_url": null }), "{}", r.text);
+    assert_eq!(named("Shop").get("app"), Some(&Value::Null));
+    app.get(&format!("/v1/projects/{other}/app"), &owner.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // What its services are and have stands in the file.
+    let id = web["service_id"].as_str().unwrap();
+    let (runtime, definition) = (format!("/v1/environments/{environment}/services/{id}"), format!("/v1/services/{id}"));
+    let refused = [
+        (&runtime, json!({ "replicas": 2 }), "replicas", "out_of_range"),
+        (&runtime, json!({ "resources": { "memory_bytes": 1 << 30 } }), "resources", "not_supported"),
+        (&definition, json!({ "config": { "port": 80 } }), "config.port", "set_by_file"),
+    ];
+    for (path, change, field, code) in refused {
+        let r = app.patch(path, &owner.auth, change).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert_eq!((&r.body["errors"][0]["field"], &r.body["errors"][0]["code"]), (&json!(field), &json!(code)));
+    }
+}
+
+/// `NOTES` with another version of the page, which keeps its files elsewhere and has nothing to set up.
+fn second_version() -> String {
+    let (before, setup) = NOTES.split_once("  setup:\n    image").unwrap();
+    let (_, database) = setup.split_once("  db:\n    image").unwrap();
+    format!("{before}  db:\n    image{database}")
+        .replace("      setup: { condition: service_completed_successfully }\n", "")
+        .replace("acme/web:1", "acme/web:2")
+        .replace("files:", "uploads:")
+}
+
+#[tokio::test]
+async fn an_update_keeps_the_data() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    server.finish(deployment).await;
+    let before = server.rest().await;
+    assert_eq!(server.services(environment).await.len(), 3);
+
+    let update = server.update(project, json!({ "compose": server.file(&second_version()) })).await;
+    for _ in 0..8 {
+        server.settle().await;
+        // Two containers never have the same disk, or one would write into what the other one has open.
+        let asked = server.run().await;
+        let mut disks: Vec<&str> = asked.0.iter().flat_map(|(_, i)| disks_of(&i["spec"])).map(|(id, _)| id).collect();
+        let all = disks.len();
+        disks.sort_unstable();
+        disks.dedup();
+        assert_eq!(disks.len(), all, "{:?}", asked.names());
+    }
+    let d = server.finish(update).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert_eq!(after.names(), ["db", "web"]);
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
+
+    // The same database with the same password, and an empty disk beside the one of before.
+    assert_eq!(password_in(after.spec("web")), password_in(before.spec("web")));
+    assert_eq!(disks_of(after.spec("db")), disks_of(before.spec("db")));
+    let (old, new) = (disks_of(before.spec("web"))[0], disks_of(after.spec("web"))[0]);
+    assert!(old.0 != new.0 && old.1 == new.1, "{old:?} {new:?}");
+    // The job is no service of the app any more.
+    let services = server.services(environment).await;
+    let mut names: Vec<&str> = services.iter().map(|s| s["service_name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["db", "web"]);
+
+    // A disk that nothing uses stays until a person deletes it.
+    let seen = server.seen_by(&owner.auth, project).await;
+    let expected = [("data", json!(["db"]), true), ("files", json!([]), false), ("uploads", json!(["web"]), true)];
+    assert_eq!(disks_seen(&seen), expected);
+    let disk = |n: usize| format!("/v1/projects/{project}/app/volumes/{}", seen["volumes"][n]["id"].as_str().unwrap());
+    let named = |name: &str| json!({ "confirm_name": name });
+    let developer = app.add_member(&owner.auth, owner.workspace_id, "dev@example.com", "developer").await;
+    app.delete_json(&disk(1), &developer.auth, named("files")).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let r = app.delete_json(&disk(1), &owner.auth, named("file")).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    app.delete_json(&disk(0), &owner.auth, named("data")).await.assert(StatusCode::CONFLICT, "volume_in_use");
+    app.delete_json(&disk(1), &owner.auth, named("files")).await.assert(StatusCode::NO_CONTENT, "");
+    app.delete_json(&disk(1), &owner.auth, named("files")).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let seen = server.seen_by(&owner.auth, project).await;
+    assert_eq!(disks_seen(&seen), [("data", json!(["db"]), true), ("uploads", json!(["web"]), true)]);
+    let audit = app.get(&format!("/v1/workspaces/{}/audit", owner.workspace_id), &owner.auth).await;
+    assert!(audit.text.contains("app.volume_deleted"), "{}", audit.text);
+}
+
+#[tokio::test]
+async fn a_version_that_does_not_start_leaves_the_one_before() {
+    let server = Server::start().await;
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    server.finish(deployment).await;
+    let before = server.rest().await;
+
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1: no such table" });
+    server.goes.lock().unwrap().insert("web", fails);
+    let update = server.update(project, json!({ "compose": server.file(&second_version()) })).await;
+    let d = server.finish(update).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+    assert_eq!(d["status_detail"], "service `web`: exit 1: no such table");
+
+    // The images of before are back, with the same disks and the same password.
+    server.goes.lock().unwrap().clear();
+    let after = server.rest().await;
+    assert_eq!(after.names(), ["db", "web"]);
+    for name in ["db", "web"] {
+        let (old, new) = (before.spec(name), after.spec(name));
+        assert_eq!(
+            (&old["image"], &old["secret_env"], disks_of(old)),
+            (&new["image"], &new["secret_env"], disks_of(new))
+        );
+    }
+    let services = server.services(environment).await;
+    assert!(services.iter().all(|s| matches!(s["status"].as_str().unwrap(), "running" | "stopped")), "{services:?}");
+
+    // The next try begins with the file of the last one.
+    let again = server.update(project, json!({})).await;
+    let d = server.finish(again).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
+}
+
+#[tokio::test]
+async fn an_app_of_the_catalogue_follows_it() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let asks = |file: String| file.replace("      PUBLIC_URL:", "      ADMIN: ${ADMIN_EMAIL}\n      PUBLIC_URL:");
+    server.offers("000000000001", &asks(server.file(NOTES))).await;
+
+    // What it asks has to be answered. Its password is made, and its address is its own.
+    let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
+    let r = app.post(&path, &owner.auth, json!({ "slug": "notes", "name": "Ours" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"], json!([{ "field": "values.ADMIN_EMAIL", "code": "required" }]));
+    let answers = json!({ "ADMIN_EMAIL": "me@example.com" });
+    let r = app.post(&path, &owner.auth, json!({ "slug": "notes", "name": "Ours", "values": answers })).await;
+    r.assert(StatusCode::CREATED, "");
+    let (project, deployment) = (r.id_at("/project/id"), r.id_at("/deployment_id"));
+    let shown = &r.body["project"]["app"];
+    assert_eq!((&shown["slug"], &shown["name"]), (&json!("notes"), &json!("Notes")));
+    assert!(shown["logo_url"].as_str().unwrap().starts_with("/v1/apps/notes/logo?v="), "{shown}");
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let before = server.rest().await;
+    let seen = server.seen_by(&owner.auth, project).await;
+    let own = &before.spec("web")["secret_env"];
+    assert_eq!(seen["web"][0]["url"], format!("{}/start", own["PUBLIC_URL"].as_str().unwrap()), "{seen}");
+    assert_eq!(own["ADMIN"], "me@example.com");
+    assert_eq!((&seen["slug"], &seen["revision"]), (&json!("notes"), &json!("000000000001")));
+    assert_eq!((&seen["update"], &seen["variables"]), (&Value::Null, &json!([])));
+    assert_eq!(seen["translations"]["id"]["ask"]["ADMIN_EMAIL"], "Alamat email Anda");
+
+    // It is updated from the catalogue and from nowhere else.
+    server.offers("000000000002", &asks(server.file(&second_version()))).await;
+    let seen = server.seen_by(&owner.auth, project).await;
+    assert_eq!(seen["update"], json!({ "revision": "000000000002", "updated_at": "2026-12-20T08:00:00Z" }));
+    let update = format!("/v1/projects/{project}/app/update");
+    let r = app.post(&update, &owner.auth, json!({ "compose": server.file(NOTES) })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"], json!([{ "field": "compose", "code": "not_allowed" }]));
+    let environment = d["environment_id"].as_str().unwrap();
+    let file = json!({ "source": { "type": "compose", "compose": server.file(NOTES) } });
+    let r = app.post(&format!("/v1/environments/{environment}/deployments"), &owner.auth, file).await;
+    r.assert(StatusCode::CONFLICT, "conflict");
+
+    // What was answered once is not asked again, and nobody is told of a revision that is on its way.
+    let deployment = server.update(project, json!({})).await;
+    let seen = server.seen_by(&owner.auth, project).await;
+    assert_eq!((&seen["revision"], &seen["update"]), (&json!("000000000001"), &Value::Null));
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    let seen = server.seen_by(&owner.auth, project).await;
+    assert_eq!((&seen["revision"], &seen["update"]), (&json!("000000000002"), &Value::Null));
+    let web = after.spec("web");
+    assert_eq!(web["image"], format!("{}/acme/web:2@{}", server.registry.host, digest(&image("acme/web").0)));
+    assert_eq!(web["secret_env"], before.spec("web")["secret_env"], "the same values");
+}
+
+#[tokio::test]
+async fn what_a_token_installs_waits_for_a_person() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let scopes = ["projects:read", "projects:write", "deployments:read", "deployments:write", "variables:write"];
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+    let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
+    let values = json!({ "DB_PASSWORD": "chosen-by-the-token" });
+    let r = app.post(&path, &token, json!({ "compose": server.file(NOTES), "name": "Notes", "values": values })).await;
+    r.assert(StatusCode::CREATED, "");
+    let (project, deployment) = (r.id_at("/project/id"), r.id_at("/deployment_id"));
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "awaiting_approval", "{d}");
+    let environment = d["environment_id"].as_str().unwrap();
+    let names = async || {
+        let r = app.get(&format!("/v1/environments/{environment}/variables"), &owner.auth).await;
+        r.body["data"].as_array().unwrap().iter().map(|v| v["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert!(names().await.is_empty() && server.asked().await.names().is_empty(), "nothing is made before");
+
+    let approve = format!("/v1/approvals/{}/approve", d["approval_id"].as_str().unwrap());
+    app.post_empty(&approve, &owner.auth).await.assert(StatusCode::OK, "");
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(names().await, ["DB_PASSWORD"]);
+    assert_eq!(password_in(server.rest().await.spec("web")), "chosen-by-the-token");
+
+    // From now on it is a variable of production, which a token neither changes on this way nor reads.
+    let update = format!("/v1/projects/{project}/app/update");
+    let r = app.post(&update, &token, json!({ "values": values })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"], json!([{ "field": "values.DB_PASSWORD", "code": "not_allowed" }]));
+    let peeks = server.file(NOTES).replace("acme/web:1", "acme/web:${DB_PASSWORD}");
+    let check = json!({ "compose": peeks, "project_id": project });
+    let r = app.post(&format!("{path}/check"), &token, check.clone()).await;
+    r.assert(StatusCode::OK, "");
+    let error = &r.body["errors"][0];
+    assert_eq!((&error["code"], &error["key"]), (&json!("not_allowed"), &json!("values.DB_PASSWORD")), "{}", r.text);
+    assert!(!r.text.contains("chosen-by-the-token"), "{}", r.text);
+    let r = app.post(&update, &token, json!({ "compose": peeks })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "compose_not_supported");
+    assert!(!r.text.contains("chosen-by-the-token"), "{}", r.text);
+    // A person can: they could read it in the container as well.
+    let r = app.post(&format!("{path}/check"), &owner.auth, check).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["errors"], &r.body["questions"]), (&json!([]), &json!([])), "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_file_is_deployed_into_a_project() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let (project, environment) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let staging = app.create_environment(&owner.auth, project, "staging").await;
+    let deployments = |environment: Uuid| format!("/v1/environments/{environment}/deployments");
+    let source =
+        json!({ "type": "compose", "compose": server.file(NOTES), "values": { "PUBLIC_URL": "https://a.test" } });
+    let r = app.post(&deployments(staging), &owner.auth, json!({ "source": source })).await;
+    r.assert(StatusCode::CREATED, "");
+    let first = r.id_at("/id");
+    assert_eq!(r.body["source"]["type"], "compose", "{}", r.text);
+    assert_eq!(server.finish(first).await["status"], "ready");
+    let tried = server.rest().await;
+    let seen = server.seen_by(&owner.auth, project).await;
+    assert_eq!((&seen["name"], &seen["slug"], &seen["volumes"]), (&json!("Shop"), &Value::Null, &json!([])));
+
+    // Its services stand in the file, and nowhere else.
+    let image = format!("{}@{}", server.file("REGISTRY/acme/web"), digest("another one"));
+    let source = json!({ "type": "images", "images": { "web": image } });
+    let r = app.post(&deployments(staging), &owner.auth, json!({ "source": source })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"], json!([{ "field": "source.images.web", "code": "not_allowed" }]));
+
+    // What went well there goes to production, which has disks and passwords of its own.
+    let promote = format!("/v1/deployments/{first}/promote");
+    let r = app.post(&promote, &owner.auth, json!({ "environment_id": environment })).await;
+    r.assert(StatusCode::CREATED, "");
+    let d = server.finish(r.id_at("/id")).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let all = server.rest().await;
+    assert_eq!(all.names(), ["db", "db", "web", "web"]);
+    let of = |name: &str| -> Vec<&Value> { all.0.iter().filter(|(n, _)| n == name).map(|(_, i)| &i["spec"]).collect() };
+    let (webs, dbs) = (of("web"), of("db"));
+    assert_ne!(password_in(webs[0]), password_in(webs[1]));
+    assert_eq!(webs[0]["image"], webs[1]["image"]);
+    assert!(disks_of(dbs[0]) != disks_of(dbs[1]) && dbs.iter().any(|db| disks_of(db) == disks_of(tried.spec("db"))));
+    assert_ne!(webs[0]["stack"]["id"], webs[1]["stack"]["id"], "they do not know each other");
+    let urls: Vec<&Value> = webs.iter().map(|web| &web["secret_env"]["PUBLIC_URL"]).collect();
+    assert!(urls.contains(&&json!("https://a.test")) && urls.contains(&&json!("http://localhost")), "{urls:?}");
+}
+
+#[tokio::test]
+async fn a_restart_takes_the_variables_of_now() {
+    let server = Server::start().await;
+    let owner = &server.owner;
+    let file = server.file(NOTES).replace("${PUBLIC_URL:-http://localhost}", "${WELCOME:?what it says first}");
+    let values = json!({ "WELCOME": "Hello" });
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": file, "name": "Notes", "values": values })).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+    let before = server.rest().await;
+    let stale = async || {
+        let services = server.services(environment).await;
+        services.iter().find(|s| s["service_name"] == "web").unwrap()["config_stale"] == true
+    };
+    assert!(!stale().await);
+
+    server.sets(environment, "WELCOME", Some("Good evening")).await;
+    assert!(stale().await, "the page says that it waits for a restart");
+    let d = server.finish(server.restart(environment, json!({})).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert_eq!(after.names(), ["db", "web"]);
+    let (old, new) = (before.spec("web"), after.spec("web"));
+    assert_eq!(new["secret_env"]["PUBLIC_URL"], "Good evening");
+    assert_eq!((&new["image"], disks_of(new), password_in(new)), (&old["image"], disks_of(old), password_in(old)));
+    assert!(!stale().await);
+
+    // One service alone, and the others are left as they are.
+    let ids = |all: &Containers| all.0.iter().map(|(_, i)| i["id"].clone()).collect::<Vec<_>>();
+    let web = server.services(environment).await.into_iter().find(|s| s["service_name"] == "web").unwrap();
+    let only = json!({ "service_ids": [web["service_id"]] });
+    let d = server.finish(server.restart(environment, only).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let again = server.rest().await;
+    let (had, has) = (ids(&after), ids(&again));
+    assert!(had[0] == has[0] && had[1] != has[1], "{had:?} {has:?}");
+
+    // Without what the file needs nothing is touched, and everybody hears why.
+    server.sets(environment, "WELCOME", None).await;
+    let seen = server.seen_by(&owner.auth, project).await;
+    let note = &seen["notes"][0];
+    assert_eq!((&note["code"], &note["key"]), (&json!("needs_answer"), &json!("values.WELCOME")), "{seen}");
+    let d = server.finish(server.restart(environment, json!({})).await).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("config_invalid")), "{d}");
+    assert!(d["status_detail"].as_str().unwrap().contains("WELCOME"), "{d}");
+    assert_eq!(ids(&server.rest().await), has);
+    let update = format!("/v1/projects/{project}/app/update");
+    let r = server.app.post(&update, &owner.auth, json!({})).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"], json!([{ "field": "values.WELCOME", "code": "required" }]));
+}
+
+/// `NOTES` with a plain Postgres, as Oxarium has one for the apps.
+fn on_postgres() -> String {
+    let (before, database) = NOTES.split_once("REGISTRY/acme/database:17").unwrap();
+    format!("{before}postgres:18.7-alpine{}", database.replace("/var/lib/data", "/var/lib/postgresql"))
+}
+
+#[tokio::test]
+async fn two_apps_have_one_postgres() {
+    let server = Server::with_databases().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let file = server.file(&on_postgres());
+    let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
+    let check = app.post(&format!("{path}/check"), &owner.auth, json!({ "compose": file })).await;
+    check.assert(StatusCode::OK, "");
+    let shared = json!([{ "service": "db", "type": "postgres", "shared": true, "reason": null }]);
+    assert_eq!((&check.body["databases"], &check.body["errors"]), (&shared, &json!([])), "{}", check.text);
+
+    let (one, _, deployment) = server.install(json!({ "compose": file, "name": "One" })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let (_, _, deployment) = server.install(json!({ "compose": file, "name": "Two" })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+
+    // Neither has a container for it: the name in their files leads to the router of the one that they share.
+    let asked = server.rest().await;
+    assert_eq!(asked.names(), ["web", "web"]);
+    for (_, web) in &asked.0 {
+        let hosts = &web["spec"]["hosts"];
+        assert!(hosts["db"].is_string() && hosts["db"] == hosts[DB_HOST], "{hosts}");
+        assert_eq!(disks_of(&web["spec"]).len(), 1);
+    }
+    let seen = server.seen_by(&owner.auth, one).await;
+    assert_eq!((&seen["databases"], disks_seen(&seen)), (&shared, vec![("files", json!(["web"]), true)]));
+    let in_it = async || {
+        let r = app.get(&format!("{path}/database"), &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        let apps = r.body["apps"].as_array().unwrap().iter();
+        apps.map(|a| (a["project_name"].clone(), a["service"].clone())).collect::<Vec<_>>()
+    };
+    let of = |name: &str| (json!(name), json!("db"));
+    assert_eq!(in_it().await, [of("One"), of("Two")]);
+
+    // A version without a database: nobody gets into the one that it had, once the containers before it are gone.
+    let (before, _) = file.split_once("    depends_on:").unwrap();
+    let update = server.update(one, json!({ "compose": format!("{before}volumes:\n  files:\n") })).await;
+    let d = server.finish(update).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    server.rest().await;
+    assert_eq!(in_it().await, [of("Two")]);
 }
