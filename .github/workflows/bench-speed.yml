@@ -1,6 +1,6 @@
 # A side branch, not for main. The console's answers a second (tests/console/speed.py) with three programs, each the
 # very file that a release run made: the last release, the next one's candidate without the reading of long bodies
-# (46a20a5), and with it. Nothing is built here.
+# (46a20a5), and with it. Nothing is built here. Only the changes with a long body, with and without waiting for the disk.
 name: bench-speed
 
 on:
@@ -27,14 +27,10 @@ jobs:
       matrix:
         # More than one machine: one alone may be a slow one, or a restless one.
         include:
-          - {group: api, runner: 1}
-          - {group: api, runner: 2}
-          - {group: api, runner: 3}
-          - {group: bodies, runner: 1}
-          - {group: bodies, runner: 2}
           - {group: carried, runner: 1}
-          - {group: files, runner: 1}
-          - {group: lists, runner: 1}
+          - {group: carried, runner: 2}
+          - {group: unsynced, runner: 1}
+          - {group: unsynced, runner: 2}
     services:
       postgres:
         image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
@@ -83,7 +79,7 @@ jobs:
           for program in "${programs[@]}"; do "${program#*=}" version; sha256sum "${program#*=}"; done
           sudo apt-get install -y -qq --no-install-recommends wrk && { wrk -v || true; } | head -n 1
           nproc; lscpu | grep 'Model name'; free -m | head -n 2
-          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" ${{ matrix.group }} 12 3 "${programs[@]}"
+          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" ${{ matrix.group }} 24 3 "${programs[@]}"
       - name: Report
         if: ${{ !cancelled() }}
         run: python3 -I -B tests/console/speed.py report "$RUNNER_TEMP/speed.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"

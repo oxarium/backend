@@ -181,9 +181,12 @@ def measure(release, out, group, rounds, seconds, programs):
             {"what": "signed in: a change with a body of 60 KiB, refused for its name", "path": f"/v1/workspaces/{workspace}/projects",
              "heads": {**member, **change}, "body": json.dumps({"name": "x" * 60_000}), "refused": 422},
         ]
-    elif group == "carried":
+    elif group in ("carried", "unsynced"):
         # Long changes as people make them: a variable with the longest value there may be, sealed and written with its
-        # line in the log; and a deployment with much in it, here refused once it was read.
+        # line in the log; and a deployment with much in it, here refused once it was read. `unsynced`: only what is
+        # written, with a database that does not wait for its disk. That one is slower and less even than all the rest.
+        if group == "unsynced":
+            held.sql("ALTER SYSTEM SET fsync = off; ALTER SYSTEM SET synchronous_commit = off; SELECT pg_reload_conf();")
         status, data, _ = held.ask("POST", f"/v1/workspaces/{workspace}/projects", {"name": "Shop"}, cookie)
         assert status == 201, (status, data)
         environment = json.loads(held.ask("GET", f"/v1/projects/{json.loads(data)['id']}/environments", None, cookie)[1])["data"][0]["id"]
@@ -192,7 +195,7 @@ def measure(release, out, group, rounds, seconds, programs):
              "method": "PUT", "body": json.dumps({"value": "x" * 32768}), "clients": CLIENTS[:2]},
             {"what": "signed in: a deployment of 1 MiB, refused", "path": f"/v1/environments/{environment}/deployments", "heads": {**member, **change},
              "body": json.dumps({"preview": "x" * (1 << 20)}), "refused": "whatever it says", "clients": CLIENTS[:2]},
-        ]
+        ][:1 if group == "unsynced" else 2]
     elif group == "bodies":
         # What a change brings: a word, a long text, and near the most there is.
         lines = [
@@ -217,7 +220,7 @@ def measure(release, out, group, rounds, seconds, programs):
         orders = list(itertools.permutations(programs)) if len(programs) < 4 else [programs[turn:] + programs[:turn] for turn in range(len(programs))]
         for round_ in range(rounds):
             for name, binary in orders[round_ % len(orders)]:
-                if group == "carried":
+                if group in ("carried", "unsynced"):
                     # Some gigabytes of old values would lie there otherwise, more for each program in turn.
                     held.sql("VACUUM variables")
                 use(binary)
