@@ -137,6 +137,10 @@ pub struct Statement<'a> {
 /// Takes the rows of a pipeline's last statement, each as it arrives ([`PgConn::pipeline_into`]).
 pub type TakeRow<'a> = dyn FnMut(Vec<Option<String>>) + Send + 'a;
 
+/// Takes a row of [`PgConn::run_into`] as it arrives, beside the statement's columns. `false`: it had no room for it,
+/// and is asked no more.
+pub type KeepRow<'a> = dyn FnMut(&[Column], Vec<Option<String>>) -> bool + Send + 'a;
+
 /// Transaction state the server reported with its last ReadyForQuery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxStatus {
@@ -666,6 +670,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         max_rows: u32,
         max_bytes: usize,
     ) -> Result<StatementResult, PgError> {
+        let mut rows = Vec::new();
+        let mut keep = |_: &[Column], row| {
+            rows.push(row);
+            true
+        };
+        let mut result = self.run_into(statements, capture, max_rows, max_bytes, &mut keep).await?;
+        result.rows = rows;
+        Ok(result)
+    }
+
+    /// [`PgConn::run`], with the rows given to `keep` one by one instead of
+    /// kept in the result. What it was given counts for nothing when this
+    /// returns an error.
+    pub async fn run_into(
+        &mut self,
+        statements: &[&str],
+        capture: usize,
+        max_rows: u32,
+        max_bytes: usize,
+        keep: &mut KeepRow<'_>,
+    ) -> Result<StatementResult, PgError> {
         self.begin_request(Vec::new(), Vec::new())?;
         let mut out = Vec::new();
         for (i, sql) in statements.iter().enumerate() {
@@ -678,7 +703,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
 
         let mut index = 0usize;
         let mut result = StatementResult::default();
-        let mut bytes = 0usize;
+        let (mut rows, mut bytes) = (0u32, 0usize);
         let mut error: Option<ServerError> = None;
         loop {
             let msg = self.recv().await?;
@@ -691,15 +716,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                     }
                 }
                 b'D' => {
-                    if index != capture {
+                    if index != capture || result.truncated {
                         continue;
                     }
                     bytes += msg.body.len();
-                    if result.rows.len() >= max_rows as usize || bytes > max_bytes {
+                    if rows < max_rows && bytes <= max_bytes && keep(&result.columns, parse_data_row(&msg.body)?) {
+                        rows += 1;
+                    } else {
                         result.truncated = true;
-                        continue;
                     }
-                    result.rows.push(parse_data_row(&msg.body)?);
                 }
                 b'C' | b'I' | b's' => {
                     if index == capture {
@@ -709,7 +734,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                         } else if msg.tag == b's' {
                             // PortalSuspended: more rows than max_rows + 1.
                             result.truncated = true;
-                            result.command_tag = format!("SELECT {}", result.rows.len());
+                            result.command_tag = format!("SELECT {rows}");
                         }
                     }
                     index += 1;

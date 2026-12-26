@@ -2,20 +2,22 @@
 //! viewer"), run through a router's `control` listener in trusted mode.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::db::control;
 use crate::db::migrations::LOCKED_SCHEMAS;
-use crate::db::pgwire::{PgConn, PgError, StatementResult, builtin_type_name};
+use crate::db::pgwire::{Column, PgConn, PgError, StatementResult, builtin_type_name};
 use crate::db::spec::DATABASE_NAME;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
-/// Result bytes kept per query (`truncated` beyond).
+/// Result bytes kept per query (`truncated` beyond): of its rows, as they are sent and as they are answered.
 pub const RESULT_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Extra time over the statement timeout before the console gives up on
 /// the router.
@@ -80,7 +82,8 @@ pub struct QueryColumn {
 #[derive(Debug, Serialize)]
 pub struct QueryResult {
     pub columns: Vec<QueryColumn>,
-    pub rows: Vec<Vec<Value>>,
+    /// An array for each row ([`Rows`]).
+    pub rows: Box<RawValue>,
     pub row_count: i64,
     pub truncated: bool,
     pub command_tag: String,
@@ -134,10 +137,70 @@ pub fn json_value(type_oid: u32, text: Option<String>) -> Value {
     }
 }
 
+/// The rows of a result as the text of the answer's array, written while they arrive. As values of their own they
+/// would take some thirty bytes for each cell beside its text, and a result may have a million cells.
+struct Rows {
+    text: Vec<u8>,
+    count: i64,
+}
+
+impl Rows {
+    fn new() -> Self {
+        Self { text: vec![b'['], count: 0 }
+    }
+
+    /// `false`: the answer would be longer than [`RESULT_MAX_BYTES`] with this row, and is as it was before.
+    fn push(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
+        let before = self.text.len();
+        let written = self.write(columns, row).is_ok();
+        if written {
+            self.count += 1;
+        } else {
+            self.text.truncate(before);
+        }
+        written
+    }
+
+    fn write(&mut self, columns: &[Column], row: Vec<Option<String>>) -> std::io::Result<()> {
+        // Nothing beyond the limit is written, not even for a moment: one cell may be as long as a result.
+        let mut out = Limited(&mut self.text);
+        out.write_all(if self.count == 0 { &b"["[..] } else { b",[" })?;
+        for (at, (value, column)) in row.into_iter().zip(columns).enumerate() {
+            if at > 0 {
+                out.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut out, &json_value(column.type_oid, value))?;
+        }
+        out.write_all(b"]")
+    }
+
+    fn finish(mut self) -> serde_json::Result<Box<RawValue>> {
+        self.text.push(b']');
+        String::from_utf8(self.text).map_err(serde::ser::Error::custom).and_then(RawValue::from_string)
+    }
+}
+
+/// Takes bytes up to [`RESULT_MAX_BYTES`].
+struct Limited<'a>(&'a mut Vec<u8>);
+
+impl Write for Limited<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + bytes.len() > RESULT_MAX_BYTES {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Rows returned, or the count at the end of the command tag (`INSERT 0 5`).
-fn row_count(result: &StatementResult) -> i64 {
+fn row_count(result: &StatementResult, rows: &Rows) -> i64 {
     if !result.columns.is_empty() {
-        return i64::try_from(result.rows.len()).unwrap_or(i64::MAX);
+        return rows.count;
     }
     result.command_tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
@@ -197,16 +260,19 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryR
     let _turn = turn(req.db_ref).await?;
     let work = async {
         let mut conn = open(state, req.db_ref, role).await?;
+        let mut rows = Rows::new();
+        let mut keep = |columns: &[Column], row| rows.push(columns, row);
         let started = Instant::now();
         let timeout = format!("SET LOCAL statement_timeout = {}", req.timeout_ms);
         let result = if req.read_only {
-            conn.run(&["BEGIN READ ONLY", &timeout, req.sql, "ROLLBACK"], 2, req.max_rows, RESULT_MAX_BYTES).await
+            let statements = ["BEGIN READ ONLY", &timeout, req.sql, "ROLLBACK"];
+            conn.run_into(&statements, 2, req.max_rows, RESULT_MAX_BYTES, &mut keep).await
         } else {
             // Alone after its own Sync: no implicit transaction block, so
             // statements like VACUUM work as in psql.
             let session_timeout = format!("SET statement_timeout = {}", req.timeout_ms);
             match conn.run(&[&session_timeout], 0, 0, 0).await {
-                Ok(_) => conn.run(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES).await,
+                Ok(_) => conn.run_into(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES, &mut keep).await,
                 Err(err) => Err(err),
             }
         };
@@ -226,15 +292,10 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryR
                     .unwrap_or_else(|| c.type_oid.to_string()),
             })
             .collect();
-        let count = row_count(&result);
-        let rows = result
-            .rows
-            .into_iter()
-            .map(|row| row.into_iter().zip(&oids).map(|(v, oid)| json_value(*oid, v)).collect())
-            .collect();
+        let count = row_count(&result, &rows);
         Ok(QueryResult {
             columns,
-            rows,
+            rows: rows.finish().map_err(AppError::internal)?,
             row_count: count,
             truncated: result.truncated,
             command_tag: result.command_tag,
@@ -444,6 +505,22 @@ mod tests {
         assert_eq!(json_value(1700, Some("1.10".into())), serde_json::json!("1.10"));
         assert_eq!(json_value(25, None), Value::Null);
         let tag = StatementResult { command_tag: "INSERT 0 5".into(), ..Default::default() };
-        assert_eq!(row_count(&tag), 5);
+        assert_eq!(row_count(&tag, &Rows::new()), 5);
+    }
+
+    #[test]
+    fn rows_are_written_as_they_arrive() {
+        let columns = [23, 25, 16].map(|type_oid| Column { name: "c".into(), type_oid });
+        let row = |n: &str, text: Option<&str>| vec![Some(n.to_owned()), text.map(str::to_owned), Some("t".to_owned())];
+        let mut rows = Rows::new();
+        assert!(rows.push(&columns, row("7", Some("a \"b\"\n\u{1}"))));
+        assert!(rows.push(&columns, row("8", None)));
+        // Six bytes of the answer for each of its own: it would fit as it was sent, and does not as it is answered.
+        assert!(!rows.push(&columns, row("9", Some(&"\u{1}".repeat(RESULT_MAX_BYTES / 4)))));
+        assert!(rows.text.capacity() <= 2 * RESULT_MAX_BYTES, "{}", rows.text.capacity());
+        assert_eq!(rows.count, 2);
+        let said = |rows: Rows| rows.finish().map(|rows| rows.get().to_owned()).unwrap_or_default();
+        assert_eq!(said(rows), r#"[[7,"a \"b\"\n\u0001",true],[8,null,true]]"#);
+        assert_eq!(said(Rows::new()), "[]");
     }
 }
