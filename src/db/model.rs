@@ -120,6 +120,9 @@ struct ReportedPostgres {
     /// The storage on the server's disk had no room for the last base backup.
     #[serde(default)]
     backup_no_room: bool,
+    /// Up to when the last one holds everything: asleep with nothing new, the next was left out.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    backup_unchanged_at: Option<OffsetDateTime>,
     #[serde(default)]
     over_quota: bool,
     #[serde(default)]
@@ -269,11 +272,12 @@ pub fn present(row: &DatabaseRow, config: &crate::config::Config) -> Database {
     let (mode, (earliest, latest)) = shown_backups(row, config);
     let now = OffsetDateTime::now_utc();
     let recent = |t: Option<OffsetDateTime>| t.is_some_and(|t| t > now - time::Duration::hours(36));
+    let backed_up = row.last_backup_at.map(|at| pg.backup_unchanged_at.map_or(at, |unchanged| at.max(unchanged)));
     let healthy = config.databases.backup.is_some()
         && !pg.archive_failing
         && !pg.backup_no_room
         && pg.retention_failures < 2
-        && (recent(row.last_backup_at) || recent(Some(row.created_at)));
+        && (recent(backed_up) || recent(Some(row.created_at)));
     Database {
         id: row.id,
         db_ref: row.db_ref.clone(),
