@@ -31,6 +31,9 @@ use crate::state::AppState;
 
 /// Largest tunnel frame (and message) accepted from clients.
 pub const TUNNEL_FRAME_MAX: usize = 4 << 20;
+/// The bytes that wait for a client of the tunnel in this process: a piece of data, and answers to its pings. When it
+/// takes none, only the newest of those counts.
+const TUNNEL_WAITING_MAX: usize = 256 << 10;
 
 /// `X-Approval-Id`: the retry of an approved request.
 pub struct ApprovalId(pub Uuid);
@@ -405,7 +408,10 @@ pub async fn tunnel(
     }
     repo::audit::insert(&mut *conn, &event).await?;
     conn.done();
-    let upgrade = upgrade.max_message_size(TUNNEL_FRAME_MAX).max_frame_size(TUNNEL_FRAME_MAX);
+    let upgrade = upgrade
+        .max_message_size(TUNNEL_FRAME_MAX)
+        .max_frame_size(TUNNEL_FRAME_MAX)
+        .max_write_buffer_size(TUNNEL_WAITING_MAX);
     Ok(upgrade.on_upgrade(move |socket| async move {
         let started = std::time::Instant::now();
         let totals = tunnel::relay(socket, upstream, tunnel::IDLE).await;

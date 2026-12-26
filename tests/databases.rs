@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use common::agent::{AgentResp, Conn, SimAgent, connector, csr_pem, new_key};
 use common::router::{FakeRouter, pg_database, pg_role};
 use common::s3::{BUCKET, FakeS3};
-use common::{Auth, Fleet, Resp, TestApp, User};
+use common::{Auth, Fleet, Resp, TestApp, User, memory};
 use http::StatusCode;
 use oxarium_backend::config::BackupStorage;
 use oxarium_backend::db::controller;
@@ -33,6 +33,7 @@ use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 const POSTGRES_IMAGE: &str = "registry.example/oxarium-postgres:18.1-1";
+const PROTOCOL: &str = "oxarium-tunnel.v1";
 
 /// A DB router as the control plane sees it: an instance of the `db-router`
 /// workload holding its service certificate.
@@ -2594,6 +2595,58 @@ async fn tunnel_relays_bytes_with_origin_and_limits() {
     let first = closed.iter().find(|e| e["metadata"]["bytes_in"].as_u64().unwrap_or(0) > (1 << 20)).unwrap();
     assert_eq!(first["metadata"]["close_code"], 1008);
     assert!(first["metadata"]["bytes_out"].as_u64().unwrap() >= (1 << 20) + 4);
+    c.drop_test_databases().await;
+}
+
+/// A client that asks and asks and reads nothing. Its tunnel goes on, and keeps no more of the answers than a little.
+#[tokio::test]
+async fn a_tunnel_keeps_few_answers_for_a_client_that_takes_none() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::MaybeTlsStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    if !memory::alone("a_tunnel_keeps_few_answers_for_a_client_that_takes_none") {
+        return;
+    }
+    let c = Cluster::start().await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    let (_, token) = app.create_token(auth, c.owner.workspace_id, &["databases:read"], None).await;
+    let Auth::Bearer(bearer) = token else { unreachable!() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(oxarium_backend::server::serve(listener, app.router.clone(), std::future::pending()));
+    let mut request = format!("ws://{addr}/v1/databases/{id}/tunnel").into_client_request().unwrap();
+    for (name, value) in [("authorization", format!("Bearer {bearer}")), ("sec-websocket-protocol", PROTOCOL.into())] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    // Pings of the full size, 48 MiB of them, on the connection itself: this client looks at nothing meanwhile.
+    let ping = [&[0x89, 0x80 | 125, 0, 0, 0, 0][..], &[b'x'; 125]].concat();
+    let (many, times) = (ping.repeat(8_000), 48);
+    let MaybeTlsStream::Plain(connection) = ws.get_mut() else { unreachable!() };
+    let ((), more) = memory::most(async {
+        for _ in 0..times {
+            connection.write_all(&many).await.unwrap();
+        }
+    })
+    .await;
+    println!("{} pings: the process took {more} KiB more", 8_000 * times);
+    assert!(more < 8 << 10, "{more} KiB more");
+
+    // It reads again, and the tunnel still carries.
+    ws.send(Message::Binary(b"still here".as_slice().into())).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), ws.next()).await.unwrap().unwrap().unwrap() {
+            Message::Pong(content) => assert_eq!(content.len(), 125),
+            Message::Binary(content) => break assert_eq!(&content[..], b"still here"),
+            other => panic!("{other:?}"),
+        }
+    }
     c.drop_test_databases().await;
 }
 
