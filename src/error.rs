@@ -798,6 +798,11 @@ impl IntoResponse for AppError {
         {
             response.headers_mut().insert(http::header::RETRY_AFTER, value);
         }
+        if self.problem.status == StatusCode::REQUEST_TIMEOUT {
+            // The rest of the body would stand before the next request.
+            let close = http::HeaderValue::from_static("close");
+            response.headers_mut().insert(http::header::CONNECTION, close);
+        }
         response.extensions_mut().insert(self.problem);
         if self.pool_exhausted {
             response.extensions_mut().insert(PoolExhausted);
