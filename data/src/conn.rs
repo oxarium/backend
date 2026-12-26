@@ -468,6 +468,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     }
 }
 
+/// Opens the connection under a [`Conn`]. Its rows are read when there is room for them; without a limit megabytes of
+/// each large answer would wait for that in the kernel.
+pub async fn open(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = crate::socket(addr)?;
+    socket.set_recv_buffer_size(crate::RECEIVE_ROWS)?;
+    socket.connect(addr).await
+}
+
 /// A connection to a database through a DB router's `data` listener.
 pub struct Dialed {
     pub conn: Conn<TlsStream<TcpStream>>,
@@ -492,7 +500,7 @@ async fn dial_inner(
     db_ref: &str,
     login: &str,
 ) -> Result<Dialed, ConnError> {
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = open(addr).await?;
     tcp.set_nodelay(true)?;
     let name = ServerName::try_from(crate::tls::ROUTER_NAME).map_err(|_| ConnError::Wire(WireError("server name")))?;
     let mut stream = TlsConnector::from(tls).connect(name, tcp).await.map_err(ConnError::Tls)?;

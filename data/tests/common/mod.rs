@@ -11,7 +11,7 @@ use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use http_body_util::BodyExt;
 use hyper::Request;
 use hyper::header::HeaderMap;
-use oxa_data::conn::{Conn, ConnError};
+use oxa_data::conn::{self, Conn, ConnError};
 use oxa_data::pool::Dial;
 use oxa_data::revocations::{Answer, Revocations};
 use oxa_data::run::Cancel;
@@ -45,7 +45,7 @@ impl Dial for Direct {
     type Stream = TcpStream;
 
     async fn dial(&self) -> Result<Conn<TcpStream>, ConnError> {
-        let stream = TcpStream::connect(&self.addr).await?;
+        let stream = conn::open(self.addr.parse().unwrap()).await?;
         Conn::start(stream, &[("user", "postgres"), ("database", "postgres"), ("application_name", "oxa-data-test")])
             .await
     }
