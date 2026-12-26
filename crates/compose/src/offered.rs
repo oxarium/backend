@@ -33,10 +33,18 @@ fn read(app: &Json) -> Result<Vec<Finding>, String> {
     if !plan.errors.is_empty() {
         return Err(all(plan.errors));
     }
-    // One address, or as many as its settings name.
-    let named = settings.web.as_ref().map_or(1, Vec::len).max(1);
+    // One address, or as many as its settings name; none for what is only added to a project.
+    let named = settings.web.as_ref().map_or(usize::from(settings.alone()), |web| web.len().max(1));
     if plan.web.len() != named {
         return Err(format!("{} addresses instead of {named}", plan.web.len()));
+    }
+    if !settings.gives.is_empty() {
+        let added = Given { answers: &answers, addon: Some("added"), ..given };
+        let plan = Plan::of(compose, &added).map_err(|wrong| wrong.to_string())?;
+        if !plan.errors.is_empty() || plan.gives.len() != settings.gives.len() {
+            return Err(format!("beside others: {}", all(plan.errors)));
+        }
+        plan.gives.iter().for_each(|gift| println!("    {} = {}", gift.name, gift.shown));
     }
     let shared = |service: &&String| plan.databases.iter().any(|db| db.service == **service && db.reason.is_none());
     if let Some(service) = settings.managed.iter().flatten().find(|service| !shared(service)) {

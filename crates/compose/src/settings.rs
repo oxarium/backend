@@ -3,6 +3,7 @@
 use std::ops::RangeInclusive;
 
 use crate::finding::{Code, Finding, shown};
+use crate::gives;
 use crate::json::Json;
 use crate::secret::Secret;
 
@@ -32,6 +33,8 @@ pub struct Settings {
     /// Where the value of each `${NAME}` comes from, in the order of the file.
     pub values: Vec<(String, Source)>,
     pub login: Option<Login>,
+    /// The variables that a project gets when the app is added to it, in the order of the file.
+    pub gives: Vec<(String, String)>,
     /// The texts in other languages, by the language's code.
     pub translations: Vec<(String, Translation)>,
     /// The lowest version of Oxarium that can run the app.
@@ -194,12 +197,18 @@ impl Settings {
                 "managed" => s.managed = Some(c.managed(json)),
                 "values" => s.values = c.values(json),
                 "login" => s.login = c.login(json),
+                "gives" => s.gives = c.gives(json),
                 "translations" => s.translations = c.translations(json),
                 "oxarium" => s.oxarium = c.version(key, json),
                 _ => c.unknown(key),
             }
         }
         if c.wrong.is_empty() { Ok(s) } else { Err(c.wrong) }
+    }
+
+    /// Whether it can be a project of its own, because it has a web page.
+    pub fn alone(&self) -> bool {
+        self.web.as_ref().is_some_and(|web| !web.is_empty())
     }
 
     /// What an app of the catalogue has and this file does not.
@@ -210,7 +219,7 @@ impl Settings {
             ("category", self.category.is_none()),
             ("website", self.website.is_none()),
             ("memory", self.memory.is_none()),
-            ("web", self.web.as_ref().is_none_or(Vec::is_empty)),
+            ("web", !self.alone() && self.gives.is_empty()),
         ];
         needed.into_iter().filter(|(_, missing)| *missing).map(|(key, _)| key).collect()
     }
@@ -471,6 +480,27 @@ impl Checks {
         Some(login)
     }
 
+    fn gives(&mut self, json: &Json) -> Vec<(String, String)> {
+        let map = self.map("gives", json);
+        if map.len() > 30 {
+            self.wrong("gives", "These are more than 30");
+            return Vec::new();
+        }
+        let mut gives = Vec::new();
+        for (name, json) in map {
+            let at = format!("gives.{name}");
+            if self.name(&at, name)
+                && let Some(text) = self.text(&at, json, 1..=500)
+            {
+                if !gives::fits(&text) {
+                    self.wrong(&at, "A `$` has to begin `${NAME}`, `${name}` or `${name.<service>}`");
+                }
+                gives.push((name.clone(), text));
+            }
+        }
+        gives
+    }
+
     /// The same lengths as the English texts have.
     fn translations(&mut self, json: &Json) -> Vec<(String, Translation)> {
         let map = self.map("translations", json);
@@ -549,6 +579,7 @@ mod tests {
                 "C": { "ask": "Which one?", "choices": ["a", "b"], "default": "b", "optional": true }
             },
             "login": { "user": "admin", "password": "${Z}", "note": "Change it." }, "oxarium": "0.2.0",
+            "gives": { "UMAMI_URL": "http://${name}:3000", "UMAMI_KEY": "${A}" },
             "translations": { "id": { "description": "Statistik situs tanpa cookie.", "ask": { "M": "Alamatmu" } } }
         }"#;
         let s = Settings::read(text).unwrap_or_else(|e| panic!("{e:?}"));
@@ -561,6 +592,7 @@ mod tests {
         assert!(matches!(s.values[0].1, Source::Generate(Secret::Password(24))));
         assert!(matches!(s.values[1].1, Source::Generate(Secret::Hex(64))));
         assert!(matches!(&s.values[4].1, Source::Ask(ask) if ask.kind == Kind::Choice && ask.optional));
+        assert_eq!(s.gives.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["UMAMI_URL", "UMAMI_KEY"]);
         assert_eq!((s.translations.len(), s.translations[0].0.as_str()), (1, "id"));
         assert_eq!(s.translations[0].1.ask, [("M".to_owned(), "Alamatmu".to_owned())]);
         let ours = |text| Version::read(text).unwrap_or_else(|| panic!("{text}"));
@@ -568,6 +600,9 @@ mod tests {
         let said = s.too_new(ours("0.1.9")).map(|f| f.to_string());
         assert_eq!(said.as_deref(), Some("settings.oxarium: This app needs Oxarium 0.2.0 or newer, and here is 0.1.9"));
         assert_eq!(Settings::read("{}").unwrap_or_else(|e| panic!("{e:?}")).missing().len(), 6);
+        // Something for other projects needs no page of its own.
+        let gives = Settings::read(r#"{"gives": {"A": "${name}"}}"#).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(!gives.alone() && !gives.missing().contains(&"web") && s.alone());
     }
 
     #[test]
@@ -610,6 +645,12 @@ mod tests {
         }
         for (text, wanted) in [
             (r#"{"oxarium": "1.0"}"#, "settings.oxarium: This has to be a version, such as `\"0.3.0\"`"),
+            (
+                r#"{"gives": {"A": "${B:-c}", "B C": "d", "D": 1}}"#,
+                "settings.gives.A: A `$` has to begin `${NAME}`, `${name}` or `${name.<service>}`\n\
+                 settings.gives.B C: A name has letters, digits and `_`, 64 at most, and no digit first\n\
+                 settings.gives.D: This has to be a text",
+            ),
             (
                 r#"{"translations": {"id": {"description": "Pendek"}}}"#,
                 "settings.translations.id.description: This has 10 to 80 characters",
