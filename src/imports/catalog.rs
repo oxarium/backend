@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 use super::JobError;
 use super::source::{SourceConn, query_error, snapshot};
 use crate::db::pgwire::Statement;
+use crate::http::weight;
 
 /// Schemas Supabase manages; never restored, reported when present.
 pub const SUPABASE_SCHEMAS: &[&str] = &[
@@ -62,8 +63,9 @@ pub const SUPABASE_EXTENSIONS: &[&str] = &[
 const ROWS_MAX: usize = 20_000;
 const ANSWER_MAX: usize = 16 * 1024 * 1024;
 const CATALOG_MAX: usize = 32 * 1024 * 1024;
-/// And values in the JSON of an answer, of the catalog's and of any other: those have a few hundred rows. The shortest
-/// take many times their length once they are read, up to 36 bytes in the catalog's types and 640 as a [`Value`].
+/// And values in the JSON of all that [`read`] reads, and of any other answer: that has a few hundred rows. The
+/// shortest take many times their length once they are read, up to 36 bytes in the catalog's types and 640 as a
+/// [`Value`].
 const CATALOG_VALUES_MAX: usize = 1024 * 1024;
 const VALUES_MAX: usize = 64 * 1024;
 
@@ -274,35 +276,44 @@ pub async fn rows_with<T: DeserializeOwned>(
     sql: &str,
     params: Vec<Option<String>>,
 ) -> Result<Vec<T>, JobError> {
-    let mut left = ANSWER_MAX;
-    answer(&mut left, VALUES_MAX, conn, Statement { sql, params }).await
+    let mut left = Left { bytes: ANSWER_MAX, values: VALUES_MAX };
+    answer(&mut left, conn, Statement { sql, params }).await
 }
 
-/// [`rows`] of one of the catalog's answers, which have `left` bytes together.
-async fn rows_of<T: DeserializeOwned>(left: &mut usize, conn: &mut SourceConn, sql: &str) -> Result<Vec<T>, JobError> {
-    answer(left, CATALOG_VALUES_MAX, conn, Statement { sql, params: Vec::new() }).await
+/// What the answers to come may have together.
+struct Left {
+    bytes: usize,
+    values: usize,
+}
+
+impl Left {
+    const OF_CATALOG: Self = Self { bytes: CATALOG_MAX, values: CATALOG_VALUES_MAX };
+}
+
+/// [`rows`] of one of the catalog's answers.
+async fn rows_of<T: DeserializeOwned>(left: &mut Left, conn: &mut SourceConn, sql: &str) -> Result<Vec<T>, JobError> {
+    answer(left, conn, Statement { sql, params: Vec::new() }).await
 }
 
 /// How many values the JSON `text` has at the most: each of them opens a list or an object, or follows another one.
 fn values_of(text: &str) -> usize {
-    text.bytes().filter(|byte| matches!(byte, b'{' | b'[' | b',')).count()
+    weight::opened_outside_texts(text.as_bytes()).iter().sum()
 }
 
 /// The first column of each row. An answer that passes a limit is left there, however much of it would still come; the
 /// connection serves nothing after that.
 async fn answer<T: DeserializeOwned>(
-    left: &mut usize,
-    values_max: usize,
+    left: &mut Left,
     conn: &mut SourceConn,
     ask: Statement<'_>,
 ) -> Result<Vec<T>, JobError> {
-    let most = ANSWER_MAX.min(*left);
+    let most = ANSWER_MAX.min(left.bytes);
     let (mut texts, mut rows, mut bytes, mut values, mut over) = (Vec::new(), 0, 0, 0, false);
     let full = Notify::new();
     let mut take = |row: Vec<Option<String>>| {
         let text = row.into_iter().next().flatten().unwrap_or_else(|| "null".to_owned());
         (rows, bytes, values) = (rows + 1, bytes + text.len(), values + values_of(&text));
-        over = rows > ROWS_MAX || bytes > most || values > values_max;
+        over = rows > ROWS_MAX || bytes > most || values > left.values;
         if over {
             full.notify_one();
         } else {
@@ -319,7 +330,7 @@ async fn answer<T: DeserializeOwned>(
         return Err(JobError::new("source_invalid", "The source's catalog is larger than an import handles."));
     }
     answered.map_err(|e| query_error(&e))?;
-    *left -= bytes;
+    (left.bytes, left.values) = (left.bytes - bytes, left.values - values);
     texts
         .iter()
         .map(|text| {
@@ -350,7 +361,7 @@ pub async fn optional<T: DeserializeOwned>(conn: &mut SourceConn, sql: &str) -> 
 /// Opens the snapshot and reads everything the restore needs.
 pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
     snapshot(conn).await.map_err(|e| query_error(&e))?;
-    let mut left = CATALOG_MAX;
+    let mut left = Left::OF_CATALOG;
     let mut c = Catalog {
         extensions: rows_of(
             &mut left,
@@ -668,7 +679,7 @@ mod tests {
         }
 
         let (mut conn, _) = source(12, MIB);
-        let mut left = CATALOG_MAX;
+        let mut left = Left::OF_CATALOG;
         for of_both in [Ok(12), Ok(12), Err("source_invalid")] {
             assert_eq!(count(rows_of(&mut left, &mut conn, "SELECT").await), of_both);
         }
@@ -682,10 +693,10 @@ mod tests {
             let labels = |found: Vec<TypeRow>| found.iter().flat_map(|t| &t.labels).map(Vec::len).sum::<usize>();
             answer.map(labels).map_err(|e| e.code)
         };
-        // As many as a catalog may have, and a few more.
-        for (many, read) in [(500_000, Ok(1_000_002)), (530_000, Err("source_invalid"))] {
-            let (mut conn, _) = source_of(2, labels(many));
-            let mut left = CATALOG_MAX;
+        // As many as a catalog may have in all its answers, and more.
+        let mut left = Left::OF_CATALOG;
+        for read in [Ok(500_002), Ok(500_002), Err("source_invalid")] {
+            let (mut conn, _) = source_of(2, labels(250_000));
             assert_eq!(count(rows_of(&mut left, &mut conn, "SELECT").await), read);
         }
 
@@ -696,6 +707,9 @@ mod tests {
         assert_eq!(any(rows(&mut conn, "SELECT").await), Ok(1));
         let (mut conn, _) = source_of(1, short(MIB));
         assert_eq!(any(rows(&mut conn, "SELECT").await), Err("source_invalid"));
+        // What stands in a text is none: the code of a function is full of these signs.
+        let (mut conn, _) = source_of(3, format!("\"{}\"", "a, b, [c], {d}; ".repeat(MIB / 16)));
+        assert_eq!(any(rows(&mut conn, "SELECT").await), Ok(3));
         // The largest batch: 500 people of twelve fields, with five identities each.
         let identities = "{\"a\":0,\"b\":0},".repeat(5);
         let person = format!("{{{}\"identities\":[{identities}0]}}", "\"field\":\"text\",".repeat(12));
