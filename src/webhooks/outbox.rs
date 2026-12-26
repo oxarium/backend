@@ -50,6 +50,9 @@ crate::columns! {
     }
 }
 
+/// The columns of a [`Row`], in its order.
+type Columns = (Uuid, OffsetDateTime, String, Option<Uuid>, Option<String>);
+
 /// Rows moved per call.
 const BATCH: i64 = 200;
 /// And bytes of their payloads.
@@ -94,13 +97,12 @@ struct Payload {
 pub async fn relay(state: &AppState, workspace: Uuid, ws: &mut PgConnection, table: OutboxTable) -> AppResult<usize> {
     let mut ws_tx = ws.begin().await?;
     let sql = batch_sql(table, "id, created_at, type, project_id, payload");
-    let rows: Vec<(Uuid, OffsetDateTime, String, Option<Uuid>, Option<String>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(BATCH)
-            .bind(BATCH_BYTES)
-            .bind(PAYLOAD_MAX)
-            .fetch_all(&mut *ws_tx)
-            .await?;
+    let rows: Vec<Columns> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(BATCH)
+        .bind(BATCH_BYTES)
+        .bind(PAYLOAD_MAX)
+        .fetch_all(&mut *ws_tx)
+        .await?;
     if rows.is_empty() {
         return Ok(0);
     }
