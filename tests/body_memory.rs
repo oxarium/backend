@@ -384,9 +384,9 @@ async fn bodies_that_wait_for_room_take_little() {
              {process} KiB of the process\n",
             sum / clients
         ));
-        // As much as a socket may hold that nobody has read, 10 MiB of all that may wait. What comes byte by byte takes
-        // more, because each byte has a buffer of its own until the kernel puts them together: 16 MiB.
-        assert!(*most <= 256 && sum / clients * WAITING_MAX <= 17 << 10, "{held:?}");
+        // As much as a socket may hold that nobody has read, 10 MiB of all that may wait. What comes byte by byte is
+        // only said: each byte has a buffer of its own, and how many a connection may have is up to the machine.
+        assert!(piece == 1 || (*most <= 192 && sum / clients * WAITING_MAX <= 12 << 10), "{held:?}");
         drop((waiting, room));
         until(0).await;
     }

@@ -35,8 +35,9 @@ const WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 /// How often it looks.
 const LOOK: Duration = Duration::from_millis(50);
 /// So many bodies wait at the same time, a quarter of them of one person at most; one more is refused at once. Nobody
-/// reads what has come of them: the kernel holds that and counts it to the server, 128 KiB of each, and 208 of one that
-/// comes byte by byte (`tests/body_memory.rs`). So all that wait hold 10 MiB, and 16 at the worst.
+/// reads what has come of them: the kernel holds that and counts it to the server, 128 KiB of each, so 10 MiB of all
+/// (`tests/body_memory.rs`). Of one that comes byte by byte it keeps as much as `net.ipv4.tcp_rmem` lets a connection
+/// have, until all connections of the machine together reach `net.ipv4.tcp_mem`; the server's limit has room for that.
 pub const WAITING_MAX: usize = 80;
 /// How long a body may bring nothing.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
