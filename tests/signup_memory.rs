@@ -8,6 +8,7 @@ mod common;
 #[path = "common/two_projects.rs"]
 mod two_projects;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use common::stack::api_host;
@@ -46,8 +47,19 @@ async fn sign_up(site: &Site, from: usize, body: String) -> Answer {
     site.call_from(&peer, &host, Method::POST, "/auth/v1/signup", &key, Some(body)).await
 }
 
-/// So many answers of each kind (let in, no room and when to come again), and the most the process had meanwhile (MiB).
-async fn at_once(site: &Site, round: &str, data: &str) -> ([usize; 2], usize) {
+/// What came of so many at once.
+struct Round {
+    /// Let in.
+    entered: usize,
+    /// No room, and when to come again.
+    refused: usize,
+    /// The most that the process had meanwhile (MiB).
+    most: usize,
+    /// How many answers there were of each status, and the first text of each.
+    said: String,
+}
+
+async fn at_once(site: &Site, round: &str, data: &str) -> Round {
     from_here();
     let answers = join_all((0..AT_ONCE).map(|n| sign_up(site, n / 4, body(&format!("{round}{n}"), data)))).await;
     let most = kib("VmHWM:") >> 10;
@@ -55,7 +67,15 @@ async fn at_once(site: &Site, round: &str, data: &str) -> ([usize; 2], usize) {
     let no_room = |answer: &&Answer| {
         answer.status == StatusCode::SERVICE_UNAVAILABLE && answer.headers.contains_key("retry-after")
     };
-    ([entered, answers.iter().filter(no_room).count()], most)
+    let refused = answers.iter().filter(no_room).count();
+    let mut kinds: BTreeMap<u16, (usize, &str)> = BTreeMap::new();
+    for answer in &answers {
+        kinds.entry(answer.status.as_u16()).or_insert((0, &answer.text)).0 += 1;
+    }
+    let said = |(status, (n, text)): (&u16, &(usize, &str))| {
+        format!("{n} x {status}: {}\n", text.chars().take(300).collect::<String>())
+    };
+    Round { entered, refused, most, said: kinds.iter().map(said).collect() }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -69,9 +89,10 @@ async fn many_sign_ups_with_much_data_stay_within_their_room() {
     assert!(worst.len() <= 16 * 1024 && much.is_some(), "{} bytes: {much:?}", worst.len());
 
     // What so many take in any case: their hashes, connections, mails.
-    let ([entered, _], ordinary) = at_once(&site, "few", r#"{"name":"Ana"}"#).await;
-    assert!(entered > 0);
-    let ([entered, refused], most) = at_once(&site, "many", &worst).await;
+    let few = at_once(&site, "few", r#"{"name":"Ana"}"#).await;
+    assert!(few.entered > 0, "none of {AT_ONCE} was let in:\n{}", few.said);
+    let ordinary = few.most;
+    let Round { entered, refused, most, said } = at_once(&site, "many", &worst).await;
     assert_eq!(bodies.arriving(), (0, 0));
     // While they are there somebody else signs up as always.
     let (other, _) = tokio::join!(
@@ -95,7 +116,7 @@ async fn many_sign_ups_with_much_data_stay_within_their_room() {
     );
     // Not through `print!`: the harness shows that of a red test only.
     std::io::stderr().write_all(line.as_bytes()).unwrap();
-    assert!(entered > 0 && refused > AT_ONCE / 2, "{line}");
+    assert!(entered > 0 && refused > AT_ONCE / 2, "{line}{said}");
     // Eight more for what the allocator keeps.
     assert!(most <= ordinary + room + 8, "{line}");
     assert!(uncounted > ordinary + 2 * room, "the test proves nothing: {line}");

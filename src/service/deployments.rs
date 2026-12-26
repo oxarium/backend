@@ -81,6 +81,7 @@ fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment
         git: row.git,
         migrations: shown.shown_plan.map(|plan| plan.0),
         release_command: row.release_command,
+        awaited_images: shown.awaited_images.map(|awaited| awaited.0),
         approval_id: row.approval_id,
         schema_newer: row.schema_newer,
         created_by,
@@ -1415,7 +1416,7 @@ pub async fn start(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Dep
     load_view(state, id).await
 }
 
-/// `POST /v1/deployments/{id}/cancel`: until `migrating` starts.
+/// `POST /v1/deployments/{id}/cancel`: until `migrating` starts, and an app's update while it waits for its images.
 pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deployment> {
     let (row, access) = deployment_access(state, caller, id).await?;
     access.require_in_project(Action::DeploymentWrite, row.project_id)?;
@@ -1424,7 +1425,10 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<De
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, row.environment_id).await?.ok_or_else(AppError::not_found)?;
     let row = repo::compute::deployment(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
-    if !row.status.is_cancelable() {
+    // The controller starts its first container under the same lock.
+    let waits =
+        row.status == DeploymentStatus::Releasing && repo::compute::awaited_images(&mut *tx, id).await?.is_some();
+    if !row.status.is_cancelable() && !waits {
         return Err(if row.status.is_final() {
             AppError::conflict(ErrorCode::Conflict, "The deployment is already finished.")
         } else {
@@ -1440,9 +1444,13 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<De
         repo::approvals::decide(&mut *tx, approval_id, crate::domain::ApprovalStatus::Rejected, &audit.actor, note)
             .await?;
     }
+    let mut effects = Effects { attention: vec![env.id], ..Effects::default() };
+    if waits {
+        effects.merge(crate::compute::controller::take_back(&mut tx, state, &env, &row).await?);
+    }
     repo::compute::set_deployment_status(&mut *tx, id, &[row.status], DeploymentStatus::Canceled, None, None).await?;
     audit_created(&mut tx, &audit, &env, &row, "deployment.canceled", json!({ "from_status": row.status })).await?;
-    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    effects.commit(state, tx).await?;
     load_view(state, id).await
 }
 

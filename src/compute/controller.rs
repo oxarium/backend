@@ -1289,6 +1289,11 @@ async fn images(
     if needed.is_empty() {
         return Ok(Images::Here);
     }
+    let replaced = |i: &&AppInstanceRow| {
+        i.draining_since.is_none()
+            && (spec::of_a_stack(&i.spec) || services.iter().any(|s| s.service_id == i.service_id))
+    };
+    let before: Vec<&AppInstanceRow> = world.instances.iter().filter(replaced).collect();
     let mut asked = repo::prefetch::awaited_by(&mut *conn, d.id, node).await?;
     if asked.is_empty() {
         let mut images: Vec<&str> = Vec::with_capacity(needed.len());
@@ -1297,28 +1302,26 @@ async fn images(
                 images.push(image);
             }
         }
+        // What runs there is there. Of all others the server says it.
+        let runs = |image: &str| {
+            let has_it = |i: &&AppInstanceRow| {
+                i.node_id == node && i.spec["image"] == image && !matches!(&*i.state, "pending" | "pulling" | "failed")
+            };
+            before.iter().any(has_it)
+        };
+        let held: Vec<bool> = images.iter().map(|image| runs(image)).collect();
         // Another server was asked before when the app has found a new one meanwhile.
         let mut nodes = repo::prefetch::asked_by(&mut *conn, d.id).await?;
         nodes.push(node);
         repo::fleet::lock_nodes(conn, &nodes).await?;
-        repo::prefetch::await_images(&mut *conn, d.id, node, &images).await?;
+        repo::prefetch::await_images(&mut *conn, d.id, node, &images, &held).await?;
         cx.nodes.extend(nodes);
         asked = repo::prefetch::awaited_by(&mut *conn, d.id, node).await?;
     }
-    let replaced = |i: &&AppInstanceRow| {
-        i.draining_since.is_none()
-            && (spec::of_a_stack(&i.spec) || services.iter().any(|s| s.service_id == i.service_id))
-    };
-    let before: Vec<&AppInstanceRow> = world.instances.iter().filter(replaced).collect();
     if before.is_empty() {
         return Ok(Images::Here);
     }
-    let here = |image: &str| {
-        let has_it = |i: &&AppInstanceRow| {
-            i.node_id == node && i.spec["image"] == image && !matches!(&*i.state, "pending" | "pulling" | "failed")
-        };
-        before.iter().any(has_it) || asked.iter().any(|a| a.image == image && a.held_at.is_some())
-    };
+    let here = |image: &str| asked.iter().any(|a| a.image == image && a.held_at.is_some());
     let missing: Vec<(&str, &str)> =
         needed.iter().filter(|(_, image, _)| !here(image)).map(|(_, image, service)| (*image, *service)).collect();
     let Some((_, first)) = missing.first() else { return Ok(Images::Here) };
@@ -1335,18 +1338,36 @@ async fn images(
     Ok(Images::OnTheWay)
 }
 
-/// The release is over, and with it what its server was asked for. Locks the server: before any instance.
-async fn forget_images(conn: &mut PgConnection, cx: &mut Cx<'_>, d: &DeploymentRow) -> AppResult<()> {
+/// The release is over, and with it what its server was asked for: answers with the servers that hear of it. Locks
+/// them: before any instance.
+async fn forget_images(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<Vec<Uuid>> {
     if d.app_source_id.is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let nodes = repo::prefetch::asked_by(&mut *conn, d.id).await?;
     if !nodes.is_empty() {
         repo::fleet::lock_nodes(conn, &nodes).await?;
         repo::prefetch::forget_awaited(&mut *conn, d.id).await?;
-        cx.nodes.extend(nodes);
     }
-    Ok(())
+    Ok(nodes)
+}
+
+/// Somebody cancels a release that waits for its images ([`repo::compute::awaited_images`]): what serves goes on, and
+/// of the release is nothing left. The caller holds the environment's lock and ends the deployment.
+pub async fn take_back(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    d: &DeploymentRow,
+) -> AppResult<Effects> {
+    let nodes = forget_images(conn, d).await?;
+    repo::apps::delete_containers(&mut *conn, d.id).await?;
+    let mut effects =
+        Effects { bumped: repo::fleet::bump_generations(conn, &nodes, false).await?, ..Effects::default() };
+    if missed_a_rotation(conn, state, env, d).await? {
+        effects.restart.push(env.id);
+    }
+    Ok(effects)
 }
 
 /// Step 1 for one service; `false`: nothing fits and nothing can make room.
@@ -1403,7 +1424,7 @@ async fn switch(
     d: &DeploymentRow,
     services: &[DeploymentServiceRow],
 ) -> AppResult<()> {
-    forget_images(conn, cx, d).await?;
+    cx.nodes.extend(forget_images(conn, d).await?);
     let version = d.variables_version.unwrap_or(world.env.variables_version);
     let mut draining = Vec::new();
     let mut gone = Vec::new();
@@ -1503,7 +1524,7 @@ async fn fail(
     message: &'static str,
     detail: &str,
 ) -> AppResult<bool> {
-    forget_images(conn, cx, d).await?;
+    cx.nodes.extend(forget_images(conn, d).await?);
     let new: Vec<&AppInstanceRow> =
         world.instances.iter().chain(world.one_offs.iter()).filter(|i| i.deployment_id == d.id).collect();
     remove_instances(conn, cx, cap, &new).await?;
@@ -1536,19 +1557,29 @@ async fn fail(
     .await?;
     if changed {
         audit(conn, d, &world.env, "deployment.failed", json!({ "status_message": message })).await?;
-        // The release that serves goes on; it restarts if a managed value changed after it took
-        // its variables (compute.md: a rotation while this deployment migrated or released). Not
-        // when the restart itself failed: that would retry for as long as it fails.
-        if !d.is_rotation_restart()
-            && let Some(serving) = world.env.active_deployment_id
-            && serving != d.id
-            && let Some(row) = repo::compute::deployment(&mut *conn, serving).await?
-            && managed_changed(conn, cx.state, world.env.id, &row).await?
-        {
+        if missed_a_rotation(conn, cx.state, &world.env, d).await? {
             cx.restarts.push(world.env.id);
         }
     }
     Ok(true)
+}
+
+/// `d` ends without serving, and the release that serves goes on: whether that one has to restart, because a managed
+/// value changed after it took its variables (compute.md: a rotation while `d` migrated or released). Not when `d` is
+/// such a restart itself: that would retry for as long as it fails.
+async fn missed_a_rotation(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    d: &DeploymentRow,
+) -> AppResult<bool> {
+    let Some(serving) = env.active_deployment_id.filter(|id| *id != d.id && !d.is_rotation_restart()) else {
+        return Ok(false);
+    };
+    match repo::compute::deployment(&mut *conn, serving).await? {
+        Some(serving) => managed_changed(conn, state, env.id, &serving).await,
+        None => Ok(false),
+    }
 }
 
 /// The last report of a cron instance shows a run that has not finished.

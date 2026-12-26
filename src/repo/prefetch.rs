@@ -47,24 +47,27 @@ pub struct AwaitedImage {
     pub failed: Option<String>,
 }
 
-/// A release starts these images, each named once, on `node`, in this order. What another node was asked for
-/// before does not count here.
+/// A release starts these images, each named once, on `node`, in this order. `held`: which of them run there. What
+/// another node was asked for before does not count here.
 pub async fn await_images(
     db: impl PgExecutor<'_>,
     deployment_id: Uuid,
     node: Uuid,
     images: &[&str],
+    held: &[bool],
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO awaited_images (deployment_id, node_id, image, place) \
-         SELECT $1, $2, t.image, t.place::int FROM UNNEST($3::text[]) WITH ORDINALITY AS t(image, place) \
+        "INSERT INTO awaited_images (deployment_id, node_id, image, held_at, place) \
+         SELECT $1, $2, t.image, CASE WHEN t.held THEN now() END, t.place::int \
+         FROM UNNEST($3::text[], $4::bool[]) WITH ORDINALITY AS t(image, held, place) \
          ON CONFLICT (deployment_id, image) DO UPDATE \
-            SET node_id = EXCLUDED.node_id, asked_at = now(), held_at = NULL, failed = NULL \
+            SET node_id = EXCLUDED.node_id, asked_at = now(), held_at = EXCLUDED.held_at, failed = NULL \
             WHERE awaited_images.node_id <> EXCLUDED.node_id",
     )
     .bind(deployment_id)
     .bind(node)
     .bind(images)
+    .bind(held)
     .execute(db)
     .await
     .map(|_| ())

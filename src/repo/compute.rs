@@ -9,6 +9,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::compute::model::AwaitedImages;
 use crate::crypto::Sealed;
 use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
 
@@ -825,6 +826,21 @@ pub struct ShownDeployment {
     pub row: DeploymentRow,
     /// As Postgres wrote it.
     pub shown_plan: Option<Json<Box<RawValue>>>,
+    pub awaited_images: Option<Json<AwaitedImages>>,
+}
+
+/// Of the update of an app that waits for its images, and only as long as nothing of it has started: how many of them
+/// its server holds. It can be canceled until then, so this one condition decides both.
+macro_rules! awaited_images {
+    () => {
+        "CASE WHEN status = 'releasing' AND app_source_id IS NOT NULL THEN \
+           (SELECT jsonb_build_object('held', count(a.held_at), 'needed', count(*)) \
+            FROM awaited_images a WHERE a.deployment_id = deployments.id \
+            HAVING count(*) > 0 \
+               AND NOT EXISTS (SELECT 1 FROM deployment_services s \
+                               WHERE s.deployment_id = deployments.id AND s.phase <> 'pending')) \
+         END AS awaited_images"
+    };
 }
 
 /// The columns of a [`ShownDeployment`], with at most `$listed` findings in its plan and as many warnings: the first
@@ -834,6 +850,8 @@ macro_rules! shown_columns {
     ($listed:literal) => {
         concat!(
             deployment_columns!(),
+            ", ",
+            awaited_images!(),
             ", (SELECT (migration_plan - 'pending') || jsonb_build_object('pending', COALESCE(jsonb_agg( \
                   (file - 'findings' - 'warnings') || jsonb_build_object( \
                     'findings', jsonb_path_query_array(file, '$.findings[0 to $n]', \
@@ -877,6 +895,17 @@ pub async fn shown_deployment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Optio
         .bind(id)
         .fetch_optional(db)
         .await
+}
+
+/// The images that a deployment waits for, as [`awaited_images`] tells them. Read under the environment's lock it says
+/// whether the deployment can still be canceled.
+pub async fn awaited_images(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<AwaitedImages>, sqlx::Error> {
+    let awaited: Option<Option<Json<AwaitedImages>>> =
+        sqlx::query_scalar(concat!("SELECT ", awaited_images!(), " FROM deployments WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(awaited.flatten().map(|awaited| awaited.0))
 }
 
 /// Keyset page of an environment's deployments, newest first. Their plans
