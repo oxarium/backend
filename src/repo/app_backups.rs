@@ -461,11 +461,13 @@ pub async fn is_running(db: impl PgExecutor<'_>, set_id: Uuid) -> Result<bool, s
         .await
 }
 
-/// A backup that is made as soon as its server has the time. One that waits already is the one.
+/// A backup that is made as soon as its server has the time. One that waits already is the one; an update that
+/// waits for it still does.
 pub async fn want(db: impl PgExecutor<'_>, id: Uuid, set_id: Uuid, why: &str) -> Result<Uuid, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO app_backups (id, set_id, why, state) VALUES ($1, $2, $3, 'waiting') \
-         ON CONFLICT (set_id) WHERE state = 'waiting' DO UPDATE SET why = EXCLUDED.why RETURNING id",
+        "INSERT INTO app_backups AS b (id, set_id, why, state) VALUES ($1, $2, $3, 'waiting') \
+         ON CONFLICT (set_id) WHERE state = 'waiting' \
+         DO UPDATE SET why = CASE WHEN b.why = 'update' THEN b.why ELSE EXCLUDED.why END RETURNING id",
     )
     .bind(id)
     .bind(set_id)
@@ -474,15 +476,15 @@ pub async fn want(db: impl PgExecutor<'_>, id: Uuid, set_id: Uuid, why: &str) ->
     .await
 }
 
-/// What waits for this server the longest: `(backup, its set, why)`. While disks of an app come back
-/// from a backup, none is made of it.
+/// What waits for this server the longest: `(backup, its set, why)`. An update goes first: somebody waits for
+/// it. While disks of an app come back from a backup, none is made of it.
 pub async fn waiting(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Option<(Uuid, Uuid, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT b.id, b.set_id, b.why FROM app_backups b JOIN app_backup_sets s ON s.id = b.set_id \
          WHERE b.state = 'waiting' AND s.node_id = $1 \
            AND NOT EXISTS (SELECT 1 FROM app_restores r \
                            WHERE r.environment_id = s.environment_id AND r.state IN ('waiting', 'running', 'filled')) \
-         ORDER BY b.id LIMIT 1",
+         ORDER BY b.why <> 'update', b.id LIMIT 1",
     )
     .bind(node_id)
     .fetch_optional(db)
@@ -663,6 +665,55 @@ pub async fn follow(
     .execute(conn)
     .await
     .map(|_| ())
+}
+
+// ------------------------------------------------------------------ updates
+
+/// What an update of an app does about its disks, and what became of the backup that it waits for.
+#[derive(Clone, Debug, FromRow)]
+pub struct UpdateRow {
+    pub without_backup: bool,
+    /// Of its backup. None: there is none, or not any more.
+    pub state: Option<String>,
+    /// `<code>: <text>`
+    pub error: Option<String>,
+}
+
+pub async fn insert_update(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    without_backup: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO app_updates (deployment_id, without_backup) VALUES ($1, $2)")
+        .bind(deployment_id)
+        .bind(without_backup)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// None: this deployment is no update of an app in production.
+pub async fn update(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<UpdateRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.without_backup, b.state, b.error FROM app_updates u LEFT JOIN app_backups b ON b.id = u.backup_id \
+         WHERE u.deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn update_waits_for(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    backup_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE app_updates SET backup_id = $2 WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .bind(backup_id)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 // ------------------------------------------------------------------ operations

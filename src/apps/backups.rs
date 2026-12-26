@@ -23,6 +23,7 @@ use crate::objects::keys::{Principal, Root, app_prefix};
 use crate::repo;
 use crate::repo::app_backups::{AppRow, DiskRow, Ended, Known, Place, Running, Saved, SavedDisk, SetRow};
 use crate::repo::audit::Resource;
+use crate::repo::compute::DeploymentRow;
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
@@ -109,7 +110,7 @@ pub async fn turn(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppR
     let ended = repo::app_backups::ended(&mut *conn, node).await?;
     for of in &ended {
         match of.kind.as_str() {
-            BACKUP => settle(conn, of).await?,
+            BACKUP => environments.extend(settle(conn, of).await?),
             restores::RESTORE => environments.extend(restores::settle(conn, of).await?),
             _ => {}
         }
@@ -286,9 +287,10 @@ struct Tree {
     left_out: i64,
 }
 
-/// What came of a backup.
-async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<()> {
-    let Some(of) = repo::app_backups::running(&mut *conn, ended.id).await? else { return Ok(()) };
+/// What came of a backup. Answers with the environment, when an update waits for it.
+async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<Option<Uuid>> {
+    let Some(of) = repo::app_backups::running(&mut *conn, ended.id).await? else { return Ok(None) };
+    let waits = (of.why == "update").then_some(of.environment_id);
     if !ended.succeeded {
         let error = ended.why();
         let went_well = repo::app_backups::failed(&mut *conn, &of, error).await?;
@@ -296,7 +298,7 @@ async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<()> {
         if went_well || of.why != "night" {
             say_failed(conn, &of, error).await?;
         }
-        return Ok(());
+        return Ok(waits);
     }
     let made = ended.result.as_ref().map(Made::deserialize).transpose().unwrap_or_else(|err| {
         tracing::warn!(backup_id = %of.id, error = %err, "the agent's answer to a backup cannot be read");
@@ -334,7 +336,7 @@ async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<()> {
     if let Some(error) = made.not_deleted {
         tracing::warn!(set_id = %of.set_id, %error, "old backups of an app's disks could not be deleted; next time again");
     }
-    Ok(())
+    Ok(waits)
 }
 
 async fn say_failed(conn: &mut PgConnection, of: &Running, error: &str) -> AppResult<()> {
@@ -346,6 +348,74 @@ async fn say_failed(conn: &mut PgConnection, of: &Running, error: &str) -> AppRe
         .project(app.project_id)
         .meta(json!({ "environment_id": app.environment_id, "why": of.why, "error": error }));
     Ok(repo::audit::insert(&mut *conn, &event).await?)
+}
+
+// ------------------------------------------------------------------ before an update
+
+/// What stands between an update of an app and its beginning.
+pub enum Before {
+    Nothing,
+    /// This server is to back the disks up.
+    BackUp(Uuid),
+    /// It is at it, or something else goes first.
+    Wait,
+    /// `<code>: <text>`
+    Failed(String),
+}
+
+/// An update begins when the disks of its app are backed up. Where no backup can be made (without a storage, a
+/// disk, or an agent that knows how) none is waited for: the app's page says why it has none.
+pub async fn before_update(conn: &mut PgConnection, state: &AppState, of: &DeploymentRow) -> AppResult<Before> {
+    let Some(update) = repo::app_backups::update(&mut *conn, of.id).await? else { return Ok(Before::Nothing) };
+    if update.without_backup || storage::of(&mut *conn, state).await?.is_none() {
+        return Ok(Before::Nothing);
+    }
+    match (update.state.as_deref(), update.error) {
+        (Some("waiting" | "running"), _) => return Ok(Before::Wait),
+        (Some("done"), _) => return Ok(Before::Nothing),
+        // Nobody has tried: there is another place for it now, or nothing in it any more.
+        (Some("failed"), Some(error)) if !error.starts_with("moved:") && !error.starts_with("no_disks:") => {
+            return Ok(Before::Failed(error));
+        }
+        _ => {}
+    }
+    let disks = repo::app_backups::disks(&mut *conn, of.environment_id).await?;
+    let Some(node) = disks.iter().filter(|disk| disk.backed_up).find_map(|disk| disk.node_id) else {
+        return Ok(Before::Nothing);
+    };
+    let versions = repo::fleet::agent_versions(&mut *conn, &[node]).await?;
+    let knows = agent_knows(versions.get(&node).map(String::as_str), DISKS_SINCE);
+    Ok(if knows { Before::BackUp(node) } else { Before::Nothing })
+}
+
+/// Whether somebody wants an update without a backup of the disks that the app has.
+pub async fn none_before(conn: &mut PgConnection, of: &DeploymentRow) -> AppResult<bool> {
+    let update = repo::app_backups::update(&mut *conn, of.id).await?;
+    if !update.is_some_and(|update| update.without_backup) {
+        return Ok(false);
+    }
+    let disks = repo::app_backups::disks(&mut *conn, of.environment_id).await?;
+    Ok(disks.iter().any(|disk| disk.node_id.is_some()))
+}
+
+/// Asks this server for the backup that an update waits for. The caller holds the environment. `true`: the
+/// server has something new to do.
+pub async fn back_up_first(
+    conn: &mut PgConnection,
+    state: &AppState,
+    of: &DeploymentRow,
+    node: Uuid,
+) -> AppResult<bool> {
+    repo::fleet::lock_nodes(&mut *conn, &[node]).await?;
+    // Disks that were on their way back when the update took the place of that: nobody waits for them.
+    restores::end_over(&mut *conn, node).await?;
+    let place = storage::of(&mut *conn, state).await?.map(Place::of);
+    let app = repo::app_backups::app(&mut *conn, of.environment_id).await?;
+    let (Some(place), Some(app)) = (place, app) else { return Ok(false) };
+    let set = set_for(&mut *conn, state, &app, node, &place).await?;
+    let backup = want(&mut *conn, &set, "update").await?;
+    repo::app_backups::update_waits_for(&mut *conn, of.id, backup).await?;
+    next(conn, state, node).await
 }
 
 // ------------------------------------------------------------------ keys

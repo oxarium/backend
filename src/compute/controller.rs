@@ -21,6 +21,7 @@ use sqlx::{Connection, PgConnection};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::apps::backups::{self, Before};
 use crate::apps::containers::{self, Beginning, Databases, Prepared};
 use crate::apps::restores::{self, Gate};
 use crate::compute::config::{ServiceConfig, of_a_compose_file};
@@ -57,6 +58,8 @@ const DATABASE_WAIT: time::Duration = time::Duration::minutes(15);
 const PULL_WAIT: time::Duration = time::Duration::hours(1);
 /// A deployment whose images are fetched is looked at again this often.
 const PULL_RECHECK_S: f64 = 30.0;
+/// An update whose backup is made is looked at again this often. Whoever ends the backup queues it as well.
+const BACKUP_RECHECK_S: f64 = 60.0;
 
 /// What one pass left behind.
 #[derive(Debug, Default)]
@@ -572,17 +575,25 @@ async fn advance(
                     repo::migrations::set_needs_approval(&mut *conn, d.id).await?;
                 }
                 request_approval(conn, world, d).await?;
-                transition(conn, d, S::AwaitingApproval).await
-            } else {
-                transition(conn, d, S::Migrating).await
+                return transition(conn, d, S::AwaitingApproval).await;
             }
+            if d.app_source_id.is_some()
+                && let Some(acted) = back_up_first(conn, cx, cap, world, d).await?
+            {
+                return Ok(acted);
+            }
+            transition(conn, d, S::Migrating).await
         }
         S::AwaitingApproval => {
             let Some(approval_id) = d.approval_id else {
                 return fail(conn, cx, cap, world, d, "internal", "the approval of this deployment is missing").await;
             };
             match repo::compute::approval_state(&mut *conn, approval_id).await? {
-                Some((status, _)) if status == "approved" => transition(conn, d, S::Migrating).await,
+                Some((status, _)) if status == "approved" => {
+                    // The disks of an app are backed up first.
+                    let next = if d.app_source_id.is_some() { S::Planned } else { S::Migrating };
+                    transition(conn, d, next).await
+                }
                 Some((status, _)) if status == "rejected" => {
                     fail(conn, cx, cap, world, d, "approval_rejected", "").await
                 }
@@ -848,6 +859,9 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
         detail.push_str(&format!("; migrations: {}", pending.join(", ")));
     } else if files > 0 {
         detail.push_str("; no pending migrations");
+    }
+    if d.app_source_id.is_some() && backups::none_before(conn, d).await? {
+        detail.push_str("; without a backup of its disks first: there is no way back to what is in them now");
     }
     let requested_by = d.created_by();
     let approval = repo::approvals::insert(
@@ -1261,6 +1275,39 @@ async fn release_step(
         }
         Step::Fail { message, detail } => fail(conn, cx, cap, world, d, message, &detail).await,
     }
+}
+
+/// An update of an app has its disks backed up before it begins, as late as possible: after a person's yes, which
+/// may take days, and when all of its images are there. What the app writes until then is in the backup. None: the
+/// update goes on.
+async fn back_up_first(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+) -> AppResult<Option<bool>> {
+    let node = match backups::before_update(conn, cx.state, d).await? {
+        Before::Nothing => return Ok(None),
+        Before::Failed(why) => return fail(conn, cx, cap, world, d, "backup_failed", &why).await.map(Some),
+        Before::Wait => {
+            cx.again(BACKUP_RECHECK_S);
+            return Ok(Some(false));
+        }
+        Before::BackUp(node) => node,
+    };
+    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+    let configs: Vec<ServiceConfig> = services.iter().map(|s| ServiceConfig::from_stored(&s.config)).collect();
+    match images(conn, cx, world, d, &services, &configs, node).await? {
+        Images::Here => {}
+        Images::OnTheWay => return Ok(Some(false)),
+        Images::Missing(why) => return fail(conn, cx, cap, world, d, "image_pull_failed", &why).await.map(Some),
+    }
+    if backups::back_up_first(conn, cx.state, d, node).await? {
+        cx.nodes.insert(node);
+    }
+    cx.again(BACKUP_RECHECK_S);
+    Ok(Some(false))
 }
 
 /// Whether a release of an app may start its first containers.

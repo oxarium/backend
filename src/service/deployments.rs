@@ -1439,8 +1439,8 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<De
     let env = repo::compute::lock_environment(&mut tx, row.environment_id).await?.ok_or_else(AppError::not_found)?;
     let row = repo::compute::deployment(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
     // The controller starts its first container under the same lock.
-    let waits =
-        row.status == DeploymentStatus::Releasing && repo::compute::awaited_images(&mut *tx, id).await?.is_some();
+    let waits = matches!(row.status, DeploymentStatus::Planned | DeploymentStatus::Releasing)
+        && repo::compute::awaited_images(&mut *tx, id).await?.is_some();
     if !row.status.is_cancelable() && !waits {
         return Err(if row.status.is_final() {
             AppError::conflict(ErrorCode::Conflict, "The deployment is already finished.")
@@ -1474,11 +1474,14 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
     let Some(deployment_id) = locked.deployment_id else {
         return Err(AppError::internal("deployment approval without a deployment"));
     };
+    // The disks of an app are backed up first.
+    let of_an_app =
+        repo::compute::deployment(&mut *conn, deployment_id).await?.is_some_and(|d| d.app_source_id.is_some());
     let applied = repo::compute::set_deployment_status(
         &mut *conn,
         deployment_id,
         &[DeploymentStatus::AwaitingApproval],
-        DeploymentStatus::Migrating,
+        if of_an_app { DeploymentStatus::Planned } else { DeploymentStatus::Migrating },
         None,
         None,
     )

@@ -63,6 +63,8 @@ pub struct AppRequest {
     pub project_id: Option<String>,
     /// Of an install: the project's name.
     pub name: Option<String>,
+    /// Of an update: the disks of the app are not backed up first.
+    pub without_backup: bool,
 }
 
 /// What somebody says about an app beside its file.
@@ -412,6 +414,8 @@ struct Wanted<'a> {
     /// An API token wants it: production waits for a person's yes, its values too.
     by_token: bool,
     git: Option<Value>,
+    /// The disks of the app are not backed up first.
+    without_backup: bool,
 }
 
 fn changed_meanwhile() -> AppError {
@@ -505,7 +509,12 @@ async fn deploy(
     let new = repo::apps::NewSource { id, project_id: env.project_id, from, sealed: &sealed };
     repo::apps::insert_source(&mut *conn, &new).await?;
     let app = App { source_id: id, services, by_token: wanted.by_token, git: wanted.git };
-    release_app(conn, state, audit, env, app).await
+    let deployment = release_app(&mut *conn, state, audit, env, app).await?;
+    // An app that has never run has nothing yet that anybody could miss.
+    if env.kind == EnvironmentKind::Production && env.active_deployment_id.is_some() {
+        repo::app_backups::insert_update(&mut *conn, deployment.id, wanted.without_backup).await?;
+    }
+    Ok(deployment)
 }
 
 /// What becomes variables only when a person has said yes to the deployment. A variable that is there
@@ -669,7 +678,7 @@ pub async fn install(
     let mut tx = state.db.begin().await?;
     let made = projects::create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
     let env = repo::compute::lock_environment(&mut tx, made.production_id).await?.ok_or_else(AppError::not_found)?;
-    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git: None };
+    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git: None, without_backup: false };
     let deployment = deploy(&mut tx, state, &env, &app, wanted).await?;
     let mut effects = made.effects;
     effects.merge(Effects { attention: vec![env.id], ..Effects::default() });
@@ -724,7 +733,7 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Ap
     }
     let app = examine(state, caller.principal.person(), origin, known, said).await?;
     app.refuse(&space(state, &app.plan, true).await?)?;
-    start(state, caller, env.id, &app, None).await
+    start(state, caller, env.id, &app, None, req.without_backup).await
 }
 
 /// Writes a deployment into an environment that exists, and sets it going.
@@ -734,12 +743,13 @@ async fn start(
     environment_id: Uuid,
     app: &Examined,
     git: Option<Value>,
+    without_backup: bool,
 ) -> AppResult<Uuid> {
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
-    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git };
+    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git, without_backup };
     let deployment = deploy(&mut tx, state, &env, app, wanted).await?;
     Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
     Ok(deployment.id)
@@ -795,5 +805,5 @@ pub async fn deploy_file(
     let update = known.newest.is_some();
     let app = examine(state, caller.principal.person(), origin, known, said).await?;
     app.refuse(&space(state, &app.plan, update).await?)?;
-    start(state, caller, env.id, &app, git).await
+    start(state, caller, env.id, &app, git, false).await
 }

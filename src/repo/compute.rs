@@ -830,13 +830,14 @@ pub struct ShownDeployment {
 }
 
 /// Of the update of an app that waits for its images, and only as long as nothing of it has started: how many of them
-/// its server holds. It can be canceled until then, so this one condition decides both.
+/// its server holds. It can be canceled until then, so this one condition decides both. One in `planned` waits for the
+/// backup of its disks when it has them all, and that says by itself how far it is.
 macro_rules! awaited_images {
     () => {
-        "CASE WHEN status = 'releasing' AND app_source_id IS NOT NULL THEN \
+        "CASE WHEN status IN ('planned', 'releasing') AND app_source_id IS NOT NULL THEN \
            (SELECT jsonb_build_object('held', count(a.held_at), 'needed', count(*)) \
             FROM awaited_images a WHERE a.deployment_id = deployments.id \
-            HAVING count(*) > 0 \
+            HAVING count(*) > CASE WHEN deployments.status = 'planned' THEN count(a.held_at) ELSE 0 END \
                AND NOT EXISTS (SELECT 1 FROM deployment_services s \
                                WHERE s.deployment_id = deployments.id AND s.phase <> 'pending')) \
          END AS awaited_images"
