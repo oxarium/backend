@@ -32,7 +32,7 @@ const SHOWN: i64 = 200;
 #[derive(Serialize)]
 pub struct AppBackups {
     data: Vec<BackupRow>,
-    /// Why no more are made: `no_storage`, `no_disks`, `agent_too_old`.
+    /// Why no more are made: `no_storage`, `no_disks`, `disks_lost`, `agent_too_old`.
     reason: Option<&'static str>,
     #[serde(with = "time::serde::rfc3339::option")]
     next_at: Option<OffsetDateTime>,
@@ -109,6 +109,11 @@ fn home(disks: &[DiskRow]) -> Option<Uuid> {
     disks.iter().filter(|disk| disk.backed_up).find_map(|disk| disk.node_id)
 }
 
+/// Whether their server is gone.
+fn lost(disks: &[DiskRow]) -> bool {
+    disks.iter().any(|disk| disk.lost_at.is_some())
+}
+
 pub(super) async fn knows(conn: &mut PgConnection, node: Uuid) -> AppResult<bool> {
     let versions = repo::fleet::agent_versions(&mut *conn, &[node]).await?;
     Ok(agent_knows(versions.get(&node).map(String::as_str), DISKS_SINCE))
@@ -132,6 +137,7 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
         Some("no_storage")
     } else {
         match home(&disks) {
+            None if lost(&disks) => Some("disks_lost"),
             None => Some("no_disks"),
             Some(node) if !knows(&mut *conn, node).await? => Some("agent_too_old"),
             Some(_) => None,
@@ -190,7 +196,12 @@ async fn can(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResu
     storage::require(state)?;
     let no = |detail| AppError::conflict(ErrorCode::Conflict, detail);
     let disks = repo::app_backups::disks(&mut *conn, app.environment_id).await?;
-    let node = home(&disks).ok_or_else(|| no("This app has no disk to back up."))?;
+    let none = if lost(&disks) {
+        "The disks of this app went with a lost server."
+    } else {
+        "This app has no disk to back up."
+    };
+    let node = home(&disks).ok_or_else(|| no(none))?;
     if !knows(&mut *conn, node).await? {
         return Err(no("The server of this app runs an agent that cannot back up disks yet. Update it first."));
     }

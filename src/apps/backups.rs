@@ -90,7 +90,7 @@ async fn look(state: &AppState) -> AppResult<()> {
         }
         effects.commit(state, tx).await?;
     }
-    Ok(())
+    crate::service::app_restores::come_back(state).await
 }
 
 /// What has changed on a server.
@@ -396,6 +396,16 @@ pub async fn none_before(conn: &mut PgConnection, of: &DeploymentRow) -> AppResu
     }
     let disks = repo::app_backups::disks(&mut *conn, of.environment_id).await?;
     Ok(disks.iter().any(|disk| disk.node_id.is_some()))
+}
+
+/// Whether somebody wants the app to begin anew, because its disks went with a lost server.
+pub async fn begins_empty(conn: &mut PgConnection, of: &DeploymentRow) -> AppResult<bool> {
+    let update = repo::app_backups::update(&mut *conn, of.id).await?;
+    if !update.is_some_and(|update| update.empty_disks) {
+        return Ok(false);
+    }
+    let disks = repo::app_backups::disks(&mut *conn, of.environment_id).await?;
+    Ok(disks.iter().any(|disk| disk.lost_at.is_some()))
 }
 
 /// Asks this server for the backup that an update waits for. The caller holds the environment. `true`: the

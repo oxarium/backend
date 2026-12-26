@@ -1128,7 +1128,8 @@ async fn messages(server: &Server, environment: Uuid) -> Vec<(String, Value)> {
 #[tokio::test]
 async fn an_app_without_its_disks_waits_for_somebody() {
     let mut server = Server::start().await;
-    let (_, environment, deployment) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
     assert_eq!(server.finish(deployment).await["status"], "ready");
     let before = server.rest().await;
 
@@ -1136,18 +1137,22 @@ async fn an_app_without_its_disks_waits_for_somebody() {
     let done = server.restored(server.app.state.config.clone()).await;
     assert_eq!((done.nodes.len(), done.disk_lost), (1, 1), "{done:?}");
     assert!(server.rest().await.names().is_empty());
-    let named = |message: Value| {
-        [("db", message.clone()), ("setup", Value::Null), ("web", message)].map(|(name, m)| (name.to_owned(), m))
-    };
-    assert_eq!(messages(&server, environment).await, named(json!("disk_lost")));
+    assert_eq!(messages(&server, environment).await, lost(true));
+
+    // Nor does it because of a restart or an update that means something else.
+    let restart = format!("/v1/environments/{environment}/restart");
+    for path in [&restart, &format!("/v1/projects/{project}/app/update")] {
+        let r = server.app.post(path, &server.owner.auth, json!({})).await;
+        r.assert(StatusCode::CONFLICT, "disks_lost");
+    }
 
     // Somebody says that it begins anew, with the passwords that it had.
-    let d = server.finish(server.restart(environment, json!({})).await).await;
+    let d = server.finish(server.update(project, json!({ "empty_disks": true })).await).await;
     assert_eq!(d["status"], "ready", "{d}");
     let after = server.rest().await;
     assert_eq!(after.names(), ["db", "web"]);
     assert_eq!(password_in(after.spec("web")), password_in(before.spec("web")));
-    assert_eq!(messages(&server, environment).await, named(Value::Null));
+    assert_eq!(messages(&server, environment).await, lost(false));
 }
 
 /// One without a domain has other names on another machine, and the apps know them from their variables.
@@ -1703,4 +1708,247 @@ async fn an_update_is_backed_up_when_a_person_has_said_yes() {
     notes.saves(&notes.order("disks.backup").await, 50_000_000).await;
     let d = server.finish(update).await;
     assert_eq!(d["status"], "ready", "{d}");
+}
+
+// ------------------------------------------------------------------ after a lost server
+
+impl BackedUp {
+    /// The server is gone with the disks of the app, and another one has the backup of the platform.
+    async fn loses_its_server(&mut self) {
+        let config = self.server.app.state.config.clone();
+        let done = self.server.restored(config).await;
+        assert_eq!((done.nodes.len(), done.disk_lost), (1, 1), "{done:?}");
+        self.server.node.version = "0.7.0-sim".to_owned();
+        assert!(self.server.rest().await.names().is_empty());
+        assert_eq!(messages(&self.server, self.environment().await).await, lost(true));
+    }
+
+    async fn environment(&self) -> Uuid {
+        let production = "SELECT id FROM environments WHERE project_id = $1 AND kind = 'production'";
+        sqlx::query_scalar(production).bind(self.project).fetch_one(&self.server.app.owner_db).await.unwrap()
+    }
+
+    /// The minute is over.
+    async fn tick(&self) {
+        backups::tick(&self.server.app.state).await;
+    }
+
+    /// The restore that the page of the app shows, and the deployment that waits for it.
+    async fn comes_back(&self, state: &str) -> (Value, Uuid) {
+        let restore = self.page().await["restore"].clone();
+        assert_eq!((&restore["state"], &restore["undo"]), (&json!(state), &json!(false)), "{restore}");
+        let deployment = restore["deployment_id"].as_str().unwrap().parse().unwrap();
+        (restore, deployment)
+    }
+
+    /// Nothing starts the app with empty disks by accident.
+    async fn is_refused(&self, body: Value) {
+        let r = self.server.app.post(&self.path("update"), &self.server.owner.auth, body).await;
+        r.assert(StatusCode::CONFLICT, "disks_lost");
+    }
+}
+
+/// What the services of `NOTES` say while its disks are lost, and when it runs again.
+fn lost(lost: bool) -> Vec<(String, Value)> {
+    let message = if lost { json!("disk_lost") } else { Value::Null };
+    [("db", message.clone()), ("setup", Value::Null), ("web", message)].map(|(name, m)| (name.to_owned(), m)).into()
+}
+
+#[tokio::test]
+async fn an_app_comes_back_after_a_lost_server() {
+    let mut notes = BackedUp::start().await;
+    let backup = notes.back_up(50_000_000).await;
+    let before = notes.server.rest().await;
+    notes.loses_its_server().await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let page = notes.page().await;
+    assert_eq!((&page["reason"], &page["restore"]), (&json!("disks_lost"), &Value::Null), "{page}");
+    assert_eq!((&page["data"][0]["id"], &page["data"][0]["state"]), (&json!(backup), &json!("done")));
+    let r = server.app.post_empty(&notes.path("backups"), &owner.auth).await;
+    r.assert(StatusCode::CONFLICT, "conflict");
+
+    // No server has the room on its disk.
+    let free = async |bytes: i64| {
+        let says = "UPDATE nodes SET usage = usage || jsonb_build_object('disk_bytes_available', $1::bigint) \
+                    WHERE status <> 'removed'";
+        sqlx::query(says).bind(bytes).execute(&server.app.owner_db).await.unwrap();
+    };
+    free(1 << 30).await;
+    notes.tick().await;
+    assert_eq!(notes.page().await["restore"], Value::Null);
+    let r = notes.asks(&owner.auth, json!({ "backup_id": backup })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["code"], "does_not_fit");
+
+    // Then one has it, and the newest backup comes back by itself.
+    free(95 << 30).await;
+    notes.tick().await;
+    let order = notes.order("disks.restore").await;
+    let of = &order["params"];
+    assert_eq!((&of["newest"], &of["backup_id"]), (&json!(true), &Value::Null), "a newer one than this console knows");
+    let names: Vec<&Value> = of["disks"].as_array().unwrap().iter().map(|disk| &disk["name"]).collect();
+    assert_eq!(names, ["data", "files"]);
+    let (restore, deployment) = notes.comes_back("running").await;
+    assert_eq!(restore["backup_id"], Value::Null);
+    let begun =
+        "SELECT actor_type || ' ' || (metadata->>'cause') FROM audit_events WHERE action = 'app.restore_started'";
+    let begun: String = sqlx::query_scalar(begun).fetch_one(&server.app.owner_db).await.unwrap();
+    assert_eq!(begun, "system server_lost");
+
+    // Until they are there nothing begins, also not anew.
+    for _ in 0..2 {
+        notes.tick().await;
+        assert!(server.rest().await.names().is_empty());
+    }
+    assert_eq!(messages(server, notes.environment().await).await, lost(true));
+    assert_eq!(server.deployment(deployment).await["status"], "planned");
+    let second = server.file(&second_version());
+    for body in [json!({}), json!({ "compose": second }), json!({ "empty_disks": true })] {
+        notes.is_refused(body).await;
+    }
+
+    let result = json!({ "backup_id": backup, "disks": ["data", "files"], "files": 6, "bytes": 3000, "left_out": 0 });
+    notes.says(&order, json!({ "state": "succeeded", "result": result })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert_eq!(after.names(), ["db", "web"]);
+    assert_eq!(password_in(after.spec("web")), password_in(before.spec("web")));
+    let mut runs_with: Vec<String> =
+        ["db", "web"].iter().flat_map(|name| disks_of(after.spec(name))).map(|(id, _)| id.to_owned()).collect();
+    runs_with.sort_unstable();
+    assert_eq!(runs_with, disks_in(std::slice::from_ref(&order)));
+    assert_eq!(messages(server, notes.environment().await).await, lost(false));
+
+    // There is nothing to go back to, and the next backup is one of this server.
+    let (restore, _) = notes.comes_back("done").await;
+    assert_eq!(restore["backup_id"], json!(backup));
+    let page = notes.page().await;
+    assert_eq!((&page["reason"], &page["undo_until"]), (&Value::Null, &Value::Null), "{page}");
+    let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
+    r.assert(StatusCode::CONFLICT, "no_rollback_target");
+    let update = server.update(notes.project, json!({ "compose": second })).await;
+    server.settle().await;
+    server.run().await;
+    server.settle().await;
+    let next = notes.order("disks.backup").await;
+    assert_ne!(next["params"]["set_id"], of["set_id"]);
+    notes.saves(&next, 50_000_000).await;
+    assert_eq!(server.finish(update).await["status"], "ready");
+}
+
+#[tokio::test]
+async fn a_storage_that_does_not_answer_is_asked_again() {
+    let mut notes = BackedUp::start().await;
+    notes.back_up(50_000_000).await;
+    notes.loses_its_server().await;
+    let server = &notes.server;
+    let fails = async |why: &str| {
+        notes.tick().await;
+        let order = notes.order("disks.restore").await;
+        notes.says(&order, json!({ "state": "failed", "message": why })).await;
+        let (_, deployment) = notes.comes_back("failed").await;
+        let d = server.finish(deployment).await;
+        assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("restore_failed")), "{d}");
+        assert_eq!(d["status_detail"], why);
+        notes.tick().await;
+        assert!(notes.orders("disks.restore").await.is_empty());
+    };
+    let an_hour_later = async || {
+        let later = "UPDATE app_restores SET finished_at = finished_at - interval '1 hour'";
+        sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    };
+
+    fails("storage_unreachable: the backup storage does not answer").await;
+    an_hour_later().await;
+    // Nobody can read them any more: that does not get better by itself.
+    fails("damaged: a block of this backup is not as it was written").await;
+    an_hour_later().await;
+    notes.tick().await;
+    assert!(notes.orders("disks.restore").await.is_empty());
+
+    // A person says that it begins anew.
+    notes.is_refused(json!({})).await;
+    let (environment, auth) = (notes.environment().await, &server.owner.auth);
+    let r = server.app.post(&format!("/v1/environments/{environment}/restart"), auth, json!({})).await;
+    r.assert(StatusCode::CONFLICT, "disks_lost");
+    let d = server.finish(server.update(notes.project, json!({ "empty_disks": true })).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(server.rest().await.names(), ["db", "web"]);
+    assert_eq!(messages(server, environment).await, lost(false));
+    notes.tick().await;
+    assert!(notes.orders("disks.restore").await.is_empty());
+    assert_eq!(notes.page().await["reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_person_chooses_another_backup_after_a_lost_server() {
+    let mut notes = BackedUp::start().await;
+    let backup = notes.back_up(50_000_000).await;
+    let update = json!({ "compose": notes.server.file(&second_version()), "without_backup": true });
+    let update = notes.server.update(notes.project, update).await;
+    assert_eq!(notes.server.finish(update).await["status"], "ready");
+    notes.server.rest().await;
+    notes.back_up(50_000_000).await;
+    let config = notes.server.app.state.config.clone();
+    assert_eq!(notes.server.restored(config).await.disk_lost, 1);
+    notes.server.node.version = "0.7.0-sim".to_owned();
+    notes.server.run().await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let deployments = format!("/v1/environments/{}/deployments", notes.environment().await);
+    let versions = async || server.app.get(&deployments, &owner.auth).await.body["data"].as_array().unwrap().len();
+
+    // It is on its way, and somebody wants another one.
+    notes.tick().await;
+    let order = notes.order("disks.restore").await;
+    let (_, deployment) = notes.comes_back("running").await;
+    let r = notes.asks(&owner.auth, json!({ "backup_id": backup })).await;
+    r.assert(StatusCode::CONFLICT, "deployment_in_progress");
+    let r = server.app.post_empty(&format!("/v1/deployments/{deployment}/cancel"), &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    notes.fills(&order).await;
+    let made = versions().await;
+    for _ in 0..2 {
+        server.settle().await;
+        notes.tick().await;
+    }
+    assert_eq!(versions().await, made, "nobody helps by itself any more");
+    assert!(server.rest().await.names().is_empty());
+
+    // The version of then comes with it. It had no `uploads`.
+    let r = notes.asks(&owner.auth, json!({ "backup_id": backup })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["kept_disks"], &r.body["empty_disks"]), (&json!([]), &json!([])));
+    let order = notes.order("disks.restore").await;
+    assert_eq!(order["params"]["backup_id"], json!(backup));
+    notes.fills(&order).await;
+    let d = server.finish(r.id_at("/deployment_id")).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let after = server.rest().await;
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:1@"), "{}", after.spec("web"));
+    let (data, _) = disks_of(after.spec("db"))[0];
+    assert!(disks_in(&[order]).contains(&data.to_owned()));
+    assert_eq!(notes.page().await["undo_until"], Value::Null);
+}
+
+#[tokio::test]
+async fn beginning_anew_needs_a_yes_in_production() {
+    let mut notes = BackedUp::start().await;
+    notes.loses_its_server().await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let scopes = ["projects:read", "deployments:write"];
+    let (_, token) = server.app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+    let r = server.app.post(&notes.path("update"), &token, json!({ "empty_disks": true })).await;
+    r.assert(StatusCode::CREATED, "");
+    let update = r.id_at("/deployment_id");
+    let d = server.finish(update).await;
+    assert_eq!(d["status"], "awaiting_approval", "{d}");
+    let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
+    let seen = server.app.get(&approval, &owner.auth).await;
+    let words = seen.body["resource"]["detail"].as_str().unwrap();
+    let said = "; with empty disks, because its own went with a lost server: whoever opens it first owns it";
+    assert!(words.ends_with(said), "{words}");
+    server.app.post_empty(&format!("{approval}/approve"), &owner.auth).await.assert(StatusCode::OK, "");
+    assert_eq!(server.finish(update).await["status"], "ready");
+    assert_eq!(server.rest().await.names(), ["db", "web"]);
 }

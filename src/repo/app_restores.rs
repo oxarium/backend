@@ -190,7 +190,8 @@ pub async fn disks(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<VolumeRo
     .await
 }
 
-/// The last restore of an environment that somebody can take back: for a day.
+/// The last restore of an environment that somebody can take back: for a day, and only while all disks from
+/// before it are there.
 pub async fn last(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<RestoreRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         restore_select!(),
@@ -198,6 +199,9 @@ pub async fn last(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Optio
            AND r.finished_at > now() - interval '24 hours' \
            AND NOT EXISTS (SELECT 1 FROM app_restores l WHERE l.environment_id = $1 AND l.id > r.id \
                              AND l.undoes IS NULL AND l.state IN ('done', 'undone')) \
+           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(r.disks) AS x(disk) \
+                           LEFT JOIN service_volumes v ON v.id = (x.disk->>'old')::uuid \
+                           WHERE x.disk ? 'old' AND (v.node_id IS DISTINCT FROM r.node_id OR v.lost_at IS NOT NULL)) \
          ORDER BY r.id DESC LIMIT 1"
     ))
     .bind(environment_id)
@@ -246,6 +250,97 @@ pub async fn shown(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Opti
     ))
     .bind(environment_id)
     .fetch_optional(db)
+    .await
+}
+
+// ------------------------------------------------------------------ after a lost server
+
+/// The apps whose disks went with a server and are in backups, and that wait for no restore: the smallest first.
+pub async fn without_disks(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT e.id FROM environments e JOIN project_apps a ON a.project_id = e.project_id \
+         WHERE e.kind = 'production' AND e.active_deployment_id IS NOT NULL \
+           AND e.id IN (SELECT environment_id FROM service_volumes \
+                        WHERE lost_at IS NOT NULL AND deleted_at IS NULL AND backed_up) \
+           AND EXISTS (SELECT 1 FROM app_backup_sets s WHERE s.environment_id = e.id) \
+           AND NOT EXISTS (SELECT 1 FROM app_restores r WHERE r.environment_id = e.id AND r.state IN ",
+        open!(),
+        ") ORDER BY (SELECT b.bytes FROM app_backups b JOIN app_backup_sets s ON s.id = b.set_id \
+                     WHERE s.environment_id = e.id AND b.state = 'done' ORDER BY b.id DESC LIMIT 1) NULLS LAST, e.id"
+    ))
+    .fetch_all(db)
+    .await
+}
+
+/// A time that the disks of an app were to come back, and what became of it.
+#[derive(Clone, Debug, FromRow)]
+pub struct Tried {
+    pub set_id: Option<Uuid>,
+    /// Nobody has asked for it: a server was lost.
+    pub by_itself: bool,
+    /// The word of its failure. None: it has not failed.
+    pub why: Option<String>,
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+pub async fn tried(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    since: OffsetDateTime,
+) -> Result<Vec<Tried>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.set_id, r.finished_at, CASE WHEN r.state = 'failed' THEN split_part(r.error, ':', 1) END AS why, \
+                coalesce(d.created_by_type = 'system', true) AS by_itself \
+         FROM app_restores r LEFT JOIN deployments d ON d.id = r.deployment_id \
+         WHERE r.environment_id = $1 AND r.created_at >= $2 ORDER BY r.id",
+    )
+    .bind(environment_id)
+    .bind(since)
+    .fetch_all(db)
+    .await
+}
+
+/// The restores of apps that have no container now: each is to run on the server that fills its disks.
+pub async fn awaited(db: impl PgExecutor<'_>) -> Result<Vec<RestoreRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        restore_select!(),
+        "JOIN deployments d ON d.id = r.deployment_id WHERE r.state IN ",
+        open!(),
+        " AND d.status NOT IN ",
+        gone!(),
+        " AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.environment_id = r.environment_id)"
+    ))
+    .fetch_all(db)
+    .await
+}
+
+/// About what the disks of a backup take on a server. `backup_id` None: of the newest one of its set. 0: nobody
+/// here knows it.
+pub async fn disk_bytes(db: impl PgExecutor<'_>, set_id: Uuid, backup_id: Option<Uuid>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum((x.disk->>'disk_bytes')::bigint), 0)::bigint \
+         FROM (SELECT disks FROM app_backups WHERE set_id = $1 AND state = 'done' AND ($2::uuid IS NULL OR id = $2) \
+               ORDER BY id DESC LIMIT 1) b CROSS JOIN LATERAL jsonb_array_elements(b.disks) AS x(disk)",
+    )
+    .bind(set_id)
+    .bind(backup_id)
+    .fetch_one(db)
+    .await
+}
+
+/// Whether the disks of an environment are on their way back. Not any more once its deployment is over, also
+/// before anybody has written that down.
+pub async fn is_on_its_way(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM app_restores r JOIN deployments d ON d.id = r.deployment_id \
+                        WHERE r.environment_id = $1 AND r.state IN ",
+        open!(),
+        " AND d.status NOT IN ",
+        gone!(),
+        ")"
+    ))
+    .bind(environment_id)
+    .fetch_one(db)
     .await
 }
 

@@ -103,6 +103,8 @@ pub enum ErrorCode {
     VolumeInUse,
     /// A backup of this app is being made (app-backups.md).
     BackupRunning,
+    /// The disks of this app went with a lost server.
+    DisksLost,
     // Imports (migration.md).
     ImportInProgress,
     ImportNotReady,
@@ -212,6 +214,7 @@ impl ErrorCode {
             Self::ComposeNotSupported => "compose_not_supported",
             Self::VolumeInUse => "volume_in_use",
             Self::BackupRunning => "backup_running",
+            Self::DisksLost => "disks_lost",
             Self::AuthNotReady => "auth_not_ready",
             Self::AuthDisabled => "auth_disabled",
             Self::NotInPreview => "not_in_preview",

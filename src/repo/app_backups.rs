@@ -58,13 +58,15 @@ pub struct DiskRow {
     pub name: String,
     pub node_id: Option<Uuid>,
     pub backed_up: bool,
+    /// Since when its server is gone, and what was on it.
+    pub lost_at: Option<OffsetDateTime>,
 }
 
-/// The disks of an environment, but not those that went with their server.
+/// The disks of an environment, also those that went with their server: until others take their place.
 pub async fn disks(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<DiskRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, key, name, node_id, backed_up FROM service_volumes \
-         WHERE environment_id = $1 AND deleted_at IS NULL AND lost_at IS NULL ORDER BY name, id",
+        "SELECT id, key, name, node_id, backed_up, lost_at FROM service_volumes \
+         WHERE environment_id = $1 AND deleted_at IS NULL ORDER BY name, id",
     )
     .bind(environment_id)
     .fetch_all(db)
@@ -239,6 +241,14 @@ pub async fn open_set(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<O
     sqlx::query_as(concat!(set_select!(), "WHERE environment_id = $1 AND ended_at IS NULL"))
         .bind(environment_id)
         .fetch_optional(db)
+        .await
+}
+
+/// All sets of an environment, the newest first.
+pub async fn sets_of(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<SetRow>, sqlx::Error> {
+    sqlx::query_as(concat!(set_select!(), "WHERE environment_id = $1 ORDER BY id DESC"))
+        .bind(environment_id)
+        .fetch_all(db)
         .await
 }
 
@@ -679,6 +689,7 @@ pub async fn follow(
 #[derive(Clone, Debug, FromRow)]
 pub struct UpdateRow {
     pub without_backup: bool,
+    pub empty_disks: bool,
     /// Of its backup. None: there is none, or not any more.
     pub state: Option<String>,
     /// `<code>: <text>`
@@ -689,10 +700,12 @@ pub async fn insert_update(
     db: impl PgExecutor<'_>,
     deployment_id: Uuid,
     without_backup: bool,
+    empty_disks: bool,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO app_updates (deployment_id, without_backup) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO app_updates (deployment_id, without_backup, empty_disks) VALUES ($1, $2, $3)")
         .bind(deployment_id)
         .bind(without_backup)
+        .bind(empty_disks)
         .execute(db)
         .await
         .map(|_| ())
@@ -701,8 +714,8 @@ pub async fn insert_update(
 /// None: this deployment is no update of an app in production.
 pub async fn update(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<UpdateRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT u.without_backup, b.state, b.error FROM app_updates u LEFT JOIN app_backups b ON b.id = u.backup_id \
-         WHERE u.deployment_id = $1",
+        "SELECT u.without_backup, u.empty_disks, b.state, b.error \
+         FROM app_updates u LEFT JOIN app_backups b ON b.id = u.backup_id WHERE u.deployment_id = $1",
     )
     .bind(deployment_id)
     .fetch_optional(db)

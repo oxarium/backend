@@ -1,15 +1,20 @@
 //! Disks of an app that come back from a backup, because somebody asks for it (app-backups.md "Restore"): which
 //! of them, with which version of the app, and whether its server has the room. The same backwards within a day.
+//! And by itself, when they went with a lost server.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use sqlx::types::Json;
+use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use crate::apps::restores::Lost;
 use crate::apps::source::{self, Draft, Source};
 use crate::apps::{backups, restores};
+use crate::compute::config::of_a_compose_file;
+use crate::compute::controller::Homes;
 use crate::compute::ensure_enabled;
 use crate::db::storage;
 use crate::domain::{Actor, ApprovalAction, DeploymentStatus};
@@ -19,7 +24,7 @@ use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo;
 use crate::repo::app_backups::{AppRow, DiskRow};
-use crate::repo::app_restores::{Backup, Comes, RestoreRow};
+use crate::repo::app_restores::{Backup, Comes, RestoreRow, Tried};
 use crate::repo::audit::Resource;
 use crate::repo::compute::{DeploymentRow, EnvRow};
 use crate::service::app_backups::{app_of, hold, knows};
@@ -90,7 +95,7 @@ pub struct Begun {
     empty_disks: Vec<String>,
 }
 
-fn conflict(detail: &'static str) -> AppError {
+fn conflict(detail: impl Into<String>) -> AppError {
     AppError::conflict(ErrorCode::Conflict, detail)
 }
 
@@ -188,6 +193,8 @@ struct Plan {
     empty: Vec<String>,
     /// The keys of those that the app has in no backup.
     not_backed_up: Vec<String>,
+    /// Those that the app has stay beside them for a day. They are not there when they went with a lost server.
+    beside: bool,
 }
 
 impl Plan {
@@ -217,7 +224,7 @@ async fn plan(conn: &mut PgConnection, state: &AppState, app: &AppRow, ask: &Ask
         return Err(conflict("The storage with this backup is not connected to this installation any more."));
     }
     let disks = repo::app_backups::disks(&mut *conn, app.environment_id).await?;
-    let node = home(conn, app, &disks).await?;
+    let node = home(conn, app, &disks, &from).await?;
     if !knows(conn, node).await? {
         return Err(conflict(
             "The server of this app runs an agent that cannot bring disks back yet. Update it first.",
@@ -245,14 +252,26 @@ async fn nothing_open(conn: &mut PgConnection, app: &AppRow) -> AppResult<()> {
     Err(AppError::conflict(ErrorCode::DeploymentInProgress, "A deployment of this app is in progress."))
 }
 
-/// The server that has the app's disks, or its containers when it has no disk.
-async fn home(conn: &mut PgConnection, app: &AppRow, disks: &[DiskRow]) -> AppResult<Uuid> {
+/// The server that has the app's disks, or its containers when it has no disk. Another one when that one is lost.
+async fn home(conn: &mut PgConnection, app: &AppRow, disks: &[DiskRow], from: &Backup) -> AppResult<Uuid> {
     if let Some(node) = disks.iter().find_map(|disk| disk.node_id) {
         return Ok(node);
     }
     let instances = repo::compute::instances_of_environment(&mut *conn, app.environment_id).await?;
-    let node = instances.first().map(|instance| instance.node_id);
-    node.ok_or_else(|| conflict("This app is on no server now. Start it first."))
+    if let Some(instance) = instances.first() {
+        return Ok(instance.node_id);
+    }
+    if disks.iter().all(|disk| disk.lost_at.is_none()) {
+        return Err(conflict("This app is on no server now. Start it first."));
+    }
+    let needs: i64 = from.disks.iter().filter_map(|disk| disk.disk_bytes).sum();
+    let mut homes = Homes::now(conn).await?;
+    let mut found = homes.find(conn, app.environment_id, needs).await?;
+    if found.is_err() {
+        // One without the room on its disk is named with what it has ([`has_room`]).
+        found = homes.find(conn, app.environment_id, 0).await?;
+    }
+    found.map_err(|why| conflict(format!("No server can take this app: {why}.")))
 }
 
 /// An earlier version that the app is to start with. None: it is the one that runs.
@@ -294,8 +313,8 @@ async fn mounts(
     Ok(draft.plan().ok().map(volumes))
 }
 
-/// Which disks come, which stay and which begin empty. `disks`: what the app has. `named`: what the version
-/// has. What neither knows is not brought back.
+/// Which disks come, which stay and which begin empty. `disks`: what the app has, or had on a lost server. `named`:
+/// what the version has. What neither knows is not brought back.
 fn disks_of(
     from: Backup,
     node: Uuid,
@@ -303,23 +322,29 @@ fn disks_of(
     disks: &[DiskRow],
     named: Option<&[(String, String)]>,
 ) -> AppResult<Plan> {
-    let there = |key: &str| disks.iter().find(|disk| disk.key == key);
+    let has = |key: &str| disks.iter().find(|disk| disk.key == key);
     let name_of = |key: &str| named.unwrap_or_default().iter().find(|(named, _)| named == key).map(|(_, name)| name);
     let mounted = |key: &str| named.is_none() || name_of(key).is_some();
     let mut comes = Vec::new();
-    for disk in from.disks.iter().filter(|disk| there(&disk.key).is_some() || mounted(&disk.key)) {
-        let name = there(&disk.key).map(|disk| &disk.name).or(name_of(&disk.key)).unwrap_or(&disk.name).clone();
+    for disk in from.disks.iter().filter(|disk| has(&disk.key).is_some() || mounted(&disk.key)) {
+        let name = has(&disk.key).map(|disk| &disk.name).or(name_of(&disk.key)).unwrap_or(&disk.name).clone();
         comes.push(Comes { key: disk.key.clone(), name, new: Some(Uuid::now_v7()), old: None });
     }
     if comes.is_empty() {
         return Err(conflict("The app has none of the disks in this backup any more."));
     }
     let stays = |key: &str| !comes.iter().any(|disk| disk.key == key);
-    let kept = disks.iter().filter(|disk| mounted(&disk.key) && stays(&disk.key)).map(|disk| disk.name.clone());
-    let empty = named.unwrap_or_default().iter().filter(|(key, _)| stays(key) && there(key).is_none());
-    let (kept, empty) = (kept.collect(), empty.map(|(_, name)| name.clone()).collect());
+    let (lost, there): (Vec<&DiskRow>, Vec<&DiskRow>) = disks.iter().partition(|disk| disk.lost_at.is_some());
+    let kept = there.iter().filter(|disk| mounted(&disk.key) && stays(&disk.key)).map(|disk| disk.name.clone());
+    // The version has them, and nobody has what was in them.
+    let new = |key: &str| stays(key) && !there.iter().any(|disk| disk.key == key);
+    let empty: Vec<String> = match named {
+        Some(named) => named.iter().filter(|(key, _)| new(key)).map(|(_, name)| name.clone()).collect(),
+        None => lost.iter().filter(|disk| new(&disk.key)).map(|disk| disk.name.clone()).collect(),
+    };
+    let (kept, beside) = (kept.collect(), !there.is_empty());
     let not_backed_up = disks.iter().filter(|disk| !disk.backed_up).map(|disk| disk.key.clone()).collect();
-    Ok(Plan { from, node, version, comes, kept, empty, not_backed_up })
+    Ok(Plan { from, node, version, comes, kept, empty, not_backed_up, beside })
 }
 
 /// The old disks stay for a day, so there has to be room for both. The agent looks once more, and stops before
@@ -335,10 +360,10 @@ async fn has_room(conn: &mut PgConnection, plan: &Plan) -> AppResult<()> {
         return Ok(());
     }
     let detail = format!(
-        "The disks of this backup need {} MB, and the app's server has {} MB for them. The disks of now stay for a \
-         day beside them.",
+        "The disks of this backup need {} MB, and the app's server has {} MB for them.{}",
         needs.saturating_add(999_999) / 1_000_000,
-        free / 1_000_000
+        free / 1_000_000,
+        if plan.beside { " The disks of now stay for a day beside them." } else { "" }
     );
     Err(AppError::validation(vec![FieldError::does_not_fit("backup_id", "disk", free)]).with_detail(detail))
 }
@@ -355,7 +380,7 @@ async fn begin(
     ask: &Ask,
     extra: Value,
 ) -> AppResult<(Begun, Effects)> {
-    let Plan { from, node, version, comes, kept, empty, not_backed_up } = plan(conn, state, app, ask).await?;
+    let Plan { from, node, version, comes, kept, empty, not_backed_up, .. } = plan(conn, state, app, ask).await?;
     let deployment_id = deploy(conn, state, audit, env, version.as_ref()).await?;
     let restore = RestoreRow {
         id: Uuid::now_v7(),
@@ -371,16 +396,28 @@ async fn begin(
         error: None,
         finished_at: None,
     };
-    hold_servers(conn, &restore).await?;
-    repo::app_restores::insert(&mut *conn, &restore).await?;
-    repo::app_restores::add_disks(&mut *conn, app.project_id, &restore, &not_backed_up).await?;
     let meta = json!({ "backup_id": ask.backup_id, "version": ask.version, "kept_disks": kept, "empty_disks": empty });
+    let effects = fill(conn, state, app, &restore, &not_backed_up).await?;
     say(conn, audit, app, &restore, meta, extra).await?;
-    let mut effects = Effects { attention: vec![env.id], ..Effects::default() };
-    if backups::next(conn, state, node).await? {
-        effects.bumped = repo::fleet::bump_generations(conn, &[node], false).await?;
-    }
     Ok((Begun { deployment_id, kept_disks: kept, empty_disks: empty }, effects))
+}
+
+/// The disks of a restore are the next thing that its server does.
+async fn fill(
+    conn: &mut PgConnection,
+    state: &AppState,
+    app: &AppRow,
+    restore: &RestoreRow,
+    not_backed_up: &[String],
+) -> AppResult<Effects> {
+    hold_servers(conn, restore).await?;
+    repo::app_restores::insert(&mut *conn, restore).await?;
+    repo::app_restores::add_disks(&mut *conn, app.project_id, restore, not_backed_up).await?;
+    let mut effects = Effects { attention: vec![restore.environment_id], ..Effects::default() };
+    if backups::next(conn, state, restore.node_id).await? {
+        effects.bumped = repo::fleet::bump_generations(conn, &[restore.node_id], false).await?;
+    }
+    Ok(effects)
 }
 
 /// The restore of the last day that can be taken back.
@@ -439,11 +476,27 @@ async fn deploy(
     env: &EnvRow,
     version: Option<&DeploymentRow>,
 ) -> AppResult<Uuid> {
+    let by = &audit.actor;
     let made = match version {
-        Some(version) => deployments::roll_back_to(conn, state, env, version, &audit.actor).await?.map(|d| d.id),
-        None => deployments::restart_locked(conn, state, env, None, &audit.actor, true).await?,
+        Some(version) => deployments::roll_back_to(conn, state, env, version, by, Lost::ComeBack).await?.map(|d| d.id),
+        None => begins_anew(conn, state, env, by, true).await?,
     };
     made.ok_or_else(|| no_version("This version of the app has no images that could be started."))
+}
+
+/// The containers of the app start with the disks that come, and no other service of the project does. `explicit`:
+/// somebody has asked for it. Otherwise it waits for what is in progress: None.
+async fn begins_anew(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    by: &Actor,
+    explicit: bool,
+) -> AppResult<Option<Uuid>> {
+    let runtimes = repo::compute::runtimes_of_environment(&mut *conn, env.id).await?;
+    let of_the_app = runtimes.iter().filter(|rt| of_a_compose_file(&rt.config));
+    let services: Vec<Uuid> = of_the_app.map(|rt| rt.service_id).collect();
+    deployments::restart_locked(conn, state, env, Some(&services), by, explicit, Lost::ComeBack).await
 }
 
 /// Holds the server of a restore, and that of one before it that nobody has ended yet.
@@ -478,6 +531,109 @@ async fn say(
     Ok(repo::audit::insert(&mut *conn, &event).await?)
 }
 
+// ------------------------------------------------------------------ after a lost server
+
+/// So often it is tried again when the storage or a server does not answer, an hour later each time.
+const TRIES: usize = 5;
+const TRY_AGAIN: time::Duration = time::Duration::hours(1);
+
+/// Every minute: what went with a lost server comes back from the newest backups, as soon as there is a server with
+/// room for the app. The smallest first. An app starts when its own disks are there.
+pub async fn come_back(state: &AppState) -> AppResult<()> {
+    let mut conn = state.db.acquire().await?;
+    let without = repo::app_restores::without_disks(&mut *conn).await?;
+    if without.is_empty() || storage::of(&mut conn, state).await?.is_none() {
+        conn.done();
+        return Ok(());
+    }
+    let mut homes = Homes::now(&mut conn).await?;
+    conn.done();
+    for environment_id in without {
+        let mut tx = state.db.begin().await?;
+        match comes_back(&mut tx, state, &mut homes, environment_id).await {
+            Ok(Some(effects)) => effects.commit(state, tx).await?,
+            Ok(None) => {}
+            // Of a project that may run nothing now.
+            Err(err) if err.status().is_client_error() => {
+                tracing::debug!(%environment_id, error = ?err, "the disks of an app do not come back now");
+            }
+            Err(err) => {
+                tracing::warn!(%environment_id, error = ?err, "the disks of an app do not come back; next minute again");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// None: nothing begins now.
+async fn comes_back(
+    conn: &mut PgConnection,
+    state: &AppState,
+    homes: &mut Homes,
+    environment_id: Uuid,
+) -> AppResult<Option<Effects>> {
+    let (env, app) = lock(conn, environment_id).await?;
+    let disks = repo::app_backups::disks(&mut *conn, env.id).await?;
+    let lost = || disks.iter().filter(|disk| disk.backed_up && disk.lost_at.is_some());
+    let Some(since) = lost().filter_map(|disk| disk.lost_at).max() else { return Ok(None) };
+    // Somebody has the app begin anew. Not when that still waits for an approval: it may be an update then.
+    let anew = |d: &DeploymentRow| {
+        d.app_source_id.is_some() && d.created_at >= since && d.status != DeploymentStatus::AwaitingApproval
+    };
+    if repo::compute::open_deployments(&mut *conn, env.id).await?.iter().any(anew) {
+        return Ok(None);
+    }
+    let sets = repo::app_backups::sets_of(&mut *conn, env.id).await?;
+    let open = sets.iter().filter(|set| backups::way_in(&state.config, &set.place).is_some()).map(|set| set.id);
+    let tried = repo::app_restores::tried(&mut *conn, env.id, since).await?;
+    let Some(set_id) = next_set(open, &tried, OffsetDateTime::now_utc()) else { return Ok(None) };
+    let needs = repo::app_restores::disk_bytes(&mut *conn, set_id, None).await?;
+    let Ok(node_id) = homes.find(conn, env.id, needs).await? else { return Ok(None) };
+    let audit = AuditCtx::system();
+    let Some(deployment_id) = begins_anew(conn, state, &env, &audit.actor, false).await? else { return Ok(None) };
+    let new =
+        |disk: &DiskRow| Comes { key: disk.key.clone(), name: disk.name.clone(), new: Some(Uuid::now_v7()), old: None };
+    let restore = RestoreRow {
+        id: Uuid::now_v7(),
+        environment_id: env.id,
+        node_id,
+        deployment_id,
+        deployment_before: app.deployment_id,
+        set_id: Some(set_id),
+        // The newest one there is: this console may come from a backup that is older than it.
+        backup_id: None,
+        undoes: None,
+        state: "waiting".to_owned(),
+        disks: Json(lost().map(new).collect()),
+        error: None,
+        finished_at: None,
+    };
+    let effects = fill(conn, state, &app, &restore, &[]).await?;
+    say(conn, &audit, &app, &restore, json!({ "cause": "server_lost" }), json!({})).await?;
+    Ok(Some(effects))
+}
+
+/// The set that the disks come back from next, of `sets` with the newest first. None: not now, or a person has to
+/// say how it goes on.
+fn next_set(mut sets: impl Iterator<Item = Uuid>, tried: &[Tried], now: OffsetDateTime) -> Option<Uuid> {
+    let (mut nothing_there, mut no_answer) = (Vec::new(), 0);
+    for of in tried {
+        match of.why.as_deref() {
+            _ if !of.by_itself => return None,
+            Some("superseded") => {}
+            Some("no_backup" | "moved") => nothing_there.extend(of.set_id),
+            Some("storage_unreachable" | "interrupted" | "server_away" | "server_gone" | "too_late") => {
+                no_answer += 1;
+                if of.finished_at.is_none_or(|at| now < at + TRY_AGAIN) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    sets.find(|set| no_answer < TRIES && !nothing_there.contains(set))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -493,7 +649,12 @@ mod tests {
     }
 
     fn there(key: &str, backed_up: bool) -> DiskRow {
-        DiskRow { id: Uuid::now_v7(), key: key.to_owned(), name: key.to_owned(), node_id: None, backed_up }
+        let (id, key) = (Uuid::now_v7(), key.to_owned());
+        DiskRow { id, name: key.clone(), key, node_id: Some(Uuid::nil()), backed_up, lost_at: None }
+    }
+
+    fn lost(key: &str, backed_up: bool) -> DiskRow {
+        DiskRow { node_id: None, lost_at: Some(OffsetDateTime::UNIX_EPOCH), ..there(key, backed_up) }
     }
 
     fn comes(plan: &Plan) -> Vec<(&str, &str)> {
@@ -519,5 +680,48 @@ mod tests {
         assert!(plan.empty.is_empty());
 
         assert!(of(&["gone"], Some(&named[..])).is_err(), "a restore of nothing");
+    }
+
+    #[test]
+    fn nothing_stays_that_went_with_a_server() {
+        let disks = [lost("data", true), lost("cache", false), lost("files", true)];
+        let of = |named| disks_of(backup(&["data"]), Uuid::nil(), None, &disks, named).unwrap();
+        let named = ["data", "cache"].map(|key| (key.to_owned(), key.to_owned()));
+        for (named, empty) in [(Some(&named[..]), vec!["cache"]), (None, vec!["cache", "files"])] {
+            let plan = of(named);
+            assert_eq!(comes(&plan), [("data", "data")]);
+            assert_eq!(
+                (plan.kept.len(), plan.empty, plan.beside),
+                (0, empty.into_iter().map(String::from).collect(), false)
+            );
+        }
+    }
+
+    #[test]
+    fn what_was_lost_comes_back_until_a_person_has_to_choose() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+        let sets = [2, 1].map(Uuid::from_u128);
+        let tried = |set: u128, why: &str, minutes: i64| Tried {
+            set_id: Some(Uuid::from_u128(set)),
+            by_itself: true,
+            why: (!why.is_empty()).then(|| why.to_owned()),
+            finished_at: Some(now - time::Duration::minutes(minutes)),
+        };
+        let next = |tried: &[Tried]| next_set(sets.into_iter(), tried, now).map(|set| set.as_u128());
+        assert_eq!(next(&[]), Some(2), "the newest set");
+        assert_eq!(next(&[tried(2, "no_backup", 1)]), Some(1), "the one before has some");
+        assert_eq!(next(&[tried(2, "no_backup", 2), tried(1, "moved", 1)]), None);
+        assert_eq!(next(&[tried(2, "superseded", 1)]), Some(2));
+
+        let away = |minutes| tried(2, "storage_unreachable", minutes);
+        assert_eq!((next(&[away(59)]), next(&[away(60)])), (None, Some(2)), "an hour later again");
+        assert_eq!(next(&[away(300), away(240), away(180), away(120)]), Some(2));
+        assert_eq!(next(&[away(300), away(240), away(180), away(120), away(60)]), None, "five times");
+
+        for why in ["damaged", "no_room", "canceled", "not_started", "unknown", ""] {
+            assert_eq!(next(&[tried(2, why, 600)]), None, "{why}");
+        }
+        let asked = Tried { by_itself: false, ..tried(2, "superseded", 600) };
+        assert_eq!(next(&[asked]), None, "whoever chose a backup chooses again");
     }
 }

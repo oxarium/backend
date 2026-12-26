@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::apps::catalogue::{self, Entry};
 use crate::apps::images::{self, Images};
+use crate::apps::restores::Lost;
 use crate::apps::source::{self, Draft, Source, Values};
 use crate::apps::views::{self, AppCheck, Space};
 use crate::compute::config::of_a_compose_file;
@@ -65,6 +66,8 @@ pub struct AppRequest {
     pub name: Option<String>,
     /// Of an update: the disks of the app are not backed up first.
     pub without_backup: bool,
+    /// Of an update: the disks of the app went with a lost server, and it begins with empty ones.
+    pub empty_disks: bool,
 }
 
 /// What somebody says about an app beside its file.
@@ -414,8 +417,16 @@ struct Wanted<'a> {
     /// An API token wants it: production waits for a person's yes, its values too.
     by_token: bool,
     git: Option<Value>,
-    /// The disks of the app are not backed up first.
+    disks: Disks,
+}
+
+/// What an update does about the disks of the app.
+#[derive(Clone, Copy, Default)]
+struct Disks {
+    /// They are not backed up first.
     without_backup: bool,
+    /// They went with a lost server, and the app begins with empty ones.
+    empty: bool,
 }
 
 fn changed_meanwhile() -> AppError {
@@ -508,11 +519,13 @@ async fn deploy(
     let from = app.from.as_ref().map(|(slug, revision)| (slug.as_str(), revision.as_str()));
     let new = repo::apps::NewSource { id, project_id: env.project_id, from, sealed: &sealed };
     repo::apps::insert_source(&mut *conn, &new).await?;
-    let app = App { source_id: id, services, by_token: wanted.by_token, git: wanted.git };
+    let lost_disks = if wanted.disks.empty { Lost::BeginEmpty } else { Lost::Refused };
+    let app = App { source_id: id, services, by_token: wanted.by_token, lost_disks, git: wanted.git };
     let deployment = release_app(&mut *conn, state, audit, env, app).await?;
     // An app that has never run has nothing yet that anybody could miss.
     if env.kind == EnvironmentKind::Production && env.active_deployment_id.is_some() {
-        repo::app_backups::insert_update(&mut *conn, deployment.id, wanted.without_backup).await?;
+        let Disks { without_backup, empty } = wanted.disks;
+        repo::app_backups::insert_update(&mut *conn, deployment.id, without_backup, empty).await?;
     }
     Ok(deployment)
 }
@@ -678,7 +691,8 @@ pub async fn install(
     let mut tx = state.db.begin().await?;
     let made = projects::create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
     let env = repo::compute::lock_environment(&mut tx, made.production_id).await?.ok_or_else(AppError::not_found)?;
-    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git: None, without_backup: false };
+    let by_token = caller.principal.is_token();
+    let wanted = Wanted { audit: &audit, by_token, git: None, disks: Disks::default() };
     let deployment = deploy(&mut tx, state, &env, &app, wanted).await?;
     let mut effects = made.effects;
     effects.merge(Effects { attention: vec![env.id], ..Effects::default() });
@@ -733,7 +747,8 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Ap
     }
     let app = examine(state, caller.principal.person(), origin, known, said).await?;
     app.refuse(&space(state, &app.plan, true).await?)?;
-    start(state, caller, env.id, &app, None, req.without_backup).await
+    let disks = Disks { without_backup: req.without_backup, empty: req.empty_disks };
+    start(state, caller, env.id, &app, None, disks).await
 }
 
 /// Writes a deployment into an environment that exists, and sets it going.
@@ -743,13 +758,13 @@ async fn start(
     environment_id: Uuid,
     app: &Examined,
     git: Option<Value>,
-    without_backup: bool,
+    disks: Disks,
 ) -> AppResult<Uuid> {
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
-    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git, without_backup };
+    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git, disks };
     let deployment = deploy(&mut tx, state, &env, app, wanted).await?;
     Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
     Ok(deployment.id)
@@ -805,5 +820,5 @@ pub async fn deploy_file(
     let update = known.newest.is_some();
     let app = examine(state, caller.principal.person(), origin, known, said).await?;
     app.refuse(&space(state, &app.plan, update).await?)?;
-    start(state, caller, env.id, &app, git, false).await
+    start(state, caller, env.id, &app, git, Disks::default()).await
 }

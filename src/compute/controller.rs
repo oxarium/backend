@@ -34,6 +34,7 @@ use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealt
 use crate::effects::Effects;
 use crate::error::AppResult;
 use crate::fleet::scheduler::{Placed, SchedNode, Share, most_room, place_app, place_apps, place_as, pool_of};
+use crate::fleet::{DISKS_SINCE, agent_knows};
 use crate::repo;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
@@ -137,6 +138,72 @@ impl Capacity {
             entry.0 = (entry.0 - cpu).max(0);
             entry.1 = (entry.1 - memory).max(0);
         }
+    }
+}
+
+/// The servers that apps can go to whose own is lost, one app after the other.
+pub struct Homes {
+    capacity: Capacity,
+    /// What each has left on its disk for them. Not here: it has not said it.
+    free: HashMap<Uuid, i64>,
+}
+
+impl Homes {
+    /// As they are now. An app whose disks are still on their way counts there already.
+    pub async fn now(conn: &mut PgConnection) -> AppResult<Self> {
+        let mut homes = Self { capacity: Capacity::load(conn).await?, free: HashMap::new() };
+        let nodes: Vec<Uuid> = homes.capacity.nodes.iter().map(|node| node.id).collect();
+        let versions = repo::fleet::agent_versions(&mut *conn, &nodes).await?;
+        for node in &mut homes.capacity.nodes {
+            node.knows_apps = agent_knows(versions.get(&node.id).map(String::as_str), DISKS_SINCE);
+            if let Some((used, free)) = repo::app_restores::room(&mut *conn, node.id).await? {
+                homes.free.insert(node.id, free - restores::reserve(used + free));
+            }
+        }
+        for of in repo::app_restores::awaited(&mut *conn).await? {
+            let each = all_of_the_app(&repo::compute::runtimes_of_environment(&mut *conn, of.environment_id).await?);
+            // What has come is in what the server says.
+            let bytes = match of.set_id {
+                Some(set_id) if of.state != "filled" => {
+                    repo::app_restores::disk_bytes(&mut *conn, set_id, of.backup_id).await?
+                }
+                _ => 0,
+            };
+            homes.take(of.node_id, &each, bytes);
+        }
+        Ok(homes)
+    }
+
+    fn take(&mut self, node: Uuid, each: &[(i64, i64)], disk_bytes: i64) {
+        for &(cpu, memory) in each {
+            let (cpu, memory) = self.capacity.counted(node, cpu, memory, Placed::App);
+            let entry = self.capacity.used.entry(node).or_insert((0, 0));
+            *entry = (entry.0 + cpu, entry.1 + memory);
+        }
+        if let Some(free) = self.free.get_mut(&node) {
+            *free -= disk_bytes;
+        }
+    }
+
+    /// The one with room for all containers of this app and for its disks. They count there from then on. Err: what
+    /// is missing, in words for a person.
+    pub async fn find(
+        &mut self,
+        conn: &mut PgConnection,
+        environment_id: Uuid,
+        disk_bytes: i64,
+    ) -> AppResult<Result<Uuid, &'static str>> {
+        let each = all_of_the_app(&repo::compute::runtimes_of_environment(&mut *conn, environment_id).await?);
+        let fits = |node: &&SchedNode| self.free.get(&node.id).is_none_or(|free| disk_bytes <= (*free).max(0));
+        let nodes: Vec<SchedNode> = self.capacity.nodes.iter().filter(fits).cloned().collect();
+        if nodes.is_empty() && !self.capacity.nodes.is_empty() {
+            return Ok(Err("no server has enough room on its disk"));
+        }
+        let node = place_apps(&nodes, &self.capacity.used, &each).map_err(no_home);
+        if let Ok(node) = node {
+            self.take(node, &each, disk_bytes);
+        }
+        Ok(node)
     }
 }
 
@@ -863,6 +930,9 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
     if d.app_source_id.is_some() && backups::none_before(conn, d).await? {
         detail.push_str("; without a backup of its disks first: there is no way back to what is in them now");
     }
+    if d.app_source_id.is_some() && backups::begins_empty(conn, d).await? {
+        detail.push_str("; with empty disks, because its own went with a lost server: whoever opens it first owns it");
+    }
     let requested_by = d.created_by();
     let approval = repo::approvals::insert(
         conn,
@@ -1001,7 +1071,7 @@ async fn place_instances(
         cx.nodes.insert(node_id);
     }
     if let (Some(_), Some(home)) = (&config.compose, cx.home) {
-        repo::apps::place_volumes(&mut *conn, world.env.id, home).await?;
+        repo::apps::place_volumes(&mut *conn, world.env.id, home, deployment_id).await?;
     }
     Ok(true)
 }
@@ -1044,10 +1114,7 @@ pub const DISK_LOST: &str = "disk_lost";
 /// The scheduler's word for what an app has not found, in words for a person.
 fn no_home(code: &str) -> &'static str {
     match code {
-        DISK_LOST => {
-            "the server with the app's disks is gone, and this deployment began before that. A new one starts \
-             the app with empty disks"
-        }
+        DISK_LOST => "the server with the app's disks is gone, and this deployment began before that",
         "insufficient_memory" => "the server has not enough free memory for all containers of the app",
         "insufficient_cpu" => "the server has not enough free CPU for all containers of the app",
         "agent_too_old" => "the server's agent is too old for apps from compose files: upgrade the server first",
@@ -1604,6 +1671,7 @@ async fn fail(
     // (database.md "A rotation does not interrupt the app").
     let mut detail = detail.to_owned();
     if d.is_rotation_restart()
+        && message != "restore_failed"
         && let Some(until) = repo::databases::previous_until_of_environment(&mut *conn, world.env.id).await?
     {
         let until = until.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
@@ -1770,7 +1838,7 @@ async fn steady(
             }
             if staying.len() < want {
                 // Without one nothing is placed, and the runtime says so below.
-                let home = home(conn, cx, cap, world, &all_of_the_app(world), None).await?;
+                let home = home(conn, cx, cap, world, &all_of_the_app(&world.runtimes), None).await?;
                 disk_lost = home == Err(DISK_LOST);
             }
         }
@@ -1794,7 +1862,7 @@ async fn steady(
             .await?;
             let message = (!placed).then_some(if disk_lost { DISK_LOST } else { "unschedulable" });
             repo::compute::set_runtime_message(&mut *conn, rt.id, message).await?;
-            // For a disk that is gone it waits until somebody deploys.
+            // For a disk that is gone it waits until another one is there.
             if !placed && !disk_lost {
                 cx.again(CAPACITY_RETRY_S);
             }
@@ -1842,13 +1910,13 @@ async fn steady(
 }
 
 /// What the containers of the app that serves count, `(cpu, memory)` each.
-fn all_of_the_app(world: &World) -> Vec<(i64, i64)> {
+fn all_of_the_app(runtimes: &[RuntimeRow]) -> Vec<(i64, i64)> {
     let of = |rt: &RuntimeRow| {
         let config = ServiceConfig::from_stored(&rt.config);
         let runs = config.compose.is_some() && rt.deployment_id.is_some() && wanted(rt, &config, false) > 0;
         runs.then_some((i64::from(rt.cpu_millis), rt.memory_bytes))
     };
-    world.runtimes.iter().filter_map(of).collect()
+    runtimes.iter().filter_map(of).collect()
 }
 
 /// The service configuration an instance was built from: only what a drain

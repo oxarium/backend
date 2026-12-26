@@ -12,13 +12,14 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::backups;
-use crate::domain::Actor;
-use crate::error::AppResult;
+use crate::domain::{Actor, EnvironmentKind};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::repo;
 use crate::repo::app_backups::Ended;
 use crate::repo::app_restores::RestoreRow;
 use crate::repo::apps::VolumeRow;
 use crate::repo::audit::Resource;
+use crate::repo::compute::EnvRow;
 use crate::service::AuditCtx;
 
 pub const RESTORE: &str = "disks.restore";
@@ -27,6 +28,40 @@ pub const RESTORE: &str = "disks.restore";
 /// more writes.
 pub fn reserve(total: i64) -> i64 {
     (total / 20).clamp(1 << 30, 10 << 30)
+}
+
+// ------------------------------------------------------------------ after a lost server
+
+/// What a deployment of an app does when its disks went with a lost server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// It does not begin: with empty disks this would be a new app, which belongs to whoever opens it first.
+    Refused,
+    /// It waits for them.
+    ComeBack,
+    /// Somebody wants the app to begin anew.
+    BeginEmpty,
+}
+
+/// Whether a deployment of the app may begin now. The caller holds the environment. A preview has no backups, and
+/// an app that has never run nothing to lose.
+pub async fn may_begin(conn: &mut PgConnection, env: &EnvRow, lost: Lost) -> AppResult<()> {
+    if lost == Lost::ComeBack || env.kind != EnvironmentKind::Production || env.active_deployment_id.is_none() {
+        return Ok(());
+    }
+    if !repo::apps::volumes(&mut *conn, env.id).await?.iter().any(|disk| disk.lost_at.is_some()) {
+        return Ok(());
+    }
+    let detail = if repo::app_restores::is_on_its_way(&mut *conn, env.id).await? {
+        "The disks of this app went with a lost server and are on their way back from a backup. The app starts by \
+         itself when they are there."
+    } else if lost == Lost::BeginEmpty {
+        return Ok(());
+    } else {
+        "The disks of this app went with a lost server. Bring them back from a backup, or start the app with empty \
+         ones (`empty_disks`): it is a new app then."
+    };
+    Err(AppError::conflict(ErrorCode::DisksLost, detail))
 }
 
 // ------------------------------------------------------------------ its deployment
@@ -121,6 +156,8 @@ pub async fn begin(conn: &mut PgConnection, of: &RestoreRow) -> AppResult<bool> 
 #[serde(default)]
 struct Came {
     backup_id: Option<Uuid>,
+    /// Those that the backup had. None: the agent does not say it.
+    disks: Option<Vec<String>>,
 }
 
 /// What came of it. Answers with the environment whose deployment goes on, or fails.
@@ -129,7 +166,13 @@ pub async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<Option<
     let Some(of) = repo::app_restores::running(&mut *conn, ended.id).await? else { return Ok(None) };
     if ended.succeeded {
         let came = ended.result.as_ref().and_then(|result| Came::deserialize(result).ok()).unwrap_or_default();
-        repo::app_restores::filled(&mut *conn, of.id, came.backup_id).await?;
+        // Which ones the newest backup of a set has nobody knows before.
+        let any = |came: &Vec<String>| of.disks.iter().any(|disk| came.contains(&disk.key));
+        if came.disks.as_ref().is_none_or(any) {
+            repo::app_restores::filled(&mut *conn, of.id, came.backup_id).await?;
+        } else {
+            fail(conn, &of, "no_backup: the newest backup has none of the app's disks").await?;
+        }
     } else {
         fail(conn, &of, ended.why()).await?;
     }

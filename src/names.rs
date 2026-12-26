@@ -314,6 +314,10 @@ pub async fn restart_apps(state: &AppState) -> AppResult<()> {
         deployments::restart_after_rotation(state, &[id]).await;
         let give_up = tokio::time::Instant::now() + RESTART_MAX;
         while repo::compute::rotation_restart_open(&state.db, id).await? && tokio::time::Instant::now() < give_up {
+            // It waits for its disks from a backup, and that takes as long as they are large.
+            if repo::app_restores::is_on_its_way(&state.db, id).await? {
+                break;
+            }
             tokio::time::sleep(RESTART_LOOK).await;
         }
         sqlx::query("UPDATE platform_installation SET names_restart = array_remove(names_restart, $1)")
