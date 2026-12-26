@@ -309,18 +309,17 @@ mod tests {
         let take = |bytes| answers.take_body(person('a'), bytes).unwrap();
         let mut held = vec![take(LONG), take(LONG)];
         let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
-        // Begins to wait before anything else goes on here.
-        let waits = async |number: usize, bytes| {
+        // Each has its place in the line once this one has let the others go on.
+        let waits = |number: usize, bytes| {
             let (answers, tell) = (answers.clone(), tell.clone());
-            let waits = tokio::spawn(async move {
+            tokio::spawn(async move {
                 let place = room(&answers, person('a'), bytes).await.unwrap();
                 tell.send((number, place)).unwrap();
-            });
-            tokio::task::yield_now().await;
-            waits
+            })
         };
         for number in 0..WAITING_MAX / 4 {
-            waits(number, LONG).await;
+            waits(number, LONG);
+            tokio::task::yield_now().await;
         }
         for number in 0..WAITING_MAX / 4 {
             drop(held.pop());
@@ -333,16 +332,19 @@ mod tests {
         // Too little for the one in front: the next one has it, and the one in front is still that.
         let small = take(4 * MIB);
         for (number, bytes) in [(0, LONG), (1, MIB), (2, LONG), (3, LONG)] {
-            waits(number, bytes).await;
+            waits(number, bytes);
+            tokio::task::yield_now().await;
         }
         drop(small);
         assert_eq!(told.recv().await.unwrap().0, 1);
-        let gone = waits(4, LONG).await;
+        let gone = waits(4, LONG);
+        tokio::task::yield_now().await;
         drop(held.pop());
         let (next, first) = told.recv().await.unwrap();
         assert_eq!(next, 0);
         // Whoever leaves hands on what was theirs already.
-        waits(5, LONG).await;
+        waits(5, LONG);
+        tokio::task::yield_now().await;
         for number in [2, 3] {
             drop(held.pop());
             let (next, place) = told.recv().await.unwrap();
