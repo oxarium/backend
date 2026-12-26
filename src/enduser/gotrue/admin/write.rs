@@ -106,25 +106,24 @@ fn refused_fields(b: &UserBody) -> Result<(), Error> {
 
 /// A metadata object of the body, merged at the top level into `{}`: `null`
 /// removes a key, so it is not kept. `None`: not an object.
-fn top_level(value: Option<&Value>, ours: &[&str]) -> Option<Map<String, Value>> {
+fn top_level(value: Option<Value>, ours: &[&str]) -> Option<Map<String, Value>> {
     match value {
         None | Some(Value::Null) => Some(Map::new()),
-        Some(Value::Object(map)) => Some(
-            map.iter()
-                .filter(|(k, v)| !v.is_null() && !ours.contains(&k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        ),
+        Some(Value::Object(mut map)) => {
+            map.retain(|k, v| !v.is_null() && !ours.contains(&k.as_str()));
+            Some(map)
+        }
         Some(_) => None,
     }
 }
 
 /// `user_metadata` and `app_metadata` of a new account; `provider` and
 /// `providers` of `app_metadata` are ours, writes to them are ignored.
-fn metadata(b: &UserBody) -> Result<(Value, Value), Error> {
-    let user = top_level(b.user_metadata.as_ref(), &[]).ok_or(bad("user_metadata must be an object"))?;
+/// Taken out of the body: it counts once, so it is there once.
+fn metadata(b: &mut UserBody) -> Result<(Value, Value), Error> {
+    let user = top_level(b.user_metadata.take(), &[]).ok_or(bad("user_metadata must be an object"))?;
     let app =
-        top_level(b.app_metadata.as_ref(), &["provider", "providers"]).ok_or(bad("app_metadata must be an object"))?;
+        top_level(b.app_metadata.take(), &["provider", "providers"]).ok_or(bad("app_metadata must be an object"))?;
     let (user, app) = (Value::Object(user), Value::Object(app));
     if !token::user_metadata_fits(&user) {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB"));
@@ -233,7 +232,7 @@ pub(super) async fn create_user(
 
 async fn create(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) -> Result<Account, Refused> {
     let project = project_of(ctx)?;
-    let b: UserBody = body(raw_body)?;
+    let mut b: UserBody = body(raw_body)?;
     refused_fields(&b)?;
     let id = match b.id.as_deref() {
         None => None,
@@ -246,7 +245,7 @@ async fn create(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) ->
         None => return Err(bad("Cannot create a user without either an email or phone").into()),
         Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
     };
-    let (user_metadata, app_metadata) = metadata(&b)?;
+    let (user_metadata, app_metadata) = metadata(&mut b)?;
     let banned_until = ban_of(&b)?.flatten();
     let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
     if let Some(hash) = b.password_hash.as_deref() {
@@ -816,7 +815,7 @@ async fn invite(
         None => return Err(bad("Missing email address").into()),
         Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
     };
-    let metadata = Value::Object(top_level(b.data.as_ref(), &[]).ok_or(bad("data must be an object"))?);
+    let metadata = Value::Object(top_level(b.data, &[]).ok_or(bad("data must be an object"))?);
     if !token::user_metadata_fits(&metadata) {
         return Err(unprocessable("validation_failed", "data is larger than 16 KiB").into());
     }
@@ -1052,7 +1051,7 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
         None => return Err(bad("Missing email address").into()),
         Some(raw) => web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?,
     };
-    let metadata = Value::Object(top_level(b.data.as_ref(), &[]).ok_or(bad("data must be an object"))?);
+    let metadata = Value::Object(top_level(b.data, &[]).ok_or(bad("data must be an object"))?);
     if !token::user_metadata_fits(&metadata) {
         return Err(unprocessable("validation_failed", "data is larger than 16 KiB").into());
     }
