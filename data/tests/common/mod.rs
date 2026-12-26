@@ -155,13 +155,26 @@ impl Signer {
 /// A service with a project for each of `names` (its host is `<name>.apps.test`, its publishable key
 /// `pk<name>`), all on the same database and exposing `schema`, with `pool` connections each.
 pub fn service(addr: &str, schema: &str, names: &[&str], pool: usize, signer: &Signer) -> Arc<Service<Straight>> {
+    service_with(addr, schema, names, pool, signer, &json!({}))
+}
+
+/// The same with time limits of their own (`timeouts_ms` of the settings).
+pub fn service_with(
+    addr: &str,
+    schema: &str,
+    names: &[&str],
+    pool: usize,
+    signer: &Signer,
+    timeouts: &Value,
+) -> Arc<Service<Straight>> {
     let sha = HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, SECRET.as_bytes()).as_ref());
     let project = |name: &&str| {
         json!({
             "ref": format!("db{name}"), "project_id": format!("p{name}"), "environment_id": format!("e{name}"),
             "host": format!("{name}.apps.test"), "path": "", "issuer": format!("https://{name}.apps.test/auth/v1"),
             "publishable_key": format!("pk{name}"), "secret_keys": [{ "sha256": sha, "expires_at": null }],
-            "jwks": [signer.jwk()], "settings": { "schemas": [schema], "max_rows": 1000, "anon_exact_count": true },
+            "jwks": [signer.jwk()],
+            "settings": { "schemas": [schema], "max_rows": 1000, "anon_exact_count": true, "timeouts_ms": timeouts },
             "memory_bytes": 268_435_456
         })
     };

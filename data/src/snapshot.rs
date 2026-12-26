@@ -68,6 +68,24 @@ pub struct Settings {
     pub schemas: Vec<String>,
     pub max_rows: u64,
     pub anon_exact_count: bool,
+    #[serde(default)]
+    pub timeouts_ms: Timeouts,
+}
+
+/// How long a statement of each role may run, in milliseconds (`docs/data-api.md` section 4). What the
+/// snapshot leaves out has its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Timeouts {
+    pub anon: u64,
+    pub authenticated: u64,
+    pub service_role: u64,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self { anon: 3000, authenticated: 8000, service_role: 8000 }
+    }
 }
 
 /// A database entry ready to serve: its P-256 keys decoded once.
@@ -144,7 +162,7 @@ impl Routes {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{Routes, Snapshot};
+    use super::{Routes, Snapshot, Timeouts};
 
     fn snapshot() -> Snapshot {
         serde_json::from_str(
@@ -160,7 +178,8 @@ mod tests {
                   {"ref": "z3x9p2m7q4r8tz", "project_id": "p", "environment_id": "e2",
                    "host": "p4k9.apps.example.com", "path": "/preview/feat", "issuer": "https://p4k9.apps.example.com/preview/feat/auth/v1",
                    "publishable_key": "p4k9", "secret_keys": [], "jwks": [],
-                   "settings": {"schemas": ["public"], "max_rows": 1000, "anon_exact_count": false},
+                   "settings": {"schemas": ["public"], "max_rows": 1000, "anon_exact_count": false,
+                                "timeouts_ms": {"anon": 1000, "service_role": 60000}},
                    "memory_bytes": 268435456, "later": "a field added later"}
                 ]}"#,
         )
@@ -181,5 +200,12 @@ mod tests {
         assert!(routes.target("p4k9.apps.example.com", "/auth/v1/token").is_none());
         // A JWK whose point does not decode is left out, not an error.
         assert!(routes.target("p4k9.apps.example.com", "/rest/v1").unwrap().served.keys.is_empty());
+    }
+
+    #[test]
+    fn a_time_limit_that_is_not_named_is_the_default() {
+        let of: Vec<Timeouts> = snapshot().databases.iter().map(|d| d.settings.timeouts_ms).collect();
+        assert_eq!(of[0], Timeouts { anon: 3000, authenticated: 8000, service_role: 8000 });
+        assert_eq!(of[1], Timeouts { anon: 1000, authenticated: 8000, service_role: 60_000 });
     }
 }

@@ -4,10 +4,14 @@
 //! (the wire client refuses md5 and cleartext), and the session settings
 //! `pg_dump` uses so text `COPY` output parses the same on the target.
 
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::Sleep;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 
 use super::JobError;
@@ -19,6 +23,10 @@ use crate::state::AppState;
 pub const URL_MAX: usize = 2_000;
 pub const CA_MAX: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// A source that says nothing for this long while the import waits for it is given up: other imports wait for the
+/// worker. The second is for a statement that reads a whole table before it says anything ([`Patient::wait_for`]).
+pub const SILENCE_MAX: Duration = Duration::from_secs(60);
+pub const TABLE_MAX: Duration = Duration::from_secs(600);
 /// SSLRequest: length 8, code 80877103.
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
 
@@ -32,7 +40,64 @@ pub const SESSION_SETTINGS: &str = "SET client_encoding = 'UTF8'; SET standard_c
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-pub type SourceConn = PgConn<Box<dyn Stream>>;
+pub type SourceConn = PgConn<Patient<Box<dyn Stream>>>;
+
+/// A stream that fails (`TimedOut`) once the other end has kept a read or a write waiting for `most`. While nobody
+/// reads or writes no time counts: the import may be busy with its target.
+pub struct Patient<S> {
+    stream: S,
+    most: Duration,
+    /// Runs while somebody waits.
+    limit: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> Patient<S> {
+    pub fn new(stream: S, most: Duration) -> Self {
+        Self { stream, most, limit: None }
+    }
+
+    /// Waits for at most `most` from now on.
+    pub fn wait_for(&mut self, most: Duration) {
+        self.most = most;
+    }
+
+    fn within<T>(&mut self, cx: &mut Context<'_>, polled: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if polled.is_ready() {
+            self.limit = None;
+            return polled;
+        }
+        let most = self.most;
+        let limit = self.limit.get_or_insert_with(|| Box::pin(tokio::time::sleep(most)));
+        limit.as_mut().poll(cx).map(|()| {
+            self.limit = None;
+            Err(io::ErrorKind::TimedOut.into())
+        })
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Patient<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
+        self.within(cx, polled)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Patient<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.within(cx, polled)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut self.stream).poll_flush(cx);
+        self.within(cx, polled)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.within(cx, polled)
+    }
+}
 
 /// What is sealed on the import: the request's strings as given.
 #[derive(Serialize, Deserialize)]
@@ -104,6 +169,21 @@ impl Source {
             Some(pem) => parse_pem(pem).ok_or(("supabase.ca_certificate", "invalid_format"))?,
         };
         Ok(Self { host, port, user, password, database, plain, ca })
+    }
+
+    /// The ref of the Supabase project that answers here: it stands in the direct host `db.<ref>.supabase.co`, and at
+    /// their pooler in the user `<role>.<ref>`. These hosts are Supabase's own, so whoever is let in there has the
+    /// project's password. Without TLS a host is nobody's.
+    pub fn project_ref(&self) -> Option<String> {
+        let host = self.host.to_ascii_lowercase();
+        let host = host.strip_suffix('.').unwrap_or(&host);
+        let found = if host.ends_with(".pooler.supabase.com") {
+            self.user.rsplit_once('.')?.1
+        } else {
+            host.strip_prefix("db.")?.strip_suffix(".supabase.co")?
+        };
+        let whole = found.len() == 20 && found.bytes().all(|b| b.is_ascii_lowercase());
+        (whole && !self.plain).then(|| found.to_owned())
     }
 }
 
@@ -184,7 +264,7 @@ async fn open(state: &AppState, source: &Source) -> Result<SourceConn, JobError>
         })?;
         Box::new(tls)
     };
-    let mut conn = PgConn::new(stream);
+    let mut conn = PgConn::new(Patient::new(stream, SILENCE_MAX));
     let params = [
         ("user", source.user.as_str()),
         ("database", source.database.as_str()),
@@ -200,6 +280,12 @@ async fn open(state: &AppState, source: &Source) -> Result<SourceConn, JobError>
 /// the second step that nobody saw.
 pub async fn snapshot(conn: &mut SourceConn) -> Result<(), PgError> {
     conn.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL row_security = off").await
+}
+
+/// Opens a transaction in which every statement sees what is there when it begins: for what changes all the time and
+/// is wanted as it is now. As in a [`snapshot`] nothing is written, and hidden rows are an error.
+pub async fn newest(conn: &mut SourceConn) -> Result<(), PgError> {
+    conn.simple("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL row_security = off").await
 }
 
 fn startup_error(err: PgError) -> JobError {
@@ -222,6 +308,16 @@ fn startup_error(err: PgError) -> JobError {
 pub fn query_error(err: &PgError) -> JobError {
     match err {
         PgError::Server(e) => JobError::new("source_invalid", &format!("The source answered: {}", e.message)),
+        other => lost(other),
+    }
+}
+
+/// The connection to the source ended.
+pub fn lost(err: &PgError) -> JobError {
+    match err {
+        PgError::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
+            unreachable("The source kept the import waiting for more than 60 s.")
+        }
         _ => unreachable("The connection to the source was lost."),
     }
 }
@@ -255,5 +351,55 @@ mod tests {
         assert_eq!(Source::parse(&long, None).err(), Some(("supabase.database_url", "too_long")));
         let bad_ca = Source::parse("postgres://u:p@h/db", Some("not pem")).err();
         assert_eq!(bad_ca, Some(("supabase.ca_certificate", "invalid_format")));
+    }
+
+    #[test]
+    fn the_ref_of_a_project_comes_from_the_host_that_let_us_in() {
+        let found = |url: &str| Source::parse(url, None).ok().and_then(|source| source.project_ref());
+        let is = Some("abcdefghijklmnopqrst".to_owned());
+        assert_eq!(found("postgresql://postgres:p@db.abcdefghijklmnopqrst.supabase.co:5432/postgres"), is);
+        assert_eq!(found("postgresql://postgres:p@DB.ABCDEFGHIJKLMNOPQRST.Supabase.co./postgres"), is);
+        let pooler = "aws-0-eu-central-1.pooler.supabase.com:6543/postgres";
+        assert_eq!(found(&format!("postgresql://postgres.abcdefghijklmnopqrst:p@{pooler}")), is);
+        assert_eq!(found(&format!("postgresql://import.er.abcdefghijklmnopqrst:p@{pooler}")), is);
+        for none in [
+            "postgresql://postgres:p@db.abcdefghijklmnopqrst.supabase.co/postgres?sslmode=disable",
+            "postgresql://postgres.abcdefghijklmnopqrst:p@db.example.com/postgres",
+            "postgresql://postgres:p@db.abcdefghijklmnopqrst.supabase.co.example.com/postgres",
+            "postgresql://postgres:p@abcdefghijklmnopqrst.supabase.co/postgres",
+            "postgresql://postgres:p@db.x.abcdefghijklmnopqrst.supabase.co/postgres",
+            "postgresql://postgres:p@db.abcdefghijklmnopqrs1.supabase.co/postgres",
+            "postgresql://postgres:p@aws-0-eu-central-1.pooler.supabase.com/postgres",
+            "postgresql://postgres.abcdefghijklmnopqrst:p@pooler.supabase.com.example.com/postgres",
+        ] {
+            assert_eq!(found(none), None, "{none}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_that_keeps_an_import_waiting_is_given_up() {
+        let (near, mut far) = tokio::io::duplex(16);
+        let mut near = Patient::new(near, TABLE_MAX);
+        near.wait_for(Duration::from_secs(1));
+        let mut byte = [0u8; 1];
+        // An answer that takes a moment is none, nor is a pause of the import itself.
+        for _ in 0..2 {
+            let late = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                far.write_all(b"x").await
+            };
+            let (read, said) = tokio::join!(near.read_exact(&mut byte), late);
+            assert!(read.is_ok() && said.is_ok());
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let silent = near.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(silent.kind(), io::ErrorKind::TimedOut);
+        assert!(query_error(&silent.into()).message.contains("waiting for more than 60 s"));
+        // Nor does it read what is sent to it.
+        let full = near.write_all(&[0; 17]).await.unwrap_err();
+        assert_eq!(full.kind(), io::ErrorKind::TimedOut);
+        drop(far);
+        let gone = near.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(lost(&gone.into()), unreachable("The connection to the source was lost."));
     }
 }

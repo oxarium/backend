@@ -155,17 +155,23 @@ pub async fn list(
 }
 
 /// Takes the oldest queued job, or one whose worker stopped renewing its
-/// lease, and leases it to the caller (`attempts` + 1).
+/// lease, and leases it to the caller (`attempts` + 1). A job waits while
+/// another one of its workspace runs. (Of two replicas that ask in the same
+/// moment each may take one: that only costs the others their turn.)
 pub async fn claim(db: impl PgExecutor<'_>) -> Result<Option<ImportRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE imports SET \
            state = CASE WHEN state IN ('queued', 'verifying') THEN 'importing' \
                         WHEN state = 'cutover_queued' THEN 'cutting_over' ELSE state END, \
            attempts = attempts + 1, lease_until = now() + make_interval(secs => $1), updated_at = now() \
-         WHERE id = (SELECT id FROM imports \
-                      WHERE state IN ('queued', 'cutover_queued') \
-                         OR (state IN ('importing', 'verifying', 'cutting_over') AND lease_until < now()) \
-                      ORDER BY lease_until NULLS FIRST, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+         WHERE id = (SELECT i.id FROM imports i \
+                      WHERE (i.state IN ('queued', 'cutover_queued') \
+                             OR (i.state IN ('importing', 'verifying', 'cutting_over') AND i.lease_until < now())) \
+                        AND NOT EXISTS (SELECT 1 FROM imports r \
+                                         WHERE r.workspace_id = i.workspace_id AND r.id <> i.id \
+                                           AND r.state IN ('importing', 'verifying', 'cutting_over') \
+                                           AND r.lease_until >= now()) \
+                      ORDER BY i.lease_until NULLS FIRST, i.id LIMIT 1 FOR UPDATE OF i SKIP LOCKED) \
          RETURNING {COLUMNS}"
     )))
     .bind(f64::from(LEASE_S))
@@ -257,6 +263,15 @@ pub async fn set_report(
         .map(|_| ())
 }
 
+/// Whether the cutover that this approval allowed brings the users' sessions. One from before there was a choice did
+/// not name them.
+pub async fn with_sessions(db: impl PgExecutor<'_>, approval_id: Option<Uuid>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT coalesce((SELECT (params->>'sessions')::boolean FROM approvals WHERE id = $1), false)")
+        .bind(approval_id)
+        .fetch_one(db)
+        .await
+}
+
 /// Resets the attempts of a job queued again (a new cutover).
 pub async fn requeue(db: impl PgExecutor<'_>, id: Uuid, state: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE imports SET state = $2, attempts = 0, lease_until = NULL, updated_at = now() WHERE id = $1")
@@ -267,12 +282,15 @@ pub async fn requeue(db: impl PgExecutor<'_>, id: Uuid, state: &str) -> Result<(
         .map(|_| ())
 }
 
-/// Erases every secret the import holds.
+/// Erases every secret the import holds, and the addresses of the project's users in its report.
 pub async fn erase_secrets(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE imports SET source_key_id = NULL, source_sealed = NULL WHERE id = $1")
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE imports SET source_key_id = NULL, source_sealed = NULL, report = report #- '{auth,taken_addresses}' \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("DELETE FROM import_variables WHERE import_id = $1").bind(id).execute(&mut *conn).await?;
     Ok(())
 }
@@ -333,6 +351,175 @@ pub async fn release_undecided(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Err
     .execute(db)
     .await
     .map(|r| r.rows_affected())
+}
+
+/// A look at the source after the cutover (`import_follows`).
+#[derive(FromRow)]
+pub struct Follow {
+    pub import_id: Uuid,
+    pub workspace_id: Uuid,
+    pub source_key_id: String,
+    pub source_sealed: Vec<u8>,
+    pub seen_id: i64,
+    pub after_id: i64,
+    pub round_after: Uuid,
+    /// Its day is over.
+    pub over: bool,
+}
+
+/// What the report says of the looks.
+#[derive(FromRow)]
+pub struct FollowState {
+    pub import_id: Uuid,
+    pub until: OffsetDateTime,
+    pub silent_since: Option<OffsetDateTime>,
+    pub renewed: i64,
+    pub ended: i64,
+}
+
+/// Keeps `source`, the connection of an import that ends, sealed for the looks at it. They begin after the token
+/// `after`.
+pub async fn follow(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    source: &Sealed,
+    after: i64,
+) -> Result<FollowState, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO import_follows (import_id, source_key_id, source_sealed, seen_id, after_id) \
+         VALUES ($1, $2, $3, $4, $4) RETURNING import_id, until, silent_since, renewed, ended",
+    )
+    .bind(id)
+    .bind(&source.key_id)
+    .bind(&source.blob)
+    .bind(after)
+    .fetch_one(db)
+    .await
+}
+
+/// Takes the look that has been due for the longest time, but for those of the workspaces `busy`; the next one of its
+/// import is due in a minute.
+pub async fn due_follow(db: impl PgExecutor<'_>, busy: &[Uuid]) -> Result<Option<Follow>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE import_follows f SET due_at = now() + interval '1 minute' \
+           FROM imports i \
+          WHERE i.id = f.import_id \
+            AND f.import_id = (SELECT d.import_id FROM import_follows d JOIN imports o ON o.id = d.import_id \
+                                WHERE d.due_at <= now() AND o.workspace_id <> ALL ($1) \
+                                ORDER BY d.due_at LIMIT 1 FOR UPDATE OF d SKIP LOCKED) \
+         RETURNING f.import_id, i.workspace_id, f.source_key_id, f.source_sealed, f.seen_id, f.after_id, \
+                   f.round_after, f.until <= now() AS over",
+    )
+    .bind(busy)
+    .fetch_optional(db)
+    .await
+}
+
+/// Whether nobody has ended the looks meanwhile.
+pub async fn follow_goes_on(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM import_follows WHERE import_id = $1)").bind(id).fetch_one(db).await
+}
+
+/// The source did not say what became of its sessions; whether it has not for ten minutes.
+pub async fn follow_silent(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    let silent: Option<bool> = sqlx::query_scalar(
+        "UPDATE import_follows SET silent_since = coalesce(silent_since, now()) WHERE import_id = $1 \
+         RETURNING silent_since <= now() - interval '10 minutes'",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(silent == Some(true))
+}
+
+/// How far a look came.
+#[derive(Clone, Copy, Debug)]
+pub enum Saw {
+    /// It saw every token up to this one. Those that it saw first are read once more by the next look.
+    Tokens(i64),
+    /// The source said what became of the sessions of every account up to this one.
+    Accounts(Uuid),
+}
+
+/// Notes how far the look `follow` came, and how many sessions it renewed and ended on the way. `false`: somebody has
+/// ended the looks meanwhile.
+pub async fn follow_saw(
+    db: impl PgExecutor<'_>,
+    follow: &Follow,
+    saw: Saw,
+    renewed: u64,
+    ended: u64,
+) -> Result<bool, sqlx::Error> {
+    let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    let (upto, round_after) = match saw {
+        Saw::Tokens(upto) => (Some(upto), None),
+        Saw::Accounts(last) => (None, Some(last)),
+    };
+    let done = sqlx::query(
+        "UPDATE import_follows \
+            SET after_id = CASE WHEN $2::bigint IS NULL THEN after_id ELSE least($2, $3) END, \
+                seen_id = greatest(seen_id, $2), round_after = coalesce($4, round_after), \
+                silent_since = CASE WHEN $4::uuid IS NULL THEN silent_since END, \
+                renewed = renewed + $5, ended = ended + $6 \
+          WHERE import_id = $1",
+    )
+    .bind(follow.import_id)
+    .bind(upto)
+    .bind(follow.seen_id)
+    .bind(round_after)
+    .bind(count(renewed))
+    .bind(count(ended))
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Those of the imports `ids` whose source is still looked at.
+pub async fn follows(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<FollowState>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT import_id, until, silent_since, renewed, ended FROM import_follows WHERE import_id = ANY ($1)",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+}
+
+/// Ends the looks and erases the connection to the source; what they came to. `None`: there were none.
+pub async fn end_follow(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<FollowState>, sqlx::Error> {
+    sqlx::query_as(
+        "DELETE FROM import_follows WHERE import_id = $1 RETURNING import_id, until, silent_since, renewed, ended",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// After a recovery no look goes on: a platform backup holds no connection to a source. The reports say so.
+pub async fn follows_lost(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE imports SET updated_at = now(), \
+                report = jsonb_set(report, '{cutover,sessions,looks}', \
+                                   report #> '{cutover,sessions,looks}' || jsonb_build_object( \
+                                     'source_kept_until', NULL, 'source_erased_at', now(), 'ended_by', 'recovery')) \
+          WHERE report #> '{cutover,sessions,looks}' IS NOT NULL \
+            AND report #>> '{cutover,sessions,looks,ended_by}' IS NULL",
+    )
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Writes into the report of an import what its looks came to.
+pub async fn set_looks(db: impl PgExecutor<'_>, id: Uuid, told: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE imports SET report = jsonb_set(report, '{cutover,sessions,looks}', $2), updated_at = now() \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(told)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 pub async fn service_id(db: impl PgExecutor<'_>, project_id: Uuid, name: &str) -> Result<Option<Uuid>, sqlx::Error> {

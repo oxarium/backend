@@ -15,6 +15,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
+use crate::enduser::factors::{listed_sql, passkey_ways_sql, passkeys_export_sql};
 use crate::enduser::store::PERSON_STATUS;
 use crate::enduser::users::{ACCOUNT_ID, EXPORTED_MAX, Fields, consented, like_prefix};
 use crate::params;
@@ -37,6 +38,16 @@ fn live() -> String {
 /// Whether the project bans the account now, or the workspace its person.
 const PROJECT_BAN: &str = "(c.banned_until IS NOT NULL AND c.banned_until > now())";
 
+/// The status of the account `c` of `u` (SQL). Some that an import made have a phone number and no address, or neither.
+fn status_sql() -> String {
+    format!(
+        "CASE WHEN {PROJECT_BAN} OR ({PERSON_STATUS}) = 'banned' THEN 'banned' WHEN c.is_anonymous THEN 'anonymous' \
+              WHEN c.email IS NOT NULL AND c.email_confirmed_at IS NULL THEN 'unconfirmed' \
+              WHEN c.email IS NULL AND c.phone IS NOT NULL AND c.phone_confirmed_at IS NULL THEN 'unconfirmed' \
+              ELSE 'active' END"
+    )
+}
+
 /// `EndUserAccount` of the account `c` of `u` in `project` (SQL).
 fn account_object(project: &str) -> String {
     format!(
@@ -46,9 +57,7 @@ fn account_object(project: &str) -> String {
                               THEN jsonb_build_object('sent_at', c.invited_at, \
                                                       'expires_at', c.invited_at + interval '{INVITE_DAYS} days') END, \
            'phone', c.phone, 'name', u.name, 'picture_url', u.picture_url, \
-           'status', CASE WHEN {PROJECT_BAN} OR ({PERSON_STATUS}) = 'banned' THEN 'banned' \
-                          WHEN c.email IS NULL THEN 'anonymous' \
-                          WHEN c.email_confirmed_at IS NULL THEN 'unconfirmed' ELSE 'active' END, \
+           'status', {status}, \
            'ban', CASE WHEN ({PERSON_STATUS}) = 'banned' \
                        THEN jsonb_build_object('reason', u.banned_reason, 'until', u.banned_until, \
                                                'everywhere', true, 'at', u.updated_at) \
@@ -64,6 +73,7 @@ fn account_object(project: &str) -> String {
            'methods', (SELECT coalesce(jsonb_agg(DISTINCT w ->> 'kind'), '[]'::jsonb) FROM {ways} w), \
            'joined_at', c.granted_at, \
            'last_seen_at', CASE WHEN c.last_seen_at > c.granted_at THEN c.last_seen_at END)",
+        status = status_sql(),
         ways = ways_in(project),
     )
 }
@@ -71,7 +81,7 @@ fn account_object(project: &str) -> String {
 /// The ways in of the account `c` of `u` in `project`, as a set of
 /// `EndUserWayIn` objects (SQL of a `FROM` item): its own password, the
 /// person's, a mailed code while it has an address, and its own identities
-/// and the person's.
+/// and passkeys and the person's, which open it over the sign-in pages.
 fn ways_in(project: &str) -> String {
     format!(
         "jsonb_array_elements(( \
@@ -91,10 +101,48 @@ fn ways_in(project: &str) -> String {
              UNION ALL \
              SELECT jsonb_build_object('id', i.id, 'kind', i.provider, 'detail', i.email, 'set_by', i.set_by, \
                                        'created_at', i.created_at, 'last_used_at', i.last_sign_in_at) \
-               FROM auth.identities i \
-              WHERE i.user_id = c.user_id AND i.provider NOT IN ('email', 'password') \
-                AND (i.project_id = {project} OR (i.project_id IS NULL AND u.email IS NOT NULL)) \
-           ) ways(x)))"
+               FROM auth.identities i WHERE {providers} \
+             UNION ALL \
+             {passkeys} \
+           ) ways(x)))",
+        providers = providers(project),
+        passkeys = passkey_ways_sql(&format!(
+            "f.user_id = c.user_id AND (f.project_id = {project} OR (f.project_id IS NULL AND u.email IS NOT NULL))"
+        )),
+    )
+}
+
+/// The identity `i` is a provider's and opens the account `c` of `u` in
+/// `project` (SQL of a boolean): its own, or the person's.
+fn providers(project: &str) -> String {
+    format!(
+        "i.user_id = c.user_id AND i.provider NOT IN ('email', 'password') \
+         AND (i.project_id = {project} OR (i.project_id IS NULL AND u.email IS NOT NULL))"
+    )
+}
+
+/// Somebody comes back into the account `c` of `u` in `project` without a
+/// password and without a passkey (SQL of a boolean): with a mailed code at
+/// an address that was proved, or with a provider.
+fn recoverable(project: &str) -> String {
+    format!(
+        "((c.email IS NOT NULL AND c.email_confirmed_at IS NOT NULL) \
+          OR EXISTS (SELECT 1 FROM auth.identities i WHERE {}))",
+        providers(project)
+    )
+}
+
+/// Whether the account of user `$2` in project `$1` opens without a
+/// passkey: it is [`recoverable`], or has a password, its own or the
+/// person's.
+pub(crate) fn opens_sql() -> String {
+    format!(
+        "SELECT {} \
+             OR EXISTS (SELECT 1 FROM auth_private.project_passwords pp \
+                         WHERE pp.project_id = c.project_id AND pp.user_id = c.user_id) \
+             OR (u.email IS NOT NULL AND EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = u.id)) \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id WHERE c.project_id = $1 AND c.user_id = $2",
+        recoverable("c.project_id")
     )
 }
 
@@ -105,6 +153,8 @@ fn detail_object(project: &str) -> String {
     format!(
         "{account} || jsonb_build_object( \
            'ways_in', (SELECT coalesce(jsonb_agg(w), '[]'::jsonb) FROM {ways} w), \
+           'factors', {factors}, \
+           'recoverable', {recoverable}, \
            'sessions', coalesce((SELECT jsonb_agg(jsonb_build_object('id', s.id, 'user_agent', s.user_agent, \
                                                     'created_at', s.created_at, 'last_active_at', s.last_seen_at) \
                                   ORDER BY s.last_seen_at DESC) \
@@ -126,11 +176,23 @@ fn detail_object(project: &str) -> String {
            'person', CASE WHEN u.email IS NOT NULL \
                           THEN jsonb_build_object('id', u.id, \
                                                   'accounts', (SELECT count(*) FROM auth.consents pc \
-                                                                WHERE pc.user_id = u.id)) END)",
+                                                                WHERE pc.user_id = u.id), \
+                                                  'second_step', EXISTS ( \
+                                                      SELECT 1 FROM auth_private.factors pf \
+                                                       WHERE pf.user_id = u.id AND pf.project_id IS NULL \
+                                                         AND pf.verified_at IS NOT NULL \
+                                                         AND pf.kind <> 'passkey')) END)",
         account = account_object(project),
         ways = ways_in(project),
+        factors = factors_of(project),
+        recoverable = recoverable(project),
         attributes = crate::enduser::users::attributes_sql("c.user_id", project),
     )
+}
+
+/// The second step of the account `c` in `project`, never the person's.
+fn factors_of(project: &str) -> String {
+    listed_sql(&format!("f.user_id = c.user_id AND f.project_id = {project}"), "")
 }
 
 /// Names the browser and the system of each session of a detail and drops
@@ -199,10 +261,11 @@ pub async fn address_of(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Op
 
 /// Everything stored about the account `id` in `project` (UU PDP): what
 /// its page shows, with its consent, its own password's date, its own
-/// identities, every session of this project with its address and agent,
-/// and every event of this project. Nothing of another project and
-/// nothing of the person's alone (their password, their identities,
-/// their other accounts). Never a hash, code or token. One round trip.
+/// identities, its second step and its passkeys, every session of this
+/// project with its address and agent, and every event of this project.
+/// Nothing of another project and nothing of the person's alone (their
+/// password, their identities, their second step and passkeys, their other
+/// accounts). Never a hash, key, secret, code or token. One round trip.
 pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Box<RawValue>>> {
     let sql = format!(
         "SELECT jsonb_build_object( \
@@ -219,6 +282,8 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
                                                       'last_sign_in_at', i.last_sign_in_at) ORDER BY i.created_at) \
                                      FROM auth.identities i \
                                     WHERE i.user_id = c.user_id AND i.project_id = $1), '[]'::jsonb), \
+           'factors', {factors}, \
+           'passkeys', {passkeys}, \
            'sessions', coalesce((SELECT jsonb_agg(jsonb_build_object('id', s.id, 'created_at', s.created_at, \
                                                     'last_active_at', s.last_seen_at, 'expires_at', s.expires_at, \
                                                     'ip', s.ip, 'user_agent', s.user_agent, 'methods', s.amr) \
@@ -241,6 +306,8 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
            FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {live}",
         account = account_object("$1::uuid"),
+        factors = factors_of("$1::uuid"),
+        passkeys = passkeys_export_sql("f.user_id = c.user_id AND f.project_id = $1", ""),
         attributes = crate::enduser::users::attributes_sql("c.user_id", "$1::uuid"),
         live = live(),
     );
@@ -284,11 +351,7 @@ pub async fn list(conn: &mut Conn, project: Uuid, f: &Filter) -> DbResult<Listed
     }
     if let Some(status) = &f.status {
         let s = add(Some(status.clone()));
-        matching.push_str(&format!(
-            " AND (CASE WHEN {PROJECT_BAN} OR ({PERSON_STATUS}) = 'banned' THEN 'banned' \
-                        WHEN c.email IS NULL THEN 'anonymous' \
-                        WHEN c.email_confirmed_at IS NULL THEN 'unconfirmed' ELSE 'active' END) = {s}"
-        ));
+        matching.push_str(&format!(" AND ({}) = {s}", status_sql()));
     }
     if let Some((name, value)) = &f.attribute {
         let (n, v) = (add(Some(name.clone())), add(Some(value.clone())));

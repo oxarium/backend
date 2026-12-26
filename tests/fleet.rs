@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::agent::{SimAgent, cert_der, csr_pem, new_key};
 use common::{Resp, TestApp, User};
+use futures_util::FutureExt;
 use http::StatusCode;
 use oxarium_backend::effects::Effects;
 use oxarium_backend::fleet::pki::NodeCsr;
@@ -769,6 +770,29 @@ async fn nodes_only_see_and_report_their_own_state() {
 }
 
 #[tokio::test]
+async fn a_report_is_stored_without_the_character_0() {
+    let app = TestApp::spawn_cloud().await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let node = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
+    create_workload(&app, &owner, "proxy", "edge", 1, 1 << 30).await;
+    schedule(&app).await;
+    let desired = node.desired(0, 0).await.body;
+    let instance = &desired["instances"][0];
+    let said = json!([{
+        "id": instance["id"], "generation": instance["generation"], "state": "failed", "restarts": 0,
+        "message": "one\0two \u{1F980}"
+    }]);
+    node.report(desired["generation"].as_i64().unwrap(), said, json!([])).await.assert(200, "");
+    let kept: (String, String) = sqlx::query_as("SELECT state, message FROM instances WHERE id = $1::uuid")
+        .bind(instance["id"].as_str())
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(kept, ("failed".to_owned(), "onetwo \u{1F980}".to_owned()));
+}
+
+#[tokio::test]
 async fn restart_operations_run_at_most_once() {
     let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
@@ -969,8 +993,8 @@ async fn a_request_cancelled_mid_commit_still_bumps_routes_and_peers() {
     let effects = Effects { routes_changed: true, peers_changed: true, ..Effects::default() };
     // The request is dropped after the first poll, while its COMMIT is in
     // flight (a client that went away, a request timeout).
-    let cancelled = tokio::time::timeout(Duration::ZERO, effects.commit(&app.state, tx)).await;
-    assert!(cancelled.is_err(), "the commit finished within its first poll");
+    let finished = effects.commit(&app.state, tx).now_or_never();
+    assert!(finished.is_none(), "the commit finished within its first poll");
 
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

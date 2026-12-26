@@ -119,8 +119,8 @@ pub enum SendError {
     /// The chat is gone for the bot (removed from the group, blocked): the
     /// channel needs a new link.
     Gone(String),
-    /// Anything else: try again later.
-    Failed(String),
+    /// Anything else: try again later. `status`: that of the answer, if there was one.
+    Failed { why: String, status: Option<u16> },
     /// Telegram's rate limit (`429`): try again after this many seconds.
     RateLimited(u64),
 }
@@ -128,7 +128,7 @@ pub enum SendError {
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Gone(why) | Self::Failed(why) => f.write_str(why),
+            Self::Gone(why) | Self::Failed { why, .. } => f.write_str(why),
             Self::RateLimited(secs) => write!(f, "Telegram asked to wait {secs} s"),
         }
     }
@@ -149,9 +149,12 @@ async fn call(
         ..Request::post(&url, "application/json", Bytes::from(body.to_string()))
     };
     // The token is in the URL: never log the URL or the transport error's text.
-    let response = outbound::fetch(state, request).await.map_err(|e| match e {
-        outbound::FetchError::Timeout => SendError::Failed("Telegram did not answer in time".into()),
-        _ => SendError::Failed("Telegram could not be reached".into()),
+    let response = outbound::fetch(state, request).await.map_err(|e| {
+        let why = match e {
+            outbound::FetchError::Timeout => "Telegram did not answer in time",
+            _ => "Telegram could not be reached",
+        };
+        SendError::Failed { why: why.into(), status: None }
     })?;
     let answer = response.json().unwrap_or(Value::Null);
     if answer["ok"] == true {
@@ -161,7 +164,7 @@ async fn call(
     match response.status.as_u16() {
         429 => Err(SendError::RateLimited(answer["parameters"]["retry_after"].as_u64().unwrap_or(30).clamp(1, 3600))),
         400 | 403 if method == "sendMessage" => Err(SendError::Gone(why)),
-        _ => Err(SendError::Failed(why)),
+        status => Err(SendError::Failed { why, status: Some(status) }),
     }
 }
 

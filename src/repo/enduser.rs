@@ -16,6 +16,7 @@ pub struct WorkspaceAuthRow {
     pub method_google: bool,
     pub method_email_code: bool,
     pub method_password: bool,
+    pub method_passkey: bool,
     pub google_client_id: Option<String>,
     pub google_secret_key_id: Option<String>,
     pub google_secret_sealed: Option<Vec<u8>>,
@@ -43,6 +44,7 @@ impl WorkspaceAuthRow {
             method_google: false,
             method_email_code: true,
             method_password: false,
+            method_passkey: false,
             google_client_id: None,
             google_secret_key_id: None,
             google_secret_sealed: None,
@@ -186,8 +188,8 @@ pub async fn put_providers(db: &mut PgConnection, workspace_id: Uuid, rows: &[Pr
 }
 
 const WORKSPACE_AUTH_COLUMNS: &str = "workspace_id, enabled, signup, method_google, method_email_code, \
-    method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, smtp_host, \
-    smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, users_total, users_new_7d, \
+    method_password, method_passkey, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, \
+    smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, users_total, users_new_7d, \
     users_active_7d, users_banned, notify_new_device";
 
 pub async fn settings(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<WorkspaceAuthRow>, sqlx::Error> {
@@ -204,8 +206,9 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
     sqlx::query(
         "INSERT INTO workspace_auth (workspace_id, enabled, signup, method_google, method_email_code, \
                 method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, \
-                smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, notify_new_device) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+                smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, notify_new_device, \
+                method_passkey) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
          ON CONFLICT (workspace_id) DO UPDATE SET \
            enabled = EXCLUDED.enabled, signup = EXCLUDED.signup, method_google = EXCLUDED.method_google, \
            method_email_code = EXCLUDED.method_email_code, method_password = EXCLUDED.method_password, \
@@ -214,7 +217,8 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
            smtp_host = EXCLUDED.smtp_host, smtp_port = EXCLUDED.smtp_port, smtp_username = EXCLUDED.smtp_username, \
            smtp_password_key_id = EXCLUDED.smtp_password_key_id, \
            smtp_password_sealed = EXCLUDED.smtp_password_sealed, \
-           notify_new_device = EXCLUDED.notify_new_device, updated_at = now()",
+           notify_new_device = EXCLUDED.notify_new_device, method_passkey = EXCLUDED.method_passkey, \
+           updated_at = now()",
     )
     .bind(row.workspace_id)
     .bind(row.enabled)
@@ -232,6 +236,7 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
     .bind(&row.smtp_password_key_id)
     .bind(&row.smtp_password_sealed)
     .bind(row.notify_new_device)
+    .bind(row.method_passkey)
     .execute(db)
     .await
     .map(|_| ())
@@ -383,6 +388,9 @@ pub struct ProjectAuthRow {
     pub secure_password_change: bool,
     pub password_min_length: i32,
     pub email_link: Option<String>,
+    /// Passkeys of its accounts, and the name that they are bound to (auth.md "Phase B: passkeys").
+    pub passkeys: bool,
+    pub passkeys_rp_id: Option<String>,
     pub users_total: i64,
     pub users_new_7d: i64,
     pub users_active_7d: i64,
@@ -398,6 +406,7 @@ const PROJECT_AUTH_SELECT: &str = "SELECT p.id AS project_id, p.workspace_id, p.
     COALESCE(a.manual_linking, false) AS manual_linking, \
     COALESCE(a.secure_password_change, false) AS secure_password_change, \
     COALESCE(a.password_min_length, 10) AS password_min_length, a.email_link, \
+    COALESCE(a.passkeys, false) AS passkeys, a.passkeys_rp_id, \
     COALESCE(a.users_total, 0) AS users_total, COALESCE(a.users_new_7d, 0) AS users_new_7d, \
     COALESCE(a.users_active_7d, 0) AS users_active_7d, COALESCE(a.users_banned, 0) AS users_banned \
     FROM projects p LEFT JOIN project_auth a ON a.project_id = p.id";
@@ -429,8 +438,8 @@ pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow)
     sqlx::query(
         "INSERT INTO project_auth (project_id, workspace_id, disabled_methods, app_name, accent, logo_url, \
                 terms_url, privacy_url, redirect_uris, post_logout_redirect_uris, signup, confirm_email, anonymous, \
-                manual_linking, secure_password_change, password_min_length, email_link) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
+                manual_linking, secure_password_change, password_min_length, email_link, passkeys, passkeys_rp_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) \
          ON CONFLICT (project_id) DO UPDATE SET \
            disabled_methods = EXCLUDED.disabled_methods, app_name = EXCLUDED.app_name, accent = EXCLUDED.accent, \
            logo_url = EXCLUDED.logo_url, terms_url = EXCLUDED.terms_url, privacy_url = EXCLUDED.privacy_url, \
@@ -438,7 +447,8 @@ pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow)
            post_logout_redirect_uris = EXCLUDED.post_logout_redirect_uris, signup = EXCLUDED.signup, \
            confirm_email = EXCLUDED.confirm_email, anonymous = EXCLUDED.anonymous, \
            manual_linking = EXCLUDED.manual_linking, secure_password_change = EXCLUDED.secure_password_change, \
-           password_min_length = EXCLUDED.password_min_length, email_link = EXCLUDED.email_link, updated_at = now()",
+           password_min_length = EXCLUDED.password_min_length, email_link = EXCLUDED.email_link, \
+           passkeys = EXCLUDED.passkeys, passkeys_rp_id = EXCLUDED.passkeys_rp_id, updated_at = now()",
     )
     .bind(row.project_id)
     .bind(row.workspace_id)
@@ -457,6 +467,8 @@ pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow)
     .bind(row.secure_password_change)
     .bind(row.password_min_length)
     .bind(&row.email_link)
+    .bind(row.passkeys)
+    .bind(&row.passkeys_rp_id)
     .execute(db)
     .await
     .map(|_| ())
@@ -513,6 +525,33 @@ pub async fn custom_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<V
     )
     .bind(project_id)
     .fetch_all(db)
+    .await
+}
+
+/// Whether a project has passkeys that are bound to `name`, and whether `host` is a hostname of its production, by the
+/// rules of [`service_hosts`] and [`custom_hosts`]. `label`: the host's first label when it is below the apps' domain.
+pub async fn passkeys_now(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    name: &str,
+    host: &str,
+    label: Option<&str>,
+) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM project_auth WHERE project_id = $1 AND passkeys AND passkeys_rp_id = $2), \
+                EXISTS (SELECT 1 FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+                          JOIN environments e ON e.id = r.environment_id \
+                         WHERE r.label = $4 AND e.project_id = $1 AND e.kind = 'production' \
+                           AND r.public AND s.kind IN ('web', 'api')) \
+                OR EXISTS (SELECT 1 FROM domains d JOIN environments e ON e.id = d.environment_id \
+                            WHERE d.hostname = $3 AND d.project_id = $1 AND e.kind = 'production' \
+                              AND d.status = 'active' AND d.redirect_to IS NULL)",
+    )
+    .bind(project_id)
+    .bind(name)
+    .bind(host)
+    .bind(label)
+    .fetch_one(db)
     .await
 }
 
@@ -750,13 +789,19 @@ pub async fn addressed(
         .await
 }
 
-/// Every environment that has the managed variable `key`.
-pub async fn addressed_with(db: impl PgExecutor<'_>, key: &str) -> Result<Vec<Addressed>, sqlx::Error> {
+/// Every environment that has the managed variable `key`, or those of `project`.
+pub async fn addressed_with(
+    db: impl PgExecutor<'_>,
+    key: &str,
+    project: Option<Uuid>,
+) -> Result<Vec<Addressed>, sqlx::Error> {
     sqlx::query_as(addressed!(
-        "WHERE EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
+        "WHERE ($2::uuid IS NULL OR p.id = $2) \
+           AND EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
          ORDER BY e.id"
     ))
     .bind(key)
+    .bind(project)
     .fetch_all(db)
     .await
 }

@@ -99,6 +99,12 @@ fn by_share(good: i64, total: i64) -> &'static str {
     }
 }
 
+/// Workspaces whose database does not answer. A few of many are a matter of those workspaces, not
+/// of the platform: they count from one in twenty on.
+fn by_silent(silent: i64, total: i64) -> &'static str {
+    if silent * 20 < total { "operational" } else { by_share(total - silent, total) }
+}
+
 /// Age of the oldest waiting item against two limits (seconds).
 fn by_age(age_s: Option<i64>, degraded_s: i64, outage_s: i64) -> &'static str {
     match age_s {
@@ -160,8 +166,12 @@ pub async fn check(conn: &mut PgConnection, name: &str) -> Result<&'static str, 
             .await?;
             by_age(age, 10 * 60, 60 * 60)
         }
-        // The API answers (this pass runs in it) and its database too; auth
-        // runs in the same process.
+        // Sign-in runs in this process, but on each workspace's own database ([`crate::reach`]).
+        "auth" => {
+            let (total, silent) = crate::repo::reach::counts(conn).await?;
+            by_silent(silent, total)
+        }
+        // The API answers (this pass runs in it) and its database too.
         _ => "operational",
     })
 }
@@ -217,8 +227,8 @@ fn rfc3339(t: OffsetDateTime) -> String {
 /// The published document (`PlatformStatus`).
 pub async fn document(state: &AppState) -> Result<Value, sqlx::Error> {
     let names = components(state);
-    let current: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, status FROM status_components").fetch_all(&state.db).await?;
+    let current: Vec<(String, String, OffsetDateTime)> =
+        sqlx::query_as("SELECT name, status, changed_at FROM status_components").fetch_all(&state.db).await?;
     let days: Vec<(String, time::Date, String)> = sqlx::query_as(
         "SELECT name, day, status FROM status_days WHERE day > (now() AT TIME ZONE 'UTC')::date - $1::int",
     )
@@ -230,7 +240,9 @@ pub async fn document(state: &AppState) -> Result<Value, sqlx::Error> {
     let mut overall = "operational";
     let mut list = Vec::new();
     for name in &names {
-        let status = current.iter().find(|(n, _)| n == name).map_or("operational", |(_, s)| s.as_str());
+        let known = current.iter().find(|(n, _, _)| n == name);
+        let status = known.map_or("operational", |(_, s, _)| s.as_str());
+        let since = known.filter(|_| status != "operational").map(|(_, _, at)| rfc3339(*at));
         overall = worst(overall, status);
         let history: Vec<Value> = (0..HISTORY_DAYS)
             .rev()
@@ -240,7 +252,7 @@ pub async fn document(state: &AppState) -> Result<Value, sqlx::Error> {
                 json!({ "day": day.to_string(), "status": status })
             })
             .collect();
-        list.push(json!({ "name": name, "region": null, "status": status, "history": history }));
+        list.push(json!({ "name": name, "region": null, "status": status, "since": since, "history": history }));
     }
     let incidents = incidents::open(state).await?;
     Ok(json!({ "updated_at": rfc3339(now), "status": overall, "components": list, "incidents": incidents }))
@@ -379,6 +391,12 @@ mod tests {
         assert_eq!(by_share(3, 3), "operational");
         assert_eq!(by_share(1, 2), "degraded");
         assert_eq!(by_share(1, 3), "outage");
+        assert_eq!(by_silent(0, 0), "operational", "nobody has sign-in");
+        assert_eq!(by_silent(1, 1), "outage", "a server with one workspace");
+        assert_eq!(by_silent(1, 2), "degraded");
+        assert_eq!(by_silent(1, 20), "degraded");
+        assert_eq!(by_silent(1, 21), "operational", "that workspace's own matter");
+        assert_eq!(by_silent(11, 21), "outage");
         assert_eq!(by_age(None, 60, 600), "operational");
         assert_eq!(by_age(Some(61), 60, 600), "degraded");
         assert_eq!(by_age(Some(600), 60, 600), "outage");

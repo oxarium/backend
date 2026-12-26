@@ -11,7 +11,7 @@ use axum::extract::{Path, State};
 use axum::routing::post;
 use common::{Auth, OWNER_EMAIL, TestApp, build};
 use http::{Method, Request, StatusCode};
-use oxarium_backend::alerts::{self, links};
+use oxarium_backend::alerts::{self, links, queue};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -87,7 +87,7 @@ async fn alerts_rules_channels_firing_and_resolving() {
     let r = app.get(&format!("/v1/workspaces/{ws}/alert-rules"), auth).await;
     r.assert(StatusCode::OK, "");
     let rules = r.body["data"].as_array().unwrap().clone();
-    assert_eq!(rules.len(), 8);
+    assert_eq!(rules.len(), 10);
     let spike = rules.iter().find(|r| r["rule"] == "error_spike").unwrap();
     assert_eq!(spike["thresholds"], json!({ "error_rate": 0.05, "min_errors": 20.0 }));
     let ledger = rules.iter().find(|r| r["rule"] == "ledger_integrity_failed").unwrap();
@@ -200,7 +200,7 @@ async fn alerts_rules_channels_firing_and_resolving() {
     let changes = alerts::pass(&app.state).await.unwrap();
     assert_eq!(changes.len(), 1);
     assert!(changes[0].fired);
-    alerts::notify(&app.state, &changes).await;
+    queue::send_waiting(&app.state).await.unwrap();
     let fired = bot.to(42).last().cloned().unwrap();
     assert!(fired.contains("Firing") && fired.contains("manual payment connection"), "{fired}");
     assert!(fired.contains("/w/") && fired.ends_with("/alerts"), "{fired}");
@@ -232,7 +232,7 @@ async fn alerts_rules_channels_firing_and_resolving() {
         .unwrap();
     let changes = alerts::pass(&app.state).await.unwrap();
     assert_eq!((changes.len(), changes[0].fired), (1, false));
-    alerts::notify(&app.state, &changes).await;
+    queue::send_waiting(&app.state).await.unwrap();
     assert!(bot.to(42).last().unwrap().contains("Resolved"));
     sqlx::query("UPDATE billing_connections SET status = 'error' WHERE workspace_id = $1")
         .bind(ws)

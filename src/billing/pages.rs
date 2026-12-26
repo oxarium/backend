@@ -5,7 +5,6 @@
 
 use std::fmt::Write as _;
 
-use qrcode::{Color, EcLevel, QrCode};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -97,34 +96,9 @@ fn channel_label(channel: &str) -> String {
     }
 }
 
-/// The QR of `data` as an SVG element (dark modules as one path), or
-/// nothing when it does not fit a QR code.
-pub fn qr_svg(data: &str) -> Option<String> {
-    let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::M).ok()?;
-    let width = code.width();
-    let colors = code.to_colors();
-    let quiet = 4;
-    let size = width + 2 * quiet;
-    let mut path = String::new();
-    for y in 0..width {
-        let mut x = 0;
-        while x < width {
-            if colors[y * width + x] == Color::Dark {
-                let start = x;
-                while x < width && colors[y * width + x] == Color::Dark {
-                    x += 1;
-                }
-                let _ = write!(path, "M{},{}h{}v1h-{}z", start + quiet, y + quiet, x - start, x - start);
-            } else {
-                x += 1;
-            }
-        }
-    }
-    Some(format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {size} {size}\" width=\"280\" height=\"280\" \
-         role=\"img\" aria-label=\"QR code to pay\" shape-rendering=\"crispEdges\">\
-         <rect width=\"{size}\" height=\"{size}\" fill=\"#fff\"/><path d=\"{path}\" fill=\"#000\"/></svg>"
-    ))
+/// The QR code of a payment, or nothing when its string does not fit one.
+fn pay_qr(data: &str) -> Option<String> {
+    crate::qr::svg(data, "QR code to pay")
 }
 
 fn shell(title: &str, body: &str) -> String {
@@ -252,7 +226,7 @@ fn instructions(body: &mut String, view: &CheckoutView<'_>, method: Method) {
     match method {
         Method::Qris => {
             body.push_str("<h2>Scan to pay</h2>");
-            match i.qr_string.as_deref().and_then(qr_svg) {
+            match i.qr_string.as_deref().and_then(pay_qr) {
                 Some(svg) => body.push_str(&svg),
                 None if i.qr_url.is_some() => {
                     let _ = write!(
@@ -284,7 +258,7 @@ fn instructions(body: &mut String, view: &CheckoutView<'_>, method: Method) {
                     esc(url)
                 );
             }
-            if let Some(svg) = i.qr_string.as_deref().and_then(qr_svg) {
+            if let Some(svg) = i.qr_string.as_deref().and_then(pay_qr) {
                 body.push_str(&svg);
             }
         }
@@ -425,14 +399,5 @@ mod tests {
         assert_eq!(money("USD", 5), "US$ 0.05");
         assert_eq!(money("USD", 2_000), "US$ 20.00");
         assert_eq!(money("EUR", 5), "EUR 5");
-    }
-
-    #[test]
-    fn a_qr_is_drawn_from_the_string() {
-        let svg = qr_svg("00020101021226620014COM.GO-JEK.WWW6304ABCD").unwrap_or_default();
-        assert!(svg.starts_with("<svg") && svg.contains("<path d=\"M"), "{svg}");
-        assert!(!svg.contains("script"));
-        // Too long for any QR code.
-        assert!(qr_svg(&"x".repeat(8000)).is_none());
     }
 }

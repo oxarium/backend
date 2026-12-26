@@ -99,8 +99,65 @@ const BY_COLUMN: &str = "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute at, pg_ca
 const SEEN: &str = "EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) x \
      WHERE x.grantee = (SELECT r.oid FROM r WHERE r.rolname = 'service_role'))";
 
+/// For the advisor: the column that the policy `p` of the relation `c` compares with something, when it is the only one of
+/// its own table that the policy reads and no index begins with it; else null. Postgres writes such a comparison as
+/// `(name = …)`, and puts the table's name before the column only inside a subquery.
+const POLICY_COLUMN: &str = "(SELECT a.attname \
+       FROM (SELECT pg_catalog.min(d.refobjsubid) AS attnum, pg_catalog.count(DISTINCT d.refobjsubid) AS n \
+               FROM pg_catalog.pg_depend d \
+              WHERE d.classid = 'pg_catalog.pg_policy'::pg_catalog.regclass AND d.objid = p.oid \
+                AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid = c.oid \
+                AND d.refobjsubid > 0) k \
+       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum, \
+            LATERAL (SELECT pg_catalog.pg_get_expr(p.polqual, p.polrelid) AS expr, \
+                            pg_catalog.quote_ident(a.attname) AS name) q \
+      WHERE k.n = 1 \
+        AND (pg_catalog.strpos(q.expr, '(' || q.name || ' = ') > 0 \
+          OR pg_catalog.strpos(q.expr, ' = ' || q.name || ')') > 0 \
+          OR pg_catalog.strpos(q.expr, '(' || q.name || ' IN (') > 0) \
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
+                         WHERE i.indrelid = c.oid AND i.indisvalid AND i.indpred IS NULL AND i.indkey[0] = a.attnum))";
+
+/// For the advisor: the columns of the table `rel` whose constraint tells a visitor that a value exists in rows that they
+/// cannot read. They may write the column (a grant and a policy), and the error of a unique or a foreign key answers.
+/// - Left out: what nobody guesses (a `uuid`), a primary key that Postgres fills in, and a foreign key to a number, which
+///   counts up.
+/// - `hidden` is the table whose rows it tells of: the table itself, or the one that the foreign key names.
+/// - Where opening the schema gives the defaults (`fresh`), they count as if they were there.
+const TELLS: &str = "(SELECT pg_catalog.json_agg(DISTINCT t.col) FROM ( \
+         SELECT pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) AS col, i.indkey[0] AS own, rel.oid AS hidden, \
+                i.indkey[0] AS key \
+           FROM pg_catalog.pg_index i \
+          WHERE i.indrelid = rel.oid AND i.indisunique AND i.indisvalid \
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+                             WHERE a.attrelid = rel.oid AND a.attnum = ANY (i.indkey) \
+                               AND (a.atttypid = 'pg_catalog.uuid'::pg_catalog.regtype \
+                                 OR i.indisprimary AND (a.atthasdef OR a.attidentity <> ''))) \
+         UNION ALL \
+         SELECT a.attname::text, k.conkey[1], k.confrelid, k.confkey[1] \
+           FROM pg_catalog.pg_constraint k \
+           JOIN pg_catalog.pg_attribute a ON a.attrelid = rel.oid AND a.attnum = k.conkey[1] \
+          WHERE k.conrelid = rel.oid AND k.contype = 'f' \
+            AND a.atttypid NOT IN ('pg_catalog.uuid'::pg_catalog.regtype, 'pg_catalog.int2'::pg_catalog.regtype, \
+                                   'pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype) \
+       ) t \
+       WHERE EXISTS (SELECT 1 FROM (VALUES ('anon'), ('authenticated')) v (name) LEFT JOIN r ON r.rolname = v.name WHERE \
+           (rel.fresh OR CASE WHEN t.own = 0 THEN pg_catalog.has_any_column_privilege(r.oid, rel.oid, 'INSERT, UPDATE') \
+                              ELSE pg_catalog.has_column_privilege(r.oid, rel.oid, t.own, 'INSERT, UPDATE') END) \
+           AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy w WHERE w.polrelid = rel.oid AND w.polpermissive \
+                          AND w.polcmd IN ('a', 'w', '*') AND (w.polroles = '{0}' OR r.oid = ANY (w.polroles))) \
+           AND NOT coalesce( \
+                 (EXISTS (SELECT 1 FROM held h WHERE h.oid = t.hidden AND h.fresh AND h.condition IS NULL) \
+                  OR CASE WHEN t.key = 0 THEN pg_catalog.has_any_column_privilege(r.oid, t.hidden, 'SELECT') \
+                          ELSE pg_catalog.has_column_privilege(r.oid, t.hidden, t.key, 'SELECT') END) \
+                 AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy s WHERE s.polrelid = t.hidden AND s.polpermissive \
+                                AND s.polcmd IN ('r', '*') AND (s.polroles = '{0}' OR r.oid = ANY (s.polroles)) \
+                                AND pg_catalog.pg_get_expr(s.polqual, s.polrelid) = 'true'), false)))";
+
 /// One JSON object per table, view and function of the schemas, by schema and name, as
-/// `DataApiObject` (docs/data-api.md section 2); with `advisor`, also `_partition` and `_definer`.
+/// `DataApiObject` (docs/data-api.md section 2). With `advisor` also what only the advisor reads, each
+/// with a `_` before its name: `_partition`, `_definer`, `_rows` (Postgres' estimate), `_tells`
+/// ([`TELLS`]) and a policy's `_column` ([`POLICY_COLUMN`]).
 ///
 /// - In a schema that the API serves in this database (`served`), what `anon` and `authenticated`
 ///   hold decides: an object they hold anything of is open, whatever its condition says. Its reason
@@ -109,12 +166,20 @@ const SEEN: &str = "EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) x \
 /// - In any other the list says what opening the schema gives, so the condition decides. Where it
 ///   holds, the agent gives both the defaults (`fresh`), a table that was made while the API was off
 ///   included. What stands instead: a grant on single columns, and what they still hold of a relation
-///   that was open before ([`SEEN`]). One that the project took back by hand is listed as opening
-///   too: only the agent's own record knows better, and `readonly` does not see that.
-fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> String {
+///   that was open before ([`SEEN`]). Only the agent's own record knows more, and `readonly` does not
+///   read it. So a table whose grants the project took back altogether, and a function whose owner,
+///   path or `SECURITY DEFINER` changed meanwhile, are listed as opening and stay closed; and a table
+///   that had no RLS when the API saw it, and got it with a grant since then, shows that grant alone.
+pub fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> String {
     let texts = |names: &[String]| names.iter().map(|s| literal(s)).collect::<Vec<_>>().join(", ");
     let (list, served) = (texts(schemas), texts(served));
-    let private = if advisor { "'_partition', o.partition, '_definer', o.definer, " } else { "" };
+    let private = if advisor {
+        "'_partition', o.partition, '_definer', o.definer, '_rows', o.rows, '_tells', o.tells, "
+    } else {
+        ""
+    };
+    let (tells, policy_private) =
+        if advisor { (TELLS, format!("'_column', {POLICY_COLUMN}, ")) } else { ("NULL::json", String::new()) };
     format!(
         "WITH s AS (SELECT n.oid, n.nspname, n.nspname = ANY (ARRAY[{served}]::pg_catalog.text[]) AS serving \
                      FROM pg_catalog.pg_namespace n WHERE n.nspname IN ({list})), \
@@ -122,6 +187,7 @@ fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> String {
          ext AS (SELECT d.objid, d.classid FROM pg_catalog.pg_depend d WHERE d.deptype = 'e'), \
          rel AS MATERIALIZED ( \
            SELECT s.nspname, s.serving, c.oid, c.relname, c.relkind, c.relrowsecurity, c.relispartition, \
+                  c.reltuples::pg_catalog.int8 AS rows, \
                   CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned_table' WHEN 'v' THEN 'view' \
                        WHEN 'm' THEN 'materialized_view' ELSE 'foreign_table' END AS kind, \
                   CASE WHEN c.relkind IN ('m', 'f') THEN 'kind_not_supported' \
@@ -131,7 +197,7 @@ fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> String {
                          THEN 'not_security_invoker' END AS condition, \
                   {anon_rel} AS anon, {auth_rel} AS authenticated, {BY_COLUMN} AS by_column, {SEEN} AS seen, \
                   coalesce((SELECT pg_catalog.json_agg(pg_catalog.json_build_object( \
-                     'name', p.polname, \
+                     'name', p.polname, {policy_private}\
                      'command', CASE p.polcmd WHEN 'r' THEN 'select' WHEN 'a' THEN 'insert' WHEN 'w' THEN 'update' \
                                      WHEN 'd' THEN 'delete' ELSE 'all' END, \
                      'permissive', p.polpermissive, \
@@ -165,7 +231,7 @@ fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> String {
                   CASE WHEN rel.condition IS NOT NULL THEN rel.condition \
                        WHEN rel.serving AND NOT rel.held THEN 'revoked' END AS reason, \
                   CASE WHEN rel.relkind IN ('r', 'p') THEN rel.relrowsecurity END AS rls, \
-                  rel.permits, rel.policies, rel.relispartition AS partition, false AS definer, \
+                  rel.permits, rel.policies, rel.relispartition AS partition, false AS definer, rel.rows, {tells} AS tells, \
                   CASE WHEN rel.fresh THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.anon END AS anon, \
                   CASE WHEN rel.fresh THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.authenticated END AS authenticated \
              FROM held rel \
@@ -174,7 +240,7 @@ fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> String {
                   (fn.anon <> '{{}}' OR fn.authenticated <> '{{}}') AND (fn.serving OR NOT fn.path_open), \
                   CASE WHEN fn.path_open THEN 'search_path_not_fixed' \
                        WHEN fn.anon = '{{}}' AND fn.authenticated = '{{}}' THEN 'not_switched_on' END, \
-                  NULL, true, '[]'::json, false, fn.prosecdef, fn.anon, fn.authenticated \
+                  NULL, true, '[]'::json, false, fn.prosecdef, NULL, NULL, fn.anon, fn.authenticated \
              FROM fn \
          ) \
          SELECT pg_catalog.json_build_object( \

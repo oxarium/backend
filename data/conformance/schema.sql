@@ -11,6 +11,15 @@ CREATE ROLE api_owner NOLOGIN;
 CREATE SCHEMA api AUTHORIZATION api_owner;
 GRANT USAGE ON SCHEMA api TO anon, authenticated, service_role;
 
+-- Extensions where a project's database has them, and where both servers look for them.
+CREATE SCHEMA extensions;
+GRANT USAGE ON SCHEMA extensions TO PUBLIC;
+CREATE EXTENSION citext WITH SCHEMA extensions;
+CREATE EXTENSION hstore WITH SCHEMA extensions;
+CREATE EXTENSION ltree WITH SCHEMA extensions;
+CREATE EXTENSION pg_trgm WITH SCHEMA extensions;
+CREATE EXTENSION unaccent WITH SCHEMA extensions;
+
 CREATE TYPE api.address AS (street text, city text, zip text);
 
 CREATE TABLE api.authors (
@@ -109,6 +118,27 @@ INSERT INTO api."Weird Names" VALUES (1, 'one', 'q1', 10), (2, 'two', NULL, 20),
 CREATE VIEW api.book_titles WITH (security_invoker = true) AS
 SELECT b.id, b.title, b.author_id, a.name AS author, b.published FROM api.books b JOIN api.authors a ON a.id = b.author_id;
 
+-- What the types of extensions bring: members are found by a citext key, and posts refer to it.
+CREATE TABLE api.members (
+    email extensions.citext PRIMARY KEY,
+    nick extensions.citext,
+    badges extensions.citext[],
+    facts extensions.hstore,
+    place extensions.ltree,
+    city text
+);
+INSERT INTO api.members VALUES
+    ('Ada@x.test', 'Ada', '{Gold,Blue}', 'a=>1, b=>NULL', 'world.europe.no', 'Ålesund'),
+    ('bob@x.test', 'BOB', '{red}', NULL, 'world.asia.jp', 'Osaka'),
+    ('Cleo@x.test', NULL, '{}', 'a=>2', 'world.europe.fr', 'Orléans');
+CREATE TABLE api.posts (id int8 PRIMARY KEY, author extensions.citext REFERENCES api.members, title text);
+INSERT INTO api.posts VALUES (1, 'ADA@x.test', 'one'), (2, 'bob@X.test', 'two'), (3, 'ada@x.test', 'three');
+ALTER TABLE api.members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.posts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY everyone ON api.members USING (true);
+CREATE POLICY read ON api.posts FOR SELECT USING (true);
+GRANT INSERT, UPDATE, DELETE ON api.members TO anon, authenticated, service_role;
+
 ALTER TABLE api.authors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE api.author_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE api.books ENABLE ROW LEVEL SECURITY;
@@ -174,10 +204,20 @@ CREATE FUNCTION api.of_team(n int) RETURNS SETOF api.tasks LANGUAGE sql STABLE
     AS $$ SELECT * FROM api.tasks WHERE team = n $$;
 CREATE FUNCTION api.numbers(n int) RETURNS SETOF int LANGUAGE sql IMMUTABLE
     AS $$ SELECT generate_series(1, n) $$;
+-- Written for a path with the extensions in it, as an app's migration is.
+SET search_path = public, extensions;
+CREATE FUNCTION api.nearest(word text) RETURNS SETOF api.members LANGUAGE sql STABLE
+    AS $$ SELECT * FROM api.members ORDER BY email::text <-> word, email LIMIT 2 $$;
+CREATE FUNCTION api.member(mail citext) RETURNS SETOF api.members LANGUAGE sql STABLE
+    AS $$ SELECT * FROM api.members WHERE email = mail $$;
+CREATE FUNCTION api.plain(v text) RETURNS text LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN unaccent(v); END $$;
+CREATE FUNCTION api.same(a citext, b citext) RETURNS boolean LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN a = b; END $$;
+RESET search_path;
 CREATE FUNCTION api.hidden() RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA api FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION api.add, api.authors_named, api.first_author, api.pairs, api.ping, api.echo, api.sum_all,
-    api.add_note, api.add_tasks, api.add_task, api.of_team, api.numbers TO anon, authenticated, service_role;
+    api.add_note, api.add_tasks, api.add_task, api.of_team, api.numbers, api.nearest, api.member, api.plain, api.same
+    TO anon, authenticated, service_role;
 
 -- What the platform gives every database with the API on (plan::EMBED_TOO_LARGE_SQL).
 CREATE SCHEMA auth;

@@ -1288,13 +1288,16 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     let web_was = format!("web-{project_ref}.apps.203-0-113-5.nip.io");
     let web_now = format!("web-{project_ref}.apps.example.com");
     let elsewhere = "http://localhost:3000/auth/callback";
-    sqlx::query("INSERT INTO project_auth (project_id, workspace_id, redirect_uris) VALUES ($1, $2, $3)")
-        .bind(project)
-        .bind(ws)
-        .bind([format!("https://{web_was}/auth/callback"), elsewhere.to_owned()])
-        .execute(&c.app.owner_db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_auth (project_id, workspace_id, redirect_uris, passkeys_rp_id) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(project)
+    .bind(ws)
+    .bind([format!("https://{web_was}/auth/callback"), elsewhere.to_owned()])
+    .bind(&web_was)
+    .execute(&c.app.owner_db)
+    .await
+    .unwrap();
     // Not through the API: it resolves the name, and this address is on no network.
     sqlx::query("INSERT INTO webhook_endpoints (id, environment_id, url, events) VALUES ($1, $2, $3, '{*}')")
         .bind(Uuid::now_v7())
@@ -1337,7 +1340,7 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     );
     assert_eq!(
         (&told[0]["variables"], &told[0]["addresses"], &told[0]["environments"]),
-        (&json!(2), &json!(2), &json!(1))
+        (&json!(2), &json!(3), &json!(1))
     );
     for (key, value) in addresses("example.com", "/preview/pr-7") {
         assert_eq!(variable(&c.app, preview, key).await, value, "{key}");
@@ -1353,6 +1356,9 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
             .await
             .unwrap();
     assert_eq!(callbacks, [format!("https://{web_now}/auth/callback"), elsewhere.to_owned()]);
+    let passkeys = "SELECT passkeys_rp_id FROM project_auth";
+    let passkeys: String = sqlx::query_scalar(passkeys).fetch_one(&c.app.owner_db).await.unwrap();
+    assert_eq!(passkeys, web_now);
 
     // The names it had lead here as before; a page opened there has its new address.
     let routes = c.router.snapshot().await;
@@ -5461,7 +5467,7 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
         .clone();
     assert_eq!(data["upstreams"], json!([]), "no data instance placed here");
     assert_eq!(data["limits"]["max_body_bytes"], 1024 * 1024);
-    assert_eq!(data["limits"]["response_head_timeout_s"], 30);
+    assert_eq!(data["limits"]["response_head_timeout_s"], 90, "longer than the longest statement");
     let api_route = on.host(&api_host).unwrap_or_else(|| panic!("no API host: {on:?}"));
     assert_eq!(api_route["service_id"], auth["id"]);
     assert_eq!(api_route["paths"], json!([{ "prefix": "/rest/v1", "service_id": data["id"] }]));

@@ -50,6 +50,28 @@ pub async fn replace_urls(conn: &mut PgConnection, was: &[String], now: &[String
     .map(|_| ())
 }
 
+/// The names that projects' passkeys are bound to.
+pub async fn passkey_names(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
+    let names = "SELECT DISTINCT passkeys_rp_id FROM project_auth WHERE passkeys_rp_id IS NOT NULL";
+    sqlx::query_scalar(names).fetch_all(db).await
+}
+
+/// `was[i]` becomes `now[i]`. The passkeys themselves stay with the name that they were added under.
+pub async fn replace_passkey_names(db: impl PgExecutor<'_>, was: &[String], now: &[String]) -> Result<(), sqlx::Error> {
+    if was.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE project_auth a SET passkeys_rp_id = m.now, updated_at = now() \
+           FROM unnest($1::text[], $2::text[]) AS m (was, now) WHERE a.passkeys_rp_id = m.was",
+    )
+    .bind(was)
+    .bind(now)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 /// The hosts that custom domains redirect to.
 pub async fn redirect_targets(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT DISTINCT redirect_to FROM domains WHERE redirect_to IS NOT NULL").fetch_all(db).await

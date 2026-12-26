@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 use time::serde::rfc3339;
 use uuid::Uuid;
 
+use super::passkeys::PASSKEY;
 use super::providers::gotrue_name;
 use super::store::PERSON_STATUS;
 use super::users::{ACCOUNT_ID, consented};
@@ -54,6 +55,8 @@ crate::columns! {
         app_metadata: Json<Metadata> = "c.app_metadata",
         identities: Option<Json<Vec<Identity>>> = identities_of(project),
         address_change: Option<Json<(String, Moment)>> = address_change_of(project),
+        /// The factors of its second step, as its row keeps them for this object.
+        factors: Option<Json<Stored>> = "c.factors",
         made_by: Option<String> = "c.made_by",
         pub invited_at: Option<OffsetDateTime> = epoch("c.invited_at"),
         created_at: OffsetDateTime = epoch("c.granted_at"),
@@ -67,7 +70,6 @@ crate::columns! {
     pub struct WayIn() {
         amr: String = "array_to_string(s.amr, ',')",
         pub auth_time: OffsetDateTime = epoch("s.auth_time"),
-        pub aal: String = "s.aal",
         methods: Json<Vec<Kept>> = "s.methods",
     }
 }
@@ -189,6 +191,15 @@ fn stored_under<'a>(metadata: &'a Metadata, ours: impl IntoIterator<Item = (&'a 
     fields
 }
 
+/// A verified factor of an account, as its access token names it.
+#[derive(Serialize, Deserialize)]
+pub struct Factor<'a> {
+    id: Uuid,
+    factor_type: &'a str,
+    #[serde(skip_serializing)]
+    status: &'a str,
+}
+
 /// GoTrue's user object. What an account does not have is `""` (`email`, `phone`) or left out, as there.
 #[derive(Serialize)]
 pub struct User<'a> {
@@ -213,6 +224,8 @@ pub struct User<'a> {
     app_metadata: Fields<'a>,
     user_metadata: Fields<'a>,
     identities: Option<Vec<UserIdentity<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    factors: Option<&'a Stored>,
     #[serde(with = "rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "rfc3339")]
@@ -282,18 +295,29 @@ impl Profile {
         matches!(self.made_by.as_deref(), Some("key" | "admin"))
     }
 
-    /// GoTrue's user object, as the session that `way` opened sees it.
-    pub fn user<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
-        User { identities: Some(self.identities()), ..self.listed(way) }
+    /// The account's second step: the factors that are verified, `None` without one. A policy asks by it for `aal2`
+    /// from whoever has one, so factors that cannot be read are an error and not none.
+    pub fn second_step(&self) -> AppResult<Option<Vec<Factor<'_>>>> {
+        let Some(Json(factors)) = &self.factors else { return Ok(None) };
+        let mut factors: Vec<Factor> = serde_json::from_str(factors.0.get()).map_err(AppError::internal)?;
+        factors.retain(|factor| factor.status == "verified");
+        Ok(Some(factors).filter(|factors| !factors.is_empty()))
     }
 
-    /// The object in a list of users: `identities` is `null`, as GoTrue leaves them out there.
+    /// GoTrue's user object, as the session that `way` opened sees it.
+    pub fn user<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
+        let factors = self.factors.as_ref().map(|Json(factors)| factors);
+        User { identities: Some(self.identities()), factors, ..self.listed(way) }
+    }
+
+    /// The object in a list of users: `identities` is `null` and `factors` missing, as GoTrue leaves them out there.
     pub fn listed<'a>(&'a self, way: Option<&'a WayIn>) -> User<'a> {
         let (new_email, email_change_sent_at) =
             self.address_change.as_ref().map(|Json((email, at))| (email.as_str(), at.0)).unzip();
-        // An account that a key made has not signed in while it was last seen when it was made: no
+        // An account that a key or an import made has not signed in while it was last seen when it was made: no
         // `last_sign_in_at`, so that apps can list who never came.
-        let came = !self.by_key() || self.last_seen_at != self.created_at;
+        let made = self.by_key() || self.made_by.as_deref() == Some("import");
+        let came = !made || self.last_seen_at != self.created_at;
         User {
             id: self.id,
             aud: "authenticated",
@@ -309,6 +333,7 @@ impl Profile {
             app_metadata: self.app_metadata(way),
             user_metadata: self.user_metadata(),
             identities: None,
+            factors: None,
             created_at: self.created_at,
             updated_at: self.updated_at,
             banned_until: None,
@@ -433,6 +458,12 @@ pub struct Method<'a> {
     timestamp: i64,
 }
 
+impl<'a> Method<'a> {
+    pub fn new(method: &'a str, at: OffsetDateTime) -> Self {
+        Self { method, timestamp: at.unix_timestamp() }
+    }
+}
+
 impl WayIn {
     /// The methods as an ID token names them (RFC 8176): `pwd`, `otp`, `fed`.
     pub fn amr(&self) -> impl Iterator<Item = &str> {
@@ -459,15 +490,16 @@ impl WayIn {
         methods
     }
 
-    /// The provider that opened the session, [`EMAIL`] for an address. None for a guest, and for an app's login that
-    /// was not kept: it is one of the account's own, most likely.
+    /// The provider that opened the session, [`EMAIL`] for an address. None for a guest, for a passkey, for a session
+    /// that came along from another server, and for an app's login that was not kept: it is one of the account's own,
+    /// most likely.
     fn provider(&self) -> Option<&str> {
         let came_by = |way: &str| self.amr().any(|method| method == way);
         match self.methods.0.iter().find_map(|kept| kept.provider.as_deref()) {
             Some(provider) => Some(provider),
             // From before sessions kept it, when most were Google's.
             None if came_by("fed") => Some("google"),
-            None if came_by("oauth") || came_by("anonymous") => None,
+            None if ["oauth", "anonymous", "import", PASSKEY].into_iter().any(came_by) => None,
             None => Some(EMAIL),
         }
     }
@@ -506,6 +538,7 @@ mod tests {
             app_metadata: stored_as("{}"),
             identities: None,
             address_change: None,
+            factors: None,
             made_by: None,
             invited_at: None,
             created_at: at(0),
@@ -515,7 +548,7 @@ mod tests {
     }
 
     fn way(amr: &str, minute: i64) -> WayIn {
-        WayIn { amr: amr.to_owned(), auth_time: at(minute), aal: "aal1".to_owned(), methods: stored_as("[]") }
+        WayIn { amr: amr.to_owned(), auth_time: at(minute), methods: stored_as("[]") }
     }
 
     fn identities(rows: &[(&str, i64)]) -> Option<Json<Vec<Identity>>> {
@@ -611,7 +644,8 @@ mod tests {
         assert_eq!(last(made(Some("key"), at(0))), None);
         assert_eq!(last(made(Some("admin"), at(0))), None);
         assert_eq!(last(made(Some("key"), at(3))), Some(at(3)));
-        assert_eq!(last(made(Some("import"), at(0))), Some(at(0)));
+        assert_eq!(last(made(Some("import"), at(0))), None, "neither here nor at the source");
+        assert_eq!(last(made(Some("import"), at(3))), Some(at(3)));
         assert_eq!(last(made(None, at(0))), Some(at(0)));
     }
 
@@ -677,6 +711,8 @@ mod tests {
         assert_eq!((&user["identities"], &user["user_metadata"]), (&json!([]), &json!({})));
         assert_eq!((&user["email"], &user["phone"], &user["is_anonymous"]), (&json!(""), &json!(""), &json!(true)));
         assert_eq!((&user["app_metadata"], way("anonymous", 5).provider()), (&json!({}), None));
+        assert_eq!(way("import", 5).provider(), None);
+        assert_eq!(way("pwd,passkey", 5).provider(), None, "it says nothing of the address");
         assert!(user.get("email_confirmed_at").is_none() && user.get("confirmed_at").is_none(), "{user}");
     }
 
@@ -687,6 +723,32 @@ mod tests {
         let user = Profile { address_change: Some(change), ..ana() }.user(None).value().unwrap();
         assert_eq!(user["new_email"], "new@example.test");
         assert_eq!(user["email_change_sent_at"], "2026-12-13T00:07:00.25Z");
+    }
+
+    #[test]
+    fn the_factors_show_at_the_user_and_not_in_a_list() {
+        let stored = r#"[{"id": "f", "status": "verified", "phone": ""}]"#;
+        let ana = Profile { factors: Some(stored_as(stored)), ..ana() };
+        let user = ana.user(None).value().unwrap();
+        assert_eq!(user["factors"], json!([{ "id": "f", "status": "verified", "phone": "" }]));
+        assert_eq!(ana.listed(None).value().unwrap().get("factors"), None);
+        assert_eq!(self::ana().user(None).value().unwrap().get("factors"), None, "no key without any");
+    }
+
+    #[test]
+    fn the_second_step_is_what_is_verified() {
+        let [phone, tablet] = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let of = |stored: String| Profile { factors: Some(stored_as(&stored)), ..ana() };
+        let factor = |id: Uuid, kind: &str, status: &str| {
+            let name = "a \"name\"";
+            json!({ "id": id, "factor_type": kind, "status": status, "friendly_name": name, "phone": "" })
+        };
+        let both = of(json!([factor(phone, "totp", "verified"), factor(tablet, "totp", "unverified")]).to_string());
+        let named = serde_json::to_value(both.second_step().unwrap()).unwrap();
+        assert_eq!(named, json!([{ "id": phone, "factor_type": "totp" }]));
+        assert!(of(json!([factor(tablet, "totp", "unverified")]).to_string()).second_step().unwrap().is_none());
+        assert!(ana().second_step().unwrap().is_none());
+        assert!(of("[{}]".to_owned()).second_step().is_err(), "one that cannot be read is not none");
     }
 
     #[test]
@@ -707,5 +769,11 @@ mod tests {
             json!([{ "method": "password", "timestamp": time }, { "method": "oauth", "timestamp": time - 9 }])
         );
         assert!(way("", 5).amr().next().is_none());
+        // Of a passkey also which one it was: that is nobody else's to know.
+        let kept = json!([{ "method": "passkey", "factor": Uuid::nil(), "timestamp": time }]);
+        assert_eq!(
+            methods(&WayIn { methods: stored_as(&kept.to_string()), ..way("passkey", 5) }),
+            json!([{ "method": "passkey", "timestamp": time }])
+        );
     }
 }

@@ -196,13 +196,12 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     let rows = admin.query_value("SELECT string_agg(a::text, ' ' ORDER BY a) FROM run_test.t").await;
     assert_eq!(&rows.unwrap().unwrap().unwrap()[..], b"1 3 4");
 
-    // The schema cache through the same pool: the version first, the roles' own timeouts.
+    // The schema cache through the same pool: the version first.
     let roles = "DO $$BEGIN CREATE ROLE run_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
         ALTER SCHEMA run_test OWNER TO run_owner; GRANT USAGE ON SCHEMA run_test TO anon, service_role; \
         GRANT SELECT ON run_test.t TO anon, service_role; \
         CREATE TABLE run_test.open_t (id int8 PRIMARY KEY); ALTER TABLE run_test.open_t ENABLE ROW LEVEL SECURITY; \
-        GRANT SELECT ON run_test.open_t TO anon; \
-        ALTER ROLE anon SET statement_timeout = '5s'";
+        GRANT SELECT ON run_test.open_t TO anon";
     assert!(admin.simple(roles).await.unwrap().is_none(), "roles");
     let schemas = ["run_test".to_owned(), "auth".to_owned()];
     let budget = Budget::new(BYTES);
@@ -215,8 +214,6 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert!(cache.anon.find("run_test", "t").is_none(), "no RLS: closed to anon");
     assert!(cache.service_role.find("run_test", "t").is_some());
     assert!(cache.authenticated.find("run_test", "open_t").is_none(), "no grant, no USAGE");
-    assert_eq!(cache.timeouts.anon, Some(5000));
-    assert_eq!(cache.timeouts.authenticated, None);
 
     // Roles that may reach the same share one schema.
     let alike = "GRANT USAGE ON SCHEMA run_test TO authenticated; REVOKE SELECT ON run_test.t FROM anon, service_role; \
@@ -227,7 +224,6 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert!(cache.service_role.find("run_test", "open_t").is_some());
     assert!(Arc::ptr_eq(&cache.anon, &cache.authenticated) && Arc::ptr_eq(&cache.anon, &cache.service_role));
 
-    admin.simple("ALTER ROLE anon RESET statement_timeout").await.unwrap();
     admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
     admin.close().await.unwrap();
 }

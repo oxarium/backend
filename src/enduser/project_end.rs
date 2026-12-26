@@ -110,10 +110,11 @@ pub async fn tick(state: &AppState) {
     let started = tokio::time::Instant::now();
     for (project, workspace) in due {
         loop {
-            match run_one(state, workspace, project, BATCH).await {
-                Ok(false) if started.elapsed() < TICK => continue,
-                Ok(_) => break,
-                Err(err) => {
+            let work = run_one(state, workspace, project, BATCH);
+            match crate::jobs::at_workspace("deleted project's accounts", workspace, work).await {
+                Some(Ok(false)) if started.elapsed() < TICK => continue,
+                Some(Ok(_)) | None => break,
+                Some(Err(err)) => {
                     tracing::warn!(%project, %workspace, error = %err, "a deleted project's accounts did not end yet");
                     let error: String = err.to_string().chars().take(500).collect();
                     let _ = sqlx::query(

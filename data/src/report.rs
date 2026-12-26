@@ -1,6 +1,6 @@
 //! What the service counts for `POST /agent/v1/data/report` (every 10 s, `fleet-protocol.md`): per
-//! database the answers by class, latency p50/p95, requests that waited for a connection, those
-//! shed with `503`, and its connections; a database that the API cannot serve as it is set up
+//! database the answers by class, how many took how long, requests that waited for a connection,
+//! those shed with `503`, and its connections; a database that the API cannot serve as it is set up
 //! (`error`); and the secret keys that came from a browser (by hash).
 
 use std::collections::{HashMap, HashSet};
@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// Upper bounds of the latency buckets, in milliseconds (the last one takes the rest).
-const BUCKETS_MS: [u64; 21] =
-    [1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 2000, 5000, 10_000];
+/// The steps that an answer's time is counted in, by their upper bound in milliseconds; one more takes the
+/// rest. `fleet-protocol.md` names them: the control plane adds up the counts of all instances.
+const STEPS_MS: [u64; 24] = [
+    1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 2000, 5000, 10_000, 20_000, 30_000,
+    60_000,
+];
 
 /// Exposed keys in one report at most (as the control plane takes them); more wait.
 pub const EXPOSED_MAX: usize = 32;
@@ -29,24 +32,14 @@ struct Counts {
     s4xx: u64,
     s5xx: u64,
     shed: u64,
-    buckets: [u64; BUCKETS_MS.len() + 1],
+    latency: [u64; STEPS_MS.len() + 1],
 }
 
 impl Counts {
-    fn quantile_ms(&self, q: f64) -> f64 {
-        let total: u64 = self.buckets.iter().sum();
-        if total == 0 {
-            return 0.0;
-        }
-        let want = (q * total as f64).ceil().max(1.0) as u64;
-        let mut seen = 0;
-        for (i, n) in self.buckets.iter().enumerate() {
-            seen += n;
-            if seen >= want {
-                return BUCKETS_MS.get(i).map_or(BUCKETS_MS[BUCKETS_MS.len() - 1] as f64 * 2.0, |&b| b as f64);
-            }
-        }
-        0.0
+    /// The counts by step, without the zeros at the end.
+    fn latency(&self) -> &[u64] {
+        let used = self.latency.iter().rposition(|&n| n > 0).map_or(0, |last| last + 1);
+        &self.latency[..used]
     }
 }
 
@@ -71,7 +64,7 @@ impl Report {
     /// One answer of a database.
     pub fn answered(&self, db_ref: &str, status: u16, took: Duration, shed: bool) {
         let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-        let bucket = BUCKETS_MS.iter().position(|&b| ms <= b).unwrap_or(BUCKETS_MS.len());
+        let step = STEPS_MS.iter().position(|&end| ms <= end).unwrap_or(STEPS_MS.len());
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let c = s.counts.entry(db_ref.to_owned()).or_default();
         c.requests += 1;
@@ -84,7 +77,7 @@ impl Report {
         if shed {
             c.shed += 1;
         }
-        c.buckets[bucket] += 1;
+        c.latency[step] += 1;
     }
 
     /// `db_ref` cannot be served as it is set up: `code` names why (`LoadError::Setup`).
@@ -134,8 +127,8 @@ impl Report {
                 let (queued, connections) = pools(db_ref);
                 let mut db = json!({
                     "ref": db_ref, "requests": c.requests, "status_2xx": c.s2xx, "status_4xx": c.s4xx,
-                    "status_5xx": c.s5xx, "latency_p50_ms": c.quantile_ms(0.5), "latency_p95_ms": c.quantile_ms(0.95),
-                    "queued": queued, "shed": c.shed, "connections": connections,
+                    "status_5xx": c.s5xx, "latency": c.latency(), "queued": queued, "shed": c.shed,
+                    "connections": connections,
                 });
                 if let Some(code) = errors.get(db_ref) {
                     db["error"] = json!(code);
@@ -165,7 +158,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::Report;
+    use super::{Report, json};
 
     #[test]
     fn counts_go_out_once_and_keys_wait_their_turn() {
@@ -187,13 +180,19 @@ mod tests {
         );
         assert_eq!(db["shed"], 1);
         assert_eq!(db["queued"], 3);
-        assert_eq!(db["latency_p50_ms"], 5.0);
-        assert_eq!(db["latency_p95_ms"], 2000.0);
+        // To 1, 2, 3, 5, 7, 10 … 500 … 2,000 ms.
+        assert_eq!(db["latency"], json!([2, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1]));
         assert_eq!(body["exposed_keys"].as_array().unwrap().len(), 32, "at most 32 a report; a key once");
         r.give_back(&body);
         let next = r.take("0.1.0", |_| (0, 0));
         assert!(next["databases"].as_array().unwrap().is_empty(), "counts went out once");
         assert_eq!(next["exposed_keys"].as_array().unwrap().len(), 32, "the given back ones wait their turn too");
+
+        r.answered("db1", 200, Duration::from_secs(60), false);
+        r.answered("db1", 500, Duration::from_secs(61), false);
+        let slow = &r.take("0.1.0", |_| (0, 0))["databases"][0]["latency"];
+        let slow: Vec<u64> = slow.as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+        assert_eq!((slow.len(), &slow[23..]), (25, &[1, 1][..]), "the last one takes the rest");
     }
 
     #[test]
@@ -206,7 +205,7 @@ mod tests {
             let dbs = body["databases"].as_array().unwrap();
             let db2 = dbs.iter().find(|d| d["ref"] == "db2").unwrap();
             assert_eq!(db2["error"], "embed_function_missing", "in every report, with or without requests");
-            assert_eq!(db2["requests"], 0);
+            assert_eq!((&db2["requests"], &db2["latency"]), (&json!(0), &json!([])));
             assert!(dbs.iter().all(|d| d["ref"] != "db1" || d.get("error").is_none()));
         }
         r.cleared("db2");

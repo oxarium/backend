@@ -82,7 +82,7 @@ impl Macs {
         Self { key, workspace_id }
     }
 
-    fn mac(&self, purpose: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
+    pub(super) fn mac(&self, purpose: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
         let mut out = [0u8; MAC_LEN];
         out.copy_from_slice(&self.full_mac(purpose, parts)[..MAC_LEN]);
         out
@@ -112,6 +112,22 @@ impl Macs {
         let project = project.map(|p| p.into_bytes().to_vec()).unwrap_or_default();
         let address = address.trim().to_lowercase();
         data_encoding::HEXLOWER.encode(&self.full_mac(b"kept_ban", &[&project, address.as_bytes()]))
+    }
+
+    /// What a refresh token of another server is found by in `project` ([`super::moved`]), hex: a MAC of `known`, the
+    /// SHA-256 of a random one or the session that a signed one names. The first has 60 bits only, too few for a hash
+    /// that anybody can compute.
+    pub fn moved_token(&self, project: Uuid, known: &[u8]) -> String {
+        data_encoding::HEXLOWER.encode(&self.full_mac(b"moved_token", &[project.as_bytes(), known]))
+    }
+
+    /// The id that a session of another server gets in `project` where another project of the workspace has its own: a
+    /// source may be imported into two.
+    pub fn moved_session(&self, project: Uuid, session: Uuid) -> Uuid {
+        let mac = self.full_mac(b"moved_session", &[project.as_bytes(), session.as_bytes()]);
+        let mut id = [0; 16];
+        id.copy_from_slice(&mac[..16]);
+        uuid::Builder::from_random_bytes(id).into_uuid()
     }
 
     /// `payload.mac`, both base64url.

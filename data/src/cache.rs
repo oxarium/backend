@@ -1,7 +1,6 @@
-//! The schema cache of one database: what each of the three roles may reach, their own statement
-//! timeouts, and the schema version it was read at. Read through the pool with [`load`]; the
-//! version is read first, so a change that commits while it loads leaves it older than the
-//! database, and the next look reloads it.
+//! The schema cache of one database: what each of the three roles may reach, and the schema version
+//! it was read at. Read through the pool with [`load`]; the version is read first, so a change that
+//! commits while it loads leaves it older than the database, and the next look reloads it.
 
 use std::sync::Arc;
 
@@ -40,21 +39,12 @@ AND pg_catalog.has_function_privilege(r, f.oid, 'EXECUTE')) \
 FROM f, pg_catalog.unnest(ARRAY['anon', 'authenticated', 'service_role']) r) THEN 'embed_function_denied' \
 ELSE 'ok' END";
 
-/// The three roles' own `statement_timeout` in milliseconds, where they set one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Timeouts {
-    pub anon: Option<u64>,
-    pub authenticated: Option<u64>,
-    pub service_role: Option<u64>,
-}
-
 #[derive(Debug, Clone)]
 pub struct Cache {
     pub version: Option<Bytes>,
     pub anon: Arc<Schema>,
     pub authenticated: Arc<Schema>,
     pub service_role: Arc<Schema>,
-    pub timeouts: Timeouts,
 }
 
 #[derive(Debug)]
@@ -168,20 +158,11 @@ pub async fn load<D: Dial, C: Cancel>(
         };
         roles.push((answer, schema));
     }
-    let (json, _) = value(pool, cancel, catalog::ROLE_TIMEOUTS_SQL, &[], &[], room).await?;
-    let own: std::collections::HashMap<String, String> =
-        serde_json::from_slice(&json).map_err(|_| LoadError::Bad("the role timeouts"))?;
-    let timeout = |role: &str| own.get(role).and_then(|v| catalog::timeout_ms(v));
-    let timeouts = Timeouts {
-        anon: timeout("anon"),
-        authenticated: timeout("authenticated"),
-        service_role: timeout("service_role"),
-    };
     let mut roles = roles.into_iter().map(|(_, schema)| schema);
     let (Some(anon), Some(authenticated), Some(service_role)) = (roles.next(), roles.next(), roles.next()) else {
         return Err(LoadError::Bad("three roles"));
     };
-    Ok(Cache { version, anon, authenticated, service_role, timeouts })
+    Ok(Cache { version, anon, authenticated, service_role })
 }
 
 #[cfg(test)]

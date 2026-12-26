@@ -316,8 +316,25 @@ pub enum Aad<'a> {
         workspace_id: Uuid,
         code_hash: &'a str,
     },
+    /// The secret of an end user's authenticator app. Not bound to the user:
+    /// an account that joins or leaves its person keeps the factor.
+    EndUserFactor {
+        workspace_id: Uuid,
+        factor_id: Uuid,
+    },
+    /// The key with which another server signed the refresh tokens of a session that came along from there; kept with
+    /// the first of these tokens that is used here.
+    MovedSession {
+        workspace_id: Uuid,
+        token_id: Uuid,
+    },
     /// An import's Supabase connection (JSON), kept until the import ends.
     ImportSource {
+        import_id: Uuid,
+    },
+    /// The same connection, kept for a day at most after the cutover for the looks at the source.
+    FollowedSource {
+        workspace_id: Uuid,
         import_id: Uuid,
     },
     /// A Vercel production value staged by an import for its cutover.
@@ -344,6 +361,12 @@ pub enum Aad<'a> {
     InstanceSetting {
         group: &'a str,
         field: &'a str,
+    },
+    /// What an alert channel has that nobody may read: its address (`url`), the key of its
+    /// signatures (`secret`).
+    AlertChannel {
+        channel_id: Uuid,
+        name: &'a str,
     },
 }
 
@@ -461,8 +484,26 @@ impl Aad<'_> {
                 out.push(b'/');
                 out.extend_from_slice(code_hash.as_bytes());
             }
+            Self::EndUserFactor { workspace_id, factor_id } => {
+                out.extend_from_slice(b"end-user-factor/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(factor_id.as_bytes());
+            }
+            Self::MovedSession { workspace_id, token_id } => {
+                out.extend_from_slice(b"moved-session/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(token_id.as_bytes());
+            }
             Self::ImportSource { import_id } => {
                 out.extend_from_slice(b"import-source/v1/");
+                out.extend_from_slice(import_id.as_bytes());
+            }
+            Self::FollowedSource { workspace_id, import_id } => {
+                out.extend_from_slice(b"import-follow/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
                 out.extend_from_slice(import_id.as_bytes());
             }
             Self::ImportVariable { import_id, key } => {
@@ -490,6 +531,12 @@ impl Aad<'_> {
                 out.extend_from_slice(group.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(field.as_bytes());
+            }
+            Self::AlertChannel { channel_id, name } => {
+                out.extend_from_slice(b"alert-channel/v1/");
+                out.extend_from_slice(channel_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(name.as_bytes());
             }
         }
         out

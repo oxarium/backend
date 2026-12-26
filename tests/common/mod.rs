@@ -13,7 +13,9 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 pub mod agent;
+pub mod authenticator;
 pub mod catalogue;
+pub mod data_api;
 pub mod github;
 pub mod http_router;
 pub mod memory;

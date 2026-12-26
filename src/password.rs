@@ -150,6 +150,43 @@ pub fn is_bcrypt(hash: &str) -> bool {
         && bytes[7..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'/')
 }
 
+/// Argon2id of a hash that comes from elsewhere: the most memory (KiB), passes and lanes.
+const IMPORTED_M_MAX: u32 = 65_536;
+const IMPORTED_T_MAX: u32 = 10;
+const IMPORTED_P_MAX: u32 = 4;
+/// Its memory times passes (KiB): the work of one verification, at most that of m=64 MiB, t=4.
+const IMPORTED_MT_MAX: u32 = 262_144;
+
+/// Whether a hash that was made elsewhere may be stored: bcrypt of cost 4–14, or Argon2id within
+/// [`IMPORTED_M_MAX`], [`IMPORTED_T_MAX`], [`IMPORTED_P_MAX`] and [`IMPORTED_MT_MAX`]. Its cost is read
+/// here, before anything is hashed or stored: one that asks for 4 GiB would take the server down at that
+/// user's sign-in.
+pub fn is_importable(hash: &str) -> bool {
+    if is_bcrypt(hash) {
+        return true;
+    }
+    let Ok(parsed) = PasswordHash::new(hash) else { return false };
+    let get = |name: &str| parsed.params.get_decimal(name);
+    parsed.algorithm.as_str() == "argon2id"
+        && parsed.version == Some(19)
+        && parsed.salt.is_some()
+        && parsed.hash.as_ref().is_some_and(|h| (16..=64).contains(&h.len()))
+        && get("m").is_some_and(|m| (8..=IMPORTED_M_MAX).contains(&m))
+        && get("t").is_some_and(|t| (1..=IMPORTED_T_MAX).contains(&t))
+        && get("p").is_some_and(|p| (1..=IMPORTED_P_MAX).contains(&p))
+        && get("m").zip(get("t")).is_some_and(|(m, t)| m.saturating_mul(t) <= IMPORTED_MT_MAX)
+}
+
+/// Whether the hash of a recovery code that was made elsewhere may be stored: Argon2id with at most the memory and work
+/// of GoTrue's (m=19 MiB, t=2). A code that somebody types is compared with every one that is left.
+pub fn is_importable_code(hash: &str) -> bool {
+    let work = |parsed: PasswordHash| {
+        let get = |name: &str| parsed.params.get_decimal(name);
+        get("m").zip(get("t")).is_some_and(|(m, t)| m <= ALONE_KIB && m * t <= 2 * ALONE_KIB)
+    };
+    hash.starts_with("$argon2id$") && is_importable(hash) && PasswordHash::new(hash).is_ok_and(work)
+}
+
 fn verify_blocking(
     params: &Params,
     password: &[u8],
@@ -544,6 +581,24 @@ mod tests {
         assert!(!needs_alone(&argon(ALONE_KIB)));
         assert!(!needs_alone(&argon(M_COST_KIB)));
         assert!(!needs_alone("$2b$10$abcdefghijklmnopqrstuuJ0WGX6.0nYFKkV2uCFpdeVyf0T5jvTm"));
+    }
+
+    #[test]
+    fn a_recovery_code_of_an_import_costs_no_more_than_gotrues() {
+        let argon = |m: u32, t: u32| {
+            format!("$argon2id$v=19$m={m},t={t},p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG9XS9wMjOF1Q")
+        };
+        for (m, t) in [(19_456, 2), (7_168, 5), (64, 1)] {
+            assert!(is_importable_code(&argon(m, t)), "{m} {t}");
+        }
+        for (m, t) in [(19_457, 1), (19_456, 3), (65_536, 1), (7_168, 6), (0, 1), (u32::MAX, u32::MAX)] {
+            assert!(!is_importable_code(&argon(m, t)), "{m} {t}");
+        }
+        let bcrypt = "$2b$10$abcdefghijklmnopqrstuuJ0WGX6.0nYFKkV2uCFpdeVyf0T5jvTm";
+        assert!(is_importable(bcrypt) && !is_importable_code(bcrypt));
+        for no in ["", "abcdefgh", "$argon2id$", "$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHQ"] {
+            assert!(!is_importable_code(no), "{no}");
+        }
     }
 
     #[tokio::test]

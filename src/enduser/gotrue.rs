@@ -35,6 +35,7 @@ use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::connect;
 use crate::enduser::ended::Ended;
+use crate::enduser::factors::Writes;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::member::Waiting;
@@ -52,8 +53,10 @@ use crate::state::AppState;
 use crate::wsdb::{Conn, Json, statement};
 
 pub mod admin;
+mod factors;
 mod id_token;
 pub mod oauth;
+mod passkeys;
 mod signup;
 mod user;
 
@@ -94,6 +97,8 @@ pub fn routes() -> Router<AppState> {
         // served on the API host.
         .route("/auth/v1/assets/signin.css", get(crate::enduser::runtime::stylesheet))
         .route("/auth/v1/assets/accent/{file}", get(crate::enduser::runtime::accent))
+        .merge(factors::routes())
+        .merge(passkeys::routes())
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
         .layer(from_fn(error_shape))
 }
@@ -106,11 +111,13 @@ pub(crate) struct Error {
     status: StatusCode,
     code: &'static str,
     msg: std::borrow::Cow<'static, str>,
+    /// Seconds after which another try has a chance, where a `429` knows it.
+    wait: Option<i64>,
 }
 
 impl Error {
     const fn new(status: StatusCode, code: &'static str, msg: &'static str) -> Self {
-        Self { status, code, msg: std::borrow::Cow::Borrowed(msg) }
+        Self { status, code, msg: std::borrow::Cow::Borrowed(msg), wait: None }
     }
 
     /// GoTrue's `error_code`.
@@ -121,7 +128,7 @@ impl Error {
     /// `400 validation_failed` with a message made for the call (one that
     /// names what was refused).
     fn validation_owned(msg: String) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, code: "validation_failed", msg: std::borrow::Cow::Owned(msg) }
+        Self { msg: msg.into(), ..Self::validation("") }
     }
 
     const fn invalid_credentials() -> Self {
@@ -166,6 +173,20 @@ impl Error {
     const fn unavailable() -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", "Try again in a moment")
     }
+
+    const fn not_in_preview() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview")
+    }
+
+    /// The account has a second step that the session did not pass (auth.md
+    /// "What needs `aal2`").
+    const fn needs_step(msg: &'static str) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "insufficient_aal", msg)
+    }
+
+    const fn linking_needs_step() -> Self {
+        Self::needs_step("AAL2 required to change the identities of a user with MFA enabled")
+    }
 }
 
 impl From<AppError> for Error {
@@ -209,7 +230,7 @@ impl IntoResponse for Error {
         let mut response = error_answer(self.status, self.code, self.msg.into_owned(), None);
         match self.status {
             StatusCode::TOO_MANY_REQUESTS => {
-                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("60"));
+                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(self.wait.unwrap_or(60)));
             }
             StatusCode::SERVICE_UNAVAILABLE => {
                 response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("2"));
@@ -312,6 +333,18 @@ fn reply(result: Result<Value, Error>) -> Response {
     }
 }
 
+/// The answer of a call that has nothing to say: `204`.
+fn done(result: Result<(), Error>) -> Response {
+    match result {
+        Ok(()) => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 // ------------------------------------------------------------------ requests
 
 /// The project of the API host, when the `apikey` header is its
@@ -334,8 +367,8 @@ async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
     Ok(client)
 }
 
-fn methods(ctx: &Ctx, client: &Client) -> Methods {
-    client.methods(Methods::of(&ctx.tenant.settings))
+fn methods(state: &AppState, ctx: &Ctx, client: &Client) -> Methods {
+    client.methods(Methods::of(&state.config, &ctx.tenant.settings))
 }
 
 /// Whether the project's API creates accounts: its own `signup`, else the
@@ -386,7 +419,7 @@ async fn settings(State(state): State<AppState>, ctx: Ctx) -> Response {
         Ok(client) => client,
         Err(err) => return reply(Err(err)),
     };
-    let m = methods(&ctx, &client);
+    let m = methods(&state, &ctx, &client);
     // Each name GoTrue knows, `true` where its provider is on for this
     // project; on custom records, `custom:<slug>` as well.
     let disabled = &client.row.disabled_methods;
@@ -416,7 +449,7 @@ async fn settings(State(state): State<AppState>, ctx: Ctx) -> Response {
             "sms_provider": "",
             "saml_enabled": false,
             "saml_private_key_next_configured": false,
-            "passkeys_enabled": false,
+            "passkeys_enabled": passkeys::site(&state, &ctx, &client).is_ok(),
         }),
     )
 }
@@ -505,9 +538,9 @@ async fn open(
     code_challenge: &str,
 ) -> Result<String, Error> {
     let session_id = Uuid::now_v7();
-    // It replaces no session: nothing ends.
-    let _ = store::create_session(
-        conn,
+    let mut writes = Writes::default();
+    store::enter(
+        &mut writes,
         &NewSession {
             id: session_id,
             user_id: user.id,
@@ -518,9 +551,10 @@ async fn open(
             replaces: None,
             attempt: None,
             project_id: Some(client.row.project_id),
+            step: None,
         },
-    )
-    .await?;
+    );
+    writes.run(conn).await?;
     // The user typed their credentials into the app itself: that is the
     // consent (the first one announces the user to the project).
     let consented =
@@ -537,24 +571,22 @@ async fn open(
         return Err(Error::banned());
     }
     let code = new_token()?;
-    store::create_grant(
-        conn,
-        &NewGrant {
-            code_hash: &ctx.bound_hash(&code),
-            family_id: Uuid::now_v7(),
-            client_id: client.id(),
-            project_id: client.row.project_id,
-            redirect_uri,
-            code_challenge,
-            user_id: user.id,
-            session_id,
-            scope: SCOPE,
-            nonce: None,
-            env: env.as_str(),
-        },
-    )
-    .await?;
-    Ok(code)
+    let grant = NewGrant {
+        code_hash: &ctx.bound_hash(&code),
+        family_id: Uuid::now_v7(),
+        client_id: client.id(),
+        project_id: client.row.project_id,
+        redirect_uri,
+        code_challenge,
+        user_id: user.id,
+        session_id,
+        scope: SCOPE,
+        nonce: None,
+        env: env.as_str(),
+        step: None,
+    };
+    // None: the session has ended already.
+    if store::create_grant(conn, &grant).await? { Ok(code) } else { Err(Error::otp_expired()) }
 }
 
 /// Signs the user of `proof` in and answers with a GoTrue session: one
@@ -571,7 +603,7 @@ async fn signed_in(
     let open = crate::enduser::takes_new_accounts(client);
     match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE, open }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, &done.granted.user())?),
-        Err(Refused::Password) => Err(Error::invalid_credentials()),
+        Err(Refused::Stale) => Err(Error::invalid_credentials()),
         // A closed project and a person without an account here: as an
         // unknown address.
         Err(Refused::Closed) if password => Err(Error::invalid_credentials()),
@@ -693,6 +725,7 @@ async fn link_exchange(
             let msg = "Email address already exists in the system";
             return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "email_exists", msg));
         }
+        store::Linking::NeedsStep => return Err(Error::linking_needs_step()),
         _ => return Err(Error::session_not_found()),
     };
     // A guest account that took the address: read it as it is now (its
@@ -701,7 +734,7 @@ async fn link_exchange(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { user: &user, way: Way::oauth(&waiting.provider), attempt: None, rehash: None };
+    let proof = Proof { step_of: Some(waiting.session), ..Proof::of(&user, Way::oauth(&waiting.provider)) };
     signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
 }
 
@@ -739,7 +772,7 @@ async fn joined_inside(
 }
 
 async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) -> Result<Value, Error> {
-    if !methods(ctx, client).password {
+    if !methods(state, ctx, client).password {
         return Err(Error::new(StatusCode::BAD_REQUEST, "email_provider_disabled", "Email logins are disabled"));
     }
     let password = b.password.unwrap_or_default();
@@ -770,7 +803,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
                     Waiting::None => {}
                 }
             }
-            let proof = Proof { user: &user, way: "pwd".into(), attempt: Some(attempt), rehash };
+            let proof = Proof { attempt: Some(attempt), rehash, ..Proof::of(&user, "pwd") };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
             answer
@@ -922,7 +955,7 @@ fn pkce_of(challenge: Option<&str>, method: Option<&str>) -> Result<Option<Strin
 async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
     let result = async {
         let client = client(&state, &ctx).await?;
-        if !methods(&ctx, &client).email_code {
+        if !methods(&state, &ctx, &client).email_code {
             return Err(Error::new(StatusCode::BAD_REQUEST, "otp_disabled", "Signups not allowed for otp"));
         }
         let b: OtpBody = body(&raw_body)?;
@@ -987,7 +1020,7 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
         if ctx.preview().is_some() {
             return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview"));
         }
-        if !methods(&ctx, &client).password {
+        if !methods(&state, &ctx, &client).password {
             return Err(Error::new(StatusCode::BAD_REQUEST, "email_provider_disabled", "Email logins are disabled"));
         }
         let b: OtpBody = body(&raw_body)?;
@@ -1009,8 +1042,8 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
 }
 
 /// Whether the project offers passwords to its app (`client`).
-pub(crate) fn offers_passwords(ctx: &Ctx, client: &Client) -> bool {
-    methods(ctx, client).password
+pub(crate) fn offers_passwords(state: &AppState, ctx: &Ctx, client: &Client) -> bool {
+    methods(state, ctx, client).password
 }
 
 /// Mails `email` the link to set a new password, as `resetPasswordForEmail`
@@ -1360,7 +1393,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
-        let proof = Proof { user: &user, way: flow.amr().into(), attempt: None, rehash: None };
+        let proof = Proof::of(&user, flow.amr());
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
@@ -1380,7 +1413,7 @@ async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str
         .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
         .ok_or(Error::otp_expired())?;
     let user = verified_user(state, &mut conn, ctx, &live, &flow, client).await?;
-    let proof = Proof { user: &user, way: flow.amr().into(), attempt: None, rehash: None };
+    let proof = Proof::of(&user, flow.amr());
     signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
 
@@ -1517,7 +1550,7 @@ pub(crate) async fn app_end(
             web::redirect_with(end.back_to, &[("code", &code)])
         }
         None => {
-            let proof = Proof { user, way: end.way, attempt: None, rehash: None };
+            let proof = Proof::of(user, end.way);
             let mut session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
             if let Some(tokens) = end.provider_tokens {
                 with_provider_tokens(&mut session, tokens);
@@ -1739,14 +1772,7 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         Ended::of(results.last())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())
     };
-    match result.await {
-        Ok(()) => {
-            let mut response = StatusCode::NO_CONTENT.into_response();
-            response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
-        Err(err) => err.into_response(),
-    }
+    done(result.await)
 }
 
 /// `GET /auth/v1/.well-known/jwks.json`: the public keys of the address:

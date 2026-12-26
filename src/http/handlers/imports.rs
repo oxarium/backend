@@ -6,9 +6,9 @@ use axum::response::IntoResponse;
 use http::StatusCode;
 
 use crate::error::AppResult;
-use crate::http::extract::{ApiJson, Auth};
+use crate::http::extract::{ApiJson, Auth, OptionalJson};
 use crate::http::handlers::{PageQuery, path_id};
-use crate::service::imports::{self, ImportRequest};
+use crate::service::imports::{self, CutoverRequest, ImportRequest};
 use crate::state::AppState;
 use crate::validation::Validator;
 
@@ -51,11 +51,22 @@ pub async fn cancel(
     Ok(Json(imports::cancel(&state, &caller, path_id(&import_id)?).await?))
 }
 
+/// Ends the looks at the source after a cutover (migration.md "Sessions").
+pub async fn erase_source(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(import_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    imports::erase_source(&state, &caller, path_id(&import_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Always `202 Approval` (migration.md "Cutover").
 pub async fn cutover(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(import_id): Path<String>,
+    OptionalJson(req): OptionalJson<CutoverRequest>,
 ) -> AppResult<impl IntoResponse> {
-    Ok((StatusCode::ACCEPTED, Json(imports::cutover(&state, &caller, path_id(&import_id)?).await?)))
+    Ok((StatusCode::ACCEPTED, Json(imports::cutover(&state, &caller, path_id(&import_id)?, &req).await?)))
 }

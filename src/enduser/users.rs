@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
 use crate::enduser::attributes::{Definition, Write};
+use crate::enduser::factors::{listed_sql, passkey_ways_sql, passkeys_export_sql};
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
 use crate::validation::LongRows;
@@ -497,9 +498,13 @@ fn admin_object(joined: &str) -> String {
     format!(
         "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
                             'picture_url', u.picture_url, 'status', {PERSON_STATUS}, 'banned_reason', u.banned_reason, \
-                            'methods', COALESCE((SELECT jsonb_agg(DISTINCT CASE i.provider WHEN 'email' THEN 'email_code' \
-                                                                  ELSE i.provider END) \
-                                                   FROM auth.identities i WHERE i.user_id = u.id), '[]'::jsonb), \
+                            'methods', COALESCE((SELECT jsonb_agg(DISTINCT m.kind) FROM ( \
+                                SELECT CASE i.provider WHEN 'email' THEN 'email_code' ELSE i.provider END AS kind \
+                                  FROM auth.identities i WHERE i.user_id = u.id \
+                                UNION ALL \
+                                SELECT f.kind FROM auth_private.factors f \
+                                 WHERE f.user_id = u.id AND f.project_id IS NULL AND f.kind = 'passkey') m), \
+                                '[]'::jsonb), \
                             'projects', (SELECT count(*) FROM auth.consents pc WHERE pc.user_id = u.id), \
                             'joined_at', {joined}, 'created_at', u.created_at, 'last_seen_at', u.last_seen_at)"
     )
@@ -536,19 +541,69 @@ pub async fn admin_list(conn: &mut Conn, project: Option<Uuid>, f: &Filter) -> D
     conn.query(&sql, params).await
 }
 
+/// What the person `u` set on the sign-in pages to come in with, which opens
+/// every account of theirs: `EndUserWayIn` objects (SQL).
+fn ways_in() -> String {
+    format!(
+        "(SELECT coalesce(jsonb_agg(x ORDER BY x ->> 'created_at' NULLS FIRST, x ->> 'id'), '[]'::jsonb) FROM ( \
+             SELECT jsonb_build_object('id', 'password', 'kind', 'password', 'detail', NULL, 'set_by', NULL, \
+                                       'created_at', p.updated_at, 'last_used_at', NULL) \
+               FROM auth_private.passwords p WHERE p.user_id = u.id \
+             UNION ALL \
+             SELECT jsonb_build_object('id', 'email_code', 'kind', 'email_code', 'detail', NULL, 'set_by', NULL, \
+                                       'created_at', NULL, 'last_used_at', NULL) \
+              WHERE u.email IS NOT NULL \
+             UNION ALL \
+             SELECT jsonb_build_object('id', i.id, 'kind', i.provider, 'detail', i.email, 'set_by', i.set_by, \
+                                       'created_at', i.created_at, 'last_used_at', i.last_sign_in_at) \
+               FROM auth.identities i WHERE {PROVIDERS} \
+             UNION ALL \
+             {passkeys}) ways(x))",
+        passkeys = passkey_ways_sql("f.user_id = u.id AND f.project_id IS NULL"),
+    )
+}
+
+/// The identity `i` is a provider's with which the person `u` signs in to the
+/// pages (SQL of a boolean).
+const PROVIDERS: &str = "i.user_id = u.id AND i.project_id IS NULL AND i.provider NOT IN ('email', 'password')";
+
+/// The person `u` comes back to the pages without a password and without a
+/// passkey (SQL of a boolean): with a mailed code at an address that was
+/// proved, or with a provider.
+fn recoverable() -> String {
+    format!("(u.email_verified OR EXISTS (SELECT 1 FROM auth.identities i WHERE {PROVIDERS}))")
+}
+
+/// Whether the sign-in pages open to the person `$1` without a passkey: they
+/// are [`recoverable`], or have a password there.
+pub(crate) fn opens_sql() -> String {
+    format!(
+        "SELECT {} OR EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = u.id) \
+           FROM auth.users u WHERE u.id = $1",
+        recoverable()
+    )
+}
+
 /// A user with the projects they used (ids; the control plane adds the
-/// names), the attributes the workspace (and `project`) sees, and the
-/// number of open sessions.
+/// names), their ways in and second step on the sign-in pages, the
+/// attributes the workspace (and `project`) sees, and the number of open
+/// sessions.
 pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>) -> DbResult<Option<Fields>> {
     let sql = format!(
         "SELECT {} || jsonb_build_object( \
                 'used_projects', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', c.project_id, \
                                     'joined_at', c.granted_at, 'last_seen_at', c.last_seen_at) ORDER BY c.granted_at) \
                                     FROM auth.consents c WHERE c.user_id = u.id), '[]'::jsonb), \
+                'ways_in', {}, \
+                'factors', {}, \
+                'recoverable', {}, \
                 'attributes', {}, \
                 'sessions', (SELECT count(*) FROM auth_private.sessions s WHERE s.user_id = u.id AND s.expires_at > now())) \
            FROM auth.users u WHERE u.id = $1",
         admin_object("(SELECT c.granted_at FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2::uuid)"),
+        ways_in(),
+        listed_sql("f.user_id = u.id AND f.project_id IS NULL", ""),
+        recoverable(),
         attributes_sql("u.id", "$2::uuid"),
     );
     conn.query_opt(&sql, params![user_id, project]).await
@@ -693,14 +748,17 @@ pub struct ErasedAccount {
 }
 
 /// Everything stored about a user (UU PDP; the admin's export and the
-/// user's own are the same): profile, sign-in methods, attributes,
-/// consents, sessions. Never a hash, code or token.
+/// user's own are the same): profile, sign-in methods, second steps and
+/// passkeys (`project_id`: `null` for those of the sign-in pages),
+/// attributes, consents, sessions. Never a hash, key, secret, code or token.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Export {
     attributes: Vec<Fields>,
     consents: Vec<Fields>,
+    factors: Vec<Fields>,
     identities: Vec<Fields>,
+    passkeys: Vec<Fields>,
     password: Option<Fields>,
     sessions: Vec<Fields>,
     user: Fields,
@@ -710,8 +768,13 @@ pub struct Export {
 /// is kept for its thirty days.
 pub const EXPORTED_MAX: i64 = 1_000;
 
-/// The [`Export`] of a user, else `None`.
-pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Export>> {
+/// The [`Export`] of a user, else `None`. Nothing of the accounts in the
+/// projects `without`.
+pub async fn export(conn: &mut Conn, user_id: Uuid, without: &[Uuid]) -> DbResult<Option<Export>> {
+    const PLACE: &str = ", 'project_id', f.project_id";
+    let without = format!("{{{}}}", without.iter().map(Uuid::to_string).collect::<Vec<_>>().join(","));
+    let shown = |project: &str| format!("NOT coalesce({project} = ANY($2::uuid[]), false)");
+    let theirs = format!("f.user_id = u.id AND {}", shown("f.project_id"));
     let sql = format!(
         "SELECT jsonb_build_object( \
            'user', jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
@@ -720,25 +783,33 @@ pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Export>> 
                     'created_at', u.created_at, 'updated_at', u.updated_at, 'last_seen_at', u.last_seen_at), \
            'identities', COALESCE((SELECT jsonb_agg(jsonb_build_object('provider', i.provider, 'subject', i.subject, \
                                      'created_at', i.created_at) ORDER BY i.created_at) \
-                                     FROM auth.identities i WHERE i.user_id = u.id), '[]'::jsonb), \
+                                     FROM auth.identities i WHERE i.user_id = u.id AND {identities}), '[]'::jsonb), \
            'password', (SELECT jsonb_build_object('updated_at', p.updated_at) FROM auth_private.passwords p \
                          WHERE p.user_id = u.id), \
+           'factors', {factors}, \
+           'passkeys', {passkeys}, \
            'attributes', COALESCE((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'scope', a.scope, \
                                      'project_id', a.project_id, 'value', ua.value, 'updated_at', ua.updated_at) \
                                      ORDER BY a.name) \
                                      FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id \
-                                    WHERE ua.user_id = u.id), '[]'::jsonb), \
+                                    WHERE ua.user_id = u.id AND {attributes}), '[]'::jsonb), \
            'consents', COALESCE((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id, 'scopes', c.scopes, \
                                    'granted_at', c.granted_at, 'last_seen_at', c.last_seen_at) ORDER BY c.granted_at) \
-                                   FROM auth.consents c WHERE c.user_id = u.id), '[]'::jsonb), \
+                                   FROM auth.consents c WHERE c.user_id = u.id AND {consents}), '[]'::jsonb), \
            'sessions', COALESCE((SELECT jsonb_agg(jsonb_build_object('created_at', s.created_at, \
                                    'last_seen_at', s.last_seen_at, 'expires_at', s.expires_at, 'ip', s.ip, \
                                    'user_agent', s.user_agent, 'methods', s.amr) ORDER BY s.created_at) \
-                                   FROM (SELECT * FROM auth_private.sessions s WHERE s.user_id = u.id \
+                                   FROM (SELECT * FROM auth_private.sessions s WHERE s.user_id = u.id AND {sessions} \
                                           ORDER BY s.created_at DESC LIMIT {EXPORTED_MAX}) s), '[]'::jsonb)) \
-      FROM auth.users u WHERE u.id = $1"
+      FROM auth.users u WHERE u.id = $1",
+        identities = shown("i.project_id"),
+        factors = listed_sql(&theirs, PLACE),
+        passkeys = passkeys_export_sql(&theirs, PLACE),
+        attributes = shown("a.project_id"),
+        consents = shown("c.project_id"),
+        sessions = shown("s.project_id"),
     );
-    conn.query_opt(&sql, params![user_id]).await
+    conn.query_opt(&sql, params![user_id, without]).await
 }
 
 #[cfg(test)]

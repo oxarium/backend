@@ -14,21 +14,24 @@ use crate::compute::spec;
 use crate::config::{Config, is_domain_name, is_mail_from};
 use crate::crypto::{Aad, Keyring, new_secret_key, sha256};
 use crate::effects::Effects;
-use crate::enduser::{self, Method};
+use crate::enduser::{self, Method, passkeys};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
+use crate::reach::Unavailable;
 use crate::repo::enduser::{Addressed, ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::enduser_providers::{self, ProviderUpdate};
 use crate::service::environments::environment_access;
+use crate::service::project_passkeys::{self, ProjectPasskeys, ProjectPasskeysUpdate, Renaming};
 use crate::service::projects::project_access;
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 
 /// A rotated secret key stays valid this long.
 pub const SECRET_KEY_OVERLAP: Duration = Duration::hours(24);
-pub const DEFAULT_ACCENT: &str = "#4f46e5";
+pub const DEFAULT_ACCENT: &str = "#1f2328";
 const URI_MAX: usize = 500;
 const URIS_MAX: usize = 20;
 
@@ -46,11 +49,19 @@ pub struct Methods {
     pub google: bool,
     pub email_code: bool,
     pub password: bool,
+    pub passkey: bool,
 }
 
 impl Methods {
-    pub fn of(row: &WorkspaceAuthRow) -> Self {
-        Self { google: row.method_google, email_code: row.method_email_code, password: row.method_password }
+    /// Those that are on. Passkeys only where the sign-in pages can have some, whatever `row` says: the server may have
+    /// had another domain when they were switched on.
+    pub fn of(config: &Config, row: &WorkspaceAuthRow) -> Self {
+        Self {
+            google: row.method_google,
+            email_code: row.method_email_code,
+            password: row.method_password,
+            passkey: row.method_passkey && passkeys::on_pages(config),
+        }
     }
 
     pub fn has(self, method: Method) -> bool {
@@ -58,6 +69,7 @@ impl Methods {
             Method::Google => self.google,
             Method::EmailCode => self.email_code,
             Method::Password => self.password,
+            Method::Passkey => self.passkey,
         }
     }
 
@@ -68,9 +80,11 @@ impl Methods {
             google: self.google && !off(Method::Google),
             email_code: self.email_code && !off(Method::EmailCode),
             password: self.password && !off(Method::Password),
+            passkey: self.passkey && !off(Method::Passkey),
         }
     }
 
+    /// A way in for somebody new. A passkey is none: whoever adds one has signed in before.
     pub fn any(self) -> bool {
         self.google || self.email_code || self.password
     }
@@ -114,6 +128,8 @@ pub struct WorkspaceAuth {
     /// auth.md "Readiness": `preparing`, `ready` or `failed`; `None` while off.
     pub state: Option<&'static str>,
     pub state_reason: Option<&'static str>,
+    /// Ready, and nobody can sign in all the same: the Workspace DB does not answer.
+    pub unavailable: Option<Unavailable>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,6 +137,8 @@ pub struct MethodsUpdate {
     pub google: Option<bool>,
     pub email_code: Option<bool>,
     pub password: Option<bool>,
+    /// Left out, it stays as it is: a client from before passkeys must not take away a way in.
+    pub passkey: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -162,33 +180,38 @@ fn ensure_ready(state: &AppState) -> AppResult<()> {
     if state.config.auth_enabled() { Ok(()) } else { Err(AppError::auth_not_ready()) }
 }
 
-/// The longest `disabled_methods`: the three methods and every preset, with
+/// The longest `disabled_methods`: the methods and every preset, with
 /// room for custom providers.
 const LIST_MAX: usize = 32;
 
-/// auth.md "Readiness": (`state`, `state_reason`) of sign-in on this workspace.
-async fn readiness(
-    state: &AppState,
-    workspace_id: Uuid,
-    enabled: bool,
-) -> AppResult<(Option<&'static str>, Option<&'static str>)> {
+/// auth.md "Readiness" of sign-in on a workspace: nothing while it is off.
+#[derive(Default)]
+struct Readiness {
+    state: Option<&'static str>,
+    reason: Option<&'static str>,
+    unavailable: Option<Unavailable>,
+}
+
+async fn readiness(state: &AppState, workspace_id: Uuid, enabled: bool) -> AppResult<Readiness> {
     if !enabled {
-        return Ok((None, None));
+        return Ok(Readiness::default());
     }
     let row = repo::enduser::sign_in_readiness(&state.db, workspace_id, enduser::schema::LATEST).await?;
-    Ok(match row {
-        None => (Some("preparing"), Some("creating_database")),
+    let (name, reason) = match row {
+        None => ("preparing", Some("creating_database")),
         Some((status, message, schema, last_failed)) => match status.as_str() {
-            "ready" if schema => (Some("ready"), None),
-            "ready" if last_failed => (Some("failed"), Some("schema_failed")),
-            "ready" => (Some("preparing"), Some("applying_schema")),
-            "failed" => (Some("failed"), Some("database_failed")),
-            "restoring" | "moving" => (Some("preparing"), Some("database_busy")),
+            "ready" if schema => ("ready", None),
+            "ready" if last_failed => ("failed", Some("schema_failed")),
+            "ready" => ("preparing", Some("applying_schema")),
+            "failed" => ("failed", Some("database_failed")),
+            "restoring" | "moving" => ("preparing", Some("database_busy")),
             // No database node has room: it waits for one (database.md).
-            "provisioning" if message.as_deref() == Some("unschedulable") => (Some("preparing"), Some("unschedulable")),
-            _ => (Some("preparing"), Some("creating_database")),
+            "provisioning" if message.as_deref() == Some("unschedulable") => ("preparing", Some("unschedulable")),
+            _ => ("preparing", Some("creating_database")),
         },
-    })
+    };
+    let unavailable = if name == "ready" { crate::reach::unavailable(state, workspace_id).await? } else { None };
+    Ok(Readiness { state: Some(name), reason, unavailable })
 }
 
 fn workspace_view(
@@ -196,7 +219,7 @@ fn workspace_view(
     slug: &str,
     row: &WorkspaceAuthRow,
     providers: (&[ProviderRow], &[ProviderAppRow]),
-    readiness: (Option<&'static str>, Option<&'static str>),
+    readiness: Readiness,
 ) -> WorkspaceAuth {
     let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
     let own_sender = row.smtp_host.is_some();
@@ -220,7 +243,7 @@ fn workspace_view(
         issuer,
         custom_domain: None,
         signup: row.signup.clone(),
-        methods: Methods::of(row),
+        methods: Methods::of(&state.config, row),
         sender: SenderView {
             source,
             from: match source {
@@ -240,8 +263,9 @@ fn workspace_view(
             active_7d: row.users_active_7d,
             banned: row.users_banned,
         },
-        state: readiness.0,
-        state_reason: readiness.1,
+        state: readiness.state,
+        state_reason: readiness.reason,
+        unavailable: readiness.unavailable,
     }
 }
 
@@ -425,6 +449,7 @@ fn apply_update(
 
     row.enabled = req.enabled.unwrap_or(false);
     row.notify_new_device = req.notify_new_device.unwrap_or(current.notify_new_device);
+    row.method_passkey = current.method_passkey;
     if req.custom_domain.is_some() {
         // The domain flow of a sign-in host is not built yet.
         err("custom_domain", "not_supported");
@@ -438,6 +463,10 @@ fn apply_update(
         row.method_google = methods.google.unwrap_or(false);
         row.method_email_code = methods.email_code.unwrap_or(true);
         row.method_password = methods.password.unwrap_or(false);
+        if methods.passkey == Some(true) && !passkeys::on_pages(&state.config) {
+            err("methods.passkey", "needs_domain");
+        }
+        row.method_passkey = methods.passkey.unwrap_or(current.method_passkey);
     }
     let mut google_secret = None;
     if let Some(google) = &req.google {
@@ -490,8 +519,8 @@ fn apply_update(
         }
     }
     let can_send = row.smtp_host.is_some() || state.config.auth.mail.is_some();
-    let methods = Methods::of(&row);
-    let before = Methods::of(current);
+    let methods = Methods::of(&state.config, &row);
+    let before = Methods::of(&state.config, current);
     // Codes, sign-up with a password and recovery all need email. With
     // `sender.source: none`, turning such a method on fails even while
     // sign-in is off (auth.md "Failure mapping").
@@ -628,7 +657,7 @@ pub async fn rename_issuers(
     running: Running,
 ) -> AppResult<usize> {
     let mut renamed = 0;
-    for env in repo::enduser::addressed_with(&mut *conn, VAR_ISSUER).await? {
+    for env in repo::enduser::addressed_with(&mut *conn, VAR_ISSUER, None).await? {
         let environment_id = env.environment_id;
         let written = put_addresses(&mut *conn, config, keyring, &env).await?;
         if written.is_empty() {
@@ -658,6 +687,22 @@ pub async fn rename_issuers(
         repo::compute::variables_followed(&mut *conn, environment_id, written.len()).await?;
     }
     Ok(renamed)
+}
+
+/// Names the API host of a project that moved here `label`, as it was at the source (auth.md "The label of a project
+/// moved from Supabase"); `false`: another project has that name. Its issuer changes with it, so only before it has an
+/// account. Its environments' variables say the new address; the host that it had answers too.
+pub async fn take_api_label(state: &AppState, project_id: Uuid, label: &str) -> AppResult<bool> {
+    let mut tx = state.db.begin().await?;
+    if !repo::projects::take_api_label(&mut tx, project_id, label).await? {
+        return Ok(false);
+    }
+    for env in repo::enduser::addressed_with(&mut *tx, VAR_ISSUER, Some(project_id)).await? {
+        put_addresses(&mut tx, &state.config, &state.keyring, &env).await?;
+    }
+    repo::compute::bump_http_routes(&mut tx).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Environments that [`add_new_addresses`] takes in one transaction, and its pause after one.
@@ -705,8 +750,6 @@ pub async fn add_new_addresses(state: &AppState) -> AppResult<()> {
     }
 }
 
-/// A provider (a method, the Google client), the sender (address and mail server) or the sign-in
-/// domain changes, or a new secret comes. Not the sign-up mode or the notifications.
 /// Google's entry of `providers` is the old `methods.google` and `google`:
 /// sent both ways with different values is `422 validation_failed`.
 fn take_google_entry(
@@ -729,12 +772,15 @@ fn take_google_entry(
     }
 }
 
+/// A provider (a method, the Google client), the sender (address and mail server) or the sign-in
+/// domain changes, or a new secret comes. Not the sign-up mode or the notifications.
 fn changes_ways_in(current: &WorkspaceAuthRow, next: &WorkspaceAuthRow, new_secret: bool, slug_changes: bool) -> bool {
     new_secret
         || slug_changes
         || current.method_google != next.method_google
         || current.method_email_code != next.method_email_code
         || current.method_password != next.method_password
+        || current.method_passkey != next.method_passkey
         || current.google_client_id != next.google_client_id
         || current.sender_from != next.sender_from
         || current.smtp_host != next.smtp_host
@@ -873,7 +919,7 @@ pub async fn put_workspace(
                 "enabled": { "from": current.enabled, "to": row.enabled },
                 "slug": slug,
                 "signup": row.signup,
-                "methods": Methods::of(&row),
+                "methods": Methods::of(&state.config, &row),
                 "sender": if row.smtp_host.is_some() { "workspace" } else { "instance" },
                 "google_client": row.google_client_id.is_some(),
                 "providers": provider_keys,
@@ -958,6 +1004,8 @@ pub struct ProjectAuth {
     /// dashboard can skip the project's users and billing while preparing.
     pub state: Option<&'static str>,
     pub state_reason: Option<&'static str>,
+    /// `WorkspaceAuth.unavailable`.
+    pub unavailable: Option<Unavailable>,
     pub api_auth: ProjectApiAuth,
 }
 
@@ -980,10 +1028,11 @@ pub struct ProjectApiAuth {
     pub secure_password_change: bool,
     pub password_min_length: i32,
     pub email_link: Option<String>,
+    pub passkeys: ProjectPasskeys,
 }
 
 impl ProjectApiAuth {
-    fn of(row: &ProjectAuthRow) -> Self {
+    fn of(row: &ProjectAuthRow, rp_ids: Option<Vec<String>>, stopped: Option<i64>) -> Self {
         Self {
             signup: row.signup.clone(),
             confirm_email: row.confirm_email,
@@ -992,11 +1041,12 @@ impl ProjectApiAuth {
             secure_password_change: row.secure_password_change,
             password_min_length: row.password_min_length,
             email_link: row.email_link.clone(),
+            passkeys: ProjectPasskeys { enabled: row.passkeys, rp_id: row.passkeys_rp_id.clone(), rp_ids, stopped },
         }
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct ProjectApiAuthUpdate {
     #[serde(default, deserialize_with = "double_option")]
     pub signup: Option<Option<String>>,
@@ -1007,9 +1057,10 @@ pub struct ProjectApiAuthUpdate {
     pub password_min_length: Option<i32>,
     #[serde(default, deserialize_with = "double_option")]
     pub email_link: Option<Option<String>>,
+    pub passkeys: Option<ProjectPasskeysUpdate>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct BrandingUpdate {
     pub app_name: Option<String>,
     pub accent: Option<String>,
@@ -1025,7 +1076,7 @@ fn double_option<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Optio
     Option::<String>::deserialize(de).map(Some)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct ProjectAuthUpdate {
     pub disabled_methods: Option<Vec<String>>,
     pub branding: Option<BrandingUpdate>,
@@ -1034,8 +1085,23 @@ pub struct ProjectAuthUpdate {
     pub api_auth: Option<ProjectApiAuthUpdate>,
 }
 
+impl ProjectAuthUpdate {
+    /// The name that it asks for the passkeys.
+    fn passkeys_name(&self) -> Option<&str> {
+        self.api_auth.as_ref()?.passkeys.as_ref()?.rp_id.as_deref()
+    }
+
+    /// It asks for nothing else.
+    fn only_passkeys_name(&self) -> bool {
+        let passkeys = ProjectPasskeysUpdate { enabled: None, rp_id: self.passkeys_name().map(str::to_owned) };
+        let api_auth = ProjectApiAuthUpdate { passkeys: Some(passkeys), ..Default::default() };
+        *self == Self { api_auth: Some(api_auth), ..Self::default() }
+    }
+}
+
 /// Applies `update` to `row`; `email_link` must be one of the redirect URIs
-/// as they are after this request.
+/// as they are after this request. The name of the passkeys is there already
+/// ([`Renaming`]).
 fn api_auth_update(row: &mut ProjectAuthRow, update: &ProjectApiAuthUpdate, errors: &mut Vec<FieldError>) {
     match update.signup.as_ref().map(Option::as_deref) {
         Some(Some(v @ ("open" | "closed"))) => row.signup = Some(v.to_owned()),
@@ -1066,17 +1132,36 @@ fn api_auth_update(row: &mut ProjectAuthRow, update: &ProjectApiAuthUpdate, erro
         Some(None) => row.email_link = None,
         None => {}
     }
+    if let Some(passkeys) = &update.passkeys {
+        row.passkeys = passkeys.enabled.unwrap_or(row.passkeys);
+        if row.passkeys && row.passkeys_rp_id.is_none() && passkeys.rp_id.is_none() {
+            errors.push(FieldError::new(project_passkeys::NAME, "required"));
+        }
+    }
 }
 
-async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<ProjectAuth> {
+/// What the audit log keeps of a change of a project's settings.
+pub(super) fn settings_told(row: &ProjectAuthRow, changed: &[&str], stopped: Option<i64>) -> Value {
+    json!({
+        "changed": changed,
+        "redirect_uris": row.redirect_uris,
+        "post_logout_redirect_uris": row.post_logout_redirect_uris,
+        "disabled_methods": row.disabled_methods,
+        "api_auth": ProjectApiAuth::of(row, None, stopped),
+    })
+}
+
+/// `stopped`: as many passkeys were bound to the name that they had before this request.
+async fn project_view(state: &AppState, row: &ProjectAuthRow, stopped: Option<i64>) -> AppResult<ProjectAuth> {
     let settings = repo::enduser::settings(&state.db, row.workspace_id)
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(row.workspace_id));
     let workspace = repo::workspaces::get(&state.db, row.workspace_id).await?.ok_or_else(AppError::not_found)?;
     let sign_in = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
     let automatic = enduser::clients::automatic_uris(state, row).await?;
-    let (ready, reason) = readiness(state, row.workspace_id, settings.enabled).await?;
+    let ready = readiness(state, row.workspace_id, settings.enabled).await?;
     let api_label = repo::data_api::api_label(&state.db, row.project_id).await?;
+    let rp_ids = automatic.production().filter(|host| passkeys::bindable(host)).map(str::to_owned).collect();
     Ok(ProjectAuth {
         project_id: row.project_id,
         enabled: settings.enabled,
@@ -1085,7 +1170,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
             url: api_label.as_deref().and_then(|label| enduser::api_url(&state.config, label)),
             publishable_key: row.project_ref.clone(),
         },
-        methods: Methods::of(&settings).without(&row.disabled_methods),
+        methods: Methods::of(&state.config, &settings).without(&row.disabled_methods),
         disabled_methods: row.disabled_methods.clone(),
         branding: Branding::of(row),
         oidc: OidcView {
@@ -1101,9 +1186,10 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
             active_7d: row.users_active_7d,
             banned: row.users_banned,
         },
-        state: ready,
-        state_reason: reason,
-        api_auth: ProjectApiAuth::of(row),
+        state: ready.state,
+        state_reason: ready.reason,
+        unavailable: ready.unavailable,
+        api_auth: ProjectApiAuth::of(row, Some(rp_ids), stopped),
     })
 }
 
@@ -1112,7 +1198,7 @@ pub async fn get_project(state: &AppState, caller: &Caller, project_id: Uuid) ->
     access.require_in_project(Action::ProjectAuthRead, project.id)?;
     ensure_ready(state)?;
     let row = repo::enduser::project_settings(&state.db, project.id).await?.ok_or_else(AppError::not_found)?;
-    project_view(state, &row).await
+    project_view(state, &row, None).await
 }
 
 /// An https URL shown on the sign-in pages (logo, terms, privacy).
@@ -1149,7 +1235,7 @@ pub async fn patch_project(
     caller: &Caller,
     project_id: Uuid,
     req: ProjectAuthUpdate,
-) -> AppResult<ProjectAuth> {
+) -> AppResult<Outcome<ProjectAuth>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     // Where production users are sent, and who may get in through the API,
     // are production settings (admin+).
@@ -1161,13 +1247,28 @@ pub async fn patch_project(
     access.require_in_project(action, project.id)?;
     ensure_ready(state)?;
     let audit = AuditCtx::from_caller(caller);
+    let mut errors = Vec::new();
+    // Another name stops the passkeys that there are.
+    let renaming = match req.passkeys_name() {
+        Some(name) => Renaming::of(state, &project, name, &mut errors).await?,
+        None => None,
+    };
+    if let Some(renaming) = renaming.as_ref().filter(|renaming| renaming.stopped > 0) {
+        if access.is_token() {
+            if !req.only_passkeys_name() {
+                return Err(AppError::field(project_passkeys::NAME, "not_alone"));
+            }
+            let approval = renaming.hold(state, caller, &project).await?;
+            return Ok(Outcome::HeldForApproval(Box::new(approval)));
+        }
+        caller.recent(state).await?;
+    }
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
     let mut row = repo::enduser::project_settings(&mut *tx, project.id).await?.ok_or_else(AppError::not_found)?;
-    let mut errors = Vec::new();
     let mut changed = Vec::new();
     if let Some(disabled) = &req.disabled_methods {
-        // The three methods, and any provider's key (auth.md "Sign-in providers": a project
+        // The methods, and any provider's key (auth.md "Sign-in providers": a project
         // turns a provider off for itself, never on).
         let mut list: Vec<String> = Vec::new();
         for (i, name) in disabled.iter().take(LIST_MAX).enumerate() {
@@ -1190,7 +1291,7 @@ pub async fn patch_project(
             providers.iter().any(|p| p.enabled && p.client_id.is_some() && p.key != "google" && !list.contains(&p.key));
         if let Some(settings) = settings
             && settings.enabled
-            && !Methods::of(&settings).without(&list).any()
+            && !Methods::of(&state.config, &settings).without(&list).any()
             && !provider_left
         {
             // The project would have no way to sign in.
@@ -1236,6 +1337,9 @@ pub async fn patch_project(
         changed.push("post_logout_redirect_uris");
     }
     if let Some(update) = &req.api_auth {
+        if let Some(renaming) = &renaming {
+            renaming.apply(&mut row)?;
+        }
         api_auth_update(&mut row, update, &mut errors);
         changed.push("api_auth");
     } else if row.email_link.as_ref().is_some_and(|link| !row.redirect_uris.contains(link)) {
@@ -1245,6 +1349,7 @@ pub async fn patch_project(
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
+    let stopped = renaming.and_then(|renaming| renaming.from.map(|_| renaming.stopped));
     repo::enduser::put_project_settings(&mut *tx, &row).await?;
     repo::audit::insert(
         &mut *tx,
@@ -1252,18 +1357,12 @@ pub async fn patch_project(
             .event(Some(project.workspace_id), "auth.settings_updated")
             .resource(Resource::new("project", project.id, &project.name))
             .project(project.id)
-            .meta(json!({
-                "changed": changed,
-                "redirect_uris": row.redirect_uris,
-                "post_logout_redirect_uris": row.post_logout_redirect_uris,
-                "disabled_methods": row.disabled_methods,
-                "api_auth": ProjectApiAuth::of(&row),
-            })),
+            .meta(settings_told(&row, &changed, stopped)),
     )
     .await?;
     tx.commit().await?;
     state.enduser.forget_workspace(project.workspace_id);
-    project_view(state, &row).await
+    project_view(state, &row, stopped).await.map(Outcome::Applied)
 }
 
 // ------------------------------------------------------------------ secret keys

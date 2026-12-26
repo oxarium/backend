@@ -146,6 +146,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/imports/{import_id}", get(imports::get))
         .route("/v1/imports/{import_id}/cancel", post(imports::cancel))
         .route("/v1/imports/{import_id}/cutover", post(imports::cutover))
+        .route("/v1/imports/{import_id}/source", delete(imports::erase_source))
         .route("/v1/environments/{environment_id}/variables", get(projects::list_variables))
         .route(
             "/v1/environments/{environment_id}/variables/{key}",
@@ -191,6 +192,7 @@ fn api_routes() -> Router<AppState> {
             "/v1/alert-channels/{channel_id}",
             patch(handlers::alerts::update_channel).delete(handlers::alerts::delete_channel),
         )
+        .route("/v1/alert-channels/{channel_id}/secret", post(handlers::alerts::new_secret))
         .route("/v1/alert-channels/{channel_id}/test", post(handlers::alerts::test_channel))
         .route("/webhooks/telegram", post(handlers::alerts::telegram_webhook))
         .route("/v1/status", get(handlers::status::document))
@@ -214,6 +216,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/instance/settings/{group}", get(instance::get).put(instance::put).delete(instance::delete))
         .route("/v1/instance/settings/{group}/test", post(instance::test))
         .route("/v1/instance/backups", get(instance::backups))
+        .route("/v1/instance/sign-in", get(instance::sign_in))
         .route("/v1/instance/backups/recovery-key/confirm", post(instance::confirm_recovery_key))
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
@@ -262,12 +265,14 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/data-api", get(data_api::get).patch(data_api::patch))
         .route("/v1/projects/{project_id}/data-api/objects", get(data_api::objects))
         .route("/v1/projects/{project_id}/data-api/advice", get(data_api::advice))
+        .route("/v1/projects/{project_id}/data-api/metrics", get(data_api::metrics))
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
         .route("/v1/projects/{project_id}/users", get(users::list_project).post(users::create_account))
         .route("/v1/projects/{project_id}/users/{user_id}", get(users::account).delete(users::delete_account))
         .route("/v1/projects/{project_id}/users/{user_id}/ban", post(users::ban_account))
         .route("/v1/projects/{project_id}/users/{user_id}/unban", post(users::unban_account))
         .route("/v1/projects/{project_id}/users/{user_id}/password-link", post(users::account_password_link))
+        .route("/v1/projects/{project_id}/users/{user_id}/second-step/reset", post(users::reset_account_second_step))
         .route(
             "/v1/projects/{project_id}/users/{user_id}/attributes",
             axum::routing::patch(users::write_account_attributes),
@@ -283,6 +288,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/ban", post(users::ban))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/unban", post(users::unban))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/sessions/revoke", post(users::revoke_sessions))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/second-step/reset", post(users::reset_second_step))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/export", get(users::export))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/attributes", patch(users::write_attributes))
         .route(

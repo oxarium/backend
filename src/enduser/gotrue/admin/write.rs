@@ -3,7 +3,6 @@
 //! changes is decided by the functions that the sign-up, the console and the
 //! importer use too (docs/auth-parity.md section 4).
 
-use argon2::password_hash::phc::PasswordHash;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -30,29 +29,19 @@ use crate::db::pgwire::{Statement, StatementResult};
 use crate::enduser::ended::Ended;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
+use crate::enduser::passkeys::Site;
 use crate::enduser::signin::{CodeError, CodeRequest};
 use crate::enduser::store::{self, KeyAccount, NewAccount, USER_HELD};
 use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{connect, member, notices, signin, token};
+use crate::enduser::{connect, factors, member, notices, signin, token};
 use crate::params;
 use crate::password;
 use crate::state::AppState;
 use crate::wsdb::{first, statement};
 
-/// `app_metadata` past this is refused (docs/auth-parity.md section 4).
-const APP_METADATA_MAX_BYTES: usize = 1024;
 /// The longest `ban_duration`: 100 years.
 const BAN_MAX: Duration = Duration::days(36_525);
-/// Argon2id of an imported `password_hash`: the most memory (KiB), passes
-/// and lanes. Checked before anything is hashed or stored: a hash that asks
-/// for 4 GiB would take the server down at that user's sign-in.
-const ARGON2_M_MAX: u32 = 65_536;
-const ARGON2_T_MAX: u32 = 10;
-const ARGON2_P_MAX: u32 = 4;
-/// Argon2id's memory times passes (KiB): the work of one verification,
-/// at most that of m=64 MiB, t=4.
-const ARGON2_MT_MAX: u32 = 262_144;
 
 /// The body of `createUser` and `updateUserById`, GoTrue's
 /// `AdminUserParams`. Unknown fields are ignored, as there.
@@ -128,7 +117,7 @@ fn metadata(b: &mut UserBody) -> Result<(Value, Value), Error> {
     if !token::user_metadata_fits(&user) {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB"));
     }
-    if app.to_string().len() > APP_METADATA_MAX_BYTES {
+    if !token::app_metadata_fits(&app) {
         return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB"));
     }
     Ok((user, app))
@@ -192,28 +181,15 @@ fn ban_of(b: &UserBody) -> Result<Option<Option<OffsetDateTime>>, Error> {
     Ok(Some((d > Duration::ZERO).then(|| OffsetDateTime::now_utc() + d)))
 }
 
-/// An imported `password_hash`: bcrypt of cost 4–14, or Argon2id within
-/// [`ARGON2_M_MAX`], [`ARGON2_T_MAX`], [`ARGON2_P_MAX`] and
-/// [`ARGON2_MT_MAX`]. Its cost is read here, before it is stored.
+/// An imported `password_hash` that may be stored ([`password::is_importable`]).
 fn imported_hash(hash: &str) -> Result<(), Error> {
-    if password::is_bcrypt(hash) {
+    if password::is_importable(hash) {
         return Ok(());
     }
-    let refused = || {
-        bad("password_hash must be bcrypt (cost 4 to 14) or Argon2id (m up to 65536, t up to 10, p up to 4, m*t up to \
-             262144)")
-    };
-    let parsed = PasswordHash::new(hash).map_err(|_| refused())?;
-    let get = |name: &str| parsed.params.get_decimal(name);
-    let fits = parsed.algorithm.as_str() == "argon2id"
-        && parsed.version == Some(19)
-        && parsed.salt.is_some()
-        && parsed.hash.as_ref().is_some_and(|h| (16..=64).contains(&h.len()))
-        && get("m").is_some_and(|m| (8..=ARGON2_M_MAX).contains(&m))
-        && get("t").is_some_and(|t| (1..=ARGON2_T_MAX).contains(&t))
-        && get("p").is_some_and(|p| (1..=ARGON2_P_MAX).contains(&p))
-        && get("m").zip(get("t")).is_some_and(|(m, t)| m.saturating_mul(t) <= ARGON2_MT_MAX);
-    if fits { Ok(()) } else { Err(refused()) }
+    Err(bad(
+        "password_hash must be bcrypt (cost 4 to 14) or Argon2id (m up to 65536, t up to 10, p up to 4, m*t up to \
+             262144)",
+    ))
 }
 
 /// `POST /admin/users`: `createUser`. One transaction, announced with
@@ -448,10 +424,11 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     let app_metadata = merged(&current.app_metadata, b.app_metadata.as_ref(), &["provider", "providers"])
         .ok_or(bad("app_metadata must be an object"))?
         .to_string();
-    if user_metadata.len() > token::USER_METADATA_MAX_BYTES {
+    let stored = || merged(&current.user_metadata, None, &[]).map_or(0, |metadata| metadata.to_string().len());
+    if !token::user_metadata_may_become(user_metadata.len(), stored) {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
     }
-    if app_metadata.len() > APP_METADATA_MAX_BYTES {
+    if app_metadata.len() > token::APP_METADATA_MAX_BYTES {
         return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
     }
     let address = new_email.as_deref().or(current.email.as_deref()).unwrap_or("");
@@ -471,6 +448,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
             Some(hash)
         }
     };
+    let passkeys = hash.as_ref().and_then(|_| Site::project(&state.config, &client));
     let client_id = client.id();
     let take = "UPDATE auth.consents SET email = $3, is_anonymous = false, updated_at = now(), \
                        confirmed_by = CASE WHEN $4::boolean THEN 'key' END, \
@@ -513,6 +491,8 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     let set_ban = "UPDATE auth.consents SET banned_until = $3::timestamptz, updated_at = now() \
                     WHERE project_id = $1 AND user_id = $2";
     let (held, sign_out) = (sign_out_held_sql(), project_sign_out_sql());
+    let (forgive, wrong_codes) = factors::forgive(factors::Owner::Account { project, id });
+    let count = factors::count_passkeys_sql("f.project_id = $1 AND f.user_id = $2", "$3");
     let event = events_sql("user.updated", "c.project_id = $1 AND c.user_id = $2 AND c.updated_at = now()", false);
     let answer = format!(
         "SELECT {account} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -527,7 +507,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     // account is read again and the writes go once more.
     let mut current = current;
     let mut again = true;
-    let (account, old, ended) = loop {
+    let (account, old, ended, passkeys) = loop {
         // A new address: the account leaves its person first (rule 1), in
         // the transaction of the change: an error after it writes nothing,
         // and the account keeps its person.
@@ -542,7 +522,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
         let old = current.email.clone();
         let address = new_email.as_deref().or(old.as_deref()).unwrap_or("");
         let mut statements: Vec<Statement<'_>> = Vec::new();
-        let mut sign_out_at = None;
+        let (mut sign_out_at, mut count_at) = (None, None);
         if hash.is_some() {
             statements.push(statement(USER_HELD, params![holder]));
         }
@@ -561,6 +541,11 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
             statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
             statements.push(statement(END_WAITING, params![project, holder]));
             statements.push(statement(END_CODES, params![project, holder, address, client_id]));
+            statements.push(statement(&forgive, wrong_codes.clone()));
+            if let Some(site) = &passkeys {
+                count_at = Some(statements.len());
+                statements.push(statement(&count, params![project, holder, site.name.as_str()]));
+            }
         }
         if b.user_metadata.is_some() || b.app_metadata.is_some() {
             let (user, user_gone) = patch(b.user_metadata.as_ref(), &[]);
@@ -594,7 +579,8 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
             if open {
                 conn.commit().await?;
             }
-            break (account, old, Ended::of(sign_out_at.and_then(|i| results.get(i)))?);
+            let ended = Ended::of(sign_out_at.and_then(|i| results.get(i)))?;
+            break (account, old, ended, factors::counted(count_at.and_then(|i| results.get(i)))?);
         }
         if open {
             conn.rollback().await?;
@@ -615,11 +601,11 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
     let old = old.as_deref();
     // Told at the address the account had: a new address, a new password.
-    let app = &client.branding.app_name;
+    let app = client.branding.app_name.as_str();
     if let Some(old) = old.filter(|_| new_email.is_some()).filter(|old| first_today(old)) {
         notices::address_changed(state, &ctx.tenant, ctx.lang(None), old, app);
     } else if let Some(to) = old.filter(|_| hash.is_some()).filter(|to| first_today(to)) {
-        notices::password_changed(state, &ctx.tenant, ctx.lang(None), to);
+        notices::password_changed(state, &ctx.tenant, ctx.lang(None), to, passkeys, Some(app));
     }
     Ok(account)
 }
@@ -715,12 +701,17 @@ async fn delete(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     let gone = events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
     let mut statements: Vec<Statement<'_>> =
         vec![statement(&gone, params![project, holder]), audit::event(project, holder, "auth.user_deleted", &told)];
-    let tables = ["auth.identities", "auth_private.project_passwords", "auth_private.refresh_tokens"];
-    let deletes: Vec<String> = tables
-        .iter()
-        .chain(["auth_private.grants", "auth_private.challenges", "auth_private.sessions"].iter())
-        .map(|table| format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"))
-        .collect();
+    let tables = [
+        "auth.identities",
+        "auth_private.project_passwords",
+        "auth_private.factors",
+        "auth_private.refresh_tokens",
+        "auth_private.grants",
+        "auth_private.challenges",
+        "auth_private.sessions",
+    ];
+    let deletes: Vec<String> =
+        tables.iter().map(|table| format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2")).collect();
     statements.extend(deletes.iter().map(|sql| statement(sql, params![project, holder])));
     let (old, client_id) = (found.email.as_deref(), api.project.project_ref.as_str());
     statements.push(statement(END_CODES, params![project, holder, old, client_id]));

@@ -54,7 +54,7 @@ crate::columns! {
 type Columns = (Uuid, OffsetDateTime, String, Option<Uuid>, Option<String>);
 
 /// Rows moved per call.
-const BATCH: i64 = 200;
+pub const BATCH: i64 = 200;
 /// And bytes of their payloads.
 const BATCH_BYTES: i64 = 1024 * 1024;
 /// A longer payload is not read: no body that may be sent comes of it, even without the spaces that Postgres writes.

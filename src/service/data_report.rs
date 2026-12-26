@@ -1,7 +1,7 @@
 //! `POST /agent/v1/data/report` (fleet-protocol.md): what an `oxa-data` instance counted in the last
 //! 10 s, the databases it cannot serve as they are set up, and the secret keys that came from a
-//! browser. The counters have no reader yet (insights.md names no Data API series), so they are
-//! checked and not kept. A database's `error` is kept (`data_api_errors`): its environment shows
+//! browser. Requests, errors and latencies are added to the database's minute
+//! ([`crate::repo::data_api_metrics`]). A database's `error` is kept (`data_api_errors`): its environment shows
 //! `failed` while a report of the last 60 s named it. An exposed key tells the workspace's
 //! admins, at most once a day per workspace (like the auth API's notice, auth.md), and only when the
 //! hash is a current secret key of the project whose database `ref` names: a made-up or another
@@ -15,11 +15,16 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::repo::data_api_metrics::Counted;
 use crate::repo::enduser::SecretKeyOwner;
+use crate::service::data_api_metrics::LATENCY_STEPS;
 use crate::state::AppState;
 
 /// Databases in one report at most (one entry each, about 200 bytes).
 const DATABASES_MAX: usize = 4096;
+/// The most that one count of a report is taken for: no instance answers so much in 10 s, and a broken
+/// count cannot make the write fail for the other databases.
+const COUNT_MAX: i32 = 1_000_000_000;
 /// Exposed keys in one report at most; more wait for the next one.
 const EXPOSED_MAX: usize = 32;
 /// The `error` codes that are kept (`data_api_errors`); another is ignored.
@@ -35,7 +40,7 @@ pub struct DataReport {
     pub exposed_keys: Vec<ExposedKey>,
 }
 
-/// Counted since the last report. Checked for shape only.
+/// Counted since the last report.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseCounts {
@@ -45,8 +50,14 @@ pub struct DatabaseCounts {
     pub status_2xx: u64,
     pub status_4xx: u64,
     pub status_5xx: u64,
-    pub latency_p50_ms: f64,
-    pub latency_p95_ms: f64,
+    /// How many answers fell in each latency step; the zeros at its end may be missing.
+    #[serde(default)]
+    pub latency: Vec<u64>,
+    /// An older instance's, instead of `latency`: they cannot be added up and are not kept.
+    #[serde(default)]
+    pub latency_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub latency_p95_ms: Option<f64>,
     pub queued: u64,
     pub shed: u64,
     pub connections: u64,
@@ -63,6 +74,19 @@ pub struct ExposedKey {
     /// Hex SHA-256 of the key, as the snapshot lists it.
     pub sha256: String,
     pub at: String,
+}
+
+impl DatabaseCounts {
+    fn counted(&self) -> Option<Counted> {
+        let count = |n: u64| i32::try_from(n).unwrap_or(COUNT_MAX).min(COUNT_MAX);
+        (self.requests > 0 && self.db_ref.len() <= 32).then(|| Counted {
+            db_ref: self.db_ref.clone(),
+            requests: count(self.requests).into(),
+            errors_4xx: count(self.status_4xx).into(),
+            errors_5xx: count(self.status_5xx).into(),
+            latency: self.latency.iter().take(LATENCY_STEPS).map(|n| count(*n)).collect(),
+        })
+    }
 }
 
 /// The day a workspace's admins were last told by this replica.
@@ -91,6 +115,11 @@ pub async fn record(state: &AppState, report: DataReport) -> AppResult<()> {
         .bind(&errors)
         .execute(&state.db)
         .await?;
+    }
+    let counted: Vec<Counted> = report.databases.iter().filter_map(DatabaseCounts::counted).collect();
+    // The notice below does not wait for the numbers.
+    if let Err(err) = crate::repo::data_api_metrics::record(&state.db, &counted).await {
+        tracing::warn!(error = %err, "what the Data API counted is not kept");
     }
     for key in &report.exposed_keys {
         let Some(hash) = parse_sha256(&key.sha256) else { continue };
@@ -186,7 +215,7 @@ async fn tell(state: &AppState, owner: &SecretKeyOwner) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sha256;
+    use super::{COUNT_MAX, DataReport, parse_sha256};
 
     #[test]
     fn a_hash_is_64_hex_digits() {
@@ -195,5 +224,27 @@ mod tests {
         assert_eq!(parse_sha256(&"ab".repeat(31)), None);
         assert_eq!(parse_sha256(&format!("{}zz", "ab".repeat(31))), None);
         assert_eq!(parse_sha256(&format!("{}é", "ab".repeat(31))), None);
+    }
+
+    #[test]
+    fn a_count_is_never_more_than_the_table_takes() -> Result<(), serde_json::Error> {
+        let report: DataReport = serde_json::from_value(serde_json::json!({
+            "version": "0.1.0",
+            "databases": [
+                { "ref": "quiet", "requests": 0, "status_2xx": 0, "status_4xx": 0, "status_5xx": 0, "latency": [],
+                  "queued": 0, "shed": 0, "connections": 0, "error": "schema_too_large" },
+                { "ref": "broken", "requests": u64::MAX, "status_2xx": 0, "status_4xx": 3_000_000_000_u64,
+                  "status_5xx": 2, "latency": vec![u64::MAX; 30], "queued": 0, "shed": 0, "connections": 0 },
+                { "ref": "older", "requests": 4, "status_2xx": 4, "status_4xx": 0, "status_5xx": 0,
+                  "latency_p50_ms": 1.0, "latency_p95_ms": 20000.0, "queued": 0, "shed": 0, "connections": 1 },
+            ],
+        }))?;
+        let counted: Vec<_> = report.databases.iter().filter_map(super::DatabaseCounts::counted).collect();
+        assert_eq!(counted.iter().map(|c| c.db_ref.as_str()).collect::<Vec<_>>(), ["broken", "older"]);
+        let most = i64::from(COUNT_MAX);
+        assert_eq!((counted[0].requests, counted[0].errors_4xx, counted[0].errors_5xx), (most, most, 2));
+        assert_eq!(counted[0].latency, vec![COUNT_MAX; 25]);
+        assert_eq!((counted[1].requests, counted[1].latency.len()), (4, 0), "its latencies are not kept");
+        Ok(())
     }
 }

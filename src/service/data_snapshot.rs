@@ -60,6 +60,22 @@ impl Snapshots {
     }
 }
 
+/// The long-poll of a `data` instance. It asks after the snapshot it serves with (`since`; 0: it has
+/// none yet), and that is noted: an environment is `on` once an instance has its database
+/// ([`crate::repo::data_api::EnvironmentState`]). What it asked for does not depend on the note.
+pub async fn follow(
+    state: &AppState,
+    instance_id: Uuid,
+    since: i64,
+    wait: Duration,
+    slot: Option<&crate::http::inflight::Slot>,
+) -> AppResult<Option<Arc<[u8]>>> {
+    if let Err(err) = crate::repo::data_api::note_holder(&state.db, instance_id, since).await {
+        tracing::warn!(error = %err, "which snapshot a Data API instance has is not noted");
+    }
+    long_poll(state, since, wait, slot).await
+}
+
 /// The long-poll: `None` when nothing is newer than `since` within `wait` (or the listener stops);
 /// without `since` (0) the snapshot of now at once.
 pub async fn long_poll(
@@ -106,13 +122,18 @@ pub async fn long_poll(
     if let Some(body) = hub.cached(generation) {
         return Ok(Some(body));
     }
-    let body: Arc<[u8]> = build(state, generation).await?.into();
+    let (body, databases) = build(state, generation).await?;
+    let body: Arc<[u8]> = body.into();
     hub.keep(generation, body.clone());
+    if let Err(err) = crate::repo::data_api::note_served(&state.db, &databases, generation).await {
+        tracing::warn!(error = %err, "which databases the Data API serves is not noted");
+    }
     Ok(Some(body))
 }
 
 #[derive(sqlx::FromRow)]
 struct DatabaseRow {
+    id: Uuid,
     db_ref: String,
     project_id: Uuid,
     environment_id: Uuid,
@@ -122,6 +143,9 @@ struct DatabaseRow {
     schemas: Vec<String>,
     max_rows: i32,
     anon_exact_count: bool,
+    anon_timeout_ms: i32,
+    user_timeout_ms: i32,
+    server_timeout_ms: i32,
     memory_bytes: i64,
     /// What the DB routers' `pool.data` follows (`crate::db::routes`).
     tier: String,
@@ -132,8 +156,9 @@ struct DatabaseRow {
 /// The snapshot of `generation`: the databases whose agent reports the Data API on, of projects
 /// whose host is served (sign-in on, not suspended), production and the previews that are not
 /// suspended; an entry per host: the project's labels under the apps' domain, and under the ones
-/// this server had before ([`crate::names`]), where programs are served as before.
-async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
+/// this server had before ([`crate::names`]), where programs are served as before. With the ids of
+/// the databases in it.
+async fn build(state: &AppState, generation: i64) -> AppResult<(Vec<u8>, Vec<Uuid>)> {
     let routers: Vec<(Uuid, Option<String>)> = sqlx::query_as(
         "SELECT i.id, n.overlay_address FROM instances i \
            JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
@@ -142,9 +167,10 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
     .fetch_all(&state.db)
     .await?;
     let rows: Vec<DatabaseRow> = sqlx::query_as(
-        "SELECT d.ref AS db_ref, d.project_id, d.environment_id, \
+        "SELECT d.id, d.ref AS db_ref, d.project_id, d.environment_id, \
                 CASE WHEN e.kind = 'preview' THEN e.name END AS preview, p.ref AS project_ref, p.api_label, \
-                s.schemas, s.max_rows, s.anon_exact_count, d.memory_bytes, \
+                s.schemas, s.max_rows, s.anon_exact_count, s.anon_timeout_ms, s.user_timeout_ms, \
+                s.server_timeout_ms, d.memory_bytes, \
                 d.tier, n.cpu_millis AS node_cpu_millis, \
                 (i.postgres->>'max_connections')::bigint AS running_max_connections \
            FROM databases d \
@@ -181,6 +207,7 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
     let apps_domain = state.config.compute.apps_domain.as_deref().unwrap_or_default();
     let edition = state.config.console.edition;
     let mut databases = Vec::new();
+    let mut ids = Vec::with_capacity(rows.len());
     for row in &rows {
         // The same `pool.data` as the DB routers' route of the database.
         let tier = crate::domain::DatabaseTier::parse(&row.tier).unwrap_or(crate::domain::DatabaseTier::Free);
@@ -189,6 +216,7 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
         let label = row.api_label.as_deref().unwrap_or(&row.project_ref);
         let path = row.preview.as_deref().map(|name| format!("/preview/{name}")).unwrap_or_default();
         let Some(base) = crate::enduser::api_url(&state.config, label) else { continue };
+        ids.push(row.id);
         let issuer = format!("{base}{path}/auth/v1");
         let keys: Vec<Value> = secret_keys
             .iter()
@@ -223,6 +251,11 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
                     "schemas": row.schemas,
                     "max_rows": row.max_rows,
                     "anon_exact_count": row.anon_exact_count,
+                    "timeouts_ms": {
+                        "anon": row.anon_timeout_ms,
+                        "authenticated": row.user_timeout_ms,
+                        "service_role": row.server_timeout_ms,
+                    },
                 },
                 "memory_bytes": row.memory_bytes,
                 "pool_data": pool_data,
@@ -237,6 +270,7 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
         })
         .collect();
     serde_json::to_vec(&json!({ "generation": generation, "db_routers": db_routers, "databases": databases }))
+        .map(|body| (body, ids))
         .map_err(AppError::internal)
 }
 

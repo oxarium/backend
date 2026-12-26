@@ -26,13 +26,15 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::crypto::{Aad, looks_like_secret_key, sha256};
+use crate::domain::EnvironmentKind;
 use crate::enduser::flow::{is_token, new_token};
 use crate::enduser::keys::{KeySet, claims_valid};
-use crate::enduser::profile::{Fields, Metadata, Method};
+use crate::enduser::moved::Theirs;
+use crate::enduser::profile::{Factor, Fields, Metadata, Method};
 use crate::enduser::runtime::NotBefore;
 use crate::enduser::store::{self, Granted, NewRefresh, Redeemed};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{browser_key, connect};
+use crate::enduser::{browser_key, connect, limit_tripped};
 use crate::error::AppError;
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
@@ -190,6 +192,10 @@ pub async fn discovery(ctx: Ctx) -> Response {
 /// `aud` of the access tokens of a project's API host (GoTrue's).
 pub const API_AUDIENCE: &str = "authenticated";
 
+/// The `aal` claim of a chain that passed a second step, and of any other.
+pub const AAL2: &str = "aal2";
+pub const AAL1: &str = "aal1";
+
 /// Whether `scope` names `one`.
 fn has(scope: &str, one: &str) -> bool {
     scope.split(' ').any(|s| s == one)
@@ -197,7 +203,8 @@ fn has(scope: &str, one: &str) -> bool {
 
 /// The claims of an access token. Policies and backends written for GoTrue
 /// read those from `role` on: the level, the methods with their times, the
-/// address and number, and both metadata objects of the account.
+/// second step, the address and number, and both metadata objects of the
+/// account.
 #[derive(Serialize)]
 struct AccessClaims<'a> {
     iss: &'a str,
@@ -215,6 +222,9 @@ struct AccessClaims<'a> {
     role: &'static str,
     aal: &'a str,
     amr: Vec<Method<'a>>,
+    /// The account's second step, for policies that ask for `aal2` only from those who have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    factors: Option<Vec<Factor<'a>>>,
     session_id: Uuid,
     email: &'a str,
     phone: &'a str,
@@ -232,6 +242,7 @@ struct IdClaims<'a> {
     iat: i64,
     exp: i64,
     auth_time: i64,
+    aal: &'static str,
     amr: Vec<&'a str>,
     sid: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,8 +312,9 @@ pub(crate) fn mint(
         jti: Uuid::now_v7(),
         attrs: has(scope, "attributes").then_some(&g.attrs.0),
         role: "authenticated",
-        aal: &g.way.aal,
-        amr: g.way.methods(),
+        aal: g.aal(),
+        amr: g.methods(),
+        factors: account.second_step()?,
         session_id: g.session_id,
         // The address and number only with the `email` scope (an OIDC client
         // may not have asked for it; a GoTrue client always has it).
@@ -327,7 +339,8 @@ pub(crate) fn mint(
         iat,
         exp,
         auth_time: g.way.auth_time.unix_timestamp(),
-        amr: g.way.amr().collect(),
+        aal: g.aal(),
+        amr: g.references(),
         sid: g.session_id,
         nonce,
         // The workspace's issuer and key are the same for a preview.
@@ -352,7 +365,8 @@ pub(crate) fn mint(
 pub const TOKEN_MAX_BYTES: usize = 4096;
 
 /// What a user's own `user_metadata` may hold, as compact JSON (auth.md
-/// "`updateUser`"); past it a write is refused (`422 validation_failed`).
+/// "`updateUser`"); past it a write is refused (`422 validation_failed`),
+/// unless the account had more ([`user_metadata_may_become`]).
 /// The token carries it only while the whole token fits
 /// [`TOKEN_MAX_BYTES`] (`mint`), and `{}` otherwise.
 pub const USER_METADATA_MAX_BYTES: usize = 16 * 1024;
@@ -362,6 +376,22 @@ pub const USER_METADATA_MAX_BYTES: usize = 16 * 1024;
 /// sign-in, `updateUser`.
 pub fn user_metadata_fits(metadata: &Value) -> bool {
     metadata.to_string().len() <= USER_METADATA_MAX_BYTES
+}
+
+/// Whether an account's `user_metadata` may become `new` bytes long. An
+/// import brings more along than [`USER_METADATA_MAX_BYTES`]: that may shrink,
+/// and stands in the way of no change of anything else. `stored`: how long
+/// they are now, written as the new ones are.
+pub fn user_metadata_may_become(new: usize, stored: impl FnOnce() -> usize) -> bool {
+    new <= USER_METADATA_MAX_BYTES || new <= stored()
+}
+
+/// `app_metadata` past this is refused (docs/auth-parity.md section 4).
+pub const APP_METADATA_MAX_BYTES: usize = 1024;
+
+/// Whether `metadata` is short enough for an account's `app_metadata`, which every token carries whole.
+pub fn app_metadata_fits(metadata: &Value) -> bool {
+    metadata.to_string().len() <= APP_METADATA_MAX_BYTES
 }
 
 // ------------------------------------------------------------------ client authentication
@@ -481,7 +511,8 @@ fn success(answer: Value) -> Response {
 /// `code_verifier` count as failures of the address ([`authenticate`],
 /// [`redeem`]); a refresh token that is unknown, expired, ended or reused
 /// does not: nobody guesses 256 bits, and an app's server sends the tokens
-/// of all its users from one address (auth.md "Limits").
+/// of all its users from one address (auth.md "Limits"). One of another
+/// server has fewer: these have a number of their own ([`theirs`]).
 pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let started = Instant::now();
     match token_inner(&state, &ctx, &body).await {
@@ -599,6 +630,7 @@ async fn issue(
                 scope: &granted.scope,
                 env: &granted.env,
                 confidential,
+                step: Some(&granted.step),
             },
         )
         .await?;
@@ -612,6 +644,22 @@ async fn issue(
     Ok(mint(&keys, ctx, granted, redeemed.nonce.as_deref(), refresh.as_deref())?)
 }
 
+/// A token that is not one of ours: the project's users brought it from
+/// the server where the app was before, to production.
+async fn theirs(state: &AppState, ctx: &Ctx, caller: &Caller, token: &str) -> Result<Theirs, OAuthError> {
+    if ctx.api_env() != Some(EnvironmentKind::Production) {
+        return Err(OAuthError::invalid_grant());
+    }
+    let (workspace, project) = (ctx.tenant.workspace_id, caller.client.row.project_id);
+    let theirs = Theirs::read(state, workspace, project, token).await?.ok_or_else(OAuthError::invalid_grant)?;
+    if theirs.may_be_guessed() && ctx.server_key.is_none() && state.enduser.limits.moved_blocked(ctx.ip) {
+        limit_tripped(state, workspace, "moved_tokens");
+        // No `429`: at that one supabase-js forgets the session.
+        return Err(OAuthError::unavailable());
+    }
+    Ok(theirs)
+}
+
 /// The refresh grant: the new tokens, and what they were made from. Two
 /// round trips and one commit (auth.md "Cost per operation"): the token is
 /// locked and read, then the rotation is written.
@@ -621,13 +669,18 @@ pub(crate) async fn refresh(
     caller: &Caller,
     token: &str,
 ) -> Result<(Value, Granted), OAuthError> {
-    if !is_token(token) {
-        return Err(OAuthError::invalid_grant());
-    }
+    let theirs = if is_token(token) { None } else { Some(theirs(state, ctx, caller, token).await?) };
     let keys = ctx.keys(state).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(presented) = store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env()).await? else {
+    let presented = match &theirs {
+        None => store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env()).await?,
+        Some(theirs) => theirs.lock(state, &mut conn).await?,
+    };
+    let Some(presented) = presented else {
         conn.rollback().await?;
+        if theirs.is_some_and(|theirs| theirs.may_be_guessed()) && ctx.server_key.is_none() {
+            state.enduser.limits.moved_failed(ctx.ip);
+        }
         return Err(OAuthError::invalid_grant());
     };
     let g = &presented.granted;
@@ -666,6 +719,7 @@ pub(crate) async fn refresh(
                 scope: &g.scope,
                 env: &g.env,
                 confidential: presented.confidential,
+                step: Some(&g.step),
             };
             // A refreshed ID token has no nonce (auth.md "Tokens").
             let answer = mint(&keys, ctx, g, None, Some(&new_token))?;
@@ -744,6 +798,9 @@ pub struct AccessToken {
     /// The `env` claim; empty when it has none, which counts as no
     /// production.
     pub env: String,
+    /// The `aal` claim says `aal2`. It is as old as the token: whether the
+    /// step still counts, the database knows.
+    pub aal2: bool,
 }
 
 impl crate::repo::enduser::OfEnvironment for AccessToken {
@@ -776,7 +833,8 @@ pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessTo
     }
     let (Ok(user_id), Ok(session_id)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return Ok(None) };
     let env = text("env").unwrap_or_default().to_owned();
-    Ok(Some(AccessToken { user_id, session_id, client_id: client_id.to_owned(), scope: scope.to_owned(), env }))
+    let aal2 = text("aal") == Some(AAL2);
+    Ok(Some(AccessToken { user_id, session_id, client_id: client_id.to_owned(), scope: scope.to_owned(), env, aal2 }))
 }
 
 /// `GET|POST /userinfo` with `Authorization: Bearer <access token>`: the

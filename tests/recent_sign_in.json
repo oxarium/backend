@@ -39,11 +39,19 @@
   },
   {
    "method": "PATCH",
+   "path": "/v1/projects/{project_id}/auth"
+  },
+  {
+   "method": "PATCH",
    "path": "/v1/projects/{project_id}/data-api"
   },
   {
    "method": "DELETE",
    "path": "/v1/projects/{project_id}/users/{user_id}"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/projects/{project_id}/users/{user_id}/second-step/reset"
   },
   {
    "method": "POST",
@@ -72,6 +80,10 @@
   {
    "method": "DELETE",
    "path": "/v1/workspaces/{workspace_id}/users/{user_id}"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/workspaces/{workspace_id}/users/{user_id}/second-step/reset"
   }
  ]
 }

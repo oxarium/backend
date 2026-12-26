@@ -429,6 +429,29 @@ impl Stack {
             .unwrap()
     }
 
+    /// The project gets a web service `pages` in each of its environments, with `domains`: the kind of the environment,
+    /// the hostname, its status, and where one leads that only redirects.
+    pub async fn on_the_web(&self, project: Uuid, domains: &[(&str, &str, &str, Option<&str>)]) {
+        let (db, service) = (&self.app.owner_db, Uuid::now_v7());
+        let add = "INSERT INTO services (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, 'pages', 'web')";
+        let add = sqlx::query(add).bind(service).bind(project).bind(self.owner.workspace_id);
+        add.execute(db).await.unwrap();
+        let run = "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, \
+                                                 public) \
+                   SELECT gen_random_uuid(), $1, id, project_id, 250, 268435456, true FROM environments \
+                    WHERE project_id = $2";
+        sqlx::query(run).bind(service).bind(project).execute(db).await.unwrap();
+        for (kind, hostname, status, target) in domains {
+            let name = "INSERT INTO domains (id, workspace_id, project_id, environment_id, service_id, hostname, \
+                                             status, redirect_to, verification_token) \
+                        SELECT gen_random_uuid(), workspace_id, project_id, id, $1, $4, $5, $6, 'x' \
+                          FROM environments WHERE project_id = $2 AND kind = $3";
+            let name = sqlx::query(name).bind(service).bind(project).bind(kind).bind(hostname).bind(status);
+            assert_eq!(name.bind(target).execute(db).await.unwrap().rows_affected(), 1, "{hostname}");
+        }
+        self.app.state.enduser.forget_workspace(self.owner.workspace_id);
+    }
+
     /// One value from the Workspace DB, as superuser.
     pub async fn scalar(&self, sql: &str) -> i64 {
         let mut admin = self.admin().await;
@@ -444,6 +467,35 @@ impl Stack {
         let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(&mut admin).await.unwrap();
         admin.close().await.ok();
         value
+    }
+
+    /// The tables of the Workspace DB and of the control database whose rows hold one of `needles` as text.
+    pub async fn tables_holding(&self, needles: &[&str]) -> Vec<String> {
+        let needles: Vec<String> = needles.iter().map(|needle| format!("%{needle}%")).collect();
+        let mut found = Vec::new();
+        let mut admin = self.admin().await;
+        let mut owner = self.app.owner_db.acquire().await.unwrap();
+        for (db, conn) in [("workspace", &mut admin), ("control", &mut *owner)] {
+            let tables: Vec<(String, String)> = sqlx::query_as(
+                "SELECT table_schema, table_name FROM information_schema.tables \
+                  WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            for (schema, table) in tables {
+                let sql = format!("SELECT count(*) FROM \"{schema}\".\"{table}\" x WHERE x::text LIKE ANY ($1)");
+                let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .bind(&needles)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap_or_else(|e| panic!("{db} {schema}.{table}: {e}"));
+                if n > 0 {
+                    found.push(format!("{db} {schema}.{table}"));
+                }
+            }
+        }
+        found
     }
 
     /// Holds the rows of all users, as whoever signs in with a password or writes one does, until `call` waits for
@@ -468,8 +520,29 @@ impl Stack {
         answer
     }
 
-    /// Drops the Workspace DB and its roles in the shared test Postgres.
+    /// Drops the Workspace DB and its roles in the shared test Postgres. Before that, whatever the
+    /// test did: `consents.factors`, which the user object shows, says what the table says.
     pub async fn teardown(&self) {
+        if let Ok(mut admin) = PgConnection::connect(&self.router.pg.url_for(&pg_database(&self.db_ref))).await {
+            let apart: Vec<String> = sqlx::query_scalar(
+                "SELECT format('%s in %s: %s', c.user_id, c.project_id, c.factors) FROM auth.consents c \
+                  WHERE coalesce((SELECT jsonb_agg(jsonb_build_array(x.f ->> 'id', x.f ->> 'status', \
+                                                                     x.f ->> 'friendly_name') ORDER BY x.n) \
+                                    FROM jsonb_array_elements(c.factors) WITH ORDINALITY AS x (f, n)), '[]') \
+                        <> coalesce((SELECT jsonb_agg(jsonb_build_array(f.id, \
+                                                        CASE WHEN f.verified_at IS NULL THEN 'unverified' \
+                                                             ELSE 'verified' END, nullif(f.name, '')) \
+                                                      ORDER BY f.created_at, f.id) \
+                                       FROM auth_private.factors f \
+                                      WHERE f.user_id = c.user_id AND f.project_id = c.project_id \
+                                        AND f.kind <> 'passkey'), '[]')",
+            )
+            .fetch_all(&mut admin)
+            .await
+            .unwrap();
+            assert!(apart.is_empty(), "accounts that show other factors than they have: {apart:?}");
+            admin.close().await.ok();
+        }
         let mut conn = PgConnection::connect(&self.router.pg.admin_url).await.unwrap();
         let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pg_database(&self.db_ref));
         sqlx::raw_sql(sqlx::AssertSqlSafe(drop)).execute(&mut conn).await.ok();

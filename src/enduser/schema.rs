@@ -368,8 +368,11 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// both are in the same batch, recorded together. Since a preview's own
 /// metadata every account read asks `auth_0008`'s column; since the admin
 /// calls every way in asks `auth_0009`'s `deleted_at`; since rule 8 is
-/// enforced, a write waits for `auth_0010`'s writers.
-pub const LATEST: &str = WRITERS;
+/// enforced, a write waits for `auth_0010`'s writers; joining and leaving
+/// move the factors of `auth_0011`; a refresh token of another server is
+/// looked for in `auth_0012`'s columns; the pages read `auth_0013`'s
+/// passkeys.
+pub const LATEST: &str = PASSKEYS;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -765,6 +768,232 @@ RESET ROLE;
 
 /// Name of [`WRITERS_SQL`].
 pub const WRITERS: &str = "auth_0010_writers";
+
+/// The second step (auth.md "Phase B", docs/auth-parity.md rule 9), only
+/// additions:
+/// - `auth_private.factors`: an account's (`project_id`) or the person's
+///   own (null), with the TOTP secret sealed for this row; and
+///   `auth_private.recovery_codes`, hashes only, with their factor.
+/// - Which step was passed, on chains of refresh tokens, on codes that
+///   become one, and on sessions of the pages. No foreign key: whether the
+///   factor is still there and still theirs is asked when it counts, so one
+///   that was removed lowers the level by itself.
+/// - `auth.consents.factors`: what the user object shows, so that
+///   `getUser` reads one row (passkeys are listed by calls of their own). A
+///   trigger keeps it; every decision reads the table. It locks the
+///   account's row and reads the factors in a statement after that, so of
+///   two changes at once the second sees the first. A row that goes with its
+///   user (a cascade) shows nothing any more: a second update of the account
+///   then would look for the user in vain.
+pub const FACTORS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+CREATE TABLE IF NOT EXISTS auth_private.factors (
+    id                 uuid PRIMARY KEY,
+    user_id            uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    -- The project it was set through; null: the person's, set on /account.
+    project_id         uuid,
+    kind               text NOT NULL CHECK (kind IN ('totp', 'recovery_code', 'passkey', 'phone')),
+    name               text NOT NULL DEFAULT '' CHECK (char_length(name) <= 120),
+    set_by             text NOT NULL DEFAULT 'user' CHECK (set_by IN ('user', 'import')),
+    -- It stayed as an account joined that nobody had vouched for, and
+    -- nobody has passed it since.
+    before_proof       boolean NOT NULL DEFAULT false,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    updated_at         timestamptz NOT NULL DEFAULT now(),
+    -- Null: enrolled and not proven; it guards nothing.
+    verified_at        timestamptz,
+    last_challenged_at timestamptz,
+    last_used_at       timestamptz,
+    -- TOTP: the secret, sealed with the workspace's key, and the last time
+    -- step a code was taken for.
+    key_id             text,
+    sealed             bytea,
+    last_step          bigint NOT NULL DEFAULT 0,
+    CHECK (kind <> 'totp' OR (key_id IS NOT NULL AND sealed IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS factors_user_idx ON auth_private.factors (user_id, project_id);
+CREATE INDEX IF NOT EXISTS factors_unverified_idx ON auth_private.factors (created_at) WHERE verified_at IS NULL;
+-- Per owner: an account, or the person (whose own id stands for no project).
+CREATE UNIQUE INDEX IF NOT EXISTS factors_name_key
+    ON auth_private.factors (user_id, coalesce(project_id, user_id), name) WHERE name <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS factors_recovery_key
+    ON auth_private.factors (user_id, coalesce(project_id, user_id)) WHERE kind = 'recovery_code';
+
+CREATE TABLE IF NOT EXISTS auth_private.recovery_codes (
+    factor_id uuid NOT NULL REFERENCES auth_private.factors (id) ON DELETE CASCADE,
+    -- SHA-256 over the factor's id and the code; of an import its Argon2id string.
+    hash      text NOT NULL CHECK (char_length(hash) <= 300),
+    used_at   timestamptz,
+    PRIMARY KEY (factor_id, hash)
+);
+
+ALTER TABLE auth_private.refresh_tokens
+    ADD COLUMN IF NOT EXISTS step_factor uuid,
+    ADD COLUMN IF NOT EXISTS step_method text,
+    ADD COLUMN IF NOT EXISTS step_at     timestamptz;
+ALTER TABLE auth_private.grants
+    ADD COLUMN IF NOT EXISTS step_factor uuid,
+    ADD COLUMN IF NOT EXISTS step_method text,
+    ADD COLUMN IF NOT EXISTS step_at     timestamptz;
+ALTER TABLE auth_private.sessions
+    ADD COLUMN IF NOT EXISTS step_factor uuid,
+    ADD COLUMN IF NOT EXISTS step_method text,
+    ADD COLUMN IF NOT EXISTS step_at     timestamptz;
+
+-- `factor`: a challenge of the project's API. `second_step`: the pages
+-- wait for the code of somebody who has passed the first step.
+ALTER TABLE auth_private.challenges DROP CONSTRAINT IF EXISTS challenges_kind_check;
+ALTER TABLE auth_private.challenges ADD CONSTRAINT challenges_kind_check
+    CHECK (kind IN ('signup', 'signin', 'recovery', 'invite', 'email_change_current', 'email_change_new',
+                    'reauthentication', 'phone', 'webauthn', 'oauth_state', 'pkce', 'factor', 'second_step'));
+
+ALTER TABLE auth.consents ADD COLUMN IF NOT EXISTS factors jsonb;
+
+CREATE OR REPLACE FUNCTION auth_private.show_factors() RETURNS trigger
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog SET timezone = 'UTC' AS $$
+DECLARE
+    users    uuid[] := '{}';
+    projects uuid[] := '{}';
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        users := users || OLD.user_id;
+        projects := projects || OLD.project_id;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        users := users || NEW.user_id;
+        projects := projects || NEW.project_id;
+    END IF;
+    FOR i IN 1 .. cardinality(users) LOOP
+        CONTINUE WHEN projects[i] IS NULL OR (i = 2 AND users[1] = users[2] AND projects[1] = projects[2]);
+        PERFORM 1 FROM auth.consents c
+          WHERE c.user_id = users[i] AND c.project_id = projects[i]
+            AND EXISTS (SELECT 1 FROM auth.users u WHERE u.id = c.user_id)
+            FOR NO KEY UPDATE;
+        CONTINUE WHEN NOT FOUND;
+        UPDATE auth.consents c
+           SET factors = (SELECT jsonb_agg(jsonb_build_object(
+                                     'id', f.id, 'factor_type', f.kind,
+                                     'status', CASE WHEN f.verified_at IS NULL THEN 'unverified' ELSE 'verified' END,
+                                     'created_at', f.created_at, 'updated_at', f.updated_at,
+                                     'last_challenged_at', f.last_challenged_at, 'phone', '')
+                                   || CASE WHEN f.name = '' THEN '{}'::jsonb
+                                           ELSE jsonb_build_object('friendly_name', f.name) END
+                                   ORDER BY f.created_at, f.id)
+                            FROM auth_private.factors f
+                           WHERE f.user_id = users[i] AND f.project_id = projects[i] AND f.kind <> 'passkey')
+         WHERE c.user_id = users[i] AND c.project_id = projects[i];
+    END LOOP;
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION auth_private.show_factors() FROM PUBLIC;
+DROP TRIGGER IF EXISTS factors_shown ON auth_private.factors;
+CREATE TRIGGER factors_shown AFTER INSERT OR DELETE ON auth_private.factors
+    FOR EACH ROW EXECUTE FUNCTION auth_private.show_factors();
+DROP TRIGGER IF EXISTS factors_shown_again ON auth_private.factors;
+CREATE TRIGGER factors_shown_again AFTER UPDATE ON auth_private.factors
+    FOR EACH ROW WHEN (
+        (OLD.user_id, OLD.project_id, OLD.name, OLD.updated_at, OLD.verified_at, OLD.last_challenged_at)
+        IS DISTINCT FROM
+        (NEW.user_id, NEW.project_id, NEW.name, NEW.updated_at, NEW.verified_at, NEW.last_challenged_at)
+    ) EXECUTE FUNCTION auth_private.show_factors();
+
+REVOKE ALL ON auth_private.factors, auth_private.recovery_codes FROM PUBLIC;
+ALTER TABLE auth_private.factors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE auth_private.recovery_codes ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.factors;
+CREATE POLICY oxarium_system_all ON auth_private.factors TO oxarium_system USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.recovery_codes;
+CREATE POLICY oxarium_system_all ON auth_private.recovery_codes TO oxarium_system USING (true) WITH CHECK (true);
+
+RESET ROLE;
+"#;
+
+/// Name of [`FACTORS_SQL`].
+pub const FACTORS: &str = "auth_0011_factors";
+
+/// Sessions that came along from another server ([`super::moved`]), only
+/// additions. Such a session's first refresh token is that server's:
+/// `token_hash` is the MAC that finds it, `parent_hash` that of the one
+/// before it, and `moved` (null: a token of ours) keeps what else tells
+/// whether it is right, and which import brought it.
+///
+/// `moved_accounts` has how many sessions an import brought for an account:
+/// a cutover that runs again brings what the source has then. Where one is
+/// missing somebody was signed out here, and no session of the source is
+/// opened for them any more.
+pub const MOVED_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth_private.refresh_tokens
+    ADD COLUMN IF NOT EXISTS parent_hash bytea,
+    ADD COLUMN IF NOT EXISTS moved       jsonb;
+CREATE INDEX IF NOT EXISTS refresh_tokens_parent_idx
+    ON auth_private.refresh_tokens (parent_hash) WHERE parent_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS refresh_tokens_moved_idx
+    ON auth_private.refresh_tokens (project_id, user_id) WHERE moved IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS auth_private.moved_accounts (
+    user_id    uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    project_id uuid NOT NULL,
+    sessions   bigint NOT NULL,
+    moved_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, project_id)
+);
+REVOKE ALL ON auth_private.moved_accounts FROM PUBLIC;
+ALTER TABLE auth_private.moved_accounts ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.moved_accounts;
+CREATE POLICY oxarium_system_all ON auth_private.moved_accounts TO oxarium_system USING (true) WITH CHECK (true);
+
+RESET ROLE;
+"#;
+
+/// Name of [`MOVED_SQL`].
+pub const MOVED: &str = "auth_0012_moved_sessions";
+
+/// Passkeys (auth.md "Phase B: passkeys"), only additions: what a factor of
+/// that kind is made of, null for every other. A passkey is there once in a
+/// project, and once on the pages of the workspace. It is called after the
+/// app or device that keeps it, so two may have the same name.
+///
+/// `rp_id` is the name of the site that it was added under (null for one that
+/// came with an import, until its device has said it), and `holder_checked`
+/// says that the device had checked who holds it by then: only so is its
+/// check at a sign-in the second step.
+pub const PASSKEYS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth_private.factors
+    ADD COLUMN IF NOT EXISTS credential_id   bytea,
+    ADD COLUMN IF NOT EXISTS public_key      bytea,
+    ADD COLUMN IF NOT EXISTS rp_id           text,
+    ADD COLUMN IF NOT EXISTS sign_count      bigint,
+    ADD COLUMN IF NOT EXISTS transports      jsonb,
+    ADD COLUMN IF NOT EXISTS aaguid          uuid,
+    ADD COLUMN IF NOT EXISTS backup_eligible boolean,
+    ADD COLUMN IF NOT EXISTS backed_up       boolean,
+    ADD COLUMN IF NOT EXISTS holder_checked  boolean;
+ALTER TABLE auth_private.factors DROP CONSTRAINT IF EXISTS factors_passkey_check;
+ALTER TABLE auth_private.factors ADD CONSTRAINT factors_passkey_check CHECK (
+    kind <> 'passkey'
+    OR (num_nulls(credential_id, public_key, sign_count, transports, backup_eligible, backed_up, holder_checked,
+                  verified_at) = 0
+        AND octet_length(credential_id) BETWEEN 1 AND 1023
+        AND coalesce(char_length(rp_id) <= 253, set_by = 'import')
+        AND jsonb_typeof(transports) = 'array'));
+CREATE UNIQUE INDEX IF NOT EXISTS factors_credential_key
+    ON auth_private.factors (credential_id, coalesce(project_id, '00000000-0000-0000-0000-000000000000'))
+    WHERE kind = 'passkey';
+DROP INDEX IF EXISTS auth_private.factors_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS factors_name_key
+    ON auth_private.factors (user_id, coalesce(project_id, user_id), name) WHERE name <> '' AND kind <> 'passkey';
+
+RESET ROLE;
+"#;
+
+/// Name of [`PASSKEYS_SQL`].
+pub const PASSKEYS: &str = "auth_0013_passkeys";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).

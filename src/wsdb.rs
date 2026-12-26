@@ -21,13 +21,18 @@
 //!   after [`IDLE_FOR`] by [`WsDb::prune`] or to make room for another
 //!   workspace.
 //!
+//! A request waits for an answer until its deadline, background work for a
+//! limited time ([`answered_within`]).
+//!
 //! A DB router that was replaced ends its sessions after seconds, in the
 //! middle of whatever they do. [`WsDb::follow_routers`] hears of it before,
 //! and its connections serve no new request.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -41,12 +46,40 @@ use uuid::Uuid;
 
 use crate::db::control;
 use crate::db::pgwire::{PgConn, PgError, ServerError, Statement, StatementResult, TakeRow, TxStatus};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
+use crate::reach::{self, Noted, Reason};
 use crate::state::AppState;
 
 tokio::task_local! {
     /// Set for the requests of a preview environment's secret key.
     static PREVIEW_ACCOUNTS: ();
+    /// Set for background work ([`answered_within`]).
+    static PATIENCE: Patience;
+}
+
+/// How long background work waits for one answer. A database that works has given up on a statement
+/// long before (the role's `statement_timeout`).
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+struct Patience {
+    within: Duration,
+    /// An answer did not come in time.
+    over: Cell<bool>,
+}
+
+/// `work`, as long as every answer it waits for comes `within` that time. When one does not, its
+/// connection is closed and the work ends there, whatever it would do next: `None`.
+pub async fn answered_within<F: std::future::Future>(within: Duration, work: F) -> Option<F::Output> {
+    let answered = async {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| match work.as_mut().poll(cx) {
+            Poll::Ready(done) => Poll::Ready(Some(done)),
+            Poll::Pending if PATIENCE.with(|patience| patience.over.get()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await
+    };
+    PATIENCE.scope(Patience { within, over: Cell::new(false) }, answered).await
 }
 
 /// The setting [`crate::enduser::users::IN_VIEW`] reads.
@@ -137,6 +170,13 @@ impl From<DbError> for AppError {
             DbError::Server(e) if matches!(e.code.as_str(), "55P03" | "57014" | "53300" | "57P03") => {
                 tracing::warn!(sqlstate = %e.code, error = %e.message, "workspace database busy");
                 AppError::database_unavailable()
+            }
+            // Its disk is full (the agent makes it read-only a little before that): its state, and no fault of the
+            // statement. It takes changes again when there is room.
+            DbError::Server(e) if matches!(e.code.as_str(), "25006" | "53100") => {
+                tracing::warn!(sqlstate = %e.code, error = %e.message, "workspace database takes no changes");
+                AppError::database_unavailable()
+                    .with_detail("The workspace database is read-only because its disk is full.")
             }
             other => AppError::internal(other),
         }
@@ -229,6 +269,8 @@ struct Pool {
     idle: Mutex<Vec<Idle>>,
     permits: Arc<Semaphore>,
     counts: Arc<Counts>,
+    /// Whether it answers, as this replica wrote it down.
+    noted: Arc<Noted>,
 }
 
 impl Pool {
@@ -299,6 +341,7 @@ impl WsDb {
             idle: Mutex::new(Vec::new()),
             permits: Arc::new(Semaphore::new(self.per_workspace)),
             counts: self.counts.clone(),
+            noted: Arc::default(),
         });
         pools.insert(db_ref.to_owned(), pool.clone());
         pool
@@ -408,7 +451,8 @@ impl WsDb {
             .map_err(|_| DbError::Unavailable("pool closed".into()))?;
         if let Some(idle) = pool.reuse() {
             let Idle { wire, via, slot, .. } = idle;
-            return Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) });
+            reach::answers(state, db_ref, &pool.noted, false);
+            return Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit), settles: true });
         }
         let slot = match self.total.clone().try_acquire_owned() {
             Ok(slot) => slot,
@@ -421,23 +465,47 @@ impl WsDb {
                     .map_err(|_| DbError::Unavailable("pool closed".into()))?
             }
         };
-        let (wire, via) = tokio::time::timeout(ACQUIRE_TIMEOUT, self.open(state, db_ref))
-            .await
-            .map_err(|_| waited("answer from the database router"))??;
-        Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) })
+        match self.open(state, db_ref).await {
+            Ok((wire, via)) => {
+                reach::answers(state, db_ref, &pool.noted, false);
+                Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit), settles: true })
+            }
+            Err((err, reason)) => {
+                if let Some(reason) = reason {
+                    reach::silent(state, db_ref, &pool.noted, reason);
+                }
+                Err(err)
+            }
+        }
     }
 
-    async fn open(&self, state: &AppState, db_ref: &str) -> DbResult<(Wire, Arc<Via>)> {
+    /// A new connection, or why the Workspace DB is out of reach. No reason: the error is not
+    /// about it (the platform's own database did not say where the routers are).
+    async fn open(&self, state: &AppState, db_ref: &str) -> Result<(Wire, Arc<Via>), (DbError, Option<Reason>)> {
+        let until = tokio::time::Instant::now() + ACQUIRE_TIMEOUT;
+        let late = |reason| {
+            (
+                DbError::Unavailable(format!("no answer from the database router within {ACQUIRE_TIMEOUT:?}")),
+                Some(reason),
+            )
+        };
         let role = crate::db::spec::PLATFORM_ROLE;
-        let routed = control::connect_any(state, &control::trusted_preamble(db_ref, role))
+        let preamble = control::trusted_preamble(db_ref, role);
+        let routed = tokio::time::timeout_at(until, control::connect_any(state, &preamble))
             .await
-            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+            .map_err(|_| late(Reason::Router))?
+            .map_err(|e| {
+                let reason = (e.code() == ErrorCode::DatabaseNotReady).then_some(Reason::Router);
+                (DbError::Unavailable(e.to_string()), reason)
+            })?;
         let via = self.via(routed.router, routed.generation);
         let mut wire = PgConn::new(routed.stream);
         let user = format!("{role}.{db_ref}");
-        wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
+        let params = [("user", user.as_str()), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")];
+        tokio::time::timeout_at(until, wire.startup(&params, None))
             .await
-            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+            .map_err(|_| late(Reason::Database))?
+            .map_err(|e| (DbError::Unavailable(e.to_string()), Some(Reason::of(&e))))?;
         // The DB router gives a platform session a server connection of its own for as long as it lives, so a
         // statement named on it stays there: each is parsed and planned once, not at every call.
         wire.name_statements();
@@ -453,14 +521,17 @@ impl WsDb {
 /// and what that query answers must not reach the next request
 /// ([`TxStatus::Owed`]). When the request went out whole, a task reads the
 /// rest of the answer away ([`SETTLE_FOR`] at most) and then gives the
-/// connection back; otherwise it is closed. Until then the connection keeps
-/// its slot and its workspace's permit, so the bounds hold.
+/// connection back; otherwise it is closed, and so is every one after
+/// [`Conn::close_when_cut`]. Until then the connection keeps its slot and its
+/// workspace's permit, so the bounds hold.
 pub struct Conn {
     wire: Option<Wire>,
     via: Arc<Via>,
     slot: Option<OwnedSemaphorePermit>,
     pool: Arc<Pool>,
     permit: Option<OwnedSemaphorePermit>,
+    /// The rest of a cut request's answer is read away.
+    settles: bool,
 }
 
 /// How long the rest of a cut request's answer may take to read away.
@@ -477,7 +548,7 @@ impl Drop for Conn {
             lock(&self.pool.idle).push(Idle { wire, via, since: Instant::now(), slot });
             return;
         }
-        if !wire.settles() {
+        if !self.settles || !wire.settles() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
@@ -605,6 +676,12 @@ impl FromColumn for u64 {
     }
 }
 
+impl FromColumn for i64 {
+    fn from_column(text: Option<String>) -> Option<Self> {
+        text?.parse().ok()
+    }
+}
+
 impl FromColumn for Box<RawValue> {
     fn from_column(text: Option<String>) -> Option<Self> {
         RawValue::from_string(text?).ok()
@@ -687,6 +764,26 @@ impl Conn {
         &self.pool.db_ref
     }
 
+    /// Gives the connection back, as its drop does, while something else takes its time. Whoever goes on afterwards
+    /// puts another one in its place.
+    pub fn give_back(&mut self) {
+        let (via, pool) = (self.via.clone(), self.pool.clone());
+        let gone = Self { wire: None, via, slot: None, pool, permit: None, settles: true };
+        drop(std::mem::replace(self, gone));
+    }
+
+    /// Notes once that this database answers ([`crate::reach`]). A background pass does, so that a
+    /// request pays nothing for it.
+    pub fn answers(&self, state: &AppState) {
+        reach::answers(state, &self.pool.db_ref, &self.pool.noted, true);
+    }
+
+    /// From now on, dropped in the middle of a statement, this connection is closed at once: for a
+    /// caller who goes because the answer takes too long. Nobody waits for it any more.
+    pub fn close_when_cut(&mut self) {
+        self.settles = false;
+    }
+
     /// Runs the statements in one round trip (see the module text).
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> DbResult<Vec<StatementResult>> {
         self.run_into(statements, None).await
@@ -730,7 +827,22 @@ impl Conn {
         } else {
             (statements, 0)
         };
-        match wire.pipeline_into(statements, MAX_ROWS, last).await {
+        let within = PATIENCE.try_with(|patience| patience.within).ok();
+        let answer = {
+            let answer = std::pin::pin!(wire.pipeline_into(statements, MAX_ROWS, last));
+            match within {
+                None => Some(answer.await),
+                Some(within) => tokio::time::timeout(within, answer).await.ok(),
+            }
+        };
+        let Some(answer) = answer else {
+            self.wire = None;
+            self.slot = None;
+            PATIENCE.with(|patience| patience.over.set(true));
+            // The work ends here: [`answered_within`] drops it.
+            return std::future::pending().await;
+        };
+        match answer {
             Ok(mut results) => {
                 results.drain(..skip.min(results.len()));
                 if wire.tx_status == TxStatus::Idle && results.iter().any(|r| writes(&r.command_tag)) {
@@ -822,6 +934,21 @@ mod tests {
         );
         let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).ok();
         assert_eq!(params![at], vec![Some("2027-01-15T08:00:00Z".to_owned())]);
+    }
+
+    /// What the database's state causes is worth another try; anything else is a fault of ours.
+    #[test]
+    fn the_databases_state_is_no_fault_of_ours() {
+        let answer = |code: &str| {
+            let error = ServerError { code: code.to_owned(), ..ServerError::default() };
+            AppError::from(DbError::Server(Box::new(error))).code()
+        };
+        for code in ["55P03", "57014", "53300", "57P03", "25006", "53100"] {
+            assert_eq!(answer(code), ErrorCode::DatabaseUnavailable, "{code}");
+        }
+        for code in ["42601", "23505", "25P02"] {
+            assert_eq!(answer(code), ErrorCode::Internal, "{code}");
+        }
     }
 
     /// Until a replaced router has stopped to listen, nobody knows which one took a connection.

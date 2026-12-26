@@ -6,7 +6,11 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::alerts::{self, Delivery, RULES, Setting, Target, links};
+use crate::alerts::address::{self, Address};
+use crate::alerts::message::{Fact, Kind, Message, Workspace};
+use crate::alerts::send::{WAY, Way};
+use crate::alerts::{self, RULES, Setting, links, queue, send};
+use crate::crypto::{Aad, Sealed};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::policy::{Action, workspace_access};
 use crate::principal::{Caller, Principal};
@@ -149,8 +153,10 @@ pub async fn acknowledge(state: &AppState, caller: &Caller, workspace_id: Uuid, 
             .meta(json!({ "rule": row.rule, "project_id": row.project_id })),
     )
     .await?;
+    let closed = alerts::Change { alert_id, fired: false, to: alerts::Audience::Everyone };
+    alerts::tell(&mut tx, &state.config, &[closed], Vec::new()).await?;
     tx.commit().await?;
-    alerts::notify(state, &[alerts::Change { alert_id, fired: false }]).await;
+    state.alerts.kick();
     Ok(alert_view(row))
 }
 
@@ -163,24 +169,32 @@ async fn stored_settings(state: &AppState, workspace_id: Uuid) -> AppResult<Vec<
         .await?)
 }
 
-/// The rules a workspace sees: `credit_low` only with platform billing on (cloud mode).
-fn rules_view(state: &AppState, stored: &[(String, bool, Value)]) -> Vec<Value> {
-    RULES
-        .iter()
-        .filter(|rule| state.config.platform.enabled || rule.name != "credit_low")
+/// The rules a workspace sees: those that apply here, and `server_disk_low` only where somebody who
+/// runs the installation is an owner.
+async fn rules_view(state: &AppState, workspace_id: Uuid) -> AppResult<Vec<Value>> {
+    let stored = stored_settings(state, workspace_id).await?;
+    let runs_it: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM memberships m JOIN operators o ON o.account_id = m.account_id \
+                         WHERE m.workspace_id = $1 AND m.role::text = 'owner')",
+    )
+    .bind(workspace_id)
+    .fetch_one(&state.db)
+    .await?;
+    let shown = RULES.iter().filter(|r| r.applies(&state.config) && (runs_it || r.name != "server_disk_low"));
+    Ok(shown
         .map(|rule| {
             let s = stored.iter().find(|(name, _, _)| name == rule.name).map(|(_, e, t)| (*e, t.clone()));
             let setting = Setting::of(rule, s);
             json!({ "rule": rule.name, "enabled": setting.enabled, "locked": rule.locked,
                     "thresholds": setting.thresholds })
         })
-        .collect()
+        .collect())
 }
 
 pub async fn rules(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Vec<Value>> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::AlertRead)?;
-    Ok(rules_view(state, &stored_settings(state, workspace_id).await?))
+    rules_view(state, workspace_id).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,7 +283,7 @@ pub async fn put_rules(
     .await?;
     tx.commit().await?;
     alerts::poke();
-    Ok(rules_view(state, &stored_settings(state, workspace_id).await?))
+    rules_view(state, workspace_id).await
 }
 
 // ------------------------------------------------------------------ channels
@@ -287,14 +301,18 @@ struct ChannelRow {
     chat_title: Option<String>,
     link_code: Option<String>,
     link_expires_at: Option<OffsetDateTime>,
+    url_hint: Option<String>,
+    deployments: bool,
+    approvals: bool,
+    last_error: Option<Value>,
     rules: Option<Vec<String>>,
     project_ids: Option<Vec<Uuid>>,
-    telegram_chat_id: Option<i64>,
     created_at: OffsetDateTime,
 }
 
 const CHANNEL_COLUMNS: &str = "id, workspace_id, type, name, status, enabled, addresses, chat_title, link_code, \
-                               link_expires_at, rules, project_ids, telegram_chat_id, created_at";
+                               link_expires_at, url_hint, deployments, approvals, last_error, rules, project_ids, \
+                               created_at";
 
 fn channel_view(state: &AppState, c: &ChannelRow) -> Value {
     let pending_link = c.link_expires_at.filter(|at| *at > OffsetDateTime::now_utc()).and(c.link_code.as_deref());
@@ -313,6 +331,10 @@ fn channel_view(state: &AppState, c: &ChannelRow) -> Value {
         "chat_title": c.chat_title,
         "link_url": link_url,
         "link_expires_at": link_url.as_ref().and(c.link_expires_at).map(rfc3339),
+        "url_hint": c.url_hint,
+        "deployments": c.deployments,
+        "approvals": c.approvals,
+        "last_error": c.last_error,
         "rules": c.rules,
         "project_ids": c.project_ids,
         "created_at": rfc3339(c.created_at),
@@ -399,6 +421,47 @@ fn channel_name(v: &mut Validator, raw: Option<&Value>, default: &str) -> String
     }
 }
 
+/// What a channel is called when nobody names it.
+fn default_name(kind: &str) -> &'static str {
+    match kind {
+        "telegram" => "Telegram",
+        "discord" => "Discord",
+        "slack" => "Slack",
+        "webhook" => "Webhook",
+        _ => "Email",
+    }
+}
+
+/// `deployments` and `approvals` of a request; `None`: not said.
+fn flag(v: &mut Validator, field: &str, raw: Option<&Value>) -> Option<bool> {
+    match raw {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(on)) => Some(*on),
+        Some(_) => {
+            v.error(field, "invalid_format");
+            None
+        }
+    }
+}
+
+/// The address a request gives to a `kind` of channel.
+async fn channel_address(state: &AppState, v: &mut Validator, kind: &str, raw: Option<&Value>) -> Option<Address> {
+    let has_one = address::TYPES.contains(&kind);
+    let checked = match raw {
+        None | Some(Value::Null) if has_one => Err("required"),
+        None | Some(Value::Null) => return None,
+        Some(Value::String(url)) if has_one => address::check(state, kind, url).await,
+        Some(_) if has_one => Err("invalid_format"),
+        Some(_) => Err("not_allowed"),
+    };
+    checked.map_err(|code| v.error("url", code)).ok()
+}
+
+/// What nobody reads again but the sender.
+fn seal(state: &AppState, channel_id: Uuid, name: &str, plain: &str) -> AppResult<Sealed> {
+    state.keyring.seal(plain.as_bytes(), Aad::AlertChannel { channel_id, name })
+}
+
 pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uuid, req: Value) -> AppResult<Value> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::AlertAdmin)?;
@@ -409,9 +472,10 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
         "telegram" if state.config.telegram.is_some() => {}
         "telegram" => v.error("type", "unavailable"),
         "" => v.error("type", "required"),
+        other if address::TYPES.contains(&other) => {}
         _ => v.error("type", "invalid_format"),
     }
-    let name = channel_name(&mut v, req.get("name"), if kind == "telegram" { "Telegram" } else { "Email" });
+    let name = channel_name(&mut v, req.get("name"), default_name(&kind));
     let mut addresses: Option<Vec<String>> = None;
     match req.get("addresses") {
         None | Some(Value::Null) => {}
@@ -431,10 +495,13 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
             }
             addresses = Some(list);
         }
-        Some(_) if kind == "telegram" => v.error("addresses", "not_allowed"),
+        Some(_) if kind != "email" => v.error("addresses", "not_allowed"),
         Some(_) => v.error("addresses", "invalid_format"),
     }
     let (rules, projects) = filters(&mut v, req.get("rules"), req.get("project_ids"));
+    let deployments = flag(&mut v, "deployments", req.get("deployments")).unwrap_or_default();
+    let approvals = flag(&mut v, "approvals", req.get("approvals")).unwrap_or_default();
+    let address = channel_address(state, &mut v, &kind, req.get("url")).await;
     v.finish()?;
     let (rules, projects) = (rules.flatten(), projects.flatten());
     check_projects(state, workspace_id, projects.as_ref()).await?;
@@ -443,6 +510,9 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
     }
 
     let id = Uuid::now_v7();
+    let url = address.as_ref().map(|a| seal(state, id, "url", &a.url)).transpose()?;
+    let secret = if kind == "webhook" { Some(send::new_key()?) } else { None };
+    let key = secret.as_ref().map(|s| seal(state, id, "secret", s)).transpose()?;
     let mut tx = state.db.begin().await?;
     // Serializes creations in a workspace: the limit holds.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
@@ -467,8 +537,10 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
     };
     let row: ChannelRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO alert_channels (id, workspace_id, type, name, status, addresses, link_code, link_expires_at, \
-                                     rules, project_ids) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING {CHANNEL_COLUMNS}"
+                                     rules, project_ids, url_hint, url_key_id, url_sealed, secret_key_id, \
+                                     secret_sealed, deployments, approvals) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
+         RETURNING {CHANNEL_COLUMNS}"
     )))
     .bind(id)
     .bind(workspace_id)
@@ -480,6 +552,13 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
     .bind(link_expires_at)
     .bind(&rules)
     .bind(&projects)
+    .bind(address.as_ref().map(|a| &a.hint))
+    .bind(url.as_ref().map(|s| &s.key_id))
+    .bind(url.as_ref().map(|s| &s.blob))
+    .bind(key.as_ref().map(|s| &s.key_id))
+    .bind(key.as_ref().map(|s| &s.blob))
+    .bind(deployments)
+    .bind(approvals)
     .fetch_one(&mut *tx)
     .await?;
     let mut confirmations = Vec::new();
@@ -499,8 +578,9 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
         &audit
             .event(Some(workspace_id), "alert_channel.created")
             .resource(Resource::new("alert_channel", id, &name))
-            .meta(json!({ "type": kind, "addresses": addresses.as_ref().map(Vec::len), "rules": rules,
-                          "project_ids": projects })),
+            .meta(json!({ "type": kind, "host": address.as_ref().map(|a| &a.host),
+                          "addresses": addresses.as_ref().map(Vec::len), "rules": rules, "project_ids": projects,
+                          "deployments": deployments, "approvals": approvals })),
     )
     .await?;
     tx.commit().await?;
@@ -508,7 +588,12 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
         links::linking();
     }
     send_confirmations(state, workspace_id, &confirmations).await;
-    Ok(channel_view(state, &row))
+    let mut view = channel_view(state, &row);
+    if let Some(secret) = secret {
+        // Shown this once.
+        view["secret"] = json!(secret);
+    }
+    Ok(view)
 }
 
 /// Messages a workspace makes the installation send on demand: its sender
@@ -584,14 +669,29 @@ pub async fn update_channel(state: &AppState, caller: &Caller, channel_id: Uuid,
         }
     };
     let (rules, projects) = filters(&mut v, req.get("rules"), req.get("project_ids"));
+    let deployments = flag(&mut v, "deployments", req.get("deployments"));
+    let approvals = flag(&mut v, "approvals", req.get("approvals"));
+    let address = match req.get("url") {
+        None => None,
+        url => channel_address(state, &mut v, &current.kind, url).await,
+    };
     v.finish()?;
     if let Some(Some(ids)) = &projects {
         check_projects(state, current.workspace_id, Some(ids)).await?;
     }
+    let url = address.as_ref().map(|a| seal(state, channel_id, "url", &a.url)).transpose()?;
     let mut tx = state.db.begin().await?;
+    // Another address begins anew, but for the messages that did not arrive at the old one.
     let row: ChannelRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE alert_channels SET name = coalesce($2, name), enabled = coalesce($3, enabled), \
-                rules = CASE WHEN $4 THEN $5 ELSE rules END, project_ids = CASE WHEN $6 THEN $7 ELSE project_ids END \
+                rules = CASE WHEN $4 THEN $5 ELSE rules END, project_ids = CASE WHEN $6 THEN $7 ELSE project_ids END, \
+                deployments = coalesce($8, deployments), approvals = coalesce($9, approvals), \
+                url_hint = coalesce($10, url_hint), url_key_id = coalesce($11, url_key_id), \
+                url_sealed = coalesce($12, url_sealed), \
+                failures = CASE WHEN $12 IS NULL THEN failures ELSE 0 END, \
+                status = CASE WHEN $12 IS NULL THEN status ELSE 'active' END, \
+                last_error = CASE WHEN $12 IS NULL THEN last_error END, \
+                missed = CASE WHEN $3 IS FALSE THEN 0 ELSE missed END \
           WHERE id = $1 RETURNING {CHANNEL_COLUMNS}"
     )))
     .bind(channel_id)
@@ -601,19 +701,58 @@ pub async fn update_channel(state: &AppState, caller: &Caller, channel_id: Uuid,
     .bind(rules.clone().flatten())
     .bind(projects.is_some())
     .bind(projects.clone().flatten())
+    .bind(deployments)
+    .bind(approvals)
+    .bind(address.as_ref().map(|a| &a.hint))
+    .bind(url.as_ref().map(|s| &s.key_id))
+    .bind(url.as_ref().map(|s| &s.blob))
     .fetch_one(&mut *tx)
     .await?;
+    if !row.enabled {
+        // What waits is not sent weeks later, when somebody turns it on again.
+        queue::forget(&mut *tx, channel_id).await?;
+    }
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,
         &audit
             .event(Some(row.workspace_id), "alert_channel.updated")
             .resource(Resource::new("alert_channel", channel_id, &row.name))
-            .meta(json!({ "enabled": row.enabled, "rules": row.rules, "project_ids": row.project_ids })),
+            .meta(json!({ "type": row.kind, "host": address.as_ref().map(|a| &a.host), "enabled": row.enabled,
+                          "rules": row.rules, "project_ids": row.project_ids, "deployments": row.deployments,
+                          "approvals": row.approvals })),
     )
     .await?;
     tx.commit().await?;
     Ok(channel_view(state, &row))
+}
+
+/// Another key for the signatures of a webhook channel; the old one ends at once.
+pub async fn new_secret(state: &AppState, caller: &Caller, channel_id: Uuid) -> AppResult<Value> {
+    let current = channel_for(state, caller, channel_id).await?;
+    if current.kind != "webhook" {
+        return Err(AppError::conflict(ErrorCode::Conflict, "Only a webhook channel signs its messages."));
+    }
+    let secret = send::new_key()?;
+    let key = seal(state, channel_id, "secret", &secret)?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE alert_channels SET secret_key_id = $2, secret_sealed = $3 WHERE id = $1")
+        .bind(channel_id)
+        .bind(&key.key_id)
+        .bind(&key.blob)
+        .execute(&mut *tx)
+        .await?;
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(current.workspace_id), "alert_channel.secret_rotated")
+            .resource(Resource::new("alert_channel", channel_id, &current.name))
+            .meta(json!({ "type": current.kind })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(json!({ "secret": secret }))
 }
 
 pub async fn delete_channel(state: &AppState, caller: &Caller, channel_id: Uuid) -> AppResult<()> {
@@ -636,27 +775,39 @@ pub async fn delete_channel(state: &AppState, caller: &Caller, channel_id: Uuid)
 /// Sends a test message now.
 pub async fn test_channel(state: &AppState, caller: &Caller, channel_id: Uuid) -> AppResult<Value> {
     let c = channel_for(state, caller, channel_id).await?;
-    if c.kind == "telegram" && c.telegram_chat_id.is_none() {
-        return Ok(json!({ "delivered": false, "error": "The channel is not linked to a chat yet." }));
+    if c.status == "pending" {
+        let telegram = c.kind == "telegram";
+        let why = if telegram { "The channel is not linked to a chat yet." } else { "No confirmed address yet." };
+        return Ok(json!({ "delivered": false, "error": why }));
     }
     spend_messages(state, caller, c.workspace_id, 1)?;
-    let workspace: String = sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1")
+    let (slug, name): (String, String) = sqlx::query_as("SELECT slug, name FROM workspaces WHERE id = $1")
         .bind(c.workspace_id)
         .fetch_one(&state.db)
         .await?;
-    let text = format!("Test message from Oxarium: alerts of the workspace “{workspace}” arrive here.");
-    let target = Target {
-        id: c.id,
-        workspace_id: c.workspace_id,
-        kind: c.kind.clone(),
-        rules: None,
-        project_ids: None,
-        telegram_chat_id: c.telegram_chat_id,
+    let way: Way = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {WAY} FROM alert_channels c WHERE c.id = $1")))
+        .bind(c.id)
+        .fetch_one(&state.db)
+        .await?;
+    let test = Message::one(Fact {
+        kind: Kind::Test,
+        created_at: OffsetDateTime::now_utc(),
+        text: format!("Test message from Oxarium: alerts of the workspace “{name}” arrive here."),
+        url: alerts::link(&state.config, &slug, "/alerts"),
+        workspace: Workspace { id: c.workspace_id, slug, name },
+        project: None,
+        environment: None,
+        alert: None,
+        deployment: None,
+        approval: None,
+    });
+    let result = send::send(state, &way, Uuid::now_v7(), &test, 0).await;
+    let noted = match &result {
+        Ok(()) => queue::arrived(&state.db, &way, None, 0).await,
+        Err(failure) => queue::lost(&state.db, &way, None, failure).await,
     };
-    let result = alerts::deliver(state, &target, "[Oxarium] Test message", &text).await;
-    alerts::record(state, c.id, &result).await;
-    Ok(match result {
-        Delivery::Delivered => json!({ "delivered": true, "error": null }),
-        Delivery::Gone(why) | Delivery::Failed(why) => json!({ "delivered": false, "error": why }),
-    })
+    if let Err(e) = noted {
+        tracing::warn!(error = %e, %channel_id, "the outcome of an alert test is not noted");
+    }
+    Ok(json!({ "delivered": result.is_ok(), "error": result.err().map(|f| f.code.sentence()) }))
 }

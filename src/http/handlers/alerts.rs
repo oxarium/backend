@@ -85,6 +85,14 @@ pub async fn delete_channel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn new_secret(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(channel_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::new_secret(&state, &caller, path_id(&channel_id)?).await?))
+}
+
 pub async fn test_channel(
     State(state): State<AppState>,
     Auth(caller): Auth,

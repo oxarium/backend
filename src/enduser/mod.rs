@@ -28,6 +28,7 @@ pub mod browser_key;
 pub mod clients;
 pub mod device;
 pub mod ended;
+pub mod factors;
 pub mod flow;
 pub mod google;
 pub mod gotrue;
@@ -35,8 +36,10 @@ pub mod keys;
 pub mod limits;
 pub mod mail;
 pub mod member;
+pub mod moved;
 pub mod notices;
 pub mod pages;
+pub mod passkeys;
 pub mod profile;
 pub mod project_end;
 pub mod provider;
@@ -51,6 +54,7 @@ pub mod store;
 pub mod token;
 pub mod users;
 pub mod web;
+pub mod webauthn;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,22 +66,24 @@ use crate::config::Config;
 use crate::error::AppResult;
 use crate::state::AppState;
 
-/// Sign-in methods (auth.md "Sign-in methods"), in the order pages show them.
+/// Sign-in methods (auth.md "Sign-in methods").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Google,
     EmailCode,
     Password,
+    Passkey,
 }
 
 impl Method {
-    pub const ALL: [Method; 3] = [Method::Google, Method::EmailCode, Method::Password];
+    pub const ALL: [Method; 4] = [Method::Google, Method::EmailCode, Method::Password, Method::Passkey];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Method::Google => "google",
             Method::EmailCode => "email_code",
             Method::Password => "password",
+            Method::Passkey => "passkey",
         }
     }
 
@@ -643,33 +649,33 @@ pub fn limit_tripped_at(state: &AppState, workspace_id: Uuid, project_id: Option
 pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
     let mut done = 0;
     for (workspace_id, database_id, db_ref) in crate::repo::enduser::restored_with_sessions(&state.db).await? {
-        let conn = match state.wsdb.acquire(state, &db_ref).await {
-            Ok(conn) => conn,
-            Err(err) => {
-                tracing::debug!(%workspace_id, error = %err, "restored Workspace DB not reachable yet");
-                continue;
-            }
-        };
-        match revoke_restored(state, conn, workspace_id, database_id).await {
-            Ok(told) => {
-                tracing::info!(%workspace_id, told, "sessions revived by a restore were revoked");
-                done += 1;
-            }
-            Err(err) => {
+        let work = revoke_restored(state, workspace_id, database_id, &db_ref);
+        match crate::jobs::at_workspace("restored sessions", workspace_id, work).await {
+            Some(Ok(revoked)) => done += usize::from(revoked),
+            // The others' sign-in does not wait for this one.
+            Some(Err(err)) => {
                 tracing::warn!(%workspace_id, error = %err, "revoking the sessions of a restored Workspace DB failed");
             }
+            None => {}
         }
     }
     Ok(done)
 }
 
-/// One of them; answers how many of its sessions the Data API was told of, or why it failed.
+/// One of them; `false`: the database cannot be reached yet.
 async fn revoke_restored(
     state: &AppState,
-    mut conn: crate::wsdb::Conn,
     workspace_id: Uuid,
     database_id: Uuid,
-) -> Result<usize, String> {
+    db_ref: &str,
+) -> Result<bool, String> {
+    let mut conn = match state.wsdb.acquire(state, db_ref).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::debug!(%workspace_id, error = %err, "restored Workspace DB not reachable yet");
+            return Ok(false);
+        }
+    };
     let ended = ended::every_session(&mut conn).await.map_err(|err| err.to_string())?;
     drop(conn);
     let told = ended.len();
@@ -677,7 +683,8 @@ async fn revoke_restored(
     ended.tell(state, workspace_id).await;
     crate::repo::enduser::sessions_revoked(&state.db, database_id).await.map_err(|err| err.to_string())?;
     state.enduser.forget_workspace(workspace_id);
-    Ok(told)
+    tracing::info!(%workspace_id, told, "sessions revived by a restore were revoked");
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -8,21 +8,24 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::domain::ApprovalAction;
 use crate::enduser::accounts::{self, Filter};
 use crate::enduser::attributes::Writer;
+use crate::enduser::factors::Owner;
 use crate::enduser::gotrue::admin::write::{Invite, InviteFailure, Who, invite_account};
 use crate::enduser::store::{self, KeyAccount, NewAccount};
 use crate::enduser::users::Fields;
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{ended, member, relay, signin};
+use crate::enduser::{ended, member, notices, relay, signin};
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::models::Approval;
 use crate::policy::{Access, Action};
 use crate::principal::Caller;
 use crate::repo::projects::ProjectRow;
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::projects::project_access;
-use crate::service::users::{ListQuery, open};
+use crate::service::users::{ListQuery, Reset, ResetDone, ResetRequest, end_second_step, open};
 use crate::state::AppState;
 use crate::validation::{Page, TimePageRequest, Validator};
 use crate::wsdb::{Json, first};
@@ -103,10 +106,22 @@ async fn console_ctx(state: &AppState, caller: &Caller, project: &ProjectRow) ->
 /// with the person as its actor; the names of the fields given, never a
 /// value. The same actions as the key's calls.
 async fn audit(state: &AppState, caller: &Caller, project: &ProjectRow, action: &'static str, id: Uuid, meta: Value) {
+    audit_in(state, caller, project.workspace_id, Some(project.id), action, id, meta).await;
+}
+
+/// [`audit`], or without a project for what concerns the person in the whole workspace.
+async fn audit_in(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    action: &'static str,
+    id: Uuid,
+    meta: Value,
+) {
     let ctx = AuditCtx::from_caller(caller);
-    let mut event =
-        ctx.event(Some(project.workspace_id), action).resource(Resource::new("end_user", id, "")).meta(meta);
-    event.project_id = Some(project.id);
+    let mut event = ctx.event(Some(workspace_id), action).resource(Resource::new("end_user", id, "")).meta(meta);
+    event.project_id = project_id;
     if let Err(err) = repo::audit::insert(&state.db, &event).await {
         tracing::error!(error = %err, action, "the audit event of a console account change was not written");
     }
@@ -265,20 +280,34 @@ async fn ban_state(conn: &mut crate::wsdb::Conn, project: Uuid, id: Uuid) -> App
 
 /// A token's ban or unban waits for a person's approval (`user.ban`,
 /// `user.unban`) and names the account by its id only.
-async fn hold_for_approval(
+async fn hold_ban(
     state: &AppState,
     caller: &Caller,
     project: &ProjectRow,
-    action: crate::domain::ApprovalAction,
+    action: ApprovalAction,
     params: Value,
 ) -> AppResult<(http::StatusCode, Value)> {
+    let account = params["account"].as_str().unwrap_or_default();
+    let detail = format!("{} the account {account} of {}", action.as_str(), project.name);
+    let approval = hold_for_approval(state, caller, project, action, &detail, params).await?;
+    Ok((http::StatusCode::ACCEPTED, serde_json::to_value(&approval).map_err(AppError::internal)?))
+}
+
+/// A token's change of a project's sign-in waits for a person's approval.
+/// `detail` is what they are shown of it.
+pub(super) async fn hold_for_approval(
+    state: &AppState,
+    caller: &Caller,
+    project: &ProjectRow,
+    action: ApprovalAction,
+    detail: &str,
+    params: Value,
+) -> AppResult<Approval> {
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let environment = repo::imports::production_environment(&mut *tx, project.id)
         .await?
         .ok_or_else(|| AppError::internal("project without a production environment"))?;
-    let account = params["account"].as_str().unwrap_or_default().to_owned();
-    let detail = format!("{} the account {account} of {}", action.as_str(), project.name);
     let approval = repo::approvals::insert(
         &mut tx,
         &repo::approvals::NewApproval {
@@ -295,7 +324,7 @@ async fn hold_for_approval(
             database: None,
             compute: None,
             billing: None,
-            end_user: Some(repo::approvals::EndUserTarget { detail: detail.chars().take(300).collect(), params }),
+            end_user: Some(repo::approvals::EndUserTarget { detail: detail.to_owned(), params }),
         },
     )
     .await?;
@@ -309,7 +338,7 @@ async fn hold_for_approval(
     )
     .await?;
     tx.commit().await?;
-    Ok((http::StatusCode::ACCEPTED, serde_json::to_value(&approval).map_err(AppError::internal)?))
+    Ok(approval)
 }
 
 /// Bans (`Some`) or unbans the account and writes the person's audit event;
@@ -384,7 +413,7 @@ pub async fn ban(
         // Known first: an approval is never asked for an account that is not there.
         ban_state(&mut open(state, project.workspace_id).await?, project.id, id).await?;
         let params = json!({ "account": id, "reason": reason, "until": req.until.filter(|u| !u.is_empty()) });
-        return hold_for_approval(state, caller, &project, crate::domain::ApprovalAction::UserBan, params).await;
+        return hold_ban(state, caller, &project, ApprovalAction::UserBan, params).await;
     }
     let ban = accounts::Ban { reason: &reason, until };
     let (account, _) = apply_ban(state, &project, id, Some(&ban)).await?;
@@ -406,7 +435,7 @@ pub async fn unban(
     if access.is_token() {
         ban_state(&mut open(state, project.workspace_id).await?, project.id, id).await?;
         let params = json!({ "account": id });
-        return hold_for_approval(state, caller, &project, crate::domain::ApprovalAction::UserUnban, params).await;
+        return hold_ban(state, caller, &project, ApprovalAction::UserUnban, params).await;
     }
     let (account, _) = apply_ban(state, &project, id, None).await?;
     audit(state, caller, &project, "user.unbanned", id, json!({})).await;
@@ -427,7 +456,7 @@ pub async fn apply_approved(
     let params = locked.params.clone().unwrap_or_default();
     let id = params["account"].as_str().and_then(|s| Uuid::try_parse(s).ok());
     let id = id.ok_or_else(|| AppError::internal("ban approval without an account"))?;
-    let (action, account) = if locked.action == crate::domain::ApprovalAction::UserBan {
+    let (action, account) = if locked.action == ApprovalAction::UserBan {
         let req = BanRequest {
             reason: params["reason"].as_str().map(str::to_owned),
             until: params["until"].as_str().map(str::to_owned),
@@ -494,7 +523,7 @@ pub async fn password_link(state: &AppState, caller: &Caller, project_id: Uuid, 
     access.require(Action::EndUserModerate)?;
     let ctx = console_ctx(state, caller, &project).await?;
     let client = web::client_of(state, &ctx, &project.project_ref).await?.ok_or_else(AppError::auth_disabled)?;
-    if !crate::enduser::gotrue::offers_passwords(&ctx, &client) {
+    if !crate::enduser::gotrue::offers_passwords(state, &ctx, &client) {
         return Err(AppError::conflict(ErrorCode::Conflict, "The project offers no passwords."));
     }
     let mut conn = open(state, project.workspace_id).await?;
@@ -511,6 +540,34 @@ pub async fn password_link(state: &AppState, caller: &Caller, project_id: Uuid, 
     }
     audit(state, caller, &project, "user.password_link_sent", id, json!({})).await;
     Ok(())
+}
+
+/// `POST /v1/projects/{id}/users/{user_id}/second-step/reset`
+/// `{ keep_password }`: the second step that was set in this project, for
+/// somebody who has lost it. The person's is reset on the workspace.
+pub async fn reset_second_step(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    id: Uuid,
+    req: ResetRequest,
+) -> AppResult<ResetDone> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    admin_only(&access)?;
+    let ctx = console_ctx(state, caller, &project).await?;
+    let client = web::client_of(state, &ctx, &project.project_ref).await?.ok_or_else(AppError::auth_disabled)?;
+    let owner = Owner::Account { project: project.id, id };
+    let Reset { meta, notice, person, done } = end_second_step(state, project.workspace_id, owner, &req).await?;
+    if let Some((to, change)) = notice {
+        let app = Some(client.branding.app_name.as_str());
+        notices::second_step(state, &ctx.tenant, ctx.lang(None), &to, app, change);
+    }
+    audit(state, caller, &project, "user.second_step_reset", id, meta).await;
+    if let Some(person) = person {
+        let meta = json!({ "project_id": project.id, "account_id": id });
+        audit_in(state, caller, project.workspace_id, None, "user.password_ended", person, meta).await;
+    }
+    Ok(done)
 }
 
 /// `PATCH /v1/projects/{id}/users/{user_id}/attributes` `{ name: value |

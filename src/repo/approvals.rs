@@ -1,6 +1,8 @@
 //! Approvals. The sealed pending value is written once and only ever read by
 //! [`lock_for_decision`]; it is cleared whenever an approval leaves `pending`.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
@@ -11,6 +13,8 @@ use crate::domain::{Actor, ApprovalAction, ApprovalStatus, EnvironmentKind};
 use crate::models::{Approval, ApprovalResource};
 
 pub const TTL_DAYS: i32 = 7;
+/// As much as an approval says, in characters.
+const DETAIL_MAX: usize = 300;
 
 #[derive(FromRow)]
 struct ApprovalRow {
@@ -29,6 +33,7 @@ struct ApprovalRow {
     database_ref: Option<String>,
     deployment_id: Option<Uuid>,
     service_id: Option<Uuid>,
+    data_api: Option<Value>,
     detail: Option<String>,
     #[sqlx(try_from = "String")]
     status: ApprovalStatus,
@@ -68,6 +73,7 @@ impl From<ApprovalRow> for Approval {
                 database_ref: r.database_ref,
                 deployment_id: r.deployment_id,
                 service_id: r.service_id,
+                data_api: r.data_api,
                 detail: r.detail,
             },
             requested_by: Actor::from_columns(&r.requested_by_type, r.requested_by_id, r.requested_by_name),
@@ -101,23 +107,25 @@ pub struct NewApproval<'a> {
     pub compute: Option<ComputeTarget>,
     /// `billing.*` and `ledger.adjust` only.
     pub billing: Option<BillingTarget>,
-    /// `user.ban`, `user.unban` only.
+    /// `user.ban`, `user.unban`, `auth.passkeys` and `data_api.update` only.
     pub end_user: Option<EndUserTarget>,
 }
 
 /// What a `user.ban` or `user.unban` approval is about: an account of the
-/// project, by its id (never its address).
+/// project, by its id (never its address). `auth.passkeys`: another name
+/// for the project's passkeys. A `data_api.update` is about the project's
+/// setting for its end users.
 pub struct EndUserTarget {
-    /// Shown to approvers (≤ 300 characters).
+    /// Shown to approvers ([`told`]).
     pub detail: String,
-    /// The account and the ban to apply on approval.
+    /// What to apply on approval: the account and the ban, the name, or the setting before and after.
     pub params: Value,
 }
 
 /// What a money write held for approval is about (billing.md "Approvals of a
 /// token's money writes"). Credentials go in [`NewApproval::value`], sealed.
 pub struct BillingTarget {
-    /// Shown to approvers (≤ 300 characters); never a credential.
+    /// Shown to approvers ([`told`]); never a credential.
     pub detail: String,
     /// The request to run on approval, without credentials.
     pub params: Value,
@@ -127,7 +135,7 @@ pub struct BillingTarget {
 pub struct ComputeTarget {
     pub deployment_id: Option<Uuid>,
     pub service_id: Option<Uuid>,
-    /// Shown to approvers (≤ 300 characters).
+    /// Shown to approvers ([`told`]).
     pub detail: String,
     /// What to apply on approval.
     pub params: Value,
@@ -137,7 +145,7 @@ pub struct ComputeTarget {
 pub struct DatabaseTarget<'a> {
     pub id: Uuid,
     pub db_ref: &'a str,
-    /// Shown to approvers (≤ 300 characters).
+    /// Shown to approvers ([`told`]).
     pub detail: String,
     /// What to apply on approval (restore target, role, extension).
     pub params: Value,
@@ -145,7 +153,24 @@ pub struct DatabaseTarget<'a> {
     pub fingerprint: Option<[u8; 32]>,
 }
 
+/// What approvers read of `detail`. Of a longer one it is the beginning, and that is the first thing it says: nobody
+/// shall take a part for the whole, and a note at its end could be out of sight.
+fn told(detail: &str) -> Cow<'_, str> {
+    let all = detail.chars().count();
+    if all <= DETAIL_MAX {
+        return Cow::Borrowed(detail);
+    }
+    let shown = DETAIL_MAX - 60;
+    let part: String = detail.chars().take(shown).collect();
+    Cow::Owned(format!("[the first {shown} of {all} characters] {part}"))
+}
+
 pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Approval, sqlx::Error> {
+    let detail = (a.database.as_ref().map(|d| d.detail.as_str()))
+        .or(a.compute.as_ref().map(|c| c.detail.as_str()))
+        .or(a.billing.as_ref().map(|b| b.detail.as_str()))
+        .or(a.end_user.as_ref().map(|e| e.detail.as_str()))
+        .map(told);
     sqlx::query(
         "INSERT INTO approvals (id, workspace_id, project_id, environment_id, action, key, replaces_existing, \
                                 value_key_id, value_sealed, requested_by_type, requested_by_id, requested_by_name, \
@@ -170,14 +195,7 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
     .bind(a.reason)
     .bind(a.database.as_ref().map(|d| d.id))
     .bind(a.database.as_ref().map(|d| d.db_ref))
-    .bind(
-        a.database
-            .as_ref()
-            .map(|d| d.detail.as_str())
-            .or(a.compute.as_ref().map(|c| c.detail.as_str()))
-            .or(a.billing.as_ref().map(|b| b.detail.as_str()))
-            .or(a.end_user.as_ref().map(|e| e.detail.as_str())),
-    )
+    .bind(detail)
     .bind(
         a.database
             .as_ref()
@@ -200,7 +218,8 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, 
     let row: Option<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
+                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
@@ -223,7 +242,8 @@ pub async fn list(
     let rows: Vec<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
+                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
@@ -399,4 +419,18 @@ pub async fn consume_retry(
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_is_never_shown_as_the_whole() {
+        assert_eq!(told("restart api"), "restart api");
+        assert_eq!(told(&"é".repeat(DETAIL_MAX)), "é".repeat(DETAIL_MAX));
+        let long = told(&"é".repeat(102_400)).into_owned();
+        assert!(long.starts_with("[the first 240 of 102400 characters] éé"), "{long}");
+        assert!(long.chars().count() <= DETAIL_MAX);
+    }
 }

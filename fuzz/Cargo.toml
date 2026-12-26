@@ -1,6 +1,6 @@
-# Fuzz targets for what strangers send in forms of their own: the object storage's parsers and the
-# reader of compose files (cargo-fuzz, nightly). Run in CI only
-# (.github/workflows/fuzz.yml); never part of the shipped binary. Its own workspace and lock file.
+# Fuzz targets for the parsers of what anybody may send: the object storage's, that of a passkey's answer and the
+# reader of compose files (cargo-fuzz, nightly). Run in CI only (.github/workflows/fuzz.yml); never part of the
+# shipped binary. Its own workspace and lock file.
 [package]
 name = "oxarium-backend-fuzz"
 version = "0.0.0"
@@ -18,8 +18,10 @@ members = ["."]
 # libFuzzer's harness, what cargo-fuzz drives: the only crate here that the backend does not have.
 libfuzzer-sys = "0.4"
 oxarium-backend = { path = ".." }
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
 oxa-compose = { path = "../crates/compose" }
 http = "1.6.0"
+serde_json = { version = "1.0.157", default-features = false, features = ["std", "raw_value"] }
 uuid = { version = "1.29.3", default-features = false }
 
 [[bin]]
@@ -46,6 +48,13 @@ bench = false
 [[bin]]
 name = "objects_xml"
 path = "fuzz_targets/objects_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "passkey_answer"
+path = "fuzz_targets/passkey_answer.rs"
 test = false
 doc = false
 bench = false

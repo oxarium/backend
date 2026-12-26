@@ -87,6 +87,8 @@ pub struct AppInner {
     pub enduser: crate::enduser::EndUser,
     /// The webhook delivery worker's wake-up and attempt slots.
     pub webhooks: crate::webhooks::Webhooks,
+    /// The wake-up of the worker that sends the workspaces' alerts.
+    pub alerts: crate::alerts::queue::Queue,
     /// The import worker's wake-up (migration.md).
     pub imports: Arc<crate::imports::Imports>,
     /// The catalogue of apps while people look at it (apps.md).
@@ -190,6 +192,7 @@ impl AppState {
             compute: crate::compute::Compute::default(),
             enduser,
             webhooks: crate::webhooks::Webhooks::default(),
+            alerts: Default::default(),
             imports: Arc::default(),
             apps: Default::default(),
             data_on: Default::default(),

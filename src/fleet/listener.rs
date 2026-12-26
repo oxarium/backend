@@ -22,6 +22,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
@@ -267,12 +268,12 @@ async fn http_router_report(
 async fn data_projects(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
-    DataCaller(_, _): DataCaller,
+    DataCaller(instance_id, _): DataCaller,
     Query(query): Query<DesiredQuery>,
 ) -> AppResult<Response> {
     let (since, wait) = query.parse()?;
     let slot = slot.as_ref().map(|Extension(slot)| slot);
-    match crate::service::data_snapshot::long_poll(&state, since, Duration::from_secs(wait), slot).await? {
+    match crate::service::data_snapshot::follow(&state, instance_id, since, Duration::from_secs(wait), slot).await? {
         None => Ok(StatusCode::NO_CONTENT.into_response()),
         Some(body) => {
             let mut response = Response::new(axum::body::Body::from(axum::body::Bytes::from_owner(SharedSlice(body))));
@@ -349,9 +350,33 @@ async fn desired(
 async fn report(
     State(state): State<AppState>,
     NodeCaller(node_id): NodeCaller,
-    ApiJson(report): ApiJson<Report>,
+    JsonBytes(body): JsonBytes,
 ) -> AppResult<Response> {
-    Ok(Json(agent::report(&state, node_id, report).await?).into_response())
+    Ok(Json(agent::report(&state, node_id, report_of(&body)?).await?).into_response())
+}
+
+/// A report as Postgres can store it: none of its texts has the character 0.
+fn report_of(body: &[u8]) -> AppResult<Report> {
+    if !std::str::from_utf8(body).is_ok_and(|text| text.contains("\\u0000")) {
+        return parse_json(body);
+    }
+    let mut report: Value = parse_json(body)?;
+    without_zeros(&mut report);
+    parse_json(&serde_json::to_vec(&report).map_err(AppError::internal)?)
+}
+
+fn without_zeros(value: &mut Value) {
+    match value {
+        Value::String(text) => text.retain(|c| c != '\0'),
+        Value::Array(items) => items.iter_mut().for_each(without_zeros),
+        Value::Object(fields) => {
+            for (name, mut value) in std::mem::take(fields) {
+                without_zeros(&mut value);
+                fields.insert(name.replace('\0', ""), value);
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn log_chunk(
@@ -588,5 +613,13 @@ mod tests {
         assert_eq!(connection_cap(10_000, Some(524_288)), 10_000);
         assert_eq!(connection_cap(10_000, Some(1024)), 768);
         assert_eq!(connection_cap(10_000, Some(100)), 16);
+    }
+
+    #[test]
+    fn a_report_has_no_character_that_cannot_be_stored() {
+        let mut value = serde_json::json!({ "a\0": ["b\0c", { "d": "\0" }], "e": "\\u0000", "f": 1 });
+        without_zeros(&mut value);
+        assert_eq!(value, serde_json::json!({ "a": ["bc", { "d": "" }], "e": "\\u0000", "f": 1 }));
+        assert!(report_of(b"{ \"nope\": \"\\u0000\" }").is_err(), "what is missing is still said");
     }
 }
