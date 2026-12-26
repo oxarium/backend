@@ -79,6 +79,13 @@ pub struct Noting<S> {
     unsent: Arc<Unsent>,
 }
 
+impl<S> Noting<S> {
+    /// The stream alone, for what comes after HTTP.
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for Noting<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_read(cx, buf)

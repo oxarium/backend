@@ -770,6 +770,29 @@ async fn a_pause_holds_the_output_but_never_both_ways() {
     drop(soon(typing).await.unwrap());
 }
 
+/// More has been typed than anybody keeps on the way, the program has read nothing of it, and then the person leaves.
+#[tokio::test]
+async fn a_server_hears_of_the_end_before_it_has_read_everything() {
+    let _ = logs();
+    let s = Site::start().await;
+    hurry(&s.app, Pace { ping: Duration::from_millis(100), ..Pace::default() });
+    let at = listen(&s.app).await;
+    let (mut person, server) = joined(&s, at, &s.owner.auth, s.staging).await;
+    let much = Message::Binary([&[0], &[5; 32 * 1024][..]].concat().into());
+    while let Ok(sent) = tokio::time::timeout(Duration::from_secs(1), person.ws.send(much.clone())).await {
+        sent.unwrap();
+    }
+    drop(person);
+    let (tcp, _) = server.stream.get_ref();
+    soon(async {
+        while tcp.take_error().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(audited(&s, "service.terminal_closed", 1).await[0]["problem"], "client_gone");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_reader_slows_the_program_down_and_nothing_piles_up() {
     if !memory::alone("a_slow_reader_slows_the_program_down_and_nothing_piles_up") {

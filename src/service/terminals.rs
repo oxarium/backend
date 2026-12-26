@@ -6,14 +6,12 @@
 use std::time::Duration;
 
 use axum::extract::ws::WebSocket;
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 use crate::compute::model::StartTerminal;
-use crate::compute::terminal::{Client, End, Expected, LAST_OUTPUT, LAST_WORD, join};
+use crate::compute::terminal::{Client, End, Expected, LAST_OUTPUT, LAST_WORD, Stream, join};
 use crate::compute::{ensure_enabled, exec};
 use crate::db::tunnel::{PER_ACTOR, Slot};
 use crate::error::{AppError, AppResult};
@@ -94,7 +92,7 @@ pub async fn serve(state: AppState, opening: Opening, socket: WebSocket) {
         Ok(stream) => {
             let pace = state.compute.exec.terminals.pace();
             let over = over(&state, &opening, &open, pace.look);
-            join(&mut client, TokioIo::new(stream), open.instance_id, pace, over).await
+            join(&mut client, stream, open.instance_id, pace, over).await
         }
         Err(end) => {
             // From now on its server asks in vain, and starts nothing.
@@ -172,7 +170,7 @@ async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> App
 }
 
 /// The stream of its server, or why there is none.
-async fn stream(state: &AppState, open: &mut Open, client: &mut Client) -> Result<Upgraded, End> {
+async fn stream(state: &AppState, open: &mut Open, client: &mut Client) -> Result<Stream, End> {
     let word = |word: String| End::Process { exit_code: None, problem: Some(word) };
     loop {
         let now = Instant::now();

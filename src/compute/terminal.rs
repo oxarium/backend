@@ -4,7 +4,7 @@
 //! down.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Cursor};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -13,13 +13,14 @@ use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use hyper::upgrade::Upgraded;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio_rustls::server::TlsStream;
 use uuid::Uuid;
 
 use crate::compute::model::{StartTerminal, Window};
@@ -78,8 +79,11 @@ impl Default for Pace {
     }
 }
 
+/// The stream of a server, behind what has come of it already.
+pub type Stream = (Bytes, TlsStream<TcpStream>);
+
 /// Who waits for the stream of an operation, and from which node.
-type Waiting = HashMap<Uuid, (Uuid, oneshot::Sender<Upgraded>)>;
+type Waiting = HashMap<Uuid, (Uuid, oneshot::Sender<Stream>)>;
 
 fn lock(waiting: &Mutex<Waiting>) -> MutexGuard<'_, Waiting> {
     waiting.lock().unwrap_or_else(PoisonError::into_inner)
@@ -123,7 +127,7 @@ impl Terminals {
     }
 
     /// Whoever waits for the stream that `node_id` opens for `id`. It can be asked for once.
-    pub fn take(&self, id: Uuid, node_id: Uuid) -> Option<oneshot::Sender<Upgraded>> {
+    pub fn take(&self, id: Uuid, node_id: Uuid) -> Option<oneshot::Sender<Stream>> {
         let mut waiting = lock(&self.waiting);
         if waiting.get(&id)?.0 != node_id {
             return None;
@@ -136,7 +140,7 @@ impl Terminals {
 pub struct Expected {
     id: Uuid,
     waiting: Arc<Mutex<Waiting>>,
-    pub stream: oneshot::Receiver<Upgraded>,
+    pub stream: oneshot::Receiver<Stream>,
 }
 
 impl Expected {
@@ -481,12 +485,13 @@ impl Between {
 /// and the process ended. Whether it had started comes along.
 pub async fn join(
     client: &mut Client,
-    server: impl AsyncRead + AsyncWrite,
+    (early, server): Stream,
     instance_id: Uuid,
     pace: Pace,
     other: impl Future<Output = End>,
 ) -> (End, bool) {
     let (from_server, mut to_server) = tokio::io::split(server);
+    let from_server = Cursor::new(early).chain(from_server);
     let between = Between {
         moved: Mutex::new(Instant::now()),
         hold: watch::Sender::new(Hold::default()),
