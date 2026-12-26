@@ -1,0 +1,192 @@
+//! What it takes to count the values of a body outside of its texts, one function alone: byte by byte as it is, and
+//! with the texts passed over in larger steps. Every way has to come to the same (not for main).
+
+use std::hint::black_box;
+use std::io::BufRead;
+use std::time::{Duration, Instant};
+
+type Count = fn(&[u8]) -> [usize; 3];
+
+/// As it is.
+fn bytewise(json: &[u8]) -> [usize; 3] {
+    let [mut objects, mut lists, mut entries] = [0; 3];
+    let mut bytes = json.iter();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'{' => objects += 1,
+            b'[' => lists += 1,
+            b',' => entries += 1,
+            b'"' => {
+                while let Some(byte) = bytes.next() {
+                    match byte {
+                        b'"' => break,
+                        b'\\' => _ = bytes.next(),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    [objects, lists, entries]
+}
+
+#[inline(always)]
+fn outside(json: &[u8], after_text: impl Fn(&[u8]) -> &[u8]) -> [usize; 3] {
+    let [mut objects, mut lists, mut entries] = [0; 3];
+    let mut bytes = json.iter();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'{' => objects += 1,
+            b'[' => lists += 1,
+            b',' => entries += 1,
+            b'"' => bytes = after_text(bytes.as_slice()).iter(),
+            _ => {}
+        }
+    }
+    [objects, lists, entries]
+}
+
+/// From quote to quote with the standard library.
+fn skipped(json: &[u8]) -> [usize; 3] {
+    outside(json, |json| {
+        let mut rest = json;
+        while rest.skip_until(b'"').is_ok_and(|read| read > 0) {
+            let text = json[..json.len() - rest.len()].strip_suffix(b"\"").unwrap_or_default();
+            if text.iter().rev().take_while(|byte| **byte == b'\\').count() % 2 == 0 {
+                break;
+            }
+        }
+        rest
+    })
+}
+
+/// From sign to sign with `memchr`.
+fn searched(json: &[u8]) -> [usize; 3] {
+    outside(json, |json| {
+        let mut rest = json;
+        while let Some(at) = memchr::memchr2(b'"', b'\\', rest) {
+            if rest[at] == b'"' {
+                return &rest[at + 1..];
+            }
+            rest = rest.get(at + 2..).unwrap_or_default();
+        }
+        &[]
+    })
+}
+
+/// Eight bytes in one step.
+fn by_words(json: &[u8]) -> [usize; 3] {
+    outside(json, |json| {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const HIGH: u64 = ONES << 7;
+        // The lowest bit of it that is set belongs to the first byte that is `sign`.
+        let same = |word: u64, sign: u8| {
+            let zero = word ^ (ONES * u64::from(sign));
+            zero.wrapping_sub(ONES) & !zero & HIGH
+        };
+        let mut rest = json;
+        while let Some(word) = rest.first_chunk::<8>() {
+            let word = u64::from_le_bytes(*word);
+            let (quotes, escapes) = (same(word, b'"'), same(word, b'\\'));
+            let found = quotes | escapes;
+            if found == 0 {
+                rest = &rest[8..];
+                continue;
+            }
+            let at = found.trailing_zeros() as usize / 8;
+            if rest[at] == b'"' {
+                return &rest[at + 1..];
+            }
+            rest = rest.get(at + 2..).unwrap_or_default();
+        }
+        let mut bytes = rest.iter();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'"' => break,
+                b'\\' => _ = bytes.next(),
+                _ => {}
+            }
+        }
+        bytes.as_slice()
+    })
+}
+
+const WAYS: [(&str, Count); 4] =
+    [("byte by byte (now)", bytewise), ("skip_until (std)", skipped), ("memchr2", searched), ("eight bytes", by_words)];
+
+/// Every text of up to seven of the signs that matter, and long ones by chance.
+fn all_the_same() {
+    const SIGNS: [u8; 7] = *b"\"\\{[,ax";
+    let mut tried = 0_u64;
+    for length in 0..=7_u32 {
+        for n in 0..SIGNS.len().pow(length) {
+            let text: Vec<u8> = (0..length).map(|at| SIGNS[n / SIGNS.len().pow(at) % SIGNS.len()]).collect();
+            for (name, way) in &WAYS[1..] {
+                assert_eq!(way(&text), bytewise(&text), "{name}: {:?}", String::from_utf8_lossy(&text));
+            }
+            tried += 1;
+        }
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut chance = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..2_000_000 {
+        let length = chance() % 90;
+        // Mostly letters, so that runs of every length come.
+        let rare = chance() % 12 + 1;
+        let text: Vec<u8> =
+            (0..length).map(|_| if chance() % rare == 0 { SIGNS[(chance() % 7) as usize] } else { b'x' }).collect();
+        for (name, way) in &WAYS[1..] {
+            assert_eq!(way(&text), bytewise(&text), "{name}: {:?}", String::from_utf8_lossy(&text));
+        }
+        tried += 1;
+    }
+    println!("{tried} texts: every way comes to the same");
+}
+
+/// Microseconds for one call: the middle of nine turns.
+fn took(way: Count, json: &[u8]) -> f64 {
+    let mut turns: Vec<f64> = (0..9)
+        .map(|_| {
+            let (begun, mut calls) = (Instant::now(), 0_u32);
+            while begun.elapsed() < Duration::from_millis(40) {
+                for _ in 0..16 {
+                    black_box(way(black_box(json)));
+                }
+                calls += 16;
+            }
+            begun.elapsed().as_secs_f64() * 1e6 / f64::from(calls)
+        })
+        .collect();
+    turns.sort_by(f64::total_cmp);
+    turns[4]
+}
+
+fn main() {
+    all_the_same();
+    let text = |piece: &str| format!(r#"{{"name":"{}"}}"#, piece.repeat(61_000 / piece.len()));
+    let list = |piece: &str| format!("[{}0]", piece.repeat(61_000 / piece.len()));
+    let bodies = [
+        ("plain text", text("x")),
+        ("SQL with JSON in it (the bench's)", text(r#"(1, 'one', '{\"a\": [1, 2]}', now()), "#)),
+        ("SQL without quotes", text("(1, 'one', 25000, now()), ")),
+        ("SQL of many lines", text(r"INSERT INTO products (name, price) VALUES ('kopi', 25000);\n")),
+        ("nothing but escapes", text(r"\\")),
+        ("a list of small objects", list(r#"{"name":"Kopi susu","price":25000,"active":true},"#)),
+        ("a list of short texts", list(r#""a","#)),
+        ("the worst there is", list(r#"{"":0},"#)),
+    ];
+    print!("| 60 KiB of |");
+    WAYS.iter().for_each(|(name, _)| print!(" {name}, us |"));
+    println!("\n|{}", " --- |".repeat(WAYS.len() + 1));
+    for (what, body) in &bodies {
+        print!("| {what} |");
+        WAYS.iter().for_each(|(_, way)| print!(" {:.1} |", took(*way, body.as_bytes())));
+        println!();
+    }
+}
