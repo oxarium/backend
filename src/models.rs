@@ -260,6 +260,8 @@ pub struct ApprovalResource {
     /// `service.exec` only: the whole command, the names in `env`, how long its input is and how much time it has.
     /// Only in the answer for one approval.
     pub exec: Option<serde_json::Value>,
+    /// `database.query` only: the whole statement. Only in the answer for one approval.
+    pub sql: Option<String>,
 }
 
 /// Approvals never carry the pending value.

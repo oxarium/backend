@@ -77,22 +77,31 @@ pub async fn targets(
 pub struct Busy {
     /// Commands that may run in the instance.
     pub in_instance: i64,
-    /// And on the whole node.
+    /// Those of the workspace on the whole node.
+    pub of_workspace: i64,
+    /// And everybody's there.
     pub on_node: i64,
     /// What those that wait make its desired state longer by.
     pub bytes: i64,
 }
 
 /// What the node, which the caller has locked, is busy with.
-pub async fn busy(db: impl PgExecutor<'_>, node_id: Uuid, instance_id: Uuid) -> Result<Busy, sqlx::Error> {
+pub async fn busy(
+    db: impl PgExecutor<'_>,
+    node_id: Uuid,
+    instance_id: Uuid,
+    workspace_id: Uuid,
+) -> Result<Busy, sqlx::Error> {
     sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE instance_id = $2) AS in_instance, count(*) AS on_node, \
+        "SELECT count(*) FILTER (WHERE instance_id = $2) AS in_instance, \
+                count(*) FILTER (WHERE workspace_id = $3) AS of_workspace, count(*) AS on_node, \
                 COALESCE(sum(octet_length(params::text) + octet_length(secret_sealed)) \
                          FILTER (WHERE state = 'waiting'), 0)::bigint AS bytes \
          FROM service_commands WHERE node_id = $1 AND NOT settled",
     )
     .bind(node_id)
     .bind(instance_id)
+    .bind(workspace_id)
     .fetch_one(db)
     .await
 }
@@ -320,13 +329,18 @@ pub struct Changed {
     pub problem: Option<String>,
     pub started_at: Option<OffsetDateTime>,
     pub ended_at: Option<OffsetDateTime>,
+    /// This end of it was known before.
+    pub again: bool,
 }
 
+/// The end of a statement that begins with `WITH u AS (UPDATE service_commands c`: what it has changed.
 macro_rules! changed {
     () => {
-        "SELECT u.id, u.workspace_id, u.project_id, u.environment_id, e.name AS environment_name, u.service_id, \
+        " RETURNING c.*, old.ended_at IS NOT NULL AND old.problem IS NOT DISTINCT FROM new.problem AS again) \
+         SELECT u.id, u.workspace_id, u.project_id, u.environment_id, e.name AS environment_name, u.service_id, \
                 s.name AS service_name, u.instance_id, u.created_by_type, u.created_by_id, u.created_by_name, \
-                u.approval_id, u.console_id IS NOT NULL AS stream, u.exit_code, u.problem, u.started_at, u.ended_at \
+                u.approval_id, u.console_id IS NOT NULL AS stream, u.exit_code, u.problem, u.started_at, u.ended_at, \
+                u.again \
          FROM u JOIN environments e ON e.id = u.environment_id JOIN services s ON s.id = u.service_id ORDER BY u.id"
     };
 }
@@ -356,8 +370,7 @@ pub async fn record(db: impl PgExecutor<'_>, news: &[News]) -> Result<Vec<Change
                         ended_at = CASE WHEN r.state <> 'running' THEN now() END, \
                         settled = r.state <> 'running' \
                     FROM r \
-                    WHERE c.id = r.id AND NOT c.settled AND (r.state <> 'running' OR c.started_at IS NULL) \
-                    RETURNING c.*) ",
+                    WHERE c.id = r.id AND NOT c.settled AND (r.state <> 'running' OR c.started_at IS NULL)",
         changed!()
     ))
     .bind(&ids)
@@ -372,22 +385,43 @@ pub async fn record(db: impl PgExecutor<'_>, news: &[News]) -> Result<Vec<Change
     .await
 }
 
-/// Ends what is overdue, one command or all. What no server was given has not run and never will. How another one ended
-/// nobody can say, unless its server speaks after all: it stays in the desired state for that.
+/// What has become of a command that nobody has said the end of: what no server was given has not run and never will.
+macro_rules! unsaid {
+    () => {
+        "CASE WHEN c.handed_at IS NULL THEN 'not_started' ELSE 'unknown_end' END"
+    };
+}
+
+/// Ends what is overdue, one command or all. How one ended that its server was given it may still say: it stays in the
+/// desired state for that.
 pub async fn give_up(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<Vec<Changed>, sqlx::Error> {
     sqlx::query_as(concat!(
         "WITH u AS (UPDATE service_commands c \
-                    SET state = 'failed', ended_at = now(), \
-                        problem = CASE WHEN c.handed_at IS NULL THEN 'not_started' ELSE 'unknown_end' END, \
-                        settled = c.handed_at IS NULL, secret_key_id = NULL, secret_sealed = NULL \
+                    SET state = 'failed', ended_at = now(), problem = ",
+        unsaid!(),
+        ", settled = c.handed_at IS NULL, secret_key_id = NULL, secret_sealed = NULL \
                     WHERE ($3::uuid IS NULL OR c.id = $3) AND ",
         overdue!(),
-        " RETURNING c.*) ",
         changed!()
     ))
     .bind(START_S)
     .bind(SILENCE_S)
     .bind(only)
+    .fetch_all(db)
+    .await
+}
+
+/// Ends all of a node that is taken away, which the caller has locked: it says nothing more.
+pub async fn forget_node(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Changed>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "WITH u AS (UPDATE service_commands c \
+                    SET state = 'failed', ended_at = COALESCE(c.ended_at, now()), problem = COALESCE(c.problem, ",
+        unsaid!(),
+        "), settled = true, secret_key_id = NULL, secret_sealed = NULL \
+                    WHERE c.node_id = $1 AND NOT c.settled",
+        changed!()
+    ))
+    .bind(node_id)
     .fetch_all(db)
     .await
 }
@@ -437,7 +471,7 @@ pub async fn joined(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error
 }
 
 /// Ends a terminal, unless its server has said the end of it before. What nobody knows of an end it may still say.
-/// `ran`: its process has run.
+/// `ran`: its process has run, also when that is not written down yet.
 pub async fn close(
     db: impl PgExecutor<'_>,
     id: Uuid,
@@ -448,10 +482,10 @@ pub async fn close(
     sqlx::query_as(concat!(
         "WITH u AS (UPDATE service_commands c \
                     SET state = CASE WHEN $4::text IS NULL THEN 'ended' ELSE 'failed' END, exit_code = $3, \
-                        problem = $4, started_at = CASE WHEN $2 THEN c.started_at END, ended_at = now(), \
+                        problem = $4, ended_at = now(), \
+                        started_at = CASE WHEN $2 THEN COALESCE(c.started_at, c.handed_at) END, \
                         settled = $4 IS DISTINCT FROM 'unknown_end', secret_key_id = NULL, secret_sealed = NULL \
-                    WHERE c.id = $1 AND c.ended_at IS NULL \
-                    RETURNING c.*) ",
+                    WHERE c.id = $1 AND c.ended_at IS NULL",
         changed!()
     ))
     .bind(id)
@@ -464,7 +498,7 @@ pub async fn close(
 
 /// Whether a server is there, as far as its reports tell.
 pub async fn answers(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND health <> 'down')")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND health <> 'down' AND status <> 'removed')")
         .bind(node_id)
         .fetch_one(db)
         .await

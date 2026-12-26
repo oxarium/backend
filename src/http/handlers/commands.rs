@@ -26,6 +26,8 @@ use crate::state::AppState;
 
 /// What one read of a terminal's client takes at most. It is filled with zeros before each.
 const READ: usize = 16 * 1024;
+/// So much waits for it at most: the one piece that is on its way, and answers to its pings.
+const WAITING_MAX: usize = 64 * 1024;
 
 /// `POST /v1/environments/{environment_id}/services/{service_id}/commands`
 pub async fn create(
@@ -84,9 +86,16 @@ pub async fn terminal(
         let refusal = AppError::new(StatusCode::UPGRADE_REQUIRED, ErrorCode::BadRequest, why);
         return Ok(([(CONNECTION, "upgrade"), (UPGRADE, "websocket")], refusal).into_response());
     };
+    let who = caller.actor().id.unwrap_or_default();
+    let terminals = &state.compute.exec.terminals;
+    let place = match terminals.open.acquire(who) {
+        Some(place) => Ok(place),
+        // They read that after the upgrade, as everything else. A program that goes on and on hears it before.
+        None => Err(terminals.refused.acquire(who).ok_or_else(|| AppError::rate_limited(60))?),
+    };
     let opening = Opening {
         audit: AuditCtx::from_caller(&caller),
-        place: state.compute.exec.terminals.open.acquire(caller.actor().id.unwrap_or_default()),
+        place,
         request_id: request_id.map_or_else(|| Uuid::now_v7().simple().to_string(), |id| id.0.0),
         caller,
         environment_id,
@@ -96,6 +105,7 @@ pub async fn terminal(
     let upgrade = upgrade
         .read_buffer_size(READ)
         .write_buffer_size(0)
+        .max_write_buffer_size(WAITING_MAX)
         .max_message_size(terminal::MESSAGE_MAX)
         .max_frame_size(terminal::MESSAGE_MAX);
     let request = tracing::Span::current();

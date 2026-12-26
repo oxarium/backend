@@ -699,6 +699,62 @@ async fn a_version_that_does_not_start_leaves_the_one_before() {
     assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
 }
 
+/// Many apps end and are started again until their database answers.
+#[tokio::test]
+async fn an_app_that_crashes_at_its_start_is_given_time() {
+    let server = Server::start().await;
+    let why = "crash_loop: exited with code 1 (5 failures in 10 minutes)";
+    let crashes = json!({ "state": "failed", "healthy": null, "message": why });
+    let crashing = async |deployment: Uuid| {
+        for _ in 0..12 {
+            server.settle().await;
+            server.run().await;
+            server.settle().await;
+            // The server has nothing new to say from now on: the console has to look again by itself.
+            let looks_after: Option<f64> = sqlx::query_scalar(
+                "SELECT extract(epoch FROM a.due_at - s.phase_since)::float8 \
+                 FROM deployment_services s JOIN instances i USING (deployment_id, service_id) \
+                 JOIN compute_attention a ON a.environment_id = i.environment_id \
+                 WHERE s.deployment_id = $1 AND s.phase = 'starting' AND i.state = 'failed'",
+            )
+            .bind(deployment)
+            .fetch_optional(&server.app.owner_db)
+            .await
+            .unwrap();
+            if let Some(seconds) = looks_after {
+                let d = server.deployment(deployment).await;
+                assert_eq!(d["status"], "releasing", "{d}");
+                return assert!((239.0..241.0).contains(&seconds), "{seconds}");
+            }
+        }
+        panic!("it never started: {}", server.deployment(deployment).await);
+    };
+    server.goes.lock().unwrap().insert("web", crashes.clone());
+    let (project, _, install) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    crashing(install).await;
+    server.goes.lock().unwrap().clear();
+    let d = server.finish(install).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let before = server.rest().await;
+
+    // Whatever has not come up after four minutes does not, and the one before is back.
+    server.goes.lock().unwrap().insert("web", crashes);
+    let update = server.update(project, json!({ "compose": server.file(&second_version()) })).await;
+    crashing(update).await;
+    for later in [
+        "UPDATE deployment_services SET phase_since = phase_since - interval '241 seconds' WHERE phase = 'starting'",
+        "UPDATE compute_attention SET due_at = now()",
+    ] {
+        sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    }
+    server.settle().await;
+    let d = server.deployment(update).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+    assert_eq!(d["status_detail"], format!("service `web`: {why}"));
+    server.goes.lock().unwrap().clear();
+    assert_eq!(server.rest().await.spec("web")["image"], before.spec("web")["image"]);
+}
+
 #[tokio::test]
 async fn an_update_waits_for_its_images() {
     let server = Server::start().await;
@@ -1100,6 +1156,59 @@ async fn what_was_before_comes_back() {
     same(&server.rest().await);
 }
 
+/// People paste passwords into a compose file.
+#[tokio::test]
+async fn a_file_goes_when_nothing_is_made_from_it_any_more() {
+    let server = Server::with(&[("IMAGE_RETENTION", "1")]).await;
+    let (app, owner) = (&server.app, &server.owner);
+    let files = async || -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT id FROM app_sources ORDER BY id").fetch_all(&app.owner_db).await.unwrap()
+    };
+    let a_day_later = async || {
+        let older = "UPDATE app_sources SET created_at = created_at - interval '25 hours'";
+        sqlx::query(older).execute(&app.owner_db).await.unwrap();
+        oxarium_backend::compute::retention::run(&app.state).await.unwrap();
+    };
+    let (project, environment, deployment) =
+        server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    assert_eq!(server.finish(deployment).await["status"], "ready");
+
+    // One serves, and the next change begins with the other, although it has failed.
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1" });
+    server.goes.lock().unwrap().insert("web", fails);
+    let update = server.update(project, json!({ "compose": server.file(&second_version()) })).await;
+    assert_eq!(server.finish(update).await["status"], "failed");
+    server.goes.lock().unwrap().clear();
+    server.rest().await;
+    a_day_later().await;
+    let both = files().await;
+    assert_eq!(both.len(), 2);
+
+    // That one goes well now. Of as many versions as this console keeps the first is none any more.
+    assert_eq!(server.finish(server.update(project, json!({})).await).await["status"], "ready");
+    server.rest().await;
+    oxarium_backend::compute::retention::run(&app.state).await.unwrap();
+    let last = files().await.pop().unwrap();
+    assert!(!both.contains(&last), "this change has a file of its own");
+    a_day_later().await;
+    assert_eq!(files().await, [last]);
+    let r = app.post_empty(&format!("/v1/environments/{environment}/rollback"), &owner.auth).await;
+    r.assert(StatusCode::CONFLICT, "no_rollback_target");
+
+    // Whatever comes next has what it needs, and the versions of before are still listed.
+    assert_eq!(server.finish(server.restart(environment, json!({})).await).await["status"], "ready");
+    server.rest().await;
+    a_day_later().await;
+    assert_eq!(files().await, [last]);
+    assert_eq!(server.finish(server.update(project, json!({})).await).await["status"], "ready");
+    let after = server.rest().await;
+    assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
+    let all = app.get(&format!("/v1/environments/{environment}/deployments"), &owner.auth).await;
+    all.assert(StatusCode::OK, "");
+    assert_eq!(all.body["data"].as_array().unwrap().len(), 5, "{}", all.text);
+    assert_eq!(server.deployment(deployment).await["status"], "ready");
+}
+
 #[tokio::test]
 async fn a_server_that_is_too_old_is_said_before() {
     let mut server = Server::start().await;
@@ -1195,8 +1304,12 @@ async fn two_apps_have_one_postgres() {
     let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
     let check = app.post(&format!("{path}/check"), &owner.auth, json!({ "compose": file })).await;
     check.assert(StatusCode::OK, "");
-    let shared = json!([{ "service": "db", "type": "postgres", "shared": true, "reason": null }]);
-    assert_eq!((&check.body["databases"], &check.body["errors"]), (&shared, &json!([])), "{}", check.text);
+    let shared = |bytes: Option<i64>| {
+        let mut db = json!({ "service": "db", "type": "postgres", "shared": true, "reason": null });
+        db["bytes_used"] = json!(bytes);
+        json!([db])
+    };
+    assert_eq!((&check.body["databases"], &check.body["errors"]), (&shared(None), &json!([])), "{}", check.text);
 
     let (one, _, deployment) = server.install(json!({ "compose": file, "name": "One" })).await;
     let d = server.finish(deployment).await;
@@ -1214,7 +1327,8 @@ async fn two_apps_have_one_postgres() {
         assert_eq!(disks_of(&web["spec"]).len(), 1);
     }
     let seen = server.seen_by(&owner.auth, one).await;
-    assert_eq!((&seen["databases"], disks_seen(&seen)), (&shared, vec![("files", json!(["web"]), true)]));
+    let disks = vec![("files", json!(["web"]), true)];
+    assert_eq!((&seen["databases"], disks_seen(&seen)), (&shared(Some(8_000_000)), disks));
     let in_it = async || {
         let r = app.get(&format!("{path}/database"), &owner.auth).await;
         r.assert(StatusCode::OK, "");

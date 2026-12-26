@@ -217,7 +217,7 @@ async fn follow_up(conn: &mut PgConnection, changed: &[Changed]) -> Result<(), s
         return Ok(());
     }
     for c in changed {
-        let Some(ended_at) = c.ended_at else { continue };
+        let Some(ended_at) = c.ended_at.filter(|_| !c.again) else { continue };
         let by = Actor::from_columns(&c.created_by_type, c.created_by_id, c.created_by_name.clone());
         // Not whoever made the console look: they have nothing to do with it.
         let audit = AuditCtx { actor: by, ip: None, reason: None };
@@ -287,6 +287,12 @@ pub async fn ended(state: &AppState, mut command: CommandRow, until: Instant, sl
             return command;
         }
     }
+}
+
+/// A server is taken away, and nobody will say any more how what runs there ends. The caller has it locked.
+pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<(), sqlx::Error> {
+    let changed = repo::commands::forget_node(&mut *conn, node_id).await?;
+    follow_up(conn, &changed).await
 }
 
 async fn give_up(state: &AppState, only: Option<Uuid>) -> AppResult<()> {

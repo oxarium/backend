@@ -91,6 +91,8 @@ pub struct AppDatabase {
     pub kind: &'static str,
     pub shared: bool,
     pub reason: Option<&'static str>,
+    /// Of a shared one that is there.
+    pub bytes_used: Option<i64>,
 }
 
 pub fn databases(plan: &Plan) -> Vec<AppDatabase> {
@@ -99,6 +101,7 @@ pub fn databases(plan: &Plan) -> Vec<AppDatabase> {
         kind: "postgres",
         shared: database.reason.is_none(),
         reason: database.reason.map(Reason::as_str),
+        bytes_used: None,
     };
     plan.databases.iter().map(of).collect()
 }

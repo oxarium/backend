@@ -1965,8 +1965,10 @@ pub async fn query(
         match approval_id {
             Some(id) => consume(state, caller, id, ApprovalAction::DatabaseQuery, row.id, &print).await?,
             None => {
-                let mut h = hold_for(&row, ApprovalAction::DatabaseQuery, sql, json!({}))?;
+                let whole = json!({ "sql": sql });
+                let mut h = hold_for(&row, ApprovalAction::DatabaseQuery, sql, whole)?;
                 h.fingerprint = Some(print);
+                state.limits.held_queries_workspace.check(&h.workspace_id)?;
                 return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
             }
         }

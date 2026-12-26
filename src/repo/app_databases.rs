@@ -592,6 +592,22 @@ pub async fn list(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<Vec<List
     .await
 }
 
+/// How large each database of an environment's app was at the last report, by its service in the compose file.
+pub async fn sizes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT a.service, (r.app->>'bytes_used')::bigint \
+         FROM app_databases a JOIN databases d ON d.id = a.database_id JOIN instances i ON i.id = d.instance_id \
+         JOIN LATERAL (SELECT reported.app FROM ",
+        reported_apps!("i.postgres"),
+        " WHERE reported.app->>'name' = a.name AND jsonb_typeof(reported.app->'bytes_used') = 'number' LIMIT 1) r \
+           ON true \
+         WHERE a.environment_id = $1 AND a.locked_at IS NULL",
+    ))
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
 /// Entries of a report's `apps` that are kept: what a Postgres may have, and as many again that a
 /// restore brought back.
 const REPORTED_MAX: usize = 2 * 256;

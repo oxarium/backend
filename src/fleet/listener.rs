@@ -19,13 +19,15 @@ use http::header::{CONNECTION, CONTENT_TYPE, UPGRADE};
 use http::{HeaderValue, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
+use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioTimer;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 use tower::ServiceExt;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -39,7 +41,7 @@ use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
 use crate::http::extract::{ApiJson, JsonBytes, PeerAddr, parse_json};
 use crate::http::{inflight, middleware};
-use crate::in_turn::in_turn;
+use crate::in_turn::{Io, in_turn};
 use crate::state::AppState;
 
 pub const BODY_LIMIT: usize = 1024 * 1024;
@@ -61,6 +63,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// stream of a terminal may be quiet for long, and a server that has lost its power says nothing.
 const QUIET: Duration = Duration::from_secs(25);
 const ASK_AGAIN: Duration = Duration::from_secs(10);
+
+/// A connection of this listener as hyper has it.
+type Connection = Io<TlsStream<TcpStream>>;
 
 /// An authenticated node (mTLS, see [`agent::authenticate`]).
 pub struct NodeCaller(pub Uuid);
@@ -428,11 +433,21 @@ async fn stream(
     };
     let upgrade = hyper::upgrade::on(&mut request);
     tokio::spawn(async move {
-        match upgrade.await {
-            // Whoever does not wait for it any more closes it.
-            Ok(stream) => drop(client.send(stream)),
-            Err(err) => tracing::debug!(error = %err, operation = %id, "the stream of a terminal did not come about"),
+        let stream = match upgrade.await.map(Upgraded::downcast::<Connection>) {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) => return tracing::error!(operation = %id, "the stream of a terminal is no connection of ours"),
+            Err(err) => {
+                return tracing::debug!(error = %err, operation = %id, "the stream of a terminal did not come about");
+            }
+        };
+        let tls = stream.io.into_inner().into_inner();
+        // The process ends with its stream. When it reads nothing, its server takes nothing either, and would hear of
+        // the end only behind everything that is still on its way. So that goes with the stream.
+        if let Err(err) = tls.get_ref().0.set_zero_linger() {
+            tracing::debug!(error = %err, "set_zero_linger failed");
         }
+        // Whoever does not wait for it any more closes it.
+        drop(client.send((stream.read_buf, tls)));
     });
     let headers = [(CONNECTION, "upgrade"), (UPGRADE, terminal::UPGRADE)];
     Ok((StatusCode::SWITCHING_PROTOCOLS, headers).into_response())
@@ -634,7 +649,7 @@ async fn serve_app(
                         req.extensions_mut().insert(PeerAddr(peer));
                         app.clone().oneshot(req)
                     });
-                    let (io, service) = in_turn(tls, TowerToHyperService::new(service));
+                    let (io, service): (Connection, _) = in_turn(tls, TowerToHyperService::new(service));
                     let connection = builder.serve_connection(io, service).with_upgrades();
                     tokio::pin!(connection);
                     let result = tokio::select! {

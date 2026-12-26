@@ -404,14 +404,22 @@ async fn whoever_may_not_have_one_reads_why() {
     assert!(s.audited("service.terminal_opened").await.is_empty());
     assert!(s.listed().await.is_empty());
 
-    // Those who may, four at once each. The fifth hears it before it has said what it wants.
+    // Those who may, four at once each. One more hears it before it has said what it wants, and a program that goes on
+    // and on before the upgrade.
     let mut open = Vec::new();
     for who in [&developer, &token] {
         for _ in 0..4 {
             open.push(joined(&s, at, who, s.staging).await);
         }
-        let (refused, problem) = Person::comes(at, &staging, who).await.refused().await;
-        assert_eq!((refused.as_str(), &problem["status"]), ("rate_limited", &json!(429)));
+        let mut told = Vec::new();
+        for _ in 0..4 {
+            told.push(Person::comes(at, &staging, who).await);
+        }
+        assert_eq!(status(connect_async(asks(at, &staging, who, origin, protocol)).await).0, 429);
+        for person in told {
+            let (refused, problem) = person.refused().await;
+            assert_eq!((refused.as_str(), &problem["status"]), ("rate_limited", &json!(429)));
+        }
     }
     // And eight in one instance, with the commands.
     let (refused, _) = Person::opens(at, &staging, owner, json!({})).await.refused().await;
@@ -506,13 +514,16 @@ async fn a_quiet_terminal_ends_and_so_does_one_whose_console_stops() {
     assert_eq!(server.hears().await, None);
     assert_eq!(audited(&s, "service.terminal_closed", 1).await[0]["problem"], "idle");
 
-    // One that is open, and one whose server has not come yet, when the console stops.
+    // One that is open, one whose server has not come yet, and one that has not said what it wants, when the console
+    // stops.
     let (person, mut server) = joined(&s, at, owner, s.staging).await;
     let waits = Person::opens(at, &path(&s, s.staging, s.worker), owner, json!({})).await;
     s.given().await;
+    let quiet = Person::comes(at, &path(&s, s.staging, s.worker), owner).await;
     app.state.fleet.begin_shutdown();
     assert_eq!(person.ends().await, ended(None, Some("unknown_end")));
     assert_eq!(waits.ends().await, ended(None, Some("unknown_end")));
+    assert_eq!(quiet.refused().await.0, "overloaded");
     assert_eq!(server.hears().await, None);
     audited(&s, "service.terminal_closed", 3).await;
     soon(oxarium_backend::http::to_end::drained()).await;
@@ -562,6 +573,32 @@ async fn a_server_can_refuse_or_break_off_or_never_come() {
     let closed = audited(&s, "service.terminal_closed", 9).await;
     assert_eq!((&closed[0]["exit_code"], &closed[0]["problem"]), (&json!(0), &Value::Null));
     assert!(s.listed().await.is_empty());
+    // When it knows no more than that either, there is nothing new to write down.
+    let (person, server) = joined(&s, at, owner, s.staging).await;
+    let given = s.listed().await[0].clone();
+    drop(server);
+    assert_eq!(person.ends().await, ended(None, Some("unknown_end")));
+    let closed = audited(&s, "service.terminal_closed", 10).await;
+    s.says(&given, "failed", Some("unknown_end"), Value::Null).await;
+    assert!(s.listed().await.is_empty());
+    assert_eq!(audited(&s, "service.terminal_closed", 10).await, closed);
+
+    // It ends before the console has written down that it runs.
+    let mut person = opens().await;
+    let given = s.given().await;
+    let mut busy = app.owner_db.begin().await.unwrap();
+    let ours = "SELECT id FROM service_commands WHERE NOT settled FOR UPDATE";
+    assert_eq!(sqlx::query(ours).fetch_all(&mut *busy).await.unwrap().len(), 1);
+    let mut server = Server::joins(&s, &given).await;
+    server.word(json!({ "started": {} })).await;
+    server.word(json!({ "ended": { "exit_code": 0, "problem": null } })).await;
+    assert_eq!(server.hears().await, None);
+    busy.rollback().await.unwrap();
+    let Said::Word(started) = person.hears().await else { panic!("not started") };
+    assert!(started["started"]["instance_id"].is_string(), "{started}");
+    assert_eq!(person.ends().await, ended(Some(0), None));
+    let closed = audited(&s, "service.terminal_closed", 11).await;
+    assert!(closed[0]["duration_s"].is_u64(), "{}", closed[0]);
 
     // What is no piece ends it as well, and what is no message.
     let (person, mut server) = joined(&s, at, owner, s.staging).await;
@@ -591,6 +628,35 @@ async fn a_server_can_refuse_or_break_off_or_never_come() {
     let late = s.node.stream(given["id"].as_str().unwrap()).await.unwrap_err();
     late.assert(404, "not_found");
     assert!(s.listed().await.iter().all(|listed| listed["id"] != given["id"]));
+}
+
+#[tokio::test]
+async fn what_runs_on_a_server_ends_when_that_is_taken_away() {
+    let _ = logs();
+    let s = Site::start().await;
+    let (app, owner) = (&s.app, &s.owner.auth);
+    hurry(app, Pace { look: Duration::from_millis(100), ..Pace::default() });
+    let at = listen(app).await;
+    let (person, mut server) = joined(&s, at, owner, s.staging).await;
+    // The server has heard of one command, and not of the other.
+    let body = json!({ "command": ["sleep", "60"], "wait_s": 0 });
+    s.run(owner, s.staging, &body).await.assert(StatusCode::CREATED, "");
+    s.given().await;
+    s.run(owner, s.staging, &body).await.assert(StatusCode::CREATED, "");
+
+    for drained in ["DELETE FROM instances", "UPDATE nodes SET status = 'draining'"] {
+        sqlx::query(drained).execute(&app.owner_db).await.unwrap();
+    }
+    let node: Uuid = sqlx::query_scalar("SELECT id FROM nodes").fetch_one(&app.owner_db).await.unwrap();
+    let path = format!("/v1/admin/nodes/{node}");
+    app.delete_json(&path, owner, json!({ "confirm_name": "compute-1" })).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(person.ends().await, ended(None, Some("unknown_end")));
+    assert_eq!(server.hears().await, None);
+    assert_eq!(audited(&s, "service.terminal_closed", 1).await[0]["problem"], "unknown_end");
+    let ends: Vec<Value> =
+        audited(&s, "service.exec_ended", 2).await.into_iter().map(|entry| entry["problem"].clone()).collect();
+    assert!(ends.contains(&json!("unknown_end")) && ends.contains(&json!("not_started")), "{ends:?}");
+    assert_eq!(s.count("SELECT count(*) FROM service_commands WHERE NOT settled").await, 0);
 }
 
 /// Nobody is left who could say how it ended, and the next minute gives it up.
@@ -704,6 +770,29 @@ async fn a_pause_holds_the_output_but_never_both_ways() {
     drop(soon(typing).await.unwrap());
 }
 
+/// More has been typed than anybody keeps on the way, the program has read nothing of it, and then the person leaves.
+#[tokio::test]
+async fn a_server_hears_of_the_end_before_it_has_read_everything() {
+    let _ = logs();
+    let s = Site::start().await;
+    hurry(&s.app, Pace { ping: Duration::from_millis(100), ..Pace::default() });
+    let at = listen(&s.app).await;
+    let (mut person, server) = joined(&s, at, &s.owner.auth, s.staging).await;
+    let much = Message::Binary([&[0], &[5; 32 * 1024][..]].concat().into());
+    while let Ok(sent) = tokio::time::timeout(Duration::from_secs(1), person.ws.send(much.clone())).await {
+        sent.unwrap();
+    }
+    drop(person);
+    let (tcp, _) = server.stream.get_ref();
+    soon(async {
+        while tcp.take_error().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(audited(&s, "service.terminal_closed", 1).await[0]["problem"], "client_gone");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_reader_slows_the_program_down_and_nothing_piles_up() {
     if !memory::alone("a_slow_reader_slows_the_program_down_and_nothing_piles_up") {
@@ -711,6 +800,7 @@ async fn a_slow_reader_slows_the_program_down_and_nothing_piles_up() {
     }
     const PIECE: usize = 32 * 1024;
     const PIECES: usize = 100 * 1024 * 1024 / PIECE;
+    const PINGS: usize = 600;
     let s = Site::start().await;
     let at = listen(&s.app).await;
     let (mut person, server) = joined(&s, at, &s.owner.auth, s.staging).await;
@@ -738,14 +828,28 @@ async fn a_slow_reader_slows_the_program_down_and_nothing_piles_up() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         assert!(before < PIECES / 2, "{before} of {PIECES} pieces have gone somewhere");
-        // What is typed gets there all the same.
+        // What is typed gets there all the same, and pings do. Of the answers that find no room the newest is kept.
+        let ping = |n: usize| format!("{n:125}").into_bytes();
+        for n in 1..=PINGS {
+            person.ws.feed(Message::Ping(ping(n).into())).await.unwrap();
+        }
         person.types(0, b"\x03").await;
         assert_eq!(soon(heard(&mut from)).await, Some((0, b"\x03".to_vec())));
 
-        for n in 0..PIECES {
-            let Said::Bytes(1, bytes) = person.hears().await else { panic!("no output") };
-            assert_eq!((bytes.len(), &bytes[..8]), (PIECE, &(n as u64).to_be_bytes()[..]));
+        let (mut pieces, mut pongs, mut newest) = (0, 0, Vec::new());
+        while pieces < PIECES {
+            match soon(person.ws.next()).await.unwrap().unwrap() {
+                Message::Binary(piece) => {
+                    let which = (pieces as u64).to_be_bytes();
+                    assert_eq!((piece.len(), piece[0], &piece[1..9]), (1 + PIECE, 1, &which[..]));
+                    pieces += 1;
+                }
+                Message::Pong(answer) => (pongs, newest) = (pongs + 1, answer.to_vec()),
+                Message::Ping(_) => {}
+                other => panic!("{other:?}"),
+            }
         }
+        assert!(pongs < PINGS && newest == ping(PINGS), "{pongs} of {PINGS} answers waited");
         assert_eq!(person.ends().await, ended(Some(0), None));
         program.await.unwrap();
         before

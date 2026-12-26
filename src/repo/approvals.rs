@@ -35,6 +35,7 @@ struct ApprovalRow {
     data_api: Option<Value>,
     detail: Option<String>,
     exec: Option<Value>,
+    sql: Option<String>,
     #[sqlx(try_from = "String")]
     status: ApprovalStatus,
     requested_by_type: String,
@@ -76,6 +77,7 @@ impl From<ApprovalRow> for Approval {
                 data_api: r.data_api,
                 detail: r.detail,
                 exec: r.exec,
+                sql: r.sql,
             },
             requested_by: Actor::from_columns(&r.requested_by_type, r.requested_by_id, r.requested_by_name),
             requested_at: r.requested_at,
@@ -150,7 +152,8 @@ pub struct DatabaseTarget<'a> {
     pub db_ref: &'a str,
     /// Shown to approvers ([`DETAIL_MAX`]).
     pub detail: String,
-    /// What to apply on approval (restore target, role, extension).
+    /// What to apply on approval (restore target, role, extension). Of a `database.query`: the whole statement (`sql`),
+    /// which approvers read.
     pub params: Value,
     /// Retry-gated actions: SHA-256 of the normalized request.
     pub fingerprint: Option<[u8; 32]>,
@@ -217,6 +220,7 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, 
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
                 a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
                 a.detail, CASE WHEN a.action = 'service.exec' THEN a.params END AS exec, \
+                CASE WHEN a.action = 'database.query' THEN a.params ->> 'sql' END AS sql, \
                 CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
@@ -241,7 +245,7 @@ pub async fn list(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
                 a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
-                a.detail, NULL::jsonb AS exec, \
+                a.detail, NULL::jsonb AS exec, NULL::text AS sql, \
                 CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \

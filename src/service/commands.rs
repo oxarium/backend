@@ -37,13 +37,17 @@ const ENV_MAX_BYTES: usize = 32 * 1024;
 const STDIN_MAX_BYTES: usize = 64 * 1024;
 const TIMEOUT_S: RangeInclusive<i64> = 1..=3600;
 const WAIT_S: RangeInclusive<i64> = 0..=25;
-/// Processes at once, in one instance and on one server.
+/// Processes at once, in one instance and on one server: half of the server's places are one workspace's at most.
 const PER_INSTANCE: i64 = 8;
+const PER_WORKSPACE: i64 = 16;
 const PER_SERVER: i64 = 32;
 /// What waits at once for one server: an agent takes a desired state of 8 MiB at most.
 const WAITING_MAX_BYTES: i64 = 2 * 1024 * 1024;
 /// So many characters of a command stand in the audit log.
 const AUDIT_CHARS: usize = 1000;
+/// Nothing is started any more for a call that has waited so long: it may take 75 s ([`crate::http`]), and then its
+/// caller would hear of a failure while the command runs.
+const TOO_LATE: Duration = Duration::from_secs(45);
 
 fn not_running(why: impl Into<String>) -> AppError {
     AppError::conflict(ErrorCode::ServiceNotRunning, why)
@@ -268,9 +272,12 @@ pub(super) async fn send(state: &AppState, going: Going<'_>) -> AppResult<Comman
         }
     }
     repo::fleet::lock_nodes(&mut tx, &[target.node_id]).await?;
-    let busy = repo::commands::busy(&mut *tx, target.node_id, target.id).await?;
+    let busy = repo::commands::busy(&mut *tx, target.node_id, target.id, env.workspace_id).await?;
     if busy.in_instance >= PER_INSTANCE {
         return Err(too_many(format!("{PER_INSTANCE} commands run in this instance already.")));
+    }
+    if busy.of_workspace >= PER_WORKSPACE {
+        return Err(too_many(format!("{PER_WORKSPACE} commands of this workspace run on this server already.")));
     }
     if busy.on_node >= PER_SERVER || busy.bytes > WAITING_MAX_BYTES {
         return Err(server_is_full());
@@ -330,6 +337,7 @@ pub async fn run(
     request: CreateCommandRequest,
     slot: Option<&Slot>,
 ) -> AppResult<Outcome<ServiceCommand>> {
+    let begun = Instant::now();
     let (env, access) = compute_access(state, caller, environment_id).await?;
     admit(caller, &env, &access)?;
     ensure_enabled(state)?;
@@ -358,7 +366,9 @@ pub async fn run(
         }
     };
 
-    let until = Instant::now() + wait;
+    if begun.elapsed() > TOO_LATE {
+        return Err(AppError::overloaded());
+    }
     let id = Uuid::now_v7();
     let (audit, env, rt, target) = (&audit, &env, &rt, &target);
     let command = send(state, Going { id, audit, env, rt, target, asked: &asked, approval, console_id: None }).await?;
@@ -366,7 +376,7 @@ pub async fn run(
 
     // It may run from here on, so nothing that goes wrong is an error of this call any more: somebody would run it
     // again. Only what its server has not taken is one.
-    let command = exec::ended(state, command, until, slot).await;
+    let command = exec::ended(state, command, begun + wait, slot).await;
     if let Some(refusal) = command.refused.as_deref().and_then(refusal) {
         if let Err(err) = repo::commands::delete(&state.db, id).await {
             tracing::warn!(command = %id, error = ?err, "deleting a command that was refused failed");

@@ -6,14 +6,12 @@
 use std::time::Duration;
 
 use axum::extract::ws::WebSocket;
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 use crate::compute::model::StartTerminal;
-use crate::compute::terminal::{Client, End, Expected, LAST_OUTPUT, LAST_WORD, join};
+use crate::compute::terminal::{Client, End, Expected, LAST_OUTPUT, LAST_WORD, Stream, join};
 use crate::compute::{ensure_enabled, exec};
 use crate::db::tunnel::{PER_ACTOR, Slot};
 use crate::error::{AppError, AppResult};
@@ -40,8 +38,8 @@ pub struct Opening {
     pub audit: AuditCtx,
     pub environment_id: Uuid,
     pub service_id: Uuid,
-    /// `None`: this person or token has as many open as they may.
-    pub place: Option<Slot>,
+    /// `Err`: this person or token has as many open as they may, and a place to read that.
+    pub place: Result<Slot, Slot>,
     pub request_id: String,
 }
 
@@ -94,7 +92,7 @@ pub async fn serve(state: AppState, opening: Opening, socket: WebSocket) {
         Ok(stream) => {
             let pace = state.compute.exec.terminals.pace();
             let over = over(&state, &opening, &open, pace.look);
-            join(&mut client, TokioIo::new(stream), open.instance_id, pace, over).await
+            join(&mut client, stream, open.instance_id, pace, over).await
         }
         Err(end) => {
             // From now on its server asks in vain, and starts nothing.
@@ -130,11 +128,16 @@ async fn refuse(state: &AppState, client: Client, refusal: &AppError, request_id
 
 /// `None`: the client has gone.
 async fn open(state: &AppState, opening: &Opening, client: &mut Client) -> Option<AppResult<Open>> {
-    if opening.place.is_none() {
+    if opening.place.is_err() {
         let why = format!("At most {PER_ACTOR} terminals may be open at once.");
         return Some(Err(AppError::rate_limited(60).with_detail(why)));
     }
-    Some(match client.start().await? {
+    let start = tokio::select! {
+        start = client.start() => start?,
+        // Nothing has been asked for yet, and a stop does not wait for that.
+        () = stops(state) => return Some(Err(AppError::overloaded())),
+    };
+    Some(match start {
         Ok(start) => place(state, opening, start).await,
         Err(refusal) => Err(refusal),
     })
@@ -167,7 +170,7 @@ async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> App
 }
 
 /// The stream of its server, or why there is none.
-async fn stream(state: &AppState, open: &mut Open, client: &mut Client) -> Result<Upgraded, End> {
+async fn stream(state: &AppState, open: &mut Open, client: &mut Client) -> Result<Stream, End> {
     let word = |word: String| End::Process { exit_code: None, problem: Some(word) };
     loop {
         let now = Instant::now();
