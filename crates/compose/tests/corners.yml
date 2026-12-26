@@ -102,6 +102,8 @@ services:
   b: {image: x, mem_limit: 1048576, cpus: '1.25', deploy: {resources: {limits: {memory: 1024k, cpus: 1.25}}}}
   c: {image: x, deploy: {resources: {limits: {memory: 256M, cpus: '0.1'}}}}
   d: {image: x, mem_limit: 64m, deploy: {resources: {reservations: {memory: 1m}}}}
+  e: {image: x, mem_reservation: 32m, cpus: 2, deploy: {resources: {reservations: {memory: 32m, cpus: '0.5'}}}}
+  f: {image: x, mem_reservation: 0.5g, deploy: {resources: {limits: {memory: 1g}}}}
 ### times
 services:
   a:
@@ -247,6 +249,8 @@ services: {a: {image: x, command: [echo, 2026-12-26]}}
 services: {a: {image: x, cpus: 1, deploy: {resources: {limits: {memory: 1m}}}}}
 ### refused: distinct memory
 services: {a: {image: x, mem_limit: 2m, deploy: {resources: {limits: {memory: 1m}}}}}
+### refused: distinct reservations
+services: {a: {image: x, mem_reservation: 2m, deploy: {resources: {reservations: {cpus: '1'}}}}}
 ### refused: a name of one letter
 services: {a: {image: x, container_name: b}}
 ### refused: below zero

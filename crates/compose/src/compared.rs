@@ -98,9 +98,11 @@ fn theirs(service: &Json, all: &Json) -> Map<String, Json> {
     ] {
         put(key, service[key].clone());
     }
-    let limits = &service["deploy"]["resources"]["limits"];
+    let resources = &service["deploy"]["resources"];
+    let limits = &resources["limits"];
     let first = |one: &Json, other: &Json| if one.is_null() { other.clone() } else { one.clone() };
     put("memory", first(&service["mem_limit"], &limits["memory"]));
+    put("reserved", first(&service["mem_reservation"], &resources["reservations"]["memory"]));
     put("cpus", first(&service["cpus"], &limits["cpus"]).as_f64().into());
     let list = |key: &str| service[key].as_array().cloned().unwrap_or_default();
     let kind = |volume: &Json| volume["type"].as_str().unwrap_or_default().to_owned();
@@ -241,6 +243,7 @@ fn ours(service: &Service) -> Map<String, Json> {
     put("stop_grace_period", service.stop_grace_period.map_or(Json::Null, |t| time(t).into()));
     put("shm_size", size(service.shm_size));
     put("memory", size(service.memory));
+    put("reserved", size(service.reserved));
     put("cpus", service.cpus.map_or(Json::Null, small));
     put("hostname", text(&service.hostname));
     put("restart", service.restart.as_deref().filter(|r| !r.is_empty()).map_or(Json::Null, Json::from));

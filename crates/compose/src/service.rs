@@ -74,6 +74,8 @@ pub(crate) struct Service {
     pub expose: Vec<(Port, Place)>,
     pub cpus: Option<f64>,
     pub memory: Option<i64>,
+    /// `mem_reservation`, or what `deploy` reserves.
+    pub reserved: Option<i64>,
     /// `no`, `always`, `unless-stopped`, `on-failure`, or `on-failure:3`.
     pub restart: Option<String>,
     /// The names that matter outside of `environment`.
@@ -147,10 +149,8 @@ pub(crate) struct Health {
 fn not_followed(key: &str) -> Option<&'static str> {
     Some(match key {
         "blkio_config" | "cpu_count" | "cpu_percent" | "cpu_period" | "cpu_quota" | "cpu_rt_period"
-        | "cpu_rt_runtime" | "cpu_shares" | "cpuset" | "mem_reservation" | "mem_swappiness" | "memswap_limit"
-        | "oom_kill_disable" | "oom_score_adj" | "pids_limit" | "storage_opt" => {
-            "This limit has no effect. `mem_limit` and `cpus` have"
-        }
+        | "cpu_rt_runtime" | "cpu_shares" | "cpuset" | "mem_swappiness" | "memswap_limit" | "oom_kill_disable"
+        | "oom_score_adj" | "pids_limit" | "storage_opt" => "This limit has no effect. `mem_limit` and `cpus` have",
         "cap_drop" => "The container keeps the few rights that every app here has",
         "dns" | "dns_opt" | "dns_search" => "The server's own DNS answers",
         "domainname" | "mac_address" => "This has no effect here",
@@ -280,6 +280,7 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
             "networks" => networks(r, id, path, &shared.networks, &mut s)?,
             "cpus" => s.cpus = r.decimal(id, path)?.filter(|n| *n != 0.0),
             "mem_limit" => s.memory = r.bytes(id, path)?.filter(|n| *n != 0),
+            "mem_reservation" => s.reserved = r.bytes(id, path)?.filter(|n| *n != 0),
             "restart" => s.restart = Some(r.text(id, path)?.to_string()),
             "scale" => scale = r.integer(id, path)?.map(|n| (n, place)),
             "deploy" => deployed = deploy(r, id, path)?,
@@ -325,20 +326,25 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
         return Err(r.refused(&Path::TOP.key("scale"), place, message));
     }
     instances(r, scale.map(|n| ("scale", n)).or(deployed.replicas.map(|n| ("deploy.replicas", n))), &mut s)?;
+    // Compose compares them as they are: a limit that only one of the two has is another one.
+    let differs = |key: &str, other: &str, place: Place| {
+        let message = format!("`{key}` and `deploy.resources.{other}` say two different things. Take one of them out");
+        Err(r.refused(&Path::TOP.key(key), place, message))
+    };
     if let Some(limits) = deployed.limits {
-        // Compose compares them as they are: a limit that only one of the two has is another one.
-        let differs = |key: &str| {
-            let message =
-                format!("`{key}` and `deploy.resources.limits` say two different things. Take one of them out");
-            Err(r.refused(&Path::TOP.key(key), limits, message))
-        };
         if s.cpus.is_some_and(|n| n as f32 != deployed.cpus.unwrap_or_default() as f32) {
-            return differs("cpus");
+            return differs("cpus", "limits", limits);
         }
         if s.memory.is_some_and(|n| n != deployed.memory.unwrap_or_default()) {
-            return differs("mem_limit");
+            return differs("mem_limit", "limits", limits);
         }
         (s.cpus, s.memory) = (deployed.cpus, deployed.memory);
+    }
+    if let Some(reservations) = deployed.reservations {
+        if s.reserved.is_some_and(|n| n != deployed.reserved.unwrap_or_default()) {
+            return differs("mem_reservation", "reservations", reservations);
+        }
+        s.reserved = deployed.reserved;
     }
     let condition = deployed.condition.as_deref().unwrap_or_default();
     s.restart = restart(s.restart.as_deref().unwrap_or_default(), condition, deployed.attempts);
@@ -380,6 +386,7 @@ impl Service {
             expose: Vec::new(),
             cpus: None,
             memory: None,
+            reserved: None,
             restart: None,
             uses: Vec::new(),
             notes: Vec::new(),
@@ -1019,6 +1026,9 @@ struct Deploy {
     limits: Option<Place>,
     cpus: Option<f64>,
     memory: Option<i64>,
+    /// The same for `resources.reservations`.
+    reservations: Option<Place>,
+    reserved: Option<i64>,
     replicas: Option<(i64, Place)>,
     condition: Option<Arc<str>>,
     attempts: Option<i64>,
@@ -1067,6 +1077,8 @@ fn resources(r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>, deploy: &mut Deplo
         let path = &path.key(&entry.key);
         if limits {
             deploy.limits = Some(entry.place);
+        } else {
+            deploy.reservations = Some(entry.place);
         }
         for entry in r.map(entry.value, path)? {
             let path = &path.key(&entry.key);
@@ -1080,7 +1092,8 @@ fn resources(r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>, deploy: &mut Deplo
                     let message = "This limit has no effect. `memory` and `cpus` have";
                     r.note(Code::NotFollowed, path, entry.place, message);
                 }
-                "cpus" | "memory" => {}
+                "memory" => deploy.reserved = r.bytes(entry.value, path)?,
+                "cpus" => {}
                 "pids" if limits => {}
                 "devices" | "generic_resources" if !limits => {}
                 key if key.starts_with("x-") => {}

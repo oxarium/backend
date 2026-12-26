@@ -92,7 +92,7 @@ fn an_app_of_the_catalogue() {
     let umami = &first.services[0];
     assert!(umami.role == Role::Web && umami.port == Some(3000) && umami.wave == 0 && !umami.job);
     assert_eq!((umami.waits_for[0].service.as_str(), umami.waits_for[0].until), ("db", Until::Healthy));
-    assert_eq!((umami.cpu_millis, umami.memory_bytes, umami.hostname.as_str()), (1000, 512 << 20, "umami"));
+    assert_eq!((umami.cpu_millis, umami.memory_bytes, umami.hostname.as_str()), (250, 256 << 20, "umami"));
 
     // Once the project has its values.
     let kept = values(&[("DB_PASSWORD", "s3"), ("APP_SECRET", "abc"), ("LOG", "debug")]);
@@ -283,6 +283,32 @@ fn the_web_page() {
         let settings = self::settings(settings);
         assert_eq!(said(&plan(two, &Given { settings: Some(&settings), ..given }).errors), [wanted]);
     }
+}
+
+#[test]
+fn memory_and_cpus() {
+    let file = "
+services:
+  a: { image: x, ports: [80] }
+  b: { image: x, mem_limit: 128m, cpus: 0.1 }
+  c: { image: x, mem_limit: 4g, mem_reservation: 1g, cpus: 2 }
+  d: { image: x, deploy: { resources: { limits: { memory: 8m }, reservations: { memory: 1m } } } }
+";
+    let memory = |plan: &Plan| -> Vec<_> {
+        plan.services.iter().map(|s| (s.memory_bytes >> 20, s.memory_max_bytes.map(|n| n >> 20))).collect()
+    };
+    let cpus = |plan: &Plan| -> Vec<_> { plan.services.iter().map(|s| (s.cpu_millis, s.cpu_max_millis)).collect() };
+    let own = plan(file, &Given::default());
+    // Without a limit there is none, and with one it never counts more than that.
+    assert_eq!(memory(&own), [(256, None), (128, Some(128)), (1024, Some(4096)), (16, Some(16))]);
+    assert_eq!(cpus(&own), [(250, None), (100, Some(100)), (250, Some(2000)), (250, None)]);
+    assert_eq!((own.memory_bytes, said(&own.notes)), (Some(1025 << 20), vec![]));
+    assert_eq!(plan(UMAMI, &Given::default()).memory_bytes, None);
+    // What the settings say is for all containers together.
+    let settings = settings(r#"{"memory": 800}"#);
+    let settled = plan(file, &Given { settings: Some(&settings), ..Given::default() });
+    assert_eq!(memory(&settled), [(200, None), (128, Some(128)), (1024, Some(4096)), (16, Some(16))]);
+    assert_eq!(settled.memory_bytes, Some(800 << 20));
 }
 
 #[test]

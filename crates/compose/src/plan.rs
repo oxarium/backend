@@ -117,6 +117,8 @@ pub struct Plan {
     /// Values that have to be kept with the project.
     pub keep: Vec<(String, Arc<str>)>,
     pub login: Option<Login>,
+    /// What the app takes in normal use, where its settings or its file say so.
+    pub memory_bytes: Option<u64>,
 }
 
 /// One container.
@@ -153,8 +155,15 @@ pub struct Service {
     pub job: bool,
     /// None: its web port has to answer, and without one it is enough that it runs.
     pub health: Option<Health>,
+    /// What it counts when somebody reckons what fits on a server, and its share while the CPUs are
+    /// busy.
     pub cpu_millis: u32,
+    /// The file's own cap.
+    pub cpu_max_millis: Option<u32>,
+    /// What it counts when somebody reckons what fits on a server, and no limit.
     pub memory_bytes: u64,
+    /// The file's own limit. None: it may take what the server has, as with Docker Compose.
+    pub memory_max_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +357,7 @@ impl Plan {
             make: told.make,
             keep: told.keep,
             login,
+            memory_bytes: built.memory_bytes,
         })
     }
 }

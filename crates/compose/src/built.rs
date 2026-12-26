@@ -27,12 +27,20 @@ const GROUPS_MAX: usize = 32;
 /// The variables, files and commands of all services together. A server's agent gets those of all its
 /// apps in one message, which has an end.
 const APP_BYTES_MAX: usize = 512 * 1024;
+/// What a container counts of which nobody says what it needs.
+const CPU_MILLIS: u32 = 250;
+const MEMORY: u64 = 256 << 20;
+/// The least that one counts, and the least that lets one start whatever the file says.
+const MEMORY_MIN: u64 = 32 << 20;
+const MEMORY_LIMIT_MIN: u64 = 16 << 20;
+const MEMORY_LIMIT_MAX: u64 = 1 << 40;
 
 /// What is to be run.
 pub(crate) struct Built {
     pub services: Vec<Service>,
     pub volumes: Vec<Volume>,
     pub databases: Vec<Database>,
+    pub memory_bytes: Option<u64>,
 }
 
 impl Built {
@@ -44,7 +52,7 @@ impl Built {
         notes: &mut Vec<Finding>,
         errors: &mut Vec<Finding>,
     ) -> Self {
-        let mut built = Self { services: Vec::new(), volumes: Vec::new(), databases: Vec::new() };
+        let mut built = Self { services: Vec::new(), volumes: Vec::new(), databases: Vec::new(), memory_bytes: None };
         let started = &shape.services;
         let (mut names, lost) = names::inside(started);
         for n in lost {
@@ -81,6 +89,12 @@ impl Built {
         let waits = |n: usize| started[containers[n]].depends_on.iter().map(|d| &*d.service);
         let waves = order::waves(&labels, waits).unwrap_or_else(|_| vec![0; labels.len()]);
         let known: HashSet<&str> = started.iter().map(|s| &*s.name).collect();
+        let size = |bytes: Option<i64>| bytes.and_then(|n| u64::try_from(n).ok()).map(|n| n.min(MEMORY_LIMIT_MAX));
+        // `memory` of the settings is that of all containers together.
+        let all_of_them = given.settings.and_then(|s| s.memory).map(|mib| u64::from(mib) << 20);
+        let share = all_of_them.map(|bytes| bytes / containers.len().max(1) as u64);
+        let reserved = containers.iter().filter_map(|n| size(started[*n].reserved)).sum::<u64>();
+        built.memory_bytes = all_of_them.or(Some(reserved).filter(|bytes| *bytes > 0));
         for (at, n) in containers.into_iter().enumerate() {
             let service = started[n];
             notes.extend(service.notes.iter().cloned());
@@ -94,6 +108,9 @@ impl Built {
             let job = web.is_none()
                 && (shape.awaited(n, service::Condition::Completed)
                     || (quiet && service.restart.as_deref() == Some("no") && !healthy));
+            let cpu_max_millis = service.cpus.map(|n| (n * 1000.0).round().clamp(10.0, 256_000.0) as u32);
+            let memory_max_bytes = size(service.memory).map(|n| n.max(MEMORY_LIMIT_MIN));
+            let counted = size(service.reserved).or(share).unwrap_or(MEMORY);
             let (command, args) = process(service, image);
             let mut mounts = built.mounts(&mut said);
             if let Some(image) = image.filter(|_| !job) {
@@ -140,8 +157,10 @@ impl Built {
                 wave: waves[at],
                 job,
                 health: health(service, image.and_then(|i| i.health.as_ref()).filter(|_| healthy)),
-                cpu_millis: service.cpus.map_or(1000, |n| (n * 1000.0).round().clamp(10.0, 256_000.0) as u32),
-                memory_bytes: service.memory.and_then(|n| u64::try_from(n).ok()).map_or(512 << 20, |n| n.max(16 << 20)),
+                cpu_millis: cpu_max_millis.map_or(CPU_MILLIS, |most| most.min(CPU_MILLIS)),
+                cpu_max_millis,
+                memory_bytes: counted.max(MEMORY_MIN).min(memory_max_bytes.unwrap_or(MEMORY_LIMIT_MAX)),
+                memory_max_bytes,
             });
         }
         if built.services.iter().map(bytes).sum::<usize>() > APP_BYTES_MAX {
