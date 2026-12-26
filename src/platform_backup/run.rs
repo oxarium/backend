@@ -301,7 +301,10 @@ async fn attempt(config: &Config, db: &Db, opts: &Options, row: &mut Option<Uuid
     *row = Some(id);
     // The keys of the apps' backups that this one is the first to have: read before the dump begins.
     let keys = crate::repo::app_backups::unsaved_keys(db).await.map_err(|e| format!("database: {e}"))?;
-    let started = OffsetDateTime::now_utc();
+    let started = match &s3 {
+        Some(s3) => a_second_of_its_own(s3).await?,
+        None => OffsetDateTime::now_utc(),
+    };
     let (object, bytes) = write(config, db, opts, s3.as_ref(), &ours, started).await?;
     if s3.is_some() {
         crate::repo::app_backups::keys_saved(db, &keys).await.map_err(|e| format!("database: {e}"))?;
@@ -359,6 +362,24 @@ async fn fingerprint(db: &Db, key: &RecoveryKey, epoch: i64) -> Result<String, S
     Ok(format!("{}/{epoch}/{}/{row}", key.id_hex(), last_migration()))
 }
 
+/// When this run begins. Its object is named after the second, and none is written twice: a run in the second of the
+/// last one waits for the next.
+async fn a_second_of_its_own(s3: &S3Client) -> Result<OffsetDateTime, String> {
+    let mut waited = 0;
+    loop {
+        let now = OffsetDateTime::now_utc();
+        let object = retention::object_key(now);
+        if s3.size(&object).await.map_err(|e| format!("bucket: {e}"))?.is_none() {
+            return Ok(now);
+        }
+        if waited == 3 {
+            return Err(format!("{object} exists already"));
+        }
+        waited += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Dumps, seals and stores one backup; the object's name (or the file) and its bytes.
 async fn write(
     config: &Config,
@@ -412,10 +433,6 @@ async fn write(
         }
         (_, Some(s3)) => {
             let object = retention::object_key(started);
-            // Never written twice (a run in the same second as the last one waits for the next).
-            if s3.size(&object).await.map_err(|e| format!("bucket: {e}"))?.is_some() {
-                return Err(format!("{object} exists already"));
-            }
             let len = format::sealed_len(parts.plain_len(dump_len));
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             let producer = tokio::task::spawn_blocking(move || {
