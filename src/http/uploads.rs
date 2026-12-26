@@ -285,7 +285,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             slow.write_all(&vec![b'a'; LONG / 10]).await.unwrap();
         }
-        slow.write_all(&vec![b'a'; LONG % 10]).await.unwrap();
+        slow.write_all(&[b'a'; LONG % 10]).await.unwrap();
         let slow = answer(&mut slow).await;
         assert_eq!((slow.status, slow.text.as_str()), (200, "6291456"));
         assert!(began.elapsed() > 2 * LIMIT - Duration::from_millis(1), "{:?}", began.elapsed());
