@@ -33,7 +33,7 @@ use crate::http::extract::ApiJson;
 use crate::repo;
 use crate::repo::enduser::{OfEnvironment, SecretKeyOwner};
 use crate::state::AppState;
-use crate::validation::{Page, TimePageRequest, Validator};
+use crate::validation::{Page, TimePageRequest, Validator, time_cursor};
 
 /// Largest JSON body of these calls (50 attributes of up to 8 KiB JSON
 /// would not fit; the definitions keep real writes far below).
@@ -243,8 +243,8 @@ async fn list_users(
     let filter =
         Filter { email, attribute, before_joined: page.before, limit: page.fetch_limit(), ..Filter::default() };
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-    let rows = users::list_of_project(&mut conn, key.project_id, &filter).await?;
-    let page = Page::from_rows_by_time(rows, page, |account| Some((account.joined_at, account.id)));
+    let listed = users::list_of_project(&mut conn, key.project_id, &filter).await?;
+    let page = listed.page(page.limit, |account| time_cursor(account.joined_at, account.id));
     Ok(Json(Page { data: page.data.into_iter().map(|account| account.user).collect(), next_cursor: page.next_cursor }))
 }
 

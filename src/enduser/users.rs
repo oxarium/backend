@@ -20,6 +20,7 @@ use crate::db::pgwire::Statement;
 use crate::enduser::attributes::{Definition, Write};
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
+use crate::validation::LongRows;
 use crate::wsdb::{Conn, DbResult, ToParam, epoch, rows, statement};
 
 /// The attributes a project sees of the user `user` (SQL expressions):
@@ -280,8 +281,9 @@ crate::columns! {
 
 /// Accounts of a project, the newest first: by when they joined, then by
 /// id (an imported account keeps its old id and its old time). Served by
-/// `consents_project_idx (project_id, granted_at)`.
-pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<Vec<Listed>> {
+/// `consents_project_idx (project_id, granted_at)`. An account may have a
+/// hundred attributes of 8 KiB: a page of long ones ends early.
+pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<LongRows<Listed>> {
     let mut params = params![project_id];
     let mut filters = filter_sql(f, ACCOUNT_ID, "c.user_id", "c.email", &mut params);
     filters.push_str(&joined_before(f, ACCOUNT_ID, &mut params));
@@ -293,9 +295,10 @@ pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> D
         Listed::select("$1::uuid"),
         params.len()
     );
-    let mut listed = Vec::new();
+    let mut listed = LongRows::default();
     let each = |account: Listed| {
-        listed.push(account);
+        let bytes = account.user.get().len();
+        listed.push(account, bytes);
         Ok(())
     };
     conn.run_each(&[statement(&sql, params)], each).await?;
