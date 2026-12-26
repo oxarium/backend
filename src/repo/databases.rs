@@ -2023,7 +2023,8 @@ pub async fn attention(db: impl PgExecutor<'_>, after: Option<Uuid>, limit: i64)
              OR (d.status = 'provisioning' AND i.state_generation = i.generation) \
              OR (d.status = 'ready' AND i.state = 'failed' AND i.state_generation = i.generation) \
              OR (d.status = 'failed' AND i.state IN ('running', 'sleeping') AND i.state_generation = i.generation \
-                 AND (d.status_message IS NULL OR d.status_message = 'node_down')) \
+                 AND (d.status_message IS NULL OR d.status_message = 'node_down' \
+                      OR (d.kind = 'apps' AND d.status_message IN ('provision_failed', 'image_pull_failed')))) \
              OR (d.maintenance->>'reason' = 'node_lost' \
                  AND NOT coalesce((d.maintenance->>'started')::boolean, false))) \
          ORDER BY d.id LIMIT $2",

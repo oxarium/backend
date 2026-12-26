@@ -1,8 +1,9 @@
 //! The database controller (database.md "Lifecycle"): places instances,
 //! drives provisioning, restore and move (make-before-break), reacts to
 //! node failure and drains, acts on operation results, keeps `ingress_from`
-//! in step with the routers, deletes released volumes after 24 h and queues
-//! system migrations.
+//! in step with the routers, deletes released volumes after 24 h, tells the
+//! Postgres of a workspace's apps which databases it has, and queues system
+//! migrations.
 //!
 //! It runs inside the scheduler loop under the scheduler's advisory lock
 //! (one controller in the cluster at a time, and placements never race the
@@ -21,6 +22,7 @@ use crate::db::{migrations, spec, window};
 use crate::domain::{Actor, DatabaseKind, DatabaseTier, NodeHealth, NodeStatus, Pool};
 use crate::error::{AppError, AppResult};
 use crate::fleet::scheduler::{Placed, Room, SchedNode, Share, place_as, pool_of};
+use crate::repo::app_databases::SpecRow;
 use crate::repo::data_api::DataApiRow;
 use crate::repo::databases::{CredentialRow, DatabaseRow, DbInstanceRow};
 use crate::repo::{self, audit::Resource};
@@ -183,6 +185,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     let retain_full = retain_full_of(windows);
     let storage = crate::db::storage::of(&mut *conn, state).await?;
+    let apps = apps_of(conn, &row).await?;
     let mut changed = BTreeSet::new();
     for inst in &instances {
         let spec = spec::build(&spec::SpecInput {
@@ -202,13 +205,24 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
                 crate::fleet::DATA_API_SINCE,
             ),
             data_api: data_api.as_ref(),
+            apps: &apps,
             server_disk: crate::limits::database(&state.config, row.tier).quota_bytes.is_none(),
         });
         if repo::databases::set_instance_spec(conn, inst.id, &spec, cpu, memory).await? {
             changed.insert(inst.node_id);
         }
     }
-    Ok(repo::fleet::bump_generations(conn, &changed.into_iter().collect::<Vec<_>>(), false).await?)
+    let bumped = repo::fleet::bump_generations(conn, &changed.into_iter().collect::<Vec<_>>(), false).await?;
+    repo::app_databases::told(&mut *conn, &apps).await?;
+    Ok(bumped)
+}
+
+/// The databases of the apps in a Postgres of the kind `apps`; no other has any.
+async fn apps_of(conn: &mut PgConnection, row: &DatabaseRow) -> AppResult<Vec<SpecRow>> {
+    if row.kind != DatabaseKind::Apps {
+        return Ok(Vec::new());
+    }
+    Ok(repo::app_databases::for_spec(&mut *conn, row.id).await?)
 }
 
 /// The project's Data API setting for a project database, and its credentials as they are after
@@ -267,6 +281,10 @@ pub(super) async fn create_instance(
         Some(left) => Some(left),
         None => crate::db::storage::of(&mut *conn, state).await?,
     };
+    let apps = apps_of(conn, row).await?;
+    // The first instance has all that its specs have to say. Beside another, that one is told
+    // first ([`tell_apps`]).
+    let first = row.instance_id.is_none() && row.target_instance_id.is_none() && !spec::throwaway(&init);
     let spec = spec::build(&spec::SpecInput {
         db: row,
         credentials: &credentials,
@@ -284,6 +302,7 @@ pub(super) async fn create_instance(
             crate::fleet::DATA_API_SINCE,
         ),
         data_api: data_api.as_ref(),
+        apps: &apps,
         server_disk: crate::limits::database(&state.config, row.tier).quota_bytes.is_none(),
     });
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
@@ -301,6 +320,9 @@ pub(super) async fn create_instance(
         },
     )
     .await?;
+    if first {
+        repo::app_databases::told(&mut *conn, &apps).await?;
+    }
     Ok(id)
 }
 
@@ -311,6 +333,8 @@ pub(super) struct Capacity {
     arch: HashMap<Uuid, String>,
     /// Disk at 80 % or more: no new database (blog #10).
     disk_full: Vec<Uuid>,
+    /// Their agent does not know the databases of apps ([`crate::fleet::APPS_SINCE`]).
+    without_apps: Vec<Uuid>,
 }
 
 impl Capacity {
@@ -319,7 +343,19 @@ impl Capacity {
         let used = repo::databases::node_usage(&mut *conn).await?.into_iter().map(|(n, c, m)| (n, (c, m))).collect();
         let arch = repo::databases::node_arches(&mut *conn).await?.into_iter().collect();
         let disk_full = repo::databases::disk_full_nodes(&mut *conn).await?;
-        Ok(Self { nodes, used, arch, disk_full })
+        let mut without_apps = Vec::new();
+        for (node, version) in repo::app_databases::agents(&mut *conn).await? {
+            if !crate::fleet::agent_knows(version.as_deref(), crate::fleet::APPS_SINCE) {
+                without_apps.push(node);
+            }
+        }
+        Ok(Self { nodes, used, arch, disk_full, without_apps })
+    }
+
+    /// Nodes that take no new instance of `row`, besides those the caller excludes.
+    fn closed_to(&self, row: &DatabaseRow) -> impl Iterator<Item = Uuid> {
+        let without_apps = if row.kind == DatabaseKind::Apps { &self.without_apps[..] } else { &[] };
+        self.disk_full.iter().chain(without_apps).copied()
     }
 
     /// Nodes a database whose data files were written on `source` must not
@@ -347,7 +383,7 @@ impl Capacity {
         let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
         let pool = row.tier.pool();
         let mut exclude = exclude.to_vec();
-        exclude.extend(&self.disk_full);
+        exclude.extend(self.closed_to(row));
         let node = match preferred {
             Some(id) => {
                 let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == id).cloned().collect();
@@ -377,7 +413,7 @@ impl Capacity {
     fn fits(&self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid]) -> bool {
         let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
         let mut exclude = exclude.to_vec();
-        exclude.extend(&self.disk_full);
+        exclude.extend(self.closed_to(row));
         let nodes: Vec<SchedNode> =
             self.nodes.iter().filter(|n| preferred.is_none_or(|id| n.id == id)).cloned().collect();
         place_as(&nodes, &self.used, row.tier.pool(), cpu, memory, placed(row), &exclude).is_ok()
@@ -578,6 +614,8 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<bool> {
     more |= super::verify::run_pass(conn, state, &mut capacity, &mut effects).await?;
     more |= super::downloads::run_pass(conn, state, &mut capacity, &mut effects).await?;
     effects.merge(sync_ingress(conn).await?);
+    more |= tell_apps(conn, state, &mut effects).await?;
+    more |= drop_app_databases(conn, &mut effects).await?;
     more |= collect_volumes(conn, &mut effects).await?;
     more |= queue_migrations(conn, &mut effects).await?;
     wake_unmigrated(conn, state).await?;
@@ -645,6 +683,10 @@ async fn reconcile(
     }
     let nodes: Vec<Uuid> = nodes.into_iter().collect();
     fx.bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
+    if row.kind == DatabaseKind::Apps {
+        // A release that waits for it goes on, or hears that it failed.
+        fx.attention = repo::app_databases::waiting(&mut *conn, &[id]).await?;
+    }
     Ok((fx, routes))
 }
 
@@ -781,7 +823,12 @@ async fn plain_step(
         ("failed", Some(inst)) => {
             // Recovers by itself from a node outage or an instance failure,
             // not from a failed restore (someone has to look).
-            let recoverable = matches!(row.status_message.as_deref(), None | Some("node_down"));
+            let recoverable = match row.status_message.as_deref() {
+                None | Some("node_down") => true,
+                // The next app wants the same one: nobody deletes it and makes another.
+                Some("provision_failed" | "image_pull_failed") => row.kind == DatabaseKind::Apps,
+                _ => false,
+            };
             let lost = window::planned(row).filter(|p| p.reason == NODE_LOST && !p.started);
             if recoverable && !cap.is_down(inst.node_id) && running(inst) {
                 repo::databases::set_status(&mut *conn, row.id, "ready", None).await?;
@@ -901,6 +948,9 @@ async fn restore_step(
 /// knew of its contents is newer than they are. For the switch to the restored instance.
 async fn came_back(conn: &mut PgConnection, state: &AppState, row: &DatabaseRow) -> AppResult<()> {
     repo::databases::forget_system_migrations(&mut *conn, row.id).await?;
+    if row.kind == DatabaseKind::Apps {
+        repo::app_databases::came_back(&mut *conn, row.id).await?;
+    }
     if let Some(workspace) = row.workspace_id.filter(|_| row.kind == crate::domain::DatabaseKind::Workspace) {
         repo::enduser::deleted_came_back(&mut *conn, workspace).await?;
         // Sign-in and billing look for their schema again, and wait for it. Nobody finds the
@@ -1284,6 +1334,15 @@ async fn handle_operations(conn: &mut PgConnection, state: &AppState, effects: &
                     .await?;
                 }
             }
+            "postgres.app_database.delete" => {
+                if let (Some(db), Some(name)) = (op.database_id, op.params.get("name").and_then(Value::as_str)) {
+                    if !succeeded {
+                        tracing::warn!(database_id = %db, name, message = ?op.message,
+                            "the database of a deleted app is still there; it is tried again in an hour");
+                    }
+                    repo::app_databases::drop_ended(&mut tx, db, name, succeeded).await?;
+                }
+            }
             "volume.delete" => {
                 if let Some(volume) = op.volume_id {
                     if succeeded {
@@ -1319,6 +1378,56 @@ async fn sync_ingress(conn: &mut PgConnection) -> AppResult<Effects> {
     tx.commit().await?;
     tracing::info!(ingress = ?desired, instances_nodes = changed.len(), "database ingress updated");
     Ok(Effects { bumped, ..Effects::default() })
+}
+
+/// Tells each Postgres of the kind `apps` what releases changed about its databases since it was
+/// told last. A release locks no database: it writes its row, and this comes after it.
+async fn tell_apps(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) -> AppResult<bool> {
+    let due = repo::app_databases::due(&mut *conn, BATCH).await?;
+    for id in &due {
+        let mut tx = conn.begin().await?;
+        if repo::databases::lock_one(&mut tx, *id).await?.is_none_or(|row| row.status == "deleting") {
+            continue;
+        }
+        match respec(&mut tx, state, *id).await {
+            Ok(bumped) => {
+                tx.commit().await?;
+                effects.bumped.extend(bumped);
+            }
+            Err(err) => {
+                drop(tx);
+                tracing::warn!(database_id = %id, error = ?err, "the apps of a Postgres could not be told to it");
+            }
+        }
+    }
+    Ok(due.len() as i64 == BATCH)
+}
+
+/// Drops the databases of apps whose project went more than 24 h ago, one at a time in each
+/// Postgres.
+async fn drop_app_databases(conn: &mut PgConnection, effects: &mut Effects) -> AppResult<bool> {
+    let due = repo::app_databases::to_drop(&mut *conn, BATCH).await?;
+    let system = Actor::system();
+    for app in &due {
+        let mut tx = conn.begin().await?;
+        repo::fleet::lock_nodes(&mut tx, &[app.node_id]).await?;
+        let queued = repo::databases::insert_operation(
+            &mut tx,
+            app.node_id,
+            Some(app.database_id),
+            None,
+            "postgres.app_database.delete",
+            &json!({ "instance_id": app.instance_id, "name": app.name }),
+            &system,
+            3600,
+        )
+        .await?;
+        if queued {
+            effects.bumped.extend(repo::fleet::bump_generations(&mut tx, &[app.node_id], false).await?);
+        }
+        tx.commit().await?;
+    }
+    Ok(due.len() as i64 == BATCH)
 }
 
 /// Queues `volume.delete` for volumes released more than 24 h ago.
