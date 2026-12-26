@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::access::{Path, Reader};
 use crate::file::{Section, Sections, Shared};
 use crate::finding::{Code, Finding, Place};
-use crate::interpolate::{How, Use};
+use crate::interpolate::{self, How, Use};
 use crate::units::{self, Mount, Port};
 use crate::words;
 use crate::yaml::{Entry, Id, Value};
@@ -461,6 +461,10 @@ fn tmpfs(r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>, s: &mut Service) -> Re
 
 /// A name without a value is handed through: it gets the value of that name, if there is one.
 fn variable(r: &Reader<'_, '_>, name: &str) -> (Option<Arc<str>>, Vec<Use>) {
+    if !interpolate::is_name(name) {
+        // No variable can be called so, so there never is one.
+        return (None, Vec::new());
+    }
     let value = r.value_of(name);
     let how = if value.is_some() { How::Set } else { How::Handed };
     (value, vec![Use { name: name.to_owned(), how }])

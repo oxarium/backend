@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 /// Defaults inside defaults.
 const DEPTH_MAX: usize = 32;
+/// The letters of a name. A variable of a project has no more.
+pub(crate) const NAME_MAX: usize = 128;
 
 /// The value of a name, if it has one.
 pub(crate) type Values<'v> = dyn Fn(&str) -> Option<Arc<str>> + 'v;
@@ -169,6 +171,11 @@ impl Filling<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Whether a variable of a project can have this name.
+pub(crate) fn is_name(name: &str) -> bool {
+    (1..=NAME_MAX).contains(&name.len()) && name_at(name, 0).len() == name.len()
 }
 
 /// `[_a-zA-Z][_a-zA-Z0-9]*` at `from`, or nothing.

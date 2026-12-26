@@ -684,3 +684,23 @@ secrets: { s: { file: hunter2 } }
         assert!(errors.iter().all(|e| !e.to_string().contains("hunter2")), "{:?}", said(&errors));
     }
 }
+
+#[test]
+fn a_name_is_one_that_a_variable_can_have() {
+    let file = |name: &str| {
+        format!(
+            "services:\n  app:\n    image: nginx:1\n    environment:\n      A: x-${{{name}}}\n      \
+             my.key:\n      {}:\n      B:\n",
+            "H".repeat(129)
+        )
+    };
+    let (longest, longer) = ("N".repeat(128), "N".repeat(129));
+    let one = plan(&file(&longest), &Given::default());
+    assert!(one.errors.is_empty(), "{:?}", one.errors);
+    let asked: Vec<&str> = one.questions.iter().map(|q| q.name.as_str()).collect();
+    assert_eq!(asked, [longest.as_str(), "B"], "what cannot be answered is not asked");
+    assert_eq!(environment(&one, "app").keys().copied().collect::<Vec<_>>(), ["A"]);
+    let one = plan(&file(&longer), &Given::default());
+    assert_eq!(said(&one.errors), ["- - not_allowed"]);
+    assert_eq!(one.errors[0].place.map(|place| place.line), Some(5));
+}

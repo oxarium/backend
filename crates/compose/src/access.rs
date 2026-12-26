@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::finding::{Code, Finding, Place, shown};
-use crate::interpolate::{self, Broken, How, Use, Values};
+use crate::interpolate::{self, Broken, How, NAME_MAX, Use, Values};
 use crate::units;
 use crate::yaml::{Entry, Id, Tree, Value, float_text};
 
@@ -83,18 +83,25 @@ impl<'t, 'v> Reader<'t, 'v> {
     /// Fills in the whole file first, as Compose does.
     pub fn new(tree: &'t Tree, values: &'v Values<'v>) -> Result<Self, Finding> {
         let mut left = BYTES_MAX;
-        let mut filled = Vec::new();
+        let (mut filled, mut errors) = (Vec::new(), Vec::new());
         for id in tree.ids() {
             filled.push(match tree.value(id) {
                 Value::Text(text) if text.contains('$') => match interpolate::fill(text, values, &mut left) {
-                    Ok((text, uses)) => Some(Filled { text: text.into(), uses, broken: None }),
+                    Ok((text, uses)) => {
+                        if uses.iter().any(|one| one.name.len() > NAME_MAX) {
+                            let message = format!("A name in `${{…}}` has {NAME_MAX} letters at most");
+                            let (code, place) = (Code::NotAllowed, Some(tree.place(id)));
+                            errors.push(Finding { service: None, key: None, place, code, message });
+                        }
+                        Some(Filled { text: text.into(), uses, broken: None })
+                    }
                     Err(Broken::Long) => return Err(Finding::invalid(tree.place(id), Broken::Long.message())),
                     Err(broken) => Some(Filled { text: "".into(), uses: Vec::new(), broken: Some(broken) }),
                 },
                 _ => None,
             });
         }
-        let (uses, notes, errors) = (Vec::new(), Vec::new(), Vec::new());
+        let (uses, notes) = (Vec::new(), Vec::new());
         Ok(Self { tree, values, filled, left: BYTES_MAX, service: None, uses, notes, errors })
     }
 
