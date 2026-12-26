@@ -5,7 +5,8 @@ use axum::extract::{Path, RawQuery, State};
 use axum::response::Response;
 use http::StatusCode;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -15,8 +16,10 @@ use crate::crypto::random_array;
 use crate::enduser::clients::Client;
 use crate::enduser::limits::Guess;
 use crate::enduser::pages::Lang;
+use crate::enduser::profile::Metadata;
 use crate::enduser::signin::{self, PasswordOutcome, Recheck};
 use crate::enduser::store;
+use crate::enduser::token::USER_METADATA_MAX_BYTES;
 use crate::enduser::web::Ctx;
 use crate::enduser::{connect, mail};
 use crate::error::AppError;
@@ -43,13 +46,10 @@ pub(super) async fn update_user(
     RawQuery(raw): RawQuery,
     raw_body: Bytes,
 ) -> Response {
-    match run(&state, &ctx, raw.as_deref(), &raw_body).await {
-        Ok(user) => answer(StatusCode::OK, &user),
-        Err(refused) => refused_answer(refused),
-    }
+    run(&state, &ctx, raw.as_deref(), &raw_body).await.unwrap_or_else(refused_answer)
 }
 
-async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u8]) -> Result<Value, Refused> {
+async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u8]) -> Result<Response, Refused> {
     let (client, token) = bearer(state, ctx).await?;
     let b: UpdateBody = body(raw_body)?;
     // At a preview only `data` is written, to its own
@@ -77,19 +77,20 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     };
     let project = client.row.project_id;
     let password = b.password.filter(|p| !p.is_empty());
+    // From here on `data` and the stored metadata are text: the call waits
+    // for a hash, for mails and for connections, and parsed they may take a
+    // hundred times as much memory.
     let changes = match b.data {
-        Some(Value::Object(changes)) => Some(changes),
+        Some(changes @ Value::Object(_)) => Some(changes.to_string()),
         Some(Value::Null) | None => None,
         Some(_) => return Err(Error::validation("data must be an object").into()),
     };
-    let mut look = read_look(state, ctx, project, token.user_id, token.session_id, preview).await?;
+    let column = store::metadata_column(preview);
+    let stored = changes.as_ref().map(|_| column);
+    let mut look = read_look(state, ctx, project, token.user_id, token.session_id, stored).await?;
     // Every refusal comes before the hash; the hash is made without a
     // connection held, and written with the rest in one transaction.
-    if let Some(changes) = &changes
-        && !crate::enduser::token::user_metadata_fits(&merge(look.metadata.clone(), changes.clone()))
-    {
-        return Err(too_large());
-    }
+    let mut metadata = metadata_with(&look, changes.as_deref())?;
     // The guess of `current_password` is held until the password is written.
     let (hash, _guess) = match password {
         Some(password) => {
@@ -111,23 +112,17 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         keep = request_change(state, ctx, &client, (token.user_id, token.session_id), &look, &new, to).await?;
         asked_change = Some(new);
     }
-    let column = store::metadata_column(preview);
     let guard = store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", "$6::jsonb", column);
     let (held, sign_out) = (super::sign_out_held_sql(), super::sign_out_sql_if(&guard));
     // Another call may change the metadata between the read and the write:
     // then it is read and merged once more.
     for _ in 0..2 {
-        let read = changes.as_ref().map(|_| look.metadata.clone());
-        let merged = changes.as_ref().map(|c| merge(look.metadata.clone(), c.clone()));
-        if merged.as_ref().is_some_and(|m| !crate::enduser::token::user_metadata_fits(m)) {
-            return Err(too_large());
-        }
-        let read_text = read.as_ref().map(Value::to_string);
+        let read = look.metadata.as_deref().map(RawValue::get);
         let others = hash.as_ref().map(|_| {
             let (sub, session) = (token.user_id, token.session_id);
             [
                 statement(&held, crate::params![sub, project, None::<&str>]),
-                statement(&sign_out, crate::params![sub, project, session, "others", None::<&str>, read_text.clone()]),
+                statement(&sign_out, crate::params![sub, project, session, "others", None::<&str>, read]),
             ]
         });
         let update = store::AccountUpdate {
@@ -137,8 +132,8 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
             email: look.email.as_deref().unwrap_or_default(),
             client: client.id(),
             hash: hash.as_deref(),
-            read: read.as_ref(),
-            metadata: merged.as_ref(),
+            read,
+            metadata: metadata.as_deref(),
             preview,
             keep: &keep,
         };
@@ -157,12 +152,13 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
                     user.new_email = Some(new);
                     user.email_change_sent_at = Some(time::OffsetDateTime::now_utc());
                 }
-                return Ok(user.value()?);
+                return Ok(answer(StatusCode::OK, &user));
             }
             store::Updated::Gone => return Err(Error::session_not_found().into()),
             store::Updated::Changed => {
                 drop(conn);
-                look = read_look(state, ctx, project, token.user_id, token.session_id, preview).await?;
+                look = read_look(state, ctx, project, token.user_id, token.session_id, stored).await?;
+                metadata = metadata_with(&look, changes.as_deref())?;
             }
         }
     }
@@ -248,19 +244,19 @@ async fn request_change(
     Ok(asked)
 }
 
-/// The account as the bearer call sees it, read once without a lock;
-/// `session_not_found` when the session or account is gone, the ban's
-/// answer when banned.
+/// The account as the bearer call sees it, read once without a lock, with
+/// the metadata of a column if one is named; `session_not_found` when the
+/// session or account is gone, the ban's answer when banned.
 async fn read_look(
     state: &AppState,
     ctx: &Ctx,
     project: Uuid,
     sub: Uuid,
     session: Uuid,
-    preview: bool,
+    metadata: Option<&'static str>,
 ) -> Result<store::PasswordChangeLook, Refused> {
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    match store::password_change_look(&mut conn, project, sub, session, preview).await? {
+    match store::password_change_look(&mut conn, project, sub, session, metadata).await? {
         Some(look) if look.banned => Err(Error::banned_bearer().into()),
         Some(look) => Ok(look),
         None => Err(Error::session_not_found().into()),
@@ -382,7 +378,7 @@ async fn send_nonce(state: &AppState, ctx: &Ctx) -> Result<(), Refused> {
         return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview").into());
     }
     let project = client.row.project_id;
-    let look = read_look(state, ctx, project, token.user_id, token.session_id, false).await?;
+    let look = read_look(state, ctx, project, token.user_id, token.session_id, None).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let Some(email) = look.email else {
         let msg = "Reauthentication requires the user to have an email or a phone number";
@@ -474,7 +470,7 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
         Some(found) => found,
         None => return Err(Error::session_not_found().into()),
     };
-    let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id, false)
+    let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id, None)
         .await?
         .ok_or(Error::session_not_found())?;
     let identities = found.profile.identities();
@@ -506,33 +502,57 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
     }
 }
 
-/// `data` merged into `user_metadata` at the top level; a key set to
-/// `null` is removed.
-fn merge(current: Value, changes: Map<String, Value>) -> Value {
-    let mut merged = match current {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    for (key, value) in changes {
+/// What `changes` (`data`) make of the metadata that were read; refused
+/// when an account may not store as much.
+fn metadata_with(look: &store::PasswordChangeLook, changes: Option<&str>) -> Result<Option<String>, Refused> {
+    let (Some(read), Some(changes)) = (&look.metadata, changes) else { return Ok(None) };
+    let merged = merge(read.get(), changes).map_err(AppError::internal)?;
+    if merged.len() > USER_METADATA_MAX_BYTES { Err(too_large()) } else { Ok(Some(merged)) }
+}
+
+/// `changes` merged into `current` at the top level; a key set to `null` is
+/// removed. All three are the text of a JSON object, and a value that no
+/// change names stays as it is written.
+fn merge(current: &str, changes: &str) -> serde_json::Result<String> {
+    let mut merged: Metadata = serde_json::from_str(current).unwrap_or_default();
+    for (key, value) in serde_json::from_str::<Metadata>(changes)? {
         if value.is_null() {
             merged.remove(&key);
         } else {
             merged.insert(key, value);
         }
     }
-    Value::Object(merged)
+    serde_json::to_string(&merged)
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
     fn data_merges_at_the_top_level_and_null_removes() {
-        let current = json!({ "a": 1, "b": { "x": 1 }, "c": 3 });
-        let Value::Object(changes) = json!({ "b": { "y": 2 }, "c": null, "d": 4 }) else { unreachable!() };
-        assert_eq!(merge(current, changes), json!({ "a": 1, "b": { "y": 2 }, "d": 4 }));
+        let current = r#"{"a": [1.50, 12345678901234567890123], "b": {"x": 1}, "c": 3}"#;
+        let merged = merge(current, r#"{"b":{"y":2},"c":null,"d":4,"e":null}"#).unwrap();
+        assert_eq!(merged, r#"{"a":[1.50,12345678901234567890123],"b":{"y":2},"d":4}"#);
+        // A preview's own column may hold anything: what is no object counts as an empty one.
+        assert_eq!(merge("[1]", r#"{"d":4}"#).unwrap(), r#"{"d":4}"#);
+    }
+
+    #[test]
+    fn metadata_have_their_limit() {
+        let look = |metadata: &str| store::PasswordChangeLook {
+            banned: false,
+            metadata: Some(RawValue::from_string(metadata.to_owned()).unwrap()),
+            holder: Uuid::nil(),
+            email: None,
+            hash: None,
+            recent: false,
+            confirmed: false,
+        };
+        let long = format!(r#"{{"a":"{}"}}"#, "x".repeat(USER_METADATA_MAX_BYTES - 8));
+        let most = metadata_with(&look(r#"{ "a" : 1 }"#), Some(&long)).ok().flatten();
+        assert_eq!(most.as_deref(), Some(long.as_str()));
+        assert!(metadata_with(&look(r#"{"b": 1}"#), Some(&long)).is_err());
+        assert!(metadata_with(&look("{}"), None).is_ok_and(|metadata| metadata.is_none()));
     }
 }

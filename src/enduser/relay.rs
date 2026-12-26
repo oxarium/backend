@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::enduser::{connect, schema, store};
 use crate::error::AppResult;
 use crate::state::AppState;
-use crate::webhooks::outbox::{BATCH, OutboxTable, relay_wsdb};
+use crate::webhooks::outbox::{OutboxTable, relay_wsdb};
 
 /// Between sweeps.
 const SWEEP_EVERY: Duration = Duration::from_secs(10);
@@ -41,9 +41,9 @@ pub async fn relay_workspace(state: &AppState, workspace_id: Uuid) -> AppResult<
     let mut conn = connect(state, workspace_id).await?;
     let mut moved = 0;
     loop {
-        let n = relay_wsdb(state, workspace_id, &mut conn, OutboxTable::Auth).await?;
-        moved += n;
-        if n < BATCH as usize {
+        let batch = relay_wsdb(state, workspace_id, &mut conn, OutboxTable::Auth).await?;
+        moved += batch.rows;
+        if !batch.more {
             return Ok(moved);
         }
     }

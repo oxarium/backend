@@ -9,14 +9,21 @@
 //! `{ "data": {…}, "subject": "…"?, "environment_id": "…"? }`: without an
 //! environment the event goes to every environment of the project. Billing
 //! can use the same shape in its own schema.
+//!
+//! A payload holds what an account's own user has written, and stays text
+//! here: parsed, it may take a hundred times as much memory.
 
+use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{Connection, FromRow, PgConnection};
+use sqlx::{Connection, PgConnection};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::enduser::profile::Metadata;
 use crate::error::AppResult;
 use crate::state::AppState;
-use crate::webhooks::{NewEvent, enqueue, is_event_type};
+use crate::webhooks::{BODY_MAX, NewEvent, enqueue, is_event_type};
+use crate::wsdb::{epoch, statement};
 
 /// Outbox tables this relay reads (a closed list: the name is put into SQL).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,20 +39,52 @@ impl OutboxTable {
     }
 }
 
-#[derive(FromRow)]
-struct Row {
-    id: Uuid,
-    created_at: time::OffsetDateTime,
-    #[sqlx(rename = "type")]
-    event_type: String,
-    project_id: Option<Uuid>,
-    payload: Value,
+crate::columns! {
+    struct Row() {
+        id: Uuid = "id",
+        created_at: OffsetDateTime = epoch("created_at"),
+        event_type: String = "type",
+        project_id: Option<Uuid> = "project_id",
+        /// JSON; `None` when it is longer than [`PAYLOAD_MAX`].
+        payload: Option<String> = "payload",
+    }
 }
 
 /// Rows moved per call.
-pub const BATCH: i64 = 200;
+const BATCH: i64 = 200;
+/// And bytes of their payloads.
+const BATCH_BYTES: i64 = 1024 * 1024;
+/// A longer payload is not read: no body that may be sent comes of it, even without the spaces that Postgres writes.
+const PAYLOAD_MAX: i64 = 2 * BODY_MAX as i64;
+// The oldest row alone always fits.
+const _: () = assert!(PAYLOAD_MAX <= BATCH_BYTES);
 
-/// Moves up to [`BATCH`] rows of `table` from the Workspace DB connection
+/// The next rows of `table`, locked, oldest first, with these `columns`: [`BATCH`] (`$1`) at most, and no more than
+/// [`BATCH_BYTES`] (`$2`) of payloads; [`PAYLOAD_MAX`] is `$3`.
+fn batch_sql(table: OutboxTable, columns: &str) -> String {
+    format!(
+        "WITH waiting AS MATERIALIZED (SELECT id, created_at, type, project_id, payload FROM {table} \
+                                     ORDER BY created_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED), \
+              texts AS MATERIALIZED (SELECT id, created_at, type, project_id, payload::text AS payload FROM waiting), \
+              kept AS (SELECT id, created_at, type, project_id, \
+                               CASE WHEN octet_length(payload) <= $3::bigint THEN payload END AS payload FROM texts), \
+              sums AS (SELECT *, coalesce(sum(octet_length(payload)) OVER (ORDER BY created_at, id), 0) AS bytes \
+                         FROM kept) \
+         SELECT {columns} FROM sums WHERE bytes <= $2::bigint ORDER BY created_at, id",
+        table = table.name()
+    )
+}
+
+/// What a payload says.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Payload {
+    data: Metadata,
+    subject: Value,
+    environment_id: Value,
+}
+
+/// Moves the next rows of `table` ([`batch_sql`]) from the Workspace DB connection
 /// `ws` into the control plane, oldest first. The control-plane transaction
 /// commits before the rows are deleted; after a crash in between the rows
 /// are moved again, and because an event's id is derived from the outbox
@@ -54,17 +93,27 @@ pub const BATCH: i64 = 200;
 /// `ws` is: a row that names a project of another workspace is dropped.
 pub async fn relay(state: &AppState, workspace: Uuid, ws: &mut PgConnection, table: OutboxTable) -> AppResult<usize> {
     let mut ws_tx = ws.begin().await?;
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, created_at, type, project_id, payload FROM {} \
-          ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED",
-        table.name()
-    )))
-    .bind(BATCH)
-    .fetch_all(&mut *ws_tx)
-    .await?;
+    let sql = batch_sql(table, "id, created_at, type, project_id, payload");
+    let rows: Vec<(Uuid, OffsetDateTime, String, Option<Uuid>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(BATCH)
+            .bind(BATCH_BYTES)
+            .bind(PAYLOAD_MAX)
+            .fetch_all(&mut *ws_tx)
+            .await?;
     if rows.is_empty() {
         return Ok(0);
     }
+    let rows: Vec<Row> = rows
+        .into_iter()
+        .map(|(id, created_at, event_type, project_id, payload)| Row {
+            id,
+            created_at,
+            event_type,
+            project_id,
+            payload,
+        })
+        .collect();
     enqueue_rows(state, workspace, &rows).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE id = ANY($1)", table.name())))
@@ -75,15 +124,11 @@ pub async fn relay(state: &AppState, workspace: Uuid, ws: &mut PgConnection, tab
     Ok(rows.len())
 }
 
-#[derive(serde::Deserialize)]
-struct JsonRow {
-    id: Uuid,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: time::OffsetDateTime,
-    #[serde(rename = "type")]
-    event_type: String,
-    project_id: Option<Uuid>,
-    payload: Value,
+/// What one call moved.
+pub struct Moved {
+    pub rows: usize,
+    /// Its batch was full: more rows may wait.
+    pub more: bool,
 }
 
 /// [`relay`] over a Workspace DB connection of [`crate::wsdb`] (the way the
@@ -95,33 +140,21 @@ pub async fn relay_wsdb(
     workspace: Uuid,
     ws: &mut crate::wsdb::Conn,
     table: OutboxTable,
-) -> AppResult<usize> {
+) -> AppResult<Moved> {
     ws.begin().await?;
-    let rows: Vec<JsonRow> = ws
-        .query(
-            &format!(
-                "SELECT jsonb_build_object('id', o.id, 'created_at', o.created_at, 'type', o.type, \
-                                          'project_id', o.project_id, 'payload', o.payload) \
-                   FROM {} o ORDER BY o.created_at, o.id LIMIT $1::bigint FOR UPDATE SKIP LOCKED",
-                table.name()
-            ),
-            crate::params![BATCH],
-        )
-        .await?;
+    let mut rows = Vec::new();
+    let sql = batch_sql(table, &Row::select());
+    ws.run_each(&[statement(&sql, crate::params![BATCH, BATCH_BYTES, PAYLOAD_MAX])], |row: Row| {
+        rows.push(row);
+        Ok(())
+    })
+    .await?;
     if rows.is_empty() {
         ws.rollback().await?;
-        return Ok(0);
+        return Ok(Moved { rows: 0, more: false });
     }
-    let rows: Vec<Row> = rows
-        .into_iter()
-        .map(|r| Row {
-            id: r.id,
-            created_at: r.created_at,
-            event_type: r.event_type,
-            project_id: r.project_id,
-            payload: r.payload,
-        })
-        .collect();
+    let bytes: usize = rows.iter().filter_map(|r| r.payload.as_ref()).map(String::len).sum();
+    let more = rows.len() as i64 == BATCH || bytes as i64 > BATCH_BYTES - PAYLOAD_MAX;
     enqueue_rows(state, workspace, &rows).await?;
     let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
     ws.execute(
@@ -130,7 +163,7 @@ pub async fn relay_wsdb(
     )
     .await?;
     ws.commit().await?;
-    Ok(rows.len())
+    Ok(Moved { rows: rows.len(), more })
 }
 
 /// Queues the events of outbox rows in one control-plane transaction.
@@ -161,7 +194,7 @@ async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppRes
                     created_at: r.created_at,
                     project_id,
                     event_type: &r.event_type,
-                    payload: &r.payload,
+                    payload: r.payload.as_deref().unwrap_or_default(),
                 };
                 Some((row, workspace))
             })
@@ -177,7 +210,6 @@ async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppRes
     .bind(workspace)
     .fetch_all(&mut *cp)
     .await?;
-    let empty = Value::Object(serde_json::Map::new());
     for row in rows {
         let Some(project_id) = row.project_id else {
             tracing::warn!(outbox_id = %row.id, "outbox row without a project dropped");
@@ -190,9 +222,12 @@ async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppRes
             tracing::warn!(outbox_id = %row.id, "outbox row with an invalid type dropped");
             continue;
         }
-        let data = row.payload.get("data").unwrap_or(&empty);
-        let subject = row.payload.get("subject").and_then(Value::as_str);
-        let only = row.payload.get("environment_id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+        let payload = row.payload.as_deref().and_then(|payload| serde_json::from_str::<Payload>(payload).ok());
+        let Some(payload) = payload else {
+            tracing::warn!(outbox_id = %row.id, event_type = %row.event_type, "outbox row without data for an event dropped");
+            continue;
+        };
+        let only = payload.environment_id.as_str().and_then(|s| s.parse::<Uuid>().ok());
         for (environment_id, owner) in &environments {
             if *owner != project_id || only.is_some_and(|e| e != *environment_id) {
                 continue;
@@ -201,8 +236,8 @@ async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppRes
                 id: Some(event_id_for(row.id, *environment_id)),
                 event_type: &row.event_type,
                 environment_id: *environment_id,
-                subject,
-                data,
+                subject: payload.subject.as_str(),
+                data: &payload.data,
             };
             enqueue(&mut cp, &event).await?;
         }

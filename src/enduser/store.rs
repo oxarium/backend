@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -1847,8 +1848,10 @@ pub struct PasswordChangeLook {
     /// A ban (the person's or the project's) keeps it out.
     pub banned: bool,
     /// Its own `user_metadata`, at a preview its `preview_user_metadata`
-    /// (`{}` when none): what `updateUser({ data })` merges into.
-    pub metadata: Value,
+    /// (`{}` when none), where the caller asked for them: what
+    /// `updateUser({ data })` merges into. Text, because an account may
+    /// store values that take a hundred times as much memory once parsed.
+    pub metadata: Option<Box<RawValue>>,
     /// The `auth.users` row of the account (a person or a holder).
     pub holder: Uuid,
     /// Its address; none for an anonymous account.
@@ -1864,29 +1867,29 @@ pub struct PasswordChangeLook {
 }
 
 /// Reads [`PasswordChangeLook`]; `None` when the session or the account
-/// is gone.
+/// is gone. `metadata`: the column of those that it is to have
+/// ([`metadata_column`]), if any.
 pub async fn password_change_look(
     conn: &mut Conn,
     project: Uuid,
     sub: Uuid,
     session: Uuid,
-    preview: bool,
+    metadata: Option<&'static str>,
 ) -> DbResult<Option<PasswordChangeLook>> {
     let sql = format!(
         "SELECT jsonb_build_object('holder', c.user_id, 'email', coalesce(c.email, u.email), 'hash', pp.hash, \
                                    'recent', s.auth_time > now() - interval '10 minutes', \
                                    'confirmed', c.email_confirmed_at IS NOT NULL, \
-                                   'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), \
-                                   'metadata', CASE WHEN $4::boolean THEN coalesce(c.preview_user_metadata, '{{}}') \
-                                                    ELSE coalesce(c.user_metadata, '{{}}') END) \
+                                   'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), 'metadata', {metadata}) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
            LEFT JOIN auth_private.project_passwords pp ON pp.project_id = $1 AND pp.user_id = c.user_id \
           WHERE s.id = $3 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
         act = super::users::may_act(Some("$2")),
+        metadata = metadata.map_or("NULL::jsonb".to_owned(), |column| format!("coalesce(c.{column}, '{{}}'::jsonb)")),
         consented = super::users::consented("c"),
     );
-    conn.query_opt(&sql, params![project, sub, session, preview]).await
+    conn.query_opt(&sql, params![project, sub, session]).await
 }
 
 /// SQL that holds while the session `s` of the account `sub` of project
@@ -1931,9 +1934,9 @@ pub struct AccountUpdate<'a> {
     pub client: &'a str,
     /// The new password's hash, if any.
     pub hash: Option<&'a str>,
-    /// The metadata as it was read, and as it is to be written.
-    pub read: Option<&'a Value>,
-    pub metadata: Option<&'a Value>,
+    /// The metadata as it was read, and as it is to be written: JSON.
+    pub read: Option<&'a str>,
+    pub metadata: Option<&'a str>,
     /// At a preview: the metadata is `preview_user_metadata`, and nothing
     /// else is written (the caller sends no hash).
     pub preview: bool,
@@ -1965,7 +1968,7 @@ pub async fn update_account(
     u: &AccountUpdate<'_>,
     sign_out: Option<[crate::db::pgwire::Statement<'_>; 2]>,
 ) -> DbResult<Updated> {
-    let read = u.read.map(Value::to_string);
+    let read = u.read;
     let column = metadata_column(u.preview);
     let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "$4::jsonb", column);
     let lock = session_lock_sql(column);
@@ -2012,7 +2015,7 @@ pub async fn update_account(
         statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));
     }
     if let Some(new) = u.metadata {
-        statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
+        statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new]));
     }
     statements.push(statement(answer, params![u.sub, u.session, u.project, u.preview]));
     let mut results = conn.run(&statements).await?;
