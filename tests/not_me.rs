@@ -324,13 +324,22 @@ impl<'a> Session<'a> {
 
     /// This session passes the step with the account's authenticator app, whose secret this is.
     async fn pass(&mut self, secret: &str) {
+        *self = Self::of(self.site, self.prefix, &self.types(&shown(secret, 0)).await);
+    }
+
+    /// Whoever is in this session types that code for the account's authenticator app.
+    async fn types(&self, code: &str) -> Answer {
+        let app = self.app().await;
+        let r = self.post(&format!("{app}/challenge"), json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        self.post(&format!("{app}/verify"), json!({ "challenge_id": id_of(&r), "code": code })).await
+    }
+
+    /// Where the calls about the account's authenticator app go.
+    async fn app(&self) -> String {
         let user = self.user().await;
         let app = user["factors"].as_array().unwrap().iter().find(|factor| factor["factor_type"] == "totp").unwrap();
-        let factor = format!("/factors/{}", app["id"].as_str().unwrap());
-        let r = self.post(&format!("{factor}/challenge"), json!({})).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        let body = json!({ "challenge_id": id_of(&r), "code": shown(secret, 0) });
-        *self = Self::of(self.site, self.prefix, &self.post(&format!("{factor}/verify"), body).await);
+        format!("/factors/{}", app["id"].as_str().unwrap())
     }
 
     /// The account gets recovery codes.
@@ -368,6 +377,19 @@ fn scanned(browser: &Browser<'_>) -> String {
     let html = &browser.page.text;
     let secret = html.split_once("<p class=\"key\">").unwrap_or_else(|| panic!("no secret: {html}")).1;
     secret.split('<').next().unwrap().to_owned()
+}
+
+/// The first of the recovery codes that the page shows, this once.
+fn first_code(browser: &Browser<'_>) -> String {
+    let html = &browser.page.text;
+    let codes = html.split_once("<ul class=\"key\">").unwrap_or_else(|| panic!("no recovery codes: {html}")).1;
+    codes.split_once("<li>").unwrap().1.split('<').next().unwrap().to_owned()
+}
+
+/// A code that the authenticator app with this secret shows neither now nor soon.
+fn wrong_code(secret: &str) -> String {
+    let near: Vec<String> = (-4..5).map(|n| shown(secret, n * 30)).collect();
+    (0..).map(|n| format!("{n:06}")).find(|code| !near.contains(code)).unwrap()
 }
 
 /// The page says every one of these.
@@ -1033,6 +1055,347 @@ async fn a_link_is_good_for_seven_days() {
         }
     }
     site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ which mails have the button
+
+/// The languages of the mails and pages. What stands in pairs below is in these two.
+const LANGS: [&str; 2] = ["en", "id"];
+/// What a mail says before its button, on it and after it.
+const BEFORE: [&str; 2] = [
+    "If that was not you, open this page and press the button there.",
+    "Jika itu bukan Anda, buka halaman ini dan tekan tombol di sana.",
+];
+const BUTTON: [&str; 2] = ["That was not me", "Itu bukan saya"];
+const AFTER: [&str; 2] = [
+    "The link works once, for seven days. If you have several emails like this one, the oldest is enough. The page \
+     asks for no password and no code.",
+    "Tautan ini berlaku sekali, selama tujuh hari. Jika Anda menerima beberapa email seperti ini, yang paling lama \
+     sudah cukup. Halaman itu tidak meminta kata sandi atau kode.",
+];
+/// Whom it is for: a person with all their accounts, or one account alone. And what the page says once it is done.
+const FOR_A_PERSON: [&str; 2] =
+    [EVERYWHERE, "Anda akan dikeluarkan dari semua aplikasi Acme, dan kata sandi Anda tidak berlaku lagi di semuanya."];
+const FOR_ONE_ACCOUNT: [&str; 2] =
+    [AT_SHOP, "Anda akan dikeluarkan dari Shop, dan kata sandi Anda tidak berlaku lagi di sana."];
+const DONE_FOR_A_PERSON: [&str; 2] = [
+    "Your account is signed out of every app of Acme, and your passwords no longer work.",
+    "Akun Anda sudah dikeluarkan dari semua aplikasi Acme, dan kata sandi Anda tidak berlaku lagi.",
+];
+const DONE_FOR_ONE_ACCOUNT: [&str; 2] = [
+    "Your account is signed out of Shop, and your password no longer works there.",
+    "Akun Anda sudah dikeluarkan dari Shop, dan kata sandi Anda tidak berlaku lagi di sana.",
+];
+const APP_STAYS: [&str; 2] = [STAYS, "Aplikasi autentikator tetap ada, juga yang ditambahkan orang lain."];
+const NOT_FROM_OUR_PAGE: [&str; 2] = [
+    "Nothing was changed. Open the link in the email again, and press the button on that page.",
+    "Tidak ada yang diubah. Buka lagi tautan di email, lalu tekan tombol di halaman itu.",
+];
+const IS_OVER: [&str; 2] =
+    [OVER, "Tautan ini sudah dipakai, atau lebih dari tujuh hari. Tidak ada yang diubah sekarang."];
+
+/// A mail about a change: its subject, and what the page behind its button says has happened. `{}` is the app, or for
+/// the sign-in pages the workspace.
+struct Told {
+    subject: [&'static str; 2],
+    happened: [&'static str; 2],
+}
+
+const PASSWORD_CHANGED: Told = Told {
+    subject: ["Your password for {} was changed", "Kata sandi Anda untuk {} telah diganti"],
+    happened: ["the password of your {} account was changed.", "kata sandi akun {} Anda diganti."],
+};
+const LOGIN_CONNECTED: Told = Told {
+    subject: ["Google can now sign in to your {} account", "Google kini bisa masuk ke akun {} Anda"],
+    happened: ["a login was connected to your {} account.", "sebuah login dihubungkan ke akun {} Anda."],
+};
+const PASSKEY_ADDED: Told = Told {
+    subject: ["A passkey was added to your {} account", "Passkey ditambahkan ke akun {} Anda"],
+    happened: ["a passkey was added to your {} account.", "passkey ditambahkan ke akun {} Anda."],
+};
+const PASSKEY_REMOVED: Told = Told {
+    subject: ["A passkey was removed from your {} account", "Passkey dihapus dari akun {} Anda"],
+    happened: ["a passkey was removed from your {} account.", "passkey dihapus dari akun {} Anda."],
+};
+const APP_ADDED: Told = Told {
+    subject: ["An authenticator app was added to your {} account", "Aplikasi autentikator ditambahkan ke akun {} Anda"],
+    happened: [
+        "an authenticator app was added to your {} account.",
+        "aplikasi autentikator ditambahkan ke akun {} Anda.",
+    ],
+};
+const APP_REMOVED: Told = Told {
+    subject: [
+        "An authenticator app was removed from your {} account",
+        "Aplikasi autentikator dihapus dari akun {} Anda",
+    ],
+    happened: [
+        "an authenticator app was removed from your {} account.",
+        "aplikasi autentikator dihapus dari akun {} Anda.",
+    ],
+};
+const CODES_MADE: Told = Told {
+    subject: ["Recovery codes were made for your {} account", "Kode pemulihan dibuat untuk akun {} Anda"],
+    happened: ["recovery codes were made for your {} account.", "kode pemulihan dibuat untuk akun {} Anda."],
+};
+const NEW_CODES: Told = Told {
+    subject: ["New recovery codes for your {} account", "Kode pemulihan baru untuk akun {} Anda"],
+    happened: CODES_MADE.happened,
+};
+const CODE_USED: Told = Told {
+    subject: ["A recovery code was used for your {} account", "Kode pemulihan dipakai untuk akun {} Anda"],
+    happened: ["a recovery code was used for your {} account.", "kode pemulihan dipakai untuk akun {} Anda."],
+};
+const CODES_DELETED: Told = Told {
+    subject: ["The recovery codes of your {} account were deleted", "Kode pemulihan akun {} Anda dihapus"],
+    happened: ["the recovery codes of your {} account were deleted.", "kode pemulihan akun {} Anda dihapus."],
+};
+const NEW_BROWSER: Told = Told {
+    subject: ["New sign-in to {}", "Login baru ke {}"],
+    happened: ["your {} account was signed in from a new browser.", "akun {} Anda masuk dari browser baru."],
+};
+const TYPED_AT_BLOG: Told = Told {
+    subject: ["Your {} password does not work in Blog's own form", "Kata sandi {} Anda tidak berlaku di formulir Blog"],
+    happened: [
+        "someone typed the password of your {} account in an app",
+        "seseorang memasukkan kata sandi akun {} Anda di formulir masuk sebuah aplikasi.",
+    ],
+};
+const WRONG_CODES: Told = Told {
+    subject: ["Was this you? Wrong codes for your {} account", "Apakah ini Anda? Kode salah untuk akun {} Anda"],
+    happened: [
+        "someone typed wrong codes for your {} account.",
+        "seseorang memasukkan kode yang salah untuk akun {} Anda.",
+    ],
+};
+
+/// Somebody who reads their mails in one of [`LANGS`].
+struct Reader<'a> {
+    site: &'a Site,
+    lang: usize,
+}
+
+impl Reader<'_> {
+    /// The newest mail with this subject, once it is there: an answer does not wait for every one.
+    async fn hears(&self, to: &str, subject: &str) -> Captured {
+        for _ in 0..500 {
+            let mut mails = self.site.stack.app.state.mailer.captured().into_iter().rev();
+            if let Some(mail) = mails.find(|mail| mail.to == to && mail.subject == subject) {
+                return mail;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("nobody has told {to}: {subject}")
+    }
+
+    /// The mail about `what` at `place`, Shop or for the pages Acme, has the button. Before the link stands whom it is
+    /// for, and the page behind it says that again, and what has happened. The link leads to production, whatever the
+    /// place was where it happened.
+    async fn has_a_button(&self, to: &str, what: &Told, place: &str, whom: &[&str; 2]) -> Link {
+        let (lang, whom) = (self.lang, whom[self.lang]);
+        let mail = self.hears(to, &what.subject[lang].replace("{}", place)).await;
+        let link = Link::of(&mail.text).unwrap_or_else(|| panic!("no button: {}", mail.text));
+        let shop = place == "Shop";
+        let (host, path) = if shop { (api_host(&self.site.a), "/auth/v1") } else { (HOST.to_owned(), "") };
+        let address = format!("https://{host}{path}/not-me?t={}", link.t);
+        let (before, button, after) = (BEFORE[lang], BUTTON[lang], AFTER[lang]);
+        let around = format!("\n\n{before} {whom}\n\n{button}:\n{address}\n\n{after}\n\n");
+        assert!(mail.text.contains(&around), "{}", mail.text);
+        assert!(mail.html.contains(&format!("<a href=\"{address}\"")), "{}", mail.html);
+        let happened = what.happened[lang].replace("{}", place);
+        says(&self.site.open(&link).await, StatusCode::OK, &[&happened, whom, button, APP_STAYS[lang]]);
+        link
+    }
+
+    async fn has_none(&self, to: &str, subject: &str) {
+        let mail = self.hears(to, subject).await;
+        assert!(!mail.text.contains("not-me") && !mail.html.contains("not-me"), "{}", mail.text);
+    }
+}
+
+/// Whatever a user can change about how they sign in, and whoever else has got so far, is told with the button: at the
+/// app and then on the sign-in pages. The first link of all takes it all back.
+async fn mails_with_the_button(lang: usize) {
+    const FOR_THE_PAGES: &str = "one more for the sign-in pages";
+    const EVA: &str = "eva@example.test";
+    let (site, google) = busy().await;
+    *site.lang.lock().unwrap() = Some(LANGS[lang]);
+    let (ana, reader) = (site.person().await, Reader { site: &site, lang });
+    let at_shop = async |what: &Told| reader.has_a_button(EMAIL, what, "Shop", &FOR_A_PERSON).await;
+    let fine = |r: &Answer| assert!(r.status.is_success(), "{}", r.text);
+
+    let mut session = Session::new(&site).await;
+    session.new_password(NEW_PASSWORD).await;
+    let first = at_shop(&PASSWORD_CHANGED).await;
+    session.connect(&google, "ana").await;
+    at_shop(&LOGIN_CONNECTED).await;
+    let (_, passkey) = session.new_passkey().await;
+    at_shop(&PASSKEY_ADDED).await;
+    let secret = session.new_app().await;
+    at_shop(&APP_ADDED).await;
+    session.new_codes().await;
+    at_shop(&CODES_MADE).await;
+    let codes = session.post("/factors/recovery-codes/regenerate", json!({})).await;
+    at_shop(&NEW_CODES).await;
+    let code = json!({ "code": codes.body["codes"][0] });
+    fine(&Session::with(&site, NEW_PASSWORD).await.post("/factors/recovery-codes/verify", code).await);
+    at_shop(&CODE_USED).await;
+    fine(&session.call(Method::DELETE, "/factors/recovery-codes", None).await);
+    at_shop(&CODES_DELETED).await;
+    fine(&session.call(Method::DELETE, &format!("/passkeys/{passkey}"), None).await);
+    at_shop(&PASSKEY_REMOVED).await;
+    let preview = Session::of(&site, PREVIEW, &site.typed(&site.a, PREVIEW, EMAIL, NEW_PASSWORD).await);
+    for _ in 0..5 {
+        assert_eq!(refused(&preview.types(&wrong_code(&secret)).await), "422 mfa_verification_failed");
+    }
+    at_shop(&WRONG_CODES).await;
+    fine(&session.call(Method::DELETE, &session.app().await, None).await);
+    at_shop(&APP_REMOVED).await;
+
+    let on_the_pages = async |what: &Told| reader.has_a_button(EMAIL, what, "Acme", &FOR_A_PERSON).await;
+    let _ = Browser::home(&site).await;
+    let mut browser = Browser::home(&site).await;
+    on_the_pages(&NEW_BROWSER).await;
+    browser.send("/account/password", &[("password", FOR_THE_PAGES)]).await;
+    let changed = on_the_pages(&PASSWORD_CHANGED).await;
+    let (_, made) = Passkey::create(&browser.options("/account/passkey"), &Says::at(PAGES));
+    browser.send("/account/passkey", &[("credential", &made.to_string())]).await;
+    on_the_pages(&PASSKEY_ADDED).await;
+    browser.send("/account/step", &[("name", "phone")]).await;
+    let secret = scanned(&browser);
+    browser.send("/account/step/verify", &[("code", &shown(&secret, 0))]).await;
+    on_the_pages(&APP_ADDED).await;
+    browser.open("/account").await.send("/account/step/codes", &[]).await;
+    let code = first_code(&browser);
+    on_the_pages(&NEW_CODES).await;
+    let mut other = Browser::new(&site);
+    other.open("/account").await.with(FOR_THE_PAGES).await.follow("recovery=1").await.step(&code).await;
+    assert!(other.sso().is_some(), "{}", other.page.text);
+    on_the_pages(&CODE_USED).await;
+    assert_eq!(refused(&site.typed(&site.b, "", EMAIL, FOR_THE_PAGES).await), "400 invalid_credentials");
+    on_the_pages(&TYPED_AT_BLOG).await;
+    let mut other = Browser::new(&site);
+    other.open("/account").await.with(FOR_THE_PAGES).await;
+    for _ in 0..5 {
+        other.step(&wrong_code(&secret)).await;
+        assert_eq!(other.page.status, StatusCode::UNAUTHORIZED, "{}", other.page.text);
+    }
+    on_the_pages(&WRONG_CODES).await;
+    browser.open("/account").await.send("/account/passkey/remove", &[]).await;
+    on_the_pages(&PASSKEY_REMOVED).await;
+    browser.open("/account").await.send("/account/step/remove", &[]).await;
+    on_the_pages(&APP_REMOVED).await;
+    site.later().await;
+    let mut forgot = Browser::new(&site);
+    forgot.open("/account").await.follow("view=forgot").await.send("/signin/email", &[("email", EMAIL)]).await;
+    forgot.type_code("/signin/code").await.send("/signin/password/set", &[("password", NEW_PASSWORD)]).await;
+    assert!(forgot.sso().is_some(), "{}", forgot.page.text);
+    assert_ne!(on_the_pages(&PASSWORD_CHANGED).await, changed, "it is told again");
+
+    let body = json!({ "email": EVA, "password": PASSWORD, "email_confirm": true });
+    site.server(Method::POST, "", body).await;
+    Session::of(&site, "", &site.typed(&site.a, "", EVA, PASSWORD).await).new_password(NEW_PASSWORD).await;
+    let alone = reader.has_a_button(EVA, &PASSWORD_CHANGED, "Shop", &FOR_ONE_ACCOUNT).await;
+    for (link, done) in [(&alone, &DONE_FOR_ONE_ACCOUNT), (&first, &DONE_FOR_A_PERSON)] {
+        says(&site.send(link, &[]).await, StatusCode::FORBIDDEN, &[NOT_FROM_OUR_PAGE[lang]]);
+        says(&site.press(link).await, StatusCode::OK, &[done[lang]]);
+        says(&site.press(link).await, StatusCode::BAD_REQUEST, &[IS_OVER[lang]]);
+    }
+    assert_eq!(site.has(ana).await, "");
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn every_mail_about_a_change_has_the_button() {
+    mails_with_the_button(0).await;
+}
+
+#[tokio::test]
+async fn every_mail_about_a_change_has_the_button_in_indonesian() {
+    mails_with_the_button(1).await;
+}
+
+/// The other mails have none. The app's server or its support has made the change, nobody has confirmed the address,
+/// nobody got in, or the address is that of the account no more.
+async fn mails_without_a_button(lang: usize) {
+    const LOCKED: [&str; 2] = ["Was this you? Sign-in to Acme paused", "Apakah ini Anda? Masuk ke Acme dijeda"];
+    const MOVED_AT_SHOP: [&str; 2] =
+        ["Your email address for Shop was changed", "Alamat email Anda untuk Shop telah diganti"];
+    const MOVED: [&str; 2] = ["Your email for Acme was changed", "Email Anda untuk Acme telah diganti"];
+    // The console does not know the owner's language.
+    const RESET: &str = "The second step of your Shop account was reset";
+    let (site, _google) = busy().await;
+    *site.lang.lock().unwrap() = Some(LANGS[lang]);
+    let reader = Reader { site: &site, lang };
+    let at_shop = |what: &Told| what.subject[lang].replace("{}", "Shop");
+    let fine = |r: &Answer| assert!(r.status.is_success(), "{}", r.text);
+    // A key's change is told to an address once a day, whichever of the tests of this program it is in.
+    let address = |name: &str| format!("{name}.{}@example.test", LANGS[lang]);
+
+    let (lia, max, mia, noa) = (address("lia"), address("max"), address("mia"), address("noa"));
+    let account = site.somebody(&lia, &[site.a_id]).await;
+    site.server(Method::PUT, &format!("/{account}"), json!({ "password": NEW_PASSWORD })).await;
+    reader.has_none(&lia, &at_shop(&PASSWORD_CHANGED)).await;
+    let account = site.somebody(&max, &[site.a_id]).await;
+    let body = json!({ "email": address("max.new"), "email_confirm": true });
+    site.server(Method::PUT, &format!("/{account}"), body).await;
+    reader.has_none(&max, MOVED_AT_SHOP[lang]).await;
+
+    let account = site.somebody(&mia, &[site.a_id]).await;
+    let signed_in = async || site.typed(&site.a, "", &mia, PASSWORD).await;
+    let mut session = Session::of(&site, "", &signed_in().await);
+    let (_, passkey) = session.new_passkey().await;
+    session.new_app().await;
+    for (path, what) in [(format!("/passkeys/{passkey}"), &PASSKEY_REMOVED), (session.app().await, &APP_REMOVED)] {
+        fine(&site.by_key(Method::DELETE, &format!("{account}{path}")).await);
+        reader.has_none(&mia, &at_shop(what)).await;
+    }
+    Session::of(&site, "", &signed_in().await).new_app().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let shop = format!("/v1/projects/{}", site.a_id);
+    let reset = format!("{shop}/users/{account}/second-step/reset");
+    app.post(&reset, &owner.auth, json!({})).await.assert(StatusCode::OK, "");
+    reader.has_none(&mia, RESET).await;
+
+    let set = json!({ "api_auth": { "confirm_email": false } });
+    app.patch(&format!("{shop}/auth"), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.page("/signup", Some(json!({ "email": noa, "password": PASSWORD }))).await;
+    Session::of(&site, "", &r).new_password(NEW_PASSWORD).await;
+    reader.has_none(&noa, &at_shop(&PASSWORD_CHANGED)).await;
+
+    for _ in 0..5 {
+        let r = site.typed(&site.a, "", EMAIL, "not the password").await;
+        assert_eq!(refused(&r), "400 invalid_credentials");
+    }
+    reader.has_none(EMAIL, LOCKED[lang]).await;
+    site.later().await;
+    let new = address("ana");
+    let r = Session::new(&site).await.call(Method::PUT, "/user", Some(json!({ "email": new }))).await;
+    fine(&r);
+    for to in [EMAIL, &new] {
+        let body = json!({ "email": to, "token": site.mailed_code(to), "type": "email_change" });
+        fine(&site.page("/verify", Some(body)).await);
+    }
+    reader.has_none(EMAIL, MOVED_AT_SHOP[lang]).await;
+    let mut browser = Browser::home(&site).await;
+    let new = address("ana.on.the.pages");
+    browser.send("/account/email", &[("email", &new)]).await;
+    let mut change = browser.fields("/account/email/verify");
+    change.insert("code".to_owned(), site.mailed_code(&new));
+    browser.post("/account/email/verify", change).await;
+    assert_eq!(browser.at, "/account?done=email", "{}", browser.page.text);
+    reader.has_none(EMAIL, MOVED[lang]).await;
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn the_other_mails_have_no_button() {
+    mails_without_a_button(0).await;
+}
+
+#[tokio::test]
+async fn the_other_mails_have_no_button_in_indonesian() {
+    mails_without_a_button(1).await;
 }
 
 // ------------------------------------------------------------------ links and forms that are none
