@@ -132,7 +132,8 @@ impl Fleet {
             gate: TtlCache::new(NODE_GATE_TTL, 100_000),
             join_limiter: Limiter::new(join_rate, Duration::from_secs(60) / join_rate),
             renew_limiter: Limiter::new(5, Duration::from_secs(60)),
-            report_limiter: Limiter::new(20, Duration::from_millis(500)),
+            // A command that has ended is told at once, and whoever works in a container runs many (exec.md).
+            report_limiter: Limiter::new(20, Duration::from_millis(100)),
             peers: Mutex::new(None),
             shutdown: watch::channel(false).0,
             scheduler_kick: Notify::new(),
