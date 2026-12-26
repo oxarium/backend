@@ -477,11 +477,16 @@ pub async fn scan(state: &AppState, scan: Scan, place: &Place) -> AppResult<Page
                 counted,
             };
             let (c, forward, build) = (criteria.clone(), scan.forward, row.source == "build");
-            let matches = tokio::task::spawn_blocking(move || read_chunk(&packed, &c, build, forward, bound, &left))
-                .await
-                .map_err(AppError::internal)?;
+            let mut matches =
+                tokio::task::spawn_blocking(move || read_chunk(&packed, &c, build, forward, bound, &left))
+                    .await
+                    .map_err(AppError::internal)?;
             if matches.shed {
                 return Err(no_room());
+            }
+            if !scan.forward {
+                // The newest first, also of those that were written down in one moment.
+                matches.lines.reverse();
             }
             scanned += matches.read;
             bytes += matches.bytes;

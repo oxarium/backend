@@ -100,6 +100,19 @@ fn cursor(errors: &mut Vec<FieldError>, value: Option<&str>) -> Option<Cursor> {
     parsed
 }
 
+/// Whether the oldest lines come first.
+fn forward(errors: &mut Vec<FieldError>, direction: Option<&str>, default: bool) -> bool {
+    match direction {
+        None => default,
+        Some("forward") => true,
+        Some("backward") => false,
+        Some(_) => {
+            errors.push(FieldError::new("direction", "invalid_value"));
+            default
+        }
+    }
+}
+
 /// `{ "data": [LogLine], "next_cursor", "complete" }`. Each line is let go of when it is written, so a page is not there
 /// twice.
 fn written(lines: impl Iterator<Item = LogLine>, rest: &Rest) -> io::Result<JsonText> {
@@ -156,14 +169,7 @@ pub async fn search(
     if q.q.as_deref().is_some_and(|text| text.chars().count() > 200) {
         errors.push(FieldError::new("q", "too_long"));
     }
-    let forward = match q.direction.as_deref() {
-        None | Some("backward") => false,
-        Some("forward") => true,
-        Some(_) => {
-            errors.push(FieldError::new("direction", "invalid_value"));
-            false
-        }
-    };
+    let forward = forward(&mut errors, q.direction.as_deref(), false);
     let scan = Scan {
         filter: Filter {
             environment_id: Some(env.id),
@@ -191,7 +197,7 @@ pub async fn search(
 }
 
 /// `GET /v1/deployments/{id}/logs`: build, migration and release-command
-/// output, oldest first.
+/// output, oldest first by default.
 pub async fn of_deployment(
     state: &AppState,
     caller: &Caller,
@@ -207,7 +213,7 @@ pub async fn of_deployment(
     let scan = Scan {
         filter: Filter { deployment_id: Some(deployment_id), runtime: false, ..Filter::default() },
         criteria: Criteria::default(),
-        forward: true,
+        forward: forward(&mut errors, q.direction.as_deref(), true),
         limit: limit(&mut errors, q.limit.as_deref()),
         cursor: cursor(&mut errors, q.cursor.as_deref()),
     };
