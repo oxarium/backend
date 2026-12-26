@@ -16,6 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +24,7 @@ use http::header::CONTENT_TYPE;
 use hyper::body::{Frame, SizeHint};
 use uuid::Uuid;
 
-use crate::error::AppError;
+use crate::error::{AppError, AppResult};
 use crate::http::inflight::note_shed;
 
 /// Bytes of the answers that are counted, on the listener.
@@ -34,6 +35,8 @@ pub const PERSON_MAX: usize = BYTES_MAX / 3;
 pub const UNCOUNTED_MAX: usize = 16 * 1024;
 /// What an answer's place grows by at least.
 const STEP: usize = 256 * 1024;
+/// How often a request that waits for room looks for it.
+const LOOK: Duration = Duration::from_millis(50);
 
 /// On an answer that is made while it is sent, however long it is (a response extension).
 #[derive(Clone, Copy, Debug)]
@@ -257,6 +260,19 @@ impl Answers {
         place.hold(bytes, anyway).then_some(place)
     }
 
+    /// Room for `bytes`, before what needs them. `503 overloaded` when there is none for so `long`.
+    pub async fn wait(&self, person: Uuid, bytes: usize, long: Duration) -> AppResult<Place> {
+        let taken = async {
+            loop {
+                if let Some(place) = self.take(Some(person), bytes, false) {
+                    return place;
+                }
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        tokio::time::timeout(long, taken).await.map_err(|_| no_room())
+    }
+
     /// The answer to a request of `person` as it goes out, a large one with its place. `again`: the request may be sent
     /// once more, and is asked to be where there is no room.
     pub fn keep(&self, mut answer: Response, person: Option<Uuid>, again: bool) -> Response {
@@ -377,6 +393,20 @@ mod tests {
             let read = axum::body::to_bytes(body, usize::MAX).await.unwrap();
             assert!(read.strip_prefix(b"first") == Some(&bytes[..]), "cut at {length}");
         }
+    }
+
+    #[tokio::test]
+    async fn room_that_comes_in_time_is_waited_for() {
+        let answers = Answers::default();
+        let all = answers.take(person(1), BYTES_MAX, false);
+        let me = Uuid::from_bytes([2; 16]);
+        assert!(answers.wait(me, MIB, 2 * LOOK).await.is_err_and(|err| err.code().as_str() == "overloaded"));
+        let given_back = async {
+            tokio::time::sleep(2 * LOOK).await;
+            drop(all);
+        };
+        let (place, ()) = tokio::join!(answers.wait(me, MIB, Duration::from_secs(10)), given_back);
+        assert!(place.is_ok() && answers.held() == MIB);
     }
 
     #[test]
