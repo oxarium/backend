@@ -1,0 +1,565 @@
+//! What Oxarium makes of a compose file: the containers with their names, their order, their disks and
+//! their addresses, what a person is asked, and what stands in the way.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::built::{Built, SERVICES_MAX};
+use crate::file::File;
+use crate::finding::{Code, Finding, Place, shown};
+use crate::postgres::{self, Access};
+use crate::secret::Secret;
+use crate::service::{self, Start};
+use crate::settings::{Kind, Login, Settings, Source, Web, about};
+use crate::values::{self, Names, Values};
+use crate::web::{self, Door};
+use crate::yaml::Tree;
+
+/// What an app is made from, beside the text of its compose file.
+pub struct Given<'g> {
+    pub settings: Option<&'g Settings>,
+    /// It is an app of the catalogue: its settings say everything, and nothing is guessed.
+    pub catalogue: bool,
+    /// The values that the project has already.
+    pub kept: &'g BTreeMap<String, Arc<str>>,
+    /// What a person gave now.
+    pub answers: &'g BTreeMap<String, Arc<str>>,
+    /// Whether a Postgres of the file is provided (`true`) or runs as its container (`false`).
+    pub managed: &'g BTreeMap<String, bool>,
+    /// Whether this server has databases at all.
+    pub databases: bool,
+    /// The names that services have already, by their names in the file.
+    pub names: &'g BTreeMap<String, String>,
+    /// The addresses of services, by their names in the file: `https://app.example.com`.
+    pub addresses: &'g BTreeMap<String, String>,
+    /// What is known of the images, by their text in the file.
+    pub images: &'g BTreeMap<String, Image>,
+}
+
+impl Default for Given<'_> {
+    fn default() -> Self {
+        static VALUES: BTreeMap<String, Arc<str>> = BTreeMap::new();
+        static CHOICES: BTreeMap<String, bool> = BTreeMap::new();
+        static NAMES: BTreeMap<String, String> = BTreeMap::new();
+        static IMAGES: BTreeMap<String, Image> = BTreeMap::new();
+        Self {
+            settings: None,
+            catalogue: false,
+            kept: &VALUES,
+            answers: &VALUES,
+            managed: &CHOICES,
+            databases: true,
+            names: &NAMES,
+            addresses: &NAMES,
+            images: &IMAGES,
+        }
+    }
+}
+
+/// What an image says about itself.
+#[derive(Clone, Default)]
+pub struct Image {
+    /// Its `VOLUME`s.
+    pub volumes: Vec<String>,
+    /// The TCP ports that it exposes.
+    pub ports: Vec<u16>,
+    /// Its `CMD`.
+    pub command: Vec<String>,
+    pub health: Option<ImageHealth>,
+}
+
+/// The `HEALTHCHECK` of an image. Times are in nanoseconds, and 0 is none, as Docker writes them.
+#[derive(Clone, Default)]
+pub struct ImageHealth {
+    /// `CMD …`, `CMD-SHELL …` or `NONE`.
+    pub test: Vec<String>,
+    pub interval: i64,
+    pub timeout: i64,
+    pub start_period: i64,
+    pub retries: i64,
+}
+
+/// It has values in it, so nothing here can be printed.
+pub struct Plan {
+    /// The containers, in the order of the file.
+    pub services: Vec<Service>,
+    pub volumes: Vec<Volume>,
+    pub databases: Vec<Database>,
+    /// Who gets an address. The first one is the app's.
+    pub web: Vec<Web>,
+    /// What the address of a file without settings could be as well.
+    pub web_choices: Vec<Web>,
+    pub questions: Vec<Question>,
+    /// Names that nobody is asked for, with their defaults.
+    pub variables: Vec<(String, String)>,
+    pub notes: Vec<Finding>,
+    pub errors: Vec<Finding>,
+    /// Answers that cannot be taken, by their names.
+    pub wrong: Vec<(String, Wrong)>,
+    /// Values that have to be made, and to be kept with the project.
+    pub make: Vec<(String, Secret)>,
+    /// Values that have to be kept with the project.
+    pub keep: Vec<(String, Arc<str>)>,
+    pub login: Option<Login>,
+}
+
+/// One container.
+pub struct Service {
+    /// 1 to 20 small letters, digits and `-`.
+    pub name: String,
+    pub compose_name: String,
+    pub role: Role,
+    pub image: Arc<str>,
+    pub image_place: Place,
+    /// The port of its web page.
+    pub port: Option<u16>,
+    /// What replaces the image's `ENTRYPOINT` and `CMD`.
+    pub command: Option<Vec<Arc<str>>>,
+    /// What replaces the image's `CMD` alone.
+    pub args: Option<Vec<Arc<str>>>,
+    pub user: Option<Arc<str>>,
+    pub groups: Vec<Arc<str>>,
+    pub working_dir: Option<Arc<str>>,
+    pub stop_signal: Option<Arc<str>>,
+    pub stop_grace_s: Option<u32>,
+    pub shm_bytes: Option<u64>,
+    pub hostname: String,
+    /// The names that lead to it inside of the app, its own first.
+    pub names: Vec<String>,
+    pub environment: Vec<(Arc<str>, Arc<str>)>,
+    pub tmpfs: Vec<Tmpfs>,
+    pub mounts: Vec<Mount>,
+    pub files: Vec<ServiceFile>,
+    pub waits_for: Vec<Wait>,
+    /// It starts when all services with a smaller number have.
+    pub wave: usize,
+    /// It runs once, to its end.
+    pub job: bool,
+    /// None: its web port has to answer, and without one it is enough that it runs.
+    pub health: Option<Health>,
+    pub cpu_millis: u32,
+    pub memory_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// It has the app's address.
+    Web,
+    /// It has another address.
+    Api,
+    Worker,
+}
+
+pub struct Tmpfs {
+    pub path: String,
+    pub bytes: Option<u64>,
+}
+
+pub struct Mount {
+    /// Which one of [`Plan::volumes`].
+    pub volume: usize,
+    pub path: String,
+    pub read_only: bool,
+    /// While it is empty it takes over what the image has at this path.
+    pub copy: bool,
+}
+
+pub struct ServiceFile {
+    pub path: String,
+    pub content: Arc<str>,
+    pub mode: u32,
+}
+
+/// Another service, or a database, that has to be there first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    /// Its name in the file.
+    pub service: String,
+    pub until: Until,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    Started,
+    Healthy,
+    /// Its job has ended well.
+    Completed,
+}
+
+pub struct Health {
+    pub command: Vec<Arc<str>>,
+    pub interval_s: u32,
+    pub timeout_s: u32,
+    pub retries: u32,
+    /// How long the first success may take.
+    pub start_timeout_s: u32,
+}
+
+/// A disk of the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Volume {
+    /// What it is known by over all versions of the file: its key there, the folder that it stands for
+    /// (`./data`), or `<service>:<path>`.
+    pub key: String,
+    /// For people.
+    pub name: String,
+    /// The services that have it, by their names in the file.
+    pub services: Vec<String>,
+}
+
+/// A Postgres of the file.
+pub struct Database {
+    /// Its name in the file.
+    pub service: String,
+    /// None: it is provided. Otherwise its container runs, and this is why.
+    pub reason: Option<Reason>,
+    /// What a provided one needs.
+    pub access: Option<DatabaseAccess>,
+}
+
+pub struct DatabaseAccess {
+    pub user: Arc<str>,
+    pub password: Arc<str>,
+    pub database: Arc<str>,
+    /// Extensions that only an administrator can create.
+    pub extensions: &'static [&'static str],
+    /// The names that lead to it inside of the app.
+    pub names: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// Somebody wants it like this: a person, or the app.
+    Chosen,
+    NotManageable,
+    DatabasesOff,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chosen => "chosen",
+            Self::NotManageable => "not_manageable",
+            Self::DatabasesOff => "databases_off",
+        }
+    }
+}
+
+/// Something that a person is asked before the install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// The `${NAME}` of the file.
+    pub name: String,
+    pub label: String,
+    pub kind: Kind,
+    pub choices: Vec<String>,
+    pub default: Option<String>,
+    /// It may stay empty.
+    pub optional: bool,
+    /// Left empty, one is made.
+    pub generated: bool,
+}
+
+/// What is wrong with an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrong {
+    Missing,
+    /// It has not the form that was asked for.
+    Unfit,
+    /// Nothing in the file has this name.
+    Unknown,
+}
+
+impl Plan {
+    /// Err: what Docker Compose would refuse as well.
+    pub fn of(text: &str, given: &Given<'_>) -> Result<Self, Finding> {
+        let tree = Tree::read(text)?;
+        let mut values = Values::new(given);
+        let file = File::read(&tree, &|name| values.value(name, false))?;
+        let shape = Shape::of(text, &file, given, &BTreeMap::new());
+        let first = shape.web.first().map(|web| web.service.as_str().into());
+        values.learn(&shape.services, first, &shape.names());
+
+        let mut errors = Vec::new();
+        let file = match File::read(&tree, &|name| values.value(name, true)) {
+            Ok(file) => file,
+            // An answer stands where it cannot: the file itself has been read already.
+            Err(finding) => {
+                errors.push(finding);
+                File::read(&tree, &|name| values.value(name, false))?
+            }
+        };
+        let all = values.all();
+        let mut shape = Shape::of(text, &file, given, &all);
+        let names = shape.names();
+        values.decide(&names);
+        let any = shape.services.iter().any(|s| s.env_file);
+        let told = values.result(&names, any);
+        shape.settled(given, &told, &names, any);
+        errors.append(&mut shape.errors);
+        let mut notes = std::mem::take(&mut shape.notes);
+        let built = Built::of(&shape, &values, given, &all, &mut notes, &mut errors);
+
+        let login = given.settings.and_then(|s| s.login.as_ref()).map(|login| {
+            let value = |name: &str| values.value(name, true).or_else(|| values.default(name).map(Into::into));
+            let filled = |text: &String| Some(values::filled(text, value).into_owned()).filter(|t| !t.is_empty());
+            Login {
+                user: login.user.as_ref().and_then(filled),
+                password: login.password.as_ref().and_then(filled),
+                note: login.note.clone(),
+            }
+        });
+        let choices = |door: &Door| Web { service: door.service.to_string(), port: door.port, path: None };
+        Ok(Self {
+            services: built.services,
+            volumes: built.volumes,
+            databases: built.databases,
+            web_choices: shape.choices.iter().map(choices).collect(),
+            web: shape.web,
+            questions: told.questions,
+            variables: told.variables,
+            notes: sorted(notes),
+            errors: sorted(errors),
+            wrong: told.wrong,
+            make: told.make,
+            keep: told.keep,
+            login,
+        })
+    }
+}
+
+/// In the order of the file, each one once: a shared volume says the same for all its services.
+fn sorted(mut findings: Vec<Finding>) -> Vec<Finding> {
+    findings.sort_by_key(|f| (f.place.is_none(), f.place));
+    let mut known = HashSet::new();
+    findings.retain(|f| known.insert((f.service.clone(), f.key.clone(), f.place, f.message.clone())));
+    findings
+}
+
+pub(crate) enum Postgres {
+    Provided(Access, postgres::Image),
+    Own(Reason),
+}
+
+/// Which services start, which of them are provided, and which get an address.
+pub(crate) struct Shape<'f> {
+    pub services: Vec<&'f service::Service>,
+    /// For each of them, when it is a Postgres.
+    pub databases: Vec<Option<Postgres>>,
+    pub web: Vec<Web>,
+    choices: Vec<Door>,
+    unclear: bool,
+    notes: Vec<Finding>,
+    errors: Vec<Finding>,
+}
+
+impl<'f> Shape<'f> {
+    /// `all` are the values of the app, for services that take them from a file.
+    fn of(text: &str, file: &'f File, given: &Given<'_>, all: &BTreeMap<String, Arc<str>>) -> Self {
+        let mut services: Vec<_> = file.services.iter().filter(|s| s.start == Start::Yes).collect();
+        // Far more than fit. That there are too many is said, and nobody needs the plan of them all.
+        services.truncate(2 * SERVICES_MAX);
+        let mut shape = Self {
+            services,
+            databases: Vec::new(),
+            web: Vec::new(),
+            choices: Vec::new(),
+            unclear: false,
+            notes: file.notes.clone(),
+            errors: file.errors.clone(),
+        };
+        for service in &file.services {
+            // Of a service that does not start only that is worth a word.
+            let started = service.start == Start::Yes;
+            shape.notes.extend(service.notes.iter().filter(|n| !started && n.code == Code::NotStarted).cloned());
+        }
+        shape.postgres(given, all);
+        shape.addresses(text, file, given);
+        shape
+    }
+
+    pub fn provided(&self, n: usize) -> bool {
+        matches!(self.databases[n], Some(Postgres::Provided(..)))
+    }
+
+    fn postgres(&mut self, given: &Given<'_>, all: &BTreeMap<String, Arc<str>>) {
+        let mut users: HashMap<&str, usize> = HashMap::new();
+        for service in &self.services {
+            let disks: HashSet<&str> = service.mounts.iter().filter_map(|m| m.volume.as_deref()).collect();
+            disks.into_iter().for_each(|disk| *users.entry(disk).or_default() += 1);
+        }
+        let listed = given.settings.and_then(|s| s.managed.as_ref());
+        let mut databases = Vec::with_capacity(self.services.len());
+        for service in &self.services {
+            let image = service.image.as_ref().and_then(|(text, _)| postgres::image(text));
+            let Some(image) = image else {
+                databases.push(None);
+                continue;
+            };
+            let chosen = given.managed.get(&*service.name).copied();
+            let chosen = chosen.or_else(|| listed.map(|l| l.iter().any(|name| **name == *service.name)));
+            // Nobody has said anything about a file of one's own: it is proposed.
+            if !chosen.unwrap_or(!given.catalogue) {
+                databases.push(Some(Postgres::Own(Reason::Chosen)));
+                continue;
+            }
+            if !given.databases {
+                databases.push(Some(Postgres::Own(Reason::DatabasesOff)));
+                continue;
+            }
+            let environment = environment(service, all);
+            let value = |name: &str| environment.iter().find(|(known, _)| **known == *name).map(|(_, value)| value);
+            let alone = service.mounts.iter().filter_map(|m| m.volume.as_deref()).all(|disk| users[disk] == 1);
+            databases.push(Some(match postgres::access(service, value, alone) {
+                Ok(access) => Postgres::Provided(access, image),
+                Err(why) => {
+                    let finding = Finding {
+                        service: Some(shown(&service.name)),
+                        key: None,
+                        place: Some(service.place),
+                        code: Code::NotManageable,
+                        message: format!("Oxarium cannot provide this Postgres. {why}, so its own container runs"),
+                    };
+                    if chosen.is_some() {
+                        let message = format!("Oxarium cannot provide this Postgres. {why}");
+                        self.errors.push(Finding { message, ..finding });
+                    } else {
+                        self.notes.push(finding);
+                    }
+                    Postgres::Own(Reason::NotManageable)
+                }
+            }));
+        }
+        self.databases = databases;
+    }
+
+    /// Whether another service waits until this one is `condition`.
+    pub fn awaited(&self, n: usize, condition: service::Condition) -> bool {
+        let name = &self.services[n].name;
+        let mut waits = self.services.iter().flat_map(|s| &s.depends_on);
+        waits.any(|d| d.service == *name && d.condition == condition)
+    }
+
+    fn addresses(&mut self, text: &str, file: &File, given: &Given<'_>) {
+        let able: Vec<&service::Service> = (0..self.services.len())
+            .filter(|n| !self.provided(*n) && !self.awaited(*n, service::Condition::Completed))
+            .map(|n| self.services[n])
+            .collect();
+        let ports = |service: &service::Service| {
+            let image = service.image.as_ref().and_then(|(text, _)| given.images.get(&**text));
+            image.map_or(Vec::new(), |image| image.ports.clone())
+        };
+        let found = if given.catalogue { web::Doors::default() } else { web::find(text, &able, &ports) };
+        self.choices = found.choices;
+        let Some(settled) = given.settings.and_then(|s| s.web.as_ref()) else {
+            let web = |door: &Door| Web { service: door.service.to_string(), port: door.port, path: None };
+            self.web = found.web.iter().map(web).collect();
+            self.unclear = found.unclear;
+            return;
+        };
+        for (n, web) in settled.iter().enumerate() {
+            let position = self.services.iter().position(|s| *s.name == *web.service);
+            let message = match position {
+                Some(at) if self.provided(at) => "Oxarium provides this service, and a database has no web address",
+                Some(_) if self.web.iter().any(|known| known.service == web.service) => {
+                    "This service has an address already. It can have one"
+                }
+                Some(_) => {
+                    self.web.push(web.clone());
+                    continue;
+                }
+                None if file.services.iter().any(|s| *s.name == *web.service) => "This service is not started",
+                None => "No service of the compose file has this name",
+            };
+            self.errors.push(about(&format!("web[{n}].service"), message));
+        }
+    }
+
+    /// The names that matter: of a provided database only those that say who may come in.
+    fn names(&self) -> Names {
+        let mut names = Names::default();
+        for (n, service) in self.services.iter().enumerate() {
+            let provided = self.provided(n);
+            if !provided {
+                names.add(&service.uses);
+            }
+            for variable in &service.environment {
+                if !provided || postgres::ACCESS.contains(&&*variable.name) {
+                    names.add(&variable.uses);
+                }
+            }
+        }
+        names
+    }
+
+    /// What the settings and the answers leave open.
+    fn settled(&mut self, given: &Given<'_>, told: &values::Told, names: &Names, any: bool) {
+        let open = |key: String, message: &str| Finding {
+            service: None,
+            key: Some(key),
+            place: None,
+            code: Code::NeedsAnswer,
+            message: message.into(),
+        };
+        if self.unclear {
+            let message = if self.choices.is_empty() {
+                "Nothing says at which port the web page answers. Name the service and its port"
+            } else {
+                "Several services publish a port. Which one is the web page?"
+            };
+            self.errors.push(open("web".into(), message));
+        }
+        for (name, _) in told.wrong.iter().filter(|(_, wrong)| *wrong == Wrong::Missing) {
+            self.errors.push(open(format!("values.{name}"), "This needs an answer"));
+        }
+        let postgres = |name: &str| {
+            let at = self.services.iter().position(|s| *s.name == *name);
+            at.is_some_and(|at| self.databases[at].is_some())
+        };
+        let message = "Oxarium provides a plain Postgres only: the images `postgres` and `pgvector/pgvector`";
+        let mut errors = Vec::new();
+        for name in given.managed.iter().filter(|(_, yes)| **yes).map(|(name, _)| name).filter(|n| !postgres(n)) {
+            let key = Some(format!("managed.{}", shown(name)));
+            errors.push(Finding {
+                service: None,
+                key,
+                place: None,
+                code: Code::NotManageable,
+                message: message.into(),
+            });
+        }
+        let Some(settings) = given.settings else {
+            self.errors.append(&mut errors);
+            return;
+        };
+        for name in settings.managed.iter().flatten().filter(|name| !postgres(name)) {
+            // What somebody has turned off need not be right.
+            if given.managed.get(name) != Some(&false) {
+                let finding = about(&format!("managed.{name}"), message);
+                errors.push(Finding { code: Code::NotManageable, ..finding });
+            }
+        }
+        for (name, source) in &settings.values {
+            if !any && !names.has(name) {
+                let finding = about(&format!("values.{name}"), "The compose file does not use this name");
+                self.notes.push(Finding { code: Code::NotFollowed, ..finding });
+            }
+            let Source::Value(text) = source else { continue };
+            if values::named(text).any(|service| !self.web.iter().any(|web| web.service == service)) {
+                let message = "`${url.…}` and `${host.…}` name a service that `web` lists";
+                errors.push(about(&format!("values.{name}.value"), message));
+            }
+        }
+        self.errors.append(&mut errors);
+    }
+}
+
+/// The variables of a service: its own, and below them those of a file that is not here.
+pub(crate) fn environment(service: &service::Service, all: &BTreeMap<String, Arc<str>>) -> Vec<(Arc<str>, Arc<str>)> {
+    let own: HashSet<&str> = service.environment.iter().map(|v| &*v.name).collect();
+    let from_file = all.iter().filter(|(name, _)| service.env_file && !own.contains(name.as_str()));
+    let mut environment: Vec<_> = from_file.map(|(name, value)| (name.as_str().into(), value.clone())).collect();
+    let own = service.environment.iter().filter_map(|v| Some((v.name.clone(), v.value.clone()?)));
+    environment.extend(own);
+    environment
+}

@@ -1,0 +1,509 @@
+//! The containers, the disks and the databases of an app, within what the server's agent takes.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+use crate::coolify::{Magic, magic};
+use crate::finding::{Code, Finding, Place, shown};
+use crate::plan::{
+    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Mount, Postgres, Role, Service, ServiceFile, Shape,
+    Tmpfs, Until, Volume, Wait, environment,
+};
+use crate::values::{VALUE_MAX, Values};
+use crate::{names, order, postgres, service, units};
+
+/// Containers of one app.
+pub(crate) const SERVICES_MAX: usize = 30;
+/// What the agent takes for one container.
+const VOLUMES_MAX: usize = 32;
+const TMPFS_MAX: usize = 16;
+const FILES_MAX: usize = 64;
+const FILES_BYTES_MAX: usize = 512 * 1024;
+const VARIABLES_MAX: usize = 512;
+const VARIABLES_BYTES_MAX: usize = 256 * 1024;
+const WORDS_MAX: usize = 256;
+const WORD_BYTES_MAX: usize = 64 * 1024;
+const GROUPS_MAX: usize = 32;
+/// The variables, files and commands of all services together. A server's agent gets those of all its
+/// apps in one message, which has an end.
+const APP_BYTES_MAX: usize = 512 * 1024;
+
+/// What is to be run.
+pub(crate) struct Built {
+    pub services: Vec<Service>,
+    pub volumes: Vec<Volume>,
+    pub databases: Vec<Database>,
+}
+
+impl Built {
+    pub fn of(
+        shape: &Shape<'_>,
+        values: &Values<'_>,
+        given: &Given<'_>,
+        all: &BTreeMap<String, Arc<str>>,
+        notes: &mut Vec<Finding>,
+        errors: &mut Vec<Finding>,
+    ) -> Self {
+        let mut built = Self { services: Vec::new(), volumes: Vec::new(), databases: Vec::new() };
+        let started = &shape.services;
+        let (mut names, lost) = names::inside(started);
+        for n in lost {
+            let message = "One of its names does not lead to it: another service has it, or it is none".into();
+            notes.push(of(started[n], None, started[n].place, Code::NotFollowed, message));
+        }
+        for (n, service) in started.iter().enumerate() {
+            let (reason, access) = match &shape.databases[n] {
+                None => continue,
+                Some(Postgres::Own(reason)) => (Some(*reason), None),
+                Some(Postgres::Provided(access, image)) => {
+                    let access = DatabaseAccess {
+                        user: access.user.clone(),
+                        password: access.password.clone(),
+                        database: access.database.clone(),
+                        extensions: if *image == postgres::Image::Vector { &["vector"] } else { &[] },
+                        names: std::mem::take(&mut names[n]),
+                    };
+                    (None, Some(access))
+                }
+            };
+            built.databases.push(Database { service: service.name.to_string(), reason, access });
+        }
+        let containers: Vec<usize> = (0..started.len()).filter(|n| !shape.provided(*n)).collect();
+        if containers.len() > SERVICES_MAX {
+            let place = started[containers[SERVICES_MAX]].place;
+            let message = format!("These are more than {SERVICES_MAX} services, and an app can have so many");
+            let finding =
+                Finding { service: None, key: Some("services".into()), place: Some(place), ..not_allowed(message) };
+            errors.push(finding);
+        }
+        let short = names::short(containers.iter().map(|n| &*started[*n].name), given.names);
+        let labels: Vec<&str> = containers.iter().map(|n| &*started[*n].name).collect();
+        let waits = |n: usize| started[containers[n]].depends_on.iter().map(|d| &*d.service);
+        let waves = order::waves(&labels, waits).unwrap_or_else(|_| vec![0; labels.len()]);
+        let known: HashSet<&str> = started.iter().map(|s| &*s.name).collect();
+        for (at, n) in containers.into_iter().enumerate() {
+            let service = started[n];
+            notes.extend(service.notes.iter().cloned());
+            errors.extend(service.errors.iter().cloned());
+            let mut said = Said { service, notes, errors };
+            let image = service.image.as_ref().and_then(|(text, _)| given.images.get(&**text));
+            let web = shape.web.iter().position(|web| *web.service == *service.name);
+            let port = web.map(|at| shape.web[at].port);
+            let quiet = service.ports.is_empty() && service.expose.is_empty() && service.health.is_none();
+            let healthy = shape.awaited(n, service::Condition::Healthy);
+            let job = web.is_none()
+                && (shape.awaited(n, service::Condition::Completed)
+                    || (quiet && service.restart.as_deref() == Some("no") && !healthy));
+            let (command, args) = process(service, image);
+            let mut mounts = built.mounts(&mut said);
+            if let Some(image) = image.filter(|_| !job) {
+                built.image_mounts(service, image, &mut mounts);
+            }
+            let (tmpfs, shm_bytes) = memory_disks(service);
+            let files = files(&mut said);
+            said.places(&mounts, &tmpfs, &files);
+            said.ports(port);
+            let waits = service.depends_on.iter().filter(|d| known.contains(&*d.service)).map(|d| Wait {
+                service: d.service.to_string(),
+                until: match d.condition {
+                    service::Condition::Started => Until::Started,
+                    service::Condition::Healthy => Until::Healthy,
+                    service::Condition::Completed => Until::Completed,
+                },
+            });
+            built.services.push(Service {
+                name: short[at].clone(),
+                compose_name: service.name.to_string(),
+                role: match web {
+                    Some(0) => Role::Web,
+                    Some(_) => Role::Api,
+                    None => Role::Worker,
+                },
+                image: said.image(),
+                image_place: service.image.as_ref().map_or(service.place, |(_, place)| *place),
+                port,
+                command: said.words(command),
+                args: said.words(args),
+                user: said.user(),
+                groups: said.groups(),
+                working_dir: said.working_dir(),
+                stop_signal: said.stop_signal(),
+                stop_grace_s: said.stop_grace(),
+                shm_bytes,
+                hostname: said.hostname(),
+                names: std::mem::take(&mut names[n]),
+                environment: said.environment(values, all),
+                tmpfs,
+                mounts,
+                files,
+                waits_for: waits.collect(),
+                wave: waves[at],
+                job,
+                health: health(service, image.and_then(|i| i.health.as_ref()).filter(|_| healthy)),
+                cpu_millis: service.cpus.map_or(1000, |n| (n * 1000.0).round().clamp(10.0, 256_000.0) as u32),
+                memory_bytes: service.memory.and_then(|n| u64::try_from(n).ok()).map_or(512 << 20, |n| n.max(16 << 20)),
+            });
+        }
+        if built.services.iter().map(bytes).sum::<usize>() > APP_BYTES_MAX {
+            let message = "The variables, files and commands of all services are larger than 512 KiB together";
+            errors.push(Finding { service: None, key: Some("services".into()), ..not_allowed(message.to_owned()) });
+        }
+        built.nested(started, errors);
+        built
+    }
+
+    /// The disks of a service, those that others have as well.
+    fn mounts(&mut self, said: &mut Said<'_>) -> Vec<Mount> {
+        let service = said.service;
+        let mut mounts = Vec::new();
+        for mount in &service.mounts {
+            let (key, name) = match &mount.volume {
+                Some(key) => (key.clone(), key.clone()),
+                None => anonymous(service, &mount.path),
+            };
+            let volume = self.volume(key, name);
+            let services = &mut self.volumes[volume].services;
+            if !services.iter().any(|known| **known == *service.name) {
+                if let Some(first) = services.first() {
+                    let message = format!(
+                        "It has the same disk as `{}`. They see each other's files, but no locks, sockets or events",
+                        shown(first)
+                    );
+                    said.note(Code::SharedDisk, "volumes", mount.place, message);
+                }
+                services.push(service.name.to_string());
+            }
+            mounts.push(Mount { volume, path: mount.path.clone(), read_only: mount.read_only, copy: mount.copy });
+        }
+        mounts
+    }
+
+    /// A `VOLUME` of the image, where the file mounts nothing: Docker makes an anonymous one.
+    fn image_mounts(&mut self, service: &service::Service, image: &Image, mounts: &mut Vec<Mount>) {
+        for path in &image.volumes {
+            let path = units::clean(path);
+            let taken = mounts.iter().map(|m| &m.path).chain(service.tmpfs.iter().map(|t| &t.path));
+            let taken =
+                taken.chain(service.files.iter().map(|f| &f.path)).chain(&service.lost).any(|known| *known == path);
+            if taken || !service::on_disk(&path) {
+                continue;
+            }
+            let (key, name) = anonymous(service, &path);
+            let volume = self.volume(key, name);
+            self.volumes[volume].services.push(service.name.to_string());
+            mounts.push(Mount { volume, path, read_only: false, copy: true });
+        }
+    }
+
+    fn volume(&mut self, key: String, name: String) -> usize {
+        let known = self.volumes.iter().position(|v| v.key == key);
+        known.unwrap_or_else(|| {
+            self.volumes.push(Volume { key, name, services: Vec::new() });
+            self.volumes.len() - 1
+        })
+    }
+
+    /// Two folders beside the file are two disks. One inside of the other would miss its files.
+    fn nested(&self, started: &[&service::Service], errors: &mut Vec<Finding>) {
+        let folders: BTreeSet<&str> =
+            self.volumes.iter().map(|v| v.key.as_str()).filter(|k| k.starts_with('.')).collect();
+        for service in started {
+            for mount in &service.mounts {
+                let Some(folder) = mount.folder() else { continue };
+                let mut around = folder.match_indices('/').map(|(at, _)| &folder[..at]);
+                if folders.contains(folder) && around.any(|up| folders.contains(up)) {
+                    let message =
+                        "This folder lies inside another one that is mounted too. Here they would be two disks";
+                    errors.push(of(service, Some("volumes"), mount.place, Code::NotAllowed, message.into()));
+                }
+            }
+        }
+    }
+}
+
+/// What the agent is told about a service, without what is short anyway.
+fn bytes(service: &Service) -> usize {
+    let variables = service.environment.iter().map(|(name, value)| name.len() + value.len());
+    let files = service.files.iter().map(|f| f.path.len() + f.content.len());
+    let words = service.command.iter().chain(&service.args).flatten().map(|word| word.len());
+    variables.chain(files).chain(words).sum()
+}
+
+fn anonymous(service: &service::Service, path: &str) -> (String, String) {
+    let name: String = path.trim_matches('/').replace('/', "-");
+    (format!("{}:{path}", service.name), format!("{}-{name}", service.name))
+}
+
+fn of(service: &service::Service, key: Option<&str>, place: Place, code: Code, message: String) -> Finding {
+    Finding { service: Some(shown(&service.name)), key: key.map(Into::into), place: Some(place), code, message }
+}
+
+fn not_allowed(message: String) -> Finding {
+    Finding { service: None, key: None, place: None, code: Code::NotAllowed, message }
+}
+
+/// What the image's own process is replaced by, in the way of Docker: with an entrypoint of the file
+/// the image's `CMD` is gone, and an empty one turns the image's off.
+fn process(service: &service::Service, image: Option<&Image>) -> (Option<Words>, Option<Words>) {
+    let command = service.command.clone().filter(|words| !words.is_empty());
+    match &service.entrypoint {
+        None => (None, command),
+        Some(words) if words.iter().all(|word| word.is_empty()) => {
+            let own = || image.map(|i| i.command.iter().map(|word| word.as_str().into()).collect::<Words>());
+            (command.or_else(own).filter(|words| !words.is_empty()), None)
+        }
+        Some(words) => (Some(words.clone()), command),
+    }
+}
+
+type Words = Vec<Arc<str>>;
+
+/// `/dev/shm` is a setting of its own for the server's agent.
+fn memory_disks(service: &service::Service) -> (Vec<Tmpfs>, Option<u64>) {
+    let size = |bytes: Option<i64>| bytes.and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0);
+    let mut shm = size(service.shm_size);
+    let mut all = Vec::new();
+    for one in &service.tmpfs {
+        let bytes = size(one.bytes);
+        if one.path == "/dev/shm" {
+            shm = bytes.or(shm);
+        } else {
+            all.push(Tmpfs { path: one.path.clone(), bytes });
+        }
+    }
+    (all, shm.map(|n| n.min(1 << 40)))
+}
+
+fn files(said: &mut Said<'_>) -> Vec<ServiceFile> {
+    let of = |file: &service::ServiceFile| ServiceFile {
+        path: file.path.clone(),
+        content: file.content.clone(),
+        mode: file.mode.unwrap_or(0o444) & 0o777,
+    };
+    let files: Vec<ServiceFile> = said.service.files.iter().map(of).collect();
+    if files.len() > FILES_MAX || files.iter().map(|f| f.content.len()).sum::<usize>() > FILES_BYTES_MAX {
+        said.wrong("configs", "One service can have 64 files, and 512 KiB in them");
+    }
+    files
+}
+
+/// The check of the file, or else the image's own one where somebody waits for it.
+fn health(service: &service::Service, image: Option<&ImageHealth>) -> Option<Health> {
+    const SECOND: i64 = 1_000_000_000;
+    let none = service::Health::default();
+    let own = service.health.as_ref().unwrap_or(&none);
+    if own.off {
+        return None;
+    }
+    let test: Words = match (&own.test, image) {
+        (Some(test), _) => test.clone(),
+        (None, Some(image)) => image.test.iter().map(|word| word.as_str().into()).collect(),
+        (None, None) => return None,
+    };
+    let command: Words = match test.split_first() {
+        Some((kind, words)) if &**kind == "CMD" => words.to_vec(),
+        Some((kind, words)) if &**kind == "CMD-SHELL" => {
+            ["/bin/sh".into(), "-c".into()].into_iter().chain(words.iter().cloned()).collect()
+        }
+        _ => return None,
+    };
+    if command.is_empty() {
+        return None;
+    }
+    let image = image.cloned().unwrap_or_default();
+    // Zero is no time, there and here.
+    let first = |own: Option<i64>, image: i64, default: i64| {
+        [own.unwrap_or(0), image].into_iter().find(|n| *n > 0).unwrap_or(default)
+    };
+    let seconds = |time: i64| time.div_euclid(SECOND) + i64::from(time.rem_euclid(SECOND) > 0);
+    let interval = seconds(first(own.interval, image.interval, 30 * SECOND)).clamp(1, 3600);
+    let timeout = seconds(first(own.timeout, image.timeout, 30 * SECOND)).clamp(1, 3600);
+    let retries = first(own.retries, image.retries, 3).clamp(1, 100);
+    let start = seconds(first(own.start_period, image.start_period, 0)).clamp(0, 3600);
+    // Docker goes on after that, and only says that the container is unhealthy. Here the release ends,
+    // so a slow server gets more time than the file asks for.
+    let start = (start + retries * (interval + timeout)).clamp(300, 3600);
+    let short = |number: i64| u32::try_from(number).unwrap_or(1);
+    Some(Health {
+        command,
+        interval_s: short(interval),
+        timeout_s: short(timeout),
+        retries: short(retries),
+        start_timeout_s: short(start),
+    })
+}
+
+/// One service, and what is said about it.
+struct Said<'s> {
+    service: &'s service::Service,
+    notes: &'s mut Vec<Finding>,
+    errors: &'s mut Vec<Finding>,
+}
+
+impl Said<'_> {
+    fn note(&mut self, code: Code, key: &str, place: Place, message: impl Into<String>) {
+        self.notes.push(of(self.service, Some(key), place, code, message.into()));
+    }
+
+    fn wrong(&mut self, key: &str, message: impl Into<String>) {
+        self.errors.push(of(self.service, Some(key), self.service.place, Code::NotAllowed, message.into()));
+    }
+
+    fn image(&mut self) -> Arc<str> {
+        let image = self.service.image.as_ref().map(|(text, _)| text.clone()).filter(|text| !text.is_empty());
+        // Whoever has a `build` has been told already.
+        let told = self.service.errors.iter().any(|e| e.code == Code::BuildNotHere);
+        if image.is_none() && !told {
+            let message = "It has no `image`, so there is nothing to run".to_owned();
+            self.errors.push(of(self.service, Some("image"), self.service.place, Code::ImageMissing, message));
+        }
+        image.unwrap_or_else(|| "".into())
+    }
+
+    fn words(&mut self, words: Option<Words>) -> Option<Words> {
+        let all = words.iter().flatten();
+        let fits = words.as_ref().is_none_or(|w| w.len() <= WORDS_MAX);
+        if !fits || all.into_iter().any(|word| word.len() > WORD_BYTES_MAX || word.contains('\0')) {
+            self.wrong("command", "A command can have 256 words, 64 KiB each");
+        }
+        words
+    }
+
+    fn user(&mut self) -> Option<Arc<str>> {
+        // `${UID}:${GID}` without values.
+        let user = self.service.user.clone().filter(|user| &**user != ":")?;
+        let user = user.strip_suffix(':').map_or(user.clone(), Into::into);
+        let (name, group) = user.split_once(':').map_or((&*user, None), |(name, group)| (name, Some(group)));
+        if !account(name) || !group.is_none_or(account) {
+            self.wrong("user", "This is a user, or a user and a group: `1000:1000`");
+        }
+        Some(user)
+    }
+
+    fn groups(&mut self) -> Vec<Arc<str>> {
+        let groups: Vec<_> = self.service.groups.iter().filter(|group| !group.is_empty()).cloned().collect();
+        if groups.len() > GROUPS_MAX || !groups.iter().all(|group| account(group)) {
+            self.wrong("group_add", "These are names or numbers of groups, 32 at most");
+        }
+        groups
+    }
+
+    fn working_dir(&mut self) -> Option<Arc<str>> {
+        let folder = self.service.working_dir.clone()?;
+        if !path(&folder) {
+            self.wrong("working_dir", "This has to be an absolute path in the container");
+        }
+        Some(folder)
+    }
+
+    fn stop_signal(&mut self) -> Option<Arc<str>> {
+        let signal = self.service.stop_signal.clone()?;
+        if !units::is_signal(&signal) {
+            self.wrong("stop_signal", "This is no signal, such as `SIGINT`");
+        }
+        Some(signal)
+    }
+
+    fn stop_grace(&mut self) -> Option<u32> {
+        const MOST: i64 = 600;
+        let time = self.service.stop_grace_period?;
+        let seconds = (time.max(0) as u64).div_ceil(1_000_000_000) as i64;
+        if seconds > MOST {
+            let message = "An app gets ten minutes to stop, and no longer";
+            self.note(Code::NotFollowed, "stop_grace_period", self.service.place, message);
+        }
+        u32::try_from(seconds.clamp(1, MOST)).ok()
+    }
+
+    /// Without one the service's name: some keep their data in a folder with the host name in it, so
+    /// it has to be the same after an update.
+    fn hostname(&mut self) -> String {
+        let service = self.service;
+        let Some(name) = &service.hostname else {
+            return service.name.chars().take(63).collect();
+        };
+        if name.len() > 63 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            self.wrong("hostname", "A host name has 1 to 63 letters, digits, `.`, `_` and `-`");
+        }
+        name.to_string()
+    }
+
+    fn environment(&mut self, values: &Values<'_>, all: &BTreeMap<String, Arc<str>>) -> Vec<(Arc<str>, Arc<str>)> {
+        let mut environment = environment(self.service, all);
+        for (name, value) in &mut environment {
+            // Coolify: this path of the address leads to the service.
+            let Some(Magic::Address { of, scheme, .. }) = magic(name).filter(|_| value.starts_with('/')) else {
+                continue;
+            };
+            let address = values.of_service(of, scheme);
+            if &**value == "/" {
+                *value = address.into();
+            } else {
+                *value = format!("{address}{value}").into();
+                let message = "Here a service has an address of its own, and no path of another one's";
+                self.note(Code::NotFollowed, "environment", self.service.place, message);
+            }
+        }
+        let fits = |name: &str| {
+            let odd = |c: char| c == '=' || c.is_whitespace() || c.is_control();
+            (1..=256).contains(&name.len()) && !name.contains(odd)
+        };
+        if environment.iter().any(|(name, _)| !fits(name)) {
+            self.wrong("environment", "One of the names cannot be the name of a variable");
+        }
+        let long = |value: &str| value.len() > VALUE_MAX || value.contains('\0');
+        if environment.iter().any(|(_, value)| long(value)) {
+            self.wrong("environment", "One of the values is longer than 32 KiB, or no text");
+        }
+        let bytes: usize = environment.iter().map(|(name, value)| name.len() + value.len() + 2).sum();
+        if environment.len() > VARIABLES_MAX || bytes > VARIABLES_BYTES_MAX {
+            self.wrong("environment", "A service can have 512 variables, and 256 KiB in them");
+        }
+        environment
+    }
+
+    /// Whether everything that is mounted has a place of its own.
+    fn places(&mut self, mounts: &[Mount], tmpfs: &[Tmpfs], files: &[ServiceFile]) {
+        if mounts.len() > VOLUMES_MAX || tmpfs.len() > TMPFS_MAX {
+            self.wrong("volumes", "One service can have 32 disks, and 16 folders in memory");
+        }
+        let mut known = HashSet::new();
+        let disks = mounts.iter().map(|m| (&m.path, "volumes"));
+        let memory = tmpfs.iter().map(|t| (&t.path, "tmpfs"));
+        for (at, key) in disks.chain(memory).chain(files.iter().map(|f| (&f.path, "configs"))) {
+            if !service::on_disk(at) || !path(at) {
+                self.wrong(key, "Nothing can be mounted at this path of the container");
+            } else if !known.insert(at.as_str()) {
+                self.wrong(key, "Two things are mounted at the same path");
+            }
+        }
+    }
+
+    /// The address of the app leads to one port. No other one is opened.
+    fn ports(&mut self, web: Option<u16>) {
+        for (port, place) in &self.service.ports {
+            let page =
+                web.is_some_and(|web| (port.container.0..=port.container.1).contains(&web) && port.protocol == "tcp");
+            // Its address has TLS already.
+            let tls = web.is_some() && matches!(port.container.0, 443 | 8443);
+            if !page && !tls {
+                let message = "No port of the server is opened. The other services reach this one by its name";
+                self.note(Code::PortNotOpened, "ports", *place, message);
+            }
+        }
+    }
+}
+
+/// The name or the number of a user or a group.
+fn account(name: &str) -> bool {
+    let fits = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    (1..=64).contains(&name.len()) && name.bytes().all(fits)
+}
+
+/// An absolute path that the server's agent takes.
+fn path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 1024
+        && !path.contains(char::is_control)
+        && path.split('/').all(|name| name != ".." && name.len() <= 255)
+}

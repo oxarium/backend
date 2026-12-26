@@ -7,18 +7,30 @@
 //! what `Debug` prints: people paste passwords into these files.
 
 mod access;
+mod built;
+mod coolify;
 mod file;
 mod finding;
+mod guess;
 mod interpolate;
 mod json;
+mod names;
 mod order;
+mod plan;
+mod postgres;
 mod secret;
 mod service;
 mod settings;
 mod units;
+mod values;
+mod web;
 mod words;
 mod yaml;
 
 pub use finding::{Code, Finding, Place};
+pub use plan::{
+    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Mount, Plan, Question, Reason, Role, Service,
+    ServiceFile, Tmpfs, Until, Volume, Wait, Wrong,
+};
 pub use secret::Secret;
 pub use settings::{Ask, Kind, Login, Settings, Source, Translation, Version, Web};
