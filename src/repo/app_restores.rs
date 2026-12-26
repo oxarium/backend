@@ -1,7 +1,8 @@
-//! The SQL of the disks that come back from a backup (contract app-backups.md "Restore"): new ones, which a
-//! server fills, and which take the place of the old ones when a deployment starts the app with them.
+//! The SQL of the disks and the databases that come back from a backup (contract app-backups.md "A restore"): new
+//! ones, which a server fills, and which take the place of the old ones when a deployment starts the app with
+//! them.
 //!
-//! Whoever writes here holds the server of the app, as its reports do.
+//! Whoever writes here holds the server that fills them, as its reports do.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,7 +11,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::app_backups::{SavedDisk, Trouble};
+use super::app_backups::{SavedDatabase, SavedDisk, Trouble};
 use super::apps::VolumeRow;
 
 /// A restore that is on its way, and the end of a deployment that has not become ready.
@@ -38,6 +39,18 @@ pub struct Comes {
     pub old: Option<Uuid>,
 }
 
+/// A database that comes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComesDatabase {
+    /// The service of the compose file that it stands in for.
+    pub service: String,
+    /// Its row of `app_databases`. None: the app had no such one before the restore that is taken back.
+    pub new: Option<Uuid>,
+    /// Whose place it has taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, FromRow)]
 pub struct RestoreRow {
     pub id: Uuid,
@@ -56,6 +69,9 @@ pub struct RestoreRow {
     /// `waiting`, `running`, `filled`, `done`, `failed`, or `undone`: taken back.
     pub state: String,
     pub disks: Json<Vec<Comes>>,
+    pub databases: Json<Vec<ComesDatabase>>,
+    /// Since when the app's logins lead to its databases.
+    pub databases_at: Option<OffsetDateTime>,
     /// `<code>: <text>`
     pub error: Option<String>,
     pub finished_at: Option<OffsetDateTime>,
@@ -71,12 +87,22 @@ impl RestoreRow {
     pub fn new_ids(&self) -> Vec<Uuid> {
         self.disks.iter().filter_map(|disk| disk.new).collect()
     }
+
+    /// The databases that it has for the app.
+    pub fn new_databases(&self) -> Vec<Uuid> {
+        self.databases.iter().filter_map(|of| of.new).collect()
+    }
+
+    /// Those whose places they have taken.
+    pub fn old_databases(&self) -> Vec<Uuid> {
+        self.databases.iter().filter_map(|of| of.old).collect()
+    }
 }
 
 macro_rules! restore_columns {
     () => {
         "r.id, r.environment_id, r.node_id, r.deployment_id, r.deployment_before, r.set_id, r.backup_id, r.undoes, \
-         r.state, r.disks, r.error, r.finished_at"
+         r.state, r.disks, r.databases, r.databases_at, r.error, r.finished_at"
     };
 }
 
@@ -95,12 +121,14 @@ pub struct Backup {
     pub deployment_id: Option<Uuid>,
     pub moment: Option<OffsetDateTime>,
     pub disks: Json<Vec<SavedDisk>>,
+    pub databases: Json<Vec<SavedDatabase>>,
 }
 
 /// One of the backups of an environment, also of a set that nobody writes to any more.
 pub async fn backup(db: impl PgExecutor<'_>, environment_id: Uuid, id: Uuid) -> Result<Option<Backup>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT b.set_id, b.state, b.deployment_id, b.moment, coalesce(b.disks, '[]') AS disks \
+        "SELECT b.set_id, b.state, b.deployment_id, b.moment, coalesce(b.disks, '[]') AS disks, \
+                coalesce(b.databases, '[]') AS databases \
          FROM app_backups b JOIN app_backup_sets s ON s.id = b.set_id WHERE b.id = $1 AND s.environment_id = $2",
     )
     .bind(id)
@@ -113,8 +141,8 @@ pub async fn backup(db: impl PgExecutor<'_>, environment_id: Uuid, id: Uuid) -> 
 pub async fn insert(db: impl PgExecutor<'_>, of: &RestoreRow) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO app_restores (id, environment_id, node_id, deployment_id, deployment_before, set_id, backup_id, \
-                                   undoes, state, disks) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                                   undoes, state, disks, databases) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(of.id)
     .bind(of.environment_id)
@@ -126,6 +154,7 @@ pub async fn insert(db: impl PgExecutor<'_>, of: &RestoreRow) -> Result<(), sqlx
     .bind(of.undoes)
     .bind(&of.state)
     .bind(&of.disks)
+    .bind(&of.databases)
     .execute(db)
     .await
     .map(|_| ())
@@ -172,6 +201,23 @@ pub async fn keep_disks(db: impl PgExecutor<'_>, of: &RestoreRow) -> Result<bool
     Ok(kept.rows_affected() == ids.len() as u64)
 }
 
+/// The databases from before a restore, as [`keep_disks`]. `false`: their Postgres has dropped one, or has been
+/// told to.
+pub async fn keep_databases(db: impl PgExecutor<'_>, of: &RestoreRow) -> Result<bool, sqlx::Error> {
+    let ids = of.new_databases();
+    let kept = sqlx::query(
+        "UPDATE app_databases a SET delete_after = now() + interval '14 days' \
+         WHERE a.id = ANY($1) AND a.locked_at IS NOT NULL AND a.deleted_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM operations o \
+                           WHERE o.database_id = a.database_id AND o.kind = 'postgres.app_database.delete' \
+                             AND o.params->>'name' = a.name AND o.state IN ('pending', 'running'))",
+    )
+    .bind(&ids)
+    .execute(db)
+    .await?;
+    Ok(kept.rows_affected() == ids.len() as u64)
+}
+
 /// The restore that a deployment waits for, or that it has started the app with.
 pub async fn of_deployment(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<RestoreRow>, sqlx::Error> {
     sqlx::query_as(concat!(restore_select!(), "WHERE r.deployment_id = $1 ORDER BY r.id DESC LIMIT 1"))
@@ -190,8 +236,8 @@ pub async fn disks(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<VolumeRo
     .await
 }
 
-/// The last restore of an environment that somebody can take back: for a day, and only while all disks from
-/// before it are there.
+/// The last restore of an environment that somebody can take back: for a day, and only while all disks and
+/// databases from before it are there.
 pub async fn last(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<RestoreRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         restore_select!(),
@@ -202,6 +248,9 @@ pub async fn last(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Optio
            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(r.disks) AS x(disk) \
                            LEFT JOIN service_volumes v ON v.id = (x.disk->>'old')::uuid \
                            WHERE x.disk ? 'old' AND (v.node_id IS DISTINCT FROM r.node_id OR v.lost_at IS NOT NULL)) \
+           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(r.databases) AS x(one) \
+                           LEFT JOIN app_databases a ON a.id = (x.one->>'old')::uuid \
+                           WHERE x.one ? 'old' AND (a.id IS NULL OR a.deleted_at IS NOT NULL)) \
          ORDER BY r.id DESC LIMIT 1"
     ))
     .bind(environment_id)
@@ -245,7 +294,9 @@ pub async fn shown(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Opti
         gone!(),
         " THEN 'failed' ELSE r.state END AS state, \
                 (SELECT coalesce(jsonb_agg(x.disk->'name' ORDER BY x.disk->>'name'), '[]') \
-                 FROM jsonb_array_elements(r.disks) AS x(disk)) AS disks, '[]'::jsonb AS databases \
+                 FROM jsonb_array_elements(r.disks) AS x(disk)) AS disks, \
+                (SELECT coalesce(jsonb_agg(x.one->'service' ORDER BY x.one->>'service'), '[]') \
+                 FROM jsonb_array_elements(r.databases) AS x(one)) AS databases \
          FROM app_restores r LEFT JOIN deployments d ON d.id = r.deployment_id \
          LEFT JOIN operations o ON o.id = r.operation_id AND r.state = 'running' \
          WHERE r.environment_id = $1 ORDER BY r.id DESC LIMIT 1"
@@ -302,7 +353,8 @@ pub async fn tried(
     .await
 }
 
-/// The restores of apps that have no container now: each is to run on the server that fills its disks.
+/// The restores of apps that have no container now: each is to run on the server that fills its disks. One without
+/// disks runs anywhere.
 pub async fn awaited(db: impl PgExecutor<'_>) -> Result<Vec<RestoreRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         restore_select!(),
@@ -310,7 +362,7 @@ pub async fn awaited(db: impl PgExecutor<'_>) -> Result<Vec<RestoreRow>, sqlx::E
         open!(),
         " AND d.status NOT IN ",
         gone!(),
-        " AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.environment_id = r.environment_id)"
+        " AND r.disks <> '[]' AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.environment_id = r.environment_id)"
     ))
     .fetch_all(db)
     .await
@@ -348,21 +400,39 @@ pub async fn is_on_its_way(db: impl PgExecutor<'_>, environment_id: Uuid) -> Res
 
 // ------------------------------------------------------------------ on a server
 
-/// What waits for this server the longest, and a deployment for it.
+/// What waits for this server the longest, and a deployment for it. Not one whose Postgres does not run there now.
 pub async fn waiting(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Option<RestoreRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         restore_select!(),
         "JOIN deployments d ON d.id = r.deployment_id \
          WHERE r.state = 'waiting' AND r.node_id = $1 AND d.status NOT IN ",
         gone!(),
-        " ORDER BY r.id LIMIT 1"
+        " AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(r.databases) AS x(one) \
+                          LEFT JOIN app_databases a ON a.id = (x.one->>'new')::uuid \
+                          LEFT JOIN databases p ON p.id = a.database_id LEFT JOIN instances i ON i.id = p.instance_id \
+                          WHERE i.node_id IS DISTINCT FROM r.node_id) \
+         ORDER BY r.id LIMIT 1"
     ))
     .bind(node_id)
     .fetch_optional(db)
     .await
 }
 
-/// A server is told to fill its disks.
+/// Its databases as their server knows them: `(service, the instance, the name there)`.
+pub async fn to_fill(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<(String, Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT x.one->>'service', i.id, a.name \
+         FROM app_restores r CROSS JOIN LATERAL jsonb_array_elements(r.databases) AS x(one) \
+         JOIN app_databases a ON a.id = (x.one->>'new')::uuid AND a.deleted_at IS NULL \
+         JOIN databases d ON d.id = a.database_id JOIN instances i ON i.id = d.instance_id AND i.node_id = r.node_id \
+         WHERE r.id = $1 ORDER BY 1",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await
+}
+
+/// A server is told to fill its disks and databases.
 pub async fn begin(db: impl PgExecutor<'_>, id: Uuid, operation_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE app_restores SET state = 'running', operation_id = $2, started_at = now() WHERE id = $1")
         .bind(id)
@@ -380,7 +450,7 @@ pub async fn running(db: impl PgExecutor<'_>, operation_id: Uuid) -> Result<Opti
         .await
 }
 
-/// Its disks are full, and it is the deployment's turn. `backup`: the one that they came from.
+/// All of it is there, and it is the deployment's turn. `backup`: the one that it came from.
 pub async fn filled(db: impl PgExecutor<'_>, id: Uuid, backup: Option<Uuid>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE app_restores SET state = 'filled', backup_id = coalesce($2, backup_id) WHERE id = $1")
         .bind(id)
@@ -390,9 +460,24 @@ pub async fn filled(db: impl PgExecutor<'_>, id: Uuid, backup: Option<Uuid>) -> 
         .map(|_| ())
 }
 
-/// Nothing comes of it, and its new disks go. Those from before another restore are there as long as they would
-/// have been.
-pub async fn failed(db: impl PgExecutor<'_>, of: &RestoreRow, error: &str) -> Result<(), sqlx::Error> {
+/// Nothing comes of it, and its new disks and databases go. Those from before another restore are there as long as
+/// they would have been. When the app is gone after it had taken the databases, they are the app's, and go as the
+/// ones from before it a day later.
+pub async fn failed(conn: &mut PgConnection, of: &RestoreRow, error: &str) -> Result<(), sqlx::Error> {
+    if of.databases_at.is_none() {
+        sqlx::query(
+            "UPDATE app_databases SET filled_by = NULL, revision = revision + (filled_by IS NOT NULL)::int, \
+                    delete_after = greatest(now(), (SELECT u.finished_at + interval '24 hours' \
+                                                    FROM app_restores u WHERE u.id = $2)) \
+             WHERE id = ANY($1) AND locked_at IS NOT NULL AND deleted_at IS NULL",
+        )
+        .bind(of.new_databases())
+        .bind(of.undoes)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        drop_in_a_day(&mut *conn, &of.old_databases()).await?;
+    }
     sqlx::query(
         "WITH it AS (UPDATE app_restores SET state = 'failed', finished_at = now(), error = $2 WHERE id = $1) \
          UPDATE service_volumes SET delete_after = greatest(now(), (SELECT u.finished_at + interval '24 hours' \
@@ -403,6 +488,17 @@ pub async fn failed(db: impl PgExecutor<'_>, of: &RestoreRow, error: &str) -> Re
     .bind(error)
     .bind(of.undoes)
     .bind(of.new_ids())
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+async fn drop_in_a_day(db: impl PgExecutor<'_>, databases: &[Uuid]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE app_databases SET delete_after = now() + interval '24 hours' \
+         WHERE id = ANY($1) AND locked_at IS NOT NULL AND deleted_at IS NULL",
+    )
+    .bind(databases)
     .execute(db)
     .await
     .map(|_| ())
@@ -433,12 +529,27 @@ pub async fn over(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Over>, s
     .await
 }
 
-/// Those that have waited for this server for a day, or whose server is gone.
-pub async fn stranded(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<RestoreRow>, sqlx::Error> {
+/// One that waits for a server in vain.
+#[derive(FromRow)]
+pub struct Stranded {
+    #[sqlx(flatten)]
+    pub restore: RestoreRow,
+    /// The Postgres with its databases is on another server now.
+    pub moved: bool,
+}
+
+/// Those that have waited for this server for a day, or whose server is gone, or that have nothing to fill there.
+pub async fn stranded(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Stranded>, sqlx::Error> {
     sqlx::query_as(concat!(
-        restore_select!(),
-        "JOIN nodes n ON n.id = r.node_id WHERE r.node_id = $1 AND r.state = 'waiting' \
-           AND (r.created_at < now() - interval '1 day' OR n.status = 'removed')"
+        "SELECT ",
+        restore_columns!(),
+        ", m.moved FROM app_restores r JOIN nodes n ON n.id = r.node_id \
+         CROSS JOIN LATERAL (SELECT EXISTS (\
+             SELECT 1 FROM jsonb_array_elements(r.databases) AS x(one) \
+             JOIN app_databases a ON a.id = (x.one->>'new')::uuid JOIN databases d ON d.id = a.database_id \
+             JOIN instances i ON i.id = d.instance_id WHERE i.node_id <> r.node_id) AS moved) m \
+         WHERE r.node_id = $1 AND r.state = 'waiting' \
+           AND (r.created_at < now() - interval '1 day' OR n.status = 'removed' OR m.moved)"
     ))
     .bind(node_id)
     .fetch_all(db)
@@ -460,8 +571,48 @@ pub async fn forget(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
 
 // ------------------------------------------------------------------ the switch
 
-/// The new disks are the app's from now on, and the old ones are there for one more day. The caller holds the
-/// environment and the server.
+/// The app's logins lead to its new databases from now on. What each has taken the place of is in `databases`.
+pub async fn changed_over(db: impl PgExecutor<'_>, id: Uuid, databases: &[ComesDatabase]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE app_restores SET databases = $2, databases_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(Json(databases))
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The app has the databases from before again, with the logins that they had, and nobody gets into the new ones.
+/// These go as in [`failed`].
+pub async fn go_back(conn: &mut PgConnection, of: &RestoreRow) -> Result<(), sqlx::Error> {
+    // First: a service has one at a time.
+    sqlx::query(
+        "UPDATE app_databases SET locked_at = now(), revision = revision + 1, \
+                delete_after = greatest(now(), (SELECT u.finished_at + interval '24 hours' \
+                                                FROM app_restores u WHERE u.id = $2)) \
+         WHERE id = ANY($1) AND locked_at IS NULL",
+    )
+    .bind(of.new_databases())
+    .bind(of.undoes)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE app_databases SET locked_at = NULL, delete_after = NULL, revision = revision + 1 \
+         WHERE id = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(of.old_databases())
+    .execute(&mut *conn)
+    .await?;
+    let databases: Vec<_> = of.databases.iter().map(|one| ComesDatabase { old: None, ..one.clone() }).collect();
+    sqlx::query("UPDATE app_restores SET databases = $2, databases_at = NULL WHERE id = $1")
+        .bind(of.id)
+        .bind(Json(databases))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// The new disks and databases are the app's from now on, and the old ones are there for one more day. The caller
+/// holds the environment and the server.
 pub async fn take_place(conn: &mut PgConnection, of: &RestoreRow) -> Result<(), sqlx::Error> {
     let keys: Vec<&str> = of.disks.iter().map(|disk| disk.key.as_str()).collect();
     let old: Vec<(String, Uuid)> = sqlx::query_as(
@@ -476,6 +627,15 @@ pub async fn take_place(conn: &mut PgConnection, of: &RestoreRow) -> Result<(), 
         .bind(of.new_ids())
         .execute(&mut *conn)
         .await?;
+    drop_in_a_day(&mut *conn, &of.old_databases()).await?;
+    // One that this version of the app does not use after all.
+    sqlx::query(
+        "UPDATE app_databases SET filled_by = NULL, delete_after = now(), revision = revision + 1 \
+         WHERE id = ANY($1) AND filled_by IS NOT NULL",
+    )
+    .bind(of.new_databases())
+    .execute(&mut *conn)
+    .await?;
     let whose = |disk: &Comes| {
         let old = old.iter().find(|(key, _)| *key == disk.key).map(|(_, id)| *id);
         Comes { old, ..disk.clone() }

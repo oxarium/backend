@@ -1,10 +1,10 @@
-//! Disks that come back from a backup (contract app-backups.md "Restore"). A server fills new ones while the
-//! app goes on with its own. Then the deployment that has waited for them starts the app with them, and at its
-//! end they take the place of the old ones, which stay for a day. When anything goes wrong before that, the app
+//! Disks and databases that come back from a backup (contract app-backups.md "A restore"). A server fills new ones
+//! while the app goes on with its own. Then the deployment that has waited for them starts the app with them, and at
+//! its end they take the place of the old ones, which stay for a day. When anything goes wrong before that, the app
 //! has what it had.
 //!
-//! Lock order: the environment, its server, and then the rows of [`repo::app_restores`] and the disks. Who has
-//! only the server ([`super::backups::turn`]) touches no environment and no deployment.
+//! Lock order: the environment, its server, and then the rows of [`repo::app_restores`], the disks and the databases.
+//! Who has only the server ([`super::backups::turn`]) touches no environment and no deployment.
 
 use serde::Deserialize;
 use serde_json::json;
@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::backups;
 use crate::domain::{Actor, EnvironmentKind};
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::repo;
 use crate::repo::app_backups::Ended;
@@ -69,7 +70,7 @@ pub async fn may_begin(conn: &mut PgConnection, env: &EnvRow, lost: Lost) -> App
 /// Whether a deployment may begin.
 pub enum Gate {
     Open,
-    /// A server is filling its disks.
+    /// A server is filling what comes back for it.
     Closed,
     /// `<code>: <text>`
     Failed(String),
@@ -80,7 +81,7 @@ pub async fn gate(conn: &mut PgConnection, deployment_id: Uuid) -> AppResult<Gat
     Ok(match of.state.as_str() {
         "waiting" | "running" => Gate::Closed,
         "filled" | "done" | "undone" => Gate::Open,
-        _ => Gate::Failed(of.error.unwrap_or_else(|| "unknown: the disks did not come back".to_owned())),
+        _ => Gate::Failed(of.error.unwrap_or_else(|| "unknown: nothing came back".to_owned())),
     })
 }
 
@@ -90,9 +91,16 @@ async fn filled(conn: &mut PgConnection, deployment_id: Uuid) -> AppResult<Optio
     Ok(of.filter(|of| of.state == "filled"))
 }
 
-/// The server that has filled the disks of a deployment: its containers start there.
+/// The server that has filled the disks of a deployment: its containers start there. When only a database came back,
+/// the one that has got its images.
 pub async fn home(conn: &mut PgConnection, deployment_id: Uuid) -> AppResult<Option<Uuid>> {
-    Ok(filled(conn, deployment_id).await?.map(|of| of.node_id))
+    match filled(conn, deployment_id).await? {
+        None => Ok(None),
+        Some(of) if of.disks.is_empty() => {
+            Ok(repo::prefetch::asked_by(&mut *conn, deployment_id).await?.first().copied())
+        }
+        Some(of) => Ok(Some(of.node_id)),
+    }
 }
 
 /// The disks that a deployment starts with, by `(key, name)`: those that came back, and for the others the ones
@@ -122,8 +130,25 @@ pub async fn disks_for(
     Ok(Ok(disks))
 }
 
-/// A deployment serves with the disks that it has waited for: they are the app's now. The caller holds the
-/// environment. Answers with the restore, when there was one.
+/// What a deployment gets back that has not ended yet, if there are databases in it.
+pub async fn with_databases(conn: &mut PgConnection, deployment_id: Uuid) -> AppResult<Option<RestoreRow>> {
+    Ok(filled(conn, deployment_id).await?.filter(|of| !of.databases.is_empty()))
+}
+
+/// A deployment ends without having served. When its databases had taken the places of those from before, the app has
+/// those again. The caller holds the environment, and no server yet that comes after this one.
+pub async fn go_back(conn: &mut PgConnection, effects: &mut Effects, deployment_id: Uuid) -> AppResult<()> {
+    let of = with_databases(conn, deployment_id).await?;
+    let Some(of) = of.filter(|of| of.databases_at.is_some()) else { return Ok(()) };
+    repo::fleet::lock_nodes(&mut *conn, &[of.node_id]).await?;
+    repo::app_restores::go_back(&mut *conn, &of).await?;
+    effects.kick = true;
+    effects.routes_changed = true;
+    Ok(())
+}
+
+/// A deployment serves with what it has waited for: that is the app's now. The caller holds the environment.
+/// Answers with the restore, when there was one.
 pub async fn take_place(conn: &mut PgConnection, deployment_id: Uuid) -> AppResult<Option<RestoreRow>> {
     let Some(of) = filled(conn, deployment_id).await? else { return Ok(None) };
     repo::fleet::lock_nodes(&mut *conn, &[of.node_id]).await?;
@@ -133,7 +158,8 @@ pub async fn take_place(conn: &mut PgConnection, deployment_id: Uuid) -> AppResu
 
 // ------------------------------------------------------------------ its server
 
-/// Tells a server to fill the disks of a restore. The caller holds it. `false`: it is at something else.
+/// Tells a server to fill the disks and the databases of a restore. The caller holds it. `false`: it is at something
+/// else.
 pub async fn begin(conn: &mut PgConnection, of: &RestoreRow) -> AppResult<bool> {
     let operation = Uuid::now_v7();
     let disks = of.disks.iter().filter_map(|disk| Some(json!({ "name": disk.key, "volume_id": disk.new? })));
@@ -141,6 +167,11 @@ pub async fn begin(conn: &mut PgConnection, of: &RestoreRow) -> AppResult<bool> 
     match of.backup_id {
         Some(id) => params["backup_id"] = json!(id),
         None => params["newest"] = json!(true),
+    }
+    if !of.databases.is_empty() {
+        let databases = repo::app_restores::to_fill(&mut *conn, of.id).await?;
+        params["databases"] =
+            backups::told_of(databases.iter().map(|(service, instance, name)| (&**service, *instance, &**name)));
     }
     let (node, by) = (of.node_id, Actor::system());
     let deadline_s = backups::DEADLINE_S;
@@ -151,13 +182,28 @@ pub async fn begin(conn: &mut PgConnection, of: &RestoreRow) -> AppResult<bool> 
     Ok(true)
 }
 
-/// What the agent says of disks that it has filled.
+/// What the agent says of what it has filled.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Came {
     backup_id: Option<Uuid>,
     /// Those that the backup had. None: the agent does not say it.
     disks: Option<Vec<String>>,
+    databases: Option<Vec<String>>,
+}
+
+impl Came {
+    /// Why a deployment cannot start with it.
+    fn lacks(&self, of: &RestoreRow) -> Option<String> {
+        let has = |came: &Option<Vec<String>>, name: &String| came.as_ref().is_none_or(|came| came.contains(name));
+        // An app that finds its database empty would begin anew beside its old files.
+        if let Some(none) = of.databases.iter().find(|one| !has(&self.databases, &one.service)) {
+            return Some(format!("no_backup: the backup does not have the database of `{}`", none.service));
+        }
+        // Which ones the newest backup of a set has nobody knows before.
+        let any = !of.databases.is_empty() || of.disks.iter().any(|disk| has(&self.disks, &disk.key));
+        (!any).then(|| "no_backup: the newest backup has none of the app's disks".to_owned())
+    }
 }
 
 /// What came of it. Answers with the environment whose deployment goes on, or fails.
@@ -166,12 +212,9 @@ pub async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<Option<
     let Some(of) = repo::app_restores::running(&mut *conn, ended.id).await? else { return Ok(None) };
     if ended.succeeded {
         let came = ended.result.as_ref().and_then(|result| Came::deserialize(result).ok()).unwrap_or_default();
-        // Which ones the newest backup of a set has nobody knows before.
-        let any = |came: &Vec<String>| of.disks.iter().any(|disk| came.contains(&disk.key));
-        if came.disks.as_ref().is_none_or(any) {
-            repo::app_restores::filled(&mut *conn, of.id, came.backup_id).await?;
-        } else {
-            fail(conn, &of, "no_backup: the newest backup has none of the app's disks").await?;
+        match came.lacks(&of) {
+            None => repo::app_restores::filled(&mut *conn, of.id, came.backup_id).await?,
+            Some(why) => fail(conn, &of, &why).await?,
         }
     } else {
         fail(conn, &of, ended.why()).await?;
@@ -198,9 +241,14 @@ pub async fn give_up_waiting(conn: &mut PgConnection, node: Uuid) -> AppResult<V
     end_over(conn, node).await?;
     let stranded = repo::app_restores::stranded(&mut *conn, node).await?;
     for of in &stranded {
-        fail(conn, of, "server_away: the server has not come to it within a day").await?;
+        let error = if of.moved {
+            "database: the Postgres of the apps is on another server now"
+        } else {
+            "server_away: the server has not come to it within a day"
+        };
+        fail(conn, &of.restore, error).await?;
     }
-    Ok(stranded.iter().map(|of| of.environment_id).collect())
+    Ok(stranded.iter().map(|of| of.restore.environment_id).collect())
 }
 
 /// The restores on a server whose deployment is over end with it. The caller holds the server.
@@ -210,7 +258,7 @@ pub async fn end_over(conn: &mut PgConnection, node: Uuid) -> AppResult<()> {
             Some("canceled") => "canceled: somebody canceled its deployment",
             Some("superseded") => "superseded: another deployment has begun meanwhile",
             Some(_) => {
-                fail(conn, &over.restore, "not_started: the app did not start with these disks").await?;
+                fail(conn, &over.restore, "not_started: the app did not start with what came back").await?;
                 continue;
             }
             None => "gone: the app is not there any more",
