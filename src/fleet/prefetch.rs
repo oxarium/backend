@@ -2,7 +2,8 @@
 //! images a node should hold before it needs them, so a restore or a
 //! rescheduled app does not wait for a pull (the order-05 recovery drill
 //! spent 206 of 217 s of a database restore and 171 s of an app's move
-//! pulling images).
+//! pulling images). An app from a compose file starts in waves: while the
+//! first one starts, the images of the others come already.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -37,6 +38,11 @@ pub struct Prefetch {
 
 fn prefetch_pools(pool: Pool) -> bool {
     matches!(pool, Pool::DbFree | Pool::DbPaid | Pool::Compute)
+}
+
+/// Pools whose nodes run apps.
+fn runs_apps(pool: Pool) -> bool {
+    matches!(pool, Pool::System | Pool::Compute)
 }
 
 /// The list for `node` of `pool`, most important first: on database pools
@@ -85,7 +91,9 @@ pub fn entries(node: Uuid, pool: Pool, postgres_image: Option<&str>, images: &[P
 }
 
 /// What changes a node's list: kinds and images in order (credentials are
-/// short-lived and minted when the desired state is served).
+/// short-lived and minted when the desired state is served). What a release
+/// waits for is not among them: with each of its steps the node is sent
+/// its desired state anyway.
 fn digest(entries: &[Prefetch]) -> String {
     let mut h = Sha256::new();
     for e in entries {
@@ -99,12 +107,23 @@ fn digest(entries: &[Prefetch]) -> String {
 
 /// The `prefetch` of a node's desired state, with pull credentials for apps.
 pub async fn for_node(state: &AppState, node: Uuid, pool: Pool) -> AppResult<Vec<Prefetch>> {
-    if !prefetch_pools(pool) {
+    if !prefetch_pools(pool) && !runs_apps(pool) {
         return Ok(Vec::new());
     }
     let mut conn = state.db.acquire().await?;
-    let images = repo::prefetch::pool_images(&mut conn, pool.as_str()).await?;
-    let mut list = entries(node, pool, state.config.databases.postgres_image.as_deref(), &images);
+    let mut list: Vec<Prefetch> = Vec::new();
+    if runs_apps(pool) {
+        // From public registries: a compose file knows no other ones.
+        let awaited = repo::prefetch::awaited_images(&mut conn, node).await?.into_iter();
+        list.extend(awaited.map(|image| Prefetch { image, kind: "app", image_pull: None, deployment_id: None }));
+    }
+    if prefetch_pools(pool) {
+        let images = repo::prefetch::pool_images(&mut conn, pool.as_str()).await?;
+        let held = entries(node, pool, state.config.databases.postgres_image.as_deref(), &images);
+        let held: Vec<Prefetch> = held.into_iter().filter(|h| list.iter().all(|p| p.image != h.image)).collect();
+        list.extend(held);
+    }
+    list.truncate(MAX_ENTRIES);
     let mut deployments: Vec<Uuid> = list.iter().filter_map(|p| p.deployment_id).collect();
     if deployments.is_empty() {
         conn.done();
