@@ -7,12 +7,14 @@
 //! (policy), `1011` relay failure.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout};
 use tokio_rustls::client::TlsStream;
 use uuid::Uuid;
 
@@ -77,78 +79,230 @@ pub struct Totals {
     pub close_code: u16,
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let frame = CloseFrame { code, reason: reason.into() };
-    let _ = tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Close(Some(frame)))).await;
-}
+/// How a tunnel ends: the code for its client, and the reason if there is still somebody to tell it to.
+type End = (u16, Option<&'static str>);
 
-/// Pipes bytes both ways until either side closes or the tunnel is idle for
-/// [`IDLE`].
-pub async fn relay(mut socket: WebSocket, mut upstream: TlsStream<TcpStream>, idle: Duration) -> Totals {
-    let mut totals = Totals { close_code: CLOSE_NORMAL, ..Totals::default() };
-    let mut buf = vec![0u8; BUF];
-    let idle_timer = tokio::time::sleep(idle);
-    tokio::pin!(idle_timer);
-    loop {
-        tokio::select! {
-            message = socket.recv() => {
-                match message {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        totals.bytes_in += bytes.len() as u64;
-                        if upstream.write_all(&bytes).await.is_err() || upstream.flush().await.is_err() {
-                            totals.close_code = CLOSE_ERROR;
-                            close(&mut socket, CLOSE_ERROR, "upstream write failed").await;
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Text(_))) => {
-                        totals.close_code = CLOSE_POLICY;
-                        close(&mut socket, CLOSE_POLICY, "binary frames only").await;
-                        break;
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(_)) => {
-                        totals.close_code = CLOSE_ERROR;
-                        break;
-                    }
-                }
-                idle_timer.as_mut().reset(tokio::time::Instant::now() + idle);
+/// When something last went through a tunnel, whichever way.
+struct Moved(Mutex<Instant>);
+
+impl Moved {
+    fn now(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Returns once nothing has for `idle`.
+    async fn rests(&self, idle: Duration) -> End {
+        loop {
+            let until = *self.0.lock().unwrap_or_else(PoisonError::into_inner) + idle;
+            if Instant::now() >= until {
+                return (CLOSE_NORMAL, Some("idle"));
             }
-            read = upstream.read(&mut buf) => {
-                match read {
-                    Ok(0) => {
-                        close(&mut socket, CLOSE_NORMAL, "database closed the connection").await;
-                        break;
-                    }
-                    Ok(n) => {
-                        totals.bytes_out += n as u64;
-                        let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
-                        if socket.send(Message::Binary(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        totals.close_code = CLOSE_ERROR;
-                        close(&mut socket, CLOSE_ERROR, "upstream read failed").await;
-                        break;
-                    }
-                }
-                idle_timer.as_mut().reset(tokio::time::Instant::now() + idle);
-            }
-            () = &mut idle_timer => {
-                close(&mut socket, CLOSE_NORMAL, "idle").await;
-                break;
-            }
+            tokio::time::sleep_until(until).await;
         }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), upstream.shutdown()).await;
+}
+
+/// From the client to the database.
+async fn up(
+    mut client: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+    database: &mut (impl AsyncWrite + Unpin),
+    bytes: &mut u64,
+    moved: &Moved,
+) -> End {
+    let mut takes = true;
+    loop {
+        let message = client.next().await;
+        moved.now();
+        match message {
+            Some(Ok(Message::Binary(piece))) => {
+                *bytes += piece.len() as u64;
+                // Once the database takes nothing more, the other way has its last words and the end.
+                takes = takes && database.write_all(&piece).await.is_ok() && database.flush().await.is_ok();
+                moved.now();
+            }
+            Some(Ok(Message::Text(_))) => return (CLOSE_POLICY, Some("binary frames only")),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Close(_))) | None => return (CLOSE_NORMAL, None),
+            Some(Err(_)) => return (CLOSE_ERROR, None),
+        }
+    }
+}
+
+/// From the database to the client.
+async fn down(
+    mut database: impl AsyncRead + Unpin,
+    client: &mut (impl Sink<Message> + Unpin),
+    bytes: &mut u64,
+    moved: &Moved,
+) -> End {
+    let mut buf = vec![0u8; BUF];
+    loop {
+        let read = database.read(&mut buf).await;
+        moved.now();
+        match read {
+            Ok(0) => return (CLOSE_NORMAL, Some("database closed the connection")),
+            Ok(n) => {
+                *bytes += n as u64;
+                let piece = axum::body::Bytes::copy_from_slice(&buf[..n]);
+                if client.send(Message::Binary(piece)).await.is_err() {
+                    return (CLOSE_NORMAL, None);
+                }
+                moved.now();
+            }
+            Err(_) => return (CLOSE_ERROR, Some("upstream read failed")),
+        }
+    }
+}
+
+/// Pipes bytes both ways until either side closes or nothing has moved for `idle` ([`IDLE`]).
+pub async fn relay(socket: WebSocket, upstream: TlsStream<TcpStream>, idle: Duration) -> Totals {
+    let (to_client, from_client) = socket.split();
+    carry(from_client, to_client, upstream, idle).await
+}
+
+/// Neither way waits for the other: a database that nobody takes the answers from reads no more questions, and then
+/// both would wait for ever.
+async fn carry(
+    from_client: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+    mut to_client: impl Sink<Message> + Unpin,
+    upstream: impl AsyncRead + AsyncWrite,
+    idle: Duration,
+) -> Totals {
+    let (from_database, mut to_database) = tokio::io::split(upstream);
+    let moved = Moved(Mutex::new(Instant::now()));
+    let mut totals = Totals::default();
+    let (code, reason) = tokio::select! {
+        end = up(from_client, &mut to_database, &mut totals.bytes_in, &moved) => end,
+        end = down(from_database, &mut to_client, &mut totals.bytes_out, &moved) => end,
+        end = moved.rests(idle) => end,
+    };
+    totals.close_code = code;
+    if let Some(reason) = reason {
+        let frame = CloseFrame { code, reason: reason.into() };
+        let _ = timeout(Duration::from_secs(5), to_client.send(Message::Close(Some(frame)))).await;
+    }
+    let _ = timeout(Duration::from_secs(2), to_database.shutdown()).await;
     totals
 }
 
 #[cfg(test)]
 mod tests {
+    use futures_util::{sink, stream};
+    use tokio::io::{DuplexStream, duplex};
+    use tokio::sync::mpsc;
+
     use super::*;
+
+    const SOON: Duration = Duration::from_secs(20);
+
+    /// A client that sends these pieces, one after the other without a pause, and stays.
+    fn sends(pieces: Vec<Vec<u8>>) -> impl Stream<Item = Result<Message, axum::Error>> + Unpin {
+        let pieces = pieces.into_iter().map(|piece| Ok(Message::Binary(piece.into())));
+        stream::iter(pieces).chain(stream::pending())
+    }
+
+    /// What a client gets, in order.
+    fn takes() -> (impl Sink<Message> + Unpin, mpsc::UnboundedReceiver<Message>) {
+        let (to, got) = mpsc::unbounded_channel();
+        let sink = sink::unfold(to, |to, message| async move { to.send(message).map(|()| to) });
+        (Box::pin(sink), got)
+    }
+
+    /// The bytes and the last word of what a client got.
+    fn read(mut got: mpsc::UnboundedReceiver<Message>) -> (Vec<u8>, Option<(u16, String)>) {
+        let (mut bytes, mut end) = (Vec::new(), None);
+        while let Ok(message) = got.try_recv() {
+            match message {
+                Message::Binary(piece) => bytes.extend_from_slice(&piece),
+                Message::Close(Some(frame)) => end = Some((frame.code, frame.reason.to_string())),
+                other => panic!("{other:?}"),
+            }
+        }
+        (bytes, end)
+    }
+
+    /// Reads a little, answers with twice as much, and reads on once that is taken. Ends after `most` bytes.
+    async fn answers_at_length(mut connection: DuplexStream, most: usize) {
+        let (mut buf, mut have) = ([0; 512], 0);
+        while have < most {
+            let n = connection.read(&mut buf).await.unwrap();
+            have += n;
+            for _ in 0..2 {
+                connection.write_all(&buf[..n]).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn long_answers_come_while_the_client_still_asks() {
+        let (upstream, database) = duplex(1024);
+        let asked = 64 * 4096;
+        let database = tokio::spawn(answers_at_length(database, asked));
+        let (to_client, got) = takes();
+        let pieces = (0..64).map(|n| vec![n; 4096]).collect();
+        let totals = timeout(SOON, carry(sends(pieces), to_client, upstream, SOON * 2)).await.unwrap();
+        database.await.unwrap();
+        assert_eq!((totals.bytes_in, totals.bytes_out), (asked as u64, 2 * asked as u64));
+        let (bytes, end) = read(got);
+        assert_eq!(bytes.len(), 2 * asked);
+        assert!(bytes.is_sorted(), "in the order of the questions");
+        assert_eq!(end, Some((CLOSE_NORMAL, "database closed the connection".to_owned())));
+        assert_eq!(totals.close_code, CLOSE_NORMAL);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_in_which_nothing_moves_ends_also_when_it_is_full() {
+        for pieces in [vec![], vec![vec![7; 4096]]] {
+            // A database that takes 1 KiB and then neither reads nor writes.
+            let (upstream, _database) = duplex(1024);
+            let (to_client, got) = takes();
+            let carried = carry(sends(pieces), to_client, upstream, Duration::from_millis(200));
+            let totals = timeout(SOON, carried).await.unwrap();
+            assert_eq!(totals.close_code, CLOSE_NORMAL);
+            assert_eq!(read(got), (vec![], Some((CLOSE_NORMAL, "idle".to_owned()))));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_words_of_a_database_that_takes_nothing_more_arrive() {
+        let (nowhere, gone) = duplex(16);
+        drop(gone);
+        let (says, mut database) = duplex(1024);
+        let (to_client, got) = takes();
+        let last_words = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            database.write_all(b"too many connections").await.unwrap();
+            drop(database);
+        };
+        let carried = carry(sends(vec![b"hello".to_vec()]), to_client, tokio::io::join(says, nowhere), SOON);
+        let (totals, ()) = tokio::join!(carried, last_words);
+        let closed = (CLOSE_NORMAL, "database closed the connection".to_owned());
+        assert_eq!(read(got), (b"too many connections".to_vec(), Some(closed)));
+        assert_eq!((totals.bytes_in, totals.bytes_out), (5, 20));
+    }
+
+    #[tokio::test]
+    async fn a_client_ends_its_tunnel() {
+        let text = || Ok(Message::Text("hello".into()));
+        let broken = || Err(axum::Error::new(std::io::Error::other("broken")));
+        for (last, code, says) in [
+            (vec![], CLOSE_NORMAL, None),
+            (vec![Ok(Message::Close(None))], CLOSE_NORMAL, None),
+            (vec![text()], CLOSE_POLICY, Some((CLOSE_POLICY, "binary frames only".to_owned()))),
+            (vec![broken()], CLOSE_ERROR, None),
+        ] {
+            let (upstream, mut database) = duplex(1024);
+            let (to_client, got) = takes();
+            let client = stream::iter([Ok(Message::Binary("hi".into())), Ok(Message::Ping("".into()))]);
+            let totals =
+                timeout(SOON, carry(client.chain(stream::iter(last)), to_client, upstream, SOON)).await.unwrap();
+            assert_eq!((totals.close_code, totals.bytes_in, totals.bytes_out), (code, 2, 0));
+            assert_eq!(read(got), (vec![], says));
+            let mut heard = Vec::new();
+            timeout(SOON, database.read_to_end(&mut heard)).await.unwrap().unwrap();
+            assert_eq!(heard, b"hi");
+        }
+    }
 
     #[test]
     #[allow(clippy::expect_used)]
