@@ -136,13 +136,17 @@ impl World {
         Self::only(self.orders().await)
     }
 
-    /// The server reports. More than two in one second are too many.
     async fn says(&self, operations: Value, disks: Value) {
+        Self::reports(&self.node, operations, disks).await;
+    }
+
+    /// A server reports. More than two in one second are too many.
+    async fn reports(node: &SimAgent, operations: Value, disks: Value) {
         let mut body = SimAgent::report_body(0, json!([]), operations);
-        body["agent_version"] = json!(self.node.version);
+        body["agent_version"] = json!(node.version);
         body["disks"] = disks;
         loop {
-            let r = self.node.call("POST", "/agent/v1/report", Some(&body)).await;
+            let r = node.call("POST", "/agent/v1/report", Some(&body)).await;
             if r.status != 429 {
                 return r.assert(200, "");
             }
@@ -564,6 +568,14 @@ async fn another_server_or_another_bucket_begins_another_set() {
     assert_eq!(states, ["running", "done"]);
     assert!(page["data"][0]["delete_after"].is_null() && page["data"][1]["delete_after"].is_string(), "{page}");
 
+    // The time of the first one is over, but its backup is the only good one.
+    world.sql("UPDATE app_backup_sets SET delete_after = now() WHERE ended_at IS NOT NULL").await;
+    for _ in 0..3 {
+        world.tick().await;
+    }
+    assert_eq!(world.count("SELECT count(*) FROM app_backup_sets").await, 2);
+    world.sql("UPDATE app_backup_sets SET delete_after = now() + interval '1 day' WHERE ended_at IS NOT NULL").await;
+
     // The backups go to another place from now on: what was begun comes to its end.
     let elsewhere = "UPDATE app_backup_sets SET place = jsonb_set(place, '{bucket}', '\"the-one-before\"')";
     world.sql(elsewhere).await;
@@ -575,6 +587,18 @@ async fn another_server_or_another_bucket_begins_another_set() {
     let page = world.page(&notes).await;
     assert_eq!(page["data"][1]["problem"], "moved");
     assert_eq!(page["data"][1]["problem_detail"], "the backups of this app go to another place now");
+
+    // Once there is a newer good one, the sets before it go when their time is over.
+    let done = json!([{ "id": third["id"], "state": "succeeded", "result": made(&third, &[]) }]);
+    World::reports(&other, done, json!([])).await;
+    world.sql("UPDATE app_backup_sets SET delete_after = now() WHERE ended_at IS NOT NULL").await;
+    for _ in 0..3 {
+        world.tick().await;
+    }
+    assert_eq!(world.count("SELECT count(*) FROM app_backup_sets").await, 1);
+    let page = world.page(&notes).await;
+    let states: Vec<&Value> = page["data"].as_array().unwrap().iter().map(|row| &row["state"]).collect();
+    assert_eq!(states, ["done"]);
 }
 
 #[tokio::test]

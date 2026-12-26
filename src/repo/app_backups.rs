@@ -315,7 +315,8 @@ pub async fn end_sets_of_gone(
     .map(|_| ())
 }
 
-/// Sets whose time is over, and that nobody is at.
+/// Sets whose time is over, and that nobody is at. The last good backup of an app that is still there does not
+/// go: its set stays until a newer one has a good one as well.
 pub async fn sets_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<SetRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         set_select!(),
@@ -323,6 +324,11 @@ pub async fn sets_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<SetRow>
            AND NOT EXISTS (SELECT 1 FROM app_backups b WHERE b.set_id = app_backup_sets.id AND b.state = 'running') \
            AND NOT EXISTS (SELECT 1 FROM app_restores r \
                            WHERE r.set_id = app_backup_sets.id AND r.state IN ('waiting', 'running')) \
+           AND (NOT EXISTS (SELECT 1 FROM environments e WHERE e.id = app_backup_sets.environment_id) \
+             OR NOT EXISTS (SELECT 1 FROM app_backups b WHERE b.set_id = app_backup_sets.id AND b.state = 'done') \
+             OR EXISTS (SELECT 1 FROM app_backup_sets n JOIN app_backups b ON b.set_id = n.id \
+                        WHERE n.environment_id = app_backup_sets.environment_id AND n.id > app_backup_sets.id \
+                          AND b.state = 'done')) \
          ORDER BY delete_after LIMIT $1"
     ))
     .bind(limit)
