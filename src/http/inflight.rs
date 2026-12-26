@@ -36,8 +36,12 @@ const REACQUIRE_WAIT: Duration = Duration::from_secs(10);
 /// Shed requests are summarized in the log at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(10);
 
+/// A listener's limits.
 #[derive(Clone, Debug)]
-pub struct InFlight {
+pub struct InFlight(Arc<Limits>);
+
+#[derive(Clone, Debug)]
+struct Limits {
     name: &'static str,
     prefix: &'static str,
     limit: usize,
@@ -50,43 +54,50 @@ pub struct InFlight {
 impl InFlight {
     /// Caps requests whose path starts with `prefix`, and all that may bring a body, at `limit`.
     pub fn new(name: &'static str, prefix: &'static str, limit: usize) -> Self {
-        Self {
+        Self(Arc::new(Limits {
             name,
             prefix,
             limit,
             semaphore: Arc::new(Semaphore::new(limit)),
             reacquire_wait: REACQUIRE_WAIT,
             retryable_writes: false,
-        }
+        }))
     }
 
     /// For clients that retry every `5xx` the same way (node agents).
     pub fn with_retryable_writes(mut self) -> Self {
-        self.retryable_writes = true;
+        Arc::make_mut(&mut self.0).retryable_writes = true;
         self
     }
 
     pub fn with_reacquire_wait(mut self, wait: Duration) -> Self {
-        self.reacquire_wait = wait;
+        Arc::make_mut(&mut self.0).reacquire_wait = wait;
         self
     }
 
     /// Requests holding a slot now.
     pub fn in_flight(&self) -> usize {
-        self.limit.saturating_sub(self.semaphore.available_permits())
+        self.0.limit.saturating_sub(self.0.semaphore.available_permits())
     }
 }
 
 /// The slot a request holds, as a request extension.
 #[derive(Clone, Debug)]
-pub struct Slot {
-    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+pub struct Slot(Arc<Held>);
+
+#[derive(Debug)]
+struct Held {
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
     limiter: InFlight,
 }
 
 impl Slot {
+    fn new(permit: OwnedSemaphorePermit, limiter: InFlight) -> Self {
+        Self(Arc::new(Held { permit: Mutex::new(Some(permit)), limiter }))
+    }
+
     fn permit(&self) -> MutexGuard<'_, Option<OwnedSemaphorePermit>> {
-        match self.permit.lock() {
+        match self.0.permit.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -104,15 +115,15 @@ impl Slot {
         if self.permit().is_some() {
             return Ok(());
         }
-        let acquired =
-            tokio::time::timeout(self.limiter.reacquire_wait, self.limiter.semaphore.clone().acquire_owned()).await;
+        let limits = &self.0.limiter.0;
+        let acquired = tokio::time::timeout(limits.reacquire_wait, limits.semaphore.clone().acquire_owned()).await;
         match acquired {
             Ok(Ok(permit)) => {
                 *self.permit() = Some(permit);
                 Ok(())
             }
             _ => {
-                note_shed(self.limiter.name);
+                note_shed(limits.name);
                 Err(AppError::overloaded())
             }
         }
@@ -122,7 +133,7 @@ impl Slot {
 impl InFlight {
     fn exempt(&self, req: &Request) -> bool {
         let path = req.uri().path();
-        matches!(path, "/healthz" | "/readyz") || (req.method().is_safe() && !path.starts_with(self.prefix))
+        matches!(path, "/healthz" | "/readyz") || (req.method().is_safe() && !path.starts_with(self.0.prefix))
     }
 }
 
@@ -182,14 +193,14 @@ pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next
     if limiter.exempt(&req) {
         return next.run(req).await;
     }
-    let Ok(permit) = limiter.semaphore.clone().try_acquire_owned() else {
-        note_shed(limiter.name);
+    let Ok(permit) = limiter.0.semaphore.clone().try_acquire_owned() else {
+        note_shed(limiter.0.name);
         return AppError::overloaded().into_response();
     };
-    let retryable = req.method().is_safe() || limiter.retryable_writes || is_keyed(req.headers());
+    let retryable = req.method().is_safe() || limiter.0.retryable_writes || is_keyed(req.headers());
     // The place is given back when the last copy of the slot is dropped:
     // a write that runs to its end keeps one ([`crate::http::to_end`]).
-    let slot = Slot { permit: Arc::new(Mutex::new(Some(permit))), limiter };
+    let slot = Slot::new(permit, limiter);
     req.extensions_mut().insert(slot.clone());
     let (response, recorded) = run_tracked(req, next).await;
     drop(slot);
@@ -385,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn what_may_bring_a_body_counts_outside_the_prefix_too() {
         let limiter = InFlight::new("test", "/v1/", 1);
-        let Ok(_the_only_place) = limiter.semaphore.clone().try_acquire_owned() else { panic!("permit") };
+        let Ok(_the_only_place) = limiter.0.semaphore.clone().try_acquire_owned() else { panic!("permit") };
         let app = app(limiter, Arc::new(Notify::new()));
         assert_eq!(call(&app, "/quick").await.status(), StatusCode::OK, "a file of the dashboard");
         let Ok(request) = http::Request::post("/webhooks/somebody").body(Body::empty()) else { panic!("request") };
@@ -412,11 +423,11 @@ mod tests {
     async fn a_woken_long_poll_without_a_slot_is_shed() {
         let limiter = InFlight::new("test", "/", 1).with_reacquire_wait(Duration::from_millis(50));
         let slot = {
-            let Ok(permit) = limiter.semaphore.clone().try_acquire_owned() else { panic!("permit") };
-            Slot { permit: Arc::new(Mutex::new(Some(permit))), limiter: limiter.clone() }
+            let Ok(permit) = limiter.0.semaphore.clone().try_acquire_owned() else { panic!("permit") };
+            Slot::new(permit, limiter.clone())
         };
         slot.release();
-        let Ok(other) = limiter.semaphore.clone().try_acquire_owned() else { panic!("permit") };
+        let Ok(other) = limiter.0.semaphore.clone().try_acquire_owned() else { panic!("permit") };
         let Err(err) = slot.reacquire().await else { panic!("reacquired a slot that was taken") };
         assert_eq!(err.code().as_str(), "overloaded");
         drop(other);
