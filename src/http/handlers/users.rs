@@ -177,7 +177,7 @@ pub async fn write_account_attributes(
     Auth(caller): Auth,
     Path((project_id, user_id)): Path<(String, String)>,
     ApiJson(body): ApiJson<Value>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<impl IntoResponse> {
     Ok(Json(accounts::write_attributes(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, body).await?))
 }
 
@@ -185,6 +185,6 @@ pub async fn export_account(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path((project_id, user_id)): Path<(String, String)>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<impl IntoResponse> {
     Ok(Json(accounts::export(&state, &caller, path_id(&project_id)?, path_id(&user_id)?).await?))
 }
