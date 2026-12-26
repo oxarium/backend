@@ -28,12 +28,15 @@ struct Got {
     body: String,
 }
 
+/// A status, and `Retry-After` unless it is empty.
+type Answer = (u16, &'static str);
+
 /// Somebody's chat server. It keeps what it gets and takes everything, unless it is told to answer
 /// otherwise: by the first part of the path, the status and `Retry-After` of its next answers.
 #[derive(Clone, Default)]
 struct Receiver {
     got: Arc<Mutex<Vec<Got>>>,
-    answers: Arc<Mutex<HashMap<String, Vec<(u16, &'static str)>>>>,
+    answers: Arc<Mutex<HashMap<String, Vec<Answer>>>>,
 }
 
 async fn receive(State(receiver): State<Receiver>, req: Request) -> Response {
@@ -76,7 +79,7 @@ impl Receiver {
         (receiver, host)
     }
 
-    fn will_answer(&self, place: &str, answers: &[(u16, &'static str)]) {
+    fn will_answer(&self, place: &str, answers: &[Answer]) {
         self.answers.lock().unwrap().insert(place.to_owned(), answers.to_vec());
     }
 
