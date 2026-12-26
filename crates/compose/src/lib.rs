@@ -8,6 +8,8 @@
 
 mod access;
 mod built;
+#[cfg(test)]
+mod compared;
 mod coolify;
 mod file;
 mod finding;
