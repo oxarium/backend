@@ -48,6 +48,9 @@ pub const CPU_SHARE_SINCE: (u64, u64, u64) = DATA_API_SINCE;
 /// The first agent version that knows `egress_to` and the identity `data` (fleet-protocol.md
 /// "Data API service"): the scheduler places a workload with `egress_to` on no older one.
 pub const EGRESS_TO_SINCE: (u64, u64, u64) = (0, 5, 0);
+/// The first agent version that runs the containers of a compose file and the databases of apps
+/// (fleet-protocol.md "Containers of a compose file"). An older one refuses each of these fields.
+pub const APPS_SINCE: (u64, u64, u64) = (0, 6, 0);
 
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.
