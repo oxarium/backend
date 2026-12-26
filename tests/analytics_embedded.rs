@@ -441,6 +441,10 @@ async fn an_overview_of_made_up_values_takes_little() {
 /// not ours alone, and neither is optimised here.
 #[tokio::test]
 async fn an_overview_of_a_usual_site() {
+    // In a process of its own, whose output the run's log has.
+    if !memory::alone("an_overview_of_a_usual_site") {
+        return;
+    }
     let app = spawn().await;
     let owner = app.setup_owner().await;
     let days = Days::until_today(30);
