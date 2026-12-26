@@ -76,6 +76,11 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             version="${GITHUB_REF_NAME#v}"
+            # The console compares its own number with the one an app of the catalogue asks for.
+            own=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+            if [[ "${version%%-*}" != "$own" ]]; then
+              echo "::error::the tag says ${version%%-*}, Cargo.toml says $own"; exit 1
+            fi
           elif [[ "$PROFILE_GENERATE" == true ]]; then
             version="0.0.0-profile.${GITHUB_SHA::7}"
           else
