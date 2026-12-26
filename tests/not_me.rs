@@ -18,7 +18,8 @@ mod two_projects;
 use app::{NAME, PAGE, Session, id_of, refused};
 use browser::Browser;
 use common::authenticator::{Passkey, Says};
-use common::stack::api_host;
+use common::stack::{HOST, api_host};
+use data_encoding::BASE64URL_NOPAD;
 use devices::{PAGES, shown};
 use futures_util::future::join_all;
 use google_stub::Google;
@@ -134,6 +135,15 @@ impl Site {
         let headers = [&[("content-type", "application/x-www-form-urlencoded")][..], headers].concat();
         let form = Some(format!("t={}", link.t));
         self.call_from("203.0.113.9:40000", &link.host, Method::POST, &link.path, &headers, form).await
+    }
+
+    /// Somebody at the account Ana has at Shop, and then on her own page, sets a new password: the links of both mails.
+    async fn two_links(&self) -> [Link; 2] {
+        Session::new(self).await.new_password(NEW_PASSWORD).await;
+        let mut browser = Browser::home(self).await;
+        browser.send("/account/password", &[("password", "and one more for the pages")]).await;
+        assert_eq!(browser.at, "/account?done=password", "{}", browser.page.text);
+        ["Your password for Shop was changed", "Your password for Acme was changed"].map(|about| self.link(about))
     }
 
     /// Somebody types a password into the own form of the app with this key.
@@ -643,5 +653,101 @@ async fn an_address_from_the_apps_server_reaches_nobody_else() {
     assert_eq!(site.has(ana).await, left);
     let r = site.typed(&site.a, "", EVE, NEW_PASSWORD).await;
     assert_eq!(refused(&r), "400 invalid_credentials");
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ links and forms that are none
+
+/// A link that we have not made, or not for the place where it is, gets the page of one that is over, and nothing is
+/// written. Whoever tries many of them waits.
+#[tokio::test]
+async fn a_link_that_we_have_not_made_does_nothing() {
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    let [shop, pages] = site.two_links().await;
+    let at = |link: &Link, host: String, path: &str| Link { host, path: path.to_owned(), t: link.t.clone() };
+    let mut wrong = vec![
+        at(&shop, api_host(&site.a), "/preview/pr-7/auth/v1/not-me"),
+        at(&shop, api_host(&site.b), "/auth/v1/not-me"),
+        at(&shop, HOST.to_owned(), "/not-me"),
+        at(&pages, api_host(&site.a), "/auth/v1/not-me"),
+    ];
+    for link in [&shop, &pages] {
+        let said = BASE64URL_NOPAD.decode(link.t.as_bytes()).unwrap();
+        // What has changed, when, whose it is and where the mail went; and the seal of all that.
+        for part in [0, 8, 24, 40, 56] {
+            let mut said = said.clone();
+            said[part] ^= 1;
+            wrong.push(Link { t: BASE64URL_NOPAD.encode(&said), ..link.clone() });
+        }
+        let texts = [link.t[..75].to_owned(), format!("{}A", link.t), String::new()];
+        wrong.extend(texts.map(|t| Link { t, ..link.clone() }));
+    }
+    let before = site.everything().await;
+    for link in &wrong {
+        over(&site.open(link).await);
+        over(&site.press(link).await);
+    }
+    assert_eq!(site.everything().await, before);
+
+    // One page for all of them, so it does not say which it was. The browser came between the two mails.
+    for (link, left) in [(&pages, "Acme browser"), (&shop, "")] {
+        pressed(&site.press(link).await);
+        assert_eq!(site.has(ana).await, left);
+        let made_up = Link { t: wrong[4].t.clone(), ..link.clone() };
+        let (used, unknown) = (site.press(link).await, site.press(&made_up).await);
+        over(&used);
+        assert_eq!((used.status, used.text), (unknown.status, unknown.text));
+    }
+    let mut tries = 0;
+    while site.press(&wrong[4]).await.status == StatusCode::BAD_REQUEST {
+        tries += 1;
+        assert!(tries < 60, "nobody counts them");
+    }
+    assert_eq!(site.press(&shop).await.status, StatusCode::TOO_MANY_REQUESTS);
+    says(&site.open(&shop).await, StatusCode::OK, &["That was not me"]);
+    site.stack.teardown().await;
+}
+
+/// The page asks and its button presses: whoever opens a link, however often, or asks only for its head, changes
+/// nothing. Neither does a form of another site, nor one that does not say where it comes from.
+#[tokio::test]
+async fn only_the_button_of_our_own_page_presses() {
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    let [shop, pages] = site.two_links().await;
+    let before = site.everything().await;
+    for link in [&shop, &pages] {
+        let path = format!("{}?t={}", link.path, link.t);
+        for method in [Method::GET, Method::HEAD] {
+            let calls = (0..50).map(|_| site.call(&link.host, method.clone(), &path, &[], None));
+            let all = join_all(calls).await;
+            assert!(all.iter().all(|r| r.status == StatusCode::OK), "{method} {}", link.path);
+        }
+        let page = site.open(link).await;
+        let (form, field) = (format!(" action=\"{}\"", link.path), format!(" name=\"t\" value=\"{}\"", link.t));
+        says(&page, StatusCode::OK, &[&form, &field]);
+        assert_eq!(page.headers["referrer-policy"], "same-origin");
+        let own = format!("https://{}", link.host);
+        let foreign: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("origin", "null")],
+            &[("origin", "https://evil.example")],
+            &[("sec-fetch-site", "same-site"), ("origin", &own)],
+            &[("sec-fetch-site", "cross-site"), ("origin", &own)],
+            &[("sec-fetch-site", "cross-site")],
+        ];
+        for headers in foreign {
+            let r = site.send(link, headers).await;
+            says(&r, StatusCode::FORBIDDEN, &["Nothing was changed. Open the link in the email again"]);
+        }
+    }
+    assert_eq!(site.everything().await, before);
+
+    // An older browser says no more than whose page it was.
+    for (link, left) in [(&pages, "Acme browser"), (&shop, "")] {
+        pressed(&site.send(link, &[("origin", &format!("https://{}", link.host))]).await);
+        assert_eq!(site.has(ana).await, left);
+    }
     site.stack.teardown().await;
 }
