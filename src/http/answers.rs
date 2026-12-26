@@ -90,6 +90,8 @@ impl Mine {
 #[derive(Debug, Default)]
 struct Counts {
     bytes: usize,
+    /// Bodies that wait for room, of everybody.
+    waiting: usize,
     /// By account; all who are not signed in are one.
     people: HashMap<Option<Uuid>, Mine>,
 }
@@ -140,6 +142,7 @@ pub(super) struct Waits {
 impl Drop for Waits {
     fn drop(&mut self) {
         let mut counts = self.answers.counts();
+        counts.waiting = counts.waiting.saturating_sub(1);
         if let Some(mine) = counts.people.get_mut(&self.person) {
             mine.waiting = mine.waiting.saturating_sub(1);
             if mine.is_nothing() {
@@ -318,14 +321,18 @@ impl Answers {
         place.hold(bytes, false).then_some(place)
     }
 
-    /// One more body of `person` waits for room, or `None` when `most` of theirs do so already.
+    /// One more body of `person` waits for room, or `None` when `most` do so already, or a quarter of them are theirs.
     pub(super) fn waits(&self, person: Uuid, most: usize) -> Option<Waits> {
         let mut counts = self.counts();
+        if counts.waiting >= most {
+            return None;
+        }
         let mine = counts.people.entry(Some(person)).or_default();
-        if mine.waiting >= most {
+        if mine.waiting >= most / 4 {
             return None;
         }
         mine.waiting += 1;
+        counts.waiting += 1;
         Some(Waits { answers: self.clone(), person: Some(person) })
     }
 

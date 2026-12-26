@@ -29,9 +29,9 @@ pub const UNCOUNTED_MAX: usize = crate::http::BODY_LIMIT;
 const WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 /// How often it looks.
 const LOOK: Duration = Duration::from_millis(50);
-/// Bodies of one person that wait at the same time. Each keeps its request's slot, and the kernel holds what has come
-/// of it.
-const WAITING_MAX: usize = 64;
+/// So many bodies wait at the same time, a quarter of them of one person at most; one more is refused at once. Nobody
+/// reads what has come of them: the kernel holds that, and counts it to the server.
+pub const WAITING_MAX: usize = 128;
 /// How long a body may bring nothing.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
@@ -227,8 +227,8 @@ mod tests {
             client.write_all(b"a").await.unwrap();
             left.push(client);
         }
-        // Two are on their way, the others wait with their slots.
-        to.until("all there", |to| to.in_flight.in_flight() == 38).await;
+        // Two are on their way, as many as may wait do so with their slots, and the others are refused.
+        to.until("all there", |to| to.in_flight.in_flight() == WAITING_MAX / 4).await;
         assert_eq!(to.answers.held(), 2 * LONG);
         // Somebody else.
         let other = to.sent('b', LONG).await;
@@ -380,12 +380,50 @@ mod tests {
     }
 
     #[test]
-    fn so_many_of_one_person_wait() {
+    fn so_many_may_wait_and_a_quarter_of_them_of_one_person() {
         let answers = Answers::default();
-        let waits: Vec<_> = (0..WAITING_MAX).map(|_| answers.waits(person('a'), WAITING_MAX)).collect();
-        assert!(waits.iter().all(Option::is_some) && answers.waits(person('a'), WAITING_MAX).is_none());
-        assert!(answers.waits(person('b'), WAITING_MAX).is_some());
-        drop(waits);
-        assert!(answers.waits(person('a'), WAITING_MAX).is_some());
+        let all_of =
+            |name| -> Vec<_> { (0..WAITING_MAX).map_while(|_| answers.waits(person(name), WAITING_MAX)).collect() };
+        let mut waits = Vec::new();
+        for name in ['a', 'b', 'c', 'd'] {
+            let of_one = all_of(name);
+            assert_eq!(of_one.len(), WAITING_MAX / 4);
+            waits.extend(of_one);
+        }
+        // The last place is taken, and is there again when one goes.
+        assert!(answers.waits(person('e'), WAITING_MAX).is_none());
+        drop(waits.pop());
+        let last = answers.waits(person('e'), WAITING_MAX);
+        assert!(last.is_some() && answers.waits(person('d'), WAITING_MAX).is_none());
+        drop((waits, last));
+        assert_eq!(all_of('d').len(), WAITING_MAX / 4);
+    }
+
+    #[tokio::test]
+    async fn where_so_many_wait_one_more_is_refused_and_they_get_their_answers() {
+        let to = listening(1_024).await;
+        let all = to.answers.begin(None);
+        assert!(all.grow(BYTES_MAX));
+        let body = vec![b'a'; UNCOUNTED_MAX + 1];
+        let mut waiting = Vec::new();
+        for name in ['a', 'b', 'c', 'd'] {
+            for _ in 0..WAITING_MAX / 4 {
+                waiting.push(to.ask("/", name, Some(body.len())).await);
+            }
+            to.until("all of one", |to| to.in_flight.in_flight() == waiting.len()).await;
+            let one_more = answer(&mut to.ask("/", name, Some(body.len())).await).await;
+            assert!(one_more.status == 503 && one_more.head.contains("\r\nretry-after: "));
+        }
+        assert_eq!(answer(&mut to.ask("/", 'e', Some(body.len())).await).await.status, 503);
+        assert_eq!(to.in_flight.in_flight(), WAITING_MAX);
+        drop(all);
+        for client in &mut waiting {
+            client.write_all(&body).await.unwrap();
+        }
+        for client in &mut waiting {
+            assert_eq!(answer(client).await.status, 200);
+        }
+        assert_eq!(to.sent('e', body.len()).await.status, 200);
+        assert_eq!((to.answers.held(), to.in_flight.in_flight()), (0, 0));
     }
 }

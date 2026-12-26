@@ -353,6 +353,7 @@ async fn schedule(app: &TestApp) {
 #[tokio::test]
 async fn long_deployments_of_one_person_wait_for_each_other() {
     use oxarium_backend::http::DEPLOYMENT_BODY_LIMIT as LONG;
+    use oxarium_backend::http::uploads::WAITING_MAX;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -394,14 +395,14 @@ async fn long_deployments_of_one_person_wait_for_each_other() {
         panic!("{:?}, not {:?}", now(), (held, waiting));
     };
 
-    // Forty left open: two of them are on their way, the others wait unread.
+    // Forty left open: two of them are on their way, as many as may wait unread do so, and the others are refused.
     let mut left = Vec::new();
     for _ in 0..40 {
         left.push(send(&c.owner.auth, 10_000).await);
     }
-    until(2 * LONG, 38).await;
+    until(2 * LONG, WAITING_MAX / 4).await;
     assert_eq!(status(&mut send(&other.auth, LONG).await).await, "201", "somebody else deploys meanwhile");
-    until(2 * LONG, 38).await;
+    until(2 * LONG, WAITING_MAX / 4).await;
     drop(left);
     until(0, 0).await;
 
