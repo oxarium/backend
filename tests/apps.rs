@@ -26,7 +26,7 @@ use oxarium_backend::fleet::scheduler;
 use oxarium_backend::password::PasswordService;
 use oxarium_backend::platform_backup::recover;
 use oxarium_backend::state::AppState;
-use oxarium_backend::{db, names, repo};
+use oxarium_backend::{alerts, db, names, platform_backup, repo};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1352,7 +1352,7 @@ async fn two_apps_have_one_postgres() {
     assert_eq!(in_it().await, [of("Two")]);
 }
 
-// ------------------------------------------------------------------ disks that come back from a backup
+// ------------------------------------------------------------------ what comes back from a backup
 
 /// A server that backs its apps up into a bucket, with one on it.
 struct BackedUp {
@@ -1436,10 +1436,14 @@ impl BackedUp {
         }
     }
 
-    /// The server has filled the disks of a restore.
+    /// The server has filled the disks and the databases of a restore.
     async fn fills(&self, order: &Value) {
         let of = &order["params"];
-        let result = json!({ "backup_id": of["backup_id"], "files": 6, "bytes": 3000, "left_out": 0 });
+        let named = |what: &str| -> Value {
+            of[what].as_array().into_iter().flatten().map(|one| one["name"].clone()).collect()
+        };
+        let result = json!({ "backup_id": of["backup_id"], "disks": named("disks"), "databases": named("databases"),
+                             "files": 6, "bytes": 3000, "left_out": 0 });
         self.says(order, json!({ "state": "succeeded", "result": result })).await;
     }
 
@@ -1454,12 +1458,15 @@ impl BackedUp {
 
     /// The server has made the backup that it was told to make.
     async fn saves(&self, order: &Value, disk_bytes: i64) {
-        let of = &order["params"];
-        let tree = |disk: &Value| {
-            let name = &disk["name"];
-            json!({ "kind": "disk", "name": name, "files": 3, "bytes": 1500, "disk_bytes": disk_bytes })
+        let trees = |what: &str, kind: &str, disk_bytes: i64| -> Vec<Value> {
+            let tree = |of: &Value| {
+                let name = &of["name"];
+                json!({ "kind": kind, "name": name, "files": 3, "bytes": 1500, "disk_bytes": disk_bytes })
+            };
+            order["params"][what].as_array().into_iter().flatten().map(tree).collect()
         };
-        let trees: Vec<Value> = of["disks"].as_array().unwrap().iter().map(tree).collect();
+        let mut trees = [trees("disks", "disk", disk_bytes), trees("databases", "postgres", 8_000_000)].concat();
+        trees.sort_by_key(|tree| tree["name"].to_string());
         let result = json!({ "moment": "2026-12-26T02:14:00Z", "whole": true, "trees": trees, "bytes": 3000 });
         self.says(order, json!({ "state": "succeeded", "result": result })).await;
     }
@@ -1468,12 +1475,55 @@ impl BackedUp {
         self.server.app.post(&self.path("restore"), auth, body).await
     }
 
-    /// Asks for the disks of a backup. Answers with the deployment that waits for them.
+    /// Asks for what is in a backup. Answers with the deployment that waits for it.
     async fn restore(&self, backup: &str) -> Uuid {
         let r = self.asks(&self.server.owner.auth, json!({ "backup_id": backup })).await;
         r.assert(StatusCode::CREATED, "");
         r.id_at("/deployment_id")
     }
+
+    /// What a person has to say yes to when a token asks for it.
+    async fn words(&self, what: &str, body: Value) -> String {
+        let (app, owner) = (&self.server.app, &self.server.owner);
+        let scopes = ["projects:read", "deployments:write"];
+        let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+        let r = app.post(&self.path(what), &token, body).await;
+        r.assert(StatusCode::ACCEPTED, "");
+        r.body["resource"]["detail"].as_str().unwrap().to_owned()
+    }
+
+    /// The app's databases in the shared Postgres, the oldest first: the name of each, whether the app gets in, and
+    /// in how many hours it is dropped.
+    async fn databases(&self) -> Vec<(String, bool, Option<i64>)> {
+        let all = "SELECT name, locked_at IS NULL, ceil(extract(epoch FROM delete_after - now()) / 3600)::bigint \
+                   FROM app_databases WHERE project_id = $1 AND deleted_at IS NULL ORDER BY id";
+        sqlx::query_as(all).bind(self.project).fetch_all(&self.server.app.owner_db).await.unwrap()
+    }
+
+    /// The database that the app gets into.
+    async fn database(&self) -> String {
+        let mut open = self.databases().await.into_iter().filter(|(_, open, _)| *open);
+        open.next().expect("a database").0
+    }
+
+    /// The databases that the shared Postgres is told to drop. It does.
+    async fn drops(&self) -> Vec<String> {
+        self.server.settle().await;
+        let mut dropped = Vec::new();
+        for order in self.orders("postgres.app_database.delete").await {
+            dropped.push(order["params"]["name"].as_str().unwrap().to_owned());
+            self.says(&order, json!({ "state": "succeeded" })).await;
+        }
+        self.server.settle().await;
+        dropped
+    }
+}
+
+/// The database that an order is about.
+fn database_in(order: &Value) -> String {
+    let databases = order["params"]["databases"].as_array().unwrap();
+    assert_eq!((databases.len(), &databases[0]["name"]), (1, &json!("db")), "{order}");
+    databases[0]["database"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test]
@@ -1603,7 +1653,7 @@ async fn a_restore_that_goes_wrong_changes_nothing() {
     let order = notes.order("disks.restore").await;
     notes.fills(&order).await;
     server.goes.lock().unwrap().insert("setup", json!({ "app": { "exit_code": 3 } }));
-    failed(deployment, "unhealthy", "not_started: the app did not start with these disks").await;
+    failed(deployment, "unhealthy", "not_started: the app did not start with what came back").await;
     server.goes.lock().unwrap().clear();
     gone.extend(disks_in(&[order]));
 
@@ -1630,21 +1680,276 @@ async fn a_restore_that_goes_wrong_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_database_comes_back_with_the_disks() {
+    let notes = BackedUp::of(&on_postgres(), &DATABASES).await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let page = notes.page().await;
+    assert_eq!(page["databases"], json!([{ "service": "db", "backed_up": true, "reason": null }]));
+    let old = notes.database().await;
+    let before = server.asked().await;
+
+    server.app.post_empty(&notes.path("backups"), &owner.auth).await.assert(StatusCode::CREATED, "");
+    let order = notes.order("disks.backup").await;
+    assert_eq!((database_in(&order), disks_in(std::slice::from_ref(&order)).len()), (old.clone(), 1));
+    let postgres = order["params"]["databases"][0]["instance_id"].clone();
+    notes.saves(&order, 50_000_000).await;
+    let backup = notes.page().await["data"][0].clone();
+    assert_eq!(backup["databases"], json!([{ "service": "db", "bytes": 1500, "disk_bytes": 8_000_000 }]));
+    assert_eq!(backup["disks"].as_array().unwrap().len(), 1, "{backup}");
+    let ask = json!({ "backup_id": backup["id"] });
+    let words = "Bring the disks and database of Notes back from its backup of 2026-12-26T02:14:00Z, with the version \
+                 that ran then";
+    assert_eq!(notes.words("restore", ask.clone()).await, words);
+
+    // Its Postgres has a new one, and the app goes on with its own as long as that one is filled.
+    let r = notes.asks(&owner.auth, ask).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["kept_databases"], &r.body["kept_disks"]), (&json!([]), &json!([])));
+    let deployment = r.id_at("/deployment_id");
+    let order = notes.order("disks.restore").await;
+    let new = database_in(&order);
+    assert!(new != old && order["params"]["databases"][0]["instance_id"] == postgres, "{order}");
+    let has = async || {
+        server.settle().await;
+        let desired = server.node.desired(0, 0).await.body;
+        let of = desired["instances"].as_array().unwrap().iter().find(|i| i["id"] == postgres).unwrap().clone();
+        let apps = of["spec"]["apps"].as_array().unwrap().iter();
+        let mut apps: Vec<_> =
+            apps.map(|app| (app["name"].as_str().unwrap().to_owned(), app["locked"] == true)).collect();
+        apps.sort_by_key(|(name, _)| *name == new);
+        apps
+    };
+    assert_eq!(has().await, [(old.clone(), false), (new.clone(), false)]);
+    server.run().await;
+    assert_eq!(notes.databases().await, [(old.clone(), true, None), (new.clone(), false, Some(14 * 24))]);
+    assert_eq!(server.deployment(deployment).await["status"], "planned");
+
+    // Then the containers from before end, and only then the app gets it.
+    notes.fills(&order).await;
+    let was: Vec<Value> = before.0.iter().map(|(_, i)| i["id"].clone()).collect();
+    let mut ended = false;
+    for _ in 0..12 {
+        server.settle().await;
+        if server.deployment(deployment).await["status"] == "ready" {
+            break;
+        }
+        let asked = server.run().await;
+        let from_before: Vec<&Value> = asked.0.iter().map(|(_, i)| i).filter(|i| was.contains(&i["id"])).collect();
+        ended |= from_before.iter().any(|i| i["desired_state"] == "stopped");
+        let is_changed = notes.database().await == new;
+        assert!(from_before.is_empty() || (!is_changed && from_before.len() == asked.0.len()), "{asked:?}");
+        assert!(is_changed || from_before.len() == asked.0.len(), "one starts with the old one: {asked:?}");
+    }
+    let d = server.deployment(deployment).await;
+    assert!(ended && d["status"] == "ready", "{d}");
+    let after = server.rest().await;
+    assert_eq!(disks_in(std::slice::from_ref(&order)), [disks_of(after.spec("web"))[0].0]);
+    assert_eq!(notes.databases().await, [(old.clone(), false, Some(24)), (new.clone(), true, None)]);
+    assert_eq!(has().await, [(old.clone(), true), (new.clone(), false)]);
+    let logins = "SELECT app_user || '@' || app_database FROM app_databases WHERE locked_at IS NULL";
+    let logins: Vec<String> = sqlx::query_scalar(logins).fetch_all(&server.app.owner_db).await.unwrap();
+    assert_eq!(logins, ["notes@notes"], "the app says what it has always said");
+    let page = notes.page().await;
+    let back = &page["restore"];
+    assert_eq!((&back["state"], &back["disks"]), (&json!("done"), &json!(["files"])));
+    assert_eq!((&back["databases"], page["undo_until"].is_string()), (&json!(["db"]), true));
+
+    // The next backup is of what the app has now.
+    server.app.post_empty(&notes.path("backups"), &owner.auth).await.assert(StatusCode::CREATED, "");
+    let next = notes.order("disks.backup").await;
+    assert_eq!(database_in(&next), new);
+    notes.says(&next, json!({ "state": "failed", "message": "database: it does not answer" })).await;
+
+    // Within a day everything can be as it was before.
+    let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["kept_databases"], json!([]));
+    assert!(notes.orders("disks.restore").await.is_empty());
+    let d = server.finish(r.id_at("/deployment_id")).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(made_of(&server.rest().await), made_of(&before));
+    assert_eq!(notes.databases().await, [(old.clone(), true, None), (new.clone(), false, Some(24))]);
+    assert!(notes.drops().await.is_empty());
+    let later = "UPDATE app_databases SET delete_after = now() WHERE delete_after IS NOT NULL";
+    sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    assert_eq!(notes.drops().await, [new]);
+    assert_eq!(notes.databases().await, [(old, true, None)]);
+}
+
+#[tokio::test]
+async fn an_app_has_its_own_database_again_when_a_restore_ends() {
+    let notes = BackedUp::of(&on_postgres(), &DATABASES).await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let backup = notes.back_up(50_000_000).await;
+    let before = made_of(&server.asked().await);
+    let old = notes.database().await;
+    let is_as_before = async |new: String, error: &str| {
+        assert_eq!(made_of(&server.rest().await), before, "{error}");
+        backups::tick(&server.app.state).await;
+        let restore = notes.page().await["restore"].clone();
+        assert_eq!((&restore["state"], &restore["databases"]), (&json!("failed"), &json!(["db"])));
+        let why = format!("{}: {}", restore["problem"].as_str().unwrap(), restore["problem_detail"].as_str().unwrap());
+        assert_eq!(why, error);
+        assert_eq!(notes.databases().await, [(old.clone(), true, None), (new.clone(), false, Some(0))], "{error}");
+        assert_eq!(notes.drops().await, [new], "{error}");
+        assert_eq!(notes.page().await["undo_until"], Value::Null);
+    };
+
+    // Its Postgres does not take what is in the backup.
+    let deployment = notes.restore(&backup).await;
+    let order = notes.order("disks.restore").await;
+    let why = "database: the database db: Postgres did not take it";
+    notes.says(&order, json!({ "state": "failed", "message": why })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("restore_failed")), "{d}");
+    is_as_before(database_in(&order), why).await;
+
+    // An agent that says nothing of it has not filled it, and the app does not begin with an empty one.
+    let deployment = notes.restore(&backup).await;
+    let order = notes.order("disks.restore").await;
+    let result = json!({ "backup_id": backup, "disks": ["files"], "databases": [], "files": 6, "bytes": 3000 });
+    notes.says(&order, json!({ "state": "succeeded", "result": result })).await;
+    assert_eq!(server.finish(deployment).await["status_message"], "restore_failed");
+    is_as_before(database_in(&order), "no_backup: the backup does not have the database of `db`").await;
+
+    // The app does not start with it.
+    let deployment = notes.restore(&backup).await;
+    let order = notes.order("disks.restore").await;
+    notes.fills(&order).await;
+    server.goes.lock().unwrap().insert("setup", json!({ "app": { "exit_code": 3 } }));
+    let d = server.finish(deployment).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+    server.goes.lock().unwrap().clear();
+    is_as_before(database_in(&order), "not_started: the app did not start with what came back").await;
+
+    // Somebody cancels it while its containers from before end, and after the app has got the other database.
+    for is_changed in [false, true] {
+        let deployment = notes.restore(&backup).await;
+        let order = notes.order("disks.restore").await;
+        notes.fills(&order).await;
+        let new = database_in(&order);
+        let mut there = false;
+        for _ in 0..8 {
+            server.settle().await;
+            let ends = server.asked().await.0.iter().any(|(_, i)| i["desired_state"] == "stopped");
+            there = if is_changed { notes.database().await == new } else { ends };
+            if there {
+                break;
+            }
+            server.run().await;
+        }
+        assert!(there, "{is_changed}: {}", server.deployment(deployment).await);
+        let cancel = format!("/v1/deployments/{deployment}/cancel");
+        server.app.post_empty(&cancel, &owner.auth).await.assert(StatusCode::OK, "");
+        assert_eq!(notes.database().await, old);
+        is_as_before(new, "canceled: somebody canceled its deployment").await;
+    }
+}
+
+#[tokio::test]
+async fn a_database_comes_back_that_the_app_had_no_more() {
+    let notes = BackedUp::of(&on_postgres(), &DATABASES).await;
+    let (server, owner) = (&notes.server, &notes.server.owner);
+    let old = notes.database().await;
+    let file = server.file(&on_postgres());
+    let (without, _) = file.split_once("    depends_on:").unwrap();
+    let update = server.update(notes.project, json!({ "compose": format!("{without}volumes:\n  files:\n") })).await;
+    server.settle().await;
+    server.run().await;
+    // An update begins with a backup of everything that the app has until then.
+    let order = notes.order("disks.backup").await;
+    assert_eq!((&order["params"]["why"], database_in(&order)), (&json!("update"), old.clone()));
+    let backup = order["params"]["backup_id"].as_str().unwrap().to_owned();
+    notes.saves(&order, 50_000_000).await;
+    assert_eq!(server.finish(update).await["status"], "ready");
+    server.rest().await;
+    assert_eq!(notes.databases().await, [(old.clone(), false, None)]);
+    let ask = json!({ "backup_id": backup, "version": "now" });
+    let words = notes.words("restore", ask).await;
+    assert!(words.starts_with("Bring the disks of Notes back ") && words.ends_with("that runs now"), "{words}");
+
+    let deployment = notes.restore(&backup).await;
+    let order = notes.order("disks.restore").await;
+    notes.fills(&order).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    server.rest().await;
+    let new = database_in(&order);
+    assert_eq!(notes.databases().await, [(old.clone(), false, None), (new.clone(), true, None)]);
+
+    // Taken back, the app has none again.
+    let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let d = server.finish(r.id_at("/deployment_id")).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    server.rest().await;
+    assert_eq!(notes.databases().await, [(old, false, None), (new, false, Some(24))]);
+}
+
+#[tokio::test]
+async fn an_app_without_disks_has_its_database_backed_up() {
+    let file = on_postgres().replace("    volumes: [files:/files]\n", "").replace("  files:\n", "");
+    let notes = BackedUp::of(&file, &DATABASES).await;
+    let server = &notes.server;
+    let page = notes.page().await;
+    assert_eq!((&page["disks"], &page["reason"]), (&json!([]), &Value::Null));
+    assert!(page["next_at"].is_string() && page["databases"][0]["backed_up"] == true, "{page}");
+    assert_eq!(notes.words("backups", Value::Null).await, "Back up the database of Notes");
+
+    // Nobody is told of a missing backup before there was time for one.
+    let state = &server.app.state;
+    let late = async || {
+        alerts::pass(state).await.unwrap();
+        let newest =
+            "SELECT status || ': ' || summary FROM alerts WHERE rule = 'app_backup_late' ORDER BY id DESC LIMIT 1";
+        sqlx::query_scalar::<_, String>(newest).fetch_optional(&server.app.owner_db).await.unwrap()
+    };
+    platform_backup::console::sweep(state).await;
+    let long_ago = "UPDATE platform_installation SET bucket_since = now() - interval '5 days'";
+    sqlx::query(long_ago).execute(&server.app.owner_db).await.unwrap();
+    assert_eq!(late().await, None);
+    backups::tick(state).await;
+    assert!(notes.orders("disks.backup").await.is_empty(), "it is there since a minute");
+    let older = "UPDATE app_databases SET backed_up_since = now() - interval '3 days'";
+    sqlx::query(older).execute(&server.app.owner_db).await.unwrap();
+    assert_eq!(late().await.unwrap(), "firing: Notes has had no good backup for two days. It has none yet.");
+
+    // Its night, by the server with the Postgres of the apps.
+    backups::tick(state).await;
+    let order = notes.order("disks.backup").await;
+    let old = notes.database().await;
+    assert_eq!((&order["params"]["why"], &order["params"]["disks"]), (&json!("night"), &json!([])));
+    assert_eq!(database_in(&order), old);
+    notes.saves(&order, 0).await;
+    assert!(late().await.unwrap().starts_with("resolved: "));
+
+    let ask = json!({ "backup_id": order["params"]["backup_id"] });
+    let words = notes.words("restore", ask).await;
+    assert!(words.starts_with("Bring the database of Notes back from its backup of "), "{words}");
+    let deployment = notes.restore(order["params"]["backup_id"].as_str().unwrap()).await;
+    let order = notes.order("disks.restore").await;
+    assert_eq!(order["params"]["disks"], json!([]));
+    notes.fills(&order).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    server.rest().await;
+    assert_eq!(notes.databases().await, [(old, false, Some(24)), (database_in(&order), true, None)]);
+}
+
+#[tokio::test]
 async fn a_restore_says_that_the_database_stays() {
     let notes = BackedUp::of(&on_postgres(), &DATABASES).await;
     let (server, owner) = (&notes.server, &notes.server.owner);
     let backup = notes.back_up(50_000_000).await;
+    // As one that was made when it was on another server than the disks.
+    sqlx::query("UPDATE app_backups SET databases = '[]'").execute(&server.app.owner_db).await.unwrap();
     let page = notes.page().await;
-    assert_eq!(page["databases"], json!([{ "service": "db", "backed_up": false, "reason": null }]));
     assert_eq!((&page["data"][0]["databases"], &page["restore"]), (&json!([]), &Value::Null));
+    let database = notes.database().await;
 
     // Whoever has to say yes reads it before.
     let ask = json!({ "backup_id": backup });
-    let scopes = ["projects:read", "deployments:write"];
-    let (_, token) = server.app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
-    let r = notes.asks(&token, ask.clone()).await;
-    r.assert(StatusCode::ACCEPTED, "");
-    let words = r.body["resource"]["detail"].as_str().unwrap();
+    let words = notes.words("restore", ask.clone()).await;
     assert!(words.ends_with("with the version that ran then. Its database stays as it is now"), "{words}");
 
     let r = notes.asks(&owner.auth, ask).await;
@@ -1656,6 +1961,7 @@ async fn a_restore_says_that_the_database_stays() {
     server.rest().await;
     let back = notes.page().await["restore"].clone();
     assert_eq!((&back["disks"], &back["databases"]), (&json!(["files"]), &json!([])));
+    assert_eq!(notes.databases().await, [(database, true, None)]);
     let r = server.app.delete(&notes.path("restore"), &owner.auth).await;
     r.assert(StatusCode::CREATED, "");
     assert_eq!(r.body["kept_databases"], json!(["db"]));

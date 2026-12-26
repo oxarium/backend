@@ -21,6 +21,7 @@ use crate::crypto::{Aad, Keyring, Sealed};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
 use crate::repo;
+use crate::repo::app_restores::RestoreRow;
 use crate::repo::apps::VolumeRow;
 use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow};
 use crate::service::app_databases::{self, Outcome, Wish};
@@ -55,6 +56,16 @@ pub struct Login {
     pub password: String,
     pub database: String,
     pub extensions: Vec<String>,
+}
+
+impl Login {
+    fn extensions(&self) -> Vec<&str> {
+        self.extensions.iter().map(String::as_str).collect()
+    }
+
+    fn wish<'a>(&'a self, extensions: &'a [&'a str]) -> Wish<'a> {
+        Wish { user: &self.user, database: &self.database, password: &self.password, extensions }
+    }
 }
 
 impl Containers {
@@ -345,7 +356,8 @@ pub enum Databases {
     Failed(String),
 }
 
-/// Asks for the databases that Oxarium provides for a deployment, all of them at once.
+/// Asks for the databases that Oxarium provides for a deployment, all of them at once. One that comes back from a
+/// backup is there already, and takes its place only when no container from before runs any more ([`change_over`]).
 pub async fn databases(
     conn: &mut PgConnection,
     state: &AppState,
@@ -353,20 +365,44 @@ pub async fn databases(
     environment_id: Uuid,
     deployment_id: Uuid,
 ) -> AppResult<Databases> {
-    let mut all = Databases::Ready;
     let (logins, since) = logins(conn, state, deployment_id).await?;
+    let restore = restores::with_databases(conn, deployment_id).await?;
+    let changed_at = restore.as_ref().and_then(|of| of.databases_at);
+    let coming = restore.as_ref().filter(|_| changed_at.is_none()).map_or(&[][..], |of| of.databases.as_slice());
+    // Images may have been on their way for an hour in between.
+    let late = OffsetDateTime::now_utc() - changed_at.unwrap_or(since) > DATABASES_WAIT;
+    // The server has gone through all of a change when it says that nobody gets into those from before.
+    let changed = match &restore {
+        Some(of) if changed_at.is_some() => repo::app_databases::are_locked(&mut *conn, &of.old_databases()).await?,
+        _ => true,
+    };
+    if late && !changed {
+        let minutes = DATABASES_WAIT.whole_minutes();
+        let why = format!("the app's database from before was not closed within {minutes} minutes");
+        return Ok(Databases::Failed(why));
+    }
+    let mut all = if changed { Databases::Ready } else { Databases::Pending };
     for login in &logins {
         let service = &login.service;
-        let extensions: Vec<&str> = login.extensions.iter().map(String::as_str).collect();
-        let (user, database, password) = (&*login.user, &*login.database, &*login.password);
-        if password.is_empty() {
+        if login.password.is_empty() {
             // The image itself refuses that: everybody in the app could open it.
             return Ok(Databases::Failed(format!("service `{service}`: its password is empty")));
         }
-        let wish = Wish { user, database, password, extensions: &extensions };
+        let extensions = login.extensions();
+        let wish = login.wish(&extensions);
+        if let Some(of) = coming.iter().find(|of| of.service == *service) {
+            let why = match of.new {
+                Some(_) => app_databases::refusal(conn, environment_id, service, &wish).await?,
+                None => Some("the app had no database for it before".to_owned()),
+            };
+            if let Some(why) = why {
+                return Ok(Databases::Failed(format!("{service}: {why}")));
+            }
+            continue;
+        }
         match app_databases::ensure(conn, state, effects, environment_id, service, &wish).await? {
             Outcome::Ready => {}
-            Outcome::Pending if OffsetDateTime::now_utc() - since > DATABASES_WAIT => {
+            Outcome::Pending if late => {
                 let minutes = DATABASES_WAIT.whole_minutes();
                 let why = format!("service `{service}`: its database is not there after {minutes} minutes");
                 return Ok(Databases::Failed(why));
@@ -381,6 +417,29 @@ pub async fn databases(
         }
     }
     Ok(all)
+}
+
+/// The databases that a deployment gets back take the places of those that the app has. No container of the app runs,
+/// and the caller holds the environment. Err: nothing has changed, and why, in words for a person.
+pub async fn change_over(
+    conn: &mut PgConnection,
+    state: &AppState,
+    effects: &mut Effects,
+    of: &RestoreRow,
+) -> AppResult<Result<(), String>> {
+    let (logins, _) = logins(conn, state, of.deployment_id).await?;
+    let extensions: Vec<Vec<&str>> = logins.iter().map(Login::extensions).collect();
+    let wishes: Vec<(&str, Wish<'_>)> =
+        logins.iter().zip(&extensions).map(|(login, of)| (&*login.service, login.wish(of))).collect();
+    repo::fleet::lock_nodes(&mut *conn, &[of.node_id]).await?;
+    let changed = app_databases::change_over(conn, effects, of.environment_id, &of.databases, &wishes).await?;
+    match changed {
+        Ok(databases) => {
+            repo::app_restores::changed_over(&mut *conn, of.id, &databases).await?;
+            Ok(Ok(()))
+        }
+        Err(why) => Ok(Err(why)),
+    }
 }
 
 /// Once after a release, when no container of the deployments before is left: what those were started

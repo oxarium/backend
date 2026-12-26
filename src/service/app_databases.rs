@@ -14,7 +14,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::config::Edition;
-use crate::crypto::{Aad, new_app_database_name, random_array};
+use crate::crypto::{Aad, Sealed, new_app_database_name, random_array};
 use crate::db::model::{Database, present};
 use crate::db::scram::{self, ScramKeys};
 use crate::domain::Extension;
@@ -23,7 +23,9 @@ use crate::error::{AppError, AppResult, ErrorCode};
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo;
+use crate::repo::app_backups::AppRow;
 use crate::repo::app_databases::{AppDatabaseRow, ListRow, Login, NewAppDatabase, Wished};
+use crate::repo::app_restores::{ComesDatabase, RestoreRow};
 use crate::state::AppState;
 
 /// The Postgres of a compose file, in the words that the app will say to it.
@@ -89,9 +91,7 @@ pub async fn ensure(
     if let Some(why) = refused(wish) {
         return failed(&why);
     }
-    let mut extensions: Vec<String> = wish.extensions.iter().map(|e| (*e).to_owned()).collect();
-    extensions.sort_unstable();
-    extensions.dedup();
+    let extensions = extensions(wish);
 
     let mut rows = repo::app_databases::of_environment(&mut *conn, environment_id).await?;
     let gone: Vec<Uuid> = rows.extract_if(.., |r| r.status == "deleting").map(|r| r.id).collect();
@@ -101,12 +101,7 @@ pub async fn ensure(
     }
     let row = match choose(&rows, service, wish) {
         Choice::Is(row) => row,
-        Choice::Taken(other) => {
-            return failed(&format!(
-                "Its user and its database are those of `{other}`. Give it others, or change `{other}` in a release \
-                 before this one."
-            ));
-        }
+        Choice::Taken(other) => return failed(&taken(other)),
         Choice::New => return create(conn, state, effects, environment_id, service, wish, &extensions).await,
     };
 
@@ -189,6 +184,14 @@ fn ours(user: &str) -> bool {
         let small = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
         !name.is_empty() && id.len() == 14 && id.starts_with(|c: char| c.is_ascii_lowercase()) && id.bytes().all(small)
     })
+}
+
+/// Why a service does not get its database while another one has the same login.
+fn taken(other: &str) -> String {
+    format!(
+        "Its user and its database are those of `{other}`. Give it others, or change `{other}` in a release before \
+         this one."
+    )
 }
 
 enum Choice<'r> {
@@ -297,10 +300,7 @@ async fn create(
         return failed("The Postgres of the apps has as many databases as one can have.");
     }
     let keys = keys(wish.password, &random_array::<{ scram::SALT_LEN }>()?, scram::ITERATIONS);
-    // The role's own password is forgotten here: the routers log in with the key that is left of it.
-    let role = scram::new_credential()?.keys;
-    let name = new_app_database_name()?;
-    let client_key = state.keyring.seal(&role.client_key, Aad::DbClientKey { database_id, role: &name })?;
+    let (name, role, client_key) = new_role(state, database_id)?;
     let new = NewAppDatabase {
         id: Uuid::now_v7(),
         workspace_id: env.workspace_id,
@@ -315,11 +315,134 @@ async fn create(
         role: &role,
         client_key: &client_key,
         extensions,
+        filled_by: None,
     };
     repo::app_databases::insert(&mut *conn, &new).await?;
     effects.kick = true;
     effects.routes_changed = true;
     Ok(Outcome::Pending)
+}
+
+/// The name of a new one, what checks its role, and with what the routers log in. The role's own password is
+/// forgotten here: that key is what is left of it.
+fn new_role(state: &AppState, database_id: Uuid) -> AppResult<(String, ScramKeys, Sealed)> {
+    let role = scram::new_credential()?.keys;
+    let name = new_app_database_name()?;
+    let client_key = state.keyring.seal(&role.client_key, Aad::DbClientKey { database_id, role: &name })?;
+    Ok((name, role, client_key))
+}
+
+// ------------------------------------------------------------------ back from a backup
+
+/// Empty ones in this Postgres of the apps, for what a restore brings back. A server that fills them gets in, and
+/// until the app starts with them ([`change_over`]) nobody else.
+pub async fn add_for(
+    conn: &mut PgConnection,
+    state: &AppState,
+    app: &AppRow,
+    restore: &RestoreRow,
+    database_id: Uuid,
+) -> AppResult<()> {
+    for of in restore.databases.iter() {
+        let Some(id) = of.new else { continue };
+        let (name, role, client_key) = new_role(state, database_id)?;
+        let new = NewAppDatabase {
+            id,
+            workspace_id: app.workspace_id,
+            project_id: app.project_id,
+            environment_id: restore.environment_id,
+            service: &of.service,
+            database_id,
+            name: &name,
+            user: "",
+            database: "",
+            // Of a password that nobody has.
+            keys: &scram::new_credential()?.keys,
+            role: &role,
+            client_key: &client_key,
+            // The backup says which ones it has.
+            extensions: &[],
+            filled_by: Some(restore.id),
+        };
+        repo::app_databases::insert(&mut *conn, &new).await?;
+    }
+    Ok(())
+}
+
+/// Why a service cannot get the database that has come back for it, in words for a person.
+pub async fn refusal(
+    conn: &mut PgConnection,
+    environment_id: Uuid,
+    service: &str,
+    wish: &Wish<'_>,
+) -> AppResult<Option<String>> {
+    if let Some(why) = refused(wish) {
+        return Ok(Some(why.into_owned()));
+    }
+    let rows = repo::app_databases::of_environment(&mut *conn, environment_id).await?;
+    Ok(if let Choice::Taken(other) = choose(&rows, service, wish) { Some(taken(other)) } else { None })
+}
+
+/// The databases that have come back take the places of those that the app has: the logins of its file lead to them
+/// from now on, and nobody gets into the others. No container of the app runs, and the caller holds the environment
+/// and their server. Answers with whose place each has taken. Err: nothing has changed, and why, in words for a
+/// person.
+pub async fn change_over(
+    conn: &mut PgConnection,
+    effects: &mut Effects,
+    environment_id: Uuid,
+    come: &[ComesDatabase],
+    wishes: &[(&str, Wish<'_>)],
+) -> AppResult<Result<Vec<ComesDatabase>, String>> {
+    let new: Vec<Uuid> = come.iter().filter_map(|of| of.new).collect();
+    let filled = repo::app_databases::filled(&mut *conn, &new).await?;
+    if filled.len() < new.len() {
+        return Ok(Err("the databases that came back are gone again".to_owned()));
+    }
+    let rows = repo::app_databases::of_environment(&mut *conn, environment_id).await?;
+    let wish_of = |service: &str| wishes.iter().find(|(of, _)| *of == service).map(|(_, wish)| wish);
+    let mut changed = Vec::with_capacity(come.len());
+    let mut opened: Vec<(Uuid, &str, Login, Vec<String>)> = Vec::with_capacity(come.len());
+    for of in come {
+        let service = &*of.service;
+        let old = match (of.new, wish_of(service)) {
+            (Some(new), Some(wish)) => {
+                let Some((id, _, salt, iterations)) = filled.iter().find(|(id, ..)| *id == new) else { continue };
+                let login = login(wish, salt, *iterations);
+                let same = |(_, _, one, _): &&(Uuid, &str, Login, Vec<String>)| {
+                    (&one.user, &one.database) == (&login.user, &login.database)
+                };
+                if let Some((_, other, ..)) = opened.iter().find(same) {
+                    return Ok(Err(format!("{service}: {}", taken(other))));
+                }
+                opened.push((*id, service, login, extensions(wish)));
+                match choose(&rows, service, wish) {
+                    Choice::Taken(other) => return Ok(Err(format!("{service}: {}", taken(other)))),
+                    // The one of another service goes with that one, if it gets one back as well.
+                    Choice::Is(row) if row.service != service && come.iter().any(|of| of.service == row.service) => {
+                        None
+                    }
+                    Choice::Is(row) => Some(row),
+                    Choice::New => None,
+                }
+            }
+            // The app had none before the restore that is taken back.
+            (None, None) => rows.iter().find(|row| row.service == service),
+            // This version has no such service after all.
+            _ => None,
+        };
+        let old = old.filter(|row| row.locked_at.is_none()).map(|row| row.id);
+        changed.push(ComesDatabase { old, ..of.clone() });
+    }
+    // First: a service has one at a time, and so has a login.
+    let old: Vec<Uuid> = changed.iter().filter_map(|of| of.old).collect();
+    repo::app_databases::give_way(&mut *conn, &old).await?;
+    for (id, service, login, extensions) in &opened {
+        repo::app_databases::take_place(&mut *conn, *id, service, login, extensions).await?;
+    }
+    effects.kick = true;
+    effects.routes_changed = true;
+    Ok(Ok(changed))
 }
 
 /// The workspace's Postgres for its apps, made now if it has none. `None`: another release makes it
@@ -336,6 +459,14 @@ async fn postgres_of(conn: &mut PgConnection, state: &AppState, workspace_id: Uu
         return Ok(Some(id));
     }
     crate::service::databases::create_for_apps(conn, state, workspace_id).await.map(Some)
+}
+
+/// In the order in which they are kept.
+fn extensions(wish: &Wish<'_>) -> Vec<String> {
+    let mut extensions: Vec<String> = wish.extensions.iter().map(|e| (*e).to_owned()).collect();
+    extensions.sort_unstable();
+    extensions.dedup();
+    extensions
 }
 
 fn login(wish: &Wish<'_>, salt: &[u8], iterations: i32) -> Login {
