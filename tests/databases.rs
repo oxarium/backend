@@ -2541,6 +2541,56 @@ async fn service_certificate_signing_and_endpoint_rules() {
 
 // ====================================================================== tunnel
 
+/// A client that sends much at once, as psql does with a file, and takes the answers meanwhile.
+#[tokio::test]
+async fn a_tunnel_carries_both_ways_at_once() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    const PIECES: usize = 12;
+    const PIECE: usize = 4 << 20;
+
+    let c = Cluster::start().await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let id = uuid_at(&c.ready_db(auth, prod).await, "/id");
+    let (_, token) = app.create_token(auth, c.owner.workspace_id, &["databases:read"], None).await;
+    let Auth::Bearer(bearer) = token else { unreachable!() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(oxarium_backend::server::serve(listener, app.router.clone(), std::future::pending()));
+    let mut request = format!("ws://{addr}/v1/databases/{id}/tunnel").into_client_request().unwrap();
+    for (name, value) in
+        [("authorization", format!("Bearer {bearer}")), ("sec-websocket-protocol", "oxarium-tunnel.v1".into())]
+    {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let (mut to, mut from) = ws.split();
+    // The router of these tests answers every byte with the same, and reads on once that is taken.
+    let asks = async {
+        for n in 0..PIECES {
+            to.send(Message::Binary(vec![n as u8; PIECE].into())).await.unwrap();
+        }
+    };
+    let takes = async {
+        let mut answers = Vec::with_capacity(PIECES * PIECE);
+        while answers.len() < PIECES * PIECE {
+            match from.next().await.unwrap().unwrap() {
+                Message::Binary(piece) => answers.extend_from_slice(&piece),
+                other => panic!("{other:?}"),
+            }
+        }
+        answers
+    };
+    let both = async { tokio::join!(asks, takes) };
+    let ((), answers) = tokio::time::timeout(Duration::from_secs(60), both).await.expect("one way waits for the other");
+    assert_eq!(answers.len(), PIECES * PIECE);
+    assert!(answers.is_sorted(), "in the order of the questions");
+    c.drop_test_databases().await;
+}
+
 #[tokio::test]
 async fn tunnel_relays_bytes_with_origin_and_limits() {
     use futures_util::{SinkExt, StreamExt};
