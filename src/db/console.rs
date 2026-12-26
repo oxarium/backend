@@ -361,7 +361,7 @@ pub async fn schema(state: &AppState, db_ref: &str) -> AppResult<DatabaseSchema>
     let work = async {
         let mut conn = open(state, db_ref, "readonly").await?;
         let names = conn.run(&[SCHEMAS_SQL], 0, 10_000, RESULT_MAX_BYTES).await.map_err(map_error)?;
-        let columns = conn.run(&[COLUMNS_SQL], 0, SCHEMA_MAX_ROWS, 16 * RESULT_MAX_BYTES).await.map_err(map_error)?;
+        let columns = conn.run(&[COLUMNS_SQL], 0, SCHEMA_MAX_ROWS, 4 * RESULT_MAX_BYTES).await.map_err(map_error)?;
         conn.close().await;
         let mut schemas: BTreeMap<String, Vec<SchemaTable>> = BTreeMap::new();
         for row in names.rows {

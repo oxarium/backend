@@ -367,12 +367,11 @@ fn parse_row_description(body: &[u8]) -> Result<Vec<Column>, PgError> {
     Ok(columns)
 }
 
-/// DataRow → text values; also returns the payload size.
-fn parse_data_row(body: &[u8]) -> Result<(Vec<Option<String>>, usize), PgError> {
+/// DataRow → text values.
+fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>, PgError> {
     let count = read_u16(body, 0).ok_or_else(|| protocol("short DataRow"))?;
     let mut at = 2;
     let mut values = Vec::with_capacity(usize::from(count));
-    let mut size = 0;
     for _ in 0..count {
         let len = read_i32(body, at).ok_or_else(|| protocol("bad DataRow"))?;
         at += 4;
@@ -382,11 +381,10 @@ fn parse_data_row(body: &[u8]) -> Result<(Vec<Option<String>>, usize), PgError> 
         }
         let len = usize::try_from(len).map_err(|_| protocol("bad DataRow"))?;
         let raw = body.get(at..at + len).ok_or_else(|| protocol("bad DataRow"))?;
-        size += len;
         values.push(Some(String::from_utf8_lossy(raw).into_owned()));
         at += len;
     }
-    Ok((values, size))
+    Ok(values)
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
@@ -658,8 +656,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     }
 
     /// Runs `statements` in one pipeline ending in Sync. Only the statement
-    /// at `capture` keeps its rows (at most `max_rows`, `max_bytes` of
-    /// values). The first error is returned after ReadyForQuery.
+    /// at `capture` keeps its rows (at most `max_rows`, and `max_bytes` as
+    /// they are sent: four bytes for each value, NULL too, and its text). The
+    /// first error is returned after ReadyForQuery.
     pub async fn run(
         &mut self,
         statements: &[&str],
@@ -695,17 +694,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                     if index != capture {
                         continue;
                     }
+                    bytes += msg.body.len();
                     if result.rows.len() >= max_rows as usize || bytes > max_bytes {
                         result.truncated = true;
                         continue;
                     }
-                    let (values, size) = parse_data_row(&msg.body)?;
-                    bytes += size;
-                    if bytes > max_bytes {
-                        result.truncated = true;
-                        continue;
-                    }
-                    result.rows.push(values);
+                    result.rows.push(parse_data_row(&msg.body)?);
                 }
                 b'C' | b'I' | b's' => {
                     if index == capture {
@@ -840,9 +834,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                 b'1' | b'3' | b'2' | b'n' => {}
                 b'T' => current.columns = parse_row_description(&msg.body)?,
                 b'D' => match last.as_deref_mut().filter(|_| results.len() + 1 == statements.len()) {
-                    Some(take) => take(parse_data_row(&msg.body)?.0),
+                    Some(take) => take(parse_data_row(&msg.body)?),
                     None if current.rows.len() >= max_rows => overflow = true,
-                    None => current.rows.push(parse_data_row(&msg.body)?.0),
+                    None => current.rows.push(parse_data_row(&msg.body)?),
                 },
                 b'C' | b'I' if results.len() < statements.len() => {
                     if msg.tag == b'C' {
@@ -1282,10 +1276,29 @@ mod tests {
         row.extend_from_slice(&1i32.to_be_bytes());
         row.push(b'7');
         row.extend_from_slice(&(-1i32).to_be_bytes());
-        let (values, size) = parse_data_row(&row).unwrap_or_default();
-        assert_eq!(values, vec![Some("7".to_owned()), None]);
-        assert_eq!(size, 1);
+        assert!(parse_data_row(&row).is_ok_and(|values| values == [Some("7".to_owned()), None]));
         assert!(parse_data_row(&row[..5]).is_err());
+    }
+
+    /// What a result may hold is counted in bytes as they were sent: a value without a text takes memory too.
+    #[tokio::test]
+    async fn a_value_without_a_text_counts_towards_the_result() {
+        for value in [&(-1i32).to_be_bytes()[..], &0i32.to_be_bytes()] {
+            let row = [&3u16.to_be_bytes()[..], value, value, value].concat();
+            let mut answer = Vec::new();
+            for _ in 0..5 {
+                put_message(&mut answer, b'D', &row);
+            }
+            put_message(&mut answer, b'C', b"SELECT 5\0");
+            put_message(&mut answer, b'Z', b"I");
+            let (near, mut far) = tokio::io::duplex(4096);
+            let mut conn = PgConn::new(near);
+            for (max_bytes, kept) in [(5 * row.len(), 5), (4 * row.len(), 4), (row.len(), 1), (0, 0)] {
+                assert!(far.write_all(&answer).await.is_ok());
+                let result = conn.run(&["SELECT"], 0, 10, max_bytes).await;
+                assert!(result.is_ok_and(|r| (r.rows.len(), r.truncated) == (kept, kept < 5)), "{max_bytes}");
+            }
+        }
     }
 
     /// A call that is dropped with any part of its answer read: the rest is nobody else's.
