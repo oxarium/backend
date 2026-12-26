@@ -2878,12 +2878,15 @@ async fn the_account_page_is_no_way_around_the_step_of_an_account() {
     assert_eq!(browser.page.status, StatusCode::BAD_REQUEST, "{}", browser.page.text);
     assert!(browser.page.text.contains("Enter the code for Shop."), "{}", browser.page.text);
 
-    // Many at once: five are looked at, those from before included.
+    // Many at once: five are looked at, those from before included. One that finds no room for its
+    // file is not looked at either, so that a right code is still good for the next try.
     let guess = phone.no_code();
     let form = [(at_a.as_str(), guess.as_str())];
     let answers = join_all((0..12).map(|_| browser.once("/account/export", &form))).await;
     let answers = sorted(answers.iter().map(|r| r.status.as_u16()));
-    assert_eq!(answers, [[401_u16; 4].as_slice(), &[429; 8]].concat());
+    let (wrong, others) = answers.split_at(4);
+    assert_eq!(wrong, [401; 4], "{answers:?}");
+    assert!(others.iter().all(|status| matches!(status, 429 | 503)), "{answers:?}");
     browser.send("/account/export", &[(&at_a, &phone.code(0))]).await;
     assert_eq!(browser.page.status, StatusCode::TOO_MANY_REQUESTS, "{}", browser.page.text);
     assert!(browser.page.headers.contains_key("retry-after"));
