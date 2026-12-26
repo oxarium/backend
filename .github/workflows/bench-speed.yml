@@ -1,0 +1,101 @@
+# A side branch, not for main. The console's answers a second (tests/console/speed.py) with three programs, each the file
+# that its release run made: the last release but one (rc.4), the last one (rc.4.1) and the next one. And what ordinary
+# clients get while the room for large answers is taken by people who do not take theirs.
+name: bench-speed
+
+on:
+  push:
+    branches: ["bench/speed*"]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RELEASE: v0.1.0-rc.4
+  # The release run of rc.4.1's commit.
+  LAST: "51896555772"
+  # The dry run of 1037ba7d9a540c9a401ed4832c703b277f901798.
+  NEXT: "51929609531"
+
+jobs:
+  speed:
+    name: ${{ matrix.group }} ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two machines where a body or a long answer is in it: one alone may be a slow one, or a restless one.
+        include:
+          - {group: files, runner: 1}
+          - {group: api, runner: 1}
+          - {group: bodies, runner: 1}
+          - {group: bodies, runner: 2}
+          - {group: lists, runner: 1}
+          - {group: lists, runner: 2}
+          - {group: carried, runner: 1}
+          - {group: full, runner: 1}
+          - {group: full, runner: 2}
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: oxarium
+        ports: ["127.0.0.1:5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The release, with its program
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP"
+          base="https://github.com/oxarium/oxarium/releases/download/$RELEASE" name="oxarium-${RELEASE#v}-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -O "$base/$name" -O "$base/SHA256SUMS"
+          grep -F " $name" SHA256SUMS | sha256sum -c -
+          tar -xzf "$name" -C release --no-same-owner
+          rm "$name"
+          [ -f release/manifest.json ] || { mv release release.outer; mv release.outer/* release; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: oxarium-backend-linux-amd64
+          path: ${{ runner.temp }}/last
+          run-id: ${{ env.LAST }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: oxarium-backend-linux-amd64
+          path: ${{ runner.temp }}/next
+          run-id: ${{ env.NEXT }}
+          github-token: ${{ github.token }}
+      - name: Measure
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          for one in last next; do mv "$RUNNER_TEMP/$one"/oxarium-backend-*-linux-amd64 "$RUNNER_TEMP/$one/oxarium-backend"; done
+          chmod a+x "$RUNNER_TEMP"/{last,next}/oxarium-backend
+          programs=("rc.4=$RUNNER_TEMP/release/oxarium-backend" "rc.4.1=$RUNNER_TEMP/last/oxarium-backend" "next=$RUNNER_TEMP/next/oxarium-backend")
+          for program in "${programs[@]}"; do "${program#*=}" version; sha256sum "${program#*=}"; done
+          # One program: with the room empty, with long lists that were taken before, and with the room full.
+          if [ "$GROUP" = full ]; then programs=("empty=$RUNNER_TEMP/next/oxarium-backend" "taken=$RUNNER_TEMP/next/oxarium-backend" "full=$RUNNER_TEMP/next/oxarium-backend"); fi
+          # And with its sockets as the release has them, and with a size for what the kernel holds of requests.
+          if [ "$GROUP" = unread ]; then programs=("plain=$RUNNER_TEMP/next/oxarium-backend" "fixed=$RUNNER_TEMP/next/oxarium-backend"); fi
+          sudo apt-get install -y -qq --no-install-recommends wrk && { wrk -v || true; } | head -n 1
+          nproc; lscpu | grep 'Model name'; free -m | head -n 2
+          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" "$GROUP" 12 3 "${programs[@]}"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 -I -B tests/console/speed.py report "$RUNNER_TEMP/speed.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ matrix.group }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/speed.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
