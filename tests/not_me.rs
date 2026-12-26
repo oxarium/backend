@@ -30,6 +30,8 @@ use two_projects::{Answer, EMAIL, PASSWORD, Site, site_with};
 use uuid::Uuid;
 
 const PREVIEW: &str = "/preview/pr-7";
+/// Holds every user, whom each sign-in and each press takes first of all.
+const USERS: &str = "SELECT 1 FROM auth.users FOR NO KEY UPDATE";
 const NEW_PASSWORD: &str = "violet lantern orbit seven";
 /// Whom a button is for, as the mail and the page say it.
 const EVERYWHERE: &str = "This signs you out of every app of Acme, and your passwords stop working in all of them.";
@@ -98,6 +100,7 @@ impl Site {
     async fn later(&self) {
         self.sql(
             "DELETE FROM auth_private.attempts; UPDATE auth_private.factors SET last_step = 0; \
+             DELETE FROM auth_private.codes WHERE consumed_at IS NOT NULL; \
              UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'",
         )
         .await;
@@ -135,6 +138,41 @@ impl Site {
         let headers = [&[("content-type", "application/x-www-form-urlencoded")][..], headers].concat();
         let form = Some(format!("t={}", link.t));
         self.call_from("203.0.113.9:40000", &link.host, Method::POST, &link.path, &headers, form).await
+    }
+
+    /// `first` and then `second` wait for what `hold` (SQL) has locked, and then go on in that order. What they have
+    /// asked before that is of the time when neither had written.
+    async fn in_turn<A, B>(
+        &self,
+        hold: &str,
+        first: impl Future<Output = A>,
+        second: impl Future<Output = B>,
+    ) -> (A, B) {
+        let mut admin = self.stack.admin().await;
+        let begin = format!("BEGIN; {hold}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(begin)).execute(&mut admin).await.unwrap();
+        let second = async {
+            self.waiting(1).await;
+            second.await
+        };
+        let let_go = async {
+            self.waiting(2).await;
+            sqlx::raw_sql("COMMIT").execute(&mut admin).await.unwrap();
+        };
+        let (first, second, ()) = tokio::join!(first, second, let_go);
+        (first, second)
+    }
+
+    /// Until so many calls wait for a lock.
+    async fn waiting(&self, calls: i64) {
+        let waiting = "SELECT count(*) FROM pg_stat_activity \
+                        WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let mut looks = 0;
+        while self.stack.scalar(waiting).await < calls {
+            assert!(looks < 1000, "fewer than {calls} wait");
+            looks += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// Somebody at the account Ana has at Shop, and then on her own page, sets a new password: the links of both mails.
@@ -279,12 +317,20 @@ impl<'a> Session<'a> {
     async fn new_app(&mut self) -> String {
         let r = self.post("/factors", json!({ "factor_type": "totp", "friendly_name": "phone" })).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        let (id, secret) = (id_of(&r), r.body["totp"]["secret"].as_str().unwrap().to_owned());
-        let r = self.post(&format!("/factors/{id}/challenge"), json!({})).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        let body = json!({ "challenge_id": id_of(&r), "code": shown(&secret, 0) });
-        *self = Self::of(self.site, self.prefix, &self.post(&format!("/factors/{id}/verify"), body).await);
+        let secret = r.body["totp"]["secret"].as_str().unwrap().to_owned();
+        self.pass(&secret).await;
         secret
+    }
+
+    /// This session passes the step with the account's authenticator app, whose secret this is.
+    async fn pass(&mut self, secret: &str) {
+        let user = self.user().await;
+        let app = user["factors"].as_array().unwrap().iter().find(|factor| factor["factor_type"] == "totp").unwrap();
+        let factor = format!("/factors/{}", app["id"].as_str().unwrap());
+        let r = self.post(&format!("{factor}/challenge"), json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let body = json!({ "challenge_id": id_of(&r), "code": shown(secret, 0) });
+        *self = Self::of(self.site, self.prefix, &self.post(&format!("{factor}/verify"), body).await);
     }
 
     /// The account gets recovery codes.
@@ -562,6 +608,268 @@ async fn the_oldest_mail_is_enough_and_a_link_counts_once() {
     site.stack.teardown().await;
 }
 
+/// Recovery codes that nobody has touched since the change stay, and pass the step as before. Whoever used one may have
+/// the others, and a new set is that of whoever has made it: then all of them go. The app stays each time.
+#[tokio::test]
+async fn recovery_codes_stay_as_long_as_nobody_has_touched_them() {
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    let mut session = Session::new(&site).await;
+    let secret = session.new_app().await;
+    let codes = session.new_codes().await;
+    session.new_password(NEW_PASSWORD).await;
+    pressed(&site.press(&site.link("Your password for Shop was changed")).await);
+    assert_eq!(site.has(ana).await, "Shop recovery_code, Shop totp");
+    let written = "Acme not_me password_changed, Blog not_me, Blog password_ended, Shop not_me password_changed, \
+                   Shop password_ended";
+    assert_eq!(site.written().await, written);
+
+    site.later().await;
+    let session = Session::by_mail(&site).await;
+    let r = session.post("/factors/recovery-codes/verify", json!({ "code": codes[0] })).await;
+    assert_eq!(Session::of(&site, "", &r).level(), "aal2 mfa/recovery_code otp");
+    pressed(&site.press(&site.link("A recovery code was used for your Shop account")).await);
+    assert_eq!(site.has(ana).await, "Shop totp");
+    let written = "Acme not_me recovery_code_used, Blog not_me, Shop not_me recovery_code_used, \
+                   Shop way_removed recovery_code";
+    assert_eq!(site.written().await, written);
+
+    site.later().await;
+    let mut session = Session::by_mail(&site).await;
+    session.pass(&secret).await;
+    session.new_codes().await;
+    session.new_password(NEW_PASSWORD).await;
+    let r = session.post("/factors/recovery-codes/regenerate", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let done = site.press(&site.link("Your password for Shop was changed")).await;
+    pressed(&done);
+    says(&done, StatusCode::OK, &[STAYS]);
+    assert_eq!(site.has(ana).await, "Shop totp");
+    site.stack.teardown().await;
+}
+
+/// A ban stays, and so does what was counted of wrong guesses: a mail is no way round either. The console and the
+/// exports have what the presses have written, each with the time of the change.
+#[tokio::test]
+async fn a_press_lifts_no_ban_and_gives_no_new_guesses() {
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    let [shop, pages] = site.two_links().await;
+    for _ in 0..3 {
+        let r = site.typed(&site.a, "", EMAIL, "not the password").await;
+        assert_eq!(refused(&r), "400 invalid_credentials");
+    }
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let account = format!("/v1/projects/{}/users/{ana}", site.a_id);
+    let person = format!("/v1/workspaces/{}/users/{ana}", owner.workspace_id);
+    for page in [&account, &person] {
+        let ban = json!({ "reason": "spam", "until": null });
+        app.post(&format!("{page}/ban"), &owner.auth, ban).await.assert(StatusCode::OK, "");
+    }
+    let counted = "SELECT string_agg(a::text, ' ' ORDER BY a::text) FROM auth_private.attempts a";
+    let before = site.stack.text(counted.to_owned()).await;
+    for link in [&pages, &shop] {
+        pressed(&site.press(link).await);
+    }
+    assert_eq!(site.stack.text(counted.to_owned()).await, before);
+    let status = site.stack.text(format!("SELECT status FROM auth.users WHERE id = '{ana}'")).await;
+    let detail = app.get(&account, &owner.auth).await;
+    assert_eq!((status.as_str(), &detail.body["ban"]["reason"]), ("banned", &json!("spam")), "{}", detail.text);
+
+    // The first press was for the person, the second is of an older mail about the account at Shop.
+    let presses = |events: &Value, project: Option<Value>| {
+        let events = events.as_array().unwrap().iter();
+        let presses = events.filter(|event| event["kind"] == "not_me");
+        let its = presses.filter(|event| project.as_ref().is_none_or(|project| event["project_id"] == *project));
+        its.map(|event| {
+            assert_eq!((&event["by"], event["changed_at"].is_string()), (&json!("user"), true), "{event}");
+            event["about"].as_str().map(str::to_owned)
+        })
+        .collect::<Vec<_>>()
+    };
+    let changed = || Some("password_changed".to_owned());
+    let of_each = [
+        (json!(site.a_id), [None, changed()]),
+        (json!(site.b_id), [None, None]),
+        (Value::Null, [changed(), changed()]),
+    ];
+    assert_eq!(presses(&detail.body["events"], None), [changed(), None]);
+    let export = app.get(&format!("{account}/export"), &owner.auth).await;
+    assert_eq!(presses(&export.body["events"], None), [None, changed()], "{}", export.text);
+    let export = app.get(&format!("{person}/export"), &owner.auth).await;
+    for (project, expected) in of_each {
+        assert_eq!(presses(&export.body["events"], Some(project)), expected, "{}", export.text);
+    }
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ at the same moment
+
+/// A sign-in finds the password, the passkey or the login, and is about to open its session when somebody presses. When
+/// the press comes first, it opens none. When the sign-in does, its session ends with the others.
+#[tokio::test]
+async fn no_sign_in_that_is_under_way_outlives_a_press() {
+    let (site, google) = busy().await;
+    let ana = site.person().await;
+    for press_first in [true, false] {
+        for way in ["password", "passkey", "google"] {
+            site.later().await;
+            let mut thief = Session::by_mail(&site).await;
+            thief.new_password(NEW_PASSWORD).await;
+            let link = site.link("Your password for Shop was changed");
+            let (mut theirs, _) = thief.new_passkey().await;
+            thief.connect(&google, "eve").await;
+            let says = Says::at(PAGE);
+            let sign_in = async {
+                match way {
+                    "password" => site.typed(&site.a, "", EMAIL, NEW_PASSWORD).await,
+                    "passkey" => site.use_passkey(&mut theirs, &says).await,
+                    _ => site.page("/token?grant_type=id_token", Some(id_token(&google, "eve"))).await,
+                }
+            };
+            let r = if press_first {
+                let (press, r) = site.in_turn(USERS, site.press(&link), sign_in).await;
+                pressed(&press);
+                r
+            } else {
+                let (r, press) = site.in_turn(USERS, sign_in, site.press(&link)).await;
+                pressed(&press);
+                r
+            };
+            if press_first {
+                let gone =
+                    if way == "passkey" { "400 webauthn_challenge_not_found" } else { "400 invalid_credentials" };
+                assert_eq!(refused(&r), gone, "{way}");
+            } else {
+                assert_eq!(r.status, StatusCode::OK, "{way}: {}", r.text);
+                let mut late = Session::of(&site, "", &r);
+                assert_eq!(refused(&late.call(Method::GET, "/user", None).await), "403 session_not_found", "{way}");
+                assert_eq!(refused(&late.refresh().await), "400 refresh_token_not_found", "{way}");
+            }
+            assert_eq!(site.has(ana).await, "", "{way}");
+        }
+    }
+    site.stack.teardown().await;
+}
+
+/// The same on the sign-in pages, with what is the person's.
+#[tokio::test]
+async fn no_sign_in_that_is_under_way_on_the_pages_outlives_a_press() {
+    let (site, google) = busy().await;
+    let ana = site.person().await;
+    let login = format!("INSERT INTO auth.identities (user_id, provider, subject) VALUES ('{ana}', 'google', 'eve')");
+    for press_first in [true, false] {
+        for (way, gone) in [
+            ("password", StatusCode::UNAUTHORIZED),
+            ("passkey", StatusCode::UNAUTHORIZED),
+            ("google", StatusCode::BAD_REQUEST),
+        ] {
+            let mut thief = Browser::home(&site).await;
+            thief.send("/account/password", &[("password", NEW_PASSWORD)]).await;
+            assert_eq!(thief.at, "/account?done=password", "{}", thief.page.text);
+            let link = site.link("Your password for Acme was changed");
+            let mut theirs = site.passkey(ana, None, &Says::at(PAGES)).await;
+            site.sql(&login).await;
+            let mut late = Browser::new(&site);
+            late.open("/account").await;
+            let sign_in = async {
+                match way {
+                    "password" => late.with(NEW_PASSWORD).await,
+                    "passkey" => late.passkey(&mut theirs).await,
+                    _ => {
+                        let there = late.send("/signin/google", &[]).await.onto();
+                        let back = google.approve(&there, "eve", EMAIL, true);
+                        late.open(&format!("/signin/google/callback?{back}")).await
+                    }
+                };
+            };
+            let press = if press_first {
+                site.in_turn(USERS, site.press(&link), sign_in).await.0
+            } else {
+                site.in_turn(USERS, sign_in, site.press(&link)).await.1
+            };
+            pressed(&press);
+            if press_first {
+                assert_eq!((late.page.status, late.sso()), (gone, None), "{way}: {}", late.page.text);
+            }
+            assert!(late.open("/account").await.asks("/signin/password"), "{way}: {}", late.page.text);
+            // The browser that comes in is written down after its session, which the press may see as little as it.
+            let left = site.has(ana).await;
+            assert!(left.is_empty() || (!press_first && left == "Acme browser"), "{way}: {left}");
+            site.sql("DELETE FROM auth_private.devices").await;
+        }
+    }
+    site.stack.teardown().await;
+}
+
+/// A refresh holds its session while it writes the next token: a press that comes then waits for it, and ends that too.
+/// One that comes while a press ends the sessions finds nothing. At the app and at a preview of it.
+#[tokio::test]
+async fn no_refresh_that_is_under_way_outlives_a_press() {
+    // The press has ended the sessions and is about to write down that it has.
+    const PRESSED: &str = "LOCK TABLE auth_private.account_events IN SHARE MODE";
+    const REFRESHED: &str = "LOCK TABLE auth_private.refresh_tokens IN SHARE MODE";
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    for prefix in ["", PREVIEW] {
+        for press_first in [true, false] {
+            site.later().await;
+            Session::by_mail(&site).await.new_password(NEW_PASSWORD).await;
+            let link = site.link("Your password for Shop was changed");
+            let thief = Session::of(&site, prefix, &site.typed(&site.a, prefix, EMAIL, NEW_PASSWORD).await);
+            let refresh = site.refresh(&site.a, prefix, &thief.refresh);
+            if press_first {
+                let (press, r) = site.in_turn(PRESSED, site.press(&link), refresh).await;
+                pressed(&press);
+                assert_eq!(refused(&r), "400 refresh_token_not_found", "{prefix}");
+            } else {
+                let (r, press) = site.in_turn(REFRESHED, refresh, site.press(&link)).await;
+                pressed(&press);
+                assert_eq!(r.status, StatusCode::OK, "{prefix}: {}", r.text);
+                let mut late = Session::of(&site, prefix, &r);
+                assert_eq!(refused(&late.call(Method::GET, "/user", None).await), "403 session_not_found", "{prefix}");
+                assert_eq!(refused(&late.refresh().await), "400 refresh_token_not_found", "{prefix}");
+            }
+            assert_eq!(site.has(ana).await, "", "{prefix}");
+        }
+    }
+    site.stack.teardown().await;
+}
+
+/// Whoever has proved the address with a mailed code and is asked for a new password, or has a code or a link and has
+/// not used it yet, is out: on the sign-in pages and at the app.
+#[tokio::test]
+async fn what_somebody_has_begun_with_a_mailed_code_is_over() {
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    Session::new(&site).await.new_password(NEW_PASSWORD).await;
+    let link = site.link("Your password for Shop was changed");
+    let mut forgot = Browser::new(&site);
+    forgot.open("/account").await.follow("view=forgot").await.send("/signin/email", &[("email", EMAIL)]).await;
+    forgot.type_code("/signin/code").await;
+    assert!(forgot.asks("/signin/password/set"), "{}", forgot.page.text);
+    let mut reads = Browser::new(&site);
+    reads.open("/account").await.send("/signin/email", &[("email", EMAIL)]).await;
+    let (on_the_pages, in_the_mail) = site.mail(EMAIL);
+    site.later().await;
+    let r = site.page("/otp", Some(json!({ "email": EMAIL, "create_user": false }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let at_shop = site.mailed_code(EMAIL);
+    assert_eq!(site.has(ana).await, "Acme mailed code, Acme password, Shop mailed code, Shop password, Shop session");
+
+    pressed(&site.press(&link).await);
+    forgot.send("/signin/password/set", &[("password", "a password that has waited")]).await;
+    assert_eq!((forgot.page.status, forgot.sso()), (StatusCode::BAD_REQUEST, None), "{}", forgot.page.text);
+    reads.send("/signin/code", &[("code", &on_the_pages)]).await;
+    assert_eq!((reads.page.status, reads.sso()), (StatusCode::UNAUTHORIZED, None), "{}", reads.page.text);
+    reads.open(&in_the_mail).await.send("/signin/link", &[]).await;
+    assert_eq!((reads.page.status, reads.sso()), (StatusCode::UNAUTHORIZED, None), "{}", reads.page.text);
+    let r = site.page("/verify", Some(json!({ "email": EMAIL, "token": at_shop, "type": "email" }))).await;
+    assert_eq!(refused(&r), "403 otp_expired");
+    assert_eq!(site.has(ana).await, "");
+    site.stack.teardown().await;
+}
+
 // ------------------------------------------------------------------ for whom it is
 
 /// An account without a person is alone with its link, and the person of the same address, who has another app and a
@@ -653,6 +961,77 @@ async fn an_address_from_the_apps_server_reaches_nobody_else() {
     assert_eq!(site.has(ana).await, left);
     let r = site.typed(&site.a, "", EVE, NEW_PASSWORD).await;
     assert_eq!(refused(&r), "400 invalid_credentials");
+    site.stack.teardown().await;
+}
+
+/// A link reaches the account while it is there and has the address that the mail went to, and no longer.
+#[tokio::test]
+async fn a_link_is_over_once_its_address_is_another_or_the_account_gone() {
+    const MOVED: &str = "ana.new@example.test";
+    let (site, _google) = busy().await;
+    let password = "Your password for Shop was changed";
+    let nothing = async |link: &Link| {
+        let before = site.everything().await;
+        over(&site.press(link).await);
+        assert_eq!(site.everything().await, before);
+    };
+    for (address, soft) in [("budi@example.test", true), ("cici@example.test", false)] {
+        let person = site.somebody(address, &[site.a_id, site.b_id]).await;
+        let session = Session::of(&site, "", &site.typed(&site.a, "", address, PASSWORD).await);
+        session.new_password(NEW_PASSWORD).await;
+        let link = site.link_to(address, password);
+        let (path, key) = (format!("/auth/v1/admin/users/{person}"), [("apikey", site.a_secret.as_str())]);
+        let body = json!({ "should_soft_delete": soft });
+        let r = site.call(&api_host(&site.a), Method::DELETE, &path, &key, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        nothing(&link).await;
+    }
+
+    let links = site.two_links().await;
+    let mut browser = Browser::home(&site).await;
+    browser.send("/account/email", &[("email", MOVED)]).await;
+    let mut change = browser.fields("/account/email/verify");
+    change.insert("code".to_owned(), site.mailed_code(MOVED));
+    browser.post("/account/email/verify", change).await;
+    assert_eq!(browser.at, "/account?done=email", "{}", browser.page.text);
+    for link in &links {
+        nothing(link).await;
+    }
+    browser.send("/account/password", &[("password", NEW_PASSWORD)]).await;
+    let link = site.link_to(MOVED, "Your password for Acme was changed");
+    browser.send("/account/delete", &[("confirm_email", MOVED)]).await;
+    nothing(&link).await;
+    site.stack.teardown().await;
+}
+
+/// A link is good for seven days, for whoever opens it as for whoever presses.
+#[tokio::test]
+async fn a_link_is_good_for_seven_days() {
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    let _ = Browser::home(&site).await;
+    for (hours, good) in [(7 * 24 + 1, false), (7 * 24 - 1, true)] {
+        // The mail about a new browser is of the time when its session has begun.
+        site.sql(&format!(
+            "CREATE OR REPLACE FUNCTION auth_private.began() RETURNS trigger LANGUAGE plpgsql AS \
+                $$ BEGIN NEW.created_at := now() - interval '{hours} hours'; RETURN NEW; END $$; \
+             CREATE OR REPLACE TRIGGER began BEFORE INSERT ON auth_private.sessions \
+                FOR EACH ROW EXECUTE FUNCTION auth_private.began()"
+        ))
+        .await;
+        let _ = Browser::home(&site).await;
+        let link = site.link("New sign-in to Acme");
+        let before = site.everything().await;
+        if good {
+            says(&site.open(&link).await, StatusCode::OK, &["That was not me"]);
+            pressed(&site.press(&link).await);
+            assert_eq!(site.has(ana).await, "");
+        } else {
+            over(&site.open(&link).await);
+            over(&site.press(&link).await);
+            assert_eq!(site.everything().await, before);
+        }
+    }
     site.stack.teardown().await;
 }
 
