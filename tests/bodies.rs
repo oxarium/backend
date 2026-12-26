@@ -33,6 +33,9 @@ const UNIT_KIB: u64 = 256 << 10;
 const NORMAL_KIB: u64 = 20 << 10;
 /// What one request may take whose body is 64 KiB: its body, twice while it grows, and its connection's buffers.
 const ONE_KIB: u64 = 1 << 10;
+/// What as many requests as the server takes may use that have brought a byte of their body: 64 KiB less for each than
+/// if the length they name were memory in use.
+const UNNAMED_KIB: u64 = 80 << 10;
 /// Requests sent at once: more than the server takes.
 const MANY: usize = 1_200;
 /// Large answers asked for at once: together more than the unit has.
@@ -503,6 +506,12 @@ async fn a_body_takes_its_own_length() {
         let server = Server::start(to.app).await;
         let took = send(&server, &[to], MANY, 64, true, 0).await;
         say(format!("{MANY} requests, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
+    }
+    // Such that name 64 KiB and bring a byte of them: the room for the rest takes nothing.
+    for to in [LOGIN, CONFIRM] {
+        let server = Server::start(to.app).await;
+        let took = send(&server, &[to], MANY, 1, false, 0).await;
+        say(format!("{MANY} requests with one byte of their body, {}", to.name), &took, UNNAMED_KIB);
     }
     let server = Server::start(true).await;
     let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
