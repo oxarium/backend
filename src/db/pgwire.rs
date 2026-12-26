@@ -27,6 +27,9 @@ pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// So much of an error is read into memory. Postgres repeats a value in it whole, however long it is; what an error is
 /// and how its text begins come first.
 const ERROR_MAX: usize = 64 * 1024;
+/// A longer row of [`PgConn::run_into`] is read only if there is room for it, and none that is longer leaves its memory
+/// to the connection.
+const LONG: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum PgError {
@@ -140,9 +143,27 @@ pub struct Statement<'a> {
 /// Takes the rows of a pipeline's last statement, each as it arrives ([`PgConn::pipeline_into`]).
 pub type TakeRow<'a> = dyn FnMut(Vec<Option<String>>) + Send + 'a;
 
-/// Takes a row of [`PgConn::run_into`] as it arrives, beside the statement's columns. `false`: it had no room for it,
-/// and is asked no more.
-pub type KeepRow<'a> = dyn FnMut(&[Column], Vec<Option<String>>) -> bool + Send + 'a;
+/// Takes the rows of [`PgConn::run_into`], each as it arrives.
+pub trait TakeRows: Send {
+    /// Whether a long row of `length` bytes may be read into memory, where it is there twice for a moment.
+    fn room(&mut self, _length: usize) -> bool {
+        true
+    }
+
+    /// Takes a row, beside the statement's columns. `false`: there was no room for it, and it is asked no more.
+    fn keep(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool;
+
+    /// Nobody waits for the rest of the answer once a row was not taken: the connection is given up with it.
+    fn gives_up(&self) -> bool {
+        false
+    }
+}
+
+impl<F: FnMut(&[Column], Vec<Option<String>>) -> bool + Send> TakeRows for F {
+    fn keep(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
+        self(columns, row)
+    }
+}
 
 /// Transaction state the server reported with its last ReadyForQuery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,7 +597,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         }
         self.input.advance(5);
         self.passed_over = body - taken;
-        Ok(Some((tag, self.input.split_to(taken).freeze())))
+        Ok(Some((tag, self.take(taken))))
+    }
+
+    /// The next `length` bytes of the input. The memory of a long message goes with it: what came after it has its own.
+    fn take(&mut self, length: usize) -> Bytes {
+        let taken = self.input.split_to(length).freeze();
+        if length > LONG {
+            self.input = BytesMut::from(&self.input[..]);
+        }
+        taken
+    }
+
+    /// The message that is being passed over, after all. It may be cut off anywhere, like [`PgConn::recv`].
+    async fn not_passed_over(&mut self) -> Result<Bytes, PgError> {
+        while self.input.len() < self.passed_over {
+            self.input.reserve(self.passed_over - self.input.len());
+            if self.stream.read_buf(&mut self.input).await? == 0 {
+                return Err(PgError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
+            }
+        }
+        let length = std::mem::take(&mut self.passed_over);
+        Ok(self.take(length))
     }
 
     /// Reads one backend message (NoticeResponse and ParameterStatus are
@@ -702,17 +744,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         Ok(result)
     }
 
-    /// [`PgConn::run`], with the rows given to `keep` one by one instead of
+    /// [`PgConn::run`], with the rows given to `rows` one by one instead of
     /// kept in the result. What it was given counts for nothing when this
-    /// returns an error. A row longer than `max_bytes` is not read into
-    /// memory.
+    /// returns an error. A row longer than `max_bytes`, or that `rows` has
+    /// no room for, is not read into memory.
     pub async fn run_into(
         &mut self,
         statements: &[&str],
         capture: usize,
         max_rows: u32,
         max_bytes: usize,
-        keep: &mut KeepRow<'_>,
+        into: &mut dyn TakeRows,
     ) -> Result<StatementResult, PgError> {
         self.begin_request(Vec::new(), Vec::new())?;
         let mut out = Vec::new();
@@ -722,7 +764,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             Self::queue_statement(&mut out, sql, limit, i == capture);
         }
         put_message(&mut out, b'S', &[]);
-        self.row_max = max_bytes;
+        self.row_max = LONG;
         self.send_request(&out).await?;
 
         let mut index = 0usize;
@@ -743,13 +785,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                     if index != capture || result.truncated {
                         continue;
                     }
-                    bytes += msg.body.len();
-                    let room = rows < max_rows && bytes <= max_bytes && !msg.body.is_empty();
-                    if room && keep(&result.columns, parse_data_row(&msg.body)?) {
-                        rows += 1;
-                    } else {
-                        result.truncated = true;
+                    let (mut body, long) = (msg.body, self.passed_over);
+                    bytes += body.len() + long;
+                    let mut kept = rows < max_rows && bytes <= max_bytes;
+                    if kept && long > 0 {
+                        kept = into.room(long);
+                        if kept {
+                            body = self.not_passed_over().await?;
+                        }
                     }
+                    if kept {
+                        let row = parse_data_row(&body)?;
+                        drop(body);
+                        kept = into.keep(&result.columns, row);
+                    }
+                    if kept {
+                        rows += 1;
+                        continue;
+                    }
+                    if into.gives_up() {
+                        return Err(protocol("nobody waits for the rest of this answer"));
+                    }
+                    result.truncated = true;
+                    self.row_max = 0;
                 }
                 b'C' | b'I' | b's' => {
                     if index == capture {
@@ -1369,6 +1427,68 @@ mod tests {
             let (sent, result) = tokio::join!(far.write_all(&answer), conn.run(&["SELECT"], 0, 10, MOST));
             assert!(sent.is_ok() && result.is_ok_and(|r| (r.rows.len(), r.truncated) == kept), "{lengths:?}");
             assert!(conn.input.capacity() < MOST, "{} bytes kept for reading", conn.input.capacity());
+        }
+    }
+
+    /// Rows that have as much room as `left`, in bytes of the long ones.
+    struct Few {
+        left: usize,
+        given_up: bool,
+        kept: Vec<usize>,
+    }
+
+    impl TakeRows for Few {
+        fn room(&mut self, length: usize) -> bool {
+            let left = self.left.checked_sub(length);
+            self.left = left.unwrap_or_default();
+            left.is_some()
+        }
+
+        fn keep(&mut self, _: &[Column], row: Vec<Option<String>>) -> bool {
+            self.kept.push(row[0].as_ref().map_or(0, String::len));
+            true
+        }
+
+        fn gives_up(&self) -> bool {
+            self.given_up
+        }
+    }
+
+    /// A long row is read once there is room for it, and leaves no memory behind. Without room it is passed over, with
+    /// all that follow, or the answer is not read any further.
+    #[tokio::test]
+    async fn a_long_row_asks_for_its_room() {
+        const ROW: usize = 1 << 20;
+        // With its head it is as long as one may be without asking.
+        const FITS: usize = LONG - 6;
+        let mut answer = Vec::new();
+        for length in [10, ROW, FITS, ROW, 10] {
+            let mut row = [&1u16.to_be_bytes()[..], &u32::try_from(length).unwrap_or(0).to_be_bytes()[..]].concat();
+            row.resize(row.len() + length, b'x');
+            put_message(&mut answer, b'D', &row);
+        }
+        put_message(&mut answer, b'C', b"SELECT 5\0");
+        put_message(&mut answer, b'Z', b"I");
+        for (left, all) in [(3 * ROW, &[10, ROW, FITS, ROW, 10][..]), (2 * ROW, &[10, ROW, FITS][..]), (ROW, &[10][..])]
+        {
+            for given_up in [false, true] {
+                let (near, mut far) = tokio::io::duplex(4096);
+                let mut conn = PgConn::new(near);
+                let mut few = Few { left, given_up, kept: Vec::new() };
+                let run = async {
+                    let result = conn.run_into(&["SELECT"], 0, 10, 1 << 24, &mut few).await;
+                    let capacity = conn.input.capacity();
+                    drop(conn);
+                    (result, capacity)
+                };
+                let (_, (result, capacity)) = tokio::join!(far.write_all(&answer), run);
+                assert_eq!(few.kept, all, "room for {left} bytes");
+                match result {
+                    Ok(result) => assert_eq!((result.truncated, given_up && all.len() < 5), (all.len() < 5, false)),
+                    Err(_) => assert!(given_up && all.len() < 5),
+                }
+                assert!(capacity < 4 * LONG, "{capacity} bytes kept for reading");
+            }
         }
     }
 

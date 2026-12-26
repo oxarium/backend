@@ -103,8 +103,12 @@ pub struct Place {
 impl Place {
     /// Room for `bytes` in all, while the answer is still being read. `false`: there is none, and it keeps what it has.
     pub fn grow(&self, bytes: usize) -> bool {
-        bytes <= self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
-            || self.hold(bytes.next_multiple_of(STEP), false)
+        bytes <= self.room() || self.hold(bytes.next_multiple_of(STEP), false)
+    }
+
+    /// What it has room for now.
+    pub fn room(&self) -> usize {
+        self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
     }
 
     /// Gives back what it has, once whoever reads the answer has let go of it: of two that grow side by side one gets to

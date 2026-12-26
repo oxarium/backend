@@ -2,7 +2,7 @@
 //! viewer"), run through a router's `control` listener in trusted mode.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::db::control;
 use crate::db::migrations::LOCKED_SCHEMAS;
-use crate::db::pgwire::{Column, PgConn, PgError, StatementResult, builtin_type_name};
+use crate::db::pgwire::{Column, PgConn, PgError, StatementResult, TakeRows, builtin_type_name};
 use crate::db::spec::DATABASE_NAME;
 use crate::error::{AppError, AppResult};
 use crate::http::answers::{JsonText, Place, no_room};
@@ -149,6 +149,10 @@ struct Rows<'a> {
     text: JsonText,
     count: i64,
     place: &'a Place,
+    /// Bytes of text that may be written before the place is asked for more.
+    left: usize,
+    /// What a long row takes beside its text while that is written.
+    beside: usize,
     /// Of a statement that only reads: without room for all of them there is no answer, it may be asked for again. One
     /// that wrote has run, and answers with the rows that there was room for.
     read_only: bool,
@@ -158,40 +162,42 @@ struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     fn new(place: &'a Place, read_only: bool) -> Self {
-        Self { text: JsonText::default(), count: 0, place, read_only, shed: false }
+        Self { text: JsonText::default(), count: 0, place, left: 0, beside: 0, read_only, shed: false }
     }
 
-    /// `false`: the answer has no room for this row, in [`RESULT_MAX_BYTES`] or on the server, and is as it was before,
-    /// or there is no answer.
-    fn push(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
-        let before = self.text.length();
-        let written = self.write(columns, row).is_ok();
-        if written && self.place.grow(self.text.length()) {
-            self.count += 1;
-            return true;
-        }
-        self.shed = written && self.read_only;
+    /// Whether the server has room for `bytes` in all.
+    fn has_room(&mut self, bytes: usize) -> bool {
+        let room = self.place.grow(bytes);
+        self.shed = !room && self.read_only;
         if self.shed {
             self.text = JsonText::default();
             self.place.leave();
-        } else {
-            self.text.truncate(before);
         }
-        false
+        room
     }
 
-    fn write(&mut self, columns: &[Column], row: Vec<Option<String>>) -> std::io::Result<()> {
-        // Nothing beyond the limit is written, not even for a moment: one cell may be as long as a result.
-        let left = RESULT_MAX_BYTES.saturating_sub(self.text.length());
-        let mut out = Limited { text: &mut self.text, left };
-        out.write_all(if self.count == 0 { &b"["[..] } else { b",[" })?;
+    /// Room for the next `bytes` of the text, or an error.
+    fn more(&mut self, bytes: usize) -> std::io::Result<()> {
+        let written = self.text.length();
+        if written + bytes > RESULT_MAX_BYTES {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        if !self.has_room(written + bytes + self.beside) {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        self.left = (self.place.room() - self.beside).min(RESULT_MAX_BYTES) - written;
+        Ok(())
+    }
+
+    fn put(&mut self, columns: &[Column], row: Vec<Option<String>>) -> std::io::Result<()> {
+        self.write_all(if self.count == 0 { &b"["[..] } else { b",[" })?;
         for (at, (value, column)) in row.into_iter().zip(columns).enumerate() {
             if at > 0 {
-                out.write_all(b",")?;
+                self.write_all(b",")?;
             }
-            serde_json::to_writer(&mut out, &json_value(column.type_oid, value))?;
+            serde_json::to_writer(&mut *self, &json_value(column.type_oid, value))?;
         }
-        out.write_all(b"]")
+        self.write_all(b"]")
     }
 
     /// The whole answer: what it says ahead of its rows and after them is known only now.
@@ -206,15 +212,42 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// Takes `left` bytes more, and nothing of what is longer.
-struct Limited<'a> {
-    text: &'a mut JsonText,
-    left: usize,
+impl TakeRows for Rows<'_> {
+    fn room(&mut self, length: usize) -> bool {
+        (self.beside, self.left) = (length, 0);
+        // As it was sent and as values; then as values and as text.
+        self.has_room(self.text.length() + 2 * length)
+    }
+
+    /// `false`: the answer has no room for this row, in [`RESULT_MAX_BYTES`] or on the server, and is as it was before,
+    /// or there is no answer.
+    fn keep(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
+        let before = self.text.length();
+        let kept = self.put(columns, row).is_ok();
+        if kept {
+            self.count += 1;
+        } else {
+            self.text.truncate(before);
+        }
+        if self.beside > 0 {
+            (self.beside, self.left) = (0, 0);
+        }
+        kept
+    }
+
+    /// There is no answer any more.
+    fn gives_up(&self) -> bool {
+        self.shed
+    }
 }
 
-impl Write for Limited<'_> {
+impl Write for Rows<'_> {
+    /// Nothing is written that there is no room for, not even for a moment: one cell may be as long as a result.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.left = self.left.checked_sub(bytes.len()).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        if bytes.len() > self.left {
+            self.more(bytes.len())?;
+        }
+        self.left -= bytes.len();
         self.text.write_all(bytes)?;
         Ok(bytes.len())
     }
@@ -288,26 +321,25 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<JsonTe
     let work = async {
         let mut conn = open(state, req.db_ref, role).await?;
         let mut rows = Rows::new(req.place, req.read_only);
-        let mut keep = |columns: &[Column], row| rows.push(columns, row);
         let started = Instant::now();
         let timeout = format!("SET LOCAL statement_timeout = {}", req.timeout_ms);
         let result = if req.read_only {
             let statements = ["BEGIN READ ONLY", &timeout, req.sql, "ROLLBACK"];
-            conn.run_into(&statements, 2, req.max_rows, RESULT_MAX_BYTES, &mut keep).await
+            conn.run_into(&statements, 2, req.max_rows, RESULT_MAX_BYTES, &mut rows).await
         } else {
             // Alone after its own Sync: no implicit transaction block, so
             // statements like VACUUM work as in psql.
             let session_timeout = format!("SET statement_timeout = {}", req.timeout_ms);
             match conn.run(&[&session_timeout], 0, 0, 0).await {
-                Ok(_) => conn.run_into(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES, &mut keep).await,
+                Ok(_) => conn.run_into(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES, &mut rows).await,
                 Err(err) => Err(err),
             }
         };
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        let result = result.map_err(map_error)?;
         if rows.shed {
             return Err(no_room());
         }
+        let result = result.map_err(map_error)?;
         let oids: Vec<u32> = result.columns.iter().map(|c| c.type_oid).collect();
         let extra = type_names(&mut conn, &oids).await;
         conn.close().await;
@@ -573,10 +605,10 @@ mod tests {
         let answers = Answers::default();
         let place = answers.begin(None);
         let mut rows = Rows::new(&place, true);
-        assert!(rows.push(&columns, row("7", Some("a \"b\"\n\u{1}"))));
-        assert!(rows.push(&columns, row("8", None)));
+        assert!(rows.keep(&columns, row("7", Some("a \"b\"\n\u{1}"))));
+        assert!(rows.keep(&columns, row("8", None)));
         // Six bytes of the answer for each of its own: it would fit as it was sent, and does not as it is answered.
-        assert!(!rows.push(&columns, row("9", Some(&"\u{1}".repeat(RESULT_MAX_BYTES / 4)))));
+        assert!(!rows.keep(&columns, row("9", Some(&"\u{1}".repeat(RESULT_MAX_BYTES / 4)))));
         assert_eq!((rows.count, rows.text.length()), (2, r#"[7,"a \"b\"\n\u0001",true],[8,null,true]"#.len()));
         let named = [QueryColumn { name: "\"n\"".into(), type_name: "int4".into() }];
         assert_eq!(
@@ -603,17 +635,20 @@ mod tests {
         for read_only in [true, false] {
             let place = answers.begin(None);
             let mut rows = Rows::new(&place, read_only);
-            let mut push = |bytes: usize| rows.push(&columns, vec![Some("x".repeat(bytes))]);
+            let mut push = |bytes: usize| rows.keep(&columns, vec![Some("x".repeat(bytes))]);
             assert!(push(10) && push(HALF) && !push(HALF), "read only: {read_only}");
             let kept = if read_only { (0, true, 0) } else { (HALF + 10 + 2 * 4 + 1, false, 3 * HALF / 2) };
             assert_eq!((rows.text.length(), rows.shed, answers.held() - (BYTES_MAX - 2 * HALF)), kept);
+            // A long row is there twice.
+            let mut rows = Rows::new(&place, read_only);
+            assert_eq!((rows.room(HALF), rows.room(HALF + 1), rows.gives_up()), (true, false, read_only));
         }
         // Nothing is left: a short result needs no room, whoever has it all.
         assert!(other.grow(BYTES_MAX));
         for read_only in [true, false] {
             let place = answers.begin(None);
             let mut rows = Rows::new(&place, read_only);
-            let mut push = |bytes: usize| rows.push(&columns, vec![Some("x".repeat(bytes))]);
+            let mut push = |bytes: usize| rows.keep(&columns, vec![Some("x".repeat(bytes))]);
             assert!(push(10) && !push(100_000), "read only: {read_only}");
             assert_eq!((rows.count, rows.shed), (1, read_only));
         }
