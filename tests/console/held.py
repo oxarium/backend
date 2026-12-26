@@ -3,12 +3,14 @@ of the release, the HTTP router with the host's network in front of it, clients 
 
   held.py run RELEASE BACKEND ROUTES OUT.jsonl NAME=ROUTER...   as root; RELEASE is an unpacked release, NAME stands in
                                                                 the table for this backend behind this router
+  held.py again RELEASE BACKEND ROUTES OUT.jsonl NAME=ROUTER... the same with clients that come back at once when the
+                                                                router closes their connection, for 20 s each
   held.py client JSON                                           one client process, started in its network
   held.py report OUT.jsonl                                      the table, in Markdown
 
-The size of a server decides two things: the router's memory, which the installer sets (128 MiB below 2,048 MiB of
-`MemTotal`, and a server sold as 2 GB shows less than that), and what the kernel gives all TCP connections together
-(`tcp_mem`, from the memory at boot). The unit's limit is the same everywhere.
+The size of a server decides two things: the router's memory, which the installer sets (128 MiB below 1,800 MiB of
+`MemTotal`, 256 from there on), and what the kernel gives all TCP connections together (`tcp_mem`, from the memory at
+boot). The unit's limit is the same everywhere.
 """
 
 import http.client
@@ -26,7 +28,7 @@ import time
 HOST, IP, PORT = "console.example.test", "10.77.0.1", 443
 WORK, ETC, OPT = pathlib.Path("/opt/bench"), pathlib.Path("/etc/oxarium"), pathlib.Path("/opt/oxarium")
 UNIT, CGROUP = "oxarium-backend.service", pathlib.Path("/sys/fs/cgroup/system.slice/oxarium-backend.service")
-SERVERS = {"1 GB": (128, "11532 15376 23064"), "2 GB": (128, "23568 31424 47136"), "4 GB": (256, "46980 62640 93960")}
+SERVERS = {"1 GB": (128, "11532 15376 23064"), "2 GB": (256, "23568 31424 47136"), "4 GB": (256, "46980 62640 93960")}
 ADMIN = "postgres://oxarium:ci@127.0.0.1:5480/oxarium"
 MIB = 2**20
 STREAMS = 100  # of one HTTP/2 connection, the router's limit
@@ -129,28 +131,62 @@ class Untaken:
 
 
 def hold(what):
-    connections, failed = [], 0
     each = max(1, -(-what["asks"] // len(what["from"])))
-    for source in what["from"]:
-        for at in range(0, each, STREAMS):
-            try:
-                connections.append(Untaken(source, what["paths"], what.get("cookie"), min(STREAMS, each - at)))
-            except OSError:
-                failed += 1
-    end, again, most = time.time() + what["seconds"], time.time() + 0.5, 0
+    wanted = [(source, min(STREAMS, each - at)) for source in what["from"] for at in range(0, each, STREAMS)]
+
+    def begin(source, most):
+        try:
+            return Untaken(source, what["paths"], what.get("cookie"), most)
+        except OSError:
+            return None
+
+    connections, refused, closed, seen = [begin(*w) for w in wanted], 0, 0, []
+    closed = connections.count(None)
+    end, again = time.time() + what["seconds"], time.time() + 0.5
     while time.time() < end:
-        for c in connections:
-            c.read()
-        most = max(most, sum(len(c.open) for c in connections))
+        for at, c in enumerate(connections):
+            if c is not None:
+                c.read()
+                if c.over:
+                    refused, closed, connections[at] = refused + c.refused, closed + 1, None
+            elif what.get("again"):
+                connections[at] = begin(*wanted[at])
+        there = [c for c in connections if c is not None]
+        seen.append(sum(len(c.open) for c in there))
         if time.time() > again:
             again += 0.5
-            for c in connections:
-                if not c.over:
-                    c.fill()
+            for c in there:
+                c.fill()
         time.sleep(0.02)
-    print(json.dumps({"open": most, "refused": sum(c.refused for c in connections), "closed": failed + sum(c.over for c in connections)}))
+    refused += sum(c.refused for c in connections if c is not None)
+    print(json.dumps({"open": max(seen), "usually": sorted(seen)[len(seen) // 2], "refused": refused, "closed": closed}))
     sys.stdout.flush()
     os._exit(0)
+
+
+def read(what):
+    """Somebody else who is signed in: a large answer every half second, read to its end."""
+    took, refused, failed, end = [], 0, [], time.time() + what["seconds"]
+    while time.time() < end:
+        begun = time.time()
+        try:
+            c = http.client.HTTPSConnection(HOST, timeout=10)
+            c.sock = tls(what["from"][0], "http/1.1")
+            c.request("GET", what["paths"][0], headers={"Cookie": what["cookie"]})
+            answer = c.getresponse()
+            length = len(answer.read())
+            c.close()
+            if answer.status == 200 and length > 4 * MIB:
+                took.append((time.time() - begun) * 1000)
+            elif answer.status == 503:
+                refused += 1
+            else:
+                failed.append(f"status {answer.status}, {length} bytes")
+        except (OSError, http.client.HTTPException) as e:
+            failed.append(type(e).__name__)
+        time.sleep(max(0.0, begun + 0.5 - time.time()))
+    took.sort()
+    print(json.dumps({"whole": len(took), "refused": refused, "failed": failed, "p50": took[len(took) // 2] if took else None}))
 
 
 def visit(what):
@@ -296,7 +332,8 @@ def network():
     run(*inside, "ip", "link", "set", "bench1", "up")
     for n in range(1, 81):
         run(*inside, "ip", "addr", "add", f"10.77.1.{n}/16", "dev", "bench1")
-    run(*inside, "ip", "addr", "add", "10.77.2.1/16", "dev", "bench1")
+    for other in ("10.77.2.1", "10.77.2.2"):
+        run(*inside, "ip", "addr", "add", f"{other}/16", "dev", "bench1")
 
 
 def client(what):
@@ -341,6 +378,11 @@ def memory(folder=CGROUP):
     return {"process": int(stat["anon"]) / MIB, "sockets": int(stat["sock"]) / MIB, "unit": int((folder / "memory.current").read_text()) / MIB}
 
 
+def events():
+    """How often the unit was at its limit, and how often that ended a process, since its start."""
+    return {k: int(v) for k, v in (line.split() for line in (CGROUP / "memory.events").read_text().splitlines())}
+
+
 def connections():
     """The console's connections, those with bytes that their peer has not taken, and those bytes in MiB."""
     rows = [line.split() for line in said("ss", "-tnH", "state", "established", "sport = :8080").splitlines()]
@@ -356,15 +398,17 @@ def one(case, seconds):
     ready()
     before, restarts = memory(), number("NRestarts")
     guest = client({"kind": "visit", "from": ["10.77.2.1"], "paths": case["normal"], "seconds": seconds + 1})
+    other = client({"kind": "read", "from": ["10.77.2.2"], "paths": [case["large"]], "cookie": case["member"], "seconds": seconds + 1}) if case.get("again") else None
     time.sleep(0.5)
     wanted = [case["also"]] if "also" in case else []
-    first = [client({"kind": "hold", **also, "seconds": seconds + 0.5}) for also in wanted]
+    first = [client({"kind": "hold", **also, "again": case.get("again"), "seconds": seconds + 0.5}) for also in wanted]
     time.sleep(0.5 if first else 0)
-    others = client({"kind": "hold", **{k: case[k] for k in ("from", "paths", "asks")}, "cookie": case.get("cookie"), "seconds": seconds})
-    most, seen, says, look = dict(before), (0, 0, 0.0), {}, 0
+    others = client({"kind": "hold", **{k: case[k] for k in ("from", "paths", "asks")}, "cookie": case.get("cookie"), "again": case.get("again"), "seconds": seconds})
+    most, seen, says, look, at_limit = dict(before), (0, 0, 0.0), {}, 0, {}
     while others.poll() is None:
         try:
             most = {k: max(v, most[k]) for k, v in memory().items()}
+            at_limit = {k: max(v, at_limit.get(k, 0)) for k, v in events().items()}
         except (OSError, KeyError, ValueError):
             pass  # between two lives of the unit
         if time.time() > look:
@@ -374,7 +418,7 @@ def one(case, seconds):
         time.sleep(0.015)
     held, visits = json.loads(others.stdout.read() or "{}"), json.loads(guest.communicate()[0] or "{}")
     also = [json.loads(c.communicate()[0] or "{}") for c in first]
-    row = {"before": before, "most": most, "also": also, "killed": number("NRestarts") - restarts + (said("systemctl", "show", UNIT, "-p", "SubState", "--value") == "auto-restart"), "connections": seen, "holder": held, "visitor": visits, "says": says}
+    row = {"before": before, "most": most, "events": at_limit, "also": also, "other": json.loads(other.communicate()[0] or "{}") if other else None, "killed": number("NRestarts") - restarts + (said("systemctl", "show", UNIT, "-p", "SubState", "--value") == "auto-restart"), "connections": seen, "holder": held, "visitor": visits, "says": says}
     try:
         row["router"] = memory(pathlib.Path("/sys/fs/cgroup/system.slice/bench-router.service"))
     except OSError:
@@ -383,7 +427,7 @@ def one(case, seconds):
     return row
 
 
-def measure(release, backend, routes, out, routers):
+def measure(release, backend, routes, out, routers, again=False):
     install(release, backend)
     network()
     path, cookie = member()
@@ -412,6 +456,15 @@ def measure(release, backend, routes, out, routers):
         {"what": "the stylesheet, and 64 answers of 4 MiB for somebody signed in", "from": many[1:], "paths": [style], "asks": 4000,
          "also": {"from": many[:1], "paths": [path], "asks": 64, "cookie": cookie}},
     ]
+    if again:
+        normal |= {"again": True, "large": path, "member": cookie}
+        cases = [
+            {"what": "the stylesheet, 114 KiB", "from": many, "paths": [style], "asks": 4000},
+            {"what": "every file above 16 KiB in turn", "from": many, "paths": [name for size, name in files if size > 16384], "asks": 4000},
+            *({"what": "4 MiB for somebody signed in", "from": many[:n], "paths": [path], "asks": asks, "cookie": cookie} for n, asks in ((1, 32), (1, 64), (1, 300), (4, 256), (32, 32), (64, 64))),
+            {"what": "the stylesheet, and 64 answers of 4 MiB for somebody signed in", "from": many[1:], "paths": [style], "asks": 4000,
+             "also": {"from": many[:1], "paths": [path], "asks": 64, "cookie": cookie}},
+        ]
     with open(out, "a", encoding="utf-8") as rows:
         for server, (megabytes, pages) in SERVERS.items():
             for name, value in (("tcp_mem", pages), ("tcp_rmem", "4096 131072 6291456"), ("tcp_wmem", "4096 16384 4194304")):
@@ -419,32 +472,36 @@ def measure(release, backend, routes, out, routers):
             for name, binary in routers:
                 for case in cases:
                     router(binary, megabytes)
-                    row = {"server": server, "behind": name, "what": case["what"], "addresses": len(case["from"]), "asks": case["asks"], "asks_also": case.get("also", {}).get("asks"), **one({**case, **normal}, 8)}
+                    row = {"server": server, "behind": name, "what": case["what"], "addresses": len(case["from"]), "asks": case["asks"], "asks_also": case.get("also", {}).get("asks"), **one({**case, **normal}, 20 if again else 8)}
                     print(json.dumps(row), file=rows, flush=True)
                     print(row, flush=True)
 
 
 def report(path):
     rows = [json.loads(line) for line in open(path, encoding="utf-8")]
-    print("Memory in MiB, each the most in 8 s; the unit may have 256.\n")
-    print("| server | console | what is asked for | addresses | answers open | the process (before) | the kernel for it | the unit | killed | bytes not taken from the console, MiB | "
-          "a visitor: visits, failed, p50 and slowest in ms |\n|" + " --- |" * 11)
+    print("Memory in MiB, each the most of its case; the unit may have 256. Answers open: the most, usually, asked for.\n")
+    print("| server | console | what is asked for | addresses | answers open | the process (before) | the kernel for it | the unit | killed (times at the limit) | bytes not taken from the "
+          "console, MiB | a visitor: visits, failed, p50 and slowest in ms | another member's 4 MiB: whole, refused, failed, p50 in ms |\n|" + " --- |" * 12)
     for r in rows:
         most, guest, holder = r["most"], r["visitor"], r["holder"]
         times = f", {guest['p50']:.0f} and {guest['slowest']:.0f}" if guest.get("p50") else ""
-        more = f", {r['also'][0].get('open')} of {r['asks_also']}" if r["also"] else ""
-        print(f"| {r['server']} | {r['behind']} | {r['what']} | {r['addresses']} | {holder.get('open')} of {r['asks']}{more} | {most['process']:.0f} ({r['before']['process']:.0f}) | "
-              f"{most['sockets']:.0f} | {most['unit']:.0f} | {r['killed'] or 'no'} | {r['connections'][2]:.0f} on {r['connections'][1]} of {r['connections'][0]} | "
-              f"{guest.get('visits')}, {len(guest.get('failed') or [])}{times} |")
+        opened = lambda h, asks: f"{h.get('open')}, {h.get('usually')}, {asks}"
+        more = f"; {opened(r['also'][0], r['asks_also'])}" if r["also"] else ""
+        other = r.get("other") or {}
+        read = f"{other['whole']}, {other['refused']}, {len(other['failed'])}" + (f", {other['p50']:.0f}" if other.get("p50") else "") if other else ""
+        print(f"| {r['server']} | {r['behind']} | {r['what']} | {r['addresses']} | {opened(holder, r['asks'])}{more} | {most['process']:.0f} ({r['before']['process']:.0f}) | "
+              f"{most['sockets']:.0f} | {most['unit']:.0f} | {r['killed'] or 'no'} ({r.get('events', {}).get('max', 0)}) | {r['connections'][2]:.0f} on {r['connections'][1]} of {r['connections'][0]} | "
+              f"{guest.get('visits')}, {len(guest.get('failed') or [])}{times} | {read} |")
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["client"] and len(sys.argv) == 3:
         wanted = json.loads(sys.argv[2])
-        {"hold": hold, "visit": visit}[wanted["kind"]](wanted)
-    elif sys.argv[1:2] == ["run"] and len(sys.argv) >= 7:
+        {"hold": hold, "visit": visit, "read": read}[wanted["kind"]](wanted)
+    elif sys.argv[1:2] in (["run"], ["again"]) and len(sys.argv) >= 7:
         given = [pathlib.Path(p).resolve() for p in sys.argv[2:5]]
-        measure(*given, sys.argv[5], [(r.split("=", 1)[0], pathlib.Path(r.split("=", 1)[1]).resolve()) for r in sys.argv[6:]])
+        routers = [(r.split("=", 1)[0], pathlib.Path(r.split("=", 1)[1]).resolve()) for r in sys.argv[6:]]
+        measure(*given, sys.argv[5], routers, again=sys.argv[1] == "again")
     elif sys.argv[1:2] == ["report"] and len(sys.argv) == 3:
         report(sys.argv[2])
     else:

@@ -1,4 +1,4 @@
-//! Large answers that their client has not taken yet (auth.md "Limits").
+//! Large answers that their client has not taken yet (contract README "Load shedding").
 //!
 //! An answer is made in memory, and it stays there until its last byte has left for its client, however long that one
 //! takes. Above [`UNCOUNTED_MAX`] its bytes are counted here for so long: at most [`BYTES_MAX`] on the console's
