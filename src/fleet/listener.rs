@@ -19,7 +19,7 @@ use http::header::{CONNECTION, CONTENT_TYPE, UPGRADE};
 use http::{HeaderValue, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioTimer;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::Value;
@@ -39,6 +39,7 @@ use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
 use crate::http::extract::{ApiJson, JsonBytes, PeerAddr, parse_json};
 use crate::http::{inflight, middleware};
+use crate::in_turn::in_turn;
 use crate::state::AppState;
 
 pub const BODY_LIMIT: usize = 1024 * 1024;
@@ -633,8 +634,8 @@ async fn serve_app(
                         req.extensions_mut().insert(PeerAddr(peer));
                         app.clone().oneshot(req)
                     });
-                    let service = TowerToHyperService::new(service);
-                    let connection = builder.serve_connection(TokioIo::new(tls), service).with_upgrades();
+                    let (io, service) = in_turn(tls, TowerToHyperService::new(service));
+                    let connection = builder.serve_connection(io, service).with_upgrades();
                     tokio::pin!(connection);
                     let result = tokio::select! {
                         result = connection.as_mut() => result,
