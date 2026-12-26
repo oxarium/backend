@@ -21,12 +21,12 @@ use oxarium_backend::apps::{backups, catalogue};
 use oxarium_backend::compute::controller;
 use oxarium_backend::compute::spec::DB_HOST;
 use oxarium_backend::config::Config;
-use oxarium_backend::crypto::sha256;
+use oxarium_backend::crypto::{Aad, sha256};
 use oxarium_backend::fleet::scheduler;
 use oxarium_backend::password::PasswordService;
 use oxarium_backend::platform_backup::recover;
 use oxarium_backend::state::AppState;
-use oxarium_backend::{db, names};
+use oxarium_backend::{db, names, repo};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -769,6 +769,75 @@ async fn an_update_waits_for_its_images() {
     says(Value::Null);
     let restart = server.restart(environment, json!({})).await;
     let d = server.finish(restart).await;
+    assert_eq!(d["status"], "ready", "{d}");
+}
+
+/// Until its first container starts it can be taken back, and then nothing is left of it.
+#[tokio::test]
+async fn an_update_can_be_canceled_while_it_waits() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner.auth);
+    let cancel = async |id: Uuid| app.post_empty(&format!("/v1/deployments/{id}/cancel"), owner).await;
+    let (project, environment, first) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    // The first installation of an app waits for no image.
+    server.settle().await;
+    let d = server.deployment(first).await;
+    assert_eq!((&d["status"], &d["awaited_images"]), (&json!("releasing"), &Value::Null), "{d}");
+    cancel(first).await.assert(StatusCode::CONFLICT, "deployment_in_progress");
+    server.finish(first).await;
+    let sets = async |value: &str| {
+        let aad = Aad::Variable { environment_id: environment, key: "OXARIUM_PASSWORD" };
+        let sealed = app.state.keyring.seal(value.as_bytes(), aad).unwrap();
+        repo::variables::upsert_managed(&app.owner_db, environment, "OXARIUM_PASSWORD", &sealed).await.unwrap();
+    };
+    sets("the first").await;
+    let restart = server.restart(environment, json!({})).await;
+    assert_eq!(server.finish(restart).await["status"], "ready");
+    let ids = |asked: &Containers| asked.0.iter().map(|(_, i)| i["id"].to_string()).collect::<Vec<_>>();
+    let before = ids(&server.rest().await);
+
+    // The new page never comes, and nothing has happened to the old one.
+    server.images.lock().unwrap().insert("acme/web:2", Value::Null);
+    let second = json!({ "compose": server.file(&second_version()) });
+    let update = server.update(project, second.clone()).await;
+    server.settle().await;
+    assert_eq!(ids(&server.run().await), before);
+    server.settle().await;
+    let waits = json!({ "held": 1, "needed": 2 });
+    assert_eq!(server.deployment(update).await["awaited_images"], waits);
+    let listed = app.get(&format!("/v1/environments/{environment}/deployments"), owner).await;
+    let listed: Vec<_> =
+        listed.body["data"].as_array().unwrap().iter().map(|d| (&d["status"], &d["awaited_images"])).collect();
+    let ready = (&json!("ready"), &Value::Null);
+    assert_eq!(listed, [(&json!("releasing"), &waits), ready, ready]);
+    let r = cancel(update).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["status"], &r.body["awaited_images"]), (&json!("canceled"), &Value::Null), "{}", r.text);
+    assert_eq!(server.node.desired(0, 0).await.body["prefetch"], Value::Null);
+    assert_eq!(ids(&server.rest().await), before);
+    cancel(update).await.assert(StatusCode::CONFLICT, "conflict");
+
+    // What serves starts again when its password was changed while the next one waited.
+    let update = server.update(project, second.clone()).await;
+    server.settle().await;
+    assert_eq!(server.deployment(update).await["awaited_images"], waits, "it begins anew");
+    sets("the second").await;
+    cancel(update).await.assert(StatusCode::OK, "");
+    let latest = app.get(&format!("/v1/environments/{environment}/deployments?limit=1"), owner).await;
+    assert_eq!(latest.body["data"][0]["source"]["kind"], "restart", "{}", latest.text);
+    assert_eq!(latest.body["data"][0]["created_by"]["type"], "system");
+    assert_eq!(server.finish(latest.id_at("/data/0/id")).await["status"], "ready");
+
+    // The page has come and the first container starts: from then on nobody takes it back.
+    let update = server.update(project, second).await;
+    server.settle().await;
+    server.images.lock().unwrap().clear();
+    server.run().await;
+    server.settle().await;
+    let d = server.deployment(update).await;
+    assert_eq!((&d["status"], &d["awaited_images"]), (&json!("releasing"), &Value::Null), "{d}");
+    cancel(update).await.assert(StatusCode::CONFLICT, "deployment_in_progress");
+    let d = server.finish(update).await;
     assert_eq!(d["status"], "ready", "{d}");
 }
 
