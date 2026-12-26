@@ -7,9 +7,9 @@
 //! every [`QUIET`]: its request has no slot then, there can be only as many of them as there is room for, and its
 //! time runs again once the body is whole ([`Clock`]).
 //!
-//! What a short body is parsed into takes of that room as well where it is much ([`Upload::of_values`]): few bytes can
-//! make many values ([`crate::http::weight`]). The routes that take long ones make of them no more than they are long
-//! (`tests/body_memory.rs`).
+//! What a short body is parsed into takes of that room as well where it has many values ([`Upload::of_values`]): few
+//! bytes can make them ([`crate::http::weight`]). The routes that take long ones make of them no more than they are
+//! long (`tests/body_memory.rs`).
 //!
 //! Not here: what somebody sends who is not signed in ([`crate::http::bodies`]). Strangers must not be able to take the
 //! room that a deployment needs.
@@ -74,15 +74,13 @@ impl Upload {
         })
     }
 
-    /// What `json`, a short body that is there, and its values will take once they are parsed; `None` when that is
-    /// little, or nobody is signed in: what such a request is parsed into has only texts.
+    /// What `json`, a short body that is there, will take once it is parsed; `None` when its values are few, or nobody
+    /// is signed in: what such a request is parsed into has only texts. The body and its texts alone are not counted,
+    /// as long as they may be: somebody's SQL waits for its database, not for room.
     pub fn of_values(head: &Extensions, json: &[u8]) -> Option<Self> {
         let slot = head.get::<Slot>()?;
         let (answers, person) = (slot.answers()?, slot.person()?);
-        let bytes = weight::parsed(json);
-        if bytes <= bodies::UNCOUNTED_MAX {
-            return None;
-        }
+        let bytes = weight::parsed(json, |takes| takes.values > bodies::UNCOUNTED_MAX)?.all;
         Some(Self { answers: answers.clone(), person, bytes, slot: slot.clone(), clock: None })
     }
 
@@ -141,6 +139,7 @@ mod tests {
     use axum::extract::DefaultBodyLimit;
     use axum::middleware::from_fn_with_state;
     use axum::routing::post;
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::Instant;
@@ -211,6 +210,13 @@ mod tests {
             let mut client = self.ask("/", name, Some(length)).await;
             client.write_all(&vec![b'a'; length]).await.unwrap();
             answer(&mut client).await
+        }
+
+        /// A request that has sent this.
+        async fn send(&self, path: &str, json: &str) -> TcpStream {
+            let mut client = self.ask(path, 'a', Some(json.len())).await;
+            client.write_all(json.as_bytes()).await.unwrap();
+            client
         }
 
         async fn until(&self, what: &str, is: impl Fn(&Self) -> bool) {
@@ -321,18 +327,13 @@ mod tests {
     async fn what_a_short_one_is_parsed_into_needs_room_too() {
         let to = listening(1_024).await;
         let many = format!("[{}0]", "{\"\":0},".repeat(2_000));
-        let bytes = weight::parsed(many.as_bytes());
+        let bytes = weight::parsed(many.as_bytes(), |_| true).unwrap().all;
         assert!(many.len() < UNCOUNTED_MAX && bytes > MIB, "{bytes}");
-        let send = async |path: &str, json: &str| {
-            let mut client = to.ask(path, 'a', Some(json.len())).await;
-            client.write_all(json.as_bytes()).await.unwrap();
-            client
-        };
         // Somebody else has all that bodies may have: it waits, and little ones do not.
         let all = to.answers.take_body(person('b'), BYTES_MAX - 4 * MIB).unwrap();
-        let mut waits = send("/", &many).await;
+        let mut waits = to.send("/", &many).await;
         let waits = tokio::spawn(async move { answer(&mut waits).await });
-        assert_eq!(answer(&mut send("/", r#"{"name":"shop","config":{"port":3000}}"#).await).await.status, 200);
+        assert_eq!(answer(&mut to.send("/", r#"{"name":"shop","config":{"port":3000}}"#).await).await.status, 200);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!waits.is_finished());
         drop(all);
@@ -340,9 +341,33 @@ mod tests {
         assert_eq!((waited.status, waited.text), (200, many.len().to_string()));
         to.until("over", |to| to.answers.held() == 0).await;
         // As long as its request works with them.
-        let _late = send("/late", &many).await;
+        let _late = to.send("/late", &many).await;
         to.until("there", |to| to.answers.held() == bytes).await;
         to.until("over", |to| to.answers.held() == 0 && to.in_flight.in_flight() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn what_looks_like_values_in_a_text_needs_no_room() {
+        let to = listening(1_024).await;
+        // Nobody finds any.
+        let all = to.answers.begin(None);
+        assert!(all.grow(BYTES_MAX));
+        let sql = |rows| json!({ "sql": r#"(1, '{"a": [1, 2]}', ARRAY[3, 4], E'\\'), "#.repeat(rows) }).to_string();
+        let long = sql(1_400);
+        assert!((60 << 10..UNCOUNTED_MAX).contains(&long.len()), "{}", long.len());
+        // More at once than may wait.
+        let mut clients = Vec::new();
+        for _ in 0..WAITING_MAX {
+            clients.push(to.send("/", &long).await);
+        }
+        for client in &mut clients {
+            assert_eq!(answer(client).await.status, 200);
+        }
+        // The same as values does.
+        let _waits = to.send("/", &format!("[{}0]", r#"{"a": [1, 2]}, "#.repeat(1_400))).await;
+        to.until("waiting", |to| to.in_flight.in_flight() == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(to.in_flight.in_flight(), 1);
     }
 
     #[tokio::test]

@@ -65,7 +65,8 @@ async fn many_sign_ups_with_much_data_stay_within_their_room() {
     // Objects in objects, as many as 16 KiB of `data` hold: that is as much as an account may have.
     let within = format!("{}0{},", r#"{"":"#.repeat(100), "}".repeat(100));
     let worst = format!(r#"{{"a":[{}0]}}"#, within.repeat(32));
-    assert!(worst.len() <= 16 * 1024 && weight::parsed(worst.as_bytes()) > 2 << 20, "{}", worst.len());
+    let much = weight::parsed(worst.as_bytes(), |takes| takes.values > 2 << 20);
+    assert!(worst.len() <= 16 * 1024 && much.is_some(), "{} bytes: {much:?}", worst.len());
 
     // What so many take in any case: their hashes, connections, mails.
     let ([entered, _], ordinary) = at_once(&site, "few", r#"{"name":"Ana"}"#).await;

@@ -293,7 +293,7 @@ fn no_values_take_more_than_is_counted_for_them() {
         let (name, [start, piece, end], _) = &shapes[case / SHORT.len()];
         let body = filled([start, piece, end], SHORT[case % SHORT.len()]);
         // The body itself is counted with them, and is not in the measure.
-        let counted = (weight::parsed(&body) - body.len()) >> 10;
+        let counted = (weight::parsed(&body, |_| true).unwrap().all - body.len()) >> 10;
         let (most, then) = (most / COPIES, then / COPIES);
         let line = format!(
             "{name}, {} KiB: {counted} KiB counted, {most} beside it while it is parsed, {then} then\n",
