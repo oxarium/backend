@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::crypto::{Aad, new_db_login, new_db_ref, random_array, sha256};
-use crate::db::console::{self, QueryResult};
+use crate::db::console;
 use crate::db::controller::{self, Effects};
 use crate::db::model::{
     AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, AppliedMigration, BackupList,
@@ -30,7 +30,7 @@ use crate::db::user_migrations::{self, MigrationPlan};
 use crate::db::{spec, window};
 use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, EnvironmentKind, Extension};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, check_violation, unique_violation};
-use crate::http::answers::Place;
+use crate::http::answers::{JsonText, Place};
 use crate::models::Approval;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::{Caller, Principal};
@@ -1936,7 +1936,7 @@ pub async fn query(
     approval_id: Option<Uuid>,
     req: QueryRequest,
     place: &Place,
-) -> AppResult<Outcome<QueryResult>> {
+) -> AppResult<Outcome<JsonText>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let (sql, read_only, max_rows, timeout_ms) = query_params(&req)?;
     let gate = authorize(&access, caller, &row, if read_only { Need::Connect } else { Need::Write })?;

@@ -4,12 +4,14 @@
 //! takes. Above [`UNCOUNTED_MAX`] they are counted here for so long: at most [`BYTES_MAX`] on the console's listener,
 //! and [`PERSON_MAX`] of one person. Where there is no room for an answer `503 overloaded` goes out instead, if the
 //! request can be sent again without doing its work twice ([`crate::http::inflight::limit`]). What a database answers to
-//! the SQL console is counted from its first rows on, while it is read ([`Place::grow`]).
+//! the SQL console is counted from its first rows on, while it is read ([`Place::grow`]) and written ([`JsonText`]).
 //!
 //! Not here: what the kernel holds of an answer, each connection has a limit for that ([`crate::server`]); what is the
 //! same for everybody (the dashboard's files and all else outside `/v1/`); files that are passed on ([`InPieces`]).
 
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,6 +20,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::response::{IntoResponse, Response};
+use http::header::CONTENT_TYPE;
 use hyper::body::{Frame, SizeHint};
 use uuid::Uuid;
 
@@ -166,6 +169,75 @@ impl HttpBody for Counted {
     }
 }
 
+/// An answer's text while it is written, in pieces of [`STEP`]. As one it would be copied whenever it has outgrown its
+/// room, and be there twice meanwhile.
+#[derive(Debug, Default)]
+pub struct JsonText {
+    /// What goes out ahead of all that is written.
+    pub before: Vec<u8>,
+    /// Pieces of [`STEP`], and the one that is not full yet.
+    full: Vec<Vec<u8>>,
+    last: Vec<u8>,
+}
+
+impl JsonText {
+    /// Without what goes before it.
+    pub fn length(&self) -> usize {
+        self.full.len() * STEP + self.last.len()
+    }
+
+    /// Takes back all that was written after the first `length` bytes.
+    pub fn truncate(&mut self, length: usize) {
+        if length < self.full.len() * STEP {
+            self.full.truncate(length / STEP + 1);
+            self.last = self.full.pop().unwrap_or_default();
+        }
+        self.last.truncate(length - self.full.len() * STEP);
+    }
+}
+
+impl Write for JsonText {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.last.len() == STEP {
+            self.full.push(std::mem::replace(&mut self.last, Vec::with_capacity(STEP)));
+        }
+        let taken = &bytes[..bytes.len().min(STEP - self.last.len())];
+        self.last.extend_from_slice(taken);
+        Ok(taken.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl IntoResponse for JsonText {
+    fn into_response(self) -> Response {
+        let pieces: Vec<_> = [self.before].into_iter().chain(self.full).chain([self.last]).collect();
+        ([(CONTENT_TYPE, "application/json")], Body::new(Pieces(pieces.into_iter()))).into_response()
+    }
+}
+
+/// The body of an answer that is there in pieces: each is let go of when it is written.
+struct Pieces(std::vec::IntoIter<Vec<u8>>);
+
+impl HttpBody for Pieces {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Ready(self.0.next().map(|piece| Ok(Frame::data(piece.into()))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_slice().is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.as_slice().iter().map(|piece| piece.len() as u64).sum())
+    }
+}
+
 /// The answer where there is no room for one.
 pub fn no_room() -> AppError {
     note_shed("answers");
@@ -299,6 +371,27 @@ mod tests {
         assert_eq!((on, answers.held()), ([false, true], PERSON_MAX));
         drop(two);
         assert!(answers.held() == 0 && answers.counts().people.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_text_is_written_in_pieces_and_read_as_one() {
+        let bytes: Vec<u8> = (0..3 * STEP + 7).map(|at| (at % 251) as u8).collect();
+        for length in [0, 10, STEP - 1, STEP, STEP + 1, 3 * STEP, 3 * STEP + 7] {
+            let mut text = JsonText { before: b"first".to_vec(), ..JsonText::default() };
+            text.write_all(&bytes).unwrap();
+            text.truncate(length);
+            assert_eq!(text.length(), length);
+            // It goes on where it was cut.
+            for some in bytes[length..].chunks(1000) {
+                text.write_all(some).unwrap();
+            }
+            assert_eq!((text.length(), text.full.len()), (bytes.len(), 3));
+            assert!(text.full.iter().chain([&text.last]).all(|piece| piece.capacity() <= STEP), "no room for nothing");
+            let body = text.into_response().into_body();
+            assert_eq!(body.size_hint().exact(), Some(5 + bytes.len() as u64));
+            let read = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            assert!(read.strip_prefix(b"first") == Some(&bytes[..]), "cut at {length}");
+        }
     }
 
     #[test]

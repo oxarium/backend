@@ -302,8 +302,11 @@ pub async fn query(
     } else {
         state.answers.begin(Some(person))
     };
-    let outcome = service::query(&state, &caller, path_id(&database_id)?, approval, req, &place).await?;
-    Ok((Extension(place), held(outcome, StatusCode::OK)).into_response())
+    let answer = match service::query(&state, &caller, path_id(&database_id)?, approval, req, &place).await? {
+        Outcome::Applied(answer) => answer.into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    };
+    Ok((Extension(place), answer).into_response())
 }
 
 pub async fn list_migrations(

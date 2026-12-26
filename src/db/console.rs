@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use serde_json::value::RawValue;
 
 use crate::db::control;
 use crate::db::migrations::LOCKED_SCHEMAS;
 use crate::db::pgwire::{Column, PgConn, PgError, StatementResult, builtin_type_name};
 use crate::db::spec::DATABASE_NAME;
 use crate::error::{AppError, AppResult};
-use crate::http::answers::{Place, no_room};
+use crate::http::answers::{JsonText, Place, no_room};
 use crate::state::AppState;
 
 /// Result bytes kept per query (`truncated` beyond): of its rows, as they are sent and as they are answered.
@@ -74,21 +73,19 @@ impl Drop for Turn {
 }
 
 #[derive(Debug, Serialize)]
-pub struct QueryColumn {
-    pub name: String,
+struct QueryColumn {
+    name: String,
     #[serde(rename = "type")]
-    pub type_name: String,
+    type_name: String,
 }
 
+/// What a query's answer says after its rows.
 #[derive(Debug, Serialize)]
-pub struct QueryResult {
-    pub columns: Vec<QueryColumn>,
-    /// An array for each row ([`Rows`]).
-    pub rows: Box<RawValue>,
-    pub row_count: i64,
-    pub truncated: bool,
-    pub command_tag: String,
-    pub duration_ms: i64,
+struct Rest<'a> {
+    row_count: i64,
+    truncated: bool,
+    command_tag: &'a str,
+    duration_ms: i64,
 }
 
 pub struct QueryRequest<'a> {
@@ -140,10 +137,10 @@ pub fn json_value(type_oid: u32, text: Option<String>) -> Value {
     }
 }
 
-/// The rows of a result as the text of the answer's array, written while they arrive. As values of their own they
-/// would take some thirty bytes for each cell beside its text, and a result may have a million cells.
+/// The rows of a result as text of the answer, an array for each, written while they arrive. As values of their own
+/// they would take some thirty bytes for each cell beside its text, and a result may have a million cells.
 struct Rows<'a> {
-    text: Vec<u8>,
+    text: JsonText,
     count: i64,
     place: &'a Place,
     /// The server had no room for them.
@@ -152,20 +149,20 @@ struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     fn new(place: &'a Place) -> Self {
-        Self { text: vec![b'['], count: 0, place, shed: false }
+        Self { text: JsonText::default(), count: 0, place, shed: false }
     }
 
     /// `false`: the answer would be longer than [`RESULT_MAX_BYTES`] with this row, and is as it was before, or there
     /// is no answer.
     fn push(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
-        let before = self.text.len();
+        let before = self.text.length();
         if self.write(columns, row).is_err() {
             self.text.truncate(before);
             return false;
         }
-        self.shed = !self.place.grow(self.text.len());
+        self.shed = !self.place.grow(self.text.length());
         if self.shed {
-            self.text = Vec::new();
+            self.text = JsonText::default();
             return false;
         }
         self.count += 1;
@@ -174,7 +171,8 @@ impl<'a> Rows<'a> {
 
     fn write(&mut self, columns: &[Column], row: Vec<Option<String>>) -> std::io::Result<()> {
         // Nothing beyond the limit is written, not even for a moment: one cell may be as long as a result.
-        let mut out = Limited(&mut self.text);
+        let left = RESULT_MAX_BYTES.saturating_sub(self.text.length());
+        let mut out = Limited { text: &mut self.text, left };
         out.write_all(if self.count == 0 { &b"["[..] } else { b",[" })?;
         for (at, (value, column)) in row.into_iter().zip(columns).enumerate() {
             if at > 0 {
@@ -185,21 +183,28 @@ impl<'a> Rows<'a> {
         out.write_all(b"]")
     }
 
-    fn finish(mut self) -> serde_json::Result<Box<RawValue>> {
-        self.text.push(b']');
-        String::from_utf8(self.text).map_err(serde::ser::Error::custom).and_then(RawValue::from_string)
+    /// The whole answer: what it says ahead of its rows and after them is known only now.
+    fn finish(mut self, columns: &[QueryColumn], rest: &Rest<'_>) -> std::io::Result<JsonText> {
+        self.text.before.extend_from_slice(br#"{"columns":"#);
+        serde_json::to_writer(&mut self.text.before, columns)?;
+        self.text.before.extend_from_slice(br#","rows":["#);
+        self.text.write_all(b"],")?;
+        // An object of its own, but for the brace that opens it.
+        self.text.write_all(&serde_json::to_vec(rest)?[1..])?;
+        Ok(self.text)
     }
 }
 
-/// Takes bytes up to [`RESULT_MAX_BYTES`].
-struct Limited<'a>(&'a mut Vec<u8>);
+/// Takes `left` bytes more, and nothing of what is longer.
+struct Limited<'a> {
+    text: &'a mut JsonText,
+    left: usize,
+}
 
 impl Write for Limited<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.0.len() + bytes.len() > RESULT_MAX_BYTES {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        self.0.extend_from_slice(bytes);
+        self.left = self.left.checked_sub(bytes.len()).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        self.text.write_all(bytes)?;
         Ok(bytes.len())
     }
 
@@ -265,7 +270,7 @@ where
     names
 }
 
-pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryResult> {
+pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<JsonText> {
     let role = if req.read_only { "readonly" } else { "migration" };
     let budget = Duration::from_millis(u64::from(req.timeout_ms)) + SLACK;
     let _turn = turn(req.db_ref).await?;
@@ -295,7 +300,7 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryR
         let oids: Vec<u32> = result.columns.iter().map(|c| c.type_oid).collect();
         let extra = type_names(&mut conn, &oids).await;
         conn.close().await;
-        let columns = result
+        let columns: Vec<_> = result
             .columns
             .iter()
             .map(|c| QueryColumn {
@@ -306,15 +311,13 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryR
                     .unwrap_or_else(|| c.type_oid.to_string()),
             })
             .collect();
-        let count = row_count(&result, &rows);
-        Ok(QueryResult {
-            columns,
-            rows: rows.finish().map_err(AppError::internal)?,
-            row_count: count,
+        let rest = Rest {
+            row_count: row_count(&result, &rows),
             truncated: result.truncated,
-            command_tag: result.command_tag,
+            command_tag: &result.command_tag,
             duration_ms,
-        })
+        };
+        rows.finish(&columns, &rest).map_err(AppError::internal)
     };
     match tokio::time::timeout(budget, work).await {
         Ok(result) => result,
@@ -504,6 +507,8 @@ pub async fn schema(state: &AppState, db_ref: &str, place: &Place) -> AppResult<
 
 #[cfg(test)]
 mod tests {
+    use axum::response::IntoResponse;
+
     use super::*;
     use crate::http::answers::{Answers, BYTES_MAX};
 
@@ -542,8 +547,15 @@ mod tests {
         assert_eq!(row_count(&tag, &Rows::new(&Answers::default().begin(None))), 5);
     }
 
-    #[test]
-    fn rows_are_written_as_they_arrive() {
+    async fn said(rows: Rows<'_>, columns: &[QueryColumn]) -> String {
+        let rest = Rest { row_count: rows.count, truncated: true, command_tag: "SELECT", duration_ms: 3 };
+        let answer = rows.finish(columns, &rest).unwrap().into_response();
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rows_are_written_as_they_arrive() {
         let columns = [23, 25, 16].map(|type_oid| Column { name: "c".into(), type_oid });
         let row = |n: &str, text: Option<&str>| vec![Some(n.to_owned()), text.map(str::to_owned), Some("t".to_owned())];
         let answers = Answers::default();
@@ -553,16 +565,24 @@ mod tests {
         assert!(rows.push(&columns, row("8", None)));
         // Six bytes of the answer for each of its own: it would fit as it was sent, and does not as it is answered.
         assert!(!rows.push(&columns, row("9", Some(&"\u{1}".repeat(RESULT_MAX_BYTES / 4)))));
-        assert!(rows.text.capacity() <= 2 * RESULT_MAX_BYTES, "{}", rows.text.capacity());
-        assert_eq!(rows.count, 2);
-        let said = |rows: Rows<'_>| rows.finish().map(|rows| rows.get().to_owned()).unwrap_or_default();
-        assert_eq!(said(rows), r#"[[7,"a \"b\"\n\u0001",true],[8,null,true]]"#);
-        assert_eq!(said(Rows::new(&place)), "[]");
+        assert_eq!((rows.count, rows.text.length()), (2, r#"[7,"a \"b\"\n\u0001",true],[8,null,true]"#.len()));
+        let named = [QueryColumn { name: "\"n\"".into(), type_name: "int4".into() }];
+        assert_eq!(
+            said(rows, &named).await,
+            concat!(
+                r#"{"columns":[{"name":"\"n\"","type":"int4"}],"rows":[[7,"a \"b\"\n\u0001",true],[8,null,true]],"#,
+                r#""row_count":2,"truncated":true,"command_tag":"SELECT","duration_ms":3}"#
+            )
+        );
+        assert_eq!(
+            said(Rows::new(&place), &[]).await,
+            r#"{"columns":[],"rows":[],"row_count":0,"truncated":true,"command_tag":"SELECT","duration_ms":3}"#
+        );
         // Somebody else has all the room: a short result finds its place, a long one is let go.
         let other = answers.begin(Some(uuid::Uuid::nil()));
         let mut rows = Rows::new(&place);
         assert!(other.grow(BYTES_MAX) && rows.push(&columns, row("1", Some("short"))));
         assert!(!rows.push(&columns, row("2", Some(&"x".repeat(100_000)))));
-        assert!(rows.shed && rows.text.is_empty());
+        assert!(rows.shed && rows.text.length() == 0);
     }
 }
