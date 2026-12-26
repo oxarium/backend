@@ -368,7 +368,7 @@ pub struct EndUser {
     pub runtime_key: tokio::sync::OnceCell<[u8; 32]>,
     /// Brute-force limits of this replica.
     pub limits: limits::Limits,
-    /// Request bodies still arriving on the listener.
+    /// Request bodies still arriving on the listener, and the exports of `/account` until they are taken.
     pub bodies: crate::http::bodies::Bodies,
     /// Workspaces with an outbox relay about to run on this replica.
     pub relaying: std::sync::Mutex<std::collections::HashSet<Uuid>>,

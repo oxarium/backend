@@ -1008,8 +1008,12 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
 
 // ------------------------------------------------------------------ export and delete
 
+/// What an export counts while it is made: the database's text, its rows and the answer are there side by side.
+const EXPORT_ROOM: usize = 4 * 1024 * 1024;
+
 /// `POST /account/export` (recent sign-in): the admin export's JSON, as a
-/// download.
+/// download. It has a place beside the listener's long bodies until its
+/// last byte is taken; `503` while there is no room for one more.
 pub async fn export(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let (_, _, mut me) = match post(&state, &ctx, &body).await {
         Ok(p) => p,
@@ -1018,9 +1022,13 @@ pub async fn export(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
     if let Some(answer) = needs_recent(&state, &ctx, &mut me).await {
         return answer;
     }
+    let Some(place) = state.enduser.bodies.for_answer(ctx.ip, EXPORT_ROOM) else {
+        return failure_page(&ctx, me.lang, AppError::overloaded());
+    };
     match users::export(&mut me.conn, me.session.user.id).await {
         Ok(Some(doc)) => {
-            let mut response = (StatusCode::OK, serde_json::to_vec_pretty(&doc).unwrap_or_default()).into_response();
+            let text = serde_json::to_vec_pretty(&doc).unwrap_or_default();
+            let mut response = (StatusCode::OK, place.until_taken(text)).into_response();
             let headers = response.headers_mut();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"account.json\""));

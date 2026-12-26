@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
 use crate::enduser::store::PERSON_STATUS;
-use crate::enduser::users::{ACCOUNT_ID, Fields, consented, like_prefix};
+use crate::enduser::users::{ACCOUNT_ID, EXPORTED_MAX, Fields, consented, like_prefix};
 use crate::params;
 use crate::wsdb::{Conn, DbError, DbResult, rows, statement};
 
@@ -223,16 +223,18 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
                                                     'last_active_at', s.last_seen_at, 'expires_at', s.expires_at, \
                                                     'ip', s.ip, 'user_agent', s.user_agent, 'methods', s.amr) \
                                   ORDER BY s.created_at) \
-                                   FROM auth_private.sessions s \
-                                  WHERE s.user_id = c.user_id \
-                                    AND (s.project_id = $1 \
-                                         OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
-                                                     WHERE t.session_id = s.id AND t.project_id = $1))), '[]'::jsonb), \
+                                   FROM (SELECT * FROM auth_private.sessions s \
+                                          WHERE s.user_id = c.user_id \
+                                            AND (s.project_id = $1 \
+                                                 OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                                             WHERE t.session_id = s.id AND t.project_id = $1)) \
+                                          ORDER BY s.created_at DESC LIMIT {EXPORTED_MAX}) s), '[]'::jsonb), \
            'events', coalesce((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('kind', e.kind, 'at', e.at, \
                                                     'by', e.data ->> 'by', 'way', e.data ->> 'way')) \
                                 ORDER BY e.at) \
-                                 FROM auth_private.account_events e \
-                                WHERE e.project_id = $1 AND e.user_id = c.user_id), '[]'::jsonb), \
+                                 FROM (SELECT * FROM auth_private.account_events e \
+                                        WHERE e.project_id = $1 AND e.user_id = c.user_id \
+                                        ORDER BY e.at DESC LIMIT {EXPORTED_MAX}) e), '[]'::jsonb), \
            'attributes', {attributes}, \
            'user_metadata', coalesce(c.user_metadata, '{{}}'::jsonb), \
            'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb)) \

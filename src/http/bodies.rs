@@ -115,6 +115,7 @@ pub struct Bodies {
 
 /// A body's place: its request while it arrives, its bytes until the answer
 /// (keep it with the request's place in flight). Given back when dropped.
+/// Or that of a long answer ([`Bodies::for_answer`]).
 pub struct Held {
     counts: Arc<Mutex<Counts>>,
     ip: IpAddr,
@@ -140,6 +141,25 @@ impl Held {
         counts.addresses.entry(self.ip).or_insert((0, 0)).1 += n;
         self.bytes += n;
         Ok(())
+    }
+
+    /// `text` as the body of the answer that this is the place of: it counts as long as it is from here on, until its
+    /// last byte is taken.
+    pub fn until_taken(mut self, mut text: Vec<u8>) -> Body {
+        text.shrink_to_fit();
+        let less = self.bytes.saturating_sub(text.len());
+        {
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            counts.bytes = counts.bytes.saturating_sub(less);
+            if self.large {
+                counts.large = counts.large.saturating_sub(less);
+            }
+            if let Some(entry) = counts.addresses.get_mut(&self.ip) {
+                entry.1 = entry.1.saturating_sub(less);
+            }
+        }
+        self.bytes -= less;
+        Body::from(Bytes::from_owner(Kept { text, _held: self }))
     }
 
     /// The body is whole: its request is no longer arriving; its bytes stay.
@@ -177,7 +197,27 @@ impl Drop for Held {
     }
 }
 
+/// The text of an answer with its place.
+struct Kept {
+    text: Vec<u8>,
+    _held: Held,
+}
+
+impl AsRef<[u8]> for Kept {
+    fn as_ref(&self) -> &[u8] {
+        &self.text
+    }
+}
+
 impl Bodies {
+    /// A place for a long answer to `ip` that takes `bytes` while it is made, or `None` without room: it counts as the
+    /// bodies of the long routes do ([`Held::until_taken`]).
+    pub fn for_answer(&self, ip: IpAddr, bytes: usize) -> Option<Held> {
+        let mut held = self.hold(ip, true, false).ok()?;
+        held.add(bytes).ok()?;
+        Some(held)
+    }
+
     /// A place for a body of `ip`: `arriving` counts its request too.
     fn hold(&self, ip: IpAddr, large: bool, arriving: bool) -> Result<Held, Refused> {
         let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -349,6 +389,29 @@ pub(crate) mod tests {
         pub(crate) fn most(&self) -> usize {
             self.most.load(Ordering::Relaxed)
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_counts_as_long_as_it_is_until_it_is_taken() {
+        let bodies = Bodies::default();
+        let place = bodies.for_answer(ip(1), 4 << 20).unwrap();
+        assert_eq!(bodies.arriving(), (0, 4 << 20));
+        let mut body = place.until_taken(vec![b'x'; 100_000]);
+        assert_eq!(bodies.arriving(), (0, 100_000));
+        let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(data.len() == 100_000 && body.frame().await.is_none());
+        // Its data are still on their way.
+        drop(body);
+        assert_eq!(bodies.arriving(), (0, 100_000));
+        drop(data);
+        assert_eq!(bodies.arriving(), (0, 0));
+
+        // They have half of the room, with the bodies of the long routes, and one address a quarter of it.
+        assert_eq!((0..100).map_while(|_| bodies.for_answer(ip(1), 4 << 20)).collect::<Vec<_>>().len(), 3);
+        let places: Vec<_> = (0..100).map_while(|last| bodies.for_answer(ip(last), 4 << 20)).collect();
+        assert_eq!((places.len(), bodies.arriving()), (6, (0, BYTES_MAX / 2)));
+        drop(places);
+        assert_eq!(bodies.arriving(), (0, 0));
     }
 
     #[tokio::test]

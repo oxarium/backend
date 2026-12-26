@@ -19,6 +19,7 @@ use common::github as github_stub;
 use common::stack::{HOST, Stack};
 use data_encoding::BASE64;
 use http::{HeaderMap, Method, Request, StatusCode};
+use oxarium_backend::http::bodies::BYTES_MAX;
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -1759,6 +1760,65 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
     .unwrap();
     assert_eq!((actor.as_str(), name.as_str()), ("system", "end user"));
     assert!(meta.contains("\"actor\": \"user\"") && !meta.contains("@"), "{meta}");
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn an_export_lists_the_newest_sessions_and_counts_until_it_is_taken() {
+    let site = Site::open().await;
+    let (mut b, _) = site.signed_up("198.51.100.70:5000", "ria@example.test").await;
+    // Signed in 1,500 times before, with as long a name of the browser as is kept.
+    let mut admin = site.stack.admin().await;
+    let before = sqlx::query(
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, user_agent, created_at, expires_at) \
+         SELECT gen_random_uuid(), u.id, sha256(convert_to(n::text, 'UTF8')), '{password}', \
+                repeat('x', 296) || lpad(n::text, 4, '0'), now() - n * interval '1 minute', now() + interval '1 day' \
+           FROM auth.users u, generate_series(1, 1500) n WHERE u.email = 'ria@example.test'",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(before.rows_affected(), 1_500);
+    let own = site.sessions().await - 1_500;
+
+    let csrf = site.get(&mut b, "/account").await.field("csrf");
+    let export = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text);
+    let sessions = export.json()["sessions"].as_array().unwrap().clone();
+    assert_eq!(sessions.len(), 1_000);
+    // The newest of them, the oldest first.
+    let ends = |at: usize| sessions[at]["user_agent"].as_str().unwrap_or("").trim_start_matches('x').to_owned();
+    let own = usize::try_from(own).unwrap();
+    assert_eq!((ends(0), ends(999 - own)), (format!("{:04}", 1_000 - own), "0001".to_owned()));
+
+    // Exports that nobody takes: one address has a quarter of the room at the most, then there is a page that says so.
+    let held = || site.stack.app.state.enduser.bodies.arriving().1;
+    assert_eq!(held(), 0);
+    let cookies: Vec<String> = b.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    let form = url::form_urlencoded::Serializer::new(String::new()).append_pair("csrf", &csrf).finish();
+    let mut unread = Vec::new();
+    let refused = loop {
+        let mut request = Request::post("/account/export")
+            .header("host", HOST)
+            .header("cookie", cookies.join("; "))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form.clone()))
+            .unwrap();
+        request.extensions_mut().insert(PeerAddr(b.addr));
+        let router = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone());
+        let answer = router.oneshot(request).await.unwrap();
+        if answer.status() != StatusCode::OK {
+            break answer;
+        }
+        unread.push(answer);
+        assert!(held() > unread.len() * (export.text.len() - 1_000) && held() <= BYTES_MAX / 4);
+    };
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.headers().contains_key("retry-after") && unread.len() > 10, "{} unread", unread.len());
+    drop(unread);
+    assert_eq!(held(), 0);
+    let again = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text);
     site.stack.teardown().await;
 }
 

@@ -706,6 +706,10 @@ pub struct Export {
     user: Fields,
 }
 
+/// Sessions and events in an export, the newest: a person may sign in as often as they like, and each of their sessions
+/// is kept for its thirty days.
+pub const EXPORTED_MAX: i64 = 1_000;
+
 /// The [`Export`] of a user, else `None`.
 pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Export>> {
     let sql = format!(
@@ -730,7 +734,8 @@ pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Export>> 
            'sessions', COALESCE((SELECT jsonb_agg(jsonb_build_object('created_at', s.created_at, \
                                    'last_seen_at', s.last_seen_at, 'expires_at', s.expires_at, 'ip', s.ip, \
                                    'user_agent', s.user_agent, 'methods', s.amr) ORDER BY s.created_at) \
-                                   FROM auth_private.sessions s WHERE s.user_id = u.id), '[]'::jsonb)) \
+                                   FROM (SELECT * FROM auth_private.sessions s WHERE s.user_id = u.id \
+                                          ORDER BY s.created_at DESC LIMIT {EXPORTED_MAX}) s), '[]'::jsonb)) \
       FROM auth.users u WHERE u.id = $1"
     );
     conn.query_opt(&sql, params![user_id]).await
