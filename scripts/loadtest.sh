@@ -52,7 +52,7 @@ psql_admin -c "CREATE DATABASE $DB OWNER oxarium_owner" >/dev/null
 
 docker run -d --name "$NAME" --network "${COMPOSE_PROJECT_NAME:-oxarium}_default" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  --cpus 2 --memory 256m --pids-limit 256 \
+  --cpus 2 --memory 416m --pids-limit 256 \
   -p "127.0.0.1:${PORT}:8080" \
   -e DATABASE_URL="postgres://oxarium_app:${APP_PASSWORD}@postgres:5432/${DB}" \
   -e MIGRATION_DATABASE_URL="postgres://oxarium_owner:${OWNER_PASSWORD}@postgres:5432/${DB}" \

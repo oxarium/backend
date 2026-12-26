@@ -181,7 +181,7 @@ services:
       resources:
         limits:
           cpus: "2"
-          memory: 304M
+          memory: 416M
           pids: 256
     restart: unless-stopped
 

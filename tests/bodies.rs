@@ -28,7 +28,8 @@ use tokio::time::Instant;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// What the server's unit may use (`MemoryMax`), and what the process has of it in normal use.
+/// What the server may take in each phase here, and what its process has of it in normal use. Its unit has more
+/// (`MemoryMax`, 45 % of the server's memory), for all phases at the same moment: one that grows shows before that.
 const UNIT_KIB: u64 = 304 << 10;
 const NORMAL_KIB: u64 = 20 << 10;
 /// What one request may take whose body is 64 KiB: its body, twice while it grows, and its connection's buffers.
@@ -38,7 +39,7 @@ const ONE_KIB: u64 = 1 << 10;
 const UNNAMED_KIB: u64 = 80 << 10;
 /// Requests sent at once: more than the server takes.
 const MANY: usize = 1_200;
-/// Large answers asked for at once: together more than the unit has.
+/// Large answers asked for at once: together more than [`UNIT_KIB`].
 const ANSWERS: usize = 80;
 /// People who may ask for them.
 const PEOPLE: usize = 12;
