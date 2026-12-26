@@ -1691,6 +1691,8 @@ pub struct ReportChange {
     /// `max_connections` of the running server: a change moves the database's route pool.
     pub max_connections_before: Option<i64>,
     pub max_connections_after: Option<i64>,
+    /// One of the apps in it came, went, or is now ready or not.
+    pub apps_changed: bool,
 }
 
 /// Stores each postgres instance's report block. Returns, for every block
@@ -1722,7 +1724,9 @@ pub async fn record_postgres_reports(
                    COALESCE((old.postgres->>'disk_full')::boolean, false) AS disk_full_before, \
                    COALESCE((new.postgres->>'disk_full')::boolean, false) AS disk_full_after, \
                    (old.postgres->>'max_connections')::bigint AS max_connections_before, \
-                   (new.postgres->>'max_connections')::bigint AS max_connections_after",
+                   (new.postgres->>'max_connections')::bigint AS max_connections_after, \
+                   jsonb_path_query_array(old.postgres, '$.apps[*].state') \
+                     IS DISTINCT FROM jsonb_path_query_array(new.postgres, '$.apps[*].state') AS apps_changed",
     )
     .bind(node_id)
     .bind(&ids)
