@@ -1,0 +1,33 @@
+# A side branch, not for main. What it takes to count the values of a body (src/http/weight.rs), one function alone.
+name: bench-weight
+
+on:
+  push:
+    branches: ["bench/weight*"]
+
+permissions:
+  contents: read
+
+jobs:
+  weight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Measure
+        working-directory: tests/measure/weight
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          # As the release is built, and with the C library of this machine: what the standard library searches with is theirs.
+          rustup target add x86_64-unknown-linux-musl
+          for target in x86_64-unknown-linux-musl x86_64-unknown-linux-gnu; do
+            cargo build --release --quiet --target "$target"
+          done
+          for turn in 1 2; do
+            for target in x86_64-unknown-linux-musl x86_64-unknown-linux-gnu; do
+              echo "turn $turn, $target"
+              "./target/$target/release/weight"
+            done
+          done
