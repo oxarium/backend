@@ -570,6 +570,32 @@ async fn a_server_can_refuse_or_break_off_or_never_come() {
     let closed = audited(&s, "service.terminal_closed", 9).await;
     assert_eq!((&closed[0]["exit_code"], &closed[0]["problem"]), (&json!(0), &Value::Null));
     assert!(s.listed().await.is_empty());
+    // When it knows no more than that either, there is nothing new to write down.
+    let (person, server) = joined(&s, at, owner, s.staging).await;
+    let given = s.listed().await[0].clone();
+    drop(server);
+    assert_eq!(person.ends().await, ended(None, Some("unknown_end")));
+    let closed = audited(&s, "service.terminal_closed", 10).await;
+    s.says(&given, "failed", Some("unknown_end"), Value::Null).await;
+    assert!(s.listed().await.is_empty());
+    assert_eq!(audited(&s, "service.terminal_closed", 10).await, closed);
+
+    // It ends before the console has written down that it runs.
+    let mut person = opens().await;
+    let given = s.given().await;
+    let mut busy = app.owner_db.begin().await.unwrap();
+    let ours = "SELECT id FROM service_commands WHERE NOT settled FOR UPDATE";
+    assert_eq!(sqlx::query(ours).fetch_all(&mut *busy).await.unwrap().len(), 1);
+    let mut server = Server::joins(&s, &given).await;
+    server.word(json!({ "started": {} })).await;
+    server.word(json!({ "ended": { "exit_code": 0, "problem": null } })).await;
+    assert_eq!(server.hears().await, None);
+    busy.rollback().await.unwrap();
+    let Said::Word(started) = person.hears().await else { panic!("not started") };
+    assert!(started["started"]["instance_id"].is_string(), "{started}");
+    assert_eq!(person.ends().await, ended(Some(0), None));
+    let closed = audited(&s, "service.terminal_closed", 11).await;
+    assert!(closed[0]["duration_s"].is_u64(), "{}", closed[0]);
 
     // What is no piece ends it as well, and what is no message.
     let (person, mut server) = joined(&s, at, owner, s.staging).await;

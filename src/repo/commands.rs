@@ -329,13 +329,18 @@ pub struct Changed {
     pub problem: Option<String>,
     pub started_at: Option<OffsetDateTime>,
     pub ended_at: Option<OffsetDateTime>,
+    /// This end of it was known before.
+    pub again: bool,
 }
 
+/// The end of a statement that begins with `WITH u AS (UPDATE service_commands c`: what it has changed.
 macro_rules! changed {
     () => {
-        "SELECT u.id, u.workspace_id, u.project_id, u.environment_id, e.name AS environment_name, u.service_id, \
+        " RETURNING c.*, old.ended_at IS NOT NULL AND old.problem IS NOT DISTINCT FROM new.problem AS again) \
+         SELECT u.id, u.workspace_id, u.project_id, u.environment_id, e.name AS environment_name, u.service_id, \
                 s.name AS service_name, u.instance_id, u.created_by_type, u.created_by_id, u.created_by_name, \
-                u.approval_id, u.console_id IS NOT NULL AS stream, u.exit_code, u.problem, u.started_at, u.ended_at \
+                u.approval_id, u.console_id IS NOT NULL AS stream, u.exit_code, u.problem, u.started_at, u.ended_at, \
+                u.again \
          FROM u JOIN environments e ON e.id = u.environment_id JOIN services s ON s.id = u.service_id ORDER BY u.id"
     };
 }
@@ -365,8 +370,7 @@ pub async fn record(db: impl PgExecutor<'_>, news: &[News]) -> Result<Vec<Change
                         ended_at = CASE WHEN r.state <> 'running' THEN now() END, \
                         settled = r.state <> 'running' \
                     FROM r \
-                    WHERE c.id = r.id AND NOT c.settled AND (r.state <> 'running' OR c.started_at IS NULL) \
-                    RETURNING c.*) ",
+                    WHERE c.id = r.id AND NOT c.settled AND (r.state <> 'running' OR c.started_at IS NULL)",
         changed!()
     ))
     .bind(&ids)
@@ -391,7 +395,6 @@ pub async fn give_up(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<Vec<
                         settled = c.handed_at IS NULL, secret_key_id = NULL, secret_sealed = NULL \
                     WHERE ($3::uuid IS NULL OR c.id = $3) AND ",
         overdue!(),
-        " RETURNING c.*) ",
         changed!()
     ))
     .bind(START_S)
@@ -446,7 +449,7 @@ pub async fn joined(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error
 }
 
 /// Ends a terminal, unless its server has said the end of it before. What nobody knows of an end it may still say.
-/// `ran`: its process has run.
+/// `ran`: its process has run, also when that is not written down yet.
 pub async fn close(
     db: impl PgExecutor<'_>,
     id: Uuid,
@@ -457,10 +460,10 @@ pub async fn close(
     sqlx::query_as(concat!(
         "WITH u AS (UPDATE service_commands c \
                     SET state = CASE WHEN $4::text IS NULL THEN 'ended' ELSE 'failed' END, exit_code = $3, \
-                        problem = $4, started_at = CASE WHEN $2 THEN c.started_at END, ended_at = now(), \
+                        problem = $4, ended_at = now(), \
+                        started_at = CASE WHEN $2 THEN COALESCE(c.started_at, c.handed_at) END, \
                         settled = $4 IS DISTINCT FROM 'unknown_end', secret_key_id = NULL, secret_sealed = NULL \
-                    WHERE c.id = $1 AND c.ended_at IS NULL \
-                    RETURNING c.*) ",
+                    WHERE c.id = $1 AND c.ended_at IS NULL",
         changed!()
     ))
     .bind(id)

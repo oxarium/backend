@@ -217,7 +217,7 @@ async fn follow_up(conn: &mut PgConnection, changed: &[Changed]) -> Result<(), s
         return Ok(());
     }
     for c in changed {
-        let Some(ended_at) = c.ended_at else { continue };
+        let Some(ended_at) = c.ended_at.filter(|_| !c.again) else { continue };
         let by = Actor::from_columns(&c.created_by_type, c.created_by_id, c.created_by_name.clone());
         // Not whoever made the console look: they have nothing to do with it.
         let audit = AuditCtx { actor: by, ip: None, reason: None };
