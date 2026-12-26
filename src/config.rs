@@ -346,6 +346,8 @@ pub struct Config {
     pub outbound_allow: Vec<String>,
     /// Vercel's REST API for imports (`VERCEL_API_URL`, migration.md).
     pub vercel_api_url: String,
+    /// Where the newest catalogue of apps is (`APPS_CATALOG_URL`, apps.md); `None`: nobody asks for one.
+    pub apps_catalog_url: Option<String>,
     pub request_timeout: Duration,
     /// API requests in flight (`API_MAX_IN_FLIGHT`, default 1 024); more are answered
     /// `503 overloaded`. Without CPU caps a refused client comes back faster than the server
@@ -409,6 +411,7 @@ impl fmt::Debug for Config {
             .field("dashboard_dir", &self.dashboard_dir)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("vercel_api_url", &self.vercel_api_url)
+            .field("apps_catalog_url", &self.apps_catalog_url)
             .field("request_timeout", &self.request_timeout)
             .field("max_in_flight", &self.max_in_flight)
             .field("password_hash_concurrency", &self.password_hash_concurrency)
@@ -679,6 +682,12 @@ impl Config {
             errors.push("VERCEL_API_URL must be an http(s) URL".into());
         }
 
+        let apps_catalog_url = get("APPS_CATALOG_URL").unwrap_or_else(|| crate::apps::catalogue::NEWEST.into());
+        let apps_catalog_url = (apps_catalog_url != "off").then_some(apps_catalog_url);
+        if apps_catalog_url.as_ref().is_some_and(|url| !crate::outbound::accepts(&outbound_allow, url)) {
+            errors.push("APPS_CATALOG_URL must be an https URL, or off".into());
+        }
+
         let totp_issuer = get("TOTP_ISSUER").unwrap_or_else(|| "Oxarium".into());
         if totp_issuer.len() > 64 || totp_issuer.contains(':') {
             errors.push("TOTP_ISSUER must be at most 64 characters and must not contain ':'".into());
@@ -744,6 +753,7 @@ impl Config {
             trusted_proxies,
             outbound_allow,
             vercel_api_url,
+            apps_catalog_url,
             request_timeout: Duration::from_secs(request_timeout_secs),
             max_in_flight,
             password_hash_concurrency,
@@ -1277,12 +1287,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         let allow: Vec<String> = text("OUTBOUND_ALLOW_HOSTS")
             .map(|raw| raw.split(',').map(|e| e.trim().to_ascii_lowercase()).collect())
             .unwrap_or_default();
-        let ok = url::Url::parse(url).is_ok_and(|u| match (u.scheme(), u.host_str(), u.port_or_known_default()) {
-            ("https", Some(_), _) => true,
-            ("http", Some(host), Some(port)) => crate::outbound::allowed(&allow, host, port),
-            _ => false,
-        });
-        if !ok {
+        if !crate::outbound::accepts(&allow, url) {
             errors.push(
                 "ACME_DIRECTORY_URL must be the https URL of an ACME directory (http only for a host in \
                  OUTBOUND_ALLOW_HOSTS)"
@@ -1979,6 +1984,20 @@ mod tests {
             ("OUTBOUND_ALLOW_HOSTS", "pebble:14000")
         ]));
         assert!(acme_error(&[("ACME_DIRECTORY_URL", "ftp://ca.example/dir")]));
+    }
+
+    #[test]
+    fn the_catalogue_of_apps_has_an_address_or_is_off() {
+        let read = |vars: &[(&str, &str)]| {
+            let mut all = vec![("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+            all.extend_from_slice(vars);
+            config(&all).map(|config| config.apps_catalog_url).map_err(|e| e.0)
+        };
+        assert_eq!(read(&[]).unwrap().as_deref(), Some(crate::apps::catalogue::NEWEST));
+        assert_eq!(read(&[("APPS_CATALOG_URL", "off")]).unwrap(), None);
+        let own = [("APPS_CATALOG_URL", "http://apps.test:8000/catalog.tar.gz")];
+        assert!(read(&own).unwrap_err().iter().any(|e| e.contains("APPS_CATALOG_URL")));
+        assert!(read(&[own[0], ("OUTBOUND_ALLOW_HOSTS", "apps.test:8000")]).unwrap().is_some());
     }
 
     #[test]

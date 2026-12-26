@@ -28,6 +28,7 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("instance_mail_hours", "mail sent per hour: fills up again"),
     ("autoscale_pools", "since when a pool signals: fills up again"),
     ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),
+    ("app_catalogue", "the newest catalogue of apps: a release carries one, and it is downloaded again"),
 ];
 
 /// Tables saved with their rows.

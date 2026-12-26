@@ -39,6 +39,7 @@ pub mod admin_console;
 pub mod analytics;
 pub mod analytics_annotations;
 pub mod analytics_shards;
+pub mod app_catalogue;
 pub mod approvals;
 pub mod audit;
 pub mod autoscale;
