@@ -22,9 +22,9 @@ pub struct Statement {
     pub line: u32,
     /// The statement without its terminating `;`.
     pub text: String,
-    /// Unquoted words in upper case, with their parenthesis depth; a quoted
-    /// identifier is `"`, a literal `'`, a comma at any depth `,`.
-    words: Vec<(String, u32)>,
+    /// Unquoted words in upper case, a space before each and, inside parentheses, a `(`; a quoted identifier is `"`, a
+    /// literal `'`, a comma `,`. One text: a string of its own for every word would take 40 times the statement.
+    words: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,166 +123,183 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// Splits `sql` into its statements (empty ones are dropped).
-pub fn statements(sql: &str) -> Vec<Statement> {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut out = Vec::new();
-    let mut line = 1u32;
-    let mut i = 0usize;
-    // The statement being read.
-    let mut start: Option<(usize, u32)> = None;
-    let mut words: Vec<(String, u32)> = Vec::new();
-    let mut depth = 0u32;
+fn note(words: &mut String, word: &str, depth: u32) {
+    words.push_str(if depth == 0 { " " } else { " (" });
+    words.push_str(word);
+}
 
-    let finish = |start: &mut Option<(usize, u32)>, words: &mut Vec<(String, u32)>, end: usize, out: &mut Vec<_>| {
-        if let Some((from, line)) = start.take() {
-            let text: String = chars[from..end].iter().collect();
-            out.push(Statement { line, text: text.trim_end().to_owned(), words: std::mem::take(words) });
-        }
-        words.clear();
-    };
+/// The statements of a text, one after the other ([`split`]).
+pub struct Statements {
+    chars: Vec<char>,
+    /// The next character, and its line.
+    at: usize,
+    line: u32,
+}
 
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match c {
-            '\n' => {
-                line += 1;
-                i += 1;
-            }
-            c if c.is_whitespace() => i += 1,
-            '-' if next == Some('-') => {
-                while i < chars.len() && chars[i] != '\n' {
+/// Splits `sql` into its statements (empty ones are left out). One at a time: 1 MiB may have more than 100,000 of them,
+/// which together take many times its length.
+pub fn split(sql: &str) -> Statements {
+    Statements { chars: sql.chars().collect(), at: 0, line: 1 }
+}
+
+impl Iterator for Statements {
+    type Item = Statement;
+
+    fn next(&mut self) -> Option<Statement> {
+        let chars = &self.chars;
+        let (mut i, mut line) = (self.at, self.line);
+        // The statement being read.
+        let mut start: Option<(usize, u32)> = None;
+        let mut words = String::new();
+        let mut depth = 0u32;
+
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match c {
+                '\n' => {
+                    line += 1;
                     i += 1;
                 }
-            }
-            '/' if next == Some('*') => {
-                // Block comments nest.
-                let mut level = 1;
-                i += 2;
-                while i < chars.len() && level > 0 {
-                    match (chars[i], chars.get(i + 1)) {
-                        ('/', Some('*')) => {
-                            level += 1;
-                            i += 2;
+                c if c.is_whitespace() => i += 1,
+                '-' if next == Some('-') => {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '/' if next == Some('*') => {
+                    // Block comments nest.
+                    let mut level = 1;
+                    i += 2;
+                    while i < chars.len() && level > 0 {
+                        match (chars[i], chars.get(i + 1)) {
+                            ('/', Some('*')) => {
+                                level += 1;
+                                i += 2;
+                            }
+                            ('*', Some('/')) => {
+                                level -= 1;
+                                i += 2;
+                            }
+                            ('\n', _) => {
+                                line += 1;
+                                i += 1;
+                            }
+                            _ => i += 1,
                         }
-                        ('*', Some('/')) => {
-                            level -= 1;
-                            i += 2;
-                        }
-                        ('\n', _) => {
-                            line += 1;
+                    }
+                }
+                ';' if start.is_some() => break,
+                ';' => i += 1,
+                _ => {
+                    start.get_or_insert((i, line));
+                    match c {
+                        '\'' => {
+                            // `E'…'` takes backslash escapes; a plain literal does not.
+                            let escapes = (words.ends_with(" E") || words.ends_with(" (E"))
+                                && i > 0
+                                && matches!(chars[i - 1], 'e' | 'E');
+                            if escapes {
+                                words.truncate(words.rfind(' ').unwrap_or_default());
+                            }
                             i += 1;
+                            while i < chars.len() {
+                                match chars[i] {
+                                    '\\' if escapes => i += 2,
+                                    '\'' if chars.get(i + 1) == Some(&'\'') => i += 2,
+                                    '\'' => break,
+                                    '\n' => {
+                                        line += 1;
+                                        i += 1;
+                                    }
+                                    _ => i += 1,
+                                }
+                            }
+                            i += 1;
+                            note(&mut words, "'", depth);
+                        }
+                        '"' => {
+                            i += 1;
+                            while i < chars.len() {
+                                match chars[i] {
+                                    '"' if chars.get(i + 1) == Some(&'"') => i += 2,
+                                    '"' => break,
+                                    '\n' => {
+                                        line += 1;
+                                        i += 1;
+                                    }
+                                    _ => i += 1,
+                                }
+                            }
+                            i += 1;
+                            note(&mut words, "\"", depth);
+                        }
+                        '$' => {
+                            // `$tag$ … $tag$`; `$1` is a parameter, not a quote.
+                            let mut j = i + 1;
+                            while j < chars.len() && is_word(chars[j]) && chars[j] != '$' {
+                                j += 1;
+                            }
+                            let tag_ok = chars.get(j) == Some(&'$')
+                                && chars.get(i + 1).is_some_and(|c| *c == '$' || is_word_start(*c));
+                            if tag_ok {
+                                let tag: Vec<char> = chars[i..=j].to_vec();
+                                let mut k = j + 1;
+                                let mut closed = false;
+                                while k < chars.len() {
+                                    if chars[k] == '$' && chars[k..].starts_with(&tag) {
+                                        k += tag.len();
+                                        closed = true;
+                                        break;
+                                    }
+                                    if chars[k] == '\n' {
+                                        line += 1;
+                                    }
+                                    k += 1;
+                                }
+                                i = if closed { k } else { chars.len() };
+                                note(&mut words, "'", depth);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        '(' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        ')' => {
+                            depth = depth.saturating_sub(1);
+                            i += 1;
+                        }
+                        ',' => {
+                            note(&mut words, ",", depth);
+                            i += 1;
+                        }
+                        c if is_word_start(c) => {
+                            let from = i;
+                            while i < chars.len() && is_word(chars[i]) {
+                                i += 1;
+                            }
+                            let word: String = chars[from..i].iter().collect();
+                            note(&mut words, &word.to_uppercase(), depth);
                         }
                         _ => i += 1,
                     }
                 }
             }
-            ';' => {
-                finish(&mut start, &mut words, i, &mut out);
-                depth = 0;
-                i += 1;
-            }
-            _ => {
-                start.get_or_insert((i, line));
-                match c {
-                    '\'' => {
-                        // `E'…'` takes backslash escapes; a plain literal does not.
-                        let escapes = matches!(words.last(), Some((w, _)) if w == "E")
-                            && i > 0
-                            && matches!(chars[i - 1], 'e' | 'E');
-                        if escapes {
-                            words.pop();
-                        }
-                        i += 1;
-                        while i < chars.len() {
-                            match chars[i] {
-                                '\\' if escapes => i += 2,
-                                '\'' if chars.get(i + 1) == Some(&'\'') => i += 2,
-                                '\'' => break,
-                                '\n' => {
-                                    line += 1;
-                                    i += 1;
-                                }
-                                _ => i += 1,
-                            }
-                        }
-                        i += 1;
-                        words.push(("'".to_owned(), depth));
-                    }
-                    '"' => {
-                        i += 1;
-                        while i < chars.len() {
-                            match chars[i] {
-                                '"' if chars.get(i + 1) == Some(&'"') => i += 2,
-                                '"' => break,
-                                '\n' => {
-                                    line += 1;
-                                    i += 1;
-                                }
-                                _ => i += 1,
-                            }
-                        }
-                        i += 1;
-                        words.push(("\"".to_owned(), depth));
-                    }
-                    '$' => {
-                        // `$tag$ … $tag$`; `$1` is a parameter, not a quote.
-                        let mut j = i + 1;
-                        while j < chars.len() && is_word(chars[j]) && chars[j] != '$' {
-                            j += 1;
-                        }
-                        let tag_ok = chars.get(j) == Some(&'$')
-                            && chars.get(i + 1).is_some_and(|c| *c == '$' || is_word_start(*c));
-                        if tag_ok {
-                            let tag: Vec<char> = chars[i..=j].to_vec();
-                            let mut k = j + 1;
-                            let mut closed = false;
-                            while k < chars.len() {
-                                if chars[k] == '$' && chars[k..].starts_with(&tag) {
-                                    k += tag.len();
-                                    closed = true;
-                                    break;
-                                }
-                                if chars[k] == '\n' {
-                                    line += 1;
-                                }
-                                k += 1;
-                            }
-                            i = if closed { k } else { chars.len() };
-                            words.push(("'".to_owned(), depth));
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    '(' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    ')' => {
-                        depth = depth.saturating_sub(1);
-                        i += 1;
-                    }
-                    ',' => {
-                        words.push((",".to_owned(), depth));
-                        i += 1;
-                    }
-                    c if is_word_start(c) => {
-                        let from = i;
-                        while i < chars.len() && is_word(chars[i]) {
-                            i += 1;
-                        }
-                        let word: String = chars[from..i].iter().collect();
-                        words.push((word.to_uppercase(), depth));
-                    }
-                    _ => i += 1,
-                }
-            }
         }
+        // A literal without its end goes past the last character.
+        let end = i.min(chars.len());
+        (self.at, self.line) = (end + 1, line);
+        let (from, line) = start?;
+        let text: String = chars[from..end].iter().collect();
+        Some(Statement { line, text: text.trim_end().to_owned(), words })
     }
-    finish(&mut start, &mut words, chars.len(), &mut out);
-    out.retain(|s: &Statement| !s.text.is_empty());
-    out
+}
+
+/// All statements of `sql` at once: for a short text.
+pub fn statements(sql: &str) -> Vec<Statement> {
+    split(sql).collect()
 }
 
 /// Whether the first statement's own command writes rows, after its `WITH` if it has one. Looks for it in 64 KiB: the
@@ -300,11 +317,17 @@ impl Statement {
     /// `CREATE INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY` and the like:
     /// they wait without blocking anyone.
     pub fn is_concurrent(&self) -> bool {
-        self.words.iter().any(|(w, _)| w == "CONCURRENTLY")
+        self.has("CONCURRENTLY")
     }
 
+    /// The words outside parentheses.
     fn top(&self) -> impl Iterator<Item = &str> {
-        self.words.iter().filter(|(_, depth)| *depth == 0).map(|(w, _)| w.as_str())
+        self.words.split_ascii_whitespace().filter(|word| !word.starts_with('('))
+    }
+
+    /// Whether `word` is anywhere in it.
+    fn has(&self, word: &str) -> bool {
+        self.words.split_ascii_whitespace().any(|w| w.trim_start_matches('(') == word)
     }
 
     fn excerpt(&self) -> String {
@@ -329,12 +352,17 @@ impl Statement {
 
     /// What makes the statement destructive, if anything.
     pub fn destructive(&self) -> Option<FindingKind> {
+        // The first word settles most of them: a long `INSERT` or `UPDATE` needs no list of its words.
+        let has_where = || self.top().any(|word| word == "WHERE");
+        match self.top().next()? {
+            "TRUNCATE" => return Some(FindingKind::Truncate),
+            "DELETE" => return (!has_where()).then_some(FindingKind::DeleteWithoutWhere),
+            "UPDATE" => return (!has_where()).then_some(FindingKind::UpdateWithoutWhere),
+            "DROP" | "ALTER" => {}
+            _ => return None,
+        }
         let top: Vec<&str> = self.top().collect();
-        let has_where = top.contains(&"WHERE");
         match top.as_slice() {
-            ["TRUNCATE", ..] => Some(FindingKind::Truncate),
-            ["DELETE", ..] if !has_where => Some(FindingKind::DeleteWithoutWhere),
-            ["UPDATE", ..] if !has_where => Some(FindingKind::UpdateWithoutWhere),
             ["DROP", what, ..] => drops(what, top.get(2).copied()).then_some(FindingKind::Drop),
             ["ALTER", "TABLE", rest @ ..] | ["ALTER", "FOREIGN", "TABLE", rest @ ..] => alter_table(rest),
             ["ALTER", "TYPE", rest @ ..] if rest.contains(&"DROP") => Some(FindingKind::Drop),
@@ -349,7 +377,8 @@ impl Statement {
 impl Statement {
     /// The table a `CREATE TABLE` makes (its last name word), if this is one.
     fn created_table(&self) -> Option<String> {
-        let top: Vec<&str> = self.top().collect();
+        // The name is among the first words, whatever comes after it.
+        let top: Vec<&str> = self.top().take(12).collect();
         let rest = match top.as_slice() {
             ["CREATE", "TABLE", rest @ ..] => rest,
             ["CREATE", "UNLOGGED" | "TEMP" | "TEMPORARY", "TABLE", rest @ ..] => rest,
@@ -362,8 +391,10 @@ impl Statement {
     /// What may block the table, if anything. `created`: tables made earlier
     /// in the same plan, which are empty and not in use yet.
     pub fn hazard(&self, created: &HashSet<String>) -> Option<HazardKind> {
+        if !matches!(self.top().next()?, "CREATE" | "REINDEX" | "VACUUM" | "CLUSTER" | "LOCK" | "ALTER") {
+            return None;
+        }
         let top: Vec<&str> = self.top().collect();
-        let all: Vec<&str> = self.words.iter().map(|(w, _)| w.as_str()).collect();
         let existing = |name: Option<String>| name.is_none_or(|n| !created.contains(&n));
         match top.as_slice() {
             ["CREATE", "UNIQUE", "INDEX", rest @ ..] | ["CREATE", "INDEX", rest @ ..] => {
@@ -372,8 +403,8 @@ impl Statement {
                 (!rest[..on].contains(&"CONCURRENTLY") && existing(last_name(table, &["USING", "INCLUDE", "WHERE"])))
                     .then_some(HazardKind::IndexWithoutConcurrently)
             }
-            ["REINDEX", ..] => (!all.contains(&"CONCURRENTLY")).then_some(HazardKind::IndexWithoutConcurrently),
-            ["VACUUM", ..] if all.contains(&"FULL") => Some(HazardKind::TableRewrite),
+            ["REINDEX", ..] => (!self.is_concurrent()).then_some(HazardKind::IndexWithoutConcurrently),
+            ["VACUUM", ..] if self.has("FULL") => Some(HazardKind::TableRewrite),
             ["CLUSTER", ..] => Some(HazardKind::TableRewrite),
             ["LOCK", ..] => Some(HazardKind::LockTable),
             ["ALTER", "TABLE", rest @ ..] => {
@@ -466,19 +497,38 @@ fn alter_table(rest: &[&str]) -> Option<FindingKind> {
     found
 }
 
-/// The statements of a file that may block a live table, in order.
-/// `created` carries the tables made earlier in the same plan (and gains
-/// this file's).
-pub fn warnings(sql: &str, created: &mut HashSet<String>) -> Vec<Warning> {
-    let mut out = Vec::new();
-    for statement in statements(sql) {
+/// What a plan says of a file: its destructive statements and those that may block a live table, in order, as many of
+/// each as there is room for, and their true numbers.
+#[derive(Debug, Default)]
+pub struct Review {
+    pub findings: Vec<Finding>,
+    pub findings_count: usize,
+    pub warnings: Vec<Warning>,
+    pub warnings_count: usize,
+}
+
+/// Looks at every statement of a file. `created` carries the tables made
+/// earlier in the same plan (and gains this file's); `findings` and
+/// `warnings` are the room that is left for each.
+pub fn review(sql: &str, created: &mut HashSet<String>, findings: usize, warnings: usize) -> Review {
+    let mut out = Review::default();
+    for statement in split(sql) {
+        if let Some(kind) = statement.destructive() {
+            out.findings_count += 1;
+            if out.findings.len() < findings {
+                out.findings.push(Finding { line: statement.line, kind, statement: statement.excerpt() });
+            }
+        }
         if let Some(kind) = statement.hazard(created) {
-            out.push(Warning {
-                line: statement.line,
-                kind,
-                statement: statement.excerpt(),
-                suggestion: kind.suggestion().to_owned(),
-            });
+            out.warnings_count += 1;
+            if out.warnings.len() < warnings {
+                out.warnings.push(Warning {
+                    line: statement.line,
+                    kind,
+                    statement: statement.excerpt(),
+                    suggestion: kind.suggestion().to_owned(),
+                });
+            }
         }
         if let Some(table) = statement.created_table() {
             created.insert(table);
@@ -487,17 +537,17 @@ pub fn warnings(sql: &str, created: &mut HashSet<String>) -> Vec<Warning> {
     out
 }
 
-/// The destructive statements of a file, in order.
-pub fn findings(sql: &str) -> Vec<Finding> {
-    statements(sql)
-        .iter()
-        .filter_map(|s| s.destructive().map(|kind| Finding { line: s.line, kind, statement: s.excerpt() }))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn findings(sql: &str) -> Vec<Finding> {
+        review(sql, &mut HashSet::new(), usize::MAX, 0).findings
+    }
+
+    fn warnings(sql: &str, created: &mut HashSet<String>) -> Vec<Warning> {
+        review(sql, created, 0, usize::MAX).warnings
+    }
 
     fn kinds(sql: &str) -> Vec<(u32, FindingKind)> {
         findings(sql).into_iter().map(|f| (f.line, f.kind)).collect()
@@ -683,5 +733,35 @@ mod tests {
         assert!(transactional("CREATE TABLE a ();"));
         assert!(!transactional("-- oxarium: no-transaction\nCREATE INDEX CONCURRENTLY i ON a (b);"));
         assert!(transactional("\n-- oxarium: no-transaction\n"), "only the first line counts");
+    }
+
+    #[test]
+    fn a_review_lists_as_many_as_there_is_room_for_and_counts_them_all() {
+        let sql = "DROP TABLE a;\nCREATE TABLE t (id int);\nDROP TABLE b;\nLOCK t;\nLOCK u;\nDROP TABLE c;";
+        let mut created = HashSet::new();
+        let found = review(sql, &mut created, 2, 1);
+        assert_eq!(found.findings.iter().map(|f| f.line).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(found.warnings.iter().map(|w| w.line).collect::<Vec<_>>(), [4]);
+        assert_eq!((found.findings_count, found.warnings_count), (3, 2));
+        assert!(created.contains("T"), "{created:?}");
+        let none = review(sql, &mut created, 0, 0);
+        assert!(none.findings.is_empty() && none.warnings.is_empty());
+        assert_eq!((none.findings_count, none.warnings_count), (3, 2));
+    }
+
+    #[test]
+    fn words_keep_their_depth_and_literals_with_escapes_end_where_they_do() {
+        let words = |sql: &str| statements(sql).into_iter().map(|s| s.words).collect::<Vec<_>>();
+        assert_eq!(words("select a, (b, 'c') from \"d\""), [" SELECT A , (B (, (' FROM \""]);
+        // The `E` belongs to the literal, also as a first word and inside parentheses; one apart from it is a word.
+        assert_eq!(words("SELECT E'a\\'; b', (e'c')"), [" SELECT ' , ('"]);
+        assert_eq!(words("E'\\';'; f e ''"), [" '", " F E '"]);
+        // Words inside parentheses count where the whole statement does, and only there.
+        assert_eq!(kinds("DELETE FROM t USING (SELECT 1 WHERE true) x"), [(1, FindingKind::DeleteWithoutWhere)]);
+        assert_eq!(hazards("REINDEX (VERBOSE, CONCURRENTLY) TABLE t"), []);
+        assert_eq!(hazards("VACUUM (FULL) t"), [(1, HazardKind::TableRewrite)]);
+        let long =
+            format!("CREATE TABLE IF NOT EXISTS app.t AS SELECT {}1; CREATE INDEX i ON t (a);", "a, ".repeat(1000));
+        assert_eq!(hazards(&long), []);
     }
 }

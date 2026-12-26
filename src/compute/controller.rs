@@ -763,25 +763,11 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
     if let Some(sha) = d.git_sha() {
         detail.push_str(&format!("; commit {}", sha.chars().take(12).collect::<String>()));
     }
-    let pending: Vec<String> = d
-        .migration_plan
-        .as_ref()
-        .and_then(|p| p.get("pending"))
-        .and_then(Value::as_array)
-        .map(|pending| {
-            pending
-                .iter()
-                .map(|m| {
-                    let name = m.get("name").and_then(Value::as_str).unwrap_or_default();
-                    if m.get("destructive").and_then(Value::as_bool).unwrap_or(false) {
-                        format!("{name} (destructive)")
-                    } else {
-                        name.to_owned()
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let pending: Vec<String> = repo::migrations::planned_files(&mut *conn, d.id)
+        .await?
+        .into_iter()
+        .map(|(name, destructive)| if destructive { format!("{name} (destructive)") } else { name })
+        .collect();
     if !pending.is_empty() {
         detail.push_str(&format!("; migrations: {}", pending.join(", ")));
     } else if files > 0 {

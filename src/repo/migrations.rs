@@ -19,13 +19,14 @@ pub struct JobRow {
     pub project_id: Uuid,
     pub workspace_id: Uuid,
     pub number: i32,
-    pub migration_plan: Option<Value>,
+    /// The plan's `after_switch`.
+    pub after_switch: Option<Value>,
 }
 
 pub async fn job(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<JobRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT job, job_state, extract(epoch FROM now() - job_beat_at)::float8 AS beat_age_s, job_error, status, \
-                environment_id, project_id, workspace_id, number, migration_plan \
+                environment_id, project_id, workspace_id, number, migration_plan -> 'after_switch' AS after_switch \
          FROM deployments WHERE id = $1",
     )
     .bind(deployment_id)
@@ -101,6 +102,18 @@ pub async fn set_plan(db: impl PgExecutor<'_>, deployment_id: Uuid, plan: &Value
         .execute(db)
         .await
         .map(|_| ())
+}
+
+/// The files of the deployment's plan in order: the name, and whether it has destructive statements.
+pub async fn planned_files(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Vec<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(file ->> 'name', ''), COALESCE((file ->> 'destructive')::boolean, false) \
+         FROM deployments, jsonb_array_elements(migration_plan -> 'pending') WITH ORDINALITY AS f(file, n) \
+         WHERE id = $1 ORDER BY n",
+    )
+    .bind(deployment_id)
+    .fetch_all(db)
+    .await
 }
 
 pub async fn set_migrated(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<(), sqlx::Error> {

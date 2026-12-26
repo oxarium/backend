@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::config::MigrationLock;
@@ -22,6 +23,11 @@ use crate::state::AppState;
 pub const MAX_FILES: usize = 200;
 /// One file, and all files of one request together.
 pub const MAX_BYTES: usize = 1024 * 1024;
+/// Findings a plan lists, and as many warnings: the first ones over all its
+/// files. The true numbers stand beside them.
+pub const LISTED_MAX: usize = 100;
+/// Plans made at once: to read 1 MiB of SQL takes some 30 MiB for a moment.
+static PLANNING: Semaphore = Semaphore::const_new(1);
 /// A migration statement may run this long (the role's own timeout is for
 /// application queries).
 const STATEMENT_TIMEOUT: &str = "15min";
@@ -121,13 +127,20 @@ pub struct Applied {
 pub struct PlannedMigration {
     pub name: String,
     pub sha256: String,
+    /// Whether it has a finding, listed or not.
     pub destructive: bool,
     pub transactional: bool,
+    /// The first ones ([`LISTED_MAX`] in a plan).
     pub findings: Vec<Finding>,
-    /// Statements that may block a live table (warnings, not approvals).
-    /// Plans stored before they existed have none.
+    /// How many there are in truth.
+    #[serde(default)]
+    pub findings_count: usize,
+    /// Statements that may block a live table (warnings, not approvals), the
+    /// first ones. Plans stored before they existed have none.
     #[serde(default)]
     pub warnings: Vec<Warning>,
+    #[serde(default)]
+    pub warnings_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,10 +201,18 @@ impl Changed {
 }
 
 /// Which of `files` (in name order) are pending against what is recorded.
-pub fn plan(database_id: Uuid, files: &[File], applied: &[Applied]) -> Result<MigrationPlan, Changed> {
+/// One plan after the other.
+pub async fn plan(database_id: Uuid, files: &[File], applied: &[Applied]) -> Result<MigrationPlan, Changed> {
+    let _turn = PLANNING.acquire().await;
+    plan_now(database_id, files, applied)
+}
+
+fn plan_now(database_id: Uuid, files: &[File], applied: &[Applied]) -> Result<MigrationPlan, Changed> {
     let mut pending = Vec::new();
     // Tables made by an earlier pending file are new and empty.
     let mut created = std::collections::HashSet::new();
+    // What is still listed.
+    let (mut findings, mut warnings) = (LISTED_MAX, LISTED_MAX);
     for file in files {
         let sha256 = file.sha256();
         match applied.iter().find(|a| a.name == file.name) {
@@ -199,14 +220,18 @@ pub fn plan(database_id: Uuid, files: &[File], applied: &[Applied]) -> Result<Mi
             Some(a) if a.sha256.is_empty() || a.sha256 == sha256 => {}
             Some(_) => return Err(Changed(file.name.clone())),
             None => {
-                let findings = sqlscan::findings(&file.sql);
+                let found = sqlscan::review(&file.sql, &mut created, findings, warnings);
+                findings -= found.findings.len();
+                warnings -= found.warnings.len();
                 pending.push(PlannedMigration {
                     name: file.name.clone(),
                     sha256,
-                    destructive: !findings.is_empty(),
+                    destructive: found.findings_count > 0,
                     transactional: sqlscan::transactional(&file.sql),
-                    findings,
-                    warnings: sqlscan::warnings(&file.sql, &mut created),
+                    findings: found.findings,
+                    findings_count: found.findings_count,
+                    warnings: found.warnings,
+                    warnings_count: found.warnings_count,
                 });
             }
         }
@@ -349,7 +374,6 @@ fn backoff(lock: &MigrationLock, n: u32, spin: u16) -> Duration {
 }
 
 async fn apply_file(conn: &mut Conn, file: &File, lock: &MigrationLock) -> Result<(), Failure> {
-    let statements = sqlscan::statements(&file.sql);
     let transactional = sqlscan::transactional(&file.sql);
     // Name and digest are validated character sets: safe as literals.
     let record =
@@ -380,7 +404,7 @@ async fn apply_file(conn: &mut Conn, file: &File, lock: &MigrationLock) -> Resul
         if transactional {
             conn.run(&["BEGIN"], 0, 0, 0).await.map_err(lost)?;
         }
-        for (index, statement) in statements.iter().enumerate().skip(from) {
+        for (index, statement) in sqlscan::split(&file.sql).enumerate().skip(from) {
             let short_wait = !statement.is_concurrent();
             if waits_short != Some(short_wait) {
                 let set: &str = if short_wait { &short } else { patient };
@@ -394,7 +418,7 @@ async fn apply_file(conn: &mut Conn, file: &File, lock: &MigrationLock) -> Resul
                 waits_short = None;
             }
             if !lost_lock(&err) {
-                return Err(failed(Some(statement), err));
+                return Err(failed(Some(&statement), err));
             }
             if attempts > lock.retries {
                 return Err(Failure::LockTimeout { file: file.name.clone(), line: statement.line, attempts });
@@ -443,7 +467,7 @@ pub async fn apply(state: &AppState, db_ref: &str, database_id: Uuid, files: &[F
             out.failure = Some(Failure::Unavailable(unavailable(err)));
             return out;
         }
-        Ok(recorded) => match plan(database_id, files, &recorded) {
+        Ok(recorded) => match plan(database_id, files, &recorded).await {
             Ok(plan) => plan.pending,
             Err(changed) => {
                 out.failure = Some(Failure::Changed(changed));
@@ -543,7 +567,7 @@ mod tests {
         let recorded = |f: &File| Applied { name: f.name.clone(), sha256: f.sha256(), applied_at: now };
 
         let ok = |r: Result<MigrationPlan, Changed>| r.unwrap_or_else(|e| panic!("{e:?}"));
-        let all = ok(plan(id, &files, &[]));
+        let all = ok(plan_now(id, &files, &[]));
         assert_eq!(all.database_id, Some(id));
         assert_eq!(all.applied_count, 0);
         assert!(all.destructive);
@@ -557,7 +581,7 @@ mod tests {
         assert_eq!(all.pending[0].sha256.len(), 64);
 
         // Applied files are skipped; the rest is not destructive.
-        let some = ok(plan(id, &files, &[recorded(&files[0]), recorded(&files[1])]));
+        let some = ok(plan_now(id, &files, &[recorded(&files[0]), recorded(&files[1])]));
         assert_eq!(some.pending.len(), 1);
         assert_eq!(some.applied_count, 2);
         assert!(!some.destructive);
@@ -565,9 +589,9 @@ mod tests {
         // A recorded file must be unchanged; a row without a checksum counts as applied.
         let mut changed = recorded(&files[0]);
         changed.sha256 = "0".repeat(64);
-        assert_eq!(plan(id, &files, &[changed.clone()]), Err(Changed("0001_init.sql".to_owned())));
+        assert_eq!(plan_now(id, &files, &[changed.clone()]), Err(Changed("0001_init.sql".to_owned())));
         changed.sha256 = String::new();
-        assert_eq!(ok(plan(id, &files, &[changed])).pending.len(), 2);
+        assert_eq!(ok(plan_now(id, &files, &[changed])).pending.len(), 2);
     }
 
     #[test]
@@ -577,7 +601,7 @@ mod tests {
             file("0001_t.sql", "CREATE TABLE t (id int);\nCREATE INDEX t_id ON t (id);"),
             file("0002_idx.sql", "CREATE INDEX t_id2 ON t (id);\nCREATE INDEX o_id ON orders (id);"),
         ];
-        let all = plan(id, &files, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let all = plan_now(id, &files, &[]).unwrap_or_else(|e| panic!("{e:?}"));
         assert!(all.pending[0].warnings.is_empty(), "the table is new");
         let warned: Vec<(u32, &str)> = all.pending[1].warnings.iter().map(|w| (w.line, w.statement.as_str())).collect();
         assert_eq!(warned, [(2, "CREATE INDEX o_id ON orders (id)")], "t is new in this plan; orders is not");
@@ -591,6 +615,36 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_lists_the_first_findings_and_warnings_and_counts_them_all() {
+        let id = Uuid::now_v7();
+        let files = [
+            file("0001_a.sql", &"DROP TABLE a;\nLOCK b;\n".repeat(60)),
+            file("0002_b.sql", &"DROP TABLE c;\nLOCK d;\n".repeat(60)),
+            file("0003_c.sql", "DROP TABLE e;"),
+            file("0004_d.sql", "LOCK f;"),
+        ];
+        let mut all = plan_now(id, &files, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let listed: Vec<[usize; 4]> = all
+            .pending
+            .iter()
+            .map(|p| [p.findings.len(), p.findings_count, p.warnings.len(), p.warnings_count])
+            .collect();
+        assert_eq!(listed, [[60, 60, 60, 60], [40, 60, 40, 60], [0, 1, 0, 0], [0, 0, 0, 1]]);
+        assert_eq!(all.pending[1].findings[39].line, 79, "the first ones");
+        // What is not listed counts all the same: for the approval and for what waits until the switch.
+        assert_eq!(all.pending.iter().map(|p| p.destructive).collect::<Vec<_>>(), [true, true, true, false]);
+        assert!(all.destructive);
+        all.defer_contract();
+        assert_eq!(all.after_switch.len(), 4);
+
+        // A file as long as they may be, of the shortest statements that are warned about.
+        let long = plan_now(id, &[file("a.sql", &"LOCK a;".repeat(MAX_BYTES / 7))], &[]);
+        let long = long.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!((long.pending[0].warnings.len(), long.pending[0].warnings_count), (LISTED_MAX, MAX_BYTES / 7));
+        assert!(serde_json::to_vec(&long).is_ok_and(|json| json.len() < 64 << 10));
+    }
+
+    #[test]
     fn contract_files_are_split_off_after_the_first_destructive_one() {
         let id = Uuid::now_v7();
         let files = [
@@ -598,11 +652,11 @@ mod tests {
             file("0002_drop.sql", "ALTER TABLE a DROP COLUMN c;"),
             file("0003_add.sql", "CREATE TABLE d (id int);"),
         ];
-        let mut split = plan(id, &files, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut split = plan_now(id, &files, &[]).unwrap_or_else(|e| panic!("{e:?}"));
         assert!(split.after_switch.is_empty(), "nothing is deferred unless asked");
         split.defer_contract();
         assert_eq!(split.after_switch, ["0002_drop.sql", "0003_add.sql"]);
-        let mut plain = plan(id, &[files[0].clone(), files[2].clone()], &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut plain = plan_now(id, &[files[0].clone(), files[2].clone()], &[]).unwrap_or_else(|e| panic!("{e:?}"));
         plain.defer_contract();
         assert!(plain.after_switch.is_empty());
         let json = serde_json::to_value(&split).unwrap_or_default();
