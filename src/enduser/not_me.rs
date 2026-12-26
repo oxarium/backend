@@ -416,8 +416,10 @@ struct Found {
     fresh: bool,
     used: bool,
     accounts: Vec<Account>,
-    /// The person has a password.
+    /// The person has a password, and it goes.
     password: bool,
+    /// They have one that stays, because this is for one account of theirs alone. It opens that one too.
+    persons: bool,
     /// What came since the change.
     ways: Vec<Gone>,
     /// Logins of providers and passkeys that open the account afterwards.
@@ -481,7 +483,7 @@ fn found_sql(person: bool) -> String {
                                                 SELECT 1 FROM auth_private.project_passwords pp \
                                                  WHERE pp.project_id = a.project_id AND pp.user_id = w.id))) \
                                    FROM auth.consents a WHERE {accounts} AND a.deleted_at IS NULL), '[]'::jsonb), \
-           'password', w.password, \
+           'password', w.password, 'persons', w.persons, \
            'ways', coalesce((SELECT jsonb_agg(jsonb_build_object('project', x.project, 'kind', x.kind)) \
                                FROM (SELECT i.project_id AS project, i.provider AS kind FROM auth.identities i \
                                       WHERE {logins} AND {login_goes} \
@@ -497,9 +499,10 @@ fn found_sql(person: bool) -> String {
            'app', EXISTS (SELECT 1 FROM auth_private.factors f \
                            WHERE {factors} AND f.verified_at IS NOT NULL \
                              AND f.kind NOT IN ('passkey', 'recovery_code'))) \
-           FROM (SELECT n.*, n.every AND EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = n.id) \
-                             AS password \
-                   FROM (SELECT u.id, {address} AS address, {whole} AS whole, {whole} OR u.email IS NULL AS every \
+           FROM (SELECT n.*, n.every AND n.has_password AS password, NOT n.every AND n.has_password AS persons \
+                   FROM (SELECT u.id, {address} AS address, {whole} AS whole, {whole} OR u.email IS NULL AS every, \
+                                EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = u.id) \
+                                    AS has_password \
                            FROM {from} AND {PERSON_STATUS} <> 'deleted') n) w",
         accounts = theirs("a"),
         logins = theirs("i"),
@@ -792,6 +795,9 @@ fn done(ctx: &Ctx, client: Option<&Client>, found: &Found) -> Response {
         Lang::Id => "Semua sudah dikeluarkan",
     };
     page.h1(title).p(&is_done(lang, found.whole, &ctx.tenant.workspace_name, name)).p(come_back(lang));
+    if found.persons {
+        page.p(&persons_password(lang, &ctx.tenant.workspace_name));
+    }
     if let Some(text) = still_open(lang, found.logins, found.passkeys) {
         page.p(&text);
     }
@@ -888,6 +894,21 @@ fn come_back(lang: Lang) -> &'static str {
         Lang::Id => {
             "Untuk masuk lagi, gunakan kode lewat email, atau pilih \"Lupa kata sandi\" dan buat kata sandi baru."
         }
+    }
+}
+
+/// After a press for one account alone, whose person has a password of their own: that opens the account where it has
+/// none, so "your password no longer works there" would not be all of it.
+fn persons_password(lang: Lang, workspace: &str) -> String {
+    match lang {
+        Lang::En => format!(
+            "The password of your {workspace} account opens it too, and still works. If somebody else may know that \
+             one, set a new one."
+        ),
+        Lang::Id => format!(
+            "Kata sandi akun {workspace} Anda juga bisa membukanya, dan masih berlaku. Jika mungkin ada orang lain \
+             yang tahu, buat yang baru."
+        ),
     }
 }
 

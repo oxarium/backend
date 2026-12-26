@@ -155,10 +155,15 @@ impl<'a> Session<'a> {
 
     /// A sign-in with a mailed code.
     pub async fn by_mail(site: &'a Site) -> Self {
+        Self::mailed(site, EMAIL).await
+    }
+
+    /// The same by whoever reads the mail to `email`.
+    pub async fn mailed(site: &'a Site, email: &str) -> Self {
         let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
-        let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": EMAIL }))).await;
+        let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": email }))).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        let body = json!({ "email": EMAIL, "token": site.mail(EMAIL).0, "type": "email" });
+        let body = json!({ "email": email, "token": site.mail(email).0, "type": "email" });
         Self::of(site, "", &site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(body)).await)
     }
 

@@ -32,6 +32,7 @@ const PREVIEW: &str = "/preview/pr-7";
 const NEW_PASSWORD: &str = "violet lantern orbit seven";
 /// Whom a button is for, as the mail and the page say it.
 const EVERYWHERE: &str = "This signs you out of every app of Acme, and your passwords stop working in all of them.";
+const AT_SHOP: &str = "This signs you out of Shop, and your password stops working there.";
 /// What becomes of an authenticator app, before the press and after it.
 const STAYS: &str = "An authenticator app stays, also one that somebody else has added.";
 /// The one answer of a link that does nothing.
@@ -110,7 +111,11 @@ impl Site {
 
     /// The button of the newest mail to Ana whose subject has `about` in it.
     fn link(&self, about: &str) -> Link {
-        let mail = self.told(EMAIL, about);
+        self.link_to(EMAIL, about)
+    }
+
+    fn link_to(&self, to: &str, about: &str) -> Link {
+        let mail = self.told(to, about);
         Link::of(&mail.text).unwrap_or_else(|| panic!("no button: {}", mail.text))
     }
 
@@ -131,25 +136,40 @@ impl Site {
         self.call_from("203.0.113.9:40000", &link.host, Method::POST, &link.path, &headers, form).await
     }
 
-    /// Somebody types a password into Shop's own form.
-    async fn typed(&self, prefix: &str, email: &str, password: &str) -> Answer {
+    /// Somebody types a password into the own form of the app with this key.
+    async fn typed(&self, key: &str, prefix: &str, email: &str, password: &str) -> Answer {
         let path = format!("{prefix}/auth/v1/token?grant_type=password");
         let body = json!({ "email": email, "password": password });
-        self.call(&api_host(&self.a), Method::POST, &path, &[("apikey", self.a.as_str())], Some(body)).await
+        self.call(&api_host(key), Method::POST, &path, &[("apikey", key)], Some(body)).await
     }
 
-    /// Somebody else, who has accounts at both apps and Ana's password, and is signed in to Shop.
-    async fn budi(&self) -> (Uuid, Session<'_>) {
-        let budi = self.stack.user("budi@example.test").await;
-        self.stack.join(self.a_id, &[budi]).await;
-        self.stack.join(self.b_id, &[budi]).await;
+    /// Somebody who has Ana's password and an account in each of these projects.
+    async fn somebody(&self, email: &str, projects: &[Uuid]) -> Uuid {
+        let person = self.stack.user(email).await;
+        for project in projects {
+            self.stack.join(*project, &[person]).await;
+        }
         let ana = self.person().await;
         self.sql(&format!(
             "INSERT INTO auth_private.passwords (user_id, hash) \
-             SELECT '{budi}', hash FROM auth_private.passwords WHERE user_id = '{ana}'"
+             SELECT '{person}', hash FROM auth_private.passwords WHERE user_id = '{ana}'"
         ))
         .await;
-        (budi, Session::of(self, "", &self.typed("", "budi@example.test", PASSWORD).await))
+        person
+    }
+
+    /// Somebody else at both apps, who is signed in to Shop.
+    async fn budi(&self) -> (Uuid, Session<'_>) {
+        let budi = self.somebody("budi@example.test", &[self.a_id, self.b_id]).await;
+        (budi, Session::of(self, "", &self.typed(&self.a, "", "budi@example.test", PASSWORD).await))
+    }
+
+    /// Shop's server makes an account, or changes the one in `path`: the account.
+    async fn server(&self, method: Method, path: &str, body: Value) -> Uuid {
+        let (path, key) = (format!("/auth/v1/admin/users{path}"), [("apikey", self.a_secret.as_str())]);
+        let r = self.call(&api_host(&self.a), method, &path, &key, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        id_of(&r)
     }
 
     /// `sql` with the two apps by their names, and `Acme` for what belongs to neither.
@@ -341,7 +361,7 @@ async fn one_press_takes_away_what_a_thief_has_done() {
     let r = thief.call(Method::PUT, "/user", Some(json!({ "email": "eve@example.test" }))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let change = site.mailed_code(EMAIL);
-    let mut preview = Session::of(&site, PREVIEW, &site.typed(PREVIEW, EMAIL, NEW_PASSWORD).await);
+    let mut preview = Session::of(&site, PREVIEW, &site.typed(&site.a, PREVIEW, EMAIL, NEW_PASSWORD).await);
 
     let about = "the password of your Shop account was changed.";
     says(&site.open(&first).await, StatusCode::OK, &[about, EVERYWHERE, STAYS, "That was not me"]);
@@ -364,7 +384,8 @@ async fn one_press_takes_away_what_a_thief_has_done() {
     }
     assert_eq!(refused(&site.refresh(&site.b, "", &blog).await), "400 refresh_token_not_found");
     for (prefix, password) in [("", NEW_PASSWORD), ("", PASSWORD), (PREVIEW, NEW_PASSWORD)] {
-        assert_eq!(refused(&site.typed(prefix, EMAIL, password).await), "400 invalid_credentials", "{prefix}");
+        let r = site.typed(&site.a, prefix, EMAIL, password).await;
+        assert_eq!(refused(&r), "400 invalid_credentials", "{prefix}");
     }
     assert_eq!(refused(&site.sign_in(&site.b, "").await), "400 invalid_credentials");
     assert_eq!(refused(&site.use_passkey(&mut theirs, &Says::at(PAGE)).await), "400 webauthn_verification_failed");
@@ -528,5 +549,99 @@ async fn the_oldest_mail_is_enough_and_a_link_counts_once() {
     for link in [&first, &second] {
         over(&site.press(link).await);
     }
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ for whom it is
+
+/// An account without a person is alone with its link, and the person of the same address, who has another app and a
+/// password, loses nothing by it. It stays so for that link once the account is theirs: one that was used stays used,
+/// one that was not takes this account alone. A link from after that is for all of theirs, and those presses leave it.
+#[tokio::test]
+async fn a_link_of_an_account_alone_stays_one_for_it_alone() {
+    const EVA: &str = "eva@example.test";
+    const GIVEN: &str = "a password that Shop has given";
+    let (password, passkey) = ("Your password for Shop was changed", "A passkey was added to your Shop account");
+    let (site, _google) = busy().await;
+    let eva = site.somebody(EVA, &[site.b_id]).await;
+    let blog = site.typed(&site.b, "", EVA, PASSWORD).await.body["refresh_token"].as_str().unwrap().to_owned();
+    let body = json!({ "email": EVA, "password": GIVEN, "email_confirm": true });
+    let account = site.server(Method::POST, "", body).await;
+    let session = Session::of(&site, "", &site.typed(&site.a, "", EVA, GIVEN).await);
+    session.new_password(NEW_PASSWORD).await;
+    session.new_passkey().await;
+    assert_eq!(site.has(account).await, "Shop passkey, Shop password, Shop session");
+    let (first, second) = (site.link_to(EVA, password), site.link_to(EVA, passkey));
+    for (link, about) in [(&first, password), (&second, passkey)] {
+        let (mail, page) = (site.told(EVA, about).text, site.open(link).await);
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        for text in [&mail, &page.text] {
+            assert!(text.contains(AT_SHOP) && !text.contains("every app"), "{text}");
+        }
+    }
+
+    let done = site.press(&second).await;
+    pressed(&done);
+    let gone = "Your account is signed out of Shop, and your password no longer works there.";
+    says(&done, StatusCode::OK, &[gone]);
+    assert!(!done.text.contains("Acme account"), "{}", done.text);
+    assert_eq!(site.has(account).await, "");
+    assert_eq!(site.written().await, "Shop not_me passkey_added, Shop password_ended, Shop way_removed passkey");
+    assert_eq!(site.relayed("user.not_me", 1).await[0].0, account.to_string());
+    assert_eq!(site.has(eva).await, "Acme password, Blog session");
+
+    site.later().await;
+    let session = Session::mailed(&site, EVA).await;
+    assert_eq!(session.user().await["id"], json!(account));
+    session.new_passkey().await;
+    let third = site.link_to(EVA, passkey);
+    says(&site.open(&third).await, StatusCode::OK, &[EVERYWHERE]);
+    over(&site.press(&second).await);
+    assert_eq!(site.has(eva).await, "Acme password, Blog session, Shop passkey, Shop session");
+    let done = site.press(&first).await;
+    pressed(&done);
+    says(&done, StatusCode::OK, &[gone, "The password of your Acme account opens it too, and still works."]);
+    assert_eq!(site.has(eva).await, "Acme password, Blog session");
+    assert_eq!(site.written().await, "Shop not_me password_changed, Shop way_removed passkey");
+    let r = site.typed(&site.a, "", EVA, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "as the page has said: {}", r.text);
+
+    pressed(&site.press(&third).await);
+    assert_eq!(site.has(eva).await, "");
+    let written = "Acme not_me passkey_added, Blog not_me, Blog password_ended, Shop not_me passkey_added, \
+                   Shop password_ended";
+    assert_eq!(site.written().await, written);
+    assert_eq!(refused(&site.refresh(&site.b, "", &blog).await), "400 refresh_token_not_found");
+    for link in [&first, &second, &third] {
+        over(&site.press(link).await);
+    }
+    site.stack.teardown().await;
+}
+
+/// The server of an app may give an account another address, and reads what is mailed there. The button in such a mail
+/// reaches that account alone. The person whose account it was keeps everything, and their own link is over.
+#[tokio::test]
+async fn an_address_from_the_apps_server_reaches_nobody_else() {
+    const EVE: &str = "eve@example.test";
+    let (site, _google) = busy().await;
+    let ana = site.person().await;
+    let _ = site.sign_in(&site.b, "").await;
+    Session::new(&site).await.new_password(NEW_PASSWORD).await;
+    let hers = site.link("Your password for Shop was changed");
+    site.server(Method::PUT, &format!("/{ana}"), json!({ "email": EVE, "email_confirm": true })).await;
+    let left = "Acme password, Blog session";
+    assert_eq!(site.has(ana).await, left);
+
+    let session = Session::of(&site, "", &site.typed(&site.a, "", EVE, NEW_PASSWORD).await);
+    assert_eq!(session.user().await["id"], json!(ana), "the account is the same one");
+    session.new_passkey().await;
+    let link = site.link_to(EVE, "A passkey was added to your Shop account");
+    says(&site.open(&link).await, StatusCode::OK, &[AT_SHOP]);
+    over(&site.press(&hers).await);
+    pressed(&site.press(&link).await);
+    assert_eq!(site.written().await, "Shop not_me passkey_added, Shop password_ended, Shop way_removed passkey");
+    assert_eq!(site.has(ana).await, left);
+    let r = site.typed(&site.a, "", EVE, NEW_PASSWORD).await;
+    assert_eq!(refused(&r), "400 invalid_credentials");
     site.stack.teardown().await;
 }
