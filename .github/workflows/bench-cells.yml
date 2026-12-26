@@ -1,0 +1,97 @@
+# A side branch, not for main: what the answers of the SQL console and of the schema browser take of the server's memory
+# and of its time (tests/databases.rs, `what_one_answer_of_the_console_takes`), in three stages that are built as a
+# release is: the last release (FIRST, rc.4.1), with rows that are written while they arrive, in pieces (SECOND), and the
+# next release, where a long row asks for its room and the schema is written while it arrives too (THIRD).
+name: bench-cells
+
+on:
+  push:
+    branches: ["bench/cells*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    name: build, ${{ matrix.stage }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      matrix:
+        include:
+          - stage: FIRST
+            ref: 46a20a5e539f1513046cb2e548f5fa719d0ff6d0
+          - stage: SECOND
+            ref: 01ec62903a9d500327d604452df52b4b0909b984
+          - stage: THIRD
+            ref: 854d1b1b0d49f71c706150ddf51b952b911fce24
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Build
+        env:
+          STAGE: ${{ matrix.stage }}
+          REF: ${{ matrix.ref }}
+        run: |
+          set -euo pipefail
+          git checkout -q "$REF" -- src Cargo.toml Cargo.lock
+          cargo test --locked --release --test databases --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "databases") | .executable' > bin.txt
+          cp "$(cat bin.txt)" "$RUNNER_TEMP/$STAGE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.stage }}
+          path: ${{ runner.temp }}/${{ matrix.stage }}
+          retention-days: 1
+
+  measure:
+    name: measure, machine ${{ matrix.machine }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+      # As the unit has it.
+      MIMALLOC_PURGE_DELAY: "0"
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/programs
+          merge-multiple: true
+      - name: Measure
+        run: |
+          set -euo pipefail
+          grep -m1 'model name' /proc/cpuinfo
+          cd "$RUNNER_TEMP/programs" && chmod +x FIRST SECOND THIRD
+          run() { "./$1" --exact what_one_answer_of_the_console_takes --nocapture 2>&1 | grep -E '^(TOOK|TIME|SAME|test result|thread|assertion)' | sed "s/^/$2 $1 /"; }
+          for stage in FIRST SECOND THIRD; do run "$stage" 0; done
+          # Each order of the three as often as the others.
+          export ONLY_TIME=1
+          round=0
+          for _ in 1 2; do
+            for order in "FIRST SECOND THIRD" "THIRD SECOND FIRST" "SECOND THIRD FIRST" "FIRST THIRD SECOND" "THIRD FIRST SECOND" "SECOND FIRST THIRD"; do
+              round=$((round + 1))
+              for stage in $order; do run "$stage" "$round"; done
+            done
+          done

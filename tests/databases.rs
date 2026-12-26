@@ -638,28 +638,6 @@ async fn console_writes_errors_limits_schema_and_extensions() {
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
     assert_eq!(r.body["sqlstate"], "42601");
     assert_eq!(r.body["position"], 1);
-    // An error that repeats a value of 8 MiB is as short as another, each byte of it six in the answer.
-    let r = c.query(auth, id, json!({ "sql": "SELECT repeat(E'\\x01', 8 << 20)::int" })).await;
-    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
-    assert_eq!(r.body["sqlstate"], "22P02");
-    assert!(r.body["detail"].as_str().unwrap().starts_with("invalid input syntax") && r.text.len() < 32 << 10);
-    // One that writes says how many rows it has written, not how many of them it answers. One that reads is not read to
-    // its end for that.
-    let few = |sql: &str| c.query(auth, id, json!({ "sql": sql, "read_only": false, "max_rows": 2 }));
-    few("CREATE TABLE many (n int)").await.assert(StatusCode::OK, "");
-    for (sql, count, tag) in [
-        ("INSERT INTO many SELECT generate_series(1, 5000) RETURNING n", 5000, "INSERT 0 5000"),
-        ("WITH old AS (SELECT 10 AS most) DELETE FROM many USING old WHERE n > most RETURNING n", 4990, "DELETE 4990"),
-        ("SELECT n FROM many", 2, "SELECT 2"),
-        ("SELECT generate_series(1, 1000000000)", 2, "SELECT 2"),
-    ] {
-        let r = few(sql).await;
-        r.assert(StatusCode::OK, "");
-        assert_eq!(r.body["rows"].as_array().unwrap().len(), 2, "{sql}");
-        assert_eq!((&r.body["row_count"], &r.body["command_tag"]), (&json!(count), &json!(tag)), "{sql}");
-        assert_eq!(r.body["truncated"], true, "{sql}");
-    }
-
     // One statement only.
     let r = c.query(auth, id, json!({ "sql": "SELECT 1; SELECT 2" })).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
@@ -751,49 +729,6 @@ async fn console_writes_errors_limits_schema_and_extensions() {
     assert_eq!(r.body["statement_timeout_ms"], 5000);
     let desired = c.db_node.desired(0, 0).await.body;
     assert_eq!(postgres_instances(&desired)[0]["spec"]["statement_timeout_ms"], 5000);
-    c.drop_test_databases().await;
-}
-
-/// The agents of one person write in ten databases at once, two in each: none waits for room for its answer, as a fifth
-/// one did while each kept 4 MiB free. And once others have all the room, a statement that wrote has still run once.
-#[tokio::test]
-async fn statements_that_write_wait_for_no_room() {
-    let c = Cluster::start().await;
-    let auth = &c.owner.auth;
-    let mut ids = Vec::new();
-    for n in 0..10 {
-        let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, &format!("shop-{n}")).await;
-        ids.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
-    }
-    let write = |id: Uuid, sql: &str| c.query(auth, id, json!({ "sql": sql, "read_only": false }));
-    let began = Instant::now();
-    let sleep = "SELECT 'written' FROM pg_sleep(2)";
-    let answers = futures_util::future::join_all(ids.iter().chain(&ids).map(|id| write(*id, sleep))).await;
-    let took = began.elapsed();
-    for answer in &answers {
-        answer.assert(StatusCode::OK, "");
-        assert_eq!((&answer.body["rows"], &answer.body["truncated"]), (&json!([["written"]]), &json!(false)));
-    }
-    println!("{} statements of 2 s at once: {took:?}", answers.len());
-    assert!(took < Duration::from_secs(4), "one after the other: {took:?}");
-
-    let others = c.app.state.answers.begin(Some(Uuid::nil()));
-    assert!(others.grow(oxarium_backend::http::answers::BYTES_MAX));
-    write(ids[0], "CREATE TABLE notes (text text)").await.assert(StatusCode::OK, "");
-    let insert = "INSERT INTO notes SELECT repeat('x', 1000) FROM generate_series(1, 100) RETURNING text";
-    let r = write(ids[0], insert).await;
-    r.assert(StatusCode::OK, "");
-    let rows = r.body["rows"].as_array().unwrap().len();
-    assert!((1..100).contains(&rows), "{rows} rows");
-    assert_eq!((&r.body["truncated"], &r.body["row_count"]), (&json!(true), &json!(100)));
-    assert_eq!(r.body["command_tag"], "INSERT 0 100");
-    // One that reads has no answer, and may be sent again.
-    let read = || c.query(auth, ids[0], json!({ "sql": "SELECT text FROM notes" }));
-    read().await.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
-    drop(others);
-    let r = read().await;
-    r.assert(StatusCode::OK, "");
-    assert_eq!(r.body["rows"].as_array().unwrap().len(), 100);
     c.drop_test_databases().await;
 }
 
@@ -6939,5 +6874,229 @@ async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
     oxarium_backend::db::storage::follow(&c.app.state).await;
     assert_eq!(c.spec_backup(id).await, Value::Null, "the superseded server's databases archive nothing");
     std::fs::remove_dir_all(&dir).unwrap();
+    c.drop_test_databases().await;
+}
+
+// ==================================================================== a side branch: what one answer takes, not for main
+
+/// The console's allocator, as in `main.rs`.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// The answers of `requests` sent at once, and the most that this process had over what it had before them, in KiB: at
+/// any time, and once the answers were ready (their bytes not taken by anybody).
+async fn took(c: &Cluster, requests: Vec<http::Request<axum::body::Body>>) -> (Vec<(StatusCode, u64)>, u64, u64) {
+    use hyper::body::Body as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tower::ServiceExt;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = rss_kib();
+    let (most, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let watch = {
+        let (most, done) = (most.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                most.fetch_max(rss_kib(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        })
+    };
+    let answers = futures_util::future::join_all(requests.into_iter().map(|mut request| {
+        request.extensions_mut().insert(oxarium_backend::http::extract::PeerAddr(c.app.peer));
+        let router = c.app.router.clone();
+        async move { tokio::spawn(async move { router.oneshot(request).await.unwrap() }).await.unwrap() }
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let held = rss_kib().saturating_sub(before);
+    done.store(true, Ordering::Relaxed);
+    watch.join().unwrap();
+    let said = answers.iter().map(|a| (a.status(), a.body().size_hint().exact().unwrap_or(0))).collect();
+    (said, most.load(Ordering::Relaxed).saturating_sub(before), held)
+}
+
+/// Processor time of this process so far, in ms.
+fn cpu_ms() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+    10 * (fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_answer_of_the_console_takes() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let mut ids = Vec::new();
+    for name in ["shop", "blog", "news"] {
+        let (_, prod) = app.create_project(auth, c.owner.workspace_id, name).await;
+        ids.push(uuid_at(&c.ready_db(auth, prod).await, "/id"));
+    }
+    let ask = |id: Uuid, sql: &str| {
+        let body = json!({ "sql": sql, "max_rows": 5000, "timeout_ms": 60_000 });
+        common::build(http::Method::POST, &format!("/v1/databases/{id}/query"), auth, Some(body))
+    };
+    let wide =
+        |cell: &str, columns: usize| format!("SELECT {} FROM generate_series(1, 5000)", vec![cell; columns].join(","));
+    let show = |what: &str, (said, most, held): (Vec<(StatusCode, u64)>, u64, u64)| {
+        let said: Vec<_> = said
+            .iter()
+            .map(|(status, bytes)| format!("{} {:.2}", status.as_u16(), *bytes as f64 / 1048576.0))
+            .collect();
+        println!(
+            "TOOK {what}: most {:.1} MiB, held {:.1}; answers (MiB) {said:?}",
+            most as f64 / 1024.0,
+            held as f64 / 1024.0
+        );
+    };
+    let queries = [
+        ("500 rows of 4 columns", "SELECT g, 'name ' || g, now(), NULL FROM generate_series(1, 500) g".to_owned()),
+        ("5,000 rows of 1 column of 830 bytes", "SELECT repeat('x', 830) FROM generate_series(1, 5000)".to_owned()),
+        ("5,000 rows of 20 columns, one character each", wide("'x'", 20)),
+        ("5,000 rows of 100 columns, one character each", wide("'x'", 100)),
+        ("5,000 rows of 100 columns, NULL", wide("NULL", 100)),
+        ("5,000 rows of 1,600 columns, one character each", wide("'x'", 1600)),
+        ("5,000 rows of 1,600 columns, empty", wide("''", 1600)),
+        ("5,000 rows of 1,600 columns, NULL", wide("NULL", 1600)),
+        ("one cell of 15 MiB", "SELECT repeat('x', 15 << 20)".to_owned()),
+    ];
+    // The first request of a process makes what stays.
+    took(&c, vec![ask(ids[0], "SELECT 1")]).await;
+    // One after the other, each read to its end.
+    let timed = [
+        ("one row of one column", "SELECT 1".to_owned()),
+        (
+            "5,000 rows of 8 kinds",
+            "SELECT g, 'customer ' || g, g % 2 = 0, g * 1.25::float8, (g * 100)::numeric / 7, now() - g * interval '1 hour', \
+             NULL::text, jsonb_build_object('a', g) FROM generate_series(1, 5000) g"
+                .to_owned(),
+        ),
+    ];
+    for (what, sql) in timed.iter().chain(&queries[..4]) {
+        use tower::ServiceExt;
+        let (mut each, before) = (Vec::new(), cpu_ms());
+        // The clock of the processor time has steps of 10 ms.
+        let times = if sql == "SELECT 1" { 500 } else { 100 };
+        for _ in 0..times {
+            let mut request = ask(ids[0], sql);
+            request.extensions_mut().insert(oxarium_backend::http::extract::PeerAddr(c.app.peer));
+            let begun = std::time::Instant::now();
+            let answer = c.app.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            each.push(begun.elapsed().as_secs_f64() * 1000.0);
+        }
+        each.sort_by(f64::total_cmp);
+        let processor = (cpu_ms() - before) as f64 / times as f64;
+        println!("TIME {what}: {:.3} ms, {processor:.3} ms of processor time", each[times / 2]);
+    }
+    // The same answer in every stage, but for how long it took.
+    let types = "SELECT g, g::int2, g::int8 << 40, g / 3.0::float8, g / 3.0::float4, 'NaN'::float8, '-0'::float8, 1e300::float8, \
+                 g::numeric / 7, g % 2 = 0, NULL::text, '', 'é \"\\ ' || chr(g) || chr(10), '{\"a\": [1, null]}'::jsonb, \
+                 decode(lpad(to_hex(g), 4, '0'), 'hex'), date '2026-12-26' + g, ARRAY[g, NULL], repeat('x', g), \
+                 '1 day'::interval * g, '10.0.0.1'::inet + g FROM generate_series(1, 300) g";
+    let compared =
+        [("every kind of value", types.to_owned()), ("five rows of six", "SELECT generate_series(1, 6)".to_owned())];
+    for (what, sql) in compared.iter().chain(&queries[1..4]) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use tower::ServiceExt;
+        let mut request = ask(ids[0], sql);
+        if what.starts_with("five rows") {
+            let body = json!({ "sql": sql, "max_rows": 5 });
+            request = common::build(http::Method::POST, &format!("/v1/databases/{}/query", ids[0]), auth, Some(body));
+        }
+        request.extensions_mut().insert(oxarium_backend::http::extract::PeerAddr(c.app.peer));
+        let answer = c.app.router.clone().oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let said = std::str::from_utf8(&body).unwrap().split_once(",\"duration_ms\":").unwrap().0;
+        let mut hash = DefaultHasher::new();
+        said.hash(&mut hash);
+        println!(
+            "SAME {what}: {} bytes, {:016x}, {}",
+            said.len(),
+            hash.finish(),
+            said.chars().take(400).collect::<String>()
+        );
+    }
+    // The schema browser: a database as people have it, and one with many columns beside.
+    let usual = "DO $$ BEGIN FOR t IN 1..40 LOOP EXECUTE format('CREATE TABLE usual_%s (\
+                 id uuid PRIMARY KEY DEFAULT gen_random_uuid(), created_at timestamptz NOT NULL DEFAULT now(), \
+                 name text NOT NULL, note text, amount numeric(12, 2) NOT NULL DEFAULT 0, kind text NOT NULL DEFAULT ''new'', \
+                 done boolean NOT NULL DEFAULT false, data jsonb NOT NULL DEFAULT ''{}'', owner_id uuid, parent_id uuid, \
+                 count integer, updated_at timestamptz)', t); END LOOP; END $$";
+    let many = "DO $$ BEGIN FOR t IN 1..10 LOOP EXECUTE (SELECT 'CREATE TABLE many_' || t || ' (' || \
+                string_agg(format('column_%s text', i), ',') || ')' FROM generate_series(1, 1000) i); END LOOP; END $$";
+    for (what, sql, times) in [("40 tables of 12 columns", usual, 100), ("10 tables of 1,000 columns more", many, 30)] {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use tower::ServiceExt;
+        let made = c.query(auth, ids[2], json!({ "sql": sql, "read_only": false, "timeout_ms": 60_000 })).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.text);
+        let (mut each, mut said, before) = (Vec::new(), String::new(), cpu_ms());
+        for _ in 0..times {
+            let path = format!("/v1/databases/{}/schema", ids[2]);
+            let mut request = common::build(http::Method::GET, &path, auth, None);
+            request.extensions_mut().insert(oxarium_backend::http::extract::PeerAddr(c.app.peer));
+            let begun = std::time::Instant::now();
+            let answer = c.app.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            each.push(begun.elapsed().as_secs_f64() * 1000.0);
+            said = String::from_utf8(body.to_vec()).unwrap();
+        }
+        each.sort_by(f64::total_cmp);
+        let processor = (cpu_ms() - before) as f64 / f64::from(times);
+        let middle = each[each.len() / 2];
+        println!("TIME the schema of {what}: {middle:.3} ms, {processor:.3} ms of processor time");
+        let mut hash = DefaultHasher::new();
+        said.hash(&mut hash);
+        println!(
+            "SAME the schema of {what}: {} bytes, {:016x}, {}",
+            said.len(),
+            hash.finish(),
+            said.chars().take(1500).collect::<String>()
+        );
+    }
+    if std::env::var_os("ONLY_TIME").is_some() {
+        c.drop_test_databases().await;
+        return;
+    }
+    for (what, sql) in &queries {
+        show(what, took(&c, vec![ask(ids[0], sql)]).await);
+    }
+    // Two at once are for one database.
+    for (what, sql) in [("the NULL one", &queries[7].1), ("the one of 15 MiB", &queries[8].1)] {
+        for databases in 1..=ids.len() {
+            let asked = ids[..databases].iter().flat_map(|id| [ask(*id, sql), ask(*id, sql)]).collect();
+            show(&format!("{what} twice at once in each of {databases} databases"), took(&c, asked).await);
+        }
+    }
+    let schema = |id: Uuid| common::build(http::Method::GET, &format!("/v1/databases/{id}/schema"), auth, None);
+    show("the schema of an empty database", took(&c, vec![schema(ids[0])]).await);
+    let both = |id: Uuid| vec![schema(id), schema(id)];
+    // As many columns as are listed, with names alone; and fewer, with defaults of 10,000 bytes.
+    for (id, tables, columns, default) in [(ids[1], 32, 1_560, 0), (ids[0], 10, 600, 10_000)] {
+        for table in 0..tables {
+            let column = match default {
+                0 => "format('column_%s text', i)".to_owned(),
+                bytes => format!("format('c%s text DEFAULT %L', i, repeat('x', {bytes}))"),
+            };
+            let sql = format!(
+                "DO $$ BEGIN EXECUTE (SELECT 'CREATE TABLE wide_{table} (' || string_agg({column}, ',') || ')' \
+                 FROM generate_series(1, {columns}) i); END $$"
+            );
+            let made = c.query(auth, id, json!({ "sql": sql, "read_only": false, "timeout_ms": 60_000 })).await;
+            assert_eq!(made.status, StatusCode::OK, "{}", made.text);
+        }
+        let what = format!("the schema of {tables} tables of {columns} columns with defaults of {default} bytes");
+        show(&what, took(&c, vec![schema(id)]).await);
+        show(&format!("{what}, twice at once"), took(&c, both(id)).await);
+    }
     c.drop_test_databases().await;
 }
