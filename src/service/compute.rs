@@ -196,6 +196,12 @@ pub async fn update_service(
 
     let mut tx = state.db.begin().await?;
     let row = repo::compute::lock_service(&mut tx, service_id).await?.ok_or_else(AppError::not_found)?;
+    // A compose file says all of it itself.
+    if config::of_a_compose_file(&row.config) {
+        let keys = req.config.iter().flat_map(|patch| patch.keys()).map(|key| format!("config.{key}"));
+        let keys = keys.chain(req.root.iter().map(|_| "root".to_owned()));
+        config_errors(keys.map(|key| config::KeyError { key, code: "set_by_file" }).collect())?;
+    }
     let mut cfg = ServiceConfig::from_stored(&row.config);
     let mut changed: Vec<String> = Vec::new();
     if let Some(patch) = req.config.as_ref() {
