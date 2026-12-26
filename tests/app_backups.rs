@@ -101,8 +101,10 @@ impl World {
         let mut ids = Vec::new();
         for name in disks {
             let id = Uuid::now_v7();
-            let made = "INSERT INTO service_volumes (id, project_id, environment_id, key, name, node_id, created_at) \
-                        VALUES ($1, $2, $3, 'key-of-' || $4, $4, $5, now() - interval '3 days')";
+            let made = "INSERT INTO service_volumes (id, project_id, environment_id, key, name, node_id, created_at, \
+                                                     backed_up_since) \
+                        VALUES ($1, $2, $3, 'key-of-' || $4, $4, $5, now() - interval '3 days', \
+                                now() - interval '3 days')";
             let made = sqlx::query(made).bind(id).bind(project).bind(environment).bind(name);
             made.bind(self.node.node_id.unwrap()).execute(db).await.unwrap();
             ids.push(id);
@@ -179,7 +181,32 @@ impl World {
              finished_at = finished_at - interval '2 days'",
         )
         .await;
+        self.sql("UPDATE operations SET created_at = created_at - interval '2 days'").await;
     }
+
+    async fn a_month_later(&self) {
+        self.sql(
+            "UPDATE app_backup_sets SET created_at = created_at - interval '31 days', \
+             checked_at = checked_at - interval '31 days'",
+        )
+        .await;
+        self.sql("UPDATE operations SET created_at = created_at - interval '31 days'").await;
+        self.two_days_later().await;
+    }
+
+    /// An app is backed up when its turn comes.
+    async fn backs_up(&self) -> Value {
+        let orders = self.orders().await.into_iter();
+        let order = Self::only(orders.filter(|of| of["kind"] == "disks.backup").collect());
+        self.ends(&order, made(&order, &[])).await;
+        order
+    }
+}
+
+/// What an agent says of a check. `damaged`: what it has found.
+fn read(order: &Value, damaged: Value) -> Value {
+    assert_eq!(order["kind"], "disks.check");
+    json!({ "backup_id": Uuid::now_v7(), "blocks": 12, "bytes_read": 7000, "damaged": damaged })
 }
 
 fn now() -> String {
@@ -658,6 +685,128 @@ async fn in_the_servers_own_storage_a_set_has_a_key_of_its_own() {
     assert_eq!(of["storage"]["secret_access_key"], json!(Root::from_hex(&root).unwrap().secret_for(&key)));
     assert_eq!(of["keep"], json!({ "days": 3, "weeks": 0 }));
     assert_eq!(world.page(&notes).await["on_this_server"], json!(true));
+}
+
+#[tokio::test]
+async fn once_a_month_all_of_a_backup_is_read() {
+    let (world, _s3) = World::new().await;
+    let (notes, shop) = (world.app("Notes", &["data"]).await, world.app("Shop", &["data"]).await);
+    let never = json!({ "on": true, "last_at": null, "ok": null, "bytes": null });
+    world.tick().await;
+    world.backs_up().await;
+    world.backs_up().await;
+    assert!(world.orders().await.is_empty(), "all of it is new");
+
+    world.a_month_later().await;
+    world.tick().await;
+    let first = world.order().await;
+    assert_eq!(first["kind"], "disks.backup", "this night's backup goes first");
+    world.ends(&first, made(&first, &[])).await;
+    // It goes on beside the backup of another app.
+    let orders = world.orders().await;
+    let kinds: Vec<&str> = orders.iter().map(|of| of["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["disks.backup", "disks.check"]);
+    let (check, of) = (&orders[1], &orders[1]["params"]);
+    let fields: BTreeSet<&str> = of.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(fields, ["set_id", "newest", "storage", "encryption_key"].into());
+    assert_eq!(of["newest"], json!(true));
+    for same in ["set_id", "storage", "encryption_key"] {
+        assert_eq!(of[same], first["params"][same], "{same}");
+    }
+    let second = world.backs_up().await;
+    assert_eq!(world.order().await["id"], check["id"], "one check at a time");
+    assert_eq!((&world.page(&notes).await["check"], &world.page(&shop).await["check"]), (&never, &never));
+
+    world.ends(check, read(check, json!([]))).await;
+    let check = world.order().await;
+    assert_eq!(check["params"]["set_id"], second["params"]["set_id"]);
+    world.ends(&check, read(&check, json!([]))).await;
+    assert!(world.orders().await.is_empty());
+    for app in [&notes, &shop] {
+        let check = world.page(app).await["check"].clone();
+        assert_eq!((&check["on"], &check["ok"], &check["bytes"]), (&json!(true), &json!(true), &json!(7000)));
+        assert!(check["last_at"].is_string(), "{check}");
+    }
+
+    // Not in the next night, only after another month, and not of an app that is never checked.
+    world.two_days_later().await;
+    world.tick().await;
+    world.backs_up().await;
+    world.backs_up().await;
+    assert!(world.orders().await.is_empty());
+    world.a_month_later().await;
+    let r = world.app.patch(&notes.path(), &world.owner.auth, json!({ "check": false })).await;
+    assert_eq!((&r.body["check"]["on"], &r.body["check"]["ok"]), (&json!(false), &json!(true)));
+    world.tick().await;
+    world.backs_up().await;
+    world.backs_up().await;
+    let check = world.order().await;
+    let of = "SELECT environment_id FROM app_backup_sets WHERE id = $1::text::uuid";
+    let of = sqlx::query_scalar::<_, Uuid>(of).bind(check["params"]["set_id"].as_str().unwrap());
+    assert_eq!(of.fetch_one(&world.app.owner_db).await.unwrap(), shop.environment);
+    world.ends(&check, read(&check, json!([]))).await;
+    assert!(world.orders().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_check_that_comes_to_no_end_is_made_another_night() {
+    let (world, _s3) = World::new().await;
+    let notes = world.app("Notes", &["data"]).await;
+    world.tick().await;
+    world.backs_up().await;
+    world.a_month_later().await;
+    for _ in 0..3 {
+        world.tick().await;
+        world.backs_up().await;
+        let check = world.order().await;
+        assert_eq!(check["kind"], "disks.check");
+        world.fails(&check, "storage_unreachable: the bucket does not answer").await;
+        world.tick().await;
+        assert!(world.orders().await.is_empty(), "not once more in the same night");
+        assert_eq!(world.page(&notes).await["check"]["last_at"], Value::Null);
+        world.two_days_later().await;
+    }
+    world.tick().await;
+    world.backs_up().await;
+    assert!(world.orders().await.is_empty(), "that is enough for one month");
+    assert_eq!(world.count("SELECT count(*) FROM audit_events WHERE action = 'app.backup_damaged'").await, 0);
+    assert_eq!(world.count("SELECT count(*) FROM app_backup_sets").await, 1);
+}
+
+#[tokio::test]
+async fn what_is_damaged_is_saved_anew_at_once() {
+    let (world, _s3) = World::new().await;
+    let notes = world.app("Notes", &["data"]).await;
+    world.tick().await;
+    world.backs_up().await;
+    for times in 1..=2 {
+        world.a_month_later().await;
+        world.tick().await;
+        let before = world.backs_up().await;
+        let check = world.order().await;
+        let bytes = if times == 1 {
+            world.ends(&check, read(&check, json!([{ "object": "packs/x", "place": 4711 }]))).await;
+            json!(7000)
+        } else {
+            world.fails(&check, "damaged: lists/x is damaged at byte 52").await;
+            Value::Null
+        };
+        // With another key, and nothing of what was there before is used for it.
+        let anew = world.order().await;
+        assert_eq!((&anew["kind"], &anew["params"]["why"]), (&json!("disks.backup"), &json!("night")));
+        for other in ["set_id", "encryption_key"] {
+            assert_ne!(anew["params"][other], before["params"][other], "{other}");
+        }
+        let check = world.page(&notes).await["check"].clone();
+        assert_eq!((&check["ok"], &check["bytes"]), (&json!(false), &bytes));
+        assert_eq!(world.count("SELECT count(*) FROM audit_events WHERE action = 'app.backup_damaged'").await, times);
+
+        world.ends(&anew, made(&anew, &[])).await;
+        assert_eq!(world.page(&notes).await["check"]["last_at"], Value::Null, "nobody has read the new one yet");
+        assert!(world.orders().await.is_empty());
+        let ended = "SELECT count(*) FROM app_backup_sets WHERE ended_at IS NOT NULL AND damaged IS NOT NULL";
+        assert_eq!(world.count(ended).await, times);
+    }
 }
 
 #[tokio::test]

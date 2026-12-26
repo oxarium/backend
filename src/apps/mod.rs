@@ -3,6 +3,7 @@
 mod archive;
 pub mod backups;
 pub mod catalogue;
+pub mod checks;
 pub mod containers;
 pub mod disks;
 pub mod images;

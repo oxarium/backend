@@ -27,7 +27,7 @@ use crate::repo::compute::DeploymentRow;
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
-use super::restores;
+use super::{checks, restores};
 
 pub const BACKUP: &str = "disks.backup";
 
@@ -112,12 +112,16 @@ pub async fn turn(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppR
         match of.kind.as_str() {
             BACKUP => environments.extend(settle(conn, of).await?),
             restores::RESTORE => environments.extend(restores::settle(conn, of).await?),
+            checks::CHECK => checks::settle(conn, state, of).await?,
             _ => {}
         }
     }
     let ids: Vec<Uuid> = ended.iter().map(|of| of.id).collect();
     repo::app_backups::handled(&mut *conn, &ids).await?;
-    Ok(Turn { told: next(conn, state, node).await?, environments })
+    let told = next(conn, state, node).await?;
+    // Beside that, whatever it is.
+    let told = checks::next(conn, state, node).await? || told;
+    Ok(Turn { told, environments })
 }
 
 /// What a server was told about a place that the installation has no way into any more never reaches it
@@ -132,12 +136,12 @@ async fn give_up_moved(conn: &mut PgConnection, state: &AppState, node: Uuid) ->
     Ok(())
 }
 
-/// Gives a server the next thing to do, if it answers and has nothing to do. The caller holds it. `true`: it
-/// has something new to do.
+/// Gives a server the next backup or restore, if it answers and is at none. The caller holds it. `true`: it has
+/// something new to do.
 pub async fn next(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppResult<bool> {
     // None as well on a server whose installation goes on elsewhere: it writes nothing there any more.
     let Some(storage) = storage::of(&mut *conn, state).await? else { return Ok(false) };
-    let agent = repo::app_backups::idle(&mut *conn, node).await?;
+    let agent = repo::app_backups::idle(&mut *conn, node, &[BACKUP, restores::RESTORE]).await?;
     if !agent_knows(agent.as_deref(), DISKS_SINCE) {
         return Ok(false);
     }
@@ -199,7 +203,8 @@ pub async fn set_for(
     Ok(set)
 }
 
-async fn end(conn: &mut PgConnection, state: &AppState, set: &SetRow) -> AppResult<()> {
+/// Nobody writes to a set any more. It stays for some weeks, to restore from.
+pub async fn end(conn: &mut PgConnection, state: &AppState, set: &SetRow) -> AppResult<()> {
     let here = here(&state.config).is_some_and(|here| here == set.place.endpoint);
     let days = if here { ENDED_DAYS_HERE } else { ENDED_DAYS };
     Ok(repo::app_backups::end_set(&mut *conn, set.id, days).await?)
