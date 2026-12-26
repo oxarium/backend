@@ -117,6 +117,15 @@ fn authorize(access: &Access, caller: &Caller, row: &DatabaseRow, need: Need) ->
     }
 }
 
+/// The Postgres of the apps has no logins but theirs, and what is in it is the apps' own: nothing
+/// that the console opens in a project's database is there.
+fn not_for_apps(row: &DatabaseRow) -> AppResult<()> {
+    if row.kind == DatabaseKind::Apps {
+        return Err(AppError::not_found().with_detail("The Postgres of the apps does not have this."));
+    }
+    Ok(())
+}
+
 /// A live database and the caller's access to its workspace (`404` if the
 /// caller cannot see it).
 async fn database_access(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<(DatabaseRow, Access)> {
@@ -428,6 +437,7 @@ pub async fn request_download(
     use crate::db::downloads;
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
+    not_for_apps(&row)?;
     crate::db::storage::require(state)?;
     ensure_serving(&row)?;
     let out_of_range = |detail: &str| AppError::unprocessable(ErrorCode::RestoreTargetOutOfRange, detail);
@@ -775,6 +785,7 @@ fn ensure_serving(row: &DatabaseRow) -> AppResult<()> {
 pub async fn schema(state: &AppState, caller: &Caller, database_id: Uuid, place: &Place) -> AppResult<JsonText> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
+    not_for_apps(&row)?;
     ensure_serving(&row)?;
     console::schema(state, &row.db_ref, place).await
 }
@@ -1225,6 +1236,9 @@ pub async fn delete(state: &AppState, caller: &Caller, database_id: Uuid, confir
     if row.status == "deleting" {
         return Err(AppError::not_found());
     }
+    if row.kind == DatabaseKind::Apps && repo::app_databases::count_open(&mut *tx, row.id).await? > 0 {
+        return Err(AppError::conflict(ErrorCode::Conflict, "Apps of this workspace use it. Delete them first."));
+    }
     let effects = delete_locked(&mut tx, state, &row).await?;
     audit_db(&mut tx, &audit, &row, "database.deleted", json!({ "retention_days": spec::RETENTION_DAYS })).await?;
     effects.commit(state, tx).await?;
@@ -1517,10 +1531,11 @@ pub async fn restore_new(
     let (row, access) = database_access(state, caller, database_id).await?;
     let gate = authorize(&access, caller, &row, Need::Write)?;
     let Some(project_id) = row.project_id.filter(|_| row.kind == DatabaseKind::Project) else {
-        return Err(AppError::conflict(
-            ErrorCode::DatabaseExists,
-            "A Workspace DB is one per workspace: restore it in place.",
-        ));
+        let detail = match row.kind {
+            DatabaseKind::Apps => "The Postgres of the apps is one per workspace: restore it in place.",
+            _ => "A Workspace DB is one per workspace: restore it in place.",
+        };
+        return Err(AppError::conflict(ErrorCode::DatabaseExists, detail));
     };
     access.require_in_project(Action::EnvironmentWrite, project_id)?;
     ensure_enabled(state)?;
@@ -1669,6 +1684,7 @@ pub async fn rotate(
 ) -> AppResult<Outcome<()>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let gate = authorize(&access, caller, &row, Need::Write)?;
+    not_for_apps(&row)?;
     let role = parse_rotate_role(req.role.as_deref())?;
     let immediately = req.immediately.unwrap_or(false);
     let audit = AuditCtx::from_caller(caller);
@@ -1784,6 +1800,7 @@ pub async fn add_extension(
 ) -> AppResult<Outcome<ExtensionView>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let gate = authorize(&access, caller, &row, Need::Write)?;
+    not_for_apps(&row)?;
     let ext = parse_extension(name)?;
     let installed = ExtensionView { name: ext.as_str(), installed: true, version: None };
     if row.extensions.iter().any(|e| e == ext.as_str()) {
@@ -1835,6 +1852,7 @@ pub async fn remove_extension(
 ) -> AppResult<Outcome<()>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let gate = authorize(&access, caller, &row, Need::Write)?;
+    not_for_apps(&row)?;
     let ext = parse_extension(name)?;
     if !row.extensions.iter().any(|e| e == ext.as_str()) {
         return Err(AppError::conflict(ErrorCode::Conflict, "This extension is not installed."));
@@ -1939,6 +1957,7 @@ pub async fn query(
     let (row, access) = database_access(state, caller, database_id).await?;
     let (sql, read_only, max_rows, timeout_ms) = query_params(&req)?;
     let gate = authorize(&access, caller, &row, if read_only { Need::Connect } else { Need::Write })?;
+    not_for_apps(&row)?;
     let audit = AuditCtx::from_caller(caller);
     if gate == Gate::Approval {
         let print = fingerprint(&[
@@ -1988,6 +2007,7 @@ pub async fn query(
 pub async fn migrations_list(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Vec<AppliedMigration>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
+    not_for_apps(&row)?;
     ensure_serving(&row)?;
     let applied = user_migrations::applied(state, &row.db_ref).await?;
     let by: std::collections::HashMap<String, Option<Uuid>> =
@@ -2020,6 +2040,7 @@ pub async fn migrations_plan(
 ) -> AppResult<MigrationPlan> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Connect)?;
+    not_for_apps(&row)?;
     let files = migration_files(req)?;
     ensure_serving(&row)?;
     let applied = user_migrations::applied(state, &row.db_ref).await?;
@@ -2038,6 +2059,7 @@ pub async fn migrations_apply(
 ) -> AppResult<Outcome<MigrationResult>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let gate = authorize(&access, caller, &row, Need::Write)?;
+    not_for_apps(&row)?;
     let files = migration_files(req)?;
     ensure_serving(&row)?;
     let audit = AuditCtx::from_caller(caller);
@@ -2132,6 +2154,7 @@ pub async fn create_session(
     let ttl = i32::try_from(ttl).unwrap_or(3600);
     let need = if role == DbRole::Readonly { Need::Connect } else { Need::Write };
     let gate = authorize(&access, caller, &row, need)?;
+    not_for_apps(&row)?;
     let audit = AuditCtx::from_caller(caller);
     if gate == Gate::Approval {
         let print = fingerprint(&[b"database.session", role.as_str().as_bytes(), &ttl.to_be_bytes()]);
@@ -2216,6 +2239,7 @@ pub async fn revoke_session(state: &AppState, caller: &Caller, database_id: Uuid
 pub async fn tunnel_target(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<DatabaseRow> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Connect)?;
+    not_for_apps(&row)?;
     ensure_serving(&row)?;
     Ok(row)
 }
