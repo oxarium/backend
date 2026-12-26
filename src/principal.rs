@@ -49,6 +49,14 @@ impl Principal {
         }
     }
 
+    /// The account behind it: for a token the one that made it.
+    pub fn person(&self) -> Uuid {
+        match self {
+            Principal::Account(a) => a.account_id,
+            Principal::Token(t) => t.creator_id,
+        }
+    }
+
     pub fn is_token(&self) -> bool {
         matches!(self, Principal::Token(_))
     }

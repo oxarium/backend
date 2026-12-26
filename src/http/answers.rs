@@ -1,0 +1,498 @@
+//! Large answers that their client has not taken yet (contract README "Load shedding").
+//!
+//! An answer is made in memory, and its data stay there until the kernel has the last of them, however long its client
+//! takes. Above [`UNCOUNTED_MAX`] they are counted here for so long: at most [`BYTES_MAX`] on the console's listener,
+//! and [`PERSON_MAX`] of one person. Where there is no room for an answer `503 overloaded` goes out instead, if the
+//! request can be sent again without doing its work twice ([`crate::http::inflight::limit`]). What a database answers to
+//! the SQL console is counted from its first rows on, while it is read ([`Place::grow`]) and written ([`JsonText`]).
+//!
+//! Not here: what the kernel holds of an answer, each connection has a limit for that ([`crate::server`]); what is the
+//! same for everybody (the dashboard's files and all else outside `/v1/`); files that are passed on ([`InPieces`]).
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io::{self, Write};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes, HttpBody};
+use axum::response::{IntoResponse, Response};
+use http::header::CONTENT_TYPE;
+use hyper::body::{Frame, SizeHint};
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::http::inflight::note_shed;
+
+/// Bytes of the answers that are counted, on the listener.
+pub const BYTES_MAX: usize = 48 * 1024 * 1024;
+/// And of one person's, with every session and API token of theirs.
+pub const PERSON_MAX: usize = BYTES_MAX / 3;
+/// An answer is not counted up to this.
+pub const UNCOUNTED_MAX: usize = 16 * 1024;
+/// What an answer's place grows by at least.
+const STEP: usize = 256 * 1024;
+
+/// How long a request waits for the room that its answer may need ([`Answers::wait`]).
+const WAIT: Duration = Duration::from_secs(3);
+/// How often it looks.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// On an answer that is made while it is sent, however long it is (a response extension).
+#[derive(Clone, Copy, Debug)]
+pub struct InPieces;
+
+/// Whether an answer that has `own` bytes may take `more`, for somebody whose answers have `mine`, while `used` of
+/// [`BYTES_MAX`] is in use. A first answer needs nothing but room, and with nobody else's beside it, it may be longer
+/// than all of it: a database's schema is one answer, however large it is. More of them go up to [`PERSON_MAX`], and
+/// only into three quarters of the room: a few who do not take theirs leave the rest for the first ones of everybody
+/// else.
+fn may_take(used: usize, mine: usize, own: usize, more: usize) -> bool {
+    if mine == own {
+        return used == own || used + more <= BYTES_MAX;
+    }
+    mine + more <= PERSON_MAX && used + more <= BYTES_MAX / 4 * 3
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    bytes: usize,
+    /// By account; all who are not signed in are one.
+    people: HashMap<Option<Uuid>, usize>,
+}
+
+/// The large answers under way on one listener.
+#[derive(Clone, Debug, Default)]
+pub struct Answers {
+    counts: Arc<Mutex<Counts>>,
+}
+
+struct Held {
+    answers: Answers,
+    person: Option<Uuid>,
+    /// Changed only while the counts are locked.
+    bytes: AtomicUsize,
+}
+
+impl Held {
+    fn give_back(&self) {
+        let mut counts = self.answers.counts();
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
+        counts.bytes = counts.bytes.saturating_sub(bytes);
+        if let Some(mine) = counts.people.get_mut(&self.person) {
+            *mine = mine.saturating_sub(bytes);
+            if *mine == 0 {
+                counts.people.remove(&self.person);
+            }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// An answer's bytes, given back when its last copy is dropped.
+#[derive(Clone)]
+pub struct Place {
+    held: Arc<Held>,
+}
+
+impl Place {
+    /// Room for `bytes` in all, while the answer is still being read. `false`: there is none, and what it had is given
+    /// back; whoever reads the answer lets go of it. So of two that grow side by side one gets to its end.
+    pub fn grow(&self, bytes: usize) -> bool {
+        let room = bytes <= self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
+            || self.hold(bytes.next_multiple_of(STEP), false);
+        if !room {
+            self.held.give_back();
+        }
+        room
+    }
+
+    /// `anyway`: whether there is room or not.
+    fn hold(&self, bytes: usize, anyway: bool) -> bool {
+        let Held { answers, person, bytes: held } = &*self.held;
+        let mut counts = answers.counts();
+        let own = held.load(Ordering::Relaxed);
+        let more = bytes.saturating_sub(own);
+        let mine = counts.people.get(person).copied().unwrap_or(0);
+        if !anyway && !may_take(counts.bytes, mine, own, more) {
+            return false;
+        }
+        counts.bytes += more;
+        *counts.people.entry(*person).or_insert(0) += more;
+        held.store(own + more, Ordering::Relaxed);
+        true
+    }
+}
+
+/// The body of an answer that has a place: its data keep it until the last of them is written.
+struct Counted {
+    inner: Body,
+    place: Place,
+}
+
+/// Data of such an answer.
+struct Kept {
+    data: Bytes,
+    _place: Place,
+}
+
+impl AsRef<[u8]> for Kept {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl HttpBody for Counted {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        let kept = |data| Bytes::from_owner(Kept { data, _place: self.place.clone() });
+        Poll::Ready(frame.map(|frame| frame.map(|frame| frame.map_data(kept))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// An answer's text while it is written, in pieces of [`STEP`]. As one it would be copied whenever it has outgrown its
+/// room, and be there twice meanwhile.
+#[derive(Debug, Default)]
+pub struct JsonText {
+    /// What goes out ahead of all that is written.
+    pub before: Vec<u8>,
+    /// Pieces of [`STEP`], and the one that is not full yet.
+    full: Vec<Vec<u8>>,
+    last: Vec<u8>,
+}
+
+impl JsonText {
+    /// Without what goes before it.
+    pub fn length(&self) -> usize {
+        self.full.len() * STEP + self.last.len()
+    }
+
+    /// Takes back all that was written after the first `length` bytes.
+    pub fn truncate(&mut self, length: usize) {
+        if length < self.full.len() * STEP {
+            self.full.truncate(length / STEP + 1);
+            self.last = self.full.pop().unwrap_or_default();
+        }
+        self.last.truncate(length - self.full.len() * STEP);
+    }
+}
+
+impl Write for JsonText {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.last.len() == STEP {
+            self.full.push(std::mem::replace(&mut self.last, Vec::with_capacity(STEP)));
+        }
+        let taken = &bytes[..bytes.len().min(STEP - self.last.len())];
+        self.last.extend_from_slice(taken);
+        Ok(taken.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl IntoResponse for JsonText {
+    fn into_response(self) -> Response {
+        let pieces: Vec<_> = [self.before].into_iter().chain(self.full).chain([self.last]).collect();
+        ([(CONTENT_TYPE, "application/json")], Body::new(Pieces(pieces.into_iter()))).into_response()
+    }
+}
+
+/// The body of an answer that is there in pieces: each is let go of when it is written.
+struct Pieces(std::vec::IntoIter<Vec<u8>>);
+
+impl HttpBody for Pieces {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Ready(self.0.next().map(|piece| Ok(Frame::data(piece.into()))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_slice().is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.as_slice().iter().map(|piece| piece.len() as u64).sum())
+    }
+}
+
+/// The answer where there is no room for one.
+pub fn no_room() -> AppError {
+    note_shed("answers");
+    AppError::overloaded()
+}
+
+impl Answers {
+    fn counts(&self) -> MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place without bytes, for an answer that is counted while it is read ([`Place::grow`]) and then goes out in any
+    /// case: it goes with the answer as an extension.
+    pub fn begin(&self, person: Option<Uuid>) -> Place {
+        Place { held: Arc::new(Held { answers: self.clone(), person, bytes: AtomicUsize::new(0) }) }
+    }
+
+    /// A place for `bytes` of an answer to `person`, or `None` when there is no room. `anyway`: it goes out whether
+    /// there is room or not.
+    fn take(&self, person: Option<Uuid>, bytes: usize, anyway: bool) -> Option<Place> {
+        let place = self.begin(person);
+        place.hold(bytes, anyway).then_some(place)
+    }
+
+    /// Room for an answer of up to `bytes`, before the work for it that must not be done twice; it goes with the answer
+    /// as an extension. `503 overloaded` when there is none for [`WAIT`].
+    pub async fn wait(&self, person: Uuid, bytes: usize) -> AppResult<Place> {
+        let taken = async {
+            loop {
+                if let Some(place) = self.take(Some(person), bytes, false) {
+                    return place;
+                }
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        tokio::time::timeout(WAIT, taken).await.map_err(|_| no_room())
+    }
+
+    /// The answer to a request of `person` as it goes out, a large one with its place. `again`: the request may be sent
+    /// once more, and is asked to be where there is no room.
+    pub fn keep(&self, mut answer: Response, person: Option<Uuid>, again: bool) -> Response {
+        let length = answer.body().size_hint().exact().and_then(|length| usize::try_from(length).ok()).unwrap_or(0);
+        if length <= UNCOUNTED_MAX || answer.extensions().get::<InPieces>().is_some() {
+            return answer;
+        }
+        // What was kept free for it is given back: it counts as long as it has become.
+        let waited = answer.extensions_mut().remove::<Place>().is_some();
+        match self.take(person, length, waited || !again) {
+            Some(place) => answer.map(|inner| Body::new(Counted { inner, place })),
+            None => no_room().into_response(),
+        }
+    }
+
+    /// Bytes held now.
+    pub fn held(&self) -> usize {
+        self.counts().bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::Router;
+    use axum::middleware::from_fn_with_state;
+    use http::{StatusCode, Uri, header};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+
+    use super::*;
+    use crate::http::inflight::{InFlight, limit};
+
+    const MIB: usize = 1024 * 1024;
+
+    fn person(number: u8) -> Option<Uuid> {
+        Some(Uuid::from_bytes([number; 16]))
+    }
+
+    /// As many answers of 4 MiB as there is room for.
+    fn fill(answers: &Answers, person: Option<Uuid>) -> Vec<Place> {
+        std::iter::from_fn(|| answers.take(person, 4 * MIB, false)).take(100).collect()
+    }
+
+    #[test]
+    fn one_person_has_a_third_and_the_others_find_room() {
+        let answers = Answers::default();
+        let first = fill(&answers, person(1));
+        assert_eq!((first.len(), answers.held()), (4, PERSON_MAX));
+        // However many do so, whoever has nothing yet gets an answer while there is room.
+        let others = [person(2), None, person(3), person(4)].map(|person| fill(&answers, person));
+        assert_eq!(others.each_ref().map(Vec::len), [4, 1, 1, 1]);
+        assert_eq!(answers.held(), BYTES_MAX - 4 * MIB);
+        assert!(answers.take(person(5), 5 * MIB, false).is_none());
+        let last = answers.take(person(5), 4 * MIB, false);
+        assert!(last.is_some() && answers.take(person(6), 1, false).is_none());
+        // What is given back is there for the next.
+        drop((first, others));
+        assert_eq!(fill(&answers, person(5)).len(), 3);
+        drop(last);
+        assert!(answers.held() == 0 && answers.counts().people.is_empty());
+    }
+
+    #[test]
+    fn a_place_grows_while_there_is_room() {
+        let answers = Answers::default();
+        let place = answers.begin(person(1));
+        assert!(place.grow(UNCOUNTED_MAX) && answers.held() == 0, "a short one is not counted");
+        assert!(place.grow(UNCOUNTED_MAX + 1) && answers.held() == STEP);
+        assert!(place.grow(4 * MIB) && place.grow(MIB) && answers.held() == 4 * MIB, "it keeps what it has");
+        // The only one of its person: up to the last of the room. Another of theirs has what one person may have.
+        let other = answers.take(person(2), 4 * MIB, false);
+        assert!(place.grow(BYTES_MAX - 4 * MIB) && !place.grow(BYTES_MAX - 4 * MIB + 1));
+        drop((place, other));
+        let two = [answers.begin(person(1)), answers.begin(person(1))];
+        assert!(two[0].grow(4 * MIB) && two[1].grow(PERSON_MAX - 4 * MIB) && !two[1].grow(PERSON_MAX));
+        drop(two);
+        assert!(answers.held() == 0 && answers.counts().people.is_empty());
+    }
+
+    #[test]
+    fn of_two_that_grow_side_by_side_one_gets_to_its_end() {
+        let answers = Answers::default();
+        let two = [answers.begin(person(1)), answers.begin(person(1))];
+        let mut on = [true; 2];
+        // Each as long as all that one person may have.
+        for step in 1..=PERSON_MAX / STEP {
+            for (place, on) in two.iter().zip(&mut on) {
+                *on = *on && place.grow(step * STEP);
+            }
+        }
+        assert_eq!((on, answers.held()), ([false, true], PERSON_MAX));
+        drop(two);
+        assert!(answers.held() == 0 && answers.counts().people.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_text_is_written_in_pieces_and_read_as_one() {
+        let bytes: Vec<u8> = (0..3 * STEP + 7).map(|at| (at % 251) as u8).collect();
+        for length in [0, 10, STEP - 1, STEP, STEP + 1, 3 * STEP, 3 * STEP + 7] {
+            let mut text = JsonText { before: b"first".to_vec(), ..JsonText::default() };
+            text.write_all(&bytes).unwrap();
+            text.truncate(length);
+            assert_eq!(text.length(), length);
+            // It goes on where it was cut.
+            for some in bytes[length..].chunks(1000) {
+                text.write_all(some).unwrap();
+            }
+            assert_eq!((text.length(), text.full.len()), (bytes.len(), 3));
+            assert!(text.full.iter().chain([&text.last]).all(|piece| piece.capacity() <= STEP), "no room for nothing");
+            let body = text.into_response().into_body();
+            assert_eq!(body.size_hint().exact(), Some(5 + bytes.len() as u64));
+            let read = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            assert!(read.strip_prefix(b"first") == Some(&bytes[..]), "cut at {length}");
+        }
+    }
+
+    #[test]
+    fn a_first_answer_may_be_longer_than_all_the_room() {
+        let answers = Answers::default();
+        let schema = answers.take(person(1), BYTES_MAX + MIB, false);
+        assert!(schema.is_some());
+        assert!([person(1), person(2)].iter().all(|person| answers.take(*person, MIB, false).is_none()));
+    }
+
+    #[test]
+    fn an_answer_is_refused_only_where_its_request_may_be_sent_again() {
+        let answers = Answers::default();
+        let of = |length| Response::new(Body::from(vec![b'a'; length]));
+        let _all = answers.take(person(1), BYTES_MAX, false);
+        let refused = answers.keep(of(MIB), person(2), true);
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.headers().contains_key(header::RETRY_AFTER));
+        // Not counted: a short one, and one that is made while it is sent.
+        let mut pieces = of(MIB);
+        pieces.extensions_mut().insert(InPieces);
+        for answer in [of(UNCOUNTED_MAX), pieces] {
+            assert_eq!(answers.keep(answer, person(2), true).status(), StatusCode::OK);
+        }
+        // Its request has changed something.
+        let changed = answers.keep(of(MIB), person(2), false);
+        assert_eq!((changed.status(), answers.held()), (StatusCode::OK, BYTES_MAX + MIB));
+        // Room was kept free for it.
+        let mut waited = of(MIB);
+        waited.extensions_mut().insert(answers.take(person(3), 4 * MIB, true).unwrap());
+        let waited = answers.keep(waited, person(3), true);
+        assert_eq!((waited.status(), answers.held()), (StatusCode::OK, BYTES_MAX + 2 * MIB));
+    }
+
+    /// A listener whose every answer is as long as the path says, and the count of its answers.
+    async fn listening() -> (SocketAddr, Answers) {
+        let answers = Answers::default();
+        let limiter = InFlight::new("test", "/", 8).with_answers(answers.clone());
+        let app = Router::new()
+            .fallback(|uri: Uri| async move { vec![b'a'; uri.path()[1..].parse().unwrap()] })
+            .layer(from_fn_with_state(limiter, limit));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::server::serve(listener, app, std::future::pending()));
+        (addr, answers)
+    }
+
+    async fn ask(client: &mut TcpStream, length: usize) {
+        client.write_all(format!("GET /{length} HTTP/1.1\r\nhost: a\r\n\r\n").as_bytes()).await.unwrap();
+    }
+
+    /// Reads an answer to its end: the length of its body.
+    async fn read(client: &mut TcpStream) -> usize {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+        let mut body = vec![0; length];
+        client.read_exact(&mut body).await.unwrap();
+        assert!(body.iter().all(|byte| *byte == b'a'));
+        length
+    }
+
+    async fn until(answers: &Answers, held: usize) {
+        for _ in 0..200 {
+            if answers.held() == held {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{} bytes held, not {held}", answers.held());
+    }
+
+    #[tokio::test]
+    async fn an_answer_keeps_its_place_until_its_last_byte_is_written() {
+        let (addr, answers) = listening().await;
+        // The client's own kernel takes no more than about this, whatever the machine allows.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(200_000).unwrap();
+        let mut client = socket.connect(addr).await.unwrap();
+        // One after the other on the same connection, short ones and long ones.
+        for length in [20_000, 8 * MIB, 200_000, 0, 8 * MIB] {
+            ask(&mut client, length).await;
+            assert_eq!(read(&mut client).await, length);
+            until(&answers, 0).await;
+        }
+        // Two requests at once are answered in turn, the first one while nobody reads.
+        ask(&mut client, MIB).await;
+        ask(&mut client, 30_000).await;
+        client.readable().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(answers.held(), MIB);
+        assert_eq!((read(&mut client).await, read(&mut client).await), (MIB, 30_000));
+        until(&answers, 0).await;
+        // The client goes in the middle of its answer.
+        ask(&mut client, 8 * MIB).await;
+        client.read_u8().await.unwrap();
+        assert_eq!(answers.held(), 8 * MIB);
+        drop(client);
+        until(&answers, 0).await;
+    }
+}

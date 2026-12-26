@@ -1,5 +1,6 @@
 //! What the bodies of requests take of the server's memory while they arrive, on every path that takes one from
-//! somebody who is not signed in. The clients send in pieces, each once the server has read the one before.
+//! somebody who is not signed in. The clients send in pieces, each once the server has read the one before. And what
+//! large answers take until their clients have taken them.
 //!
 //! The server runs in a process of its own (this binary again, [`served`]), as `main` runs it: both listeners with
 //! `server::serve`. That process's memory is the measure, not our own counts; what the clients hold here is not in
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use common::{ORIGIN_OK, TestApp};
 use http::StatusCode;
+use oxarium_backend::http::answers::{BYTES_MAX, PERSON_MAX};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -36,10 +38,16 @@ const ONE_KIB: u64 = 1 << 10;
 const UNNAMED_KIB: u64 = 80 << 10;
 /// Requests sent at once: more than the server takes.
 const MANY: usize = 1_200;
+/// Large answers asked for at once: together more than the unit has.
+const ANSWERS: usize = 80;
+/// People who may ask for them.
+const PEOPLE: usize = 12;
 /// With a line this long a head is about as large as the HTTP router lets through.
 const FILL: usize = 31 << 10;
 /// Set for the server's process.
 const SERVED: &str = "OXARIUM_TEST_SERVED";
+/// What [`SERVED`] says when there is a long answer to ask for.
+const LONG: &str = "a long answer";
 /// Stands before what that process says to the test; the harness writes lines of its own.
 const SAYS: &str = "server: ";
 const SIGN_IN_HOST: &str = "kopi.auth.example.test";
@@ -154,7 +162,8 @@ async fn served() {
     let settings = format!("/v1/workspaces/{}/auth", owner.workspace_id);
     let on = app.put(&settings, &owner.auth, json!({ "enabled": true, "slug": "kopi" })).await;
     assert_eq!(on.status, StatusCode::OK, "{}", on.text);
-    if std::env::var(SERVED).unwrap() == "app" {
+    let served = std::env::var(SERVED).unwrap();
+    if served == "app" {
         let app_record = json!({
             "app_id": 1, "slug": "test", "html_url": "https://github.example/apps/test", "private_key": "",
             "webhook_secret": "test", "client_id": null, "client_secret": null, "registered_at": "2026-12-25T00:00:00Z"
@@ -169,6 +178,28 @@ async fn served() {
         addrs.push(listener.local_addr().unwrap().to_string());
         tokio::spawn(oxarium_backend::server::serve(listener, router, std::future::pending()));
     }
+    if served == LONG {
+        // 4 MiB, as the longest answer of the SQL console: the list of an environment's variables.
+        let (_, environment) = app.create_project(&owner.auth, owner.workspace_id, "shop").await;
+        sqlx::query(
+            "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, updated_by_type, updated_by_name) \
+             SELECT $1, 'LONG_' || g, 'k1', '\\x00', 'system', repeat('x', 65536) FROM generate_series(1, 64) g",
+        )
+        .bind(environment)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        addrs.push(format!("/v1/environments/{environment}/variables"));
+        let mut people = vec![owner.auth.clone()];
+        for n in 1..PEOPLE {
+            let email = format!("{n}@example.com");
+            people.push(app.add_member(&owner.auth, owner.workspace_id, &email, "developer").await.auth);
+        }
+        for person in people {
+            let common::Auth::Cookie(session) = person else { panic!("no session") };
+            addrs.push(session);
+        }
+    }
     println!("{SAYS}{}", addrs.join(" "));
     // Until the test has gone.
     tokio::task::spawn_blocking(|| std::io::stdin().lines().count()).await.unwrap();
@@ -179,14 +210,20 @@ struct Server {
     process: Child,
     api: SocketAddr,
     sign_in: SocketAddr,
+    /// The address of the long answer, and a session of each person who may ask for it.
+    long: Option<(String, Vec<String>)>,
 }
 
 impl Server {
     async fn start(app: bool) -> Self {
+        Self::start_with(if app { "app" } else { "no app" }).await
+    }
+
+    async fn start_with(served: &'static str) -> Self {
         tokio::task::spawn_blocking(move || {
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "a_body_takes_its_own_length", "--nocapture"])
-                .env(SERVED, if app { "app" } else { "no app" })
+                .env(SERVED, served)
                 // As its unit and its image have it.
                 .env("MIMALLOC_PURGE_DELAY", "0")
                 .stdin(Stdio::piped())
@@ -194,10 +231,11 @@ impl Server {
                 .spawn()
                 .unwrap();
             let mut says = BufReader::new(process.stdout.take().unwrap());
-            let addrs = next_line(&mut says);
+            let line = next_line(&mut says);
             std::thread::spawn(move || says.lines().count());
-            let (api, sign_in) = addrs.split_once(' ').unwrap();
-            Self { process, api: api.parse().unwrap(), sign_in: sign_in.parse().unwrap() }
+            let mut said = line.split(' ').map(str::to_owned);
+            let [api, sign_in] = [said.next(), said.next()].map(|addr| addr.unwrap().parse().unwrap());
+            Self { process, api, sign_in, long: said.next().map(|path| (path, said.collect())) }
         })
         .await
         .unwrap()
@@ -370,6 +408,67 @@ async fn asked(server: &Server, to: &To) -> u16 {
     std::str::from_utf8(&answer[9..]).unwrap().parse().unwrap()
 }
 
+/// A request for the long answer from the person with this number, at the address `n`.
+async fn ask_long(server: &Server, person: usize, n: usize, small: bool) -> TcpStream {
+    let (path, sessions) = server.long.as_ref().unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if small {
+        socket.set_recv_buffer_size(4_096).unwrap();
+    }
+    let mut client = socket.connect(server.api).await.unwrap();
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nhost: {}\r\nx-forwarded-for: 198.51.100.{n}\r\ncookie: sid={}\r\n\r\n",
+        LOGIN.host, sessions[person]
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client
+}
+
+/// The status of an answer and, when it is read to its end, how long its body is.
+async fn answer(client: &mut TcpStream, to_its_end: bool) -> (u16, usize) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(client.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
+    if to_its_end {
+        let mut body = vec![0; length];
+        client.read_exact(&mut body).await.unwrap();
+        assert!(body.starts_with(b"{") && body.ends_with(b"}"));
+    }
+    (head[9..12].parse().unwrap(), length)
+}
+
+/// [`ANSWERS`] clients of the first `people` people, each at an address of its own, that ask for the long answer at once
+/// and take no more of it than its head: what the process and the kernel at the server's ends had for them, and the
+/// clients.
+async fn leave(server: &Server, people: usize) -> (Took, Vec<TcpStream>) {
+    let before = server.kib();
+    let mut took = Took::default();
+    let mut clients = Vec::new();
+    for n in 0..ANSWERS {
+        clients.push(ask_long(server, n % people, 1 + n, true).await);
+    }
+    let by = Instant::now() + Duration::from_secs(60);
+    for client in &mut clients {
+        // The head of each answer comes once it is made.
+        while tokio::time::timeout(Duration::from_millis(20), client.peek(&mut [0; 12])).await.is_err() {
+            took.look(server, before);
+            assert!(Instant::now() < by, "no answer");
+        }
+        took.look(server, before);
+        let (status, _) = answer(client, false).await;
+        *took.answered.entry(status).or_insert(0) += 1;
+    }
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        took.look(server, before);
+        took.most = took.most.max(server.kib().saturating_sub(before) + queued(&server.ports())[0] / 1024);
+    }
+    (took, clients)
+}
+
 /// One test, its phases in turn: the server's process runs it too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_body_takes_its_own_length() {
@@ -423,5 +522,26 @@ async fn a_body_takes_its_own_length() {
     let after = [asked(&server, &LOGIN).await, asked(&server, &GITHUB_APP).await, asked(&server, &SIGN_IN).await];
     println!("afterwards: {} MiB, answers {after:?}", server.kib() / 1024);
     assert!(after.iter().all(|status| (200..500).contains(status)), "{after:?}");
+    for (people, most) in [(1, PERSON_MAX), (PEOPLE, BYTES_MAX)] {
+        let server = Server::start_with(LONG).await;
+        let (took, clients) = leave(&server, people).await;
+        say(format!("{ANSWERS} answers of 4 MiB that {people} people do not take"), &took, UNIT_KIB - NORMAL_KIB);
+        // Who got none may ask again.
+        assert!(took.answered.keys().all(|status| [200, 503].contains(status)), "{:?}", took.answered);
+        assert!(took.answered[&200] * (4 << 20) <= most, "{:?}", took.answered);
+        if people == 1 {
+            // Another person notices nothing.
+            let other = answer(&mut ask_long(&server, 1, 200, false).await, true).await;
+            assert!(other.0 == 200 && other.1 > 4 << 20, "{other:?}");
+        }
+        // Once the clients are gone, so are their answers.
+        drop(clients);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..20 {
+            let next = answer(&mut ask_long(&server, 0, 1, false).await, true).await;
+            assert!(next.0 == 200 && next.1 > 4 << 20, "{next:?}");
+        }
+        println!("afterwards: {} MiB", server.kib() / 1024);
+    }
     assert!(wrong.is_empty(), "too much memory: {wrong:#?}");
 }

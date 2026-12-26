@@ -2,16 +2,17 @@
 //! console, temporary logins, the CLI tunnel, the Workspace DB and the
 //! operator endpoints.
 
-use axum::Json;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{OptionalFromRequestParts, Path, Query, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use http::header::ORIGIN;
 use http::request::Parts;
 use http::{HeaderMap, StatusCode};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::db::console::RESULT_MAX_BYTES;
 use crate::db::model::{
     AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MaintenanceRequest, MoveDatabaseRequest,
     PutAccessRequest, QueryRequest, RestoreNewRequest, RestoreRequest, RevealCredentialsRequest,
@@ -281,7 +282,9 @@ pub async fn schema(
     Auth(caller): Auth,
     Path(database_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::schema(&state, &caller, path_id(&database_id)?).await?))
+    let place = state.answers.begin(Some(caller.principal.person()));
+    let schema = service::schema(&state, &caller, path_id(&database_id)?, &place).await?;
+    Ok((Extension(place), Json(schema)))
 }
 
 pub async fn query(
@@ -292,7 +295,18 @@ pub async fn query(
     ApiJson(req): ApiJson<QueryRequest>,
 ) -> AppResult<Response> {
     let approval = approval.map(|a| a.0);
-    Ok(held(service::query(&state, &caller, path_id(&database_id)?, approval, req).await?, StatusCode::OK))
+    let person = caller.principal.person();
+    // A statement that writes must not run a second time because there was no room for its answer.
+    let place = if req.read_only == Some(false) {
+        state.answers.wait(person, RESULT_MAX_BYTES).await?
+    } else {
+        state.answers.begin(Some(person))
+    };
+    let answer = match service::query(&state, &caller, path_id(&database_id)?, approval, req, &place).await? {
+        Outcome::Applied(answer) => answer.into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    };
+    Ok((Extension(place), answer).into_response())
 }
 
 pub async fn list_migrations(
