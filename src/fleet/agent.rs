@@ -597,6 +597,7 @@ fn inject_database_memory(
     let knows = crate::fleet::agent_knows(agent_version, crate::fleet::CPU_SHARE_SINCE);
     let edition = state.config.console.edition;
     for inst in instances.iter_mut().filter(|i| i.kind == "postgres") {
+        let apps = inst.spec["kind"] == "apps";
         let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut) else { continue };
         let Some(memory_bytes) = resources.get("memory_bytes").and_then(Value::as_i64) else { continue };
         if let Some(max) = crate::limits::database_memory_max(edition, memory_bytes, node_memory_bytes, knows) {
@@ -613,6 +614,12 @@ fn inject_database_memory(
             own.remove("effective_cache_size");
             own.remove("autovacuum_naptime");
             own.extend(server);
+            if apps {
+                own.insert(
+                    "max_connections".to_owned(),
+                    json!(crate::limits::app_max_connections(edition, memory_bytes)),
+                );
+            }
         }
     }
 }
