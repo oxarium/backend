@@ -3,12 +3,14 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use axum::body::Bytes;
+use axum::RequestExt;
+use axum::body::{Bytes, HttpBody};
 use axum::extract::{FromRequest, FromRequestParts, Request};
-use bytes::BytesMut;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use http::request::Parts;
 use http::{HeaderMap, StatusCode};
+use http_body_util::{BodyExt, LengthLimitError};
+use hyper::body::Frame;
 use serde::de::DeserializeOwned;
 
 use crate::error::{AppError, AppResult, FieldError};
@@ -197,15 +199,27 @@ pub fn is_json_content_type(headers: &HeaderMap) -> bool {
 }
 
 /// A body whole and in one buffer, within the route's limit. `Bytes` as an extractor would keep the pieces it arrives
-/// in ([`crate::http::bodies::whole`]).
+/// in ([`crate::http::bodies::whole`]). The buffer has room at once for the length the request names, within that
+/// limit too: a body that outgrows its buffer is copied into a larger one each time. Room that nothing was written to
+/// takes no memory; where there is none, the buffer grows with what comes.
 pub async fn read_body(req: Request) -> AppResult<Bytes> {
-    BytesMut::from_request(req, &()).await.map(BytesMut::freeze).map_err(|rejection| {
-        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            AppError::payload_too_large()
-        } else {
-            AppError::bad_request("The request body could not be read.")
+    let mut body = req.into_limited_body();
+    let mut whole = Vec::new();
+    let _ = whole.try_reserve_exact(usize::try_from(body.size_hint().lower()).unwrap_or(0));
+    while let Some(frame) = body.frame().await {
+        match frame.map(Frame::into_data) {
+            Ok(Ok(piece)) => whole.extend_from_slice(&piece),
+            Ok(Err(_)) => {}
+            Err(err) if too_long(&err) => return Err(AppError::payload_too_large()),
+            Err(_) => return Err(AppError::bad_request("The request body could not be read.")),
         }
-    })
+    }
+    Ok(Bytes::from(whole))
+}
+
+/// Whether a body ended because it is longer than its route allows.
+fn too_long(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |err| err.source()).any(|err| err.is::<LengthLimitError>())
 }
 
 /// Parses a JSON body; `T` may borrow from it. `400` for malformed JSON,
@@ -298,6 +312,20 @@ mod tests {
         let pieces = crate::http::bodies::tests::Pieces::default();
         let read = read_body(Request::new(pieces.body(3_000))).await;
         assert_eq!((read.ok().map(|bytes| bytes.len()), pieces.most()), (Some(3_000), 1));
+    }
+
+    #[tokio::test]
+    async fn a_body_is_whole_or_refused() {
+        // axum's own limit, 2 MiB, where a route names none.
+        for length in [0, 10, 300_000, 2 << 20] {
+            let read = read_body(Request::new(axum::body::Body::from("x".repeat(length)))).await;
+            assert_eq!(read.ok().map(|bytes| bytes.len()), Some(length));
+        }
+        let read = read_body(Request::new(axum::body::Body::from("x".repeat((2 << 20) + 1)))).await;
+        assert_eq!(read.err().map(|err| err.status()), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        let broken = futures_util::stream::iter([Ok("x"), Err(std::io::Error::other("gone"))]);
+        let read = read_body(Request::new(axum::body::Body::from_stream(broken))).await;
+        assert_eq!(read.err().map(|err| err.status()), Some(StatusCode::BAD_REQUEST));
     }
 
     #[test]
