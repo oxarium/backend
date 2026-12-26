@@ -415,7 +415,10 @@ impl DeploymentStatus {
     }
 }
 
-text_enum!(DatabaseKind { Project => "project", Workspace => "workspace" });
+text_enum!(
+    /// `apps` is the one Postgres of a workspace's apps from compose files (contract apps.md).
+    DatabaseKind { Project => "project", Workspace => "workspace", Apps => "apps" }
+);
 
 text_enum!(DatabaseTier { Free => "free", Paid => "paid" });
 

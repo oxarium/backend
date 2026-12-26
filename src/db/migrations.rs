@@ -244,9 +244,11 @@ pub const ENDED_ACCOUNTS: &str = "views_0006_ended_accounts";
 pub const PREVIEW_LEDGERS: &str = "views_0004_preview_ledgers";
 
 /// The migrations a database of `kind` needs, in order (`auth`: the
-/// workspace has end-user sign-in enabled).
+/// workspace has end-user sign-in enabled). The Postgres of the apps needs none.
 pub fn for_kind(kind: DatabaseKind, auth: bool) -> impl Iterator<Item = &'static SystemMigration> {
-    MIGRATIONS.iter().filter(move |m| (!m.workspace_only || kind == DatabaseKind::Workspace) && (!m.auth_only || auth))
+    MIGRATIONS.iter().filter(move |m| {
+        kind != DatabaseKind::Apps && (!m.workspace_only || kind == DatabaseKind::Workspace) && (!m.auth_only || auth)
+    })
 }
 
 pub fn count(kind: DatabaseKind, auth: bool) -> usize {

@@ -59,6 +59,7 @@ pub const SAVED: &[&str] = &[
     "analytics_settings",
     "analytics_shards",
     "api_tokens",
+    "app_databases",
     "app_sources",
     "approvals",
     "audit_events",

@@ -1988,7 +1988,7 @@ pub async fn migration_candidates(
          FROM databases d JOIN instances i ON i.id = d.instance_id JOIN nodes n ON n.id = i.node_id \
          LEFT JOIN workspace_auth a ON a.workspace_id = d.workspace_id AND a.enabled AND d.kind = 'workspace' \
          WHERE d.status = 'ready' AND d.op IS NULL AND i.state = 'running' AND i.state_generation = i.generation \
-           AND n.health = 'healthy' \
+           AND n.health = 'healthy' AND d.kind <> 'apps' \
            AND (SELECT count(*) FROM database_system_migrations m WHERE m.database_id = d.id) \
                < CASE WHEN d.kind <> 'workspace' THEN $1 WHEN a.workspace_id IS NOT NULL THEN $3 ELSE $2 END \
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.database_id = d.id \
