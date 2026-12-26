@@ -75,6 +75,7 @@ pub struct Request<'a> {
     pub url: &'a str,
     pub headers: Vec<(&'static str, String)>,
     pub body: Option<Bytes>,
+    /// How long the answer may be; at 0 only its head is read, however long it is.
     pub max_bytes: usize,
     pub timeout: Duration,
     /// Instead of the web PKI: a connector with more roots ([`tls_with_roots`]).
@@ -470,7 +471,7 @@ where
     let result = async {
         let response = sender.send_request(request).await.map_err(io)?;
         let (parts, body) = response.into_parts();
-        let (body, room) = whole(body, max_bytes).await?;
+        let (body, room) = if max_bytes == 0 { (Bytes::new(), None) } else { whole(body, max_bytes).await? };
         Ok(Response { status: parts.status, headers: parts.headers, body, max_bytes, _room: room })
     }
     .await;
@@ -664,6 +665,13 @@ mod tests {
 
         assert_eq!(asked(saying(&"a".repeat(max + 1)), max).await.unwrap_err(), FetchError::TooLarge);
         assert_eq!(ROOM.available_permits(), ROOM_KIB);
+
+        // Who only wants to know how it went is told, whatever comes after that.
+        let head = asked(saying(&"a".repeat(max + 1)), 0).await.unwrap();
+        assert_eq!(
+            (head.status, head.header("content-length"), head.body.len()),
+            (hyper::StatusCode::OK, Some("262145"), 0)
+        );
     }
 
     #[tokio::test]
