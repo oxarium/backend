@@ -8,6 +8,7 @@ pub mod analytics;
 pub mod analytics_delivery;
 pub mod app_catalogue;
 pub mod approvals;
+pub mod apps;
 pub mod attributes;
 pub mod auth;
 pub mod billing;

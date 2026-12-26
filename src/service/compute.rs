@@ -62,8 +62,8 @@ fn name_taken() -> AppError {
     AppError::conflict(ErrorCode::NameTaken, "A service with this name already exists in the project.")
 }
 
-pub fn too_many_services() -> AppError {
-    AppError::conflict(ErrorCode::Conflict, format!("A project has at most {} services.", repo::compute::MAX_SERVICES))
+pub fn too_many_services(most: i64) -> AppError {
+    AppError::conflict(ErrorCode::Conflict, format!("A project has at most {most} services."))
 }
 
 fn config_errors(errors: Vec<config::KeyError>) -> AppResult<()> {
@@ -136,8 +136,9 @@ pub async fn create_service(
     let mut tx = state.db.begin().await?;
     // Serializes creations in one project (the count below).
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
-    if repo::compute::service_count(&mut *tx, project.id).await? >= repo::compute::MAX_SERVICES {
-        return Err(too_many_services());
+    let (services, most) = repo::compute::service_room(&mut *tx, project.id).await?;
+    if services >= most {
+        return Err(too_many_services(most));
     }
     let stored = cfg.to_stored();
     let row = match repo::compute::insert_service(

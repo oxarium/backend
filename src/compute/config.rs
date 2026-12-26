@@ -568,6 +568,11 @@ impl FileError {
     }
 }
 
+/// Whether a service with this stored configuration comes from a compose file ([`crate::service::apps`]).
+pub fn of_a_compose_file(config: &Value) -> bool {
+    config.get("compose").is_some_and(Value::is_object)
+}
+
 pub fn is_service_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()

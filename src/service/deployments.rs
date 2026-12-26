@@ -1,8 +1,9 @@
 //! Deployments (compute.md "Deployments", "Promote and rollback").
 //!
-//! Releases images that already exist: `source.type = images`, and the
-//! images of an earlier deployment (promote, rollback, restart). Sources
-//! that need a build answer `409 builds_unavailable`. Migration files and
+//! Releases images that already exist: `source.type = images`, those of a
+//! compose file ([`crate::service::apps`]), and the images of an earlier
+//! deployment (promote, rollback, restart). Sources that need a build answer
+//! `409 builds_unavailable`. Migration files and
 //! the seed are stored with the deployment; the controller plans and runs
 //! them (compute.md "Migrations (DB-04)").
 //!
@@ -410,6 +411,9 @@ fn resolve(file: Option<File>, existing: &[ServiceRow]) -> Result<Resolved, Stri
     let Some(mut file) = file else { return Ok(out) };
     for (name, service) in file.services.iter_mut() {
         match existing.iter().find(|s| s.name == *name) {
+            Some(row) if config::of_a_compose_file(&row.config) => {
+                return Err(format!("oxarium.toml: `services.{name}` is a service of the project's compose file"));
+            }
             Some(row) => {
                 if service.kind.is_some_and(|kind| kind != row.kind) {
                     return Err(format!(
@@ -456,14 +460,16 @@ pub async fn create(
     access.require_in_project(Action::DeploymentWrite, env_ref.project_id)?;
     ensure_enabled(state)?;
 
-    let Some(source) = req.source else { return Err(AppError::field("source", "required")) };
-    match source.kind.as_deref() {
+    let Some(mut source) = req.source else { return Err(AppError::field("source", "required")) };
+    let of_a_file = match source.kind.as_deref() {
         None => return Err(AppError::field("source.type", "required")),
-        Some("images" | "git" | "upload") => {}
+        Some("images" | "git" | "upload") => false,
+        Some("compose") if crate::apps::on(&state.config) => true,
         Some(_) => return Err(AppError::field("source.type", "invalid_format")),
-    }
-    let needs_build = source.kind.as_deref() != Some("images");
+    };
+    let needs_build = matches!(source.kind.as_deref(), Some("git" | "upload"));
     let mut errors = Vec::new();
+    let file = of_a_file.then(|| crate::service::apps::Given::read(&mut source, &mut errors));
     // `preview { branch }` on the production environment: the deployment
     // goes to that branch's preview environment.
     let preview_branch = match req.preview.as_ref() {
@@ -492,6 +498,8 @@ pub async fn create(
         if !images.is_empty() {
             errors.push(FieldError::new("source.images", "invalid_value"));
         }
+    } else if of_a_file {
+        // The file names them.
     } else if images.is_empty() {
         errors.push(FieldError::new("source.images", "required"));
     } else if images.len() > MAX_IMAGES {
@@ -531,6 +539,10 @@ pub async fn create(
     }
     if let Some(build) = upload {
         return create_build(state, caller.principal.is_token(), &audit, &env_ref, build, git).await;
+    }
+    if let Some(file) = file {
+        let id = crate::service::apps::deploy_file(state, caller, &access, &env_ref, file, git).await?;
+        return Ok(DeploymentCreated { deployment: load_view(state, id).await?, upload: None });
     }
     let input = Images {
         images,
@@ -630,16 +642,30 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
         Ok(resolved) => {
             let known =
                 |name: &str| existing.iter().any(|s| s.name == name) || resolved.create.iter().any(|(n, ..)| n == name);
+            // The images of a compose file stand in it, and so do their disks and everything else.
+            let of_a_file =
+                |name: &str| existing.iter().any(|s| s.name == name && config::of_a_compose_file(&s.config));
+            let code = |name: &str| match (known(name), of_a_file(name)) {
+                (false, _) => Some("unknown_service"),
+                (true, true) => Some("not_allowed"),
+                (true, false) => None,
+            };
             let unknown: Vec<FieldError> = images
                 .keys()
-                .filter(|name| !known(name))
-                .map(|name| FieldError::new(format!("source.images.{name}"), "unknown_service"))
+                .filter_map(|name| Some(FieldError::new(format!("source.images.{name}"), code(name)?)))
                 .collect();
-            let too_many =
-                existing.len() + resolved.create.len() > usize::try_from(repo::compute::MAX_SERVICES).unwrap_or(10);
+            let (there, most) = repo::compute::service_room(&mut *tx, env.project_id).await?;
+            let too_many = !resolved.create.is_empty()
+                && there.saturating_add(i64::try_from(resolved.create.len()).unwrap_or(i64::MAX)) > most;
             if input.fill.is_some() && (!unknown.is_empty() || too_many) {
                 // Nobody waits for an answer: the built deployment fails.
                 let detail = match unknown.first() {
+                    Some(first) if first.code == "not_allowed" => {
+                        format!(
+                            "the build produced `{}`, which is a service of the project's compose file",
+                            first.field
+                        )
+                    }
                     Some(first) => {
                         format!("the build produced `{}`, which is not a service of the project", first.field)
                     }
@@ -649,7 +675,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
             } else if !unknown.is_empty() {
                 return Err(AppError::validation(unknown));
             } else if too_many {
-                return Err(crate::service::compute::too_many_services());
+                return Err(crate::service::compute::too_many_services(most));
             }
             for (id, root, cfg, keys) in resolved.update.iter().filter(|_| failure.is_none()) {
                 if let Some(updated) =
@@ -782,6 +808,69 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
     let id = row.id;
     Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
     Ok(Some(id))
+}
+
+/// A service of a compose file with its image, as the next deployment starts it.
+pub struct AppService {
+    pub id: Uuid,
+    pub name: String,
+    /// Another one than its definition has when a new version of the file changes it.
+    pub kind: ServiceKind,
+    pub image: String,
+    pub image_bytes: i64,
+    pub config: Value,
+}
+
+/// The services that a compose file starts together ([`crate::service::apps`]).
+pub struct App {
+    pub source_id: Uuid,
+    pub services: Vec<AppService>,
+    pub by_token: bool,
+    pub git: Option<Value>,
+}
+
+/// Records their deployment. The caller holds the environment's lock and has written the source.
+pub async fn release_app(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    app: App,
+) -> AppResult<DeploymentRow> {
+    let names: Vec<String> = app.services.iter().map(|service| service.name.clone()).collect();
+    let planned = |service: AppService| Planned {
+        service_id: service.id,
+        name: service.name,
+        kind: service.kind,
+        image: service.image,
+        runtime: spec::CONTAINER_RUNTIME.to_owned(),
+        config: service.config,
+        reused: false,
+        builder: None,
+        start: None,
+        image_bytes: Some(service.image_bytes),
+        duration_ms: None,
+    };
+    let by_setting = repo::settings::production_needs_approval(&mut *conn, env.project_id).await?;
+    let plan = Plan {
+        env,
+        source_type: "compose",
+        source_deployment_id: None,
+        source_kind: None,
+        app_source_id: Some(app.source_id),
+        git: app.git,
+        config_text: None,
+        release_command: None,
+        needs_approval: env.kind == EnvironmentKind::Production && (app.by_token || by_setting),
+        schema_newer: false,
+        failure: None,
+        services: app.services.into_iter().map(planned).collect(),
+        by: &audit.actor,
+        fill: None,
+    };
+    let row = insert_plan(&mut *conn, state, &plan).await?;
+    audit_created(conn, audit, env, &row, "deployment.created", json!({ "services": names })).await?;
+    Ok(row)
 }
 
 /// A build ended well: the deployment takes its images, the configuration

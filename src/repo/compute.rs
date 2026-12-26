@@ -15,6 +15,8 @@ use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, Servi
 pub const HTTP_ROUTES_CHANNEL: &str = "oxarium_http_routes";
 pub const SERVICE_NAME_CONSTRAINT: &str = "services_project_name_key";
 pub const MAX_SERVICES: i64 = 10;
+/// The same of a project that is an app from a compose file.
+pub const MAX_APP_SERVICES: i64 = 30;
 pub const CRON_RUNS_KEPT: i64 = 100;
 
 // ------------------------------------------------------------------ environments
@@ -138,6 +140,22 @@ pub async fn lock_service(conn: &mut PgConnection, id: Uuid) -> Result<Option<Se
         .bind(id)
         .fetch_optional(conn)
         .await
+}
+
+/// How many services a project has, and how many it may have. One that a new version of its compose
+/// file has left out counts no more ([`crate::repo::apps`]).
+pub async fn service_room(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM services s WHERE s.project_id = $1 \
+                 AND (NOT s.config ? 'compose' \
+                      OR EXISTS (SELECT 1 FROM service_runtimes r WHERE r.service_id = s.id))), \
+                CASE WHEN EXISTS (SELECT 1 FROM project_apps a WHERE a.project_id = $1) THEN $2 ELSE $3 END",
+    )
+    .bind(project_id)
+    .bind(MAX_APP_SERVICES)
+    .bind(MAX_SERVICES)
+    .fetch_one(db)
+    .await
 }
 
 pub async fn service_count(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<i64, sqlx::Error> {
