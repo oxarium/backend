@@ -1199,9 +1199,15 @@ async fn approval_gated_retry_and_applied_approvals() {
     held.assert(StatusCode::ACCEPTED, "");
     let told = held.body["resource"]["detail"].as_str().unwrap();
     assert!(told.starts_with("[the first 240 of 445 characters] DELETE FROM notes"), "{told}");
-    app.post(&format!("/v1/approvals/{}/reject", uuid_at(&held.body, "/id")), &c.owner.auth, json!({}))
-        .await
-        .assert(StatusCode::OK, "");
+    // And then all of it, where there is one approval. A list has the beginning only.
+    let asked = held.id_at("/id");
+    let one = app.get(&format!("/v1/approvals/{asked}"), &c.owner.auth).await;
+    assert_eq!((&held.body["resource"]["sql"], &one.body["resource"]["sql"]), (&json!(long), &json!(long)));
+    let all = app.get(&format!("/v1/workspaces/{}/approvals", c.owner.workspace_id), &c.owner.auth).await;
+    all.assert(StatusCode::OK, "");
+    let listed = all.body["data"].as_array().unwrap().iter().find(|a| a["id"] == json!(asked)).unwrap();
+    assert_eq!((&listed["resource"]["sql"], &listed["resource"]["detail"]), (&Value::Null, &json!(told)));
+    app.post(&format!("/v1/approvals/{asked}/reject"), &c.owner.auth, json!({})).await.assert(StatusCode::OK, "");
     // The matching retry runs once.
     let done = retry(token.clone(), write.clone(), approval.to_string()).await;
     done.assert(StatusCode::OK, "");
