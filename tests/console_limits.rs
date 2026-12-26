@@ -40,6 +40,9 @@ static TURN: Mutex<()> = Mutex::const_new(());
 /// what they may keep of it while they go on.
 const AT_ONCE_KIB: u64 = 8 << 10;
 const KEPT_KIB: u64 = 3 << 10;
+/// The same where an answer was begun: its first piece stays, and with it a page of the allocator, which is 4 MiB long.
+/// The row, as it was sent and as a value, takes more than that for each of the two.
+const KEPT_BEGUN_KIB: u64 = 6 << 10;
 
 /// Whether this is the process that `test` has for itself. If not, it runs there to its end.
 fn alone(test: &str) -> bool {
@@ -241,7 +244,10 @@ async fn a_database_may_say_much() {
     let row = r"SELECT CASE WHEN g = 1 THEN repeat(E'\x01', 4000000) WHEN g < 30 THEN repeat('x', 1000)
                 ELSE pg_sleep(2)::text END FROM generate_series(1, 30) g";
     let ((answers, _), kept) = tokio::join!(c.twice(row), c.kept(before));
-    check(kept <= KEPT_KIB, format!("a row of 4 MB that is not answered: {kept} KiB while the statement goes on"));
+    check(
+        kept <= KEPT_BEGUN_KIB,
+        format!("a row of 4 MB that is not answered: {kept} KiB while the statement goes on"),
+    );
     assert!(answers.iter().all(|said| said.status == StatusCode::OK && said.body["truncated"] == true));
 
     // Where the others leave no room for a row it is not read.
