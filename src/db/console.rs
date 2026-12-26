@@ -15,6 +15,7 @@ use crate::db::pgwire::{Column, PgConn, PgError, StatementResult, TakeRows, buil
 use crate::db::spec::DATABASE_NAME;
 use crate::error::{AppError, AppResult};
 use crate::http::answers::{JsonText, Place, no_room};
+use crate::http::inflight::note_change_recorded;
 use crate::state::AppState;
 
 /// Result bytes kept per query (`truncated` beyond): of its rows, as they are sent and as they are answered.
@@ -331,7 +332,11 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<JsonTe
             // statements like VACUUM work as in psql.
             let session_timeout = format!("SET statement_timeout = {}", req.timeout_ms);
             match conn.run(&[&session_timeout], 0, 0, 0).await {
-                Ok(_) => conn.run_into(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES, &mut rows).await,
+                Ok(_) => {
+                    // Whatever becomes of its answer, no client is asked to send it a second time.
+                    note_change_recorded();
+                    conn.run_into(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES, &mut rows).await
+                }
                 Err(err) => Err(err),
             }
         };
