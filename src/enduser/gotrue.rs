@@ -1705,8 +1705,9 @@ fn sign_out_sql_of(guard: &str, sessions: &str) -> String {
                         RETURNING s.id, s.project_id) \
          SELECT {session} FROM ended e \
          UNION ALL \
-         SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended)",
+         SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended) LIMIT {told}",
         person = crate::enduser::users::person_of("$2::uuid", "$1::uuid"),
+        told = crate::enduser::ended::TOLD_MAX,
         session = crate::enduser::ended::ended_row("e.id", "e.project_id", "NULL"),
         // Not the tokens' own kind: at production's address both ended.
         token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid", "$5::text"),

@@ -26,6 +26,11 @@ use crate::service::data_revocations::{self as revocations, Scope};
 use crate::state::AppState;
 use crate::wsdb::{DbResult, rows};
 
+/// So many ended sessions a statement returns at the most, though it ends all of them: with more rows than a caller may
+/// get ([`crate::wsdb`]) the call would fail, and after a restore those of a whole workspace end at once. What it does
+/// not name ends by itself at the Data API, within ten minutes.
+pub const TOLD_MAX: usize = 10_000;
+
 /// One row of what a statement ended, each part as SQL: the session, the
 /// project (null: the whole workspace) and the kind of environment (null:
 /// production's tokens and the previews').
@@ -36,31 +41,34 @@ pub fn ended_row(id: &str, project: &str, env: &str) -> String {
 /// Locks the sessions of the refresh tokens matching `condition` (SQL over
 /// the tokens) that can still be used. It stands in front of whatever deletes
 /// tokens without their session, as a statement of its own: only a later one
-/// sees what a refresh left that this one waited for.
+/// sees what a refresh left that this one waited for. It answers how many.
 pub fn held_sql(condition: &str) -> String {
     format!(
-        "SELECT 1 FROM auth_private.sessions \
-          WHERE id IN (SELECT session_id FROM auth_private.refresh_tokens WHERE {condition} AND rotated_at IS NULL) \
-          ORDER BY id FOR UPDATE"
+        "SELECT count(*) FROM (SELECT 1 FROM auth_private.sessions \
+                                WHERE id IN (SELECT session_id FROM auth_private.refresh_tokens \
+                                              WHERE {condition} AND rotated_at IS NULL) \
+                                ORDER BY id FOR UPDATE) held"
     )
 }
 
 /// Ends the sessions matching `condition` (SQL over the sessions) and
-/// returns them; a session's refresh tokens go with it.
+/// returns them, of more than [`TOLD_MAX`] those used last; a session's
+/// refresh tokens go with it.
 pub fn sessions_sql(condition: &str) -> String {
     format!(
-        "WITH ended AS (DELETE FROM auth_private.sessions WHERE {condition} RETURNING id, project_id) \
-         SELECT {} FROM ended",
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE {condition} RETURNING id, project_id, last_seen_at) \
+         SELECT {} FROM ended ORDER BY last_seen_at DESC LIMIT {TOLD_MAX}",
         ended_row("id", "project_id", "NULL")
     )
 }
 
 /// Deletes the refresh tokens matching `condition` (SQL over the tokens)
-/// and returns their sessions in the tokens' projects. After [`held_sql`].
+/// and returns their sessions in the tokens' projects, [`TOLD_MAX`] at the
+/// most. After [`held_sql`].
 pub fn tokens_sql(condition: &str) -> String {
     format!(
         "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE {condition} RETURNING session_id, project_id) \
-         SELECT DISTINCT {} FROM gone",
+         SELECT DISTINCT {} FROM gone LIMIT {TOLD_MAX}",
         ended_row("session_id", "project_id", "NULL")
     )
 }

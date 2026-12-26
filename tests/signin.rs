@@ -366,6 +366,23 @@ impl Site {
         self.stack.scalar("SELECT count(*) FROM auth_private.sessions").await
     }
 
+    /// Opens `times` sessions more of everybody, the last a minute ago, the one before a minute earlier.
+    async fn signed_in_before(&self, times: i32) {
+        let mut admin = self.stack.admin().await;
+        // With as long a name of the browser as is kept.
+        sqlx::query(
+            "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, user_agent, created_at, expires_at) \
+             SELECT gen_random_uuid(), u.id, sha256(convert_to(u.id::text || n, 'UTF8')), '{password}', \
+                    repeat('x', 295) || lpad(n::text, 5, '0'), now() - n * interval '1 minute', \
+                    now() + interval '1 day' \
+               FROM auth.users u, generate_series(1, $1) n",
+        )
+        .bind(times)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    }
+
     /// Signs `email` up in a new browser and consents to the project; the
     /// browser and its tokens.
     async fn signed_up(&self, addr: &str, email: &str) -> (Browser, Value) {
@@ -965,6 +982,8 @@ async fn a_restore_of_the_workspace_db_revokes_its_sessions() {
     let r = site.sign_up(&mut b, "rani@example.test").await;
     site.consent(&mut b, &r).await;
     assert_eq!(site.sessions().await, 1);
+    // More than one statement answers.
+    site.signed_in_before(10_500).await;
     let state = &site.stack.app.state;
     let ws = site.stack.owner.workspace_id;
     // What the controller marks when a restore of the Workspace DB finishes.
@@ -983,9 +1002,11 @@ async fn a_restore_of_the_workspace_db_revokes_its_sessions() {
     let tokens: i64 =
         sqlx::query_scalar("SELECT count(*) FROM auth_private.refresh_tokens").fetch_one(&mut admin).await.unwrap();
     assert_eq!(tokens, 0);
-    // The browser is signed out, and the pass has nothing left to do.
+    // The browser is signed out and may sign in again, and the pass has nothing left to do.
     let r = site.get(&mut b, &site.authorize_path("")).await;
     assert!(r.location().starts_with("/signin?flow="), "{} {}", r.status, r.location());
+    site.password_session("198.51.100.12:5000", "rani@example.test", PASSWORD).await;
+    assert_eq!(site.sessions().await, 1);
     assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 0);
     site.stack.teardown().await;
 }
@@ -1767,19 +1788,8 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
 async fn an_export_lists_the_newest_sessions_and_counts_until_it_is_taken() {
     let site = Site::open().await;
     let (mut b, _) = site.signed_up("198.51.100.70:5000", "ria@example.test").await;
-    // Signed in 1,500 times before, with as long a name of the browser as is kept.
-    let mut admin = site.stack.admin().await;
-    let before = sqlx::query(
-        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, user_agent, created_at, expires_at) \
-         SELECT gen_random_uuid(), u.id, sha256(convert_to(n::text, 'UTF8')), '{password}', \
-                repeat('x', 296) || lpad(n::text, 4, '0'), now() - n * interval '1 minute', now() + interval '1 day' \
-           FROM auth.users u, generate_series(1, 1500) n WHERE u.email = 'ria@example.test'",
-    )
-    .execute(&mut admin)
-    .await
-    .unwrap();
-    assert_eq!(before.rows_affected(), 1_500);
-    let own = site.sessions().await - 1_500;
+    let own = usize::try_from(site.sessions().await).unwrap();
+    site.signed_in_before(1_500).await;
 
     let csrf = site.get(&mut b, "/account").await.field("csrf");
     let export = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
@@ -1788,8 +1798,7 @@ async fn an_export_lists_the_newest_sessions_and_counts_until_it_is_taken() {
     assert_eq!(sessions.len(), 1_000);
     // The newest of them, the oldest first.
     let ends = |at: usize| sessions[at]["user_agent"].as_str().unwrap_or("").trim_start_matches('x').to_owned();
-    let own = usize::try_from(own).unwrap();
-    assert_eq!((ends(0), ends(999 - own)), (format!("{:04}", 1_000 - own), "0001".to_owned()));
+    assert_eq!((ends(0), ends(999 - own)), (format!("{:05}", 1_000 - own), "00001".to_owned()));
 
     // Exports that nobody takes: one address has a quarter of the room at the most, then there is a page that says so.
     let held = || site.stack.app.state.enduser.bodies.arriving().1;
@@ -1819,6 +1828,57 @@ async fn an_export_lists_the_newest_sessions_and_counts_until_it_is_taken() {
     assert_eq!(held(), 0);
     let again = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text);
+    site.stack.teardown().await;
+}
+
+/// More sessions than one statement answers: leaving a project, signing out everywhere else and a ban go as ever.
+#[tokio::test]
+async fn very_many_sessions_of_one_person_end_at_once() {
+    let site = Site::open().await;
+    let (mut b, tokens) = site.signed_up("198.51.100.71:5000", "tari@example.test").await;
+    site.signed_in_before(10_500).await;
+    let mut admin = site.stack.admin().await;
+    // Each of them has a token of the project, as the browser's own.
+    let given = sqlx::query(
+        "INSERT INTO auth_private.refresh_tokens \
+                (id, family_id, token_hash, user_id, session_id, client_id, project_id, scope, env, expires_at) \
+         SELECT gen_random_uuid(), gen_random_uuid(), sha256(convert_to(s.id::text, 'UTF8')), s.user_id, s.id, \
+                t.client_id, t.project_id, t.scope, t.env, t.expires_at \
+           FROM auth_private.sessions s, auth_private.refresh_tokens t WHERE s.id <> t.session_id",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(given.rows_affected(), 10_500);
+
+    let csrf = site.get(&mut b, "/account").await.field("csrf");
+    let id = site.project.to_string();
+    let r =
+        site.post_form(Some(&mut b), "/account/consents/withdraw", &[("csrf", &csrf), ("project_id", &id)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.refresh_tokens").await, 0);
+    assert_eq!(site.refresh(tokens["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+
+    assert_eq!(site.sessions().await, 10_501);
+    let r = site
+        .post_form(Some(&mut b), "/account/sessions/revoke", &[("csrf", &csrf), ("session_id", "others")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(site.sessions().await, 1);
+
+    site.signed_in_before(10_500).await;
+    let (app, ws) = (&site.stack.app, site.stack.owner.workspace_id);
+    let person = site.stack.text("SELECT id::text FROM auth.users".to_owned()).await;
+    let ban = format!("/v1/workspaces/{ws}/users/{person}/ban");
+    app.post(&ban, &site.stack.owner.auth, json!({ "reason": "spam" })).await.assert(StatusCode::OK, "");
+    assert_eq!(site.sessions().await, 0);
+    let written: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action = 'user.banned'")
+            .bind(ws)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(written, 1);
     site.stack.teardown().await;
 }
 
