@@ -5,7 +5,7 @@
 
 use crate::compute::routes::FREE_MAX_REQUESTS;
 use crate::config::{Config, Edition};
-use crate::domain::{DatabaseTier, ServiceTier};
+use crate::domain::{DatabaseTier, Pool, ServiceTier};
 use serde_json::{Value, json};
 
 /// Instances of one app on a self-hosted server.
@@ -104,6 +104,16 @@ pub fn database_memory_max(
     }
     let half = node_memory_bytes.max(0) / 2 / STEP * STEP;
     Some(half.max(memory_bytes))
+}
+
+/// `resources.memory_max_bytes` of a container from a compose file (apps.md "Memory and CPU"): the
+/// limit of the file, and never more than the server has beside what it keeps for itself; without one
+/// in the file exactly that. `memory_bytes`, which the scheduler counts, is the least.
+pub fn app_memory_max(memory_bytes: i64, of_the_file: Option<i64>, pool: Pool, node_memory_bytes: i64) -> i64 {
+    /// The largest that an agent takes.
+    const MOST: i64 = 1 << 40;
+    let server = (node_memory_bytes - pool.reserve_bytes()).min(MOST);
+    of_the_file.map_or(server, |max| max.min(server)).max(memory_bytes)
 }
 
 /// `max_connections` of a self-hosted server's databases, whatever the server has, so that more

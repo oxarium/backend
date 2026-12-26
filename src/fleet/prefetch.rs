@@ -117,7 +117,7 @@ pub async fn for_node(state: &AppState, node: Uuid, pool: Pool) -> AppResult<Vec
     let mut specs: Vec<Value> = list.iter().map(|p| json!({ "image": p.image })).collect();
     let mut pairs: Vec<(&mut Value, Uuid)> =
         specs.iter_mut().zip(list.iter()).filter_map(|(spec, p)| p.deployment_id.map(|d| (spec, d))).collect();
-    crate::compute::spec::inject(state, &mut pairs, &[], &credentials).await?;
+    crate::compute::spec::inject(state, &mut pairs, &[], &[], &credentials).await?;
     drop(pairs);
     for (p, spec) in list.iter_mut().zip(specs) {
         p.image_pull = spec.get("image_pull").cloned();

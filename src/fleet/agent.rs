@@ -512,6 +512,8 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         deployments.sort_unstable();
         deployments.dedup();
         let envs = repo::compute::deployment_envs(&mut *tx, &deployments).await?;
+        // Those from compose files have a whole container each instead.
+        let containers = repo::apps::containers(&mut *tx, &deployments).await?;
         let pull_credentials = repo::registry::credentials_of_deployments(&mut *tx, &deployments).await?;
         peer_set = peers(state, &mut tx, node.peers_version).await?;
         tx.commit().await?;
@@ -520,13 +522,14 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         inject_backup_secrets(state, &mut instances, &keys)?;
         inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
         inject_database_memory(state, &mut instances, node.agent_version.as_deref(), node.memory_bytes);
+        inject_app_memory(&mut instances, node.pool, node.memory_bytes);
         crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances
             .iter_mut()
             .filter(|i| i.kind == "container")
             .filter_map(|i| crate::compute::spec::env_source(&i.spec).map(|d| (&mut i.spec, d)))
             .collect();
-        crate::compute::spec::inject(state, &mut apps, &envs, &pull_credentials).await?;
+        crate::compute::spec::inject(state, &mut apps, &envs, &containers, &pull_credentials).await?;
         drop(apps);
 
         let log_tails = crate::compute::logs::desired_tails(state, node_id).await?;
@@ -576,8 +579,11 @@ fn inject_cpu_share(state: &AppState, instances: &mut [DesiredInstance], agent_v
                 inst.spec.get("identity").and_then(Value::as_str),
                 Some(crate::compute::ROUTER_WORKLOAD | crate::db::ROUTER_WORKLOAD | crate::db::DATA_WORKLOAD)
             );
+        // A compose file may limit its containers itself.
+        let own = crate::compute::spec::of_a_stack(&inst.spec);
         if let Some(max) = crate::limits::cpu_max_millis(capped && !platform, knows)
             && let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut)
+            && !(own && resources.contains_key("cpu_max_millis"))
         {
             resources.insert("cpu_max_millis".to_owned(), json!(max));
         }
@@ -614,6 +620,19 @@ fn inject_database_memory(
             own.remove("autovacuum_naptime");
             own.extend(server);
         }
+    }
+}
+
+/// `resources.memory_max_bytes` of the containers from compose files ([`crate::limits::app_memory_max`]):
+/// added when the state is sent, so that a larger server needs no new release.
+fn inject_app_memory(instances: &mut [DesiredInstance], pool: Pool, node_memory_bytes: i64) {
+    let apps = instances.iter_mut().filter(|i| i.kind == "container" && crate::compute::spec::of_a_stack(&i.spec));
+    for inst in apps {
+        let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut) else { continue };
+        let number = |key: &str| resources.get(key).and_then(Value::as_i64);
+        let Some(memory_bytes) = number("memory_bytes") else { continue };
+        let max = crate::limits::app_memory_max(memory_bytes, number("memory_max_bytes"), pool, node_memory_bytes);
+        resources.insert("memory_max_bytes".to_owned(), json!(max));
     }
 }
 

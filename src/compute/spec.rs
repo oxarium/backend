@@ -3,14 +3,17 @@
 //!
 //! The stored spec carries no secret: `secret_env` (the environment's
 //! variables as the deployment's release took them) and `image_pull` are
-//! added when a node's desired state is serialized ([`inject`]).
+//! added when a node's desired state is serialized ([`inject`]). A container
+//! of a compose file gets its own environment then, and everything else in
+//! which its file may have a value ([`crate::apps::containers`]).
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::compute::config::ServiceConfig;
+use crate::apps::containers::{self, Containers};
+use crate::compute::config::{Compose, ServiceConfig};
 use crate::crypto::{Aad, Keyring};
 use crate::domain::{EnvironmentKind, ServiceKind};
 use crate::error::{AppError, AppResult};
@@ -172,7 +175,45 @@ pub fn build(i: &SpecInput<'_>) -> Value {
         // No user code runs: no variables (compute.md "Resource model").
         spec["secret_env"] = json!({});
     }
+    if let Some(compose) = i.config.compose.as_deref() {
+        as_its_file_says(&mut spec, i, compose);
+    }
     spec
+}
+
+/// What is different for a container of a compose file: it sees the environment of its file and nothing
+/// of ours, and the other containers of the app by their names.
+fn as_its_file_says(spec: &mut Value, i: &SpecInput<'_>, compose: &Compose) {
+    spec["env"] = json!({});
+    if compose.job {
+        spec["restart"] = json!("never");
+    }
+    if let Some(retries) = compose.retries {
+        let health = i.config.health.clone().unwrap_or_default();
+        spec["health"] = json!({
+            "interval_s": health.interval_s.unwrap_or(30),
+            "timeout_s": health.timeout_s.unwrap_or(30),
+            "failure_threshold": retries,
+            "start_timeout_s": i.config.start_timeout_s(),
+        });
+    }
+    if let Some(max) = compose.cpu_max_millis {
+        spec["resources"]["cpu_max_millis"] = json!(max);
+    }
+    if let Some(max) = compose.memory_max_bytes {
+        spec["resources"]["memory_max_bytes"] = json!(max);
+    }
+    spec["stack"] = json!({ "id": i.environment_id, "names": compose.names });
+    if let Some(router) = Routers::pick(&i.routers.db, i.instance_id) {
+        for name in &compose.databases {
+            spec["hosts"][name.as_str()] = json!(router);
+        }
+    }
+}
+
+/// Whether a spec is one of a container from a compose file.
+pub fn of_a_stack(spec: &Value) -> bool {
+    spec.get("stack").is_some_and(Value::is_object)
 }
 
 /// The deployment an app instance's spec belongs to (`None`: not an app
@@ -212,20 +253,48 @@ pub fn open_variables(
     Ok(out)
 }
 
+/// What a deployment keeps sealed: its id, the key's, and the text.
+pub type SealedRow = (Uuid, String, Vec<u8>);
+
+/// Completes a container of a compose file with what its deployment has sealed.
+fn complete(spec: &mut Value, containers: Option<&Containers>) {
+    let service = spec.pointer("/service/id").and_then(Value::as_str).and_then(|id| Uuid::try_parse(id).ok());
+    match service.and_then(|id| containers?.services.get(&id)) {
+        Some(own) => containers::complete(spec, own),
+        // Without its values and its disks it would begin anew, as another app: better not at all. The
+        // agent refuses an instance without an image, says so, and leaves alone what runs.
+        None => {
+            tracing::error!(service = ?service, "a container from a compose file has lost what it is started with");
+            spec["image"] = json!("");
+        }
+    }
+}
+
 /// Adds `secret_env` and `image_pull` to app instance specs. `envs`: the
 /// sealed snapshots of the deployments the instances belong to;
-/// `credentials`: the registry credentials of their projects.
+/// `containers`: the same of those from compose files; `credentials`: the
+/// registry credentials of their projects.
 pub async fn inject(
     state: &AppState,
     specs: &mut [(&mut Value, Uuid)],
-    envs: &[(Uuid, String, Vec<u8>)],
+    envs: &[SealedRow],
+    containers: &[SealedRow],
     credentials: &[crate::repo::registry::SealedCredential],
 ) -> AppResult<()> {
     use crate::compute::registry::{self, Credential};
     let mut pulls: HashMap<(Uuid, String), Option<Value>> = HashMap::new();
     let mut opened: HashMap<Uuid, Value> = HashMap::new();
+    let mut stacks: HashMap<Uuid, Containers> = HashMap::new();
+    for (id, key_id, blob) in containers {
+        // One that cannot be read is no reason to keep its orders from the whole server.
+        match Containers::open(&state.keyring, *id, key_id, blob) {
+            Ok(all) => drop(stacks.insert(*id, all)),
+            Err(err) => tracing::error!(deployment_id = %id, error = ?err, "an app's containers cannot be read"),
+        }
+    }
     for (spec, deployment_id) in specs.iter_mut() {
-        if !opened.contains_key(deployment_id) {
+        let stack = of_a_stack(spec);
+        if !stack && !opened.contains_key(deployment_id) {
             let value = match envs.iter().find(|(id, _, _)| id == deployment_id) {
                 Some((_, key_id, blob)) => {
                     let plain =
@@ -236,7 +305,9 @@ pub async fn inject(
             };
             opened.insert(*deployment_id, value);
         }
-        if let Some(env) = opened.get(deployment_id) {
+        if stack {
+            complete(spec, stacks.get(deployment_id));
+        } else if let Some(env) = opened.get(deployment_id) {
             spec["secret_env"] = env.clone();
         }
         let image = spec.get("image").and_then(Value::as_str).unwrap_or_default().to_owned();
