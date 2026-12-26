@@ -651,8 +651,8 @@ pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
             }
         };
         match revoke_restored(state, conn, workspace_id, database_id).await {
-            Ok(sessions) => {
-                tracing::info!(%workspace_id, sessions, "sessions revived by a restore were revoked");
+            Ok(told) => {
+                tracing::info!(%workspace_id, told, "sessions revived by a restore were revoked");
                 done += 1;
             }
             Err(err) => {
@@ -663,20 +663,21 @@ pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
     Ok(done)
 }
 
-/// One of them; answers how many sessions it had, or why not.
+/// One of them; answers how many of its sessions the Data API was told of, or why it failed.
 async fn revoke_restored(
     state: &AppState,
     mut conn: crate::wsdb::Conn,
     workspace_id: Uuid,
     database_id: Uuid,
-) -> Result<u64, String> {
-    let (sessions, ended) = ended::every_session(&mut conn).await.map_err(|err| err.to_string())?;
+) -> Result<usize, String> {
+    let ended = ended::every_session(&mut conn).await.map_err(|err| err.to_string())?;
     drop(conn);
+    let told = ended.len();
     // Tokens of the revived sessions issued before the restore.
     ended.tell(state, workspace_id).await;
     crate::repo::enduser::sessions_revoked(&state.db, database_id).await.map_err(|err| err.to_string())?;
     state.enduser.forget_workspace(workspace_id);
-    Ok(sessions)
+    Ok(told)
 }
 
 #[cfg(test)]
