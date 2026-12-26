@@ -260,9 +260,15 @@ impl Bodies {
             }
         }
         let mut held = self.hold(ip, large, true)?;
-        held.add(head + ready.iter().map(Bytes::len).sum::<usize>())?;
+        let here = ready.iter().map(Bytes::len).sum::<usize>();
+        held.add(head + here)?;
+        // Room at once for the length the request names: a body that outgrows its buffer is copied into a larger one
+        // each time. Room that nothing was written to takes no memory.
+        let mut whole = Vec::with_capacity(here + stream.size_hint().0.min(SMALL_MAX));
+        for chunk in ready {
+            whole.extend_from_slice(&chunk);
+        }
         let rest = async {
-            let mut whole = ready.concat();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|_| Refused::Broken)?;
                 if whole.len() + chunk.len() > limit {
