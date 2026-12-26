@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{AppError, AppResult, FieldError};
 use crate::http::inflight::Slot;
+use crate::http::uploads::Upload;
 use crate::netutil;
 use crate::principal::{AccountPrincipal, Caller, Principal};
 use crate::service::{ClientMeta, auth};
@@ -207,23 +208,44 @@ pub fn is_json_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
+/// A piece of a body keeps the buffer that its connection was read into, 64 KiB at most ([`crate::server`]). From this
+/// length on it fills half of it.
+const ALONE: usize = 32 * 1024;
+
 /// A body whole and in one buffer, within the route's limit. `Bytes` as an extractor would keep the pieces it arrives
 /// in ([`crate::http::bodies::whole`]). The buffer has room at once for the length the request names, within that
 /// limit too: a body that outgrows its buffer is copied into a larger one each time. Room that nothing was written to
-/// takes no memory; where there is none, the buffer grows with what comes.
+/// takes no memory; where there is none, the buffer grows with what comes. One of [`ALONE`] or more that came in one
+/// piece is taken as it is. A long one of somebody who is signed in is read once there is room for it ([`Upload`]).
 pub async fn read_body(req: Request) -> AppResult<Bytes> {
-    let mut body = req.into_limited_body();
+    let req = req.with_limited_body();
+    let upload = Upload::of(&req);
+    let mut body = req.into_body();
+    if let Some(upload) = upload {
+        return Box::pin(upload.read(body)).await;
+    }
+    let named = usize::try_from(body.size_hint().lower()).unwrap_or(0);
     let mut whole = Vec::new();
-    let _ = whole.try_reserve_exact(usize::try_from(body.size_hint().lower()).unwrap_or(0));
     while let Some(frame) = body.frame().await {
-        match frame.map(Frame::into_data) {
-            Ok(Ok(piece)) => whole.extend_from_slice(&piece),
-            Ok(Err(_)) => {}
-            Err(err) if too_long(&err) => return Err(AppError::payload_too_large()),
-            Err(_) => return Err(AppError::bad_request("The request body could not be read.")),
+        let Some(piece) = data(frame)? else { continue };
+        if whole.is_empty() && piece.len() >= ALONE && body.is_end_stream() {
+            return Ok(piece);
         }
+        if whole.capacity() == 0 {
+            let _ = whole.try_reserve_exact(named);
+        }
+        whole.extend_from_slice(&piece);
     }
     Ok(Bytes::from(whole))
+}
+
+/// What the next frame of a body brings of it.
+pub fn data(frame: Result<Frame<Bytes>, axum::Error>) -> AppResult<Option<Bytes>> {
+    match frame {
+        Ok(frame) => Ok(frame.into_data().ok()),
+        Err(err) if too_long(&err) => Err(AppError::payload_too_large()),
+        Err(_) => Err(AppError::bad_request("The request body could not be read.")),
+    }
 }
 
 /// Whether a body ended because it is longer than its route allows.
@@ -330,6 +352,13 @@ mod tests {
             let read = read_body(Request::new(axum::body::Body::from("x".repeat(length)))).await;
             assert_eq!(read.ok().map(|bytes| bytes.len()), Some(length));
         }
+        // One that came in one piece is not copied; where more follows, that is no reason to end.
+        let one = Bytes::from(vec![b'x'; ALONE]);
+        let read = read_body(Request::new(axum::body::Body::from(one.clone()))).await;
+        assert_eq!(read.ok().map(|bytes| (bytes.len(), bytes.as_ptr())), Some((ALONE, one.as_ptr())));
+        let pieces = futures_util::stream::iter([ALONE, 1].map(|length| Ok::<_, std::io::Error>("x".repeat(length))));
+        let read = read_body(Request::new(axum::body::Body::from_stream(pieces))).await;
+        assert_eq!(read.ok().map(|bytes| bytes.len()), Some(ALONE + 1));
         let read = read_body(Request::new(axum::body::Body::from("x".repeat((2 << 20) + 1)))).await;
         assert_eq!(read.err().map(|err| err.status()), Some(StatusCode::PAYLOAD_TOO_LARGE));
         let broken = futures_util::stream::iter([Ok("x"), Err(std::io::Error::other("gone"))]);

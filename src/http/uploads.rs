@@ -1,0 +1,391 @@
+//! Long request bodies of people who are signed in (contract README "Load shedding").
+//!
+//! A body above [`UNCOUNTED_MAX`] takes its length of the room that large answers have too
+//! ([`crate::http::answers`]) before any of it is read, or as much as its route allows where it does not say its
+//! length, and keeps that until its answer is made: what it was parsed into lives as long. Where there is no room it
+//! waits, unread, for [`WAIT`] at most. On its way it may take as long as it likes, as long as it brings something
+//! every [`QUIET`]: its request has no slot then, there can be only as many of them as there is room for, and its
+//! time runs again once the body is whole ([`Clock`]).
+//!
+//! Not here: what somebody sends who is not signed in ([`crate::http::bodies`]). Strangers must not be able to take the
+//! room that a deployment needs.
+
+use std::time::Duration;
+
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::Request;
+use http_body_util::BodyExt;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::http::answers::{Answers, Place};
+use crate::http::extract::data;
+use crate::http::inflight::{Slot, note_shed};
+use crate::http::to_end::Clock;
+
+/// A body is not counted up to this, what every route takes.
+pub const UNCOUNTED_MAX: usize = crate::http::BODY_LIMIT;
+/// How long a body waits for room.
+const WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+/// How often it looks.
+const LOOK: Duration = Duration::from_millis(50);
+/// Bodies of one person that wait at the same time. Each keeps its request's slot, and the kernel holds what has come
+/// of it.
+const WAITING_MAX: usize = 64;
+/// How long a body may bring nothing.
+const QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+/// Whether the body of `req` may turn out to be a long one: its route's limit is not on it yet.
+pub fn may_be_long(req: &Request) -> bool {
+    req.body().size_hint().upper().is_none_or(|bytes| bytes > UNCOUNTED_MAX as u64)
+}
+
+/// A long body that is to be read.
+pub struct Upload {
+    answers: Answers,
+    person: Uuid,
+    /// As long as it may become.
+    bytes: usize,
+    slot: Slot,
+    clock: Option<Clock>,
+}
+
+impl Upload {
+    /// Of a request whose body has its route's limit; `None` when it is not one that counts here.
+    pub fn of(req: &Request) -> Option<Self> {
+        let bytes = usize::try_from(req.body().size_hint().upper()?).ok()?;
+        if bytes <= UNCOUNTED_MAX {
+            return None;
+        }
+        let slot = req.extensions().get::<Slot>()?;
+        Some(Self {
+            answers: slot.answers()?.clone(),
+            person: slot.person()?,
+            bytes,
+            slot: slot.clone(),
+            clock: req.extensions().get::<Clock>().cloned(),
+        })
+    }
+
+    /// The whole body, once there is room for it.
+    pub async fn read(self, mut body: Body) -> AppResult<Bytes> {
+        let Self { answers, person, bytes, slot, clock } = self;
+        let _stopped = clock.map(Clock::stop);
+        slot.keep(room(&answers, person, bytes).await?);
+        slot.release();
+        let mut whole = Vec::new();
+        let _ = whole.try_reserve_exact(bytes);
+        let quiet = |_| AppError::request_timeout();
+        while let Some(frame) = tokio::time::timeout(QUIET, body.frame()).await.map_err(quiet)? {
+            if let Some(piece) = data(frame)? {
+                whole.extend_from_slice(&piece);
+            }
+        }
+        slot.reacquire().await?;
+        Ok(Bytes::from(whole))
+    }
+}
+
+/// Room for a body of `bytes` that `person` sends: `503 overloaded` when there is none for [`WAIT`].
+async fn room(answers: &Answers, person: Uuid, bytes: usize) -> AppResult<Place> {
+    let no_room = || {
+        note_shed("bodies");
+        AppError::overloaded()
+    };
+    if let Some(place) = answers.take_body(person, bytes) {
+        return Ok(place);
+    }
+    let _waits = answers.waits(person, WAITING_MAX).ok_or_else(no_room)?;
+    let looks = async {
+        loop {
+            tokio::time::sleep(LOOK).await;
+            if let Some(place) = answers.take_body(person, bytes) {
+                return place;
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, looks).await.map_err(|_| no_room())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+
+    use axum::Router;
+    use axum::extract::DefaultBodyLimit;
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::http::answers::{BYTES_MAX, PERSON_MAX};
+    use crate::http::extract::read_body;
+    use crate::http::inflight::{InFlight, limit};
+    use crate::http::to_end::{Deadline, deadline};
+
+    const MIB: usize = 1024 * 1024;
+    /// As much as the listener's route takes, like a deployment's.
+    const LONG: usize = 6 * MIB;
+    /// How long a request may take there.
+    const LIMIT: Duration = Duration::from_millis(1_500);
+
+    fn person(name: char) -> Uuid {
+        Uuid::from_bytes([name as u8; 16])
+    }
+
+    struct Listening {
+        addr: SocketAddr,
+        answers: Answers,
+        in_flight: InFlight,
+    }
+
+    /// Answers how long the body was, at `/late` only long after it has read it.
+    async fn read(req: Request) -> AppResult<String> {
+        if let (Some(slot), Some(name)) = (req.extensions().get::<Slot>(), req.headers().get("x-person")) {
+            slot.note_person(Uuid::from_bytes([name.as_bytes()[0]; 16]));
+        }
+        let late = req.uri().path() == "/late";
+        let length = read_body(req).await?.len();
+        if late {
+            tokio::time::sleep(4 * LIMIT).await;
+        }
+        Ok(length.to_string())
+    }
+
+    /// A listener as the console's is, for `places` requests at once.
+    async fn listening(places: usize) -> Listening {
+        let answers = Answers::default();
+        let in_flight = InFlight::new("test", "/", places).with_answers(answers.clone());
+        let app = Router::new()
+            .route("/", post(read))
+            .route("/late", post(read))
+            .layer(from_fn_with_state(Deadline(LIMIT), deadline))
+            .layer(DefaultBodyLimit::max(LONG))
+            .layer(from_fn_with_state(in_flight.clone(), limit));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::server::serve(listener, app, std::future::pending()));
+        Listening { addr, answers, in_flight }
+    }
+
+    impl Listening {
+        /// A request of the person with this name, of whose body nothing has come; `None`: it does not say how long.
+        async fn ask(&self, path: &str, name: char, length: Option<usize>) -> TcpStream {
+            let mut client = TcpStream::connect(self.addr).await.unwrap();
+            let length = length.map_or("transfer-encoding: chunked".into(), |bytes| format!("content-length: {bytes}"));
+            let head = format!("POST {path} HTTP/1.1\r\nhost: a\r\nx-person: {name}\r\n{length}\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            client
+        }
+
+        /// The answer to a request that has sent all of its body.
+        async fn sent(&self, name: char, length: usize) -> Answer {
+            let mut client = self.ask("/", name, Some(length)).await;
+            client.write_all(&vec![b'a'; length]).await.unwrap();
+            answer(&mut client).await
+        }
+
+        async fn until(&self, what: &str, is: impl Fn(&Self) -> bool) {
+            for _ in 0..1_000 {
+                if is(self) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("not {what}: {} bytes held, {} in flight", self.answers.held(), self.in_flight.in_flight());
+        }
+    }
+
+    #[derive(Debug)]
+    struct Answer {
+        status: u16,
+        head: String,
+        text: String,
+    }
+
+    async fn answer(client: &mut TcpStream) -> Answer {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+        let mut text = vec![0; length];
+        client.read_exact(&mut text).await.unwrap();
+        Answer { status: head[9..12].parse().unwrap(), text: String::from_utf8(text).unwrap(), head }
+    }
+
+    #[tokio::test]
+    async fn what_one_person_leaves_open_keeps_nobody_else_out() {
+        let to = listening(1_024).await;
+        let mut left = Vec::new();
+        for _ in 0..40 {
+            let mut client = to.ask("/", 'a', Some(LONG)).await;
+            client.write_all(b"a").await.unwrap();
+            left.push(client);
+        }
+        // Two are on their way, the others wait with their slots.
+        to.until("all there", |to| to.in_flight.in_flight() == 38).await;
+        assert_eq!(to.answers.held(), 2 * LONG);
+        // Somebody else.
+        let other = to.sent('b', LONG).await;
+        assert_eq!((other.status, other.text.as_str()), (200, "6291456"));
+        // What brings nothing more ends, and what finds no room; until then no more is held than one person may.
+        let mut ends = tokio::spawn(async move {
+            let mut statuses = BTreeMap::new();
+            for client in &mut left {
+                let Answer { status, head, .. } = answer(client).await;
+                assert!(status != 408 || head.contains("\r\nconnection: close\r\n"), "{head}");
+                assert!(status != 503 || head.contains("\r\nretry-after: "), "{head}");
+                *statuses.entry(status).or_insert(0) += 1;
+            }
+            statuses
+        });
+        let statuses = loop {
+            assert!(to.answers.held() <= PERSON_MAX);
+            if let Ok(ended) = tokio::time::timeout(Duration::from_millis(10), &mut ends).await {
+                break ended.unwrap();
+            }
+        };
+        assert!(statuses.len() == 2 && statuses[&408] >= 2 && statuses[&503] >= 30, "{statuses:?}");
+        to.until("over", |to| to.answers.held() == 0 && to.in_flight.in_flight() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_third_one_waits_and_gets_its_answer() {
+        let to = listening(1_024).await;
+        let mut first = to.ask("/", 'a', Some(LONG)).await;
+        let _second = to.ask("/", 'a', Some(LONG)).await;
+        to.until("on their way", |to| to.answers.held() == 2 * LONG).await;
+        let mut third = to.ask("/", 'a', Some(LONG)).await;
+        let third = tokio::spawn(async move {
+            third.write_all(&vec![b'a'; LONG]).await.unwrap();
+            answer(&mut third).await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!third.is_finished(), "it waits");
+        first.write_all(&vec![b'a'; LONG]).await.unwrap();
+        assert_eq!(answer(&mut first).await.status, 200);
+        let third = third.await.unwrap();
+        assert_eq!((third.status, third.text.as_str()), (200, "6291456"));
+    }
+
+    /// Longer than a request may take, on a listener for one request at a time.
+    #[tokio::test]
+    async fn a_slow_one_gets_through_and_is_in_nobodys_way() {
+        let to = listening(1).await;
+        let mut slow = to.ask("/", 'a', Some(LONG)).await;
+        let began = Instant::now();
+        for _ in 0..10 {
+            to.until("on its way", |to| to.answers.held() == LONG && to.in_flight.in_flight() == 0).await;
+            assert_eq!(to.sent('b', 2).await.status, 200);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            slow.write_all(&vec![b'a'; LONG / 10]).await.unwrap();
+        }
+        slow.write_all(&[b'a'; LONG % 10]).await.unwrap();
+        let slow = answer(&mut slow).await;
+        assert_eq!((slow.status, slow.text.as_str()), (200, "6291456"));
+        assert!(began.elapsed() > 2 * LIMIT - Duration::from_millis(1), "{:?}", began.elapsed());
+        assert_eq!(to.answers.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_late_by_the_time_since_its_body_was_whole() {
+        let to = listening(1_024).await;
+        let mut client = to.ask("/late", 'a', Some(LONG)).await;
+        for piece in [LONG - 2, 1, 1] {
+            tokio::time::sleep(LIMIT / 2).await;
+            client.write_all(&vec![b'a'; piece]).await.unwrap();
+        }
+        let whole = Instant::now();
+        assert_eq!(answer(&mut client).await.status, 503);
+        let took = whole.elapsed();
+        assert!(LIMIT / 10 * 9 < took && took < 3 * LIMIT, "{took:?}");
+        // Its work goes on without the client, and so does what the body was parsed into.
+        assert_eq!(to.answers.held(), LONG);
+        to.until("at its end", |to| to.answers.held() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn whoever_leaves_gives_back_their_room() {
+        let to = listening(1_024).await;
+        let mut clients = Vec::new();
+        for _ in 0..6 {
+            let mut client = to.ask("/", 'a', Some(LONG)).await;
+            client.write_all(&[b'a'; 1_000]).await.unwrap();
+            clients.push(client);
+        }
+        to.until("all there", |to| to.answers.held() == 2 * LONG && to.in_flight.in_flight() == 4).await;
+        drop(clients);
+        to.until("gone", |to| to.answers.held() == 0 && to.in_flight.in_flight() == 0).await;
+        assert_eq!(to.sent('a', LONG).await.status, 200);
+    }
+
+    #[tokio::test]
+    async fn only_a_long_one_needs_room() {
+        let to = listening(1_024).await;
+        let all = to.answers.begin(None);
+        assert!(all.grow(BYTES_MAX));
+        assert_eq!(to.sent('a', UNCOUNTED_MAX).await.status, 200);
+        assert_eq!(to.sent('a', UNCOUNTED_MAX + 1).await.status, 503);
+        drop(all);
+        assert_eq!(to.sent('a', UNCOUNTED_MAX + 1).await.status, 200);
+        // One that does not say its length may become as long as its route allows.
+        let mut client = to.ask("/", 'a', None).await;
+        to.until("on its way", |to| to.answers.held() == LONG).await;
+        client.write_all(b"3\r\nabc\r\n0\r\n\r\n").await.unwrap();
+        let answer = answer(&mut client).await;
+        assert_eq!((answer.status, answer.text.as_str()), (200, "3"));
+        // Too long all the same.
+        assert_eq!(to.sent('a', LONG + 1).await.status, 413);
+        to.until("over", |to| to.answers.held() == 0).await;
+    }
+
+    #[test]
+    fn a_first_answer_is_not_refused_for_its_persons_uploads() {
+        let answers = Answers::default();
+        let uploads = [answers.take_body(person('a'), LONG), answers.take_body(person('a'), LONG)];
+        assert!(uploads.iter().all(Option::is_some));
+        let others = answers.begin(Some(person('b')));
+        // More than three quarters are in use then: the rest is for first ones.
+        assert!(others.grow(26 * MIB));
+        let [first, second] = [answers.begin(Some(person('a'))), answers.begin(Some(person('a')))];
+        assert!(first.grow(MIB) && !second.grow(MIB));
+        drop((others, second));
+        // And bodies and answers are one person's together: 13 MiB here.
+        assert!(answers.take_body(person('a'), LONG).is_none());
+        assert!(answers.take_body(person('a'), 3 * MIB).is_some());
+        assert!(answers.take_body(person('b'), LONG).is_some());
+        drop((uploads, first));
+        assert_eq!(answers.held(), 0);
+    }
+
+    #[test]
+    fn bodies_leave_the_last_of_the_room_to_answers() {
+        let answers = Answers::default();
+        let of = |names: std::ops::RangeInclusive<char>, bytes| {
+            names.filter_map(|name| answers.take_body(person(name), bytes)).collect::<Vec<_>>()
+        };
+        // Everybody's first, so many of them, and however short: 44 MiB in all.
+        let (long, short) = (of('a'..='z', LONG), of('A'..='Z', UNCOUNTED_MAX + 1));
+        assert_eq!((long.len(), short.len()), (7, 26));
+        assert!(answers.take_body(person('0'), 2 * MIB).is_none());
+        let answer = answers.begin(Some(person('a')));
+        assert!(answer.grow(MIB / 4));
+        drop((long, short, answer));
+        assert_eq!(answers.held(), 0);
+    }
+
+    #[test]
+    fn so_many_of_one_person_wait() {
+        let answers = Answers::default();
+        let waits: Vec<_> = (0..WAITING_MAX).map(|_| answers.waits(person('a'), WAITING_MAX)).collect();
+        assert!(waits.iter().all(Option::is_some) && answers.waits(person('a'), WAITING_MAX).is_none());
+        assert!(answers.waits(person('b'), WAITING_MAX).is_some());
+        drop(waits);
+        assert!(answers.waits(person('a'), WAITING_MAX).is_some());
+    }
+}
