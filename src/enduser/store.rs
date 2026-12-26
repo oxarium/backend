@@ -524,6 +524,9 @@ pub struct Way<'a> {
     pub login: Option<Login<'a>>,
     /// What that passkey has signed, which opens one session.
     pub passkey: Option<&'a Used>,
+    /// When they proved their address, in seconds, where that waited for a new password: once somebody has said "that
+    /// was not me" after it, it is good for nothing.
+    pub proved_at: Option<i64>,
 }
 
 /// A provider's login, as `auth.identities` keeps it.
@@ -552,7 +555,7 @@ impl<'a> Way<'a> {
 
 impl<'a> From<&'a str> for Way<'a> {
     fn from(amr: &'a str) -> Self {
-        Self { amr, login: None, passkey: None }
+        Self { amr, login: None, passkey: None, proved_at: None }
     }
 }
 
@@ -669,7 +672,7 @@ pub struct NewSession<'a> {
 /// before, nor on the pages for a person whose second step is not passed
 /// ([`pages_gate`]), and then no later statement does anything.
 pub(crate) fn enter(writes: &mut Writes, s: &NewSession<'_>) -> usize {
-    let Way { amr, login, passkey } = s.way;
+    let Way { amr, login, passkey, proved_at } = s.way;
     if s.attempt.is_some() || login.is_some() || passkey.is_some() || s.project_id.is_none() {
         writes.add(USER_HELD, params![s.user_id]);
     }
@@ -682,7 +685,12 @@ pub(crate) fn enter(writes: &mut Writes, s: &NewSession<'_>) -> usize {
         session.extend(Attempt::params(s.attempt));
         session.extend(params![s.step.map(|step| step.factor), s.step.map(|step| step.kind.method())]);
         session.extend(params![login.and_then(|login| login.issuer), login.map(|login| login.subject)]);
-        writes.add(SESSION_INSERT.as_str(), session)
+        if let Some(at) = proved_at {
+            session.extend(params![at]);
+            writes.add(WAITED_SESSION_INSERT.as_str(), session)
+        } else {
+            writes.add(SESSION_INSERT.as_str(), session)
+        }
     };
     if let Some(replaces) = s.replaces {
         writes.ends(SESSION_REPLACED.as_str(), params![replaces, s.id]);
@@ -721,6 +729,16 @@ static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
             good = Attempt::good_sql("$2::uuid", 9),
             gate = pages_gate("$2::uuid", "$13::uuid"),
         ),
+    )
+});
+
+/// [`SESSION_INSERT`] of a person who proved their address at `$17` and has not said since that they were not it.
+static WAITED_SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND NOT EXISTS (SELECT 1 FROM auth_private.account_events e \
+                             WHERE e.user_id = $2::uuid AND e.project_id IS NULL AND e.kind = 'not_me' \
+                               AND e.at > to_timestamp($17::bigint))",
+        SESSION_INSERT.as_str()
     )
 });
 
@@ -1205,6 +1223,13 @@ pub async fn consume_code(conn: &mut Conn, id: Uuid) -> DbResult<bool> {
         .execute("UPDATE auth_private.codes SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL", params![id])
         .await?
         == 1)
+}
+
+/// [`consume_code`] for `session`, while that lasts.
+pub async fn consume_code_of(conn: &mut Conn, id: Uuid, session: Uuid) -> DbResult<bool> {
+    let used = "UPDATE auth_private.codes SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL \
+                   AND EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $2 AND expires_at > now())";
+    Ok(conn.execute(used, params![id, session]).await? == 1)
 }
 
 // ------------------------------------------------------------------ sign-up at a project's API
@@ -2572,13 +2597,16 @@ pub async fn address_taken(conn: &mut Conn, project: Uuid, email: &str) -> DbRes
 /// the mail (rule 3). The codes and links of this client that wait for the
 /// old address end. An anonymous account is one no more.
 /// `confirmed_by` is `outside` when our mail proved the new address,
-/// `key` when only the key's `generateLink` vouches for it.
+/// `key` when only the key's `generateLink` vouches for it. `asked` is a
+/// challenge of the change: once it is gone ([`super::not_me`]) nobody asks
+/// for it any more.
 pub async fn take_address(
     conn: &mut Conn,
     project: Uuid,
     holder: Uuid,
     (new, confirmed_by): (&str, &str),
     client: &str,
+    asked: Uuid,
 ) -> DbResult<bool> {
     let results = conn
         .run(&[
@@ -2594,8 +2622,9 @@ pub async fn take_address(
                                           is_anonymous = false, \
                                           updated_at = now() \
                   WHERE project_id = $1 AND user_id = $2 \
-                    AND NOT EXISTS (SELECT 1 FROM auth.consents o WHERE o.project_id = $1 AND o.email = $3)",
-                params![project, holder, new, confirmed_by],
+                    AND NOT EXISTS (SELECT 1 FROM auth.consents o WHERE o.project_id = $1 AND o.email = $3) \
+                    AND EXISTS (SELECT 1 FROM auth_private.challenges WHERE id = $5)",
+                params![project, holder, new, confirmed_by, asked],
             ),
         ])
         .await?;

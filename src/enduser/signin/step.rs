@@ -159,7 +159,7 @@ enum Waits {
 /// Signs `proven` in and goes on with the flow, or asks for their second step first. `None`: the attempt of their
 /// password is over ([`Attempt`]). It is counted, and the caller answers exactly like a wrong one. Or their passkey is
 /// gone, or what it has signed was used before: then nothing more is asked, for it was to be both steps. Or the login
-/// that they came with is gone.
+/// that they came with is gone, or the proof of their address is good for nothing by now ([`Way::proved_at`]).
 pub(super) async fn sign_in(
     state: &AppState,
     ctx: &Ctx,
@@ -185,7 +185,10 @@ pub(super) async fn sign_in(
             Waits::Not => {}
         }
     }
-    if proven.way.login.is_some() { Ok(None) } else { Err(AppError::internal("sign-in session not opened")) }
+    if proven.way.login.is_some() || proven.way.proved_at.is_some() {
+        return Ok(None);
+    }
+    Err(AppError::internal("sign-in session not opened"))
 }
 
 /// [`sign_in`] of somebody who typed no password.
@@ -214,6 +217,8 @@ struct Waiting {
     /// Since when the password that they typed is the password: with another one meanwhile the ticket is good for
     /// nothing.
     set_at: Option<String>,
+    /// When they proved the address, for a new password ([`Way::proved_at`]).
+    proved_at: Option<i64>,
     password: Option<NewPassword>,
     /// The login that is connected with it.
     login: Option<Person>,
@@ -240,6 +245,7 @@ impl Waiting {
             issuer: came.and_then(|login| login.issuer).map(str::to_owned),
             subject: came.map(|login| login.subject.to_owned()),
             set_at: proven.attempt.and_then(|attempt| attempt.set_at.clone()),
+            proved_at: proven.way.proved_at,
             password,
             login,
         }
@@ -257,7 +263,7 @@ impl Waiting {
         };
         let login = self.provider.as_deref().zip(self.subject.as_deref());
         let login = login.map(|(provider, subject)| Login { provider, issuer: self.issuer.as_deref(), subject });
-        let way = Way { login, ..Way::from(self.amr.as_str()) };
+        let way = Way { login, proved_at: self.proved_at, ..Way::from(self.amr.as_str()) };
         Proven { user, email, way, attempt, rehash: None, then }
     }
 }

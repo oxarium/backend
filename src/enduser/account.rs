@@ -888,7 +888,7 @@ async fn move_address(
         Codes::Right(passed) => passed,
         Codes::Refused { text, status, wait } => return Ok(Moved::Refused(text, status, wait)),
     };
-    if !store::consume_code(&mut me.conn, code_id(form)).await? {
+    if !store::consume_code_of(&mut me.conn, code_id(form), me.session.id).await? {
         me.conn.rollback().await?;
         return Ok(Moved::BadCode);
     }

@@ -1305,7 +1305,7 @@ async fn changed_address(
         crate::enduser::member::Left::NoAccount => return Err(Error::otp_expired()),
     };
     let confirmed_by = if half.new_by_key { "key" } else { "outside" };
-    match store::take_address(conn, project, holder, (&half.new_email, confirmed_by), client.id()).await {
+    match store::take_address(conn, project, holder, (&half.new_email, confirmed_by), client.id(), id).await {
         Ok(true) => conn.commit().await?,
         Ok(false) => {
             conn.rollback().await?;

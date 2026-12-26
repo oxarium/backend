@@ -1027,7 +1027,8 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Err(err) => return failure_page(&ctx, c.lang, err.into()),
     };
     let then = Then::Password { hash: &hash, reset: ticket.intent == "reset" };
-    let proven = Proven { then, ..Proven::of(&user, "pwd") };
+    let way = store::Way { proved_at: Some(ticket.issued_at), ..store::Way::from("pwd") };
+    let proven = Proven { then, ..Proven::of(&user, way) };
     step::signed_in(&state, &ctx, conn, (&c, pre.as_str()), &proven).await
 }
 
