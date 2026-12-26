@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
@@ -91,7 +92,7 @@ impl Webhooks {
 }
 
 /// One event for the environment's endpoints.
-pub struct NewEvent<'a> {
+pub struct NewEvent<'a, D = Value> {
     /// A stable id when the caller may hand the same event over twice (the
     /// outbox relay); `None`: a new one. A second event with the same id is
     /// dropped.
@@ -102,8 +103,8 @@ pub struct NewEvent<'a> {
     /// What the event is about, for delivery lists (an email, a payment
     /// reference); at most 320 characters.
     pub subject: Option<&'a str>,
-    /// The body's `data`.
-    pub data: &'a Value,
+    /// The body's `data`, a JSON object.
+    pub data: &'a D,
 }
 
 /// The public form of an event id (`X-Event-Id`, the body's `id`).
@@ -122,34 +123,42 @@ pub fn is_event_type(t: &str) -> bool {
 }
 
 /// The body every attempt sends (auth.md "Format").
-fn body(
+#[derive(Serialize)]
+struct Body<'a, D> {
+    created_at: String,
+    data: &'a D,
+    environment: &'a str,
+    id: String,
+    project_id: Uuid,
+    #[serde(rename = "type")]
+    event_type: &'a str,
+    workspace_id: Uuid,
+}
+
+fn body<D: Serialize>(
     id: Uuid,
     event_type: &str,
     created_at: OffsetDateTime,
     scope: &repo::webhooks::EventScope,
-    data: &Value,
+    data: &D,
 ) -> AppResult<String> {
-    let created = created_at.format(&time::format_description::well_known::Rfc3339).map_err(AppError::internal)?;
-    let body = json!({
-        "id": event_id(id),
-        "type": event_type,
-        "created_at": created,
-        "workspace_id": scope.workspace_id,
-        "project_id": scope.project_id,
-        "environment": scope.kind,
-        "data": data,
-    });
-    let text = serde_json::to_string(&body).map_err(AppError::internal)?;
-    if text.len() > BODY_MAX {
-        return Err(AppError::internal("webhook body too large"));
-    }
-    Ok(text)
+    let body = Body {
+        created_at: created_at.format(&time::format_description::well_known::Rfc3339).map_err(AppError::internal)?,
+        data,
+        environment: &scope.kind,
+        id: event_id(id),
+        project_id: scope.project_id,
+        event_type,
+        workspace_id: scope.workspace_id,
+    };
+    serde_json::to_string(&body).map_err(AppError::internal)
 }
 
 /// Queues `event` in the caller's transaction (see the module docs). Returns
 /// the event id when at least one endpoint will receive it. Two statements,
-/// both on indexes; nothing waits on the network.
-pub async fn enqueue(conn: &mut PgConnection, event: &NewEvent<'_>) -> AppResult<Option<Uuid>> {
+/// both on indexes; nothing waits on the network. An event whose body would
+/// be longer than [`BODY_MAX`] is left out, so that it holds up no other.
+pub async fn enqueue<D: Serialize>(conn: &mut PgConnection, event: &NewEvent<'_, D>) -> AppResult<Option<Uuid>> {
     if !is_event_type(event.event_type) {
         return Err(AppError::internal("invalid webhook event type"));
     }
@@ -160,6 +169,10 @@ pub async fn enqueue(conn: &mut PgConnection, event: &NewEvent<'_>) -> AppResult
     let id = event.id.unwrap_or_else(Uuid::now_v7);
     let now = OffsetDateTime::now_utc();
     let text = body(id, event.event_type, now, &scope, event.data)?;
+    if text.len() > BODY_MAX {
+        tracing::warn!(event_id = %id, event_type = event.event_type, bytes = text.len(), "webhook event dropped: too long");
+        return Ok(None);
+    }
     let row = repo::webhooks::EventRow {
         id,
         event_type: event.event_type,
