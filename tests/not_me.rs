@@ -1277,9 +1277,11 @@ async fn mails_with_the_button(lang: usize) {
     on_the_pages(&TYPED_AT_BLOG).await;
     let mut other = Browser::new(&site);
     other.open("/account").await.with(FOR_THE_PAGES).await;
-    for _ in 0..5 {
+    for tries in 1..=5 {
         other.step(&wrong_code(&secret)).await;
-        assert_eq!(other.page.status, StatusCode::UNAUTHORIZED, "{}", other.page.text);
+        // The page is at its end with the fifth.
+        let status = if tries < 5 { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+        assert_eq!(other.page.status, status, "{}", other.page.text);
     }
     on_the_pages(&WRONG_CODES).await;
     browser.open("/account").await.send("/account/passkey/remove", &[]).await;

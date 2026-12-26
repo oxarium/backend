@@ -2886,7 +2886,8 @@ async fn a_second_run_brings_nothing_back_that_a_press_has_ended() {
     };
     let theirs = ["aaaaaaaa2222", "bbbbbbbb2222", "ffffffff2222"];
     nothing_is_back(&theirs).await;
-    assert_eq!(run().await, [4, 2, 1, 2], "the others are written anew");
+    // Three are written anew. Rosa's account stays with her two sessions, which nobody has used yet.
+    assert_eq!(run().await, [3, 3, 1, 2]);
     nothing_is_back(&theirs).await;
 
     // At the source every browser goes on and gets a newer token.
