@@ -1,7 +1,8 @@
 //! The agent listener: TLS 1.3 (rustls, client certificates from the fleet
 //! CA), HTTP/1.1 only, 1 MiB bodies, 75 s request timeout (long-polls wait
-//! up to 60 s), problem+json errors. Separate from the public API: no
-//! cookies, no CORS, no `X-Forwarded-For` (agents connect directly).
+//! up to 60 s), problem+json errors, and upgrades for the streams of terminals.
+//! Separate from the public API: no cookies, no CORS, no `X-Forwarded-For`
+//! (agents connect directly).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -19,12 +20,11 @@ use http::{HeaderValue, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -55,6 +55,10 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADERS: usize = 64;
 const MAX_BUF_SIZE: usize = 64 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The kernel asks a quiet connection whether its other side is still there: after so long, then a few times more. The
+/// stream of a terminal may be quiet for long, and a server that has lost its power says nothing.
+const QUIET: Duration = Duration::from_secs(25);
+const ASK_AGAIN: Duration = Duration::from_secs(10);
 
 /// An authenticated node (mTLS, see [`agent::authenticate`]).
 pub struct NodeCaller(pub Uuid);
@@ -537,7 +541,11 @@ async fn serve_app(
         .max_buf_size(MAX_BUF_SIZE)
         .keep_alive(true);
     let builder = Arc::new(builder);
-    let graceful = GracefulShutdown::new();
+    let keepalive = socket2::TcpKeepalive::new().with_time(QUIET).with_interval(ASK_AGAIN).with_retries(3);
+    // As in [`crate::server::serve`]. A connection that became a stream is neither told nor waited for: whoever has its
+    // other end sees to it.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (alive_tx, alive_rx) = watch::channel(());
     tokio::pin!(shutdown);
 
     loop {
@@ -558,12 +566,15 @@ async fn serve_app(
                 if let Err(err) = stream.set_nodelay(true) {
                     tracing::debug!(error = %err, "set_nodelay failed");
                 }
+                if let Err(err) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
+                    tracing::debug!(error = %err, "set_tcp_keepalive failed");
+                }
                 let acceptor = acceptor.clone();
                 let app = app.clone();
                 let builder = builder.clone();
-                let watcher = graceful.watcher();
+                let (mut stop, alive) = (stop_rx.clone(), alive_rx.clone());
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let _held = (permit, alive);
                     let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(tls)) => tls,
                         Ok(Err(err)) => {
@@ -584,8 +595,17 @@ async fn serve_app(
                         req.extensions_mut().insert(PeerAddr(peer));
                         app.clone().oneshot(req)
                     });
-                    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(service));
-                    if let Err(err) = watcher.watch(connection).await {
+                    let service = TowerToHyperService::new(service);
+                    let connection = builder.serve_connection(TokioIo::new(tls), service).with_upgrades();
+                    tokio::pin!(connection);
+                    let result = tokio::select! {
+                        result = connection.as_mut() => result,
+                        () = async { let _ = stop.wait_for(|stop| *stop).await; } => {
+                            connection.as_mut().graceful_shutdown();
+                            connection.await
+                        }
+                    };
+                    if let Err(err) = result {
                         tracing::debug!(error = %err, "agent connection closed with error");
                     }
                 });
@@ -594,11 +614,12 @@ async fn serve_app(
         }
     }
 
-    drop(listener);
-    // Held long-polls answer 204 right away.
+    drop((listener, alive_rx));
+    // Held long-polls answer 204 right away, and terminals end.
     state.fleet.begin_shutdown();
+    stop_tx.send_replace(true);
     tokio::select! {
-        () = graceful.shutdown() => {}
+        () = alive_tx.closed() => {}
         () = tokio::time::sleep(DRAIN_TIMEOUT) => tracing::warn!("agent listener: drain timeout elapsed"),
     }
 }
