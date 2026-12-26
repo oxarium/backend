@@ -61,6 +61,57 @@ pub struct ServiceConfig {
     /// environment (compute.md "Path routes", iteration 5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<Mount>,
+    /// Set for the services of a compose file, by its deployments only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<Box<Compose>>,
+}
+
+/// What a service of a compose file has beyond the keys above (apps.md). Nothing here is secret: what
+/// is stands in the deployment's containers ([`crate::apps::containers`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Compose {
+    /// Its name in the file.
+    pub name: String,
+    /// The names that lead to it inside of the app, its own first.
+    pub names: Vec<String>,
+    /// Those that lead to the databases that Oxarium provides for the app.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
+    /// It runs once per deployment, to its end.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub job: bool,
+    /// The file has a check for it, which may fail so often. Without one it is ready when its port
+    /// answers, or as soon as it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<Wait>,
+    /// What an instance counts on its server, and what it may take there at most. None: whatever the
+    /// server has.
+    pub cpu_millis: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_max_millis: Option<i32>,
+    pub memory_bytes: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<i64>,
+}
+
+/// Another service of the file that has to be there first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    /// Its name in the file.
+    pub service: String,
+    pub until: Until,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Until {
+    Started,
+    Healthy,
+    /// Its job has ended well.
+    Completed,
 }
 
 /// `mount = { service = "web", path = "/api" }`.
@@ -864,6 +915,41 @@ service = "api"
         assert!(rejected("[services.web\n").key.is_none());
         assert!(rejected("[services.web]\nport = 1\nport = 2\n").key.is_none());
         assert!(rejected(&format!("# {}\n", "x".repeat(FILE_MAX_BYTES))).detail.contains("64 KiB"));
+    }
+
+    /// What a compose file says of a service is taken from its deployments only.
+    #[test]
+    fn nobody_sets_what_belongs_to_a_compose_file() {
+        let text = "[services.web]\nkind = \"web\"\ncompose = { name = \"web\" }\n";
+        assert_eq!(rejected(text).key.as_deref(), Some("services.web.compose"));
+
+        let compose = Compose {
+            name: "My_App".into(),
+            names: vec!["My_App".into()],
+            job: true,
+            waits_for: vec![Wait { service: "db".into(), until: Until::Healthy }],
+            cpu_millis: 250,
+            memory_bytes: 256 << 20,
+            ..Compose::default()
+        };
+        let mut config = ServiceConfig { port: Some(80), compose: Some(Box::new(compose)), ..ServiceConfig::default() };
+        let stored = config.to_stored();
+        let said = json!({
+            "name": "My_App",
+            "names": ["My_App"],
+            "job": true,
+            "waits_for": [{ "service": "db", "until": "healthy" }],
+            "cpu_millis": 250,
+            "memory_bytes": 268_435_456,
+        });
+        assert_eq!(stored["compose"], said);
+        assert_eq!(ServiceConfig::from_stored(&stored), config);
+
+        let mut errors = Vec::new();
+        let patch = json!({ "compose": null }).as_object().cloned().unwrap_or_default();
+        config.apply(&patch, ServiceKind::Web, "", &mut errors);
+        assert_eq!(errors, [KeyError::new("compose", "unknown_key")]);
+        assert!(config.compose.is_some() && config.view(ServiceKind::Web).get("compose").is_none());
     }
 
     #[test]
