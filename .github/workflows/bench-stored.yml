@@ -1,0 +1,62 @@
+# A side branch, not for main. What the server holds of JSON that people have stored when it reads it again
+# (tests/stored_json.rs), with the code before the repair and with the one after it.
+name: bench-stored
+
+on:
+  push:
+    branches: ["bench/stored*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  BEFORE: d1d6419f8885caeb8af581e5459641ff45be12dd
+
+jobs:
+  stored:
+    name: ${{ matrix.code }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["127.0.0.1:5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The code before the repair
+        if: matrix.code == 'before'
+        run: |
+          set -euo pipefail
+          git fetch -q --depth 1 origin "$BEFORE"
+          git rm -rq src && git checkout -q "$BEFORE" -- src
+          git diff --cached --shortstat
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: bench-stored
+      - name: Build
+        run: cargo test --locked --test stored_json --no-run
+      - name: Measure
+        run: |
+          set -euo pipefail
+          for round in 1 2 3; do
+            echo "round $round"
+            cargo test --locked --test stored_json --no-fail-fast 2>&1 | tee said.txt || true
+            grep -E 'KiB at the most|^test ' said.txt
+          done
