@@ -384,7 +384,8 @@ struct Piece {
     sha256: [u8; 32],
 }
 
-/// An object being read: its bytes, each piece checked against the SHA-256 it was written with.
+/// An object being read: its bytes, each piece checked against the SHA-256 it was written with, or
+/// only some of them ([`Reader::only`]).
 pub struct Reader {
     meta: Meta,
     pieces: std::collections::VecDeque<Piece>,
@@ -392,6 +393,8 @@ pub struct Reader {
     parts_dir: Option<OwnedFd>,
     remaining: u64,
     sha256: Sha256,
+    /// How much of a part of the object is still to come. `None`: it comes whole.
+    part: Option<u64>,
 }
 
 impl Reader {
@@ -399,42 +402,70 @@ impl Reader {
         &self.meta
     }
 
+    /// Of an object that nothing was read of yet only `len` bytes, from `from` on. They are not
+    /// checked, since a SHA-256 is that of a whole piece: who asks for them has to do it.
+    pub fn only(mut self, from: u64, len: u64) -> Result<Self, S3Error> {
+        let mut before = from;
+        while before >= self.remaining && !self.pieces.is_empty() {
+            before -= self.remaining;
+            self.next_piece();
+        }
+        if len > 0 {
+            let place = i64::try_from(before).map_err(|_| internal("a place behind every end"))?;
+            self.file()?.seek(SeekFrom::Current(place)).map_err(|e| std_error(&e))?;
+        }
+        self.remaining -= before.min(self.remaining);
+        self.part = Some(len);
+        Ok(self)
+    }
+
+    /// The file of the first piece, where it is read next.
+    fn file(&mut self) -> Result<&mut File, S3Error> {
+        let piece = self.pieces.front_mut().ok_or_else(|| internal("no piece is left"))?;
+        if piece.file.is_none() {
+            let dir = self.parts_dir.as_ref().ok_or_else(|| internal("a part has no folder"))?;
+            piece.file = Some(open_part(dir, piece)?);
+        }
+        piece.file.as_mut().ok_or_else(|| internal("a part is not open"))
+    }
+
     /// The next bytes into `buf`; 0 at the end. A piece's last bytes come only after the piece
     /// matched its SHA-256: a damaged object ends in an error, never in wrong bytes taken as right.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, S3Error> {
-        if buf.is_empty() {
+        let most = usize::try_from(self.part.unwrap_or(u64::MAX)).unwrap_or(usize::MAX).min(buf.len());
+        if most == 0 {
             return Ok(0);
         }
-        loop {
-            let Some(piece) = self.pieces.front_mut() else { return Ok(0) };
-            if self.remaining == 0 {
-                // An empty piece: nothing to read, but its SHA-256 must be the empty one's.
-                if !bool::from(Sha256::digest(b"").as_slice().ct_eq(&piece.sha256)) {
-                    return Err(internal("a stored object does not match its SHA-256"));
-                }
-                self.next_piece();
-                continue;
-            }
-            if piece.file.is_none() {
-                let dir = self.parts_dir.as_ref().ok_or_else(|| internal("a part has no folder"))?;
-                let file = open_part(dir, piece)?;
-                piece.file = Some(file);
-            }
-            let file = piece.file.as_mut().ok_or_else(|| internal("a part is not open"))?;
-            let want = usize::try_from(self.remaining).unwrap_or(usize::MAX).min(buf.len());
-            let slice = buf.get_mut(..want).unwrap_or_default();
-            file.read_exact(slice).map_err(|_| internal("a stored object is shorter than it says"))?;
-            self.sha256.update(&*slice);
-            self.remaining -= want as u64;
-            if self.remaining == 0 {
-                let got = std::mem::take(&mut self.sha256).finalize();
-                if !bool::from(got.as_slice().ct_eq(&piece.sha256)) {
-                    return Err(internal("a stored object does not match its SHA-256"));
-                }
-                self.next_piece();
-            }
-            return Ok(want);
+        // An empty piece has nothing to read, but a SHA-256 as well.
+        while self.remaining == 0 && !self.pieces.is_empty() {
+            self.end_piece()?;
         }
+        if self.pieces.is_empty() {
+            return Ok(0);
+        }
+        let want = usize::try_from(self.remaining).unwrap_or(usize::MAX).min(most);
+        let slice = buf.get_mut(..want).unwrap_or_default();
+        self.file()?.read_exact(slice).map_err(|_| internal("a stored object is shorter than it says"))?;
+        self.remaining -= want as u64;
+        match &mut self.part {
+            Some(left) => *left -= want as u64,
+            None => self.sha256.update(&*slice),
+        }
+        if self.remaining == 0 {
+            self.end_piece()?;
+        }
+        Ok(want)
+    }
+
+    /// All of the first piece was read, or all that is wanted of it.
+    fn end_piece(&mut self) -> Result<(), S3Error> {
+        let got = std::mem::take(&mut self.sha256).finalize();
+        let is_right = |piece: &Piece| bool::from(got.as_slice().ct_eq(&piece.sha256));
+        if self.part.is_none() && !self.pieces.front().is_some_and(is_right) {
+            return Err(internal("a stored object does not match its SHA-256"));
+        }
+        self.next_piece();
+        Ok(())
     }
 
     fn next_piece(&mut self) {
@@ -749,7 +780,7 @@ impl Store {
             parts_dir = Some(dir);
         }
         let remaining = pieces.front().map_or(0, |p| p.len);
-        Ok(Reader { meta, pieces, parts_dir, remaining, sha256: Sha256::new() })
+        Ok(Reader { meta, pieces, parts_dir, remaining, sha256: Sha256::new(), part: None })
     }
 
     /// Deletes `key` (a missing key is no error, as in S3) and the folders it leaves empty.
@@ -1372,7 +1403,10 @@ mod tests {
     }
 
     fn get(store: &Store, key: &str) -> Result<Vec<u8>, S3Error> {
-        let mut r = store.read("b", key)?;
+        rest(store.read("b", key)?)
+    }
+
+    fn rest(mut r: Reader) -> Result<Vec<u8>, S3Error> {
         let mut out = Vec::new();
         let mut buf = [0u8; 7];
         loop {
@@ -1771,6 +1805,12 @@ mod tests {
         let named: Vec<(u16, &str)> = etags.iter().map(|(n, e)| (*n, e.as_str())).collect();
         store.complete("b", key, &id, &complete_parts(&named)).unwrap();
         assert_eq!(get(&store, key).unwrap(), whole);
+        // Some of its bytes: of one part, of all of them, of the last one only.
+        let end = whole.len();
+        for (from, to) in [(0, 1), (0, end), (1, 3), (1, 4), (7, 900), (end - 200, end), (end - 1, end), (5, 5)] {
+            let part = store.read("b", key).unwrap().only(from as u64, (to - from) as u64).unwrap();
+            assert!(rest(part).unwrap() == whole[from..to], "{from} to {to}");
+        }
         // A late part gone: the read fails when it reaches it, after the first ones came whole.
         let reader = store.read("b", key).unwrap();
         assert_eq!(reader.pieces.iter().filter(|p| p.file.is_some()).count(), OPEN_PARTS);

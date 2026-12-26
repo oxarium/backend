@@ -232,7 +232,7 @@ fn the_backends_presigned_urls() {
     assert_eq!(run(presigned(&url, Method::PUT, &[("content-length", "4097")])), Err(Code::SignatureDoesNotMatch));
     // A download, a size, a list page and a delete of many keys.
     let get = bucket.get_object(Some(&credentials), key).sign(valid);
-    assert_eq!(run(presigned(&get, Method::GET, &[])), Ok(Operation::GetObject { key: key.to_owned() }));
+    assert_eq!(run(presigned(&get, Method::GET, &[])), Ok(Operation::GetObject { key: key.to_owned(), range: None }));
     assert_eq!(run(presigned(&get, Method::DELETE, &[])), Err(Code::SignatureDoesNotMatch));
     let head = bucket.head_object(Some(&credentials), key).sign(valid);
     assert_eq!(run(presigned(&head, Method::HEAD, &[])), Ok(Operation::HeadObject { key: key.to_owned() }));

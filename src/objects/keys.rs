@@ -4,8 +4,9 @@
 //! secret: `hex(HMAC-SHA256(root, "key/" + id))`. The control plane's id reaches the whole bucket;
 //! a database's id (`db-<uuid>`) reaches only `databases/<uuid>/`, so a database that is taken
 //! over cannot touch another's backups. One restored from another database's backups gets
-//! `db-<uuid>.from-<source>`: its own prefix, and the source's to read. Nobody can make such an id
-//! for himself: its secret needs the root.
+//! `db-<uuid>.from-<source>`: its own prefix, and the source's to read. The backups of an app's
+//! disks have an id of their own as well (`app-<uuid>`, by their set), which reaches
+//! `apps/<uuid>/`. Nobody can make such an id for himself: its secret needs the root.
 
 use uuid::Uuid;
 
@@ -27,7 +28,10 @@ pub const BUCKET: &str = "oxarium-backups";
 /// Where the builds put their results, and how large one may be (compressed).
 pub const ARTIFACTS: &str = "artifacts/";
 pub const ARTIFACTS_MAX: u64 = 2 << 20;
+/// Where the backups of the apps' disks are.
+pub const APPS: &str = "apps/";
 const DATABASE_PREFIX: &str = "db-";
+const APP_PREFIX: &str = "app-";
 const SOURCE_MARK: &str = ".from-";
 
 /// Who a key id belongs to.
@@ -39,10 +43,17 @@ pub enum Principal {
     Database(Uuid),
     /// A database made from another's backups: its own prefix, and `databases/<from>/` to read.
     Restored { id: Uuid, from: Uuid },
+    /// The backups of one app's disks: only `apps/<set>/`.
+    App(Uuid),
 }
 
 fn prefix_of(id: &Uuid) -> String {
     format!("databases/{}/", id.hyphenated())
+}
+
+/// What a set of backups of an app's disks lies under.
+pub fn app_prefix(set: &Uuid) -> String {
+    format!("{APPS}{}/", set.hyphenated())
 }
 
 /// Only the one spelling we hand out: lowercase, hyphenated.
@@ -55,6 +66,9 @@ impl Principal {
     pub fn from_key_id(id: &str) -> Option<Self> {
         if id == CONTROL_ID {
             return Some(Principal::Control);
+        }
+        if let Some(set) = id.strip_prefix(APP_PREFIX) {
+            return plain_uuid(set).map(Principal::App);
         }
         let rest = id.strip_prefix(DATABASE_PREFIX)?;
         match rest.split_once(SOURCE_MARK) {
@@ -70,6 +84,7 @@ impl Principal {
             Principal::Restored { id, from } => {
                 format!("{DATABASE_PREFIX}{}{SOURCE_MARK}{}", id.hyphenated(), from.hyphenated())
             }
+            Principal::App(set) => format!("{APP_PREFIX}{}", set.hyphenated()),
         }
     }
 
@@ -78,6 +93,7 @@ impl Principal {
         match self {
             Principal::Control => true,
             Principal::Database(id) | Principal::Restored { id, .. } => key.starts_with(&prefix_of(id)),
+            Principal::App(set) => key.starts_with(&app_prefix(set)),
         }
     }
 
@@ -231,6 +247,9 @@ mod tests {
         assert_eq!(restored, Principal::Restored { id, from });
         assert_eq!(restored.key_id(), format!("db-{DB}.from-{SOURCE}"));
         assert_eq!(Principal::from_key_id(CONTROL_ID), Some(Principal::Control));
+        let app = Principal::from_key_id(&format!("app-{DB}"));
+        assert_eq!(app, Some(Principal::App(id)));
+        assert_eq!(app.map(|app| app.key_id()), Some(format!("app-{DB}")));
         for other in [
             "",
             "db-",
@@ -243,6 +262,9 @@ mod tests {
             "db-.from-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f",
             "db-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-oxarium-control",
             "db-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-x",
+            "app-",
+            "app-0190F0E0-7A3B-7C11-9D2E-4B5A6C7D8E9F",
+            "app-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e90",
         ] {
             assert_eq!(Principal::from_key_id(other), None, "{other}");
         }
@@ -261,6 +283,18 @@ mod tests {
             assert!(!may(&db, ""));
             assert!(may(&Principal::Control, "platform/backup.dump"));
             assert!(may(&Principal::Control, ""));
+        }
+    }
+
+    #[test]
+    fn an_apps_backups_reach_only_their_own_prefix() {
+        let app = Principal::App(Uuid::parse_str(DB).unwrap());
+        for may in [Principal::may_read, Principal::may_write] {
+            assert!(may(&app, &format!("apps/{DB}/lists/x")) && may(&app, &format!("apps/{DB}/")));
+            for other in [format!("databases/{DB}/x"), format!("apps/{SOURCE}/x"), format!("apps/{DB}"), String::new()]
+            {
+                assert!(!may(&app, &other), "{other}");
+            }
         }
     }
 

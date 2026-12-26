@@ -16,8 +16,9 @@
 //!
 //! Room: everything but WAL segments is refused with `507` when it would leave the file system
 //! less than twice the agent's reserve, or when the storage would hold more than [`CAP_PERCENT`]
-//! of it; WAL segments are taken down to the reserve itself (refusing them would grow `pg_wal` on
-//! the same disk). A write counts from its first byte, so that several at once cannot cross a line
+//! of it ([`APPS_PERCENT`] for the backups of the apps' disks: the databases' keep their room); WAL
+//! segments are taken down to the reserve itself (refusing them would grow `pg_wal` on the same
+//! disk). A write counts from its first byte, so that several at once cannot cross a line
 //! that each alone would keep, and what a delete frees counts at once.
 //!
 //! What is stored is counted, and what crashes left is swept, beside the requests and at most once
@@ -37,7 +38,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, HeaderName, HeaderValue, LAST_MODIFIED};
+use http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, EXPECT, HeaderName, HeaderValue, LAST_MODIFIED};
 use http::request::Parts;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -55,8 +56,8 @@ use super::answer;
 use super::checksum::{Expected, Hasher, Wanted};
 use super::chunked::{Decoder, Mode};
 use super::error::{Code, S3Error};
-use super::keys::{ARTIFACTS, ARTIFACTS_MAX, Principal, Root, check_key};
-use super::request::{self, Body, OBJECT_MAX, Operation, XML_MAX};
+use super::keys::{APPS, ARTIFACTS, ARTIFACTS_MAX, Principal, Root, check_key};
+use super::request::{self, Body, OBJECT_MAX, Operation, Range, XML_MAX};
 use super::sigv4::{self, Payload, Verified};
 use super::store::{self, Reader, Store, Writer};
 use super::xml;
@@ -80,6 +81,8 @@ pub const STOP_WITHIN: Duration = Duration::from_secs(20);
 /// How long a connection just accepted may take to ask, after SIGTERM.
 const FIRST_REQUEST: Duration = Duration::from_secs(1);
 pub const CAP_PERCENT: u64 = 30;
+/// What the storage holds at most after a write of an app's backup.
+pub const APPS_PERCENT: u64 = 20;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 64;
 /// The request head: S3 allows 8 KiB of headers; with the request line, twice that.
@@ -140,6 +143,12 @@ impl Limits {
         Self { reserve: (total / 20).clamp(1 << 30, 10 << 30), cap: total / 100 * CAP_PERCENT }
     }
 
+    /// For a write of `key`.
+    fn at(self, key: &str) -> Self {
+        let cap = if key.starts_with(APPS) { self.cap / CAP_PERCENT * APPS_PERCENT } else { self.cap };
+        Self { cap, ..self }
+    }
+
     /// Whether `len` more bytes leave enough: `free` on the disk now, `used` by the storage, and
     /// what other writes still bring.
     fn allow(self, wal: bool, len: u64, free: u64, used: u64, others: OnItsWay) -> bool {
@@ -154,7 +163,7 @@ impl Limits {
 
 /// Whether a key is a WAL segment (WAL-G's `wal_005/`), taken down to the reserve.
 fn is_wal(key: &str) -> bool {
-    key.split('/').any(|part| part == "wal_005")
+    !key.starts_with(APPS) && key.split('/').any(|part| part == "wal_005")
 }
 
 /// The longest object a PUT may bring to `key`. A build puts its result with a presigned URL, which
@@ -204,7 +213,7 @@ impl Coming {
         // A disk that does not tell its size is left to refuse the write itself.
         if let Some((total, free)) = room.disk() {
             let limits = room.limits.unwrap_or_else(|| Limits::of(total));
-            if !limits.allow(is_wal(key), len, free, shared.store.used(), *on_its_way) {
+            if !limits.at(key).allow(is_wal(key), len, free, shared.store.used(), *on_its_way) {
                 return Err(S3Error::new(Code::InsufficientStorage, "the server's disk is too full for this"));
             }
         }
@@ -602,9 +611,8 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// The object `reader` reads, whose first piece was read already.
-    fn new(place: Place<Asking>, key: String, reader: Reader, first: Bytes) -> Self {
-        let left = reader.meta().len;
+    /// The `left` bytes that `reader` reads, of which the first piece was read already.
+    fn new(place: Place<Asking>, key: String, reader: Reader, left: u64, first: Bytes) -> Self {
         let coming = read_on(reader, left - first.len() as u64);
         Self { _place: place, key, here: Some(first), coming, left }
     }
@@ -775,7 +783,7 @@ async fn answer_request(
             let meta = on_file_thread(move || s.store.head(&bucket, &key)).await?;
             Ok(respond(StatusCode::OK, object_headers(&meta), Out::Empty, id))
         }
-        Operation::GetObject { key } => get(s, place, bucket, key, id).await,
+        Operation::GetObject { key, range } => get(s, place, bucket, key, range, id).await,
         Operation::DeleteObject { key } => {
             on_file_thread(move || s.store.delete(&bucket, &key)).await?;
             Ok(respond(StatusCode::NO_CONTENT, Vec::new(), Out::Empty, id))
@@ -885,20 +893,36 @@ async fn get(
     place: Place<Asking>,
     bucket: String,
     key: String,
+    range: Option<Range>,
     id: &str,
 ) -> Result<Response<Out>, S3Error> {
     let name = key.clone();
     // The first piece with the header: an object that small is whole, and checked, before the answer.
-    let (reader, first) = on_file_thread(move || {
+    let (reader, part, len, first) = on_file_thread(move || {
         let mut reader = s.store.read(&bucket, &key)?;
-        let len = reader.meta().len;
+        let mut len = reader.meta().len;
+        let mut part = None;
+        if let Some(range) = range {
+            let (from, of_it) = range
+                .within(len)
+                .ok_or_else(|| S3Error::new(Code::InvalidRange, "the object ends before this range"))?;
+            part = Some(format!("bytes {from}-{}/{len}", from + of_it - 1));
+            reader = reader.only(from, of_it)?;
+            len = of_it;
+        }
         let first = read_piece(&mut reader, len)?;
-        Ok((reader, first))
+        Ok((reader, part, len, first))
     })
     .await?;
-    let headers = object_headers(reader.meta());
-    let body = if first.is_empty() { Out::Empty } else { Out::Object(Reading::new(place, name, reader, first)) };
-    Ok(respond(StatusCode::OK, headers, body, id))
+    let mut headers = object_headers(reader.meta());
+    let mut status = StatusCode::OK;
+    if let Some(part) = part.and_then(|part| HeaderValue::from_str(&part).ok()) {
+        // The length of what comes, not of the object.
+        headers.extend([(CONTENT_LENGTH, HeaderValue::from(len)), (CONTENT_RANGE, part)]);
+        status = StatusCode::PARTIAL_CONTENT;
+    }
+    let body = if first.is_empty() { Out::Empty } else { Out::Object(Reading::new(place, name, reader, len, first)) };
+    Ok(respond(status, headers, body, id))
 }
 
 /// A request's body.
@@ -1984,6 +2008,46 @@ mod tests {
         }
     }
 
+    // The backups of an app's disks are read in small parts, and by nobody else's key.
+    #[test]
+    fn an_app_reads_parts_of_its_own_objects() {
+        const SET: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e91";
+        let server = start(0);
+        let app = As::new(server.addr, &format!("app-{SET}"));
+        let key = format!("apps/{SET}/packs/{SET}/000001");
+        let pack: Vec<u8> = (0..700_000_u32).flat_map(u32::to_le_bytes).collect();
+        assert_eq!(app.ask("PUT", &key, &pack).status, 200);
+        let get = app.url("GET", &key)[url::Position::BeforePath..].to_owned();
+        let part = |range: &str| {
+            let headers = [("Host", server.addr.to_string()), ("Range", range.to_owned())];
+            let headers = headers.map(|(name, value)| (name.to_owned(), value));
+            send(server.addr, "GET", &get, &headers, &[])
+        };
+        for (from, to) in [(0, 0), (16, 65_551), (300_000, 2_000_000), (2_799_999, 2_799_999)] {
+            let got = part(&format!("bytes={from}-{to}"));
+            assert_eq!(got.status, 206);
+            assert_eq!(got.header("content-range"), Some(format!("bytes {from}-{to}/2800000").as_str()));
+            assert!(got.body == pack[from..=to], "{from} to {to}");
+        }
+        let rest = part("bytes=2799000-9999999");
+        assert_eq!((rest.status, rest.body.len()), (206, 1000));
+        assert_eq!(rest.header("content-range"), Some("bytes 2799000-2799999/2800000"));
+        let behind = part("bytes=2800000-");
+        assert_eq!(behind.status, 416);
+        assert!(String::from_utf8_lossy(&behind.body).contains("<Code>InvalidRange</Code>"));
+        assert_eq!(part("bytes=-5").status, 501);
+        assert!(app.ask("GET", &key, &[]).body == pack);
+
+        let database = As::new(server.addr, &format!("db-{SET}"));
+        let other = As::new(server.addr, &format!("app-{}", golden::DB));
+        for (who, name) in [(&database, &key), (&other, &key), (&app, &format!("databases/{SET}/wal_005/1"))] {
+            for method in ["GET", "PUT", "DELETE"] {
+                assert_eq!(who.ask(method, name, &[]).status, 403, "{method} {name}");
+            }
+        }
+        assert_eq!(app.ask("DELETE", &key, &[]).status, 204);
+    }
+
     #[test]
     fn room_lines() {
         const GIB: u64 = 1 << 30;
@@ -1993,6 +2057,7 @@ mod tests {
         assert!(is_wal("databases/x/wal_005/000000010000000000000003.lz4"));
         assert!(!is_wal("databases/x/basebackups_005/base_1/tar_partitions/part_1.tar.lz4"));
         assert!(!is_wal("databases/x/wal_0050"));
+        assert!(!is_wal("apps/x/wal_005/y"), "nobody takes a name for more room");
         let limits = Limits { reserve: GIB, cap: 3 * GIB };
         let none = OnItsWay::default();
         // The disk: a backup leaves twice the reserve, a segment the reserve.
@@ -2004,6 +2069,10 @@ mod tests {
         assert!(limits.allow(false, GIB, 100 * GIB, 2 * GIB, none));
         assert!(!limits.allow(false, GIB + 1, 100 * GIB, 2 * GIB, none));
         assert!(limits.allow(true, GIB, 100 * GIB, 9 * GIB, none));
+        // An app's backup leaves a third of it to the others.
+        assert_eq!(limits.at("databases/x/y"), limits);
+        let (apps, two) = (limits.at("apps/x/y"), 2 * GIB / 10 * 10);
+        assert!(apps.reserve == GIB && apps.cap <= two && two - apps.cap < 100, "{apps:?}");
         // Others' bytes: all of them for the cap, those not written yet for the disk.
         let others = OnItsWay { announced: 2 * GIB, written: GIB };
         assert!(limits.allow(false, GIB, 100 * GIB, 0, others));
