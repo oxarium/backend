@@ -247,6 +247,7 @@ fn api_routes() -> Router<AppState> {
             "/v1/workspaces/{workspace_id}/database",
             get(databases::workspace_database).post(databases::create_workspace_database),
         )
+        .route("/v1/workspaces/{workspace_id}/apps/database", get(databases::apps_database))
         .route("/v1/workspaces/{workspace_id}/database/access", get(databases::list_access))
         .route("/v1/workspaces/{workspace_id}/database/access/{project_id}", put(databases::put_access))
         // end-user sign-in (iteration 5, auth.md)
