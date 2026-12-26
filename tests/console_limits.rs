@@ -41,7 +41,7 @@ static TURN: Mutex<()> = Mutex::const_new(());
 const AT_ONCE_KIB: u64 = 8 << 10;
 const KEPT_KIB: u64 = 3 << 10;
 /// The same where an answer was begun: its first piece stays, and with it a page of the allocator, which is 4 MiB long.
-/// It is less than the row and is counted until the statement ends.
+/// The row, as it was sent and as a value, takes more than that for each of the two.
 const KEPT_BEGUN_KIB: u64 = 6 << 10;
 
 /// Whether this is the process that `test` has for itself. If not, it runs there to its end.
