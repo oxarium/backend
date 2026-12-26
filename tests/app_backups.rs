@@ -873,6 +873,7 @@ async fn two_nights_without_a_good_backup_are_said() {
                 WHERE state = 'done'";
     let last: String = sqlx::query_scalar(last).fetch_one(&app.owner_db).await.unwrap();
     assert_eq!(alert().await, says(&format!("The last one is from {last} UTC.")));
+    assert!(alerts::look(&app.state, false).await.unwrap().is_empty(), "a start of the console does not end it");
 
     // Nothing of it is backed up any more.
     let all = |backed_up: bool| {
@@ -880,7 +881,8 @@ async fn two_nights_without_a_good_backup_are_said() {
         json!({ "disks": disks.collect::<Vec<_>>() })
     };
     app.patch(&notes.path(), &owner.auth, all(false)).await.assert(StatusCode::OK, "");
-    assert!(alerts::look(&app.state, false).await.unwrap().is_empty(), "it stays open as long as nobody looks");
+    let over = alerts::look(&app.state, false).await.unwrap();
+    assert!(matches!(&over[..], [change] if !change.fired), "{over:?}");
     assert_eq!(alert().await.unwrap().0, "resolved");
     world.sql("DELETE FROM app_backups").await;
     app.patch(&notes.path(), &owner.auth, all(true)).await.assert(StatusCode::OK, "");

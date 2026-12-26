@@ -167,6 +167,9 @@ struct Condition {
     /// Whether its alert is open, for a rule that ends one later than it begins one ([`holds`]).
     #[sqlx(default)]
     open: bool,
+    /// It holds for nothing but a backup of the last nights that is not there ([`CATCHES_UP`]).
+    #[sqlx(default)]
+    missed: bool,
 }
 
 // Environment-scoped rules look at production only: preview environments
@@ -243,7 +246,8 @@ SELECT e.workspace_id, w.id::text AS key, 'webhook' AS target_type, w.id::text A
 /// failed upload is tried again within a minute and alerts nobody). The last
 /// one for paid databases and for every database of a one-server install,
 /// whose `system` node nobody else watches. Without backup storage there is no
-/// backup to miss, and a storage that came later has 26 hours for its first one.
+/// backup to miss, and a storage that came later has 26 hours for its first one; after a
+/// start, a night in which the server was off is made up for first.
 /// Backups on the server itself: at once when the disk has no room for the next one, also with
 /// fewer kept (the agent has tried both), until one succeeds, asleep or not.
 const DATABASE_FAILED: &str = "\
@@ -263,7 +267,10 @@ SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text 
             ELSE format('Database %s has no backup newer than 26 hours', d.ref)
        END AS summary,
        jsonb_build_object('status', d.status::text, 'reason', d.status_message, 'last_backup_at', b.last,
-                          'last_archived_wal_at', a.last, 'backup_no_room', a.no_room) AS details
+                          'last_archived_wal_at', a.last, 'backup_no_room', a.no_room) AS details,
+       d.status::text <> 'failed' AND a.failing IS NOT TRUE AND NOT a.no_room AS missed,
+       EXISTS (SELECT 1 FROM alerts o WHERE o.rule = 'database_failed' AND o.key = d.id::text AND o.status = 'firing')
+         AS open
   FROM databases d
   LEFT JOIN environments e ON e.id = d.environment_id
   LEFT JOIN instances i ON i.id = d.instance_id
@@ -389,7 +396,9 @@ SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, p.id::text AS ta
                    WHEN l.word = 'storage_refused' THEN ' The storage does not accept the key.'
                    WHEN l.word = 'no_room' THEN ' There is no room for it.'
                    WHEN l.state = 'failed' THEN ' The last try failed.' END) AS summary,
-       jsonb_build_object('last_backup_at', g.last, 'problem', l.word) AS details",
+       jsonb_build_object('last_backup_at', g.last, 'problem', l.word) AS details, true AS missed,
+       EXISTS (SELECT 1 FROM alerts o WHERE o.rule = 'app_backup_late' AND o.key = e.id::text AND o.status = 'firing')
+         AS open",
     backed_up_apps!(),
     "
  CROSS JOIN (SELECT EXISTS (SELECT 1 FROM platform_backups WHERE object_key IS NOT NULL) AS is_saved) o
@@ -567,14 +576,12 @@ pub async fn look(state: &AppState, nights: bool) -> Result<Vec<Change>, sqlx::E
     let settings = settings(&mut tx).await?;
     let mut changes = Vec::new();
     for rule in &RULES {
-        // An open one stays open until then.
-        if rule.name == "app_backup_late" && !nights {
-            continue;
-        }
         // What does not apply here, or not any more, holds nowhere.
         let rows: Vec<Condition> =
             if rule.applies(&state.config) { sqlx::query_as(rule.sql).fetch_all(&mut *tx).await? } else { Vec::new() };
-        let holding: Vec<Condition> = rows.into_iter().filter(|c| holds(rule, c, &settings)).collect();
+        // One that is open does not end because the console has started again.
+        let counts = |c: &Condition| nights || !c.missed || c.open;
+        let holding: Vec<Condition> = rows.into_iter().filter(|c| counts(c) && holds(rule, c, &settings)).collect();
         reconcile(&mut tx, rule, &holding, &mut changes).await?;
     }
     one_message(&mut tx, &mut changes).await?;
@@ -838,6 +845,7 @@ mod tests {
                 details: json!({ "used": used }),
                 since: None,
                 open,
+                missed: false,
             };
             let stored = setting.map(|t| ((workspace_id, disk.name.to_owned()), (true, t)));
             holds(disk, &c, &stored.into_iter().collect())

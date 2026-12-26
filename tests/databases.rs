@@ -5360,7 +5360,17 @@ async fn databases_follow_the_bucket_that_comes_later() {
         .execute(&app.owner_db)
         .await
         .unwrap();
+    // A server that was off makes it first. After that it is missing, also when the console starts again.
+    let after_a_start = async || {
+        oxarium_backend::alerts::look(&first, false).await.unwrap();
+        let sql = "SELECT count(*) FROM alerts WHERE rule = 'database_failed' AND status = 'firing'";
+        sqlx::query_scalar::<_, i64>(sql).fetch_one(&app.db).await.unwrap()
+    };
+    assert_eq!(after_a_start().await, 0);
     assert!(database_alerts(&first).await[0].ends_with("has no backup newer than 26 hours"));
+    assert_eq!(after_a_start().await, 1);
+    sqlx::query("UPDATE databases SET backup_since = now()").execute(&app.owner_db).await.unwrap();
+    assert_eq!(after_a_start().await, 0, "it is there");
 
     follow(&started(Some("second")).await).await;
     assert_eq!(c.spec_backup(id).await["storage"]["bucket"], "second");
