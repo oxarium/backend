@@ -824,6 +824,10 @@ pub struct PostgresReport {
     pub last_archived_wal_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub archive_failing: bool,
+    /// Up to when the last base backup holds everything: a sleeping database left the next one
+    /// out then. An older agent omits it.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub backup_unchanged_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub over_quota: bool,
     #[serde(default)]

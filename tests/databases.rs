@@ -1889,6 +1889,60 @@ async fn a_backup_storage_that_takes_nothing_alerts_on_a_one_server_install() {
     c.drop_test_databases().await;
 }
 
+/// A database that sleeps with nothing new in it leaves its nights out, and its agent says up to
+/// when the last backup holds everything. Woken after days, it has missed none (insights.md).
+#[tokio::test]
+async fn a_database_that_slept_for_days_has_missed_no_backup() {
+    let c = Cluster::start().await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "quiet").await;
+    let db = c.ready_db(&c.owner.auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let instance: Uuid = sqlx::query_scalar(
+        "UPDATE databases SET created_at = now() - interval '9 days' WHERE id = $1 RETURNING instance_id",
+    )
+    .bind(id)
+    .fetch_one(&c.app.owner_db)
+    .await
+    .unwrap();
+    let at = |hours: i64| {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::hours(hours);
+        at.format(&time::format_description::well_known::Rfc3339).unwrap()
+    };
+    // The last backup and the agent's word, both so many hours ago.
+    let reports = |backup: Option<i64>, unchanged: Option<i64>| {
+        let backup = backup
+            .map(at)
+            .map(|at| json!({ "name": "base_A", "started_at": at, "finished_at": at, "size_bytes": 1000 }));
+        let mut block = json!({ "size_bytes": 8_000_000, "connections": 1, "backups": Vec::from_iter(backup) });
+        if let Some(hours) = unchanged {
+            block["backup_unchanged_at"] = json!(at(hours));
+        }
+        *c.pg_block.lock().unwrap() = block;
+    };
+    let awake = async || {
+        c.converge(&c.db_node).await;
+        database_alerts(&c.app.state).await
+    };
+    let missed = [format!("Database {} has no backup newer than 26 hours", db["ref"].as_str().unwrap())];
+
+    reports(Some(120), Some(20));
+    c.report_one(&c.db_node, instance, "sleeping").await;
+    assert!(database_alerts(&c.app.state).await.is_empty(), "asleep");
+    assert!(awake().await.is_empty(), "woken: the backup of five days ago held everything until last night");
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], true);
+    reports(Some(120), None);
+    assert_eq!(awake().await, missed, "an agent that does not say so");
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], false);
+    reports(Some(120), Some(27));
+    assert_eq!(awake().await, missed, "awake since, and the next night brought none");
+    reports(Some(1), Some(27));
+    assert!(awake().await.is_empty(), "a backup after it");
+    reports(None, Some(20));
+    assert_eq!(awake().await, missed, "of a backup that is no longer there it says nothing");
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], false);
+    c.drop_test_databases().await;
+}
+
 /// The kernel's OOM killer hit Postgres (PlanetScale notes, action 31): the
 /// agent reports its cgroup's `oom_kill` count; a rise is an audit event
 /// with what ran then (ids and durations, never query text).
