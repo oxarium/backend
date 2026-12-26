@@ -66,6 +66,11 @@ pub fn new_db_ref() -> AppResult<String> {
     Ok(first + &random_string(13, b"abcdefghijklmnopqrstuvwxyz0123456789")?)
 }
 
+/// The database of an app, and its role there: `a_` and 8 characters `[a-z0-9]`.
+pub fn new_app_database_name() -> AppResult<String> {
+    Ok(format!("a_{}", random_string(8, b"abcdefghijklmnopqrstuvwxyz0123456789")?))
+}
+
 /// Project `ref`: 10 characters `[a-z0-9]`, starting with a letter.
 pub fn new_project_ref() -> AppResult<String> {
     let first = random_string(1, b"abcdefghijklmnopqrstuvwxyz")?;

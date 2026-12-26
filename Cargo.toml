@@ -62,6 +62,8 @@ sha2 = { version = "0.11.3", default-features = false }
 md-5 = { version = "0.11.0", default-features = false }
 crc = { version = "3.4.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
+# How a client prepares a password that is not of ours (SASLprep); sqlx has it as well.
+stringprep = { version = "0.1.5", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
 # QRIS codes on the checkout page, drawn as SVG paths here (no image crate).
 qrcode = { version = "0.15.0", default-features = false }

@@ -24,10 +24,11 @@ use uuid::Uuid;
 
 use crate::crypto::Aad;
 use crate::db::spec;
-use crate::domain::DatabaseTier;
+use crate::domain::{DatabaseKind, DatabaseTier};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
 use crate::repo;
+use crate::repo::app_databases::{RouteInstance as AppRouteInstance, RouteRow as AppRouteRow};
 use crate::state::AppState;
 
 /// Waiting long-polls per replica (routers are few; this bounds abuse).
@@ -162,6 +163,10 @@ pub const PLATFORM_ROUTER_VERSION: (u64, u64, u64) = (0, 4, 0);
 /// `roles.oxa_service` and `pool.data` (fleet-protocol.md "Data API service").
 pub const DATA_ROUTER_VERSION: (u64, u64, u64) = (0, 5, 0);
 
+/// The first DB router version that knows the apps of a workspace: the snapshot's `apps`, and a
+/// login's `database` (fleet-protocol.md "One Postgres for the apps of a workspace").
+pub const APPS_ROUTER_VERSION: (u64, u64, u64) = (0, 6, 0);
+
 /// Whether a reported `router_version` is at or above
 /// [`PLATFORM_ROUTER_VERSION`].
 pub fn understands_platform(version: &str) -> bool {
@@ -171,6 +176,11 @@ pub fn understands_platform(version: &str) -> bool {
 /// Whether a reported `router_version` is at or above [`DATA_ROUTER_VERSION`].
 pub fn understands_data(version: &str) -> bool {
     at_least(version, DATA_ROUTER_VERSION)
+}
+
+/// Whether a reported `router_version` is at or above [`APPS_ROUTER_VERSION`].
+pub fn understands_apps(version: &str) -> bool {
+    at_least(version, APPS_ROUTER_VERSION)
 }
 
 /// Anything that does not parse as `MAJOR.MINOR.PATCH` is not; a pre-release (`0.4.0-rc.1`) ranks
@@ -294,6 +304,9 @@ struct PreviousScram {
 struct Login {
     user: String,
     role: String,
+    /// Where it goes when that is not `main`: an app's is named like its login.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<String>,
     mode: &'static str,
     scram: Scram,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -338,6 +351,31 @@ impl Route {
     }
 }
 
+/// The apps of one environment (fleet-protocol.md "One Postgres for the apps of a workspace"): what
+/// each says in its startup message leads to a login above, from these containers alone.
+#[derive(Serialize)]
+struct AppRoutes {
+    instances: Vec<AppInstance>,
+    databases: Vec<AppLogin>,
+}
+
+#[derive(Serialize)]
+struct AppInstance {
+    address: String,
+    node_id: Uuid,
+    /// Where the routers ask whether it still has the address.
+    url: String,
+}
+
+#[derive(Serialize)]
+struct AppLogin {
+    user: String,
+    database: String,
+    #[serde(rename = "ref")]
+    db_ref: String,
+    login: String,
+}
+
 /// The response body, written one database at a time.
 struct Writer {
     body: Vec<u8>,
@@ -364,12 +402,18 @@ impl Writer {
         Ok(())
     }
 
-    fn finish(mut self) -> (Vec<u8>, usize) {
-        self.body.extend_from_slice(b"]}");
+    /// `apps` is there only when there is one.
+    fn finish(mut self, apps: &[AppRoutes]) -> AppResult<(Vec<u8>, usize)> {
+        self.body.push(b']');
+        if !apps.is_empty() {
+            self.body.extend_from_slice(b",\"apps\":");
+            serde_json::to_writer(&mut self.body, apps).map_err(AppError::internal)?;
+        }
+        self.body.push(b'}');
         if self.body.capacity() - self.body.len() > self.body.len() / 8 {
             self.body.shrink_to_fit();
         }
-        (self.body, self.databases)
+        Ok((self.body, self.databases))
     }
 }
 
@@ -406,8 +450,12 @@ fn route_of(row: &repo::databases::RouteRow, edition: crate::config::Edition) ->
         upstream,
         pool: {
             // Never more than the running Postgres has room for (database.md "Self-hosted servers").
-            let (size, platform) =
-                crate::limits::database_pool(edition, tier, row.node_cpu_millis, row.running_max_connections);
+            let (size, platform) = if row.kind == DatabaseKind::Apps.as_str() {
+                // The control plane's own login does not go there.
+                (crate::limits::app_pool(row.running_max_connections), 1)
+            } else {
+                crate::limits::database_pool(edition, tier, row.node_cpu_millis, row.running_max_connections)
+            };
             Pool { size, max_clients: spec::max_clients(edition, tier), platform, data: None }
         },
         roles: BTreeMap::new(),
@@ -438,6 +486,10 @@ fn add_credential(
         return Ok(());
     };
     if role == spec::PLATFORM_ROLE && !with_platform {
+        return Ok(());
+    }
+    // In the Postgres of the apps only they have a login ([`add_app`]).
+    if row.kind == DatabaseKind::Apps.as_str() {
         return Ok(());
     }
     // The Data API's two roles: upstream keys for the routers' `data` listener only, once every
@@ -486,8 +538,82 @@ fn add_credential(
         server_key: BASE64.encode(&server_key),
         until,
     });
-    route.logins.push(Login { user: role.clone(), mode: mode_of(&role), scram: login_scram, role, expires_at: None });
+    route.logins.push(Login {
+        user: role.clone(),
+        database: None,
+        mode: mode_of(&role),
+        scram: login_scram,
+        role,
+        expires_at: None,
+    });
     Ok(())
+}
+
+/// 2999-01-01: a route has to say how long an earlier password counts, and here a release ends it.
+fn until_released() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(32_472_144_000).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+/// An app's login: checked with the password of its compose file, and with the one of the release
+/// before until that is gone; upstream with the role's own secret, which nobody was told.
+fn add_app(state: &AppState, route: &mut Route, row: &AppRouteRow) -> AppResult<()> {
+    let aad = Aad::DbClientKey { database_id: row.database_id, role: &row.name };
+    let client_key = state.keyring.open(&row.client_key_key_id, &row.client_key_sealed, aad)?;
+    let key = RoleKey {
+        client_key: BASE64.encode(&client_key),
+        server_key: BASE64.encode(&row.role_server_key),
+        previous: None,
+    };
+    route.roles.insert(row.name.clone(), key);
+    let mut scram = scram(row.iterations, &row.salt, &row.stored_key, &row.server_key);
+    if let (Some(stored_key), Some(server_key)) = (&row.previous_stored_key, &row.previous_server_key) {
+        scram.previous = Some(PreviousScram {
+            stored_key: BASE64.encode(stored_key),
+            server_key: BASE64.encode(server_key),
+            until: until_released(),
+        });
+    }
+    route.logins.push(Login {
+        user: row.name.clone(),
+        role: row.name.clone(),
+        database: Some(row.name.clone()),
+        mode: "session",
+        scram,
+        expires_at: None,
+    });
+    Ok(())
+}
+
+/// The environments with such a database, each with what its containers say and where they are. An
+/// environment whose containers are still to come is there without one.
+fn app_routes(rows: &[AppRouteRow], instances: Vec<AppRouteInstance>) -> Vec<AppRoutes> {
+    let mut routes: BTreeMap<Uuid, AppRoutes> = BTreeMap::new();
+    for row in rows {
+        let route = routes
+            .entry(row.environment_id)
+            .or_insert_with(|| AppRoutes { instances: Vec::new(), databases: Vec::new() });
+        let mut login = |user: &str, database: &str| {
+            route.databases.push(AppLogin {
+                user: user.to_owned(),
+                database: database.to_owned(),
+                db_ref: row.db_ref.clone(),
+                login: row.name.clone(),
+            });
+        };
+        login(&row.app_user, &row.app_database);
+        if let (Some(user), Some(database)) = (&row.previous_user, &row.previous_database)
+            && (user, database) != (&row.app_user, &row.app_database)
+        {
+            login(user, database);
+        }
+    }
+    for i in instances {
+        if let Some(route) = routes.get_mut(&i.environment_id) {
+            let url = format!("https://{}:8491/node/v1/instances/{}", i.overlay_address, i.id);
+            route.instances.push(AppInstance { address: i.address, node_id: i.node_id, url });
+        }
+    }
+    routes.into_values().collect()
 }
 
 /// Builds the snapshot of `generation` (or newer) from the database. Rows
@@ -508,6 +634,9 @@ async fn build(state: &AppState, allow_platform: bool, allow_data: bool) -> AppR
     for session in repo::databases::route_sessions(&mut tx).await? {
         sessions.entry(session.database_id).or_default().push(session);
     }
+    let app_rows = repo::app_databases::route_rows(&mut tx).await?;
+    let app_instances =
+        if app_rows.is_empty() { Vec::new() } else { repo::app_databases::route_instances(&mut tx).await? };
     let mock = BASE64.encode(&state.databases.scram_mock);
     let mut out = Writer::new(generation, &mock, hint)?;
     let mut flush = |out: &mut Writer, mut route: Route| -> AppResult<()> {
@@ -515,11 +644,16 @@ async fn build(state: &AppState, allow_platform: bool, allow_data: bool) -> AppR
         for session in sessions.remove(&route.database_id).unwrap_or_default() {
             route.logins.push(Login {
                 user: session.login,
+                database: None,
                 mode: "session",
                 scram: scram(session.iterations, &session.salt, &session.stored_key, &session.server_key),
                 role: session.role,
                 expires_at: Some(session.expires_at),
             });
+        }
+        let id = route.database_id;
+        for app in app_rows.iter().filter(|a| a.database_id == id) {
+            add_app(state, &mut route, app)?;
         }
         out.push(&route)
     };
@@ -543,7 +677,7 @@ async fn build(state: &AppState, allow_platform: bool, allow_data: bool) -> AppR
     }
     tx.commit().await?;
     conn.done();
-    let (body, databases) = out.finish();
+    let (body, databases) = out.finish(&app_routes(&app_rows, app_instances))?;
     Ok(Snapshot { generation, body: Arc::new(body), databases, build_time: started.elapsed(), platform, data })
 }
 
@@ -736,6 +870,8 @@ pub async fn resync(state: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -770,6 +906,56 @@ mod tests {
         assert!(!data_ready(&[v("0.5.0"), v("0.4.0")]), "one router without the data listener");
         assert!(!data_ready(&[v("0.5.0"), None]));
         assert!(platform_ready(&[v("0.4.0")]) && !data_ready(&[v("0.4.0")]));
+    }
+
+    #[test]
+    fn an_app_comes_in_from_the_containers_of_its_environment() {
+        let (shop, blog) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let row = |environment_id: Uuid, name: &str, previous: Option<(&str, &str)>| AppRouteRow {
+            database_id: Uuid::from_u128(9),
+            environment_id,
+            db_ref: "abcdefghij0123".to_owned(),
+            name: name.to_owned(),
+            app_user: "app".to_owned(),
+            app_database: "orders".to_owned(),
+            iterations: 4096,
+            salt: Vec::new(),
+            stored_key: Vec::new(),
+            server_key: Vec::new(),
+            previous_user: previous.map(|p| p.0.to_owned()),
+            previous_database: previous.map(|p| p.1.to_owned()),
+            previous_stored_key: previous.map(|_| Vec::new()),
+            previous_server_key: previous.map(|_| Vec::new()),
+            role_server_key: Vec::new(),
+            client_key_key_id: String::new(),
+            client_key_sealed: Vec::new(),
+        };
+        let at = |environment_id: Uuid, id: u128| AppRouteInstance {
+            environment_id,
+            id: Uuid::from_u128(id),
+            node_id: Uuid::from_u128(5),
+            address: "10.96.1.7".to_owned(),
+            overlay_address: "10.90.0.3".to_owned(),
+        };
+        let rows = [
+            row(shop, "a_00000001", Some(("app", "shop"))),
+            // Only its password is another one.
+            row(blog, "a_00000002", Some(("app", "orders"))),
+        ];
+        let routes = app_routes(&rows, vec![at(shop, 7), at(Uuid::from_u128(3), 8)]);
+        let way = |database: &str, login: &str| {
+            let db_ref = "abcdefghij0123";
+            json!({ "user": "app", "database": database, "ref": db_ref, "login": login })
+        };
+        assert_eq!(
+            serde_json::to_value(routes).unwrap(),
+            json!([
+                { "instances": [{ "address": "10.96.1.7", "node_id": Uuid::from_u128(5),
+                                  "url": format!("https://10.90.0.3:8491/node/v1/instances/{}", Uuid::from_u128(7)) }],
+                  "databases": [way("orders", "a_00000001"), way("shop", "a_00000001")] },
+                { "instances": [], "databases": [way("orders", "a_00000002")] },
+            ])
+        );
     }
 
     #[test]

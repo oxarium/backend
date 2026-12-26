@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::config::{BackupStorage, Edition};
 use crate::domain::{DatabaseKind, DatabaseTier};
 use crate::objects::keys::Principal;
+use crate::repo::app_databases::SpecRow;
 use crate::repo::data_api::DataApiRow;
 use crate::repo::databases::{CredentialRow, DatabaseRow};
 
@@ -162,7 +163,7 @@ pub fn restoring(init: &Value) -> bool {
 
 /// A throwaway copy (a verification or a download): it never sleeps and
 /// takes no client traffic.
-fn verifying(init: &Value) -> bool {
+pub fn throwaway(init: &Value) -> bool {
     matches!(init.get("mode").and_then(Value::as_str), Some("verify" | "dump"))
 }
 
@@ -191,6 +192,8 @@ pub struct SpecInput<'a> {
     pub data_api_known: bool,
     /// The project's Data API setting (project databases only).
     pub data_api: Option<&'a DataApiRow>,
+    /// The databases of the apps in it (the kind `apps` only).
+    pub apps: &'a [SpecRow],
     /// No quota: the volume may take the server's disk ([`NO_QUOTA_BYTES`]; self-host.md "No plans,
     /// no plan limits"). The agent's disk guard keeps the disk from filling.
     pub server_disk: bool,
@@ -246,7 +249,7 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         }
     }
     // Only with both logins: a database whose logins are not minted yet stays off until they are.
-    let data_api = input.data_api.filter(|s| s.enabled && project_db && !verifying(&input.init)).and_then(|s| {
+    let data_api = input.data_api.filter(|s| s.enabled && project_db && !throwaway(&input.init)).and_then(|s| {
         let verifier = |name: &str| input.credentials.iter().find(|c| c.role == name).map(CredentialRow::verifier);
         Some(json!({
             "schemas": s.schemas,
@@ -257,7 +260,7 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     });
     let workspace = match db.kind {
         DatabaseKind::Workspace => json!({ "projects": projects }),
-        DatabaseKind::Project => Value::Null,
+        DatabaseKind::Project | DatabaseKind::Apps => Value::Null,
     };
     let backup = input.storage.map(|s| {
         let mut storage = place(s);
@@ -273,7 +276,7 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     let mut volume = json!({ "id": input.volume_id, "quota_bytes": quota_bytes });
     // Plan limits: a database larger than its plan's disk turns read-only above
     // it; a throwaway copy only reads (database.md "Plan limits").
-    if let Some(limit) = db.write_limit_bytes.filter(|l| *l < quota_bytes && !verifying(&input.init)) {
+    if let Some(limit) = db.write_limit_bytes.filter(|l| *l < quota_bytes && !throwaway(&input.init)) {
         volume["write_limit_bytes"] = json!(limit);
     }
     let mut spec = json!({
@@ -284,20 +287,54 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         "resources": { "cpu_millis": db.cpu_millis, "memory_bytes": db.memory_bytes },
         "volume": volume,
         // A verification copy is not reached by routers and never sleeps.
-        "sleep_after_s": if verifying(&input.init) { None } else { db.sleep_after_s },
+        "sleep_after_s": if throwaway(&input.init) { None } else { db.sleep_after_s },
         "settings": settings(db.tier, db.memory_bytes),
         "statement_timeout_ms": db.statement_timeout_ms,
         "roles": roles,
         "extensions": db.extensions,
         "workspace": workspace,
-        "ingress_from": if verifying(&input.init) { &[][..] } else { input.ingress_from },
+        "ingress_from": if throwaway(&input.init) { &[][..] } else { input.ingress_from },
         "backup": backup,
         "init": input.init,
     });
     if let Some(data_api) = data_api {
         spec["data_api"] = data_api;
     }
+    if db.kind == DatabaseKind::Apps {
+        spec["settings"]["max_connections"] =
+            json!(crate::limits::app_max_connections(Edition::Cloud, db.memory_bytes));
+        spec["apps"] = apps(input.apps);
+    }
     spec
+}
+
+/// Databases of apps that a spec may name (fleet-protocol.md, `apps`).
+const APPS_MAX: usize = crate::repo::app_databases::MAX_IN_ONE as usize;
+
+/// The agent refuses a longer list. Two releases at once can make one too many; the open ones go
+/// first then, because one that is locked stays so when it is not named.
+fn apps(rows: &[SpecRow]) -> Value {
+    let mut apps: Vec<&SpecRow> = rows.iter().filter(|a| !a.deleted).collect();
+    if apps.len() > APPS_MAX {
+        apps.sort_by_key(|a| a.locked);
+        apps.truncate(APPS_MAX);
+    }
+    apps.into_iter().map(app).collect()
+}
+
+/// One app's role and database. With no `limit_bytes` it may hold what there is.
+fn app(row: &SpecRow) -> Value {
+    let mut app = json!({
+        "name": row.name,
+        "verifier": row.verifier(),
+        "connections": row.connections,
+        "extensions": row.extensions,
+        "locked": row.locked,
+    });
+    if let Some(limit) = row.limit_bytes {
+        app["limit_bytes"] = json!(limit);
+    }
+    app
 }
 
 /// The same spec with a new `init` kept from the stored one (respecs keep
@@ -385,6 +422,40 @@ mod tests {
         let mut none = json!({ "backup": { "storage": null } });
         set_access_key(&mut none, "db-x");
         assert!(none["backup"]["storage"].is_null());
+    }
+
+    #[test]
+    fn a_spec_names_the_apps_that_are_there() {
+        let row = |n: usize, locked: bool, deleted: bool| SpecRow {
+            id: Uuid::from_u128(n as u128),
+            revision: 1,
+            name: format!("a_{n:08}"),
+            role_iterations: 4096,
+            role_salt: vec![0; 16],
+            role_stored_key: vec![0; 32],
+            role_server_key: vec![0; 32],
+            extensions: vec!["vector".to_owned()],
+            connections: 100,
+            limit_bytes: (n == 2).then_some(1 << 30),
+            locked,
+            deleted,
+        };
+        assert_eq!(apps(&[]), json!([]));
+        let named = apps(&[row(1, false, false), row(2, true, false), row(3, true, true)]);
+        let verifier = row(1, false, false).verifier();
+        assert_eq!(
+            named,
+            json!([
+                { "name": "a_00000001", "verifier": verifier, "connections": 100, "extensions": ["vector"],
+                  "locked": false },
+                { "name": "a_00000002", "verifier": verifier, "connections": 100, "extensions": ["vector"],
+                  "locked": true, "limit_bytes": 1 << 30 },
+            ])
+        );
+        let many: Vec<SpecRow> = (0..400).map(|n| row(n, n % 2 == 0, false)).collect();
+        let named = apps(&many);
+        let open = named.as_array().unwrap().iter().filter(|a| a["locked"] == false).count();
+        assert_eq!((named.as_array().unwrap().len(), open), (APPS_MAX, 200));
     }
 
     #[test]

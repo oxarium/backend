@@ -603,6 +603,7 @@ fn inject_database_memory(
     let knows = crate::fleet::agent_knows(agent_version, crate::fleet::CPU_SHARE_SINCE);
     let edition = state.config.console.edition;
     for inst in instances.iter_mut().filter(|i| i.kind == "postgres") {
+        let apps = inst.spec["kind"] == "apps";
         let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut) else { continue };
         let Some(memory_bytes) = resources.get("memory_bytes").and_then(Value::as_i64) else { continue };
         if let Some(max) = crate::limits::database_memory_max(edition, memory_bytes, node_memory_bytes, knows) {
@@ -619,6 +620,12 @@ fn inject_database_memory(
             own.remove("effective_cache_size");
             own.remove("autovacuum_naptime");
             own.extend(server);
+            if apps {
+                own.insert(
+                    "max_connections".to_owned(),
+                    json!(crate::limits::app_max_connections(edition, memory_bytes)),
+                );
+            }
         }
     }
 }
@@ -769,7 +776,8 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     // Postgres blocks: parsed for what the control plane reads, kept as JSON.
     let mut postgres: Vec<(Uuid, Value, PostgresReport)> = Vec::new();
     for (i, inst) in report.instances.iter_mut().enumerate() {
-        let Some(block) = inst.postgres.take() else { continue };
+        let Some(mut block) = inst.postgres.take() else { continue };
+        let apps = block.as_object_mut().and_then(|b| b.remove("apps"));
         match serde_json::from_value::<PostgresReport>(block.clone()) {
             Ok(parsed)
                 if parsed.backups.len() <= MAX_REPORTED_BACKUPS
@@ -780,6 +788,10 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
                     && parsed.exits_are_valid()
                     && serde_json::to_vec(&block).map(|b| b.len()).unwrap_or(usize::MAX) <= RESULT_MAX_BYTES =>
             {
+                // Limited on its own: one entry for each database there, and none may cost the report.
+                if let Some(apps) = apps {
+                    block["apps"] = repo::app_databases::reported(&apps);
+                }
                 postgres.push((inst.id, block, parsed));
             }
             _ => v.error(&format!("instances[{i}].postgres"), "invalid_format"),
@@ -874,8 +886,16 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         .collect();
     repo::service_metrics::record_app_reports(&mut tx, &apps_before, &apps_after).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
-    let (pools_changed, on_its_own) =
+    let DatabaseChanges { pools: pools_changed, on_its_own, apps: app_databases_changed } =
         record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
+    // Releases that wait for a database of theirs in one of these.
+    let attention = if app_databases_changed || changed.postgres_changed {
+        let with_apps: Vec<Uuid> =
+            postgres.iter().filter(|(_, block, _)| block.get("apps").is_some()).map(|(id, _, _)| *id).collect();
+        repo::app_databases::waiting(&mut *tx, &with_apps).await?
+    } else {
+        Vec::new()
+    };
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
     let mut builds_changed = false;
     for i in report.instances.iter().filter(|i| i.build.is_some()) {
@@ -939,6 +959,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         kick: schedule,
         routes_changed: changed.routes_changed || pools_changed,
         http_routes_changed: changed.apps_changed,
+        attention,
         ..Effects::default()
     };
     effects.commit(state, tx).await?;
@@ -957,16 +978,25 @@ fn unique_names(backups: &[crate::fleet::model::BackupReport]) -> bool {
     names.windows(2).all(|w| w[0] != w[1])
 }
 
+/// What a report changed about databases.
+struct DatabaseChanges {
+    /// A running server's `max_connections`: its route's pool follows it.
+    pools: bool,
+    /// A database made from another's backups now has one of its own.
+    on_its_own: bool,
+    /// A database of an app came, went, or is now ready or not.
+    apps: bool,
+}
+
 /// Postgres report blocks, the serving instances' backup catalogues, and
-/// volume usage. Returns whether a running server's `max_connections` changed (its route's pool
-/// follows it), and whether a database made from another's backups now has one of its own.
+/// volume usage.
 async fn record_database_reports(
     conn: &mut sqlx::PgConnection,
     node_id: Uuid,
     postgres: &[(Uuid, Value, PostgresReport)],
     volumes: &[VolumeReport],
     usage: &Value,
-) -> AppResult<(bool, bool)> {
+) -> AppResult<DatabaseChanges> {
     let blocks: Vec<repo::databases::PostgresReport<'_>> = postgres
         .iter()
         .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
@@ -1140,7 +1170,11 @@ async fn record_database_reports(
         .collect();
     repo::databases::record_volume_reports(conn, node_id, &volumes).await?;
     repo::apps::record_volume_reports(conn, node_id, &volumes).await?;
-    Ok((changes.iter().any(|c| c.max_connections_before != c.max_connections_after), on_its_own))
+    Ok(DatabaseChanges {
+        pools: changes.iter().any(|c| c.max_connections_before != c.max_connections_after),
+        on_its_own,
+        apps: changes.iter().any(|c| c.apps_changed),
+    })
 }
 
 #[cfg(test)]

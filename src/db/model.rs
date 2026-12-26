@@ -220,6 +220,8 @@ pub fn users(row: &DatabaseRow, roles: &[String]) -> BTreeMap<String, String> {
         .filter(|role| match row.kind {
             DatabaseKind::Project => !role.starts_with("project_"),
             DatabaseKind::Workspace => role.starts_with("project_"),
+            // Each app has a login of its own, and nobody else gets in.
+            DatabaseKind::Apps => false,
         })
         .map(|role| (role.clone(), format!("{role}.{}", row.db_ref)))
         .collect()
@@ -229,6 +231,7 @@ pub fn managed_variables(kind: DatabaseKind) -> Vec<&'static str> {
     match kind {
         DatabaseKind::Project => vec!["DATABASE_URL", "DATABASE_MIGRATION_URL"],
         DatabaseKind::Workspace => vec!["WORKSPACE_DATABASE_URL"],
+        DatabaseKind::Apps => Vec::new(),
     }
 }
 
@@ -298,7 +301,7 @@ pub fn present(row: &DatabaseRow, config: &crate::config::Config) -> Database {
             users: users(row, &row.roles),
             user_projects: match row.kind {
                 DatabaseKind::Workspace => row.user_projects.0.clone(),
-                DatabaseKind::Project => BTreeMap::new(),
+                DatabaseKind::Project | DatabaseKind::Apps => BTreeMap::new(),
             },
             variables: managed_variables(row.kind),
             previous_until: {
