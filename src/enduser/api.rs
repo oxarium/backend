@@ -17,6 +17,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use http::request::Parts;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -224,7 +225,7 @@ async fn list_users(
     ctx: Ctx,
     ServerKey(key): ServerKey,
     Query(q): Query<ListQuery>,
-) -> AppResult<Json<Page<Value>>> {
+) -> AppResult<Json<Page<Box<RawValue>>>> {
     let mut v = Validator::new();
     let page = TimePageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
     let email = match q.email.as_deref() {
@@ -243,8 +244,8 @@ async fn list_users(
         Filter { email, attribute, before_joined: page.before, limit: page.fetch_limit(), ..Filter::default() };
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     let rows = users::list_of_project(&mut conn, key.project_id, &filter).await?;
-    // A project's account shows when it joined as `created_at`.
-    Ok(Json(Page::from_rows_by_time(rows, page, |row| Page::<Value>::json_key(row, "created_at"))))
+    let page = Page::from_rows_by_time(rows, page, |account| Some((account.joined_at, account.id)));
+    Ok(Json(Page { data: page.data.into_iter().map(|account| account.user).collect(), next_cursor: page.next_cursor }))
 }
 
 /// `attribute` and `value` come together (auth.md "Filtering").

@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
+use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -130,7 +131,7 @@ pub async fn payments(
 pub struct PaymentDetail {
     #[serde(flatten)]
     pub payment: Payment,
-    pub metadata: Value,
+    pub metadata: Box<RawValue>,
     pub checkout_url: Option<String>,
     pub receipt_url: Option<String>,
     pub review: Option<Review>,

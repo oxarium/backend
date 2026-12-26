@@ -114,7 +114,7 @@ pub async fn run(state: &AppState, row: ImportRow) {
 }
 
 fn parse_report(row: &ImportRow) -> Report {
-    serde_json::from_value(row.report.clone()).unwrap_or_default()
+    serde_json::from_str(row.report.get()).unwrap_or_default()
 }
 
 async fn save(state: &AppState, row: &ImportRow, lease: &Lease, report: &Report) -> Result<(), JobError> {

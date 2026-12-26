@@ -11,10 +11,13 @@
 //! side effects. A provider that says "paid" about an expired or failed
 //! payment is believed (the money moved): those two may still become paid.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -90,8 +93,10 @@ pub struct PaymentRow {
     pub user_id: Option<Uuid>,
     pub customer_email: Option<String>,
     pub customer_name: Option<String>,
+    /// The app's own, as text: hundreds of payments are read at once, and
+    /// any JSON takes many times its text as values.
     #[serde(default)]
-    pub metadata: Value,
+    pub metadata: Box<RawValue>,
     pub success_url: Option<String>,
     pub cancel_url: Option<String>,
     #[serde(default)]
@@ -113,6 +118,12 @@ impl PaymentRow {
     /// transfer.
     pub fn payable(&self) -> i64 {
         self.amount + i64::from(self.unique_code.unwrap_or(0))
+    }
+
+    /// Whether it renews a subscription (`renewal_of` in its metadata).
+    pub fn renews(&self) -> bool {
+        serde_json::from_str::<BTreeMap<String, IgnoredAny>>(self.metadata.get())
+            .is_ok_and(|fields| fields.contains_key("renewal_of"))
     }
 }
 
@@ -1295,8 +1306,11 @@ mod tests {
             "created_at": "2026-12-13T01:02:03.123456+00:00", "updated_at": "2026-12-13T01:02:03.123456+00:00",
             "expires_at": "2026-12-14T01:02:03.123456+00:00", "paid_at": null, "checked_at": null
         });
-        let row: PaymentRow = serde_json::from_value(json).unwrap_or_else(|e| panic!("{e}"));
+        let row: PaymentRow = serde_json::from_str(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(row.payable(), 150_417);
+        assert_eq!((row.metadata.get(), row.renews()), (r#"{"k":1}"#, false));
+        let renewal = RawValue::from_string(r#"{"renewal_of": "0199c1b0-0000-7000-8000-000000000005"}"#.to_owned());
+        assert!(PaymentRow { metadata: renewal.unwrap_or_default(), ..row.clone() }.renews());
         assert_eq!(row.grants.interval, Some(Interval::Month));
         assert_eq!(row.grants.grace_days, 3);
         let api = Payment::from(&row);

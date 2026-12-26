@@ -131,7 +131,7 @@ impl Response {
 
     /// The body as JSON; `None` where it is not, or has far more values than an answer of its kind.
     pub fn json(&self) -> Option<serde_json::Value> {
-        if weight::parsed(&self.body) > PARSED_MAX * self.max_bytes {
+        if weight::parsed(&self.body, |takes| takes.all > PARSED_MAX * self.max_bytes).is_some() {
             return None;
         }
         serde_json::from_slice(&self.body).ok()

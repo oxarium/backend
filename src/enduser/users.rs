@@ -11,6 +11,7 @@
 
 use std::sync::LazyLock;
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -19,7 +20,7 @@ use crate::db::pgwire::Statement;
 use crate::enduser::attributes::{Definition, Write};
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
-use crate::wsdb::{Conn, DbResult, ToParam, rows, statement};
+use crate::wsdb::{Conn, DbResult, ToParam, epoch, rows, statement};
 
 /// The attributes a project sees of the user `user` (SQL expressions):
 /// workspace scope and its own, the project's shadowing a workspace
@@ -266,10 +267,21 @@ fn joined_before(f: &Filter, id: &str, params: &mut Vec<Option<String>>) -> Stri
     format!(" AND (c.granted_at, {id}) < (${}::timestamptz, ${}::uuid)", params.len() - 1, params.len())
 }
 
+crate::columns! {
+    /// An account in a project's list.
+    pub struct Listed(project: &str) {
+        pub id: Uuid = ACCOUNT_ID,
+        pub joined_at: OffsetDateTime = epoch("c.granted_at"),
+        /// Its user object as Postgres writes it. It stays text, because it is only passed on: an attribute may hold
+        /// any JSON, and values take many times the text they are read from.
+        pub user: Box<RawValue> = user_object(project),
+    }
+}
+
 /// Accounts of a project, the newest first: by when they joined, then by
 /// id (an imported account keeps its old id and its old time). Served by
 /// `consents_project_idx (project_id, granted_at)`.
-pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<Vec<Value>> {
+pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<Vec<Listed>> {
     let mut params = params![project_id];
     let mut filters = filter_sql(f, ACCOUNT_ID, "c.user_id", "c.email", &mut params);
     filters.push_str(&joined_before(f, ACCOUNT_ID, &mut params));
@@ -278,10 +290,16 @@ pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> D
         "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
           WHERE c.project_id = $1::uuid AND {IN_VIEW}{filters} \
           ORDER BY c.granted_at DESC, {ACCOUNT_ID} DESC LIMIT ${}::bigint",
-        user_object("$1::uuid"),
+        Listed::select("$1::uuid"),
         params.len()
     );
-    conn.query(&sql, params).await
+    let mut listed = Vec::new();
+    let each = |account: Listed| {
+        listed.push(account);
+        Ok(())
+    };
+    conn.run_each(&[statement(&sql, params)], each).await?;
+    Ok(listed)
 }
 
 /// `POST /v1/sessions/verify`: the user of a live SSO session whose user
