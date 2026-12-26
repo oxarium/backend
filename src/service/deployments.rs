@@ -29,7 +29,7 @@ use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo::audit::Resource;
-use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow};
+use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow, ShownDeployment};
 use crate::repo::{self};
 use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
@@ -59,7 +59,8 @@ fn build_view(row: &DeploymentServiceRow) -> DeploymentBuild {
     }
 }
 
-fn view(row: DeploymentRow, services: &[DeploymentServiceRow]) -> Deployment {
+fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment {
+    let row = shown.row;
     let created_by = row.created_by();
     Deployment {
         builds: services.iter().filter(|s| s.deployment_id == row.id).map(build_view).collect(),
@@ -77,7 +78,7 @@ fn view(row: DeploymentRow, services: &[DeploymentServiceRow]) -> Deployment {
         },
         trigger: row.trigger,
         git: row.git,
-        migrations: row.migration_plan,
+        migrations: shown.shown_plan.map(|plan| plan.0),
         release_command: row.release_command,
         approval_id: row.approval_id,
         schema_newer: row.schema_newer,
@@ -89,9 +90,9 @@ fn view(row: DeploymentRow, services: &[DeploymentServiceRow]) -> Deployment {
 }
 
 async fn load_view(state: &AppState, id: Uuid) -> AppResult<Deployment> {
-    let row = repo::compute::deployment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    let shown = repo::compute::shown_deployment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
     let services = repo::compute::deployment_services(&state.db, &[id]).await?;
-    Ok(view(row, &services))
+    Ok(view(shown, &services))
 }
 
 async fn deployment_access(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(DeploymentRow, Access)> {
@@ -105,8 +106,7 @@ pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deplo
     let (row, access) = deployment_access(state, caller, id).await?;
     access.require_in_project(Action::ComputeRead, row.project_id)?;
     ensure_enabled(state)?;
-    let services = repo::compute::deployment_services(&state.db, &[id]).await?;
-    Ok(view(row, &services))
+    load_view(state, id).await
 }
 
 pub async fn list(
@@ -120,9 +120,9 @@ pub async fn list(
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
     let rows = repo::compute::deployments_page(&state.db, env.id, status, page.before, page.fetch_limit()).await?;
-    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.row.id).collect();
     let services = repo::compute::deployment_services(&state.db, &ids).await?;
-    let page = Page::from_rows(rows, page, |r| r.id);
+    let page = Page::from_rows(rows, page, |r| r.row.id);
     Ok(Page { data: page.data.into_iter().map(|row| view(row, &services)).collect(), next_cursor: page.next_cursor })
 }
 

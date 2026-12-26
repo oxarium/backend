@@ -9,15 +9,16 @@
 //! same one query. The person behind an account is named by its id and the
 //! number of their accounts, never by what they have elsewhere.
 
-use serde_json::Value;
+use serde_json::value::{RawValue, to_raw_value};
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
 use crate::enduser::store::PERSON_STATUS;
-use crate::enduser::users::{ACCOUNT_ID, consented, like_prefix};
+use crate::enduser::users::{ACCOUNT_ID, Fields, consented, like_prefix};
 use crate::params;
-use crate::wsdb::{Conn, DbResult, rows, statement};
+use crate::wsdb::{Conn, DbError, DbResult, rows, statement};
 
 /// How long an invitation's link lives (the same as `inviteUserByEmail`'s).
 pub const INVITE_DAYS: i64 = 7;
@@ -133,25 +134,25 @@ fn detail_object(project: &str) -> String {
 }
 
 /// Names the browser and the system of each session of a detail and drops
-/// the `user_agent` it was read from.
-fn finish_detail(mut detail: Value) -> Value {
-    if let Some(sessions) = detail.get_mut("sessions").and_then(Value::as_array_mut) {
-        for session in sessions {
-            let agent = session.get("user_agent").and_then(Value::as_str).map(str::to_owned);
-            let (browser, os) = crate::enduser::device::browser_and_os(agent.as_deref());
-            if let Some(s) = session.as_object_mut() {
-                s.remove("user_agent");
-                s.insert("browser".into(), browser.map_or(Value::Null, Value::from));
-                s.insert("os".into(), os.map_or(Value::Null, Value::from));
-            }
+/// the `user_agent` it was read from. The rest stays as it is.
+fn finish_detail(mut detail: Fields) -> DbResult<Fields> {
+    let wrong = |err: serde_json::Error| DbError::Decode(err.to_string());
+    if let Some(field) = detail.get_mut("sessions") {
+        let mut sessions: Vec<Map<String, Value>> = serde_json::from_str(field.get()).map_err(wrong)?;
+        for session in &mut sessions {
+            let agent = session.remove("user_agent");
+            let (browser, os) = crate::enduser::device::browser_and_os(agent.as_ref().and_then(Value::as_str));
+            session.insert("browser".into(), browser.map_or(Value::Null, Value::from));
+            session.insert("os".into(), os.map_or(Value::Null, Value::from));
         }
+        *field = to_raw_value(&sessions).map_err(wrong)?;
     }
-    detail
+    Ok(detail)
 }
 
 /// The page of the account `id` of `project`, or `None`.
-pub async fn detail(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Value>> {
-    Ok(conn.query_opt::<Value>(&detail_sql(), params![project, id]).await?.map(finish_detail))
+pub async fn detail(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Fields>> {
+    conn.query_opt::<Fields>(&detail_sql(), params![project, id]).await?.map(finish_detail).transpose()
 }
 
 /// The SQL of [`detail`] (`$1` the project, `$2` the account's id).
@@ -171,14 +172,14 @@ pub async fn write_attributes(
     conn: &mut Conn,
     project: Uuid,
     (id, person): (Uuid, Uuid),
-    writes: &[crate::enduser::attributes::Write],
-) -> DbResult<Option<Value>> {
-    let w = crate::enduser::users::AttributeWrites::new(writes);
+    writes: &[crate::enduser::attributes::Write<'_>],
+) -> DbResult<Option<Fields>> {
+    let w = crate::enduser::users::AttributeWrites::new(writes)?;
     let [change, announce] = w.statements(person);
     let detail = detail_sql();
     let results = conn.run(&[change, announce, statement(&detail, params![project, id])]).await?;
-    let page = results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
-    Ok(page.map(finish_detail))
+    let page = results.last().map(rows::<Fields>).transpose()?.and_then(|r| r.into_iter().next());
+    page.map(finish_detail).transpose()
 }
 
 /// The address of the live account `id` of `project`: `None` when there is
@@ -202,7 +203,7 @@ pub async fn address_of(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Op
 /// and every event of this project. Nothing of another project and
 /// nothing of the person's alone (their password, their identities,
 /// their other accounts). Never a hash, code or token. One round trip.
-pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Value>> {
+pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Box<RawValue>>> {
     let sql = format!(
         "SELECT jsonb_build_object( \
            'exported_at', now(), 'project_id', c.project_id, \

@@ -2019,7 +2019,7 @@ pub async fn migrations_plan(
     let files = migration_files(req)?;
     ensure_serving(&row)?;
     let applied = user_migrations::applied(state, &row.db_ref).await?;
-    user_migrations::plan(row.id, &files, &applied).map_err(user_migrations::Changed::into_error)
+    user_migrations::plan(row.id, &files, &applied).await.map_err(user_migrations::Changed::into_error)
 }
 
 /// `POST /v1/databases/{id}/migrations`: applies the pending files. On
@@ -2038,7 +2038,7 @@ pub async fn migrations_apply(
     ensure_serving(&row)?;
     let audit = AuditCtx::from_caller(caller);
     let applied = user_migrations::applied(state, &row.db_ref).await?;
-    let plan = user_migrations::plan(row.id, &files, &applied).map_err(user_migrations::Changed::into_error)?;
+    let plan = user_migrations::plan(row.id, &files, &applied).await.map_err(user_migrations::Changed::into_error)?;
     if gate == Gate::Approval || (plan.destructive && row.is_production()) {
         let mut parts: Vec<Vec<u8>> = vec![b"database.migration".to_vec()];
         for file in &files {

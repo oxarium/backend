@@ -6,7 +6,7 @@
 //! project sees; a workspace admin any attribute. A value of `null` clears
 //! the stored value (the attribute then holds its default again).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -56,14 +56,16 @@ pub struct Definition {
     pub project_writes: bool,
 }
 
-/// One checked write.
-#[derive(Debug)]
-pub struct Write {
+/// One checked write. Its value stays where the request's body has it: values take many times the bytes that were sent,
+/// and count once ([`crate::http::weight`]).
+#[derive(Debug, Serialize)]
+pub struct Write<'a> {
     pub attribute_id: Uuid,
     /// The project of a project-scope attribute.
     pub project_id: Option<Uuid>,
     /// `None` clears the value.
-    pub value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<&'a Value>,
 }
 
 /// The request body `{ attributes: { name: value | null } }` (runtime) or
@@ -84,11 +86,11 @@ pub fn requested(body: &Value, wrapped: bool) -> Result<&Map<String, Value>, App
 
 /// Checks every requested value against its definition; `422
 /// validation_failed` naming each attribute that fails (auth.md "Writing").
-pub fn check_all(
-    requested: &Map<String, Value>,
+pub fn check_all<'a>(
+    requested: &'a Map<String, Value>,
     definitions: &[Definition],
     writer: Writer,
-) -> Result<Vec<Write>, AppError> {
+) -> Result<Vec<Write<'a>>, AppError> {
     let mut errors = Vec::new();
     let mut writes = Vec::with_capacity(requested.len());
     for (name, value) in requested {
@@ -112,9 +114,7 @@ pub fn check_all(
             continue;
         }
         match check(def, value) {
-            Ok(()) => {
-                writes.push(Write { attribute_id: def.id, project_id: def.project_id, value: Some(value.clone()) })
-            }
+            Ok(()) => writes.push(Write { attribute_id: def.id, project_id: def.project_id, value: Some(value) }),
             Err(code) => errors.push(FieldError::new(name, code)),
         }
     }
@@ -247,9 +247,13 @@ mod tests {
         let denied = json!({ "plan": "free", "nope": 1 });
         let err = check_all(denied.as_object().unwrap_or(&Map::new()), &defs, Writer::User).err();
         assert_eq!(err.map(|e| e.status().as_u16()), Some(422));
-        let cleared = json!({ "plan": null });
-        let writes = check_all(cleared.as_object().unwrap_or(&Map::new()), &defs, Writer::Backend).unwrap_or_default();
-        assert!(writes.len() == 1 && writes[0].value.is_none());
+        let changed = json!({ "plan": null, "theme": "dark" });
+        let writes = check_all(changed.as_object().unwrap(), &defs, Writer::Backend).unwrap();
+        assert_eq!(writes.iter().map(|write| write.value).collect::<Vec<_>>(), [None, Some(&json!("dark"))]);
+        // What the statement reads: a value that is cleared is not there.
+        let (cleared, written) = (json!(writes[0]), json!(writes[1]));
+        assert!(cleared.get("value").is_none() && written["value"] == "dark", "{cleared} {written}");
+        assert_eq!(written["attribute_id"], json!(defs[0].id));
     }
 
     #[test]

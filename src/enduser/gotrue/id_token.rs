@@ -109,8 +109,11 @@ pub(super) async fn grant(state: &AppState, ctx: &Ctx, b: IdTokenBody) -> Result
         state.enduser.limits.token_failed(ctx.ip);
         return Err(Error::invalid_credentials());
     }
+    // The claims are the provider's, as many as it likes: nothing below waits with them.
+    let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
+    drop(claims);
     if b.link_identity {
-        return link(state, ctx, &configured, &person, (token, &claims, once)).await;
+        return link(state, ctx, &configured, &person, (token, exp, once)).await;
     }
     let client = super::client(state, ctx).await?;
     if super::oauth::provider_on(&ctx.tenant, &client, &key).is_none() {
@@ -118,7 +121,7 @@ pub(super) async fn grant(state: &AppState, ctx: &Ctx, b: IdTokenBody) -> Result
     }
     let project = client.row.project_id;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    if once && !spend(&mut conn, project, token, &claims).await? {
+    if once && !spend(&mut conn, project, token, exp).await? {
         state.enduser.limits.token_failed(ctx.ip);
         return Err(Error::invalid_credentials());
     }
@@ -138,9 +141,8 @@ pub(super) async fn grant(state: &AppState, ctx: &Ctx, b: IdTokenBody) -> Result
 
 /// A token without nonce works once: its hash is kept until it expires,
 /// in a unique row, so two calls at the same moment cannot both pass.
-async fn spend(conn: &mut crate::wsdb::Conn, project: uuid::Uuid, token: &str, claims: &Value) -> Result<bool, Error> {
-    let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0) + oidc::SKEW_S;
-    Ok(store::spend_id_token(conn, project, &spent_hash(token), exp).await?)
+async fn spend(conn: &mut crate::wsdb::Conn, project: uuid::Uuid, token: &str, exp: i64) -> Result<bool, Error> {
+    Ok(store::spend_id_token(conn, project, &spent_hash(token), exp + oidc::SKEW_S).await?)
 }
 
 /// What a spent token is known by: its signed part (`header.payload`), not
@@ -161,7 +163,7 @@ async fn link(
     ctx: &Ctx,
     configured: &Configured,
     person: &provider::Person,
-    (token, claims, once): (&str, &Value, bool),
+    (token, exp, once): (&str, i64, bool),
 ) -> Result<Value, Error> {
     let (client, bearer) = super::bearer(state, ctx).await?;
     if ctx.preview().is_some() {
@@ -175,7 +177,7 @@ async fn link(
     }
     let project = client.row.project_id;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    if once && !spend(&mut conn, project, token, claims).await? {
+    if once && !spend(&mut conn, project, token, exp).await? {
         state.enduser.limits.token_failed(ctx.ip);
         return Err(Error::invalid_credentials());
     }

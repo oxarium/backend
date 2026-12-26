@@ -749,7 +749,14 @@ pub async fn write_ledger(
     actor: &str,
     lease: &(dyn Fn() -> Result<(), JobError> + Sync),
 ) -> Result<Value, JobError> {
-    let (mut entries, mut accounts, mut total, mut mismatched) = (0u64, 0u64, 0i64, Vec::new());
+    let (mut entries, mut accounts, mut total) = (0u64, 0u64, 0i64);
+    let (mut mismatched, mut named) = (0u64, Vec::new());
+    let mut differs = |what: String| {
+        mismatched += 1;
+        if named.len() < MISMATCH_NAMED {
+            named.push(what);
+        }
+    };
     let mut after = Uuid::nil();
     loop {
         lease()?;
@@ -783,7 +790,7 @@ pub async fn write_ledger(
                 .await
                 .map_err(ws_error)?;
             let Some(user) = resolved.and_then(|r| r["id"].as_str().and_then(|s| Uuid::try_parse(s).ok())) else {
-                mismatched.push(format!("{id}: not in the workspace"));
+                differs(format!("{id}: not in the workspace"));
                 continue;
             };
             let (mut balance, mut cursor) = (0i64, None::<(String, Uuid)>);
@@ -861,23 +868,16 @@ pub async fn write_ledger(
             accounts += 1;
             total += written;
             if written != balance {
-                mismatched.push(format!("{id}: Biome {balance}, written {written}"));
+                differs(format!("{id}: Biome {balance}, written {written}"));
             }
         }
         if !full {
             break;
         }
     }
-    if !mismatched.is_empty() {
-        let named: Vec<&String> = mismatched.iter().take(MISMATCH_NAMED).collect();
-        return Err(JobError::new(
-            "balance_mismatch",
-            &format!(
-                "{} balances differ from Biome: {}",
-                mismatched.len(),
-                named.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")
-            ),
-        ));
+    if mismatched > 0 {
+        let message = format!("{mismatched} balances differ from Biome: {}", named.join("; "));
+        return Err(JobError::new("balance_mismatch", &message));
     }
     Ok(json!({ "ledger": ledger, "entries": entries, "accounts": accounts, "total": total }))
 }

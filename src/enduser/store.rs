@@ -1848,10 +1848,10 @@ pub struct PasswordChangeLook {
     /// A ban (the person's or the project's) keeps it out.
     pub banned: bool,
     /// Its own `user_metadata`, at a preview its `preview_user_metadata`
-    /// (`{}` when none): what `updateUser({ data })` merges into. As its
-    /// text: parsed it may take a hundred times as much, and it is there
-    /// while a hash and connections are waited for.
-    pub metadata: Box<RawValue>,
+    /// (`{}` when none), where the caller asked for them: what
+    /// `updateUser({ data })` merges into. Text, because an account may
+    /// store values that take a hundred times as much memory once parsed.
+    pub metadata: Option<Box<RawValue>>,
     /// The `auth.users` row of the account (a person or a holder).
     pub holder: Uuid,
     /// Its address; none for an anonymous account.
@@ -1867,29 +1867,29 @@ pub struct PasswordChangeLook {
 }
 
 /// Reads [`PasswordChangeLook`]; `None` when the session or the account
-/// is gone.
+/// is gone. `metadata`: the column of those that it is to have
+/// ([`metadata_column`]), if any.
 pub async fn password_change_look(
     conn: &mut Conn,
     project: Uuid,
     sub: Uuid,
     session: Uuid,
-    preview: bool,
+    metadata: Option<&'static str>,
 ) -> DbResult<Option<PasswordChangeLook>> {
     let sql = format!(
         "SELECT jsonb_build_object('holder', c.user_id, 'email', coalesce(c.email, u.email), 'hash', pp.hash, \
                                    'recent', s.auth_time > now() - interval '10 minutes', \
                                    'confirmed', c.email_confirmed_at IS NOT NULL, \
-                                   'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), \
-                                   'metadata', CASE WHEN $4::boolean THEN coalesce(c.preview_user_metadata, '{{}}') \
-                                                    ELSE coalesce(c.user_metadata, '{{}}') END) \
+                                   'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), 'metadata', {metadata}) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
            LEFT JOIN auth_private.project_passwords pp ON pp.project_id = $1 AND pp.user_id = c.user_id \
           WHERE s.id = $3 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
         act = super::users::may_act(Some("$2")),
+        metadata = metadata.map_or("NULL::jsonb".to_owned(), |column| format!("coalesce(c.{column}, '{{}}'::jsonb)")),
         consented = super::users::consented("c"),
     );
-    conn.query_opt(&sql, params![project, sub, session, preview]).await
+    conn.query_opt(&sql, params![project, sub, session]).await
 }
 
 /// SQL that holds while the session `s` of the account `sub` of project
@@ -1934,7 +1934,7 @@ pub struct AccountUpdate<'a> {
     pub client: &'a str,
     /// The new password's hash, if any.
     pub hash: Option<&'a str>,
-    /// The metadata as it was read, and as it is to be written (JSON).
+    /// The metadata as it was read, and as it is to be written: JSON.
     pub read: Option<&'a str>,
     pub metadata: Option<&'a str>,
     /// At a preview: the metadata is `preview_user_metadata`, and nothing
