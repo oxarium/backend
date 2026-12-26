@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -47,8 +48,8 @@ const FIELDS: [&str; 13] = [
 
 /// The names of the fields a JSON body gives (not `null`), of [`FIELDS`].
 pub(super) fn fields_of(raw_body: &[u8]) -> Vec<&'static str> {
-    let given: serde_json::Map<String, Value> = serde_json::from_slice(raw_body).unwrap_or_default();
-    FIELDS.into_iter().filter(|f| given.get(*f).is_some_and(|v| !v.is_null())).collect()
+    let given: HashMap<String, Option<IgnoredAny>> = serde_json::from_slice(raw_body).unwrap_or_default();
+    FIELDS.into_iter().filter(|f| given.get(*f).is_some_and(Option::is_some)).collect()
 }
 
 fn key_name(key: &AdminKey) -> String {

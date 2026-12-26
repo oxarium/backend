@@ -439,8 +439,26 @@ impl Unread {
     ) -> Result<(axum::body::Bytes, Landed), Response> {
         let read = state.enduser.bodies.read_beside(self.head, body, limit, self.ip, deadline).await;
         let (bytes, held) = read.map_err(IntoResponse::into_response)?;
-        let flight = fly(state, self.workspace_id, self.project_id)?;
-        Ok((bytes, Landed { _flight: flight, _held: held }))
+        Ok((bytes, self.land(state, held)?))
+    }
+
+    /// The same of a body that may be JSON: what its values will take counts with its bytes.
+    pub async fn read_json(
+        &self,
+        state: &AppState,
+        body: axum::body::Body,
+        limit: usize,
+        deadline: std::time::Duration,
+    ) -> Result<(axum::body::Bytes, Landed), Response> {
+        let bodies = &state.enduser.bodies;
+        let read = bodies.read_beside(self.head, body, limit, self.ip, deadline).await;
+        let (bytes, held) = read.map_err(IntoResponse::into_response)?;
+        let held = bodies.with_values(held, self.head, &bytes, limit, self.ip).map_err(IntoResponse::into_response)?;
+        Ok((bytes, self.land(state, held)?))
+    }
+
+    fn land(&self, state: &AppState, held: Option<crate::http::bodies::Held>) -> Result<Landed, Response> {
+        Ok(Landed { _flight: fly(state, self.workspace_id, self.project_id)?, _held: held })
     }
 }
 
@@ -477,7 +495,7 @@ async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next)
         let rest = next.run(Request::from_parts(parts, body));
         return if writes { crate::http::to_end::to_its_end(rest, ()).await } else { rest.await };
     }
-    let (bytes, landed) = match unread.read(&state, body, BODY_MAX, crate::http::bodies::DEADLINE).await {
+    let (bytes, landed) = match unread.read_json(&state, body, BODY_MAX, crate::http::bodies::DEADLINE).await {
         Ok(read) => read,
         Err(response) => return response,
     };
