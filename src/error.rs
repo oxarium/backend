@@ -241,6 +241,20 @@ impl ErrorCode {
     }
 }
 
+/// As much of a field's name goes into an answer: a key of an object comes from the request, and is as long as that
+/// likes.
+const FIELD_MAX: usize = 256;
+/// So many fields one answer names, the first ones.
+const ERRORS_MAX: usize = 100;
+
+fn field_name(field: impl Into<String>) -> String {
+    let field = field.into();
+    if field.len() <= FIELD_MAX {
+        return field;
+    }
+    format!("{}…", &field[..field.floor_char_boundary(FIELD_MAX)])
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct FieldError {
     pub field: String,
@@ -256,18 +270,18 @@ pub struct FieldError {
 
 impl FieldError {
     pub fn new(field: impl Into<String>, code: &'static str) -> Self {
-        Self { field: field.into(), code, limit: None, resource: None }
+        Self { field: field_name(field), code, limit: None, resource: None }
     }
 
     /// A value beyond what the service's tier allows.
     pub fn tier_limit(field: impl Into<String>, limit: Option<i64>) -> Self {
-        Self { field: field.into(), code: "tier_limit", limit: Some(limit), resource: None }
+        Self { field: field_name(field), code: "tier_limit", limit: Some(limit), resource: None }
     }
 
     /// A change the server has no room for: short of `resource`; `limit` is the largest value of
     /// the field that fits now.
     pub fn does_not_fit(field: impl Into<String>, resource: &'static str, limit: i64) -> Self {
-        Self { field: field.into(), code: "does_not_fit", limit: Some(Some(limit)), resource: Some(resource) }
+        Self { field: field_name(field), code: "does_not_fit", limit: Some(Some(limit)), resource: Some(resource) }
     }
 }
 
@@ -399,7 +413,8 @@ impl AppError {
         Self::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, detail)
     }
 
-    pub fn validation(errors: Vec<FieldError>) -> Self {
+    pub fn validation(mut errors: Vec<FieldError>) -> Self {
+        errors.truncate(ERRORS_MAX);
         let mut err =
             Self::new(StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::ValidationFailed, "One or more fields are invalid.");
         err.problem.errors = errors;
@@ -830,6 +845,17 @@ pub fn unique_violation(err: &sqlx::Error) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_short_however_long_the_request() {
+        let body = format!(r#"{{"a{}":5}}"#, "é".repeat(1 << 20));
+        let key = crate::http::extract::parse_json::<std::collections::BTreeMap<String, String>>(body.as_bytes());
+        let many = (0..20_000).map(|n| FieldError::new(format!("events[{n}]"), "invalid_value")).collect();
+        for (err, named) in [(key.unwrap_err(), 1), (AppError::validation(many), ERRORS_MAX)] {
+            assert_eq!(err.problem.errors.len(), named);
+            assert!(err.problem.to_json("1").len() < 8 * 1024);
+        }
+    }
 
     #[test]
     fn a_cut_connection_is_a_temporary_503() {
