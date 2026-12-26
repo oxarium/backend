@@ -36,8 +36,9 @@ const WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 /// How often it looks.
 const LOOK: Duration = Duration::from_millis(50);
 /// So many bodies wait at the same time, a quarter of them of one person at most; one more is refused at once. Nobody
-/// reads what has come of them: the kernel holds that, and counts it to the server.
-pub const WAITING_MAX: usize = 128;
+/// reads what has come of them: the kernel holds that, 128 KiB of each (`tests/body_memory.rs`), and counts it to the
+/// server. So all that wait hold 10 MiB.
+pub const WAITING_MAX: usize = 80;
 /// How long a body may bring nothing.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 

@@ -343,7 +343,8 @@ async fn bodies_that_wait_for_room_take_little() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(oxarium_backend::server::serve(listener, app, std::future::pending()));
     let until = async |waiting: usize| {
-        while in_flight.in_flight() != waiting {
+        // One that has found room gives its slot back before that.
+        while in_flight.in_flight() != waiting || (waiting == 0 && answers.held() > 0) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
@@ -383,7 +384,8 @@ async fn bodies_that_wait_for_room_take_little() {
              {process} KiB of the process\n",
             sum / clients
         ));
-        assert!(*most <= 256, "{held:?}");
+        // As much as a socket may hold that nobody has read, and a piece more: 10 MiB of all that may wait.
+        assert!(*most <= 192 && sum <= 11 << 10, "{held:?}");
         drop((waiting, room));
         until(0).await;
     }
