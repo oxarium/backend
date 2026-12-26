@@ -439,6 +439,34 @@ pub fn place_app(
     place_as(&able, used, Pool::Compute, cpu_millis, memory_bytes, placed, &[])
 }
 
+/// A server with room for all containers of an app, `(cpu, memory)` of each: they find each other by
+/// their names on one only. The one with the most free memory of those.
+pub fn place_apps(
+    nodes: &[SchedNode],
+    used: &HashMap<Uuid, (i64, i64)>,
+    each: &[(i64, i64)],
+) -> Result<Uuid, &'static str> {
+    let free = |n: &SchedNode| n.limits().1 - used.get(&n.id).map_or(0, |(_, memory)| *memory);
+    let mut ready: Vec<&SchedNode> = nodes.iter().filter(|n| n.accepts(Pool::Compute)).collect();
+    ready.sort_by_key(|n| (std::cmp::Reverse(free(n)), n.id));
+    let mut why = None;
+    for node in ready {
+        let mut used = used.clone();
+        let fits = each.iter().try_for_each(|&(cpu, memory)| {
+            place_app(nodes, &used, cpu, memory, Placed::App, Some(node.id))?;
+            let (cpu, memory) = Share::on(node.pool, Placed::App).count(cpu, memory);
+            let entry = used.entry(node.id).or_insert((0, 0));
+            *entry = (entry.0 + cpu, entry.1 + memory);
+            Ok(())
+        });
+        match fits {
+            Ok(()) => return Ok(node.id),
+            Err(code) => why = why.or(Some(code)),
+        }
+    }
+    Err(why.unwrap_or(NoPlacement::NoReadyNodes.code()))
+}
+
 /// The pool of `node` (`None`: not among `nodes`).
 pub fn pool_of(nodes: &[SchedNode], node: Uuid) -> Option<Pool> {
     nodes.iter().find(|n| n.id == node).map(|n| n.pool)

@@ -21,8 +21,9 @@ use sqlx::{Connection, PgConnection};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::compute::config::ServiceConfig;
-use crate::compute::release::{self, Drain, Observed, Phase, ServiceState, Step, Strategy};
+use crate::apps::containers::{self, Beginning, Databases, Prepared};
+use crate::compute::config::{ServiceConfig, of_a_compose_file};
+use crate::compute::release::{self, Drain, Observed, Phase, Report, ServiceState, Step, Strategy};
 use crate::compute::spec::{self, Routers, SpecInput};
 use crate::compute::{ROUTER_WORKLOAD, hostnames, jobs};
 use crate::config::Config;
@@ -30,7 +31,7 @@ use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
 use crate::effects::Effects;
 use crate::error::AppResult;
-use crate::fleet::scheduler::{Placed, SchedNode, Share, place_as, pool_of};
+use crate::fleet::scheduler::{Placed, SchedNode, Share, most_room, place_app, place_apps, place_as, pool_of};
 use crate::repo;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
@@ -50,6 +51,11 @@ const FAILED_RETRY_S: f64 = 5.0;
 const JOB_RECHECK_S: f64 = 5.0;
 /// How long a deployment waits for a database that is being created.
 const DATABASE_WAIT: time::Duration = time::Duration::minutes(15);
+/// How long a server may fetch an image of an app: some are larger than a GiB, and it is somebody
+/// else's registry. The time that the service has to become healthy begins after it.
+const PULL_WAIT: time::Duration = time::Duration::hours(1);
+/// A deployment whose images are fetched is looked at again this often.
+const PULL_RECHECK_S: f64 = 30.0;
 
 /// What one pass left behind.
 #[derive(Debug, Default)]
@@ -87,13 +93,25 @@ impl Capacity {
         self.node(id).is_some_and(|n| n.status == NodeStatus::Draining)
     }
 
-    /// Places `count` instances of `spec` (what they count: [`Placed::of_instance`]) or none.
-    fn place(&mut self, count: usize, cpu: i64, memory: i64, spec: &Value) -> Option<Vec<Uuid>> {
+    /// Nothing has been heard of it for some seconds, as of a busy server now and then. It is down
+    /// soon, or there again.
+    fn is_silent(&self, id: Uuid) -> bool {
+        self.node(id).is_some_and(|n| n.status == NodeStatus::Ready && n.health == NodeHealth::Suspect)
+    }
+
+    /// Places `count` instances of `spec` (what they count: [`Placed::of_instance`]) or none. Those of a
+    /// compose file go to `home` only.
+    fn place(&mut self, count: usize, cpu: i64, memory: i64, spec: &Value, home: Option<Uuid>) -> Option<Vec<Uuid>> {
         let what = Placed::of_instance("container", None, spec);
+        let home = if spec::of_a_stack(spec) { Some(home?) } else { None };
         let mut used = self.used.clone();
         let mut placed = Vec::with_capacity(count);
         for _ in 0..count {
-            let node = place_as(&self.nodes, &used, Pool::Compute, cpu, memory, what, &[]).ok()?;
+            let node = match home {
+                Some(_) => place_app(&self.nodes, &used, cpu, memory, what, home),
+                None => place_as(&self.nodes, &used, Pool::Compute, cpu, memory, what, &[]),
+            };
+            let node = node.ok()?;
             let (cpu, memory) = self.counted(node, cpu, memory, what);
             let entry = used.entry(node).or_insert((0, 0));
             entry.0 += cpu;
@@ -187,6 +205,8 @@ async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) 
     }
 
     let mut more = false;
+    // What an app's release asks of the database controller, which runs before this one in each turn.
+    let mut asked = false;
     for round in 0..ROUNDS {
         let ids = repo::compute::take_due(&mut *conn, BATCH).await?;
         if ids.is_empty() {
@@ -207,6 +227,8 @@ async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) 
                         jobs::spawn(state, deployment_id, kind);
                     }
                     effects.restart.extend(std::mem::take(&mut cx.restarts));
+                    asked |= cx.effects.kick;
+                    effects.merge(std::mem::take(&mut cx.effects));
                     if let Some(delay) = cx.requeue {
                         repo::compute::enqueue(&mut *conn, &[*id], delay).await?;
                     }
@@ -224,8 +246,14 @@ async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) 
     if state.compute.routes_dirty.take() {
         effects.http_routes_changed = true;
     }
+    // What has been done above is committed: it does not wait for a disk that cannot be deleted.
+    if crate::apps::on(&state.config)
+        && let Err(err) = crate::apps::disks::pass(conn, state, effects).await
+    {
+        tracing::warn!(error = ?err, "the disks of apps could not be looked at");
+    }
     let next = repo::compute::next_due_in(&mut *conn).await?.map(|s| Duration::from_secs_f64(s.clamp(0.0, 3600.0)));
-    Ok(Pass { more, next })
+    Ok(Pass { more: more || asked, next })
 }
 
 /// Deployments whose approval expired fail (from the maintenance job).
@@ -262,6 +290,10 @@ struct Cx<'a> {
     jobs: Vec<(Uuid, &'static str)>,
     /// Environments to restart once this reconcile committed ([`managed_changed`]).
     restarts: Vec<Uuid>,
+    /// What else has to follow its commit (the databases of an app).
+    effects: Effects,
+    /// The server of the environment's app, once it is known ([`home`]).
+    home: Option<Uuid>,
 }
 
 impl<'a> Cx<'a> {
@@ -275,6 +307,8 @@ impl<'a> Cx<'a> {
             requeue: None,
             jobs: Vec::new(),
             restarts: Vec::new(),
+            effects: Effects::default(),
+            home: None,
         }
     }
 
@@ -314,13 +348,15 @@ impl World {
     /// compute.md "Variables at run time": a public routed service's URL,
     /// its primary custom domain else its default hostname.
     fn service_url(&self, rt: &RuntimeRow, apps_domain: &str) -> Option<String> {
-        if !(rt.kind.routed() && rt.public) {
-            return None;
+        (rt.kind.routed() && rt.public).then(|| self.address(rt, apps_domain))
+    }
+
+    /// Where a service is found from outside, once it is routed and public.
+    fn address(&self, rt: &RuntimeRow, apps_domain: &str) -> String {
+        match self.primary.iter().find(|(id, _)| *id == rt.service_id) {
+            Some((_, hostname)) => crate::config::edge_url(self.edge_port, hostname),
+            None => crate::config::edge_url(self.edge_port, &hostnames::hostname(&rt.label, apps_domain)),
         }
-        if let Some((_, hostname)) = self.primary.iter().find(|(id, _)| *id == rt.service_id) {
-            return Some(crate::config::edge_url(self.edge_port, hostname));
-        }
-        Some(crate::config::edge_url(self.edge_port, &hostnames::hostname(&rt.label, apps_domain)))
     }
 
     /// `OXARIUM_URL`: the `web` service's URL, else the first public
@@ -449,7 +485,11 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
     let migrating = active.filter(|d| d.status == DeploymentStatus::Migrating).map(|d| d.id);
     let orphans: Vec<&AppInstanceRow> = world.one_offs.iter().filter(|i| Some(i.deployment_id) != migrating).collect();
     remove_instances(conn, cx, cap, &orphans).await?;
-    steady(conn, cx, cap, &world, releasing).await
+    steady(conn, cx, cap, &world, releasing).await?;
+    if active.is_none() && world.runtimes.iter().any(|rt| of_a_compose_file(&rt.config)) {
+        containers::settle(conn, cx.state, &mut cx.effects, id).await?;
+    }
+    Ok(())
 }
 
 async fn transition(conn: &mut PgConnection, d: &DeploymentRow, status: DeploymentStatus) -> AppResult<bool> {
@@ -543,6 +583,18 @@ async fn advance(
         // Whatever fails here leaves the previous deployment serving.
         S::Migrating => {
             if d.variables_version.is_none() {
+                if d.app_source_id.is_some() {
+                    let apps_domain = cx.state.config.compute.apps_domain.as_deref().unwrap_or_default();
+                    let addresses: Vec<(Uuid, String)> =
+                        world.runtimes.iter().map(|rt| (rt.service_id, world.address(rt, apps_domain))).collect();
+                    let alone_bytes = most_room(&cap.nodes, &cap.used, Pool::Compute).alone_memory;
+                    let app = Beginning { env: &world.env, deployment: d, addresses: &addresses, alone_bytes };
+                    match containers::prepare(conn, cx.state, &app).await? {
+                        Prepared::Done => {}
+                        Prepared::Again => return Ok(true),
+                        Prepared::Failed(why) => return fail(conn, cx, cap, world, d, "config_invalid", &why).await,
+                    }
+                }
                 // The release (and the release command) take the
                 // environment's variables as they are now.
                 let sealed = repo::compute::sealed_variables(&mut *conn, world.env.id).await?;
@@ -552,6 +604,16 @@ async fn advance(
                 repo::compute::put_deployment_env(&mut *conn, d.id, &snapshot).await?;
                 repo::compute::set_deployment_variables_version(&mut *conn, d.id, world.env.variables_version).await?;
                 return Ok(true);
+            }
+            if d.app_source_id.is_some() {
+                match containers::databases(conn, cx.state, &mut cx.effects, world.env.id, d.id).await? {
+                    Databases::Ready => {}
+                    Databases::Pending => {
+                        cx.again(JOB_RECHECK_S);
+                        return Ok(false);
+                    }
+                    Databases::Failed(why) => return fail(conn, cx, cap, world, d, "config_invalid", &why).await,
+                }
             }
             let has_database =
                 d.migration_plan.as_ref().and_then(|p| p.get("database_id")).is_some_and(|id| !id.is_null());
@@ -680,7 +742,7 @@ async fn release_command(
             value["health"] = Value::Null;
             value["sleep_after_s"] = Value::Null;
             value["schedule"] = Value::Null;
-            let Some(placed) = cap.place(1, cpu, memory, &value) else {
+            let Some(placed) = cap.place(1, cpu, memory, &value, None) else {
                 repo::migrations::set_release_command(&mut *conn, d.id, &with_state("failed"), false).await?;
                 let detail = "no node has room for the release command";
                 return fail(conn, cx, cap, world, d, "insufficient_capacity", detail).await.map(Some);
@@ -886,7 +948,7 @@ async fn place_instances(
         return Ok(true);
     }
     let (probe, cpu, memory) = build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, config, git_sha);
-    let Some(placed) = cap.place(count, cpu, memory, &probe) else { return Ok(false) };
+    let Some(placed) = cap.place(count, cpu, memory, &probe, cx.home) else { return Ok(false) };
     let mut sorted = placed.clone();
     sorted.sort();
     sorted.dedup();
@@ -910,7 +972,44 @@ async fn place_instances(
         .await?;
         cx.nodes.insert(node_id);
     }
+    if let (Some(_), Some(home)) = (&config.compose, cx.home) {
+        repo::apps::place_volumes(&mut *conn, world.env.id, home).await?;
+    }
     Ok(true)
+}
+
+/// The server of an app: that of its disks, else the one where its containers are, else one with room
+/// for all of them, `(cpu, memory)` of `each`. They find each other by their names only there. Else the
+/// scheduler's word for what is missing.
+async fn home(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &Capacity,
+    world: &World,
+    each: &[(i64, i64)],
+) -> AppResult<Result<Uuid, &'static str>> {
+    if cx.home.is_none() {
+        let disks = repo::apps::volumes(&mut *conn, world.env.id).await?;
+        let there =
+            |i: &&AppInstanceRow| spec::of_a_stack(&i.spec) && !cap.is_down(i.node_id) && !cap.is_draining(i.node_id);
+        let known = disks.iter().find_map(|disk| disk.node_id);
+        let known = known.or_else(|| world.instances.iter().find(there).map(|i| i.node_id));
+        match known.map_or_else(|| place_apps(&cap.nodes, &cap.used, each), Ok) {
+            Ok(node) => cx.home = Some(node),
+            Err(code) => return Ok(Err(code)),
+        }
+    }
+    Ok(cx.home.ok_or("no_ready_nodes"))
+}
+
+/// The scheduler's word for what an app has not found, in words for a person.
+fn no_home(code: &str) -> &'static str {
+    match code {
+        "insufficient_memory" => "the server has not enough free memory for all containers of the app",
+        "insufficient_cpu" => "the server has not enough free CPU for all containers of the app",
+        "agent_too_old" => "the server's agent is too old for apps from compose files: upgrade the server first",
+        _ => "no server is ready",
+    }
 }
 
 async fn remove_instances(
@@ -935,16 +1034,115 @@ async fn remove_instances(
     Ok(())
 }
 
-fn wanted(rt: &RuntimeRow) -> usize {
+/// How many instances a runtime has with this configuration, `in_release`: of the deployment that is
+/// being released.
+fn wanted(rt: &RuntimeRow, config: &ServiceConfig, in_release: bool) -> usize {
     // Paused (an idle Free service, compute.md "Plan limits"): its instances leave.
     if rt.paused_at.is_some() {
         return 0;
     }
+    let replicas = usize::try_from(rt.replicas).unwrap_or(1);
     match rt.kind {
         // The agent starts one container per due minute from one instance.
         ServiceKind::Cron => 1,
-        _ => usize::try_from(rt.replicas).unwrap_or(1),
+        // It runs once, before the release is over.
+        _ if config.job() => usize::from(in_release),
+        // Two at once would write to one disk.
+        _ if config.compose.is_some() && config.recreate() => replicas.min(1),
+        _ => replicas,
     }
+}
+
+/// A runtime as a deployment of a compose file is about to make it: the file says what the service is
+/// and what an instance counts. Until the switch the row says it of what serves.
+fn as_released(rt: &RuntimeRow, s: &DeploymentServiceRow, config: &ServiceConfig) -> RuntimeRow {
+    let mut rt = rt.clone();
+    if let Some(compose) = &config.compose {
+        rt.kind = s.kind;
+        rt.cpu_millis = compose.cpu_millis;
+        rt.memory_bytes = compose.memory_bytes;
+    }
+    rt
+}
+
+fn report(i: &AppInstanceRow) -> Report<'_> {
+    Report {
+        current: i.current(),
+        state: &i.state,
+        healthy: i.healthy,
+        message: i.message.as_deref(),
+        exit_code: i.app.as_ref().and_then(|app| app.get("exit_code")).and_then(Value::as_i64),
+    }
+}
+
+/// How far one service of a deployment is. `named`: the services of its compose file.
+fn service_state(
+    cx: &mut Cx<'_>,
+    cap: &Capacity,
+    world: &World,
+    s: &DeploymentServiceRow,
+    config: &ServiceConfig,
+    named: &HashMap<&str, Uuid>,
+) -> ServiceState {
+    let rt = world.runtime(s.service_id);
+    let mut state = ServiceState {
+        service_id: s.service_id,
+        name: s.service_name.clone(),
+        kind: s.kind,
+        // A runtime removed meanwhile has nothing to release.
+        phase: if rt.is_none() { Phase::Healthy } else { Phase::parse(&s.phase) },
+        wanted: rt.map_or(0, |rt| wanted(rt, config, true)),
+        new: Vec::new(),
+        deadline: None,
+        late: String::new(),
+        after: None,
+        started: false,
+    };
+    let mine = |i: &&AppInstanceRow| i.deployment_id == s.deployment_id && i.service_id == s.service_id;
+    let mine: Vec<&AppInstanceRow> = world.instances.iter().filter(mine).collect();
+    let since = s.phase_since.unwrap_or(cx.now);
+    let mut timeout_s = config.start_timeout_s();
+    let mut late = "did not pass its health check";
+    let patience = since + time::Duration::seconds(i64::from(release::PATIENCE_S));
+    if let Some(compose) = config.compose.as_deref() {
+        let after = compose.waits_for.iter().filter_map(|wait| Some((*named.get(&*wait.service)?, wait.until)));
+        state.after = Some(after.collect());
+        if compose.job {
+            timeout_s = u32::try_from(cx.state.config.compute.release_command_timeout.as_secs()).unwrap_or(timeout_s);
+            late = "did not come to its end";
+        } else if compose.retries.is_none() {
+            timeout_s = timeout_s.max(release::PATIENCE_S);
+            late = if s.kind.routed() { "did not open its port" } else { "did not start" };
+        }
+        if config.recreate() {
+            // The one before has to end first.
+            timeout_s = timeout_s.saturating_add(config.stop_grace_s());
+        }
+    }
+    let mut last = None;
+    for i in mine {
+        let report = report(i);
+        state.started |= report.started();
+        last = last.or(report.message);
+        state.new.push(if cap.is_down(i.node_id) {
+            Observed::Failed { message: Some("the node of the new instance went down".into()) }
+        } else if let Some(compose) = config.compose.as_deref() {
+            if state.phase == Phase::Starting && cx.now < patience && i.state == "failed" {
+                cx.at(patience);
+            }
+            release::observe_app(s.kind, compose, &report, cx.now < patience)
+        } else {
+            release::observe(s.kind, i.current(), &i.state, i.healthy, i.message.as_deref())
+        });
+    }
+    state.deadline =
+        s.phase_since.map(|t| t + time::Duration::seconds(i64::from(timeout_s)) + release::PLACEMENT_GRACE);
+    state.late = format!("{late} within {timeout_s} s");
+    if let (Some(_), Some(last)) = (&config.compose, last) {
+        state.late.push_str(": ");
+        state.late.extend(last.chars().take(1500));
+    }
+    state
 }
 
 async fn release_step(
@@ -955,41 +1153,45 @@ async fn release_step(
     d: &DeploymentRow,
 ) -> AppResult<bool> {
     let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
-    let grace = release::PLACEMENT_GRACE;
-    let states: Vec<ServiceState> = services
-        .iter()
-        .map(|s| {
-            let config = ServiceConfig::from_stored(&s.config);
-            let rt = world.runtime(s.service_id);
-            let new = world
-                .instances
-                .iter()
-                .filter(|i| i.deployment_id == d.id && i.service_id == s.service_id)
-                .map(|i| {
-                    if cap.is_down(i.node_id) {
-                        Observed::Failed { message: Some("the node of the new instance went down".into()) }
-                    } else {
-                        release::observe(s.kind, i.current(), &i.state, i.healthy, i.message.as_deref())
-                    }
-                })
-                .collect();
-            let start_timeout_s = config.start_timeout_s();
-            ServiceState {
-                service_id: s.service_id,
-                name: s.service_name.clone(),
-                kind: s.kind,
-                // A runtime removed meanwhile has nothing to release.
-                phase: if rt.is_none() { Phase::Healthy } else { Phase::parse(&s.phase) },
-                wanted: rt.map_or(0, wanted),
-                new,
-                deadline: s.phase_since.map(|t| t + time::Duration::seconds(i64::from(start_timeout_s)) + grace),
-                start_timeout_s,
-            }
-        })
-        .collect();
+    let configs: Vec<ServiceConfig> = services.iter().map(|s| ServiceConfig::from_stored(&s.config)).collect();
+    let in_the_file = services.iter().zip(&configs).filter_map(|(s, c)| Some((&*c.compose.as_ref()?.name, s)));
+    let named: HashMap<&str, Uuid> = in_the_file.map(|(name, s)| (name, s.service_id)).collect();
+    let mut states: Vec<ServiceState> = Vec::with_capacity(services.len());
+    for (s, config) in services.iter().zip(&configs) {
+        states.push(service_state(cx, cap, world, s, config, &named));
+    }
+    // An image on its way is no failure of the service that waits for it.
+    let pulled = |i: &&AppInstanceRow| {
+        i.deployment_id == d.id && i.current() && i.state == "pulling" && cx.now < i.created_at + PULL_WAIT
+    };
+    let pulling: BTreeSet<Uuid> = world.instances.iter().filter(pulled).map(|i| i.service_id).collect();
+    let pulling: Vec<Uuid> = pulling.into_iter().filter(|id| named.values().any(|named| named == id)).collect();
+    if !pulling.is_empty() {
+        repo::compute::restart_service_phase(&mut *conn, d.id, &pulling).await?;
+        states.iter_mut().filter(|s| pulling.contains(&s.service_id)).for_each(|s| s.deadline = None);
+        cx.again(PULL_RECHECK_S);
+    }
 
     match release::next(&states, cx.now) {
         Step::Start(ids) => {
+            if ids.iter().any(|id| named.values().any(|named| named == id)) {
+                let each: Vec<(i64, i64)> = services
+                    .iter()
+                    .zip(&configs)
+                    .filter_map(|(s, config)| {
+                        let (compose, rt) = (config.compose.as_ref()?, world.runtime(s.service_id)?);
+                        (wanted(rt, config, true) > 0).then_some((i64::from(compose.cpu_millis), compose.memory_bytes))
+                    })
+                    .collect();
+                match home(conn, cx, cap, world, &each).await? {
+                    Ok(node) if cap.is_silent(node) => {
+                        cx.again(CAPACITY_RETRY_S);
+                        return Ok(false);
+                    }
+                    Ok(_) => {}
+                    Err(code) => return fail(conn, cx, cap, world, d, "insufficient_capacity", no_home(code)).await,
+                }
+            }
             for service_id in ids {
                 let Some(s) = services.iter().find(|s| s.service_id == service_id) else { continue };
                 let Some(rt) = world.runtime(service_id) else { continue };
@@ -1038,7 +1240,8 @@ async fn start_service(
         .iter()
         .filter(|i| i.service_id == s.service_id && i.deployment_id != d.id && i.draining_since.is_none())
         .collect();
-    let count = wanted(rt);
+    let rt = &as_released(rt, s, &config);
+    let count = wanted(rt, &config, true);
     let asks_recreate = config.recreate() && !old.is_empty();
     let mut strategy = Strategy::Rolling;
     let mut placed = false;
@@ -1051,10 +1254,9 @@ async fn start_service(
         // Recreate: the router holds requests while the old set stops and
         // the new one starts.
         remove_instances(conn, cx, cap, &old).await?;
-        if rt.kind.routed() {
-            repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
-            cx.routes = true;
-        }
+        // Of a service without a route it only says that nobody starts the old set again ([`steady`]).
+        repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
+        cx.routes |= rt.kind.routed();
         if !place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha()).await? {
             return Ok(false);
         }
@@ -1079,6 +1281,10 @@ async fn switch(
     let mut gone = Vec::new();
     for s in services {
         let Some(rt) = world.runtime(s.service_id) else { continue };
+        if let Some(compose) = ServiceConfig::from_stored(&s.config).compose {
+            let (cpu, memory) = (compose.cpu_millis, compose.memory_bytes);
+            repo::compute::set_runtime_of_file(&mut *conn, rt, s.kind, cpu, memory).await?;
+        }
         repo::compute::set_runtime_release(
             &mut *conn,
             rt.id,
@@ -1103,6 +1309,11 @@ async fn switch(
     }
     repo::compute::set_draining(conn, &draining).await?;
     remove_instances(conn, cx, cap, &gone).await?;
+    // Services that this version of a compose file has no more: their instances leave in the next step.
+    if d.app_source_id.is_some() && d.source_kind.as_deref() != Some(repo::compute::RESTART_KIND) {
+        let released: Vec<Uuid> = services.iter().map(|s| s.service_id).collect();
+        repo::compute::delete_runtimes_left_out(&mut *conn, world.env.id, &released).await?;
+    }
     repo::compute::set_deployment_status(
         &mut *conn,
         d.id,
@@ -1167,6 +1378,9 @@ async fn fail(
     let new: Vec<&AppInstanceRow> =
         world.instances.iter().chain(world.one_offs.iter()).filter(|i| i.deployment_id == d.id).collect();
     remove_instances(conn, cx, cap, &new).await?;
+    if d.app_source_id.is_some() {
+        repo::apps::delete_containers(&mut *conn, d.id).await?;
+    }
     for rt in world.runtimes.iter().filter(|r| r.route_status == "releasing") {
         repo::compute::set_route_status(&mut *conn, rt.id, "active").await?;
         cx.routes = true;
@@ -1314,9 +1528,21 @@ async fn steady(
         let stale = |i: &AppInstanceRow| {
             i.cpu_millis != cpu || i.memory_bytes != memory || i.spec.get("sandbox") != fresh.get("sandbox")
         };
-        let (leaving, mut staying): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
+        let (mut leaving, mut staying): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
             alive.into_iter().partition(|i| cap.is_draining(i.node_id) || stale(i));
-        let want = wanted(rt);
+        let want = wanted(rt, &config, false);
+        if config.compose.is_some() {
+            if config.recreate() {
+                // A second one beside it would wait for its end, because of the disk.
+                let (gone, rest): (Vec<_>, Vec<_>) = leaving.into_iter().partition(|i| !cap.is_draining(i.node_id));
+                remove_instances(conn, cx, cap, &gone).await?;
+                leaving = rest;
+            }
+            if staying.len() < want {
+                // Without one nothing is placed, and the runtime says so below.
+                let _ = home(conn, cx, cap, world, &all_of_the_app(world)).await?;
+            }
+        }
 
         if staying.len() < want {
             let git_sha = staying.first().or(leaving.first()).and_then(|i| git_sha_of(&i.spec));
@@ -1381,6 +1607,16 @@ async fn steady(
     remove.sort_by_key(|i| i.id);
     remove.dedup_by_key(|i| i.id);
     remove_instances(conn, cx, cap, &remove).await
+}
+
+/// What the containers of the app that serves count, `(cpu, memory)` each.
+fn all_of_the_app(world: &World) -> Vec<(i64, i64)> {
+    let of = |rt: &RuntimeRow| {
+        let config = ServiceConfig::from_stored(&rt.config);
+        let runs = config.compose.is_some() && rt.deployment_id.is_some() && wanted(rt, &config, false) > 0;
+        runs.then_some((i64::from(rt.cpu_millis), rt.memory_bytes))
+    };
+    world.runtimes.iter().filter_map(of).collect()
 }
 
 /// The service configuration an instance was built from: only what a drain
