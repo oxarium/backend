@@ -8,7 +8,7 @@ mod common;
 #[path = "common/commands.rs"]
 mod commands;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use commands::{SECRET, Site, deadline, logs, stands_in};
 use common::Auth;
@@ -430,6 +430,20 @@ async fn much_output_is_cut_in_front_and_a_waiting_call_hears_of_the_end() {
     let shown = read.body["stdout"].as_str().unwrap();
     assert!(shown == format!("{}x", "é".repeat(32_767)), "{} bytes", shown.len());
     assert_eq!(read.body["stderr"].as_str().unwrap().chars().filter(|c| *c == '\u{fffd}').count(), 64 * 1024);
+
+    // How long a call waits counts from its beginning, and not from when its command could be sent.
+    let mut busy = s.app.owner_db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM nodes FOR UPDATE").execute(&mut *busy).await.unwrap();
+    let sent = async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        busy.rollback().await.unwrap();
+        Instant::now()
+    };
+    let body = json!({ "command": ["true"], "wait_s": 3 });
+    let (r, sent) = tokio::join!(s.run(owner, s.staging, &body), sent);
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["state"], "waiting");
+    assert!(sent.elapsed() < Duration::from_secs(2), "{:?}", sent.elapsed());
 }
 
 #[tokio::test]
