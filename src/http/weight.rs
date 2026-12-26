@@ -58,20 +58,52 @@ pub fn opened_outside_texts(json: &[u8]) -> [usize; 3] {
             b'{' => objects += 1,
             b'[' => lists += 1,
             b',' => entries += 1,
-            b'"' => {
-                while let Some(byte) = bytes.next() {
-                    match byte {
-                        b'"' => break,
-                        // What it stands before belongs to the text.
-                        b'\\' => _ = bytes.next(),
-                        _ => {}
-                    }
-                }
-            }
+            b'"' => bytes = after_text(bytes.as_slice()).iter(),
             _ => {}
         }
     }
     [objects, lists, entries]
+}
+
+/// So many signs of a text are looked at one by one, and most texts have no more. What is longer goes in steps.
+const FIRST: usize = 16;
+/// So many signs in one step.
+const STEP: usize = 32;
+
+/// What follows the text that `json` begins in. Sign by sign a long one would take as long as a short request does in
+/// all.
+fn after_text(json: &[u8]) -> &[u8] {
+    let mut rest = json;
+    loop {
+        let mut signs = rest.iter();
+        for _ in 0..FIRST {
+            match signs.next() {
+                None | Some(b'"') => return signs.as_slice(),
+                // What it stands before belongs to the text.
+                Some(b'\\') => _ = signs.next(),
+                Some(_) => {}
+            }
+        }
+        let mut at = json.len() - signs.as_slice().len();
+        while let Some(piece) = json.get(at - 2..).and_then(<[u8]>::first_chunk)
+            && goes_on(piece)
+        {
+            at += STEP;
+        }
+        rest = &json[at..];
+    }
+}
+
+/// Whether the text surely goes on after `piece`, a step and the two signs before it: each quote in the step stands
+/// after one `\` alone, so it belongs to the text, and the last sign is no `\`. Where that is not so, it may go on.
+fn goes_on(piece: &[u8; STEP + 2]) -> bool {
+    // No way out of the loop, and nothing wider than a byte: so sixteen signs are looked at at once.
+    let mut may_end = u8::from(piece[STEP + 1] == b'\\');
+    for at in 0..STEP {
+        let quote = piece[at + 2] == b'"';
+        may_end |= u8::from(quote & ((piece[at + 1] != b'\\') | (piece[at] == b'\\')));
+    }
+    may_end == 0
 }
 
 /// How many `{`, `[` and `,` there are.

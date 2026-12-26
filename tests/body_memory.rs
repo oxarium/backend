@@ -37,7 +37,7 @@ use oxarium_backend::service::enduser_auth::WorkspaceAuthUpdate;
 use oxarium_backend::service::tokens::CreateTokenRequest;
 use oxarium_backend::service::variables::SetVariableRequest;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -305,6 +305,86 @@ fn no_values_take_more_than_is_counted_for_them() {
         }
     }
     assert!(wrong.is_empty(), "more than is counted: {wrong:#?}");
+}
+
+/// The same count as [`weight::opened_outside_texts`], sign by sign.
+fn sign_by_sign(json: &[u8]) -> [usize; 3] {
+    let [mut objects, mut lists, mut entries] = [0; 3];
+    let mut bytes = json.iter();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'{' => objects += 1,
+            b'[' => lists += 1,
+            b',' => entries += 1,
+            b'"' => {
+                while let Some(byte) = bytes.next() {
+                    match byte {
+                        b'"' => break,
+                        // What it stands before belongs to the text.
+                        b'\\' => _ = bytes.next(),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    [objects, lists, entries]
+}
+
+/// The count says who has to wait for room, and long texts are passed over in steps: it comes to the same as sign by
+/// sign, whatever the bytes are.
+#[test]
+fn values_are_counted_as_sign_by_sign() {
+    let same = |body: &[u8]| {
+        let begins = || String::from_utf8_lossy(&body[..body.len().min(400)]);
+        assert_eq!(weight::opened_outside_texts(body), sign_by_sign(body), "{} bytes: {}", body.len(), begins());
+    };
+    // Each body of this file, and each as a text of another one and of one in that, where a quote has `\` before it.
+    let long = CASES.iter().map(|case| filled(case.parts, case.longest.min(1 << 16)));
+    let short = shapes()
+        .into_iter()
+        .flat_map(|(_, [start, piece, end], _)| SHORT.map(|longest| filled([&start, &piece, &end], longest)));
+    for mut body in long.chain(short) {
+        same(&body);
+        for _ in 0..2 {
+            body = serde_json::to_vec(&json!({ "sql": String::from_utf8(body).unwrap(), "last": [1, 2] })).unwrap();
+            same(&body);
+            assert_eq!(weight::opened_outside_texts(&body), [1, 1, 2]);
+        }
+    }
+    // Any five of these signs at every place in a step: a text that ends there or does not, after an odd and an even
+    // number of `\`, with more after it or as the last of the body.
+    let signs = *b"\"\\,\xe9";
+    for nth in 0..signs.len().pow(5) {
+        let five = [0, 1, 2, 3, 4].map(|at| signs[nth / signs.len().pow(at) % signs.len()]);
+        for before in 0..=100 {
+            let mut body = [b"[\"".as_slice(), &b"a".repeat(before), &five].concat();
+            same(&body);
+            body.extend_from_slice(&b"a".repeat(70));
+            body.extend_from_slice(b"\",{}]");
+            same(&body);
+        }
+    }
+    // By chance, and the same ones each time.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut chance = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as usize % below
+    };
+    let pieces: [&[u8]; 12] =
+        [b"\"", b"\\\"", b"\\\\\"", b"\\\\\\\"", b"\\", b"\\\\", b"{", b"[", b",", b"\0", b"\xc3\xa9", b"\xff"];
+    for _ in 0..100_000 {
+        let (length, letters) = (chance(500), [1, 4, 30, 200][chance(4)]);
+        let mut body = b"\"".to_vec();
+        while body.len() < length {
+            body.extend_from_slice(&b"abcdefgh".repeat(30)[..chance(letters)]);
+            body.extend_from_slice(pieces[chance(pieces.len())]);
+        }
+        same(&body);
+    }
 }
 
 /// Answers how long the body was.
