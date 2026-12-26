@@ -171,8 +171,9 @@ pub fn move_statements(
             ));
         }
         out.push((
-            "INSERT INTO auth_private.devices (user_id, hash, last_seen_at) \
-             SELECT $2, hash, last_seen_at FROM auth_private.devices WHERE user_id = $1 ON CONFLICT DO NOTHING"
+            "INSERT INTO auth_private.devices (user_id, hash, last_seen_at, first_seen_at) \
+             SELECT $2, hash, last_seen_at, first_seen_at FROM auth_private.devices WHERE user_id = $1 \
+             ON CONFLICT DO NOTHING"
                 .to_owned(),
             params![from, to],
         ));

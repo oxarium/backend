@@ -371,8 +371,8 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// enforced, a write waits for `auth_0010`'s writers; joining and leaving
 /// move the factors of `auth_0011`; a refresh token of another server is
 /// looked for in `auth_0012`'s columns; the pages read `auth_0013`'s
-/// passkeys.
-pub const LATEST: &str = PASSKEYS;
+/// passkeys; joining carries `auth_0014`'s first sight of a browser over.
+pub const LATEST: &str = NOT_ME;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -994,6 +994,31 @@ RESET ROLE;
 
 /// Name of [`PASSKEYS_SQL`].
 pub const PASSKEYS: &str = "auth_0013_passkeys";
+
+/// "That was not me" (auth.md, Phase B), only additions:
+///
+/// - `not_me` among the events of an account; with a null `project_id` it is
+///   the person's own, which no project reads. It says what was done and that
+///   a link of a mail was used: no other row does.
+/// - Since when a browser is known (null: since before this), so that one
+///   that a stranger came with is forgotten together with them.
+pub const NOT_ME_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth_private.account_events ALTER COLUMN project_id DROP NOT NULL;
+ALTER TABLE auth_private.account_events DROP CONSTRAINT IF EXISTS account_events_kind_check;
+ALTER TABLE auth_private.account_events ADD CONSTRAINT account_events_kind_check
+    CHECK (kind IN ('address_confirmed', 'address_changed', 'password_set', 'password_ended', 'way_added',
+                    'way_removed', 'joined', 'banned', 'unbanned', 'not_me'));
+
+ALTER TABLE auth_private.devices ADD COLUMN IF NOT EXISTS first_seen_at timestamptz;
+ALTER TABLE auth_private.devices ALTER COLUMN first_seen_at SET DEFAULT now();
+
+RESET ROLE;
+"#;
+
+/// Name of [`NOT_ME_SQL`].
+pub const NOT_ME: &str = "auth_0014_not_me";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).
