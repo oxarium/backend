@@ -2040,7 +2040,7 @@
 <core::option::Option<i64> as sqlx_core::decode::Decode<sqlx_postgres::database::Postgres>>::decode
 <core::option::Option<time::offset_date_time::OffsetDateTime> as sqlx_core::decode::Decode<sqlx_postgres::database::Postgres>>::decode
 <core::option::Option<uuid::Uuid> as sqlx_core::decode::Decode<sqlx_postgres::database::Postgres>>::decode
-<core::pin::Pin<&mut hyper::server::conn::http1::UpgradeableConnection<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>>> as core::future::future::Future>::poll
+<core::pin::Pin<&mut hyper::server::conn::http1::UpgradeableConnection<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>>> as core::future::future::Future>::poll
 <core::pin::Pin<alloc::boxed::Box<oxarium_backend::imports::run::{closure#0}>> as core::future::future::Future>::poll
 <core::pin::Pin<alloc::boxed::Box<oxarium_backend::jobs::run::{closure#0}>> as core::future::future::Future>::poll
 <core::result::Result<(), jiff::error::Error> as jiff::error::ErrorContext<(), jiff::error::Error>>::context::<jiff::error::fmt::strtime::Error>
@@ -2396,10 +2396,10 @@
 <hyper::error::Error>::new_header_timeout
 <hyper::error::Error>::new_io
 <hyper::error::Error>::with::<core::io::error::Error>
-<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::force_io_read
-<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::maybe_notify
-<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::poll_read_body
-<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::write_head
+<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::force_io_read
+<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::maybe_notify
+<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::poll_read_body
+<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::write_head
 <hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::force_io_read
 <hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::maybe_notify
 <hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>::poll_flush
@@ -2413,18 +2413,18 @@
 <hyper::proto::h1::conn::State>::close_write
 <hyper::proto::h1::conn::State>::try_keep_alive::<hyper::proto::h1::role::Server>
 <hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::fleet::listener::serve_app<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#1}::{closure#2}>>, hyper::body::incoming::Incoming>, axum_core::body::Body, hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, hyper::proto::h1::role::Server>>::poll_write
-<hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>, hyper::body::incoming::Incoming>, axum_core::body::Body, hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper::proto::h1::role::Server>>::poll_flush
-<hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>, hyper::body::incoming::Incoming>, axum_core::body::Body, hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper::proto::h1::role::Server>>::poll_write
+<hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>, hyper::body::incoming::Incoming>, axum_core::body::Body, hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper::proto::h1::role::Server>>::poll_flush
+<hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>, hyper::body::incoming::Incoming>, axum_core::body::Body, hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper::proto::h1::role::Server>>::poll_write
 <hyper::proto::h1::dispatch::SenderDropGuard as core::ops::drop::Drop>::drop
 <hyper::proto::h1::dispatch::SenderDropGuard>::set
 <hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::fleet::listener::serve_app<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#1}::{closure#2}>>, hyper::body::incoming::Incoming> as hyper::proto::h1::dispatch::Dispatch>::recv_msg
 <hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>, hyper::body::incoming::Incoming> as hyper::proto::h1::dispatch::Dispatch>::recv_msg
 <hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes> as bytes::buf::buf_impl::Buf>::advance
 <hyper::proto::h1::encode::Encoder>::encode_and_end::<bytes::bytes::Bytes>
-<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>> as hyper::proto::h1::io::MemRead>::read_mem
-<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::can_headers_buf
-<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::poll_flush
-<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::poll_read_from_io
+<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>> as hyper::proto::h1::io::MemRead>::read_mem
+<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::can_headers_buf
+<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::poll_flush
+<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::poll_read_from_io
 <hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>> as hyper::proto::h1::io::MemRead>::read_mem
 <hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::can_headers_buf
 <hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::new
@@ -2441,7 +2441,7 @@
 <hyper::proto::h1::role::Server as hyper::proto::h1::Http1Transaction>::update_date
 <hyper::server::conn::http1::Builder>::max_buf_size
 <hyper::server::conn::http1::Builder>::timer::<hyper_util::rt::tokio::TokioTimer>
-<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream> as hyper::rt::io::Read>::poll_read
+<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly> as hyper::rt::io::Read>::poll_read
 <hyper_util::rt::tokio::TokioSleep as core::future::future::Future>::poll
 <hyper_util::rt::tokio::TokioSleep as hyper::rt::timer::Sleep>::__type_id
 <hyper_util::rt::tokio::TokioTimer as hyper::rt::timer::Timer>::now
@@ -5493,7 +5493,7 @@ core::ptr::drop_glue::<hyper::body::chan::Shared>
 core::ptr::drop_glue::<hyper::body::incoming::Incoming>
 core::ptr::drop_glue::<hyper::common::buf::BufList<hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>
 core::ptr::drop_glue::<hyper::error::Error>
-core::ptr::drop_glue::<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>
+core::ptr::drop_glue::<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>
 core::ptr::drop_glue::<hyper::proto::h1::conn::Conn<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, bytes::bytes::Bytes, hyper::proto::h1::role::Server>>
 core::ptr::drop_glue::<hyper::proto::h1::conn::Reading>
 core::ptr::drop_glue::<hyper::proto::h1::conn::State>
@@ -5501,7 +5501,7 @@ core::ptr::drop_glue::<hyper::proto::h1::dispatch::SenderDropGuard>
 core::ptr::drop_glue::<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::fleet::listener::serve_app<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#1}::{closure#2}>>, hyper::body::incoming::Incoming>>
 core::ptr::drop_glue::<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>, hyper::body::incoming::Incoming>>
 core::ptr::drop_glue::<hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>
-core::ptr::drop_glue::<hyper::server::conn::http1::UpgradeableConnection<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>>>
+core::ptr::drop_glue::<hyper::server::conn::http1::UpgradeableConnection<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::server::serve<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#3}>>>>
 core::ptr::drop_glue::<hyper_util::rt::tokio::TokioSleep>
 core::ptr::drop_glue::<hyper_util::server::graceful::GracefulConnectionFuture<hyper::server::conn::http1::Connection<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::fleet::listener::serve_app<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#1}::{closure#2}>>>, <hyper_util::server::graceful::Watcher>::watch<hyper::server::conn::http1::Connection<hyper_util::rt::tokio::TokioIo<tokio_rustls::server::TlsStream<tokio::net::tcp::stream::TcpStream>>, hyper_util::service::glue::TowerToHyperService<tower::util::service_fn::ServiceFn<oxarium_backend::fleet::listener::serve_app<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#1}::{closure#2}>>>>::{closure#0}>>
 core::ptr::drop_glue::<hyper_util::service::oneshot::Oneshot<tower::util::service_fn::ServiceFn<oxarium_backend::fleet::listener::serve_app<oxarium_backend::run::{closure#0}::{closure#4}::{closure#0}>::{closure#0}::{closure#1}::{closure#2}>, http::request::Request<hyper::body::incoming::Incoming>>>
@@ -8019,7 +8019,7 @@ yasna::writer::construct_der::<<rcgen::key_pair::KeyPair as rcgen::key_pair::Pub
 <hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<alloc::boxed::Box<dyn oxarium_backend::db::s3::Io>>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::can_headers_buf
 <hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<alloc::boxed::Box<dyn oxarium_backend::db::s3::Io>>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::poll_flush
 <hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<alloc::boxed::Box<dyn oxarium_backend::db::s3::Io>>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::poll_read_from_io
-<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::has_buffered_write
+<hyper::proto::h1::io::Buffered<hyper_util::rt::tokio::TokioIo<oxarium_backend::server::Evenly>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::has_buffered_write
 <hyper::proto::h1::io::WriteBuf<hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>>::buffer::<hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>
 <hyper::proto::h1::role::Client as hyper::proto::h1::Http1Transaction>::encode
 <hyper::proto::h1::role::Client as hyper::proto::h1::Http1Transaction>::parse
