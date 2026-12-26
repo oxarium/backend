@@ -1,11 +1,11 @@
 //! Long request bodies of people who are signed in (contract README "Load shedding").
 //!
-//! A body above [`UNCOUNTED_MAX`] takes its length of the room that large answers have too
-//! ([`crate::http::answers`]) before any of it is read, or as much as its route allows where it does not say its
-//! length, and keeps that until its answer is made: what it was parsed into lives as long. Where there is no room it
-//! waits, unread, for [`WAIT`] at most. On its way it may take as long as it likes, as long as it brings something
-//! every [`QUIET`]: its request has no slot then, there can be only as many of them as there is room for, and its
-//! time runs again once the body is whole ([`Clock`]).
+//! A body above [`UNCOUNTED_MAX`] takes its length of the room that large answers have too ([`crate::http::answers`])
+//! before any of it is read, or as much as its route allows where it does not say its length, and keeps that until its
+//! answer is made: what it was parsed into lives as long. Where there is no room it waits, unread, for [`WAIT`] at
+//! most: whoever gives some back hands it to the one that has waited longest. On its way it may take as long as it
+//! likes, as long as it brings something every [`QUIET`]: its request has no slot then, there can be only as many of
+//! them as there is room for, and its time runs again once the body is whole ([`Clock`]).
 //!
 //! What a short body is parsed into takes of that room as well where it has many values ([`Upload::of_values`]): few
 //! bytes can make them ([`crate::http::weight`]). The routes that take long ones make of them no more than they are
@@ -32,7 +32,7 @@ use crate::http::{bodies, weight};
 pub const UNCOUNTED_MAX: usize = crate::http::BODY_LIMIT;
 /// How long a body waits for room.
 const WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
-/// How often it looks.
+/// How often it looks for some by itself: what was given back just before it began to wait is not handed to it.
 const LOOK: Duration = Duration::from_millis(50);
 /// So many bodies wait at the same time, a quarter of them of one person at most; one more is refused at once. Nobody
 /// reads what has come of them: the kernel holds that and counts it to the server, 128 KiB of each, so 10 MiB of all
@@ -117,11 +117,11 @@ async fn room(answers: &Answers, person: Uuid, bytes: usize) -> AppResult<Place>
     if let Some(place) = answers.take_body(person, bytes) {
         return Ok(place);
     }
-    let _waits = answers.waits(person, WAITING_MAX).ok_or_else(no_room)?;
+    let mut waits = answers.waits(person, bytes, WAITING_MAX).ok_or_else(no_room)?;
     let looks = async {
         loop {
-            tokio::time::sleep(LOOK).await;
-            if let Some(place) = answers.take_body(person, bytes) {
+            let turn = tokio::time::timeout(LOOK, &mut waits.place).await;
+            if let Some(place) = turn.ok().and_then(Result::ok).or_else(|| answers.take_body(person, bytes)) {
                 return place;
             }
         }
@@ -303,6 +303,59 @@ mod tests {
         assert_eq!((third.status, third.text.as_str()), (200, "6291456"));
     }
 
+    #[tokio::test]
+    async fn whoever_has_waited_longest_is_next() {
+        let answers = Answers::default();
+        let take = |bytes| answers.take_body(person('a'), bytes).unwrap();
+        let mut held = vec![take(LONG), take(LONG)];
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        // Begins to wait before anything else goes on here.
+        let waits = async |number: usize, bytes| {
+            let (answers, tell) = (answers.clone(), tell.clone());
+            let waits = tokio::spawn(async move {
+                let place = room(&answers, person('a'), bytes).await.unwrap();
+                tell.send((number, place)).unwrap();
+            });
+            tokio::task::yield_now().await;
+            waits
+        };
+        for number in 0..WAITING_MAX / 4 {
+            waits(number, LONG).await;
+        }
+        for number in 0..WAITING_MAX / 4 {
+            drop(held.pop());
+            // It is not there for anybody who comes now.
+            assert!(answers.take_body(person('a'), LONG).is_none());
+            let (next, place) = told.recv().await.unwrap();
+            assert_eq!(next, number);
+            held.insert(0, place);
+        }
+        // Too little for the one in front: the next one has it, and the one in front is still that.
+        let small = take(4 * MIB);
+        for (number, bytes) in [(0, LONG), (1, MIB), (2, LONG), (3, LONG)] {
+            waits(number, bytes).await;
+        }
+        drop(small);
+        assert_eq!(told.recv().await.unwrap().0, 1);
+        let gone = waits(4, LONG).await;
+        drop(held.pop());
+        let (next, first) = told.recv().await.unwrap();
+        assert_eq!(next, 0);
+        // Whoever leaves hands on what was theirs already.
+        waits(5, LONG).await;
+        for number in [2, 3] {
+            drop(held.pop());
+            let (next, place) = told.recv().await.unwrap();
+            assert_eq!(next, number);
+            held.push(place);
+        }
+        drop(first);
+        gone.abort();
+        assert_eq!(told.recv().await.unwrap().0, 5);
+        drop(held);
+        assert_eq!(answers.held(), 0);
+    }
+
     /// Longer than a request may take, on a listener for one request at a time.
     #[tokio::test]
     async fn a_slow_one_gets_through_and_is_in_nobodys_way() {
@@ -459,8 +512,9 @@ mod tests {
     #[test]
     fn so_many_may_wait_and_a_quarter_of_them_of_one_person() {
         let answers = Answers::default();
-        let all_of =
-            |name| -> Vec<_> { (0..WAITING_MAX).map_while(|_| answers.waits(person(name), WAITING_MAX)).collect() };
+        let all_of = |name| -> Vec<_> {
+            (0..WAITING_MAX).map_while(|_| answers.waits(person(name), MIB, WAITING_MAX)).collect()
+        };
         let mut waits = Vec::new();
         for name in ['a', 'b', 'c', 'd'] {
             let of_one = all_of(name);
@@ -468,10 +522,10 @@ mod tests {
             waits.extend(of_one);
         }
         // The last place is taken, and is there again when one goes.
-        assert!(answers.waits(person('e'), WAITING_MAX).is_none());
+        assert!(answers.waits(person('e'), MIB, WAITING_MAX).is_none());
         drop(waits.pop());
-        let last = answers.waits(person('e'), WAITING_MAX);
-        assert!(last.is_some() && answers.waits(person('d'), WAITING_MAX).is_none());
+        let last = answers.waits(person('e'), MIB, WAITING_MAX);
+        assert!(last.is_some() && answers.waits(person('d'), MIB, WAITING_MAX).is_none());
         drop((waits, last));
         assert_eq!(all_of('d').len(), WAITING_MAX / 4);
     }

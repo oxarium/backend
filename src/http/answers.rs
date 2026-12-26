@@ -23,6 +23,7 @@ use axum::body::{Body, Bytes, HttpBody};
 use axum::response::{IntoResponse, Response};
 use http::header::CONTENT_TYPE;
 use hyper::body::{Frame, SizeHint};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::error::AppError;
@@ -67,8 +68,6 @@ struct Mine {
     answers: usize,
     /// Of the long bodies they send.
     bodies: usize,
-    /// How many more of those wait for room.
-    waiting: usize,
 }
 
 impl Mine {
@@ -83,17 +82,42 @@ impl Mine {
     }
 
     fn is_nothing(&self) -> bool {
-        self.answers + self.bodies + self.waiting == 0
+        self.answers + self.bodies == 0
     }
 }
 
 #[derive(Debug, Default)]
 struct Counts {
     bytes: usize,
-    /// Bodies that wait for room, of everybody.
-    waiting: usize,
     /// By account; all who are not signed in are one.
     people: HashMap<Option<Uuid>, Mine>,
+    /// The bodies that wait for room, of everybody, in the order in which they came.
+    waiting: Vec<Waiting>,
+    /// How many have waited so far.
+    waited: u64,
+}
+
+/// A body that waits for room.
+#[derive(Debug)]
+struct Waiting {
+    number: u64,
+    person: Option<Uuid>,
+    bytes: usize,
+    turn: oneshot::Sender<Place>,
+}
+
+impl Counts {
+    /// Whether there is room for `more` of what has `own` bytes of it.
+    fn has_room(&self, person: Option<Uuid>, body: bool, own: usize, more: usize) -> bool {
+        let mine = self.people.get(&person).map_or(0, |mine| mine.beside(own, body));
+        let leaves = !body || self.bytes + more <= BYTES_MAX - FOR_SHORT;
+        leaves && may_take(self.bytes, mine, own, more)
+    }
+
+    fn add(&mut self, person: Option<Uuid>, body: bool, bytes: usize) {
+        self.bytes += bytes;
+        *self.people.entry(person).or_default().of(body) += bytes;
+    }
 }
 
 /// The large answers under way on one listener.
@@ -124,6 +148,12 @@ impl Held {
                 counts.people.remove(&self.person);
             }
         }
+        let next = self.answers.next(&mut counts);
+        drop(counts);
+        for (turn, place) in next {
+            // Whoever has gone meanwhile gives it back by this, to the one after them.
+            let _ = turn.send(place);
+        }
     }
 }
 
@@ -133,22 +163,21 @@ impl Drop for Held {
     }
 }
 
-/// A body that waits for room, counted as long as this is there.
+/// A body that waits for room, and has its turn as long as this is there.
 pub(super) struct Waits {
     answers: Answers,
-    person: Option<Uuid>,
+    number: u64,
+    /// Comes once it is its turn.
+    pub(super) place: oneshot::Receiver<Place>,
 }
 
 impl Drop for Waits {
     fn drop(&mut self) {
         let mut counts = self.answers.counts();
-        counts.waiting = counts.waiting.saturating_sub(1);
-        if let Some(mine) = counts.people.get_mut(&self.person) {
-            mine.waiting = mine.waiting.saturating_sub(1);
-            if mine.is_nothing() {
-                counts.people.remove(&self.person);
-            }
-        }
+        let at = counts.waiting.iter().position(|one| one.number == self.number);
+        let gone = at.map(|at| counts.waiting.remove(at));
+        drop(counts);
+        drop(gone);
     }
 }
 
@@ -181,13 +210,10 @@ impl Place {
         let mut counts = answers.counts();
         let own = held.load(Ordering::Relaxed);
         let more = bytes.saturating_sub(own);
-        let mine = counts.people.get(person).map_or(0, |mine| mine.beside(own, *body));
-        let leaves = !*body || counts.bytes + more <= BYTES_MAX - FOR_SHORT;
-        if !anyway && !(leaves && may_take(counts.bytes, mine, own, more)) {
+        if !anyway && !counts.has_room(*person, *body, own, more) {
             return false;
         }
-        counts.bytes += more;
-        *counts.people.entry(*person).or_default().of(*body) += more;
+        counts.add(*person, *body, more);
         held.store(own + more, Ordering::Relaxed);
         true
     }
@@ -331,19 +357,37 @@ impl Answers {
         place.hold(bytes, false).then_some(place)
     }
 
-    /// One more body of `person` waits for room, or `None` when `most` do so already, or a quarter of them are theirs.
-    pub(super) fn waits(&self, person: Uuid, most: usize) -> Option<Waits> {
+    /// One more body of `person` waits for room for its `bytes`, or `None` when `most` do so already, or a quarter of
+    /// them are theirs.
+    pub(super) fn waits(&self, person: Uuid, bytes: usize, most: usize) -> Option<Waits> {
+        let person = Some(person);
         let mut counts = self.counts();
-        if counts.waiting >= most {
+        let theirs = counts.waiting.iter().filter(|one| one.person == person).count();
+        if counts.waiting.len() >= most || theirs >= most / 4 {
             return None;
         }
-        let mine = counts.people.entry(Some(person)).or_default();
-        if mine.waiting >= most / 4 {
-            return None;
+        counts.waited += 1;
+        let number = counts.waited;
+        let (turn, place) = oneshot::channel();
+        counts.waiting.push(Waiting { number, person, bytes, turn });
+        Some(Waits { answers: self.clone(), number, place })
+    }
+
+    /// Room for the bodies that wait, as far as there is some, in their order. It is theirs before anybody else can
+    /// take it; whoever it is too little for, or not of their share, keeps their turn.
+    fn next(&self, counts: &mut Counts) -> Vec<(oneshot::Sender<Place>, Place)> {
+        let mut next = Vec::new();
+        let mut at = 0;
+        while let Some(&Waiting { person, bytes, .. }) = counts.waiting.get(at) {
+            if !counts.has_room(person, true, 0, bytes) {
+                at += 1;
+                continue;
+            }
+            counts.add(person, true, bytes);
+            let held = Held { answers: self.clone(), person, body: true, bytes: AtomicUsize::new(bytes) };
+            next.push((counts.waiting.remove(at).turn, Place { held: Arc::new(held) }));
         }
-        mine.waiting += 1;
-        counts.waiting += 1;
-        Some(Waits { answers: self.clone(), person: Some(person) })
+        next
     }
 
     /// A place for `bytes` of an answer to `person`, or `None` when there is no room. `anyway`: it goes out whether
