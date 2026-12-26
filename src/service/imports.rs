@@ -896,6 +896,7 @@ async fn request_cutover(
                 service_id: None,
                 detail: cutover_detail(&report, sessions),
                 params: json!({ "import_id": row.id, "sessions": sessions }),
+                fingerprint: None,
             }),
             billing: None,
             end_user: None,

@@ -860,6 +860,7 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
                 service_id: None,
                 detail,
                 params: json!({ "deployment_id": d.id }),
+                fingerprint: None,
             }),
             billing: None,
             end_user: None,

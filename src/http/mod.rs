@@ -29,8 +29,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, admin_console, agents, analytics, app_catalogue, approvals, apps, attributes, auth, billing, compute,
-    data_api, databases, enduser, imports, instance, ledgers, me, platform, projects, system, users, webhooks,
+    admin, admin_console, agents, analytics, app_catalogue, approvals, apps, attributes, auth, billing, commands,
+    compute, data_api, databases, enduser, imports, instance, ledgers, me, platform, projects, system, users, webhooks,
     workspaces,
 };
 
@@ -42,6 +42,8 @@ pub const BODY_LIMIT: usize = 64 * 1024;
 pub const VARIABLE_BODY_LIMIT: usize = 256 * 1024;
 /// `POST .../query`: SQL up to 100 KiB, JSON-escaped.
 pub const QUERY_BODY_LIMIT: usize = 640 * 1024;
+/// `POST .../commands`: 64 KiB of input beside 32 KiB of values and the command itself, JSON-escaped.
+pub const COMMAND_BODY_LIMIT: usize = 640 * 1024;
 /// `POST .../deployments`: `oxarium.toml`, the migration files and the seed
 /// travel in the request (compute.md "Sources").
 pub const DEPLOYMENT_BODY_LIMIT: usize = 6 * 1024 * 1024;
@@ -496,6 +498,12 @@ fn long_routes() -> Router<AppState> {
         .route("/v1/environments/{environment_id}/logs", get(compute::environment_logs))
         .route("/v1/environments/{environment_id}/logs/stream", get(compute::stream_logs))
         .route("/v1/deployments/{deployment_id}/logs", get(compute::deployment_logs))
+        // A command in a container is waited for, up to 25 s.
+        .route(
+            "/v1/environments/{environment_id}/services/{service_id}/commands",
+            post(commands::create).layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT)),
+        )
+        .route("/v1/environments/{environment_id}/services/{service_id}/commands/{command_id}", get(commands::get))
         // The images of a compose file are looked up at their registries.
         .route(
             "/v1/workspaces/{workspace_id}/apps/check",

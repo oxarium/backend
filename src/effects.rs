@@ -33,12 +33,15 @@ pub struct Effects {
     /// Environments whose managed variables were rotated: their services
     /// restart ([`crate::service::deployments::restart_after_rotation`]).
     pub restart: Vec<Uuid>,
+    /// Commands in containers of which there is something new ([`crate::compute::exec::Exec::news`]).
+    pub commands: Vec<Uuid>,
 }
 
 impl Effects {
     /// Call after the commit (or use [`Effects::commit`]).
     pub async fn apply(self, state: &AppState) {
         state.fleet.hub.publish_all(&self.bumped);
+        state.compute.exec.news(&self.commands);
         if let Some(generation) = self.routes {
             state.databases.routes.publish(generation);
         }
@@ -69,6 +72,7 @@ impl Effects {
         self.http_routes_changed |= other.http_routes_changed;
         self.attention.extend(other.attention);
         self.restart.extend(other.restart);
+        self.commands.extend(other.commands);
     }
 
     /// Commits `tx`, then applies the effects, in a detached task: dropping

@@ -88,6 +88,7 @@ impl Role {
                 Scope::BillingRead,
                 Scope::BillingWrite,
                 Scope::MetricsRead,
+                Scope::ServicesExec,
             ]),
             Role::Admin | Role::Owner => ScopeSet::all(),
         }
@@ -193,6 +194,7 @@ text_enum!(
         BillingRead => "billing:read",
         BillingWrite => "billing:write",
         MetricsRead => "metrics:read",
+        ServicesExec => "services:exec",
     }
 );
 
@@ -216,6 +218,7 @@ impl Scope {
             Scope::BillingRead => 1 << 14,
             Scope::BillingWrite => 1 << 15,
             Scope::MetricsRead => 1 << 16,
+            Scope::ServicesExec => 1 << 17,
         }
     }
 }
@@ -305,6 +308,7 @@ text_enum!(
         ServiceUpdate => "service.update",
         ServiceRemove => "service.remove",
         ServiceRun => "service.run",
+        ServiceExec => "service.exec",
         UserBan => "user.ban",
         UserUnban => "user.unban",
         BillingConnection => "billing.connection",
@@ -342,7 +346,10 @@ impl ApprovalAction {
     pub fn is_retry_gated(self) -> bool {
         matches!(
             self,
-            ApprovalAction::DatabaseSession | ApprovalAction::DatabaseQuery | ApprovalAction::DatabaseMigration
+            ApprovalAction::DatabaseSession
+                | ApprovalAction::DatabaseQuery
+                | ApprovalAction::DatabaseMigration
+                | ApprovalAction::ServiceExec
         )
     }
 }
@@ -356,6 +363,7 @@ impl ApprovalAction {
                 | ApprovalAction::ServiceUpdate
                 | ApprovalAction::ServiceRemove
                 | ApprovalAction::ServiceRun
+                | ApprovalAction::ServiceExec
         )
     }
 }
@@ -523,7 +531,7 @@ mod tests {
         assert_eq!(ScopeSet::from_iter([]).implied_role(), Role::Viewer);
         assert_eq!(ScopeSet::try_from(vec!["projects:read".to_owned()]).map(|s| s.implied_role()), Ok(Role::Viewer));
         assert!(ScopeSet::try_from(vec!["root".to_owned()]).is_err());
-        assert_eq!(ScopeSet::all().to_vec().len(), 17);
+        assert_eq!(ScopeSet::all().to_vec().len(), 18);
         assert!(Role::Viewer.grantable_scopes().contains(Scope::DeploymentsRead));
         assert!(!Role::Viewer.grantable_scopes().contains(Scope::LogsRead));
         assert!(Role::Developer.grantable_scopes().contains(Scope::DeploymentsWrite));

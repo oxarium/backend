@@ -555,6 +555,13 @@ async fn create_to_ready_with_managed_variables_and_real_scram() {
     // Production read-only queries are audited with the statement.
     let audited = c.audit_actions("database.query").await;
     assert!(audited[0]["metadata"]["statement"].as_str().unwrap().starts_with("SELECT 1 AS one"), "{:?}", audited[0]);
+    // Of a long one that is the beginning, and the entry says so.
+    let long = format!("SELECT 'long' AS one, '{}' AS two", "x".repeat(1200));
+    c.query(&c.owner.auth, id, json!({ "sql": long })).await.assert(StatusCode::OK, "");
+    let audited = c.audit_actions("database.query").await;
+    let entry = audited.iter().find(|e| e["metadata"]["statement"].as_str().unwrap().contains("'long'")).unwrap();
+    let beginning = format!("[the first 940 of {} characters] SELECT 'long'", long.len());
+    assert!(entry["metadata"]["statement"].as_str().unwrap().starts_with(&beginning), "{entry:?}");
 
     // The router report is accepted and the admin view shows placement.
     let report = json!({

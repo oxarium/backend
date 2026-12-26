@@ -47,6 +47,7 @@ pub mod audit;
 pub mod autoscale;
 pub mod billing;
 pub mod builds;
+pub mod commands;
 pub mod compute;
 pub mod data_api;
 pub mod data_api_metrics;

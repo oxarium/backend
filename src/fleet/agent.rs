@@ -499,7 +499,8 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         }
         hostname = node.hostname;
         let mut instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
-        let operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
+        let mut operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
+        let commands = repo::commands::open_on(&mut *tx, node_id).await?;
         let db_ids: Vec<Uuid> =
             instances.iter().filter(|i| i.kind == "postgres").filter_map(|i| spec::database_id(&i.spec)).collect();
         let keys = if db_ids.is_empty() { Vec::new() } else { repo::databases::backup_keys(&mut *tx, &db_ids).await? };
@@ -519,6 +520,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         tx.commit().await?;
         // Back before the injections below, which take connections of their own.
         conn.done();
+        operations.extend(crate::compute::exec::operations(state, node_id, commands).await?);
         inject_backup_secrets(state, &mut instances, &keys)?;
         inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
         inject_database_memory(state, &mut instances, node.agent_version.as_deref(), node.memory_bytes);
@@ -837,20 +839,6 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
             app: i.app.as_ref().map(crate::fleet::model::AppReport::stored),
         })
         .collect();
-    let operations: Vec<(Uuid, &'static str, Option<String>, Option<Value>)> = report
-        .operations
-        .into_iter()
-        .map(|o| {
-            let result = o.result.map(|r| {
-                if serde_json::to_vec(&r).map(|b| b.len()).unwrap_or(usize::MAX) > RESULT_MAX_BYTES {
-                    json!({ "truncated": true })
-                } else {
-                    r
-                }
-            });
-            (o.id, o.state.as_state().as_str(), clip(o.message), result)
-        })
-        .collect();
 
     let mut tx = state.db.begin().await?;
     let outcome = repo::fleet::record_report(
@@ -865,6 +853,22 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     )
     .await?
     .ok_or_else(AppError::node_revoked)?;
+    // Commands in containers are operations as well, with a table and a limit of their own.
+    let commands = crate::compute::exec::heard(&mut tx, node_id, &mut report.operations).await?;
+    let operations: Vec<(Uuid, &'static str, Option<String>, Option<Value>)> = report
+        .operations
+        .into_iter()
+        .map(|o| {
+            let result = o.result.map(|r| {
+                if serde_json::to_vec(&r).map(|b| b.len()).unwrap_or(usize::MAX) > RESULT_MAX_BYTES {
+                    json!({ "truncated": true })
+                } else {
+                    r
+                }
+            });
+            (o.id, o.state.as_state().as_str(), clip(o.message), result)
+        })
+        .collect();
     // App instances as stored before this report: restarts and state changes
     // of the service series (OB-01) are the differences.
     let app_ids: Vec<Uuid> = report.instances.iter().filter(|i| i.app.is_some()).map(|i| i.id).collect();
@@ -910,7 +914,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     }
 
     // Backed up on its own, a restored database is given a key that reads nobody else's backups.
-    let mut bump = finished > 0 || (on_its_own && state.config.databases.storage_root.is_some());
+    let mut bump = finished > 0 || commands.ended || (on_its_own && state.config.databases.storage_root.is_some());
     // Database operations and postgres state changes are the controller's.
     let mut schedule =
         changed.moved || changed.postgres_changed || changed.apps_changed || (finished > 0 && !postgres.is_empty());
@@ -960,6 +964,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         routes_changed: changed.routes_changed || pools_changed,
         http_routes_changed: changed.apps_changed,
         attention,
+        commands: commands.of,
         ..Effects::default()
     };
     effects.commit(state, tx).await?;

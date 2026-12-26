@@ -246,6 +246,54 @@ fn images<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, 
     first::by_name(from, MAX_IMAGES)
 }
 
+/// Words of a command in a container, and names that it gets more.
+pub const MAX_WORDS: usize = 64;
+pub const MAX_NAMES: usize = 16;
+
+fn words<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<String>>, D::Error> {
+    first::list(from, MAX_WORDS)
+}
+
+fn names<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    first::by_name(from, MAX_NAMES)
+}
+
+/// `POST …/services/{service_id}/commands` (exec.md). Not `Debug`: what `env` and `stdin` say is secret.
+#[derive(Default, Deserialize)]
+pub struct CreateCommandRequest {
+    #[serde(default, deserialize_with = "words")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "names")]
+    pub env: Option<BTreeMap<String, String>>,
+    pub stdin: Option<String>,
+    pub timeout_s: Option<i64>,
+    pub instance_id: Option<String>,
+    pub wait_s: Option<i64>,
+}
+
+/// `ServiceCommand`: a command in a container and what came of it. Not `Debug`: a program may print what is secret.
+#[derive(Clone, Serialize)]
+pub struct ServiceCommand {
+    pub id: Uuid,
+    pub service_id: Uuid,
+    pub instance_id: Option<Uuid>,
+    pub command: Vec<String>,
+    /// `waiting`, `running`, `ended` or `failed`.
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub problem: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    /// There was more in front of what is here.
+    pub truncated: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub ended_at: Option<OffsetDateTime>,
+}
+
 /// Values that one request gives for an app.
 pub const MAX_VALUES: usize = 200;
 /// Services of an app that one request decides about.

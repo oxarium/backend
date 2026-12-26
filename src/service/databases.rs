@@ -46,7 +46,7 @@ use crate::validation::{Page, PageRequest, Validator};
 
 pub const SESSION_TTL_DEFAULT: i64 = 3600;
 const SQL_MAX_BYTES: usize = 100 * 1024;
-/// Production statements are audited up to this many characters.
+/// Production statements are audited up to this many characters; a longer one says that it is.
 const AUDIT_SQL_CHARS: usize = 1000;
 
 fn not_configured() -> AppError {
@@ -55,10 +55,6 @@ fn not_configured() -> AppError {
 
 fn ensure_enabled(state: &AppState) -> AppResult<()> {
     if state.config.databases.enabled() { Ok(()) } else { Err(not_configured()) }
-}
-
-fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max { text.to_owned() } else { text.chars().take(max).collect() }
 }
 
 // ------------------------------------------------------------------ authorization
@@ -1990,7 +1986,7 @@ pub async fn query(
         let mut meta =
             json!({ "read_only": read_only, "succeeded": ok, "error": sqlstate, "approval_id": approval_id });
         if production {
-            meta["statement"] = json!(clip(&sql, AUDIT_SQL_CHARS));
+            meta["statement"] = json!(crate::text::beginning(&sql, AUDIT_SQL_CHARS));
         }
         // After the query: queued, so the answer never waits for a pool
         // connection once the statement has run.
