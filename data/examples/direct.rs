@@ -14,7 +14,7 @@ use bytes::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use oxa_data::conn::{Conn, ConnError};
+use oxa_data::conn::{self, Conn, ConnError};
 use oxa_data::pool::Dial;
 use oxa_data::revocations::{Answer, Revocations};
 use oxa_data::run::Cancel;
@@ -39,7 +39,7 @@ impl Dial for Direct {
     type Stream = TcpStream;
 
     async fn dial(&self) -> Result<Conn<TcpStream>, ConnError> {
-        let stream = TcpStream::connect(&self.addr).await?;
+        let stream = conn::open(self.addr.parse().unwrap()).await?;
         stream.set_nodelay(true)?;
         Conn::start(stream, &[("user", &self.login), ("database", &self.database), ("application_name", "oxa-data")])
             .await
