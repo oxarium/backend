@@ -77,6 +77,7 @@ pub enum ErrorCode {
     ServiceNotRunning,
     TooManyCommands,
     AgentOutdated,
+    OtherConsole,
     PreviewLimit,
     DomainTaken,
     SourceTooLarge,
@@ -197,6 +198,7 @@ impl ErrorCode {
             Self::ServiceNotRunning => "service_not_running",
             Self::TooManyCommands => "too_many_commands",
             Self::AgentOutdated => "agent_outdated",
+            Self::OtherConsole => "other_console",
             Self::PreviewLimit => "preview_limit",
             Self::DomainTaken => "domain_taken",
             Self::SourceTooLarge => "source_too_large",
@@ -819,6 +821,11 @@ impl AppError {
 
     pub fn detail(&self) -> Option<&str> {
         self.problem.detail.as_deref()
+    }
+
+    /// The problem document, where it is not the answer itself.
+    pub fn to_json(&self, request_id: &str) -> Vec<u8> {
+        self.problem.to_json(request_id)
     }
 }
 

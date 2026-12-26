@@ -16,8 +16,10 @@ use oxarium_backend::fleet::pki::pem_decode;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -172,6 +174,36 @@ impl SimAgent {
 
     pub async fn conn(&self) -> Result<Conn, AgentError> {
         Conn::open(self.addr, &self.connector).await
+    }
+
+    /// The server's end of a terminal: the stream after the upgrade, or what the console answered instead.
+    pub async fn stream(&self, operation: &str) -> Result<TlsStream<TcpStream>, AgentResp> {
+        let started = Instant::now();
+        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let mut tls = self.connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await.unwrap();
+        let request = format!(
+            "GET /agent/v1/streams/{operation} HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: Upgrade\r\nUpgrade: oxarium-exec\r\n\r\n"
+        );
+        tls.write_all(request.as_bytes()).await.unwrap();
+        // One byte after the other: what follows the answer is the stream's.
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tls.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        let of = |name: &str| head.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        if status == 101 {
+            assert_eq!((of("connection"), of("upgrade")), (Some("upgrade"), Some("oxarium-exec")), "{head}");
+            return Ok(tls);
+        }
+        let mut body = vec![0; of("content-length").unwrap().parse().unwrap()];
+        tls.read_exact(&mut body).await.unwrap();
+        let text = String::from_utf8(body).unwrap();
+        let body = serde_json::from_str(&text).unwrap();
+        Err(AgentResp { status, body, text, elapsed: started.elapsed(), retry_after: None })
     }
 
     /// One request on a fresh connection.

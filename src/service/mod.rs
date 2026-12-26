@@ -50,6 +50,7 @@ pub mod projects;
 pub mod registry;
 pub mod service_metrics;
 pub mod settings;
+pub mod terminals;
 pub mod tokens;
 pub mod users;
 pub mod variables;

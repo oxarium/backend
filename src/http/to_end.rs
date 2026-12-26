@@ -42,7 +42,7 @@ static RUNNING: AtomicUsize = AtomicUsize::new(0);
 static ENDED: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 /// One write running; counted out when dropped (also by a panic).
-struct Counted;
+pub struct Counted;
 
 impl Counted {
     fn new() -> Self {
@@ -56,6 +56,12 @@ impl Drop for Counted {
         RUNNING.fetch_sub(1, Ordering::AcqRel);
         ENDED.notify_waiters();
     }
+}
+
+/// One that runs in a task of its own anyway: a stop waits for it until the answer is dropped. A terminal has its end
+/// to write down.
+pub fn counted() -> Counted {
+    Counted::new()
 }
 
 /// Writes running now, whether or not anyone still waits for them.

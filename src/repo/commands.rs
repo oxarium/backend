@@ -1,5 +1,6 @@
 //! Commands in running containers (migration 0140, contract exec.md): what somebody asked for, the operation that a
-//! server gets of it, and what came of it.
+//! server gets of it, and what came of it. A terminal is one as well: without a time that it has to end in, and with
+//! the process of the console that has its client.
 //!
 //! Lock order: the node, then its commands. The approval that a command uses comes before both, and after both when it
 //! is given back: then nobody holds it.
@@ -10,6 +11,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::compute::model::Window;
 use crate::crypto::Sealed;
 use crate::domain::Actor;
 
@@ -27,8 +29,12 @@ pub const CHANNEL: &str = "oxarium_commands";
 /// What its server gets of it, without what is secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Params {
-    pub command: Vec<String>,
-    pub timeout_s: i32,
+    /// `None`: a shell, for a terminal.
+    pub command: Option<Vec<String>>,
+    /// `None`: a terminal.
+    pub timeout_s: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<Window>,
 }
 
 /// An instance that a command can go to.
@@ -101,6 +107,8 @@ pub struct NewCommand<'a> {
     pub node_id: Uuid,
     pub by: &'a Actor,
     pub approval_id: Option<Uuid>,
+    /// The process of the console that has the client of a terminal.
+    pub console_id: Option<Uuid>,
     pub params: &'a Params,
     /// `env` and `stdin` as they go to its server.
     pub secret: &'a Sealed,
@@ -118,8 +126,8 @@ pub async fn insert(db: impl PgExecutor<'_>, c: &NewCommand<'_>) -> Result<Comma
     sqlx::query_as(concat!(
         "INSERT INTO service_commands AS c (id, workspace_id, project_id, environment_id, service_id, instance_id, \
                                             node_id, created_by_type, created_by_id, created_by_name, approval_id, \
-                                            params, secret_key_id, secret_sealed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                                            console_id, params, secret_key_id, secret_sealed) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          RETURNING ",
         command_columns!(),
         ", false AS overdue"
@@ -135,6 +143,7 @@ pub async fn insert(db: impl PgExecutor<'_>, c: &NewCommand<'_>) -> Result<Comma
     .bind(c.by.id)
     .bind(&c.by.name)
     .bind(c.approval_id)
+    .bind(c.console_id)
     .bind(Json(c.params))
     .bind(&c.secret.key_id)
     .bind(&c.secret.blob)
@@ -174,7 +183,8 @@ impl CommandRow {
 }
 
 /// When a command that has not ended is given up: what no server was given in time, what its server did not start, and
-/// what it has not told the end of. `$1` and `$2` are [`START_S`] and [`SILENCE_S`].
+/// what it has not told the end of. That of a terminal is known to the process that has its client. `$1` and `$2` are
+/// [`START_S`] and [`SILENCE_S`].
 macro_rules! overdue {
     () => {
         "(c.ended_at IS NULL AND now() >= CASE \
@@ -221,13 +231,15 @@ pub struct OpenCommand {
     pub fresh: bool,
     /// The node has had it before.
     pub handed: bool,
+    /// A terminal.
+    pub stream: bool,
     pub created_at: OffsetDateTime,
 }
 
 pub async fn open_on(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<OpenCommand>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, instance_id, params, handed_at IS NOT NULL AS handed, created_at, \
-                state = 'waiting' AND created_at > now() - make_interval(secs => $2) AS fresh \
+        "SELECT id, instance_id, params, handed_at IS NOT NULL AS handed, console_id IS NOT NULL AS stream, \
+                created_at, state = 'waiting' AND created_at > now() - make_interval(secs => $2) AS fresh \
          FROM service_commands WHERE node_id = $1 AND NOT settled ORDER BY id",
     )
     .bind(node_id)
@@ -302,6 +314,8 @@ pub struct Changed {
     pub created_by_id: Option<Uuid>,
     pub created_by_name: String,
     pub approval_id: Option<Uuid>,
+    /// Not a command, a terminal.
+    pub stream: bool,
     pub exit_code: Option<i32>,
     pub problem: Option<String>,
     pub started_at: Option<OffsetDateTime>,
@@ -312,7 +326,7 @@ macro_rules! changed {
     () => {
         "SELECT u.id, u.workspace_id, u.project_id, u.environment_id, e.name AS environment_name, u.service_id, \
                 s.name AS service_name, u.instance_id, u.created_by_type, u.created_by_id, u.created_by_name, \
-                u.approval_id, u.exit_code, u.problem, u.started_at, u.ended_at \
+                u.approval_id, u.console_id IS NOT NULL AS stream, u.exit_code, u.problem, u.started_at, u.ended_at \
          FROM u JOIN environments e ON e.id = u.environment_id JOIN services s ON s.id = u.service_id ORDER BY u.id"
     };
 }
@@ -376,6 +390,84 @@ pub async fn give_up(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<Vec<
     .bind(only)
     .fetch_all(db)
     .await
+}
+
+// ------------------------------------------------------------------ terminals
+
+/// The process of the console in which the client of a terminal waits for the stream of its server, `node_id`.
+pub async fn console_of(db: impl PgExecutor<'_>, id: Uuid, node_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT console_id FROM service_commands \
+         WHERE id = $1 AND node_id = $2 AND console_id IS NOT NULL AND ended_at IS NULL \
+           AND created_at > now() - make_interval(secs => $3)",
+    )
+    .bind(id)
+    .bind(node_id)
+    .bind(START_S)
+    .fetch_optional(db)
+    .await
+}
+
+/// What a server has reported of a terminal.
+#[derive(Clone, Debug, FromRow)]
+pub struct Told {
+    pub ended: bool,
+    pub problem: Option<String>,
+    pub refused: Option<String>,
+}
+
+pub async fn told(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Told>, sqlx::Error> {
+    sqlx::query_as("SELECT ended_at IS NOT NULL AS ended, problem, refused FROM service_commands WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// The stream of a terminal is there. Its server has all of it then, also what was secret.
+pub async fn joined(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_commands SET state = 'running', started_at = COALESCE(started_at, now()), \
+                                     secret_key_id = NULL, secret_sealed = NULL \
+         WHERE id = $1 AND ended_at IS NULL",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Ends a terminal, unless its server has said the end of it before. What nobody knows of an end it may still say.
+/// `ran`: its process has run.
+pub async fn close(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    ran: bool,
+    exit_code: Option<i32>,
+    problem: Option<&str>,
+) -> Result<Vec<Changed>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "WITH u AS (UPDATE service_commands c \
+                    SET state = CASE WHEN $4::text IS NULL THEN 'ended' ELSE 'failed' END, exit_code = $3, \
+                        problem = $4, started_at = CASE WHEN $2 THEN c.started_at END, ended_at = now(), \
+                        settled = $4 IS DISTINCT FROM 'unknown_end', secret_key_id = NULL, secret_sealed = NULL \
+                    WHERE c.id = $1 AND c.ended_at IS NULL \
+                    RETURNING c.*) ",
+        changed!()
+    ))
+    .bind(id)
+    .bind(ran)
+    .bind(exit_code)
+    .bind(problem)
+    .fetch_all(db)
+    .await
+}
+
+/// Whether a server is there, as far as its reports tell.
+pub async fn answers(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND health <> 'down')")
+        .bind(node_id)
+        .fetch_one(db)
+        .await
 }
 
 /// Tells every console that there is something new of these.

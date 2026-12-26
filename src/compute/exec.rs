@@ -1,5 +1,6 @@
 //! Commands in running containers (contract exec.md), between the console and the servers: what a server gets of them
-//! with its desired state, what its reports say of them, and the calls that wait for that.
+//! with its desired state, what its reports say of them, and the calls that wait for that. Terminals are among them;
+//! what goes through one is [`crate::compute::terminal`]'s.
 //!
 //! Each command is an operation of its server, but in a table of its own ([`repo::commands`]): the operators' view of a
 //! server lists the others, and what somebody runs in a container is not for them.
@@ -17,6 +18,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::compute::terminal::Terminals;
 use crate::crypto::{Aad, Sealed};
 use crate::domain::Actor;
 use crate::effects::Effects;
@@ -35,12 +37,15 @@ const OUTPUT_MAX: usize = 64 * 1024;
 /// So many calls wait for one command. One more is answered with what is known.
 const WAITING_MAX: usize = 8;
 /// A call that waits looks for itself so often: a wake-up can get lost.
-const LOOK_AGAIN: Duration = Duration::from_secs(3);
+pub const LOOK_AGAIN: Duration = Duration::from_secs(3);
+/// The word for an end that nobody can say more of.
+pub const UNKNOWN_END: &str = "unknown_end";
 
-/// The commands that calls of this process wait for.
+/// The commands that calls of this process wait for, and its terminals.
 #[derive(Default)]
 pub struct Exec {
     waiting: Mutex<HashMap<Uuid, watch::Sender<()>>>,
+    pub terminals: Terminals,
 }
 
 impl Exec {
@@ -48,7 +53,7 @@ impl Exec {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn follow(&self, id: Uuid) -> Option<watch::Receiver<()>> {
+    pub fn follow(&self, id: Uuid) -> Option<watch::Receiver<()>> {
         let mut waiting = self.lock();
         waiting.retain(|_, news| news.receiver_count() > 0);
         let news = waiting.entry(id).or_default();
@@ -98,7 +103,7 @@ pub async fn operations(
     };
     let mut given: HashMap<Uuid, Secret> = given.into_iter().map(|secret| (secret.id, secret)).collect();
     let mut operations = Vec::with_capacity(commands.len());
-    for OpenCommand { id, instance_id, params: Json(params), handed, created_at, .. } in commands {
+    for OpenCommand { id, instance_id, params: Json(params), handed, stream, created_at, .. } in commands {
         let secret = given.remove(&id);
         if secret.is_none() && !handed {
             continue;
@@ -109,9 +114,9 @@ pub async fn operations(
             "command": params.command,
             "env": {},
             "stdin": null,
-            "terminal": null,
+            "terminal": params.terminal,
             "timeout_s": params.timeout_s,
-            "stream": false,
+            "stream": stream,
         });
         match secret.map(|secret| open(state, &secret)) {
             Some(Ok(secret)) => {
@@ -176,7 +181,7 @@ fn said(OperationReport { id, state, message, result }: OperationReport, ran: bo
         (_, _, word) if REFUSALS.contains(&word) || (!ran && does_not_know(word)) => {
             News { refused: Some(word.chars().take(64).collect()), ..failed("not_started") }
         }
-        _ => failed("unknown_end"),
+        _ => failed(UNKNOWN_END),
     };
     let (stdout, more_out) = output(&result, "stdout");
     let (stderr, more_err) = output(&result, "stderr");
@@ -217,7 +222,7 @@ async fn follow_up(conn: &mut PgConnection, changed: &[Changed]) -> Result<(), s
         // Not whoever made the console look: they have nothing to do with it.
         let audit = AuditCtx { actor: by, ip: None, reason: None };
         let event = audit
-            .event(Some(c.workspace_id), "service.exec_ended")
+            .event(Some(c.workspace_id), if c.stream { "service.terminal_closed" } else { "service.exec_ended" })
             .resource(Resource::new("service", c.service_id, &c.service_name))
             .project(c.project_id)
             .meta(json!({
@@ -290,6 +295,26 @@ async fn give_up(state: &AppState, only: Option<Uuid>) -> AppResult<()> {
     follow_up(&mut tx, &changed).await?;
     let commands = changed.iter().map(|c| c.id).collect();
     Effects { commands, ..Effects::default() }.commit(state, tx).await
+}
+
+/// Writes down how a terminal has ended, unless its server has said that before. Its server need not have it any longer
+/// then, but for an end that nobody knows: that it may still tell.
+pub async fn close(
+    state: &AppState,
+    (id, node_id): (Uuid, Uuid),
+    ran: bool,
+    exit_code: Option<i32>,
+    problem: Option<&str>,
+) -> AppResult<()> {
+    let mut tx = state.db.begin().await?;
+    repo::fleet::lock_nodes(&mut tx, &[node_id]).await?;
+    let changed = repo::commands::close(&mut *tx, id, ran, exit_code, problem).await?;
+    follow_up(&mut tx, &changed).await?;
+    let mut effects = Effects::default();
+    if !changed.is_empty() && problem != Some(UNKNOWN_END) {
+        effects.bumped = repo::fleet::bump_generations(&mut tx, &[node_id], false).await?;
+    }
+    effects.commit(state, tx).await
 }
 
 /// Every minute ([`crate::compute::maintenance`]).

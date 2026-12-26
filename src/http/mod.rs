@@ -504,6 +504,7 @@ fn long_routes() -> Router<AppState> {
             post(commands::create).layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT)),
         )
         .route("/v1/environments/{environment_id}/services/{service_id}/commands/{command_id}", get(commands::get))
+        .route("/v1/environments/{environment_id}/services/{service_id}/terminal", get(commands::terminal))
         // The images of a compose file are looked up at their registries.
         .route(
             "/v1/workspaces/{workspace_id}/apps/check",

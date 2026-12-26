@@ -21,6 +21,7 @@ pub mod retention;
 pub mod routes;
 pub mod sizes;
 pub mod spec;
+pub mod terminal;
 
 use std::collections::BTreeMap;
 

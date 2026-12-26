@@ -361,7 +361,7 @@ pub async fn revoke_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn origin_allowed(headers: &HeaderMap, state: &AppState) -> bool {
+pub(super) fn origin_allowed(headers: &HeaderMap, state: &AppState) -> bool {
     headers
         .get(ORIGIN)
         .and_then(|v| v.to_str().ok())

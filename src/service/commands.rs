@@ -1,16 +1,17 @@
 //! Commands in the running containers of a service (contract exec.md): who may run one, what it has to look like, and
-//! what came of it. The way to the server and back is [`crate::compute::exec`].
+//! what came of it. The way to the server and back is [`crate::compute::exec`]. Terminals ([`super::terminals`]) go to
+//! their servers from here as well.
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::compute::config::ServiceConfig;
-use crate::compute::model::{CreateCommandRequest, MAX_NAMES, MAX_WORDS, ServiceCommand};
+use crate::compute::model::{CreateCommandRequest, MAX_NAMES, MAX_WORDS, ServiceCommand, StartTerminal};
 use crate::compute::{ensure_enabled, exec, spec};
 use crate::domain::{ApprovalAction, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
@@ -52,6 +53,10 @@ fn too_many(why: impl Into<String>) -> AppError {
     AppError::conflict(ErrorCode::TooManyCommands, why)
 }
 
+fn server_is_full() -> AppError {
+    too_many("The server of this service has as many commands as it can take at the moment.")
+}
+
 fn outdated() -> AppError {
     let (major, minor, _) = EXEC_SINCE;
     AppError::conflict(
@@ -63,16 +68,16 @@ fn outdated() -> AppError {
 }
 
 /// What a caller asks for, checked. Not `Debug`: what `env` and `stdin` say is secret.
-struct Asked {
+pub(super) struct Asked {
     params: Params,
     env: BTreeMap<String, String>,
     stdin: Option<String>,
-    instance_id: Option<Uuid>,
-    wait: Duration,
+    pub instance_id: Option<Uuid>,
 }
 
 impl Asked {
-    fn of(request: CreateCommandRequest) -> AppResult<Self> {
+    /// A command, and how long its caller waits for the end of it.
+    fn of(request: CreateCommandRequest) -> AppResult<(Self, Duration)> {
         let mut v = Validator::new();
         let command = request.command.unwrap_or_default();
         if let Some(code) = wrong_with(&command) {
@@ -85,27 +90,39 @@ impl Asked {
         }
         let timeout_s = whole(&mut v, "timeout_s", request.timeout_s, TIMEOUT_S, 60);
         let wait_s = whole(&mut v, "wait_s", request.wait_s, WAIT_S, 20);
-        let instance_id = request.instance_id.as_deref().map(parse_uuid);
-        if instance_id == Some(None) {
-            v.error("instance_id", "invalid_format");
-        }
+        let instance_id = instance(&mut v, request.instance_id.as_deref());
         v.finish()?;
-        Ok(Self {
-            params: Params { command, timeout_s: i32::try_from(timeout_s).map_err(AppError::internal)? },
-            env,
-            stdin: request.stdin,
-            instance_id: instance_id.flatten(),
-            wait: Duration::from_secs(wait_s.unsigned_abs()),
-        })
+        let timeout_s = Some(i32::try_from(timeout_s).map_err(AppError::internal)?);
+        let params = Params { command: Some(command), timeout_s, terminal: None };
+        let wait = Duration::from_secs(wait_s.unsigned_abs());
+        Ok((Self { params, env, stdin: request.stdin, instance_id }, wait))
+    }
+
+    /// A terminal, or a program with its input and output.
+    pub fn terminal(start: StartTerminal) -> AppResult<Self> {
+        let mut v = Validator::new();
+        if let Some(code) = start.command.as_deref().and_then(wrong_with) {
+            v.error("command", code);
+        }
+        let env = start.env.unwrap_or_default();
+        check_env(&mut v, &env);
+        if start.terminal.is_some_and(|window| !window.fits()) {
+            v.error("terminal", "out_of_range");
+        }
+        let instance_id = instance(&mut v, start.instance_id.as_deref());
+        v.finish()?;
+        let params = Params { command: start.command, timeout_s: None, terminal: start.terminal };
+        Ok(Self { params, env, stdin: None, instance_id })
     }
 
     /// What a person's yes fits: this service, and all of this but the instance and how long the caller waits.
     fn mac(&self, state: &AppState, env: &EnvRow, service_id: Uuid) -> [u8; 32] {
         let count = |n: usize| (n as u64).to_be_bytes();
-        let (words, names) = (count(self.params.command.len()), count(self.env.len()));
-        let timeout_s = self.params.timeout_s.to_be_bytes();
+        let command = self.params.command.as_deref().unwrap_or_default();
+        let (words, names) = (count(command.len()), count(self.env.len()));
+        let timeout_s = self.params.timeout_s.unwrap_or_default().to_be_bytes();
         let mut parts: Vec<&[u8]> = vec![env.id.as_bytes(), service_id.as_bytes(), &timeout_s, &words];
-        parts.extend(self.params.command.iter().map(String::as_bytes));
+        parts.extend(command.iter().map(String::as_bytes));
         parts.push(&names);
         for (name, value) in &self.env {
             parts.extend([name.as_bytes(), value.as_bytes()]);
@@ -113,6 +130,19 @@ impl Asked {
         parts.extend(self.stdin.as_ref().map(String::as_bytes));
         state.keyring.command_mac(parts)
     }
+
+    /// As people read it.
+    fn line(&self) -> Option<String> {
+        self.params.command.as_deref().map(text::command_line)
+    }
+}
+
+fn instance(v: &mut Validator, given: Option<&str>) -> Option<Uuid> {
+    let id = parse_uuid(given?);
+    if id.is_none() {
+        v.error("instance_id", "invalid_format");
+    }
+    id
 }
 
 fn whole(v: &mut Validator, field: &str, given: Option<i64>, may: RangeInclusive<i64>, else_: i64) -> i64 {
@@ -161,7 +191,7 @@ pub fn wait_of(given: Option<&str>) -> AppResult<Duration> {
 }
 
 /// Who may run a command here. A token on production may ask for it: a person decides then.
-fn admit(caller: &Caller, env: &EnvRow, access: &Access) -> AppResult<()> {
+pub(super) fn admit(caller: &Caller, env: &EnvRow, access: &Access) -> AppResult<()> {
     access.require_in_project(Action::CommandRun, env.project_id)?;
     if env.kind == EnvironmentKind::Production && !caller.principal.is_token() {
         access.require_in_project(Action::CommandRunProduction, env.project_id)?;
@@ -170,7 +200,7 @@ fn admit(caller: &Caller, env: &EnvRow, access: &Access) -> AppResult<()> {
 }
 
 /// The service, if something of it can run at any moment.
-async fn service_of(state: &AppState, env: &EnvRow, service_id: Uuid) -> AppResult<RuntimeRow> {
+pub(super) async fn service_of(state: &AppState, env: &EnvRow, service_id: Uuid) -> AppResult<RuntimeRow> {
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     if rt.runtime.as_deref() == Some(spec::STATIC_RUNTIME) {
         return Err(AppError::unprocessable(
@@ -195,7 +225,12 @@ async fn service_of(state: &AppState, env: &EnvRow, service_id: Uuid) -> AppResu
 }
 
 /// The instance that a command goes to: the one that was named, or the best.
-async fn target_of(state: &AppState, env: &EnvRow, rt: &RuntimeRow, named: Option<Uuid>) -> AppResult<Target> {
+pub(super) async fn target_of(
+    state: &AppState,
+    env: &EnvRow,
+    rt: &RuntimeRow,
+    named: Option<Uuid>,
+) -> AppResult<Target> {
     let targets = repo::commands::targets(&state.db, env.id, rt.service_id, rt.deployment_id).await?;
     let mut run = targets.into_iter().filter(|t| t.runs && named.is_none_or(|id| t.id == id)).peekable();
     if run.peek().is_none() {
@@ -205,6 +240,84 @@ async fn target_of(state: &AppState, env: &EnvRow, rt: &RuntimeRow, named: Optio
         }));
     }
     run.find(|t| agent_knows(t.agent_version.as_deref(), EXEC_SINCE)).ok_or_else(outdated)
+}
+
+/// A command, or a terminal, that may go to its server now.
+pub(super) struct Going<'a> {
+    pub id: Uuid,
+    pub audit: &'a AuditCtx,
+    pub env: &'a EnvRow,
+    pub rt: &'a RuntimeRow,
+    pub target: &'a Target,
+    pub asked: &'a Asked,
+    /// What a person has said yes to, and what that fits.
+    pub approval: Option<(Uuid, [u8; 32])>,
+    /// The process of the console that has the client of a terminal.
+    pub console_id: Option<Uuid>,
+}
+
+/// Sends it there, if its instance and its server have a place for one more. The audit log has it from then on.
+pub(super) async fn send(state: &AppState, going: Going<'_>) -> AppResult<CommandRow> {
+    let Going { id, audit, env, rt, target, asked, approval, console_id } = going;
+    let secret = exec::seal(state, id, &asked.env, asked.stdin.as_deref())?;
+    let mut tx = state.db.begin().await?;
+    if let Some((approval, mac)) = &approval {
+        let (action, of) = (ApprovalAction::ServiceExec, rt.service_id);
+        if !repo::approvals::consume_retry(&mut *tx, *approval, action, of, mac, &audit.actor).await? {
+            return Err(AppError::approval_invalid());
+        }
+    }
+    repo::fleet::lock_nodes(&mut tx, &[target.node_id]).await?;
+    let busy = repo::commands::busy(&mut *tx, target.node_id, target.id).await?;
+    if busy.in_instance >= PER_INSTANCE {
+        return Err(too_many(format!("{PER_INSTANCE} commands run in this instance already.")));
+    }
+    if busy.on_node >= PER_SERVER || busy.bytes > WAITING_MAX_BYTES {
+        return Err(server_is_full());
+    }
+    let new = NewCommand {
+        id,
+        workspace_id: env.workspace_id,
+        project_id: env.project_id,
+        environment_id: env.id,
+        service_id: rt.service_id,
+        instance_id: target.id,
+        node_id: target.node_id,
+        by: &audit.actor,
+        approval_id: approval.map(|(id, _)| id),
+        console_id,
+        params: &asked.params,
+        secret: &secret,
+    };
+    let command = repo::commands::insert(&mut *tx, &new).await?;
+    let mut said = json!({
+        "environment_id": env.id,
+        "environment_name": env.name,
+        "command_id": id,
+        "instance_id": target.id,
+        "command": asked.line().as_deref().map(|line| text::beginning(line, AUDIT_CHARS)),
+        "env": asked.env.keys().collect::<Vec<_>>(),
+    });
+    let more = match console_id {
+        Some(_) => json!({ "terminal": asked.params.terminal.is_some() }),
+        None => json!({
+            "stdin_bytes": asked.stdin.as_ref().map(String::len),
+            "timeout_s": asked.params.timeout_s,
+            "approval_id": new.approval_id,
+        }),
+    };
+    if let (Some(said), Value::Object(more)) = (said.as_object_mut(), more) {
+        said.extend(more);
+    }
+    let event = audit
+        .event(Some(env.workspace_id), if console_id.is_some() { "service.terminal_opened" } else { "service.exec" })
+        .resource(Resource::new("service", rt.service_id, &rt.service_name))
+        .project(env.project_id)
+        .meta(said);
+    repo::audit::insert(&mut *tx, &event).await?;
+    let bumped = repo::fleet::bump_generations(&mut tx, &[target.node_id], false).await?;
+    Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
+    Ok(command)
 }
 
 /// `POST …/services/{service_id}/commands`: starts one and waits a little for its end. `approval_id`: a person has said
@@ -220,25 +333,22 @@ pub async fn run(
     let (env, access) = compute_access(state, caller, environment_id).await?;
     admit(caller, &env, &access)?;
     ensure_enabled(state)?;
-    let asked = Asked::of(request)?;
+    let (asked, wait) = Asked::of(request)?;
     state.limits.commands_workspace.check(&env.workspace_id)?;
     let rt = service_of(state, &env, service_id).await?;
     let target = target_of(state, &env, &rt, asked.instance_id).await?;
 
     let audit = AuditCtx::from_caller(caller);
-    let line = text::command_line(&asked.params.command);
-    let names: Vec<&String> = asked.env.keys().collect();
-    let stdin_bytes = asked.stdin.as_ref().map(String::len);
     let approval = match (token_on_production(caller, env.kind), approval_id) {
         (false, _) => None,
         (true, Some(id)) => Some((id, asked.mac(state, &env, service_id))),
         (true, None) => {
             let ask = Ask {
-                detail: format!("{}: {line}", rt.service_name),
+                detail: format!("{}: {}", rt.service_name, asked.line().unwrap_or_default()),
                 params: json!({
                     "command": asked.params.command,
-                    "env": names,
-                    "stdin_bytes": stdin_bytes,
+                    "env": asked.env.keys().collect::<Vec<_>>(),
+                    "stdin_bytes": asked.stdin.as_ref().map(String::len),
                     "timeout_s": asked.params.timeout_s,
                 }),
                 fingerprint: Some(asked.mac(state, &env, service_id)),
@@ -248,57 +358,11 @@ pub async fn run(
         }
     };
 
-    let until = Instant::now() + asked.wait;
+    let until = Instant::now() + wait;
     let id = Uuid::now_v7();
-    let secret = exec::seal(state, id, &asked.env, asked.stdin.as_deref())?;
-    let mut tx = state.db.begin().await?;
-    if let Some((approval, mac)) = &approval {
-        let action = ApprovalAction::ServiceExec;
-        if !repo::approvals::consume_retry(&mut *tx, *approval, action, service_id, mac, &audit.actor).await? {
-            return Err(AppError::approval_invalid());
-        }
-    }
-    repo::fleet::lock_nodes(&mut tx, &[target.node_id]).await?;
-    let busy = repo::commands::busy(&mut *tx, target.node_id, target.id).await?;
-    if busy.in_instance >= PER_INSTANCE {
-        return Err(too_many(format!("{PER_INSTANCE} commands run in this instance already.")));
-    }
-    if busy.on_node >= PER_SERVER || busy.bytes > WAITING_MAX_BYTES {
-        return Err(too_many("The server of this service has as many commands as it can take at the moment."));
-    }
-    let new = NewCommand {
-        id,
-        workspace_id: env.workspace_id,
-        project_id: env.project_id,
-        environment_id: env.id,
-        service_id,
-        instance_id: target.id,
-        node_id: target.node_id,
-        by: &audit.actor,
-        approval_id: approval.map(|(id, _)| id),
-        params: &asked.params,
-        secret: &secret,
-    };
-    let command = repo::commands::insert(&mut *tx, &new).await?;
-    let event = audit
-        .event(Some(env.workspace_id), "service.exec")
-        .resource(Resource::new("service", service_id, &rt.service_name))
-        .project(env.project_id)
-        .meta(json!({
-            "environment_id": env.id,
-            "environment_name": env.name,
-            "command_id": id,
-            "instance_id": target.id,
-            "command": text::beginning(&line, AUDIT_CHARS),
-            "env": names,
-            "stdin_bytes": stdin_bytes,
-            "timeout_s": asked.params.timeout_s,
-            "approval_id": new.approval_id,
-        }));
-    repo::audit::insert(&mut *tx, &event).await?;
-    let bumped = repo::fleet::bump_generations(&mut tx, &[target.node_id], false).await?;
-    Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
-    drop((asked, secret));
+    let (audit, env, rt, target) = (&audit, &env, &rt, &target);
+    let command = send(state, Going { id, audit, env, rt, target, asked: &asked, approval, console_id: None }).await?;
+    drop(asked);
 
     // It may run from here on, so nothing that goes wrong is an error of this call any more: somebody would run it
     // again. Only what its server has not taken is one.
@@ -313,9 +377,9 @@ pub async fn run(
 }
 
 /// What the caller hears when a server has not taken a command, if there is more to say than that it has not started.
-fn refusal(word: &str) -> Option<AppError> {
+pub(super) fn refusal(word: &str) -> Option<AppError> {
     match word {
-        "too_many" => Some(too_many("The server of this service has as many commands as it can take at the moment.")),
+        "too_many" => Some(server_is_full()),
         "not_running" | "not_an_app" => Some(not_running("The instance of the service has just stopped running.")),
         "unsupported_operation" => Some(outdated()),
         _ => None,
@@ -355,7 +419,7 @@ fn view(c: CommandRow) -> ServiceCommand {
         id: c.id,
         service_id: c.service_id,
         instance_id: Some(c.instance_id),
-        command: c.params.0.command,
+        command: c.params.0.command.unwrap_or_default(),
         state: c.state,
         exit_code: c.exit_code,
         problem: c.problem,

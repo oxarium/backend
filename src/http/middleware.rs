@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, TRANSFER_ENCODING};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, TRANSFER_ENCODING, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -32,6 +32,10 @@ pub struct SpaResponse;
 #[derive(Clone, Copy, Debug)]
 pub struct ProtocolError;
 
+/// Request extension of an upgrade: its request id. What such a request is refused with after its answer names it too.
+#[derive(Clone, Debug)]
+pub struct RequestId(pub String);
+
 fn incoming_request_id(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(&REQUEST_ID)?.to_str().ok()?;
     let ok = (8..=64).contains(&value.len())
@@ -41,7 +45,7 @@ fn incoming_request_id(headers: &HeaderMap) -> Option<String> {
 
 /// Outermost middleware: assigns the request id, opens the request span,
 /// renders problems (with `request_id`), sets security headers, logs.
-pub async fn envelope(State(state): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn envelope(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let started = Instant::now();
     let request_id = incoming_request_id(req.headers()).unwrap_or_else(|| Uuid::now_v7().simple().to_string());
     let method = req.method().clone();
@@ -54,6 +58,9 @@ pub async fn envelope(State(state): State<AppState>, req: Request, next: Next) -
         method = %method,
         route = route.as_deref().unwrap_or("-"),
     );
+    if req.headers().contains_key(UPGRADE) {
+        req.extensions_mut().insert(RequestId(request_id.clone()));
+    }
 
     let response = next.run(req).instrument(span.clone()).await;
     let mut response = render_problem(response, &request_id);

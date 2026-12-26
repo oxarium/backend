@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use http::header::CONTENT_TYPE;
+use http::header::{CONNECTION, CONTENT_TYPE, UPGRADE};
 use http::{HeaderValue, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -31,8 +31,9 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
+use crate::compute::terminal;
 use crate::config::DataAddr;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::agent::{self, AgentConn, Desired};
 use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
@@ -400,6 +401,42 @@ async fn log_tail(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /agent/v1/streams/{operation_id}`: the server's end of a terminal (contract exec.md). It is handed to whoever
+/// has the client, and that has to be this process.
+async fn stream(
+    State(state): State<AppState>,
+    NodeCaller(node_id): NodeCaller,
+    Path(operation_id): Path<String>,
+    mut request: Request,
+) -> AppResult<Response> {
+    let asked = request.headers().get(UPGRADE).map(HeaderValue::as_bytes).unwrap_or_default();
+    if !asked.eq_ignore_ascii_case(terminal::UPGRADE.as_bytes()) {
+        let why = format!("This is a stream: ask for it with `Upgrade: {}`.", terminal::UPGRADE);
+        let refusal = AppError::new(StatusCode::UPGRADE_REQUIRED, ErrorCode::BadRequest, why);
+        return Ok(([(UPGRADE, terminal::UPGRADE)], refusal).into_response());
+    }
+    let id = Uuid::try_parse(&operation_id).map_err(|_| AppError::not_found())?;
+    let terminals = &state.compute.exec.terminals;
+    let Some(client) = terminals.take(id, node_id) else {
+        return Err(match crate::repo::commands::console_of(&state.db, id, node_id).await? {
+            Some(console) if console != terminals.console => {
+                AppError::conflict(ErrorCode::OtherConsole, "Another process of the console waits for this stream.")
+            }
+            _ => AppError::not_found(),
+        });
+    };
+    let upgrade = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        match upgrade.await {
+            // Whoever does not wait for it any more closes it.
+            Ok(stream) => drop(client.send(stream)),
+            Err(err) => tracing::debug!(error = %err, operation = %id, "the stream of a terminal did not come about"),
+        }
+    });
+    let headers = [(CONNECTION, "upgrade"), (UPGRADE, terminal::UPGRADE)];
+    Ok((StatusCode::SWITCHING_PROTOCOLS, headers).into_response())
+}
+
 /// The `/agent/v1` router with its middleware stack.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -417,6 +454,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/agent/v1/logs/chunks", post(log_chunk))
         .route("/agent/v1/logs/tail", post(log_tail))
+        .route("/agent/v1/streams/{operation_id}", get(stream))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))

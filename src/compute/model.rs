@@ -280,6 +280,34 @@ pub struct CreateCommandRequest {
     pub wait_s: Option<i64>,
 }
 
+/// The size of a terminal, in characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+impl Window {
+    pub const MAX: u32 = 10_000;
+
+    pub fn fits(self) -> bool {
+        [self.cols, self.rows].iter().all(|n| (1..=Self::MAX).contains(n))
+    }
+}
+
+/// The first message of a terminal's client (exec.md): what it wants to start. Not `Debug`: what `env` says is secret.
+#[derive(Default, Deserialize)]
+pub struct StartTerminal {
+    /// `None`: a shell.
+    #[serde(default, deserialize_with = "words")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "names")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// `None`: no terminal, and its two outputs stay apart.
+    pub terminal: Option<Window>,
+    pub instance_id: Option<String>,
+}
+
 /// `ServiceCommand`: a command in a container and what came of it. Not `Debug`: a program may print what is secret.
 #[derive(Clone, Serialize)]
 pub struct ServiceCommand {

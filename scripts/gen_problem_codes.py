@@ -52,7 +52,9 @@ UNIVERSAL = {"internal"}
 INFLIGHT_PREFIX = "/v1/"
 INFLIGHT_EXEMPT = {"/healthz", "/readyz"}
 # Agent listener only (fleet-protocol.md): never on the public API.
-AGENT_ONLY = {"join_token_invalid", "client_certificate_required", "certificate_expired", "node_revoked"}
+AGENT_ONLY = {
+    "join_token_invalid", "client_certificate_required", "certificate_expired", "node_revoked", "other_console",
+}
 # CSRF exemptions of http/middleware.rs `csrf`.
 CSRF_EXEMPT = {"/webhooks/github", "/webhooks/telegram", "/v1/registry/token"}
 
