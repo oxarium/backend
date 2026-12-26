@@ -102,29 +102,50 @@ pub struct SourceRow {
     pub sealed: Vec<u8>,
 }
 
+macro_rules! newest_source {
+    () => {
+        "(SELECT n.id FROM deployments n \
+          WHERE n.environment_id = e.id AND n.app_source_id IS NOT NULL \
+          ORDER BY (n.status NOT IN ('canceled', 'superseded') \
+                    AND COALESCE(n.status_message, '') NOT IN ('approval_rejected', 'approval_expired') \
+                    AND NOT (n.needs_approval AND n.status IN ('queued', 'planned', 'awaiting_approval'))) DESC, \
+                   n.number DESC LIMIT 1)"
+    };
+}
+
 /// The source of the newest deployment of an environment that somebody wanted, whatever became of
 /// it, and the source of the one that serves. The newest one is first; often they are the same one.
 ///
 /// Not wanted is what somebody canceled or replaced before it began, and what still needs a
-/// person's yes or got a no: an agent's proposal is not what the next change begins with.
+/// person's yes or got a no: an agent's proposal is not what the next change begins with, unless
+/// there is nothing else.
 pub async fn sources_of(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<SourceRow>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT s.id, d.id AS deployment_id, (d.id = e.active_deployment_id) IS TRUE AS serves, \
                 s.slug, s.revision, s.key_id, s.sealed \
          FROM environments e \
          JOIN deployments d ON d.environment_id = e.id \
          JOIN app_sources s ON s.id = d.app_source_id \
-         WHERE e.id = $1 AND (d.id = e.active_deployment_id OR d.id = \
-           (SELECT n.id FROM deployments n \
-            WHERE n.environment_id = e.id AND n.app_source_id IS NOT NULL \
-              AND n.status NOT IN ('canceled', 'superseded') \
-              AND COALESCE(n.status_message, '') NOT IN ('approval_rejected', 'approval_expired') \
-              AND NOT (n.needs_approval AND n.status IN ('queued', 'planned', 'awaiting_approval')) \
-            ORDER BY n.number DESC LIMIT 1)) \
-         ORDER BY d.number DESC",
-    )
+         WHERE e.id = $1 AND (d.id = e.active_deployment_id OR d.id = ",
+        newest_source!(),
+        ") ORDER BY (d.id = ",
+        newest_source!(),
+        ") DESC"
+    ))
     .bind(environment_id)
     .fetch_all(db)
+    .await
+}
+
+/// The first of [`sources_of`] by its id: the one that the next change begins with.
+pub async fn newest_source(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT d.app_source_id FROM environments e JOIN deployments d ON d.id = ",
+        newest_source!(),
+        " WHERE e.id = $1"
+    ))
+    .bind(environment_id)
+    .fetch_optional(db)
     .await
 }
 
