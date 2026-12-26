@@ -21,7 +21,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tower::ServiceExt;
 
 use crate::http::extract::PeerAddr;
@@ -45,19 +45,39 @@ const FIRST_REQUEST: Duration = Duration::from_millis(500);
 /// after one body of 64 KiB. A read of this size never fills it; the buffer grows only for a head that needs it.
 const READ: u64 = 8 * 1024 - 1;
 
-/// A connection that is read [`READ`] bytes at a time.
-struct Evenly(Take<TcpStream>);
+/// So many connections are read as hyper would read them, up to [`MAX_BUF_SIZE`] at a time: the first that fill a read,
+/// each until it ends. Every piece of a body costs its connection a turn, so in pieces of [`READ`] a deployment of 1 MiB
+/// takes half as much time again. The number is what holds the memory: 7 MiB for all of them, whoever they are.
+static WIDE: Semaphore = Semaphore::const_new(64);
+
+/// A connection that is read [`READ`] bytes at a time, unless it is one of [`WIDE`].
+struct Evenly {
+    stream: Take<TcpStream>,
+    places: &'static Semaphore,
+    wide: Option<SemaphorePermit<'static>>,
+}
+
+impl Evenly {
+    fn new(stream: TcpStream, places: &'static Semaphore) -> Self {
+        Self { stream: stream.take(READ), places, wide: None }
+    }
+}
 
 impl AsyncRead for Evenly {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        self.0.set_limit(READ);
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        let limit = if self.wide.is_some() { u64::MAX } else { READ };
+        self.stream.set_limit(limit);
+        let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if self.stream.limit() == 0 {
+            self.wide = self.places.try_acquire().ok();
+        }
+        read
     }
 }
 
 impl AsyncWrite for Evenly {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        Pin::new(self.0.get_mut()).poll_write(cx, buf)
+        Pin::new(self.stream.get_mut()).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -65,19 +85,19 @@ impl AsyncWrite for Evenly {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(self.0.get_mut()).poll_write_vectored(cx, bufs)
+        Pin::new(self.stream.get_mut()).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.0.get_ref().is_write_vectored()
+        self.stream.get_ref().is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_flush(cx)
+        Pin::new(self.stream.get_mut()).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_shutdown(cx)
+        Pin::new(self.stream.get_mut()).poll_shutdown(cx)
     }
 }
 
@@ -200,7 +220,7 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                     }
                 });
                 let conn = builder
-                    .serve_connection(TokioIo::new(Evenly(stream.take(READ))), TowerToHyperService::new(service))
+                    .serve_connection(TokioIo::new(Evenly::new(stream, &WIDE)), TowerToHyperService::new(service))
                     .with_upgrades();
                 let mut stop = stop_rx.clone();
                 let alive = alive_rx.clone();
@@ -278,7 +298,38 @@ pub async fn shutdown_signal() {
 mod tests {
     use axum::body::Bytes;
 
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
+
+    #[tokio::test]
+    async fn the_first_connections_that_bring_much_are_read_in_larger_pieces() {
+        static ONE: Semaphore = Semaphore::const_new(1);
+        // Reads all that a client sends, which is `much`: the longest of the reads.
+        async fn longest(much: usize) -> (usize, Evenly) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+            let (mut client, mut server) = (client.unwrap(), Evenly::new(server.unwrap().0, &ONE));
+            let sent = tokio::spawn(async move {
+                client.write_all(&vec![b'x'; much]).await.unwrap();
+            });
+            let (mut longest, mut all, mut buf) = (0, 0, vec![0; MAX_BUF_SIZE]);
+            while all < much {
+                let read = server.read(&mut buf).await.unwrap();
+                (longest, all) = (longest.max(read), all + read);
+            }
+            sent.await.unwrap();
+            (longest, server)
+        }
+        let few = usize::try_from(READ).unwrap();
+        let _little = longest(few - 1).await;
+        assert_eq!(ONE.available_permits(), 1, "one that brings little takes no place");
+        let (read, first) = longest(1 << 20).await;
+        assert!(read > few, "{read}");
+        assert_eq!(longest(1 << 20).await.0, few, "the place is taken");
+        drop(first);
+        assert!(longest(1 << 20).await.0 > few, "the place is free again");
+    }
 
     #[test]
     fn a_value_that_is_kept_does_not_keep_its_head() {
