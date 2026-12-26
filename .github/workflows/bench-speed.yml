@@ -1,0 +1,134 @@
+# A side branch, not for main. Long changes (tests/console/speed.py): the last release's program, the next one's
+# candidate, and this branch's, which reads a body into a buffer of its length. `carried` are changes that are written,
+# `bodies` such that are refused for their name. And what the bodies of requests take of the server's memory then.
+name: bench-speed
+
+on:
+  push:
+    branches: ["bench/speed*"]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  RELEASE: v0.1.0-rc.4
+  CANDIDATE: "51847658332"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=local,dest=out
+          cache-from: type=gha,scope=oxarium-backend
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: room
+          path: out/oxarium-backend
+          retention-days: 7
+
+  speed:
+    name: ${{ matrix.group }} ${{ matrix.runner }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [bodies, carried]
+        # Three machines: one alone may be a slow one, or a restless one.
+        runner: [1, 2, 3]
+    services:
+      postgres: &postgres
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: oxarium
+        ports: ["127.0.0.1:5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - *checkout
+      - name: The release, with its program
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP"
+          base="https://github.com/oxarium/oxarium/releases/download/$RELEASE" name="oxarium-${RELEASE#v}-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -O "$base/$name" -O "$base/SHA256SUMS"
+          grep -F " $name" SHA256SUMS | sha256sum -c -
+          tar -xzf "$name" -C release --no-same-owner
+          rm "$name"
+          [ -f release/manifest.json ] || { mv release release.outer; mv release.outer/* release; }
+          release/oxarium-backend version
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: oxarium-backend-linux-amd64
+          path: ${{ runner.temp }}/candidate
+          run-id: ${{ env.CANDIDATE }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: room
+          path: ${{ runner.temp }}/room
+      - name: Measure
+        run: |
+          set -euo pipefail
+          mv "$RUNNER_TEMP"/candidate/oxarium-backend-*-linux-amd64 "$RUNNER_TEMP/candidate/oxarium-backend"
+          for program in candidate room; do
+            chmod a+x "$RUNNER_TEMP/$program/oxarium-backend" && "$RUNNER_TEMP/$program/oxarium-backend" version
+          done
+          sudo apt-get install -y -qq --no-install-recommends wrk && { wrk -v || true; } | head -n 1
+          nproc; lscpu | grep 'Model name'; free -m | head -n 2
+          sudo python3 -I -B tests/console/speed.py run "$RUNNER_TEMP/release" "$RUNNER_TEMP/speed.jsonl" ${{ matrix.group }} 12 3 \
+            "rc.4=$RUNNER_TEMP/release/oxarium-backend" "candidate=$RUNNER_TEMP/candidate/oxarium-backend" "room=$RUNNER_TEMP/room/oxarium-backend"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 -I -B tests/console/speed.py report "$RUNNER_TEMP/speed.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ matrix.group }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/speed.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
+
+  memory:
+    name: memory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres: *postgres
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - *checkout
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+      - name: Bodies and heads
+        run: |
+          set -euo pipefail
+          passed=true
+          cargo test --locked --test bodies -- --nocapture 2>&1 | tee "$RUNNER_TEMP/said.txt" || passed=false
+          grep -E ': [0-9.]+ MiB, at most|^afterwards|^test result' "$RUNNER_TEMP/said.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$passed"
+      - name: The module's own tests, and clippy
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib http:: 2>&1 | tail -n 60
+          cargo clippy --locked --lib --tests -- -D warnings 2>&1 | tail -n 40
