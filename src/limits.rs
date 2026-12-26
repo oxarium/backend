@@ -211,6 +211,21 @@ mod tests {
         }
     }
 
+    /// A file's limit counts as far as the server goes, and without one an app may take what is there.
+    #[test]
+    fn a_container_of_a_file_may_take_what_the_server_has() {
+        const GIB: i64 = 1 << 30;
+        let server = 2 * GIB - Pool::System.reserve_bytes();
+        let max = |of_the_file| app_memory_max(256 << 20, of_the_file, Pool::System, 2 * GIB);
+        assert_eq!(max(None), server);
+        assert_eq!(max(Some(GIB)), GIB);
+        assert_eq!(max(Some(64 * GIB)), server);
+        // Never less than what it counts, on whatever server, and never more than an agent takes.
+        assert_eq!(app_memory_max(512 << 20, Some(256 << 20), Pool::System, 2 * GIB), 512 << 20);
+        assert_eq!(app_memory_max(256 << 20, None, Pool::System, 0), 256 << 20);
+        assert_eq!(app_memory_max(256 << 20, None, Pool::Compute, i64::MAX), 1024 * GIB);
+    }
+
     #[test]
     fn the_cloud_keeps_what_its_plans_sell() {
         let app = app_of(Edition::Cloud, &free(), ServiceTier::Free);

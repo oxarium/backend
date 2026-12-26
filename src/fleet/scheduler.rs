@@ -1004,6 +1004,30 @@ mod tests {
         next
     }
 
+    /// The containers of an app find each other by their names on one server only, and only an agent that
+    /// knows them can start them.
+    #[test]
+    fn an_app_has_one_server() {
+        let id = Uuid::from_u128;
+        let mut nodes = vec![node(1, Pool::System, 4000, 4 * GIB), node(2, Pool::System, 4000, 2 * GIB)];
+        let (none, two) = (HashMap::new(), [(250, GIB); 2]);
+        assert_eq!(place_apps(&nodes, &none, &two), Ok(id(1)), "the one with the most free memory");
+        let taken = HashMap::from([(id(1), (0, 3 * GIB))]);
+        assert_eq!(place_apps(&nodes, &taken, &two), Ok(id(2)));
+        // Each one fits by itself, and all of them nowhere.
+        let one = |node| place_app(&nodes, &none, 250, GIB, Placed::App, node);
+        assert_eq!((one(None), one(Some(id(2)))), (Ok(id(1)), Ok(id(2))));
+        assert_eq!(place_apps(&nodes, &none, &[(250, GIB); 9]), Err("insufficient_memory"));
+        assert_eq!(place_apps(&nodes, &none, &[(4000, 64 << 20); 9]), Err("insufficient_cpu"));
+
+        nodes[0].knows_apps = false;
+        assert_eq!(place_apps(&nodes, &none, &two), Ok(id(2)));
+        assert_eq!(place_app(&nodes, &none, 250, GIB, Placed::App, Some(id(1))), Err("agent_too_old"));
+        nodes[1].knows_apps = false;
+        assert_eq!(place_apps(&nodes, &none, &two), Err("agent_too_old"));
+        assert_eq!(place_apps(&[], &none, &two), Err("no_ready_nodes"));
+    }
+
     #[test]
     fn spreads_and_is_deterministic() {
         let nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB), node(2, Pool::Compute, 4000, 8 * GIB)];

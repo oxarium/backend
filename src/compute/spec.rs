@@ -373,6 +373,59 @@ mod tests {
     }
 
     #[test]
+    fn a_container_of_a_compose_file_has_what_its_file_says() {
+        let compose = Compose {
+            names: vec!["db".to_owned(), "database".to_owned()],
+            databases: vec!["pg".to_owned()],
+            retries: Some(5),
+            cpu_max_millis: Some(1500),
+            memory_max_bytes: Some(1 << 30),
+            ..Compose::default()
+        };
+        let checked = r#"{ "health": { "interval_s": 10, "timeout_s": 90, "start_timeout_s": 400 } }"#;
+        let mut config: ServiceConfig = serde_json::from_str(checked).unwrap();
+        config.compose = Some(Box::new(compose));
+        let routers = Routers { http: vec!["10.90.0.3".into()], db: vec!["10.90.0.4".into()], edge: None };
+        let names = vec!["web".to_owned()];
+        let mut spec = build(&input(&config, &routers, &names, ServiceKind::Worker));
+        assert!(of_a_stack(&spec));
+        assert_eq!(spec["env"], json!({}), "nothing of ours");
+        assert_eq!((&spec["restart"], &spec["sleep_after_s"]), (&json!("always"), &Value::Null));
+        let mut health = json!({ "interval_s": 10, "timeout_s": 90, "failure_threshold": 5, "start_timeout_s": 400 });
+        assert_eq!(spec["health"], health);
+        let resources = json!({
+            "cpu_millis": 250, "memory_bytes": 256 << 20, "cpu_max_millis": 1500, "memory_max_bytes": 1 << 30
+        });
+        assert_eq!(spec["resources"], resources);
+        assert_eq!(spec["stack"], json!({ "id": spec["isolation"]["group"], "names": ["db", "database"] }));
+        assert_eq!(spec["hosts"]["pg"], "10.90.0.4", "the database that it is given");
+
+        // The rest is added when the state is sent.
+        let own = json!({ "secret_env": { "A": "b" }, "health_command": ["pg_isready"], "hostname": "db" });
+        let Value::Object(own) = own else { unreachable!() };
+        let containers = Containers { services: [(Uuid::from_u128(2), own)].into(), ..Containers::default() };
+        let image = spec["image"].clone();
+        complete(&mut spec, Some(&containers));
+        health["command"] = json!(["pg_isready"]);
+        assert_eq!((&spec["health"], &spec["image"]), (&health, &image));
+        assert_eq!((&spec["secret_env"], &spec["hostname"]), (&json!({ "A": "b" }), &json!("db")));
+        assert_eq!(spec.get("health_command"), None);
+        // Without it the container is not started with less: no agent takes one without an image.
+        complete(&mut spec, Some(&Containers::default()));
+        assert_eq!(spec["image"], "");
+
+        // A job runs once, and a page without a check of its file has to answer at its port.
+        config.compose = Some(Box::new(Compose { job: true, ..Compose::default() }));
+        let job = build(&input(&config, &routers, &names, ServiceKind::Worker));
+        assert_eq!((&job["restart"], &job["health"]), (&json!("never"), &Value::Null));
+        config.compose = Some(Box::default());
+        config.port = Some(3000);
+        let page = build(&input(&config, &routers, &names, ServiceKind::Web));
+        assert_eq!((&page["health"]["port"], &page["health"]["start_timeout_s"]), (&json!(3000), &json!(400)));
+        assert_eq!(page["env"], json!({}));
+    }
+
+    #[test]
     fn api_spec_has_every_contract_field() {
         let config = ServiceConfig::default();
         let routers = Routers { http: vec!["10.90.0.3".into()], db: vec!["10.90.0.4".into()], edge: None };

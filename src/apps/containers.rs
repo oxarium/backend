@@ -399,3 +399,128 @@ pub async fn settle(
     let keep: Vec<&str> = logins.iter().map(|login| login.service.as_str()).collect();
     app_databases::release(conn, effects, environment_id, &keep).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "
+services:
+  web:
+    image: nginx:1
+    ports: ['8080:80']
+    command: [serve, --all]
+    user: '1000:1000'
+    group_add: [44]
+    working_dir: /srv
+    stop_signal: SIGINT
+    stop_grace_period: 90s
+    shm_size: 64m
+    environment: { A: '1', EMPTY: '' }
+    tmpfs: ['/run:size=1m', /tmp]
+    volumes: ['files:/files:ro', 'cache:/cache']
+    configs: [{ source: page, target: /etc/page, mode: 0400 }]
+  worker:
+    image: nginx:1
+    volumes: ['files:/files:ro']
+    healthcheck: { test: [CMD, check], interval: 10s, timeout: 5s, retries: 4, start_period: 2m }
+configs:
+  page: { content: hello }
+volumes:
+  files:
+  cache:
+";
+
+    fn ready(file: &str) -> Box<Ready> {
+        let draft = Draft {
+            compose: file.to_owned(),
+            addresses: [("web".to_owned(), "https://web.example".to_owned())].into(),
+            ..Draft::default()
+        };
+        let plan = draft.plan().unwrap_or_else(|finding| panic!("{finding}"));
+        Box::new(plan.ready().unwrap_or_else(|plan| panic!("{}", why(&plan))))
+    }
+
+    fn disk(n: u128, key: &str) -> VolumeRow {
+        VolumeRow {
+            id: Uuid::from_u128(n),
+            environment_id: Uuid::nil(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            node_id: None,
+            bytes_used: None,
+        }
+    }
+
+    #[test]
+    fn a_container_in_the_words_of_an_agent() {
+        let ready = ready(FILE);
+        let keys: Vec<&str> = ready.volumes.iter().map(|volume| volume.key.as_str()).collect();
+        let disks: Vec<VolumeRow> = keys.iter().zip(1..).map(|(key, n)| disk(n, key)).collect();
+        let id = |name: &str| disks.iter().find(|disk| disk.key == name).map(|disk| disk.id);
+        let of = |name: &str| {
+            let (service, inside) = ready.containers().find(|(service, _)| service.name == name).unwrap();
+            let config = config_of(service, inside, &["db".to_owned()], 0);
+            (config, Value::Object(container(inside, &ready, &disks).unwrap()))
+        };
+
+        let (config, web) = of("web");
+        let expected = json!({
+            "secret_env": { "A": "1", "EMPTY": "" },
+            "hostname": "web",
+            "args": ["serve", "--all"],
+            "user": "1000:1000",
+            "group_add": ["44"],
+            "working_dir": "/srv",
+            "stop_signal": "SIGINT",
+            "shm_bytes": 64 << 20,
+            "tmpfs": [{ "path": "/run", "bytes": 1 << 20 }, { "path": "/tmp" }],
+            "volumes": [
+                { "id": id("files"), "path": "/files", "read_only": true, "copy": true },
+                { "id": id("cache"), "path": "/cache", "read_only": false, "copy": true },
+            ],
+            "files": [{ "path": "/etc/page", "content": "aGVsbG8=", "mode": "0400" }],
+        });
+        assert_eq!(web, expected);
+        assert_eq!((config.stop_grace_s(), config.recreate()), (90, true));
+        // Nobody says when it is well: its port has to answer, and that can take a while.
+        assert_eq!(config.start_timeout_s(), FIRST_ANSWER_S);
+        assert_eq!(config.compose.as_deref().map(|c| (c.retries, c.databases.len())), Some((None, 1)));
+
+        // Whoever only reads a disk may run beside its next version.
+        let (config, worker) = of("worker");
+        assert_eq!(worker["health_command"], json!(["check"]));
+        assert!(!config.recreate());
+        assert_eq!(config.compose.as_deref().and_then(|c| c.retries), Some(4));
+        assert_eq!(config.start_timeout_s(), 300);
+    }
+
+    #[test]
+    fn a_container_counts_no_more_than_the_server_has() {
+        let ready = ready("services: { web: { image: nginx, ports: ['80'], mem_reservation: 8g } }");
+        let (service, inside) = ready.containers().next().unwrap();
+        let counts = |alone| config_of(service, inside, &[], alone).compose.map(|c| c.memory_bytes);
+        assert_eq!(counts(2 << 30), Some(2 << 30));
+        // There is no server now.
+        assert_eq!(counts(0), Some(8 << 30));
+    }
+
+    #[test]
+    fn what_is_sealed_can_be_read_with_the_same_deployment_only() {
+        let ring = Keyring::new(&crate::config::KeyMaterial { id: "k1".into(), key: [7; 32] }, &[]);
+        let id = Uuid::from_u128(1);
+        let login = Login {
+            service: "db".to_owned(),
+            user: "notes".to_owned(),
+            password: "S3CRET".to_owned(),
+            database: "notes".to_owned(),
+            extensions: Vec::new(),
+        };
+        let all = Containers { databases: vec![login], services: [(id, Map::new())].into() };
+        let Sealed { key_id, blob } = all.seal(&ring, id).unwrap();
+        assert!(!blob.windows(6).any(|part| part == b"S3CRET"));
+        let opened = Containers::open(&ring, id, &key_id, &blob).unwrap();
+        assert_eq!((opened.databases[0].password.as_str(), opened.services.len()), ("S3CRET", 1));
+        assert!(Containers::open(&ring, Uuid::from_u128(2), &key_id, &blob).is_err());
+    }
+}
