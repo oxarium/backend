@@ -21,9 +21,13 @@ where
     from.deserialize_option(List { most, entries: PhantomData })
 }
 
-/// The same of an object with a text for each name.
-pub fn texts<'de, D: Deserializer<'de>>(from: D, most: usize) -> Result<Option<BTreeMap<String, String>>, D::Error> {
-    from.deserialize_option(Texts { most })
+/// The same of an object with a value for each name.
+pub fn by_name<'de, D, T>(from: D, most: usize) -> Result<Option<BTreeMap<String, T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    from.deserialize_option(ByName { most, values: PhantomData })
 }
 
 struct List<T> {
@@ -59,31 +63,32 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for List<T> {
     }
 }
 
-struct Texts {
+struct ByName<T> {
     most: usize,
+    values: PhantomData<T>,
 }
 
-impl<'de> Visitor<'de> for Texts {
-    type Value = Option<BTreeMap<String, String>>;
+impl<'de, T: Deserialize<'de>> Visitor<'de> for ByName<T> {
+    type Value = Option<BTreeMap<String, T>>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an object with a text for each name")
+        f.write_str("an object with a value for each name")
     }
 
     fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
         Ok(None)
     }
 
-    fn visit_some<D: Deserializer<'de>>(self, texts: D) -> Result<Self::Value, D::Error> {
-        texts.deserialize_map(self)
+    fn visit_some<D: Deserializer<'de>>(self, values: D) -> Result<Self::Value, D::Error> {
+        values.deserialize_map(self)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut texts: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
         let mut first = BTreeMap::new();
-        while let Some((name, text)) = texts.next_entry()? {
-            first.insert(name, text);
+        while let Some((name, value)) = values.next_entry()? {
+            first.insert(name, value);
             if first.len() > self.most {
-                while texts.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while values.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                 break;
             }
         }
