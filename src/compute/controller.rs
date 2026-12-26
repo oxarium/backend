@@ -858,7 +858,7 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
             compute: Some(repo::approvals::ComputeTarget {
                 deployment_id: Some(d.id),
                 service_id: None,
-                detail: detail.chars().take(300).collect(),
+                detail,
                 params: json!({ "deployment_id": d.id }),
             }),
             billing: None,

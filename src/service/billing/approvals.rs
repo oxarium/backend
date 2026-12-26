@@ -27,9 +27,6 @@ use crate::service::ledgers::{self, MoveRequest};
 use crate::service::variables::Outcome;
 use crate::state::AppState;
 
-/// Shown to approvers.
-const DETAIL_MAX: usize = 300;
-
 /// The stored request of each action (`approvals.params`).
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -81,12 +78,8 @@ impl Held {
     }
 }
 
-fn clip(text: &str) -> String {
-    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    match flat.char_indices().nth(DETAIL_MAX) {
-        Some((at, _)) => format!("{}…", &flat[..at]),
-        None => flat,
-    }
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 /// Holds a token's request: `202` with the approval. `project_id` is `None`
@@ -140,7 +133,7 @@ pub async fn hold(
             reason: audit.reason.as_deref(),
             database: None,
             compute: None,
-            billing: Some(repo::approvals::BillingTarget { detail: clip(&detail), params }),
+            billing: Some(repo::approvals::BillingTarget { detail: one_line(&detail), params }),
             end_user: None,
         },
     )
@@ -235,8 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn details_are_one_short_line() {
-        assert_eq!(clip("a\nb"), "a b");
-        assert_eq!(clip(&"x".repeat(400)).chars().count(), DETAIL_MAX + 1);
+    fn details_are_one_line() {
+        assert_eq!(one_line("a\nb"), "a b");
     }
 }

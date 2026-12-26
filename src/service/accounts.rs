@@ -324,7 +324,7 @@ pub(super) async fn hold_for_approval(
             database: None,
             compute: None,
             billing: None,
-            end_user: Some(repo::approvals::EndUserTarget { detail: detail.chars().take(300).collect(), params }),
+            end_user: Some(repo::approvals::EndUserTarget { detail, params }),
         },
     )
     .await?;

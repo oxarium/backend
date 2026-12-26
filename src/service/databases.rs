@@ -48,7 +48,6 @@ pub const SESSION_TTL_DEFAULT: i64 = 3600;
 const SQL_MAX_BYTES: usize = 100 * 1024;
 /// Production statements are audited up to this many characters.
 const AUDIT_SQL_CHARS: usize = 1000;
-const DETAIL_MAX: usize = 300;
 
 fn not_configured() -> AppError {
     AppError::conflict(ErrorCode::DatabaseNotReady, "Managed databases are not configured on this installation.")
@@ -329,7 +328,7 @@ async fn hold(state: &AppState, audit: &AuditCtx, h: Hold<'_>) -> AppResult<Appr
             database: Some(DatabaseTarget {
                 id: h.database_id,
                 db_ref: h.db_ref,
-                detail: clip(&h.detail, DETAIL_MAX),
+                detail: h.detail,
                 params: h.params,
                 fingerprint: h.fingerprint,
             }),
@@ -1970,7 +1969,7 @@ pub async fn query(
         match approval_id {
             Some(id) => consume(state, caller, id, ApprovalAction::DatabaseQuery, row.id, &print).await?,
             None => {
-                let mut h = hold_for(&row, ApprovalAction::DatabaseQuery, clip(&sql, DETAIL_MAX), json!({}))?;
+                let mut h = hold_for(&row, ApprovalAction::DatabaseQuery, sql, json!({}))?;
                 h.fingerprint = Some(print);
                 return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
             }
@@ -2084,7 +2083,9 @@ pub async fn migrations_apply(
                 let detail = if names.is_empty() {
                     "No pending migrations".to_owned()
                 } else {
-                    format!("Apply {} migration(s): {}", names.len(), names.join(", "))
+                    let lost = plan.pending.iter().filter(|p| p.destructive).count();
+                    let lost = if lost > 0 { format!(", {lost} destructive") } else { String::new() };
+                    format!("Apply {} migration(s){lost}: {}", names.len(), names.join(", "))
                 };
                 let mut h = hold_for(&row, ApprovalAction::DatabaseMigration, detail, json!({}))?;
                 h.fingerprint = Some(print);
