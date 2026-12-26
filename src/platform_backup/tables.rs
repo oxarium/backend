@@ -11,12 +11,18 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("console_email_links", "one-time sign-in links"),
     ("console_oauth_flows", "OAuth sign-ins between start and callback"),
     ("github_states", "nonces of GitHub flows between start and callback"),
-    ("database_sessions", "temporary database logins: nobody stays signed in on a copy"),
+    (
+        "database_sessions",
+        "temporary database logins: nobody stays signed in on a copy",
+    ),
     ("join_tokens", "join tokens: a copy must not let a machine join"),
     ("acme_challenges", "ACME challenges of an issuance under way"),
     ("acme_leases", "ACME steps under way (a lease per hostname)"),
     ("analytics_salts", "a visitor salt must not outlive its day"),
-    ("analytics_seen", "visitor hashes of the day: as the salt, they must not outlive it"),
+    (
+        "analytics_seen",
+        "visitor hashes of the day: as the salt, they must not outlive it",
+    ),
     ("database_metrics", "metrics: fill up again"),
     ("service_metrics", "metrics: fill up again"),
     ("service_usage", "CPU and memory series: fill up again"),
@@ -24,18 +30,46 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("http_service_stats", "router counters: fill up again"),
     ("router_reports", "DB router reports: fill up again"),
     ("database_router_stats", "DB router counters: fill up again"),
-    ("data_api_errors", "what the Data API reported in the last minute: fills up again"),
+    (
+        "data_api_errors",
+        "what the Data API reported in the last minute: fills up again",
+    ),
     ("data_api_metrics", "metrics: fill up again"),
-    ("data_api_served", "what the Data API serves: noted with the next snapshot"),
-    ("data_api_holders", "what each Data API instance has: noted when it asks"),
+    (
+        "data_api_served",
+        "what the Data API serves: noted with the next snapshot",
+    ),
+    (
+        "data_api_holders",
+        "what each Data API instance has: noted when it asks",
+    ),
     ("instance_mail_hours", "mail sent per hour: fills up again"),
     ("autoscale_pools", "since when a pool signals: fills up again"),
-    ("database_reach", "whether each Workspace DB answers: the new server finds out itself"),
-    ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),
-    ("service_commands", "commands in containers of the old servers: a copy must not run one again"),
-    ("import_follows", "the connection to a moved app's old database, kept for a day: a copy must not keep it longer"),
+    (
+        "database_reach",
+        "whether each Workspace DB answers: the new server finds out itself",
+    ),
+    (
+        "node_prefetch",
+        "what a node was last sent: the old node is gone after a restore",
+    ),
+    (
+        "service_commands",
+        "commands in containers of the old servers: a copy must not run one again",
+    ),
+    (
+        "import_follows",
+        "the connection to a moved app's old database, kept for a day: a copy must not keep it longer",
+    ),
     ("alert_messages", "messages on their way: a copy must not tell old news"),
-    ("app_catalogue", "the newest catalogue of apps: a release carries one, and it is downloaded again"),
+    (
+        "awaited_images",
+        "what releases have asked the old node for: they ask the new one again",
+    ),
+    (
+        "app_catalogue",
+        "the newest catalogue of apps: a release carries one, and it is downloaded again",
+    ),
 ];
 
 /// Tables saved with their rows.
@@ -168,7 +202,9 @@ pub const SAVED: &[&str] = &[
 
 /// `pg_dump` arguments that leave the rows of [`LEFT_OUT`] out.
 pub fn exclude_args() -> impl Iterator<Item = String> {
-    LEFT_OUT.iter().map(|(table, _)| format!("--exclude-table-data=public.{table}"))
+    LEFT_OUT
+        .iter()
+        .map(|(table, _)| format!("--exclude-table-data=public.{table}"))
 }
 
 #[cfg(test)]

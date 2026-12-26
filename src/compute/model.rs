@@ -209,6 +209,8 @@ pub struct Deployment {
     /// without its findings and warnings, only how many there are.
     pub migrations: Option<Box<RawValue>>,
     pub release_command: Option<Value>,
+    /// Of an app's update that waits for its images. It can be canceled for as long as this is there.
+    pub awaited_images: Option<AwaitedImages>,
     pub approval_id: Option<Uuid>,
     pub schema_newer: bool,
     pub created_by: Actor,
@@ -218,6 +220,13 @@ pub struct Deployment {
     pub started_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub finished_at: Option<OffsetDateTime>,
+}
+
+/// How many of the different images that an update has to start are on its server.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct AwaitedImages {
+    pub held: u32,
+    pub needed: u32,
 }
 
 /// `DeploymentCreated`: `upload` is only set for upload sources (a later slice).
