@@ -405,6 +405,12 @@ async fn a_body_takes_its_own_length() {
         let took = send(&server, &[to], MANY, 64, true, 0).await;
         say(format!("{MANY} requests, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
     }
+    // Such that name the longest body and bring a byte of it: the room for the rest takes nothing.
+    for to in [LOGIN, CONFIRM] {
+        let server = Server::start(false).await;
+        let took = send(&server, &[to], MANY, 1, false, 0).await;
+        say(format!("{MANY} requests with one byte of their body, {}", to.name), &took, UNIT_KIB - NORMAL_KIB);
+    }
     let server = Server::start(true).await;
     let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
     let all = format!("{MANY} requests each to the console, a notice and a sign-in page, with the largest heads");
