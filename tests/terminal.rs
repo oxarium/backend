@@ -514,13 +514,16 @@ async fn a_quiet_terminal_ends_and_so_does_one_whose_console_stops() {
     assert_eq!(server.hears().await, None);
     assert_eq!(audited(&s, "service.terminal_closed", 1).await[0]["problem"], "idle");
 
-    // One that is open, and one whose server has not come yet, when the console stops.
+    // One that is open, one whose server has not come yet, and one that has not said what it wants, when the console
+    // stops.
     let (person, mut server) = joined(&s, at, owner, s.staging).await;
     let waits = Person::opens(at, &path(&s, s.staging, s.worker), owner, json!({})).await;
     s.given().await;
+    let quiet = Person::comes(at, &path(&s, s.staging, s.worker), owner).await;
     app.state.fleet.begin_shutdown();
     assert_eq!(person.ends().await, ended(None, Some("unknown_end")));
     assert_eq!(waits.ends().await, ended(None, Some("unknown_end")));
+    assert_eq!(quiet.refused().await.0, "overloaded");
     assert_eq!(server.hears().await, None);
     audited(&s, "service.terminal_closed", 3).await;
     soon(oxarium_backend::http::to_end::drained()).await;

@@ -134,7 +134,12 @@ async fn open(state: &AppState, opening: &Opening, client: &mut Client) -> Optio
         let why = format!("At most {PER_ACTOR} terminals may be open at once.");
         return Some(Err(AppError::rate_limited(60).with_detail(why)));
     }
-    Some(match client.start().await? {
+    let start = tokio::select! {
+        start = client.start() => start?,
+        // Nothing has been asked for yet, and a stop does not wait for that.
+        () = stops(state) => return Some(Err(AppError::overloaded())),
+    };
+    Some(match start {
         Ok(start) => place(state, opening, start).await,
         Err(refusal) => Err(refusal),
     })
