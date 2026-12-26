@@ -17,6 +17,7 @@ use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::apps::restores::{self, Lost};
 use crate::compute::config::{self, File, ServiceConfig};
 use crate::compute::model::{
     CreateDeploymentRequest, Deployment, DeploymentBuild, DeploymentCreated, DeploymentSource, GitInput, MAX_IMAGES,
@@ -153,6 +154,8 @@ struct Plan<'a> {
     source_kind: Option<&'a str>,
     /// The compose file behind it ([`crate::apps::source`]).
     app_source_id: Option<Uuid>,
+    /// Of an app from a compose file.
+    lost_disks: Lost,
     git: Option<Value>,
     config_text: Option<&'a str>,
     release_command: Option<Value>,
@@ -175,6 +178,9 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
     let env = plan.env;
     if repo::admin_console::project_suspended(&mut *conn, env.project_id).await? {
         return Err(crate::service::admin_console::project_suspended());
+    }
+    if plan.app_source_id.is_some() {
+        restores::may_begin(conn, env, plan.lost_disks).await?;
     }
     // A workspace pending or suspended for its plan's payment starts nothing.
     crate::platform::prepaid::require_running(&mut *conn, env.workspace_id).await?;
@@ -749,6 +755,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
             source_deployment_id: None,
             source_kind: None,
             app_source_id: None,
+            lost_disks: Lost::Refused,
             git: input.git.clone(),
             config_text: input.config.as_deref(),
             release_command,
@@ -827,6 +834,7 @@ pub struct App {
     pub source_id: Uuid,
     pub services: Vec<AppService>,
     pub by_token: bool,
+    pub lost_disks: Lost,
     pub git: Option<Value>,
 }
 
@@ -859,6 +867,7 @@ pub async fn release_app(
         source_deployment_id: None,
         source_kind: None,
         app_source_id: Some(app.source_id),
+        lost_disks: app.lost_disks,
         git: app.git,
         config_text: None,
         release_command: None,
@@ -1020,6 +1029,7 @@ async fn create_build(
         source_deployment_id: None,
         source_kind: None,
         app_source_id: None,
+        lost_disks: Lost::Refused,
         git,
         config_text: None,
         release_command: None,
@@ -1133,6 +1143,7 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
             source_deployment_id: Some(source.id),
             source_kind: Some("promote"),
             app_source_id: source.app_source_id,
+            lost_disks: Lost::Refused,
             git: source.git.clone(),
             config_text: None,
             // Planned and run again against the target's database.
@@ -1203,41 +1214,11 @@ pub async fn rollback(
                 .ok_or_else(no_rollback_target)?
         }
     };
-    if target.status != DeploymentStatus::Ready
-        || Some(target.id) == env.active_deployment_id
-        // Past retention: its images may be gone.
-        || repo::settings::is_pruned(&mut *tx, target.id).await?
-    {
+    if Some(target.id) == env.active_deployment_id {
         return Err(no_rollback_target());
     }
-    let services = reuse(&repo::compute::deployment_services(&mut *tx, &[target.id]).await?);
-    if services.is_empty() {
-        return Err(no_rollback_target());
-    }
-    let schema_newer = repo::migrations::schema_newer_than(&mut *tx, env.id, target.number).await?;
-    let row = insert_plan(
-        &mut tx,
-        state,
-        &Plan {
-            env: &env,
-            source_type: "deployment",
-            source_deployment_id: Some(target.id),
-            source_kind: Some("rollback"),
-            app_source_id: target.app_source_id,
-            git: target.git.clone(),
-            config_text: None,
-            // No migrations and no release command: a rollback never
-            // undoes or repeats either.
-            release_command: None,
-            needs_approval: false,
-            schema_newer,
-            failure: None,
-            services,
-            by: &audit.actor,
-            fill: None,
-        },
-    )
-    .await?;
+    let row = roll_back_to(&mut tx, state, &env, &target, &audit.actor, Lost::Refused).await?;
+    let row = row.ok_or_else(no_rollback_target)?;
     audit_created(
         &mut tx,
         &audit,
@@ -1252,6 +1233,52 @@ pub async fn rollback(
     load_view(state, id).await
 }
 
+/// A deployment with the images of an earlier one of the environment. `Ok(None)`: it never became ready, or
+/// its images are gone. The caller holds the environment's lock and audits.
+pub async fn roll_back_to(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    target: &DeploymentRow,
+    by: &Actor,
+    lost_disks: Lost,
+) -> AppResult<Option<DeploymentRow>> {
+    // Past retention: its images may be gone.
+    if target.status != DeploymentStatus::Ready || repo::settings::is_pruned(&mut *conn, target.id).await? {
+        return Ok(None);
+    }
+    let services = reuse(&repo::compute::deployment_services(&mut *conn, &[target.id]).await?);
+    if services.is_empty() {
+        return Ok(None);
+    }
+    let schema_newer = repo::migrations::schema_newer_than(&mut *conn, env.id, target.number).await?;
+    let row = insert_plan(
+        conn,
+        state,
+        &Plan {
+            env,
+            source_type: "deployment",
+            source_deployment_id: Some(target.id),
+            source_kind: Some("rollback"),
+            app_source_id: target.app_source_id,
+            lost_disks,
+            git: target.git.clone(),
+            config_text: None,
+            // No migrations and no release command: a rollback never
+            // undoes or repeats either.
+            release_command: None,
+            needs_approval: false,
+            schema_newer,
+            failure: None,
+            services,
+            by,
+            fill: None,
+        },
+    )
+    .await?;
+    Ok(Some(row))
+}
+
 /// A `restart` deployment: the images each runtime runs now, released again
 /// with the variables as they are then. `only`: these services. `Ok(None)`:
 /// nothing to restart, or (`explicit == false`) another deployment is in
@@ -1263,6 +1290,7 @@ pub async fn restart_locked(
     only: Option<&[Uuid]>,
     by: &Actor,
     explicit: bool,
+    lost_disks: Lost,
 ) -> AppResult<Option<Uuid>> {
     let runtimes = repo::compute::runtimes_of_environment(&mut *conn, env.id).await?;
     if let Some(only) = only
@@ -1312,8 +1340,11 @@ pub async fn restart_locked(
     {
         return Ok(None);
     }
-    // An app whose disks are gone begins anew when a person says so, and not because of a password.
-    if !explicit && repo::apps::volumes(&mut *conn, env.id).await?.iter().any(|disk| disk.lost_at.is_some()) {
+    // An app whose disks are gone waits for them, or for a person's word: a password is no reason to begin.
+    if !explicit
+        && lost_disks != Lost::ComeBack
+        && repo::apps::volumes(&mut *conn, env.id).await?.iter().any(|disk| disk.lost_at.is_some())
+    {
         return Ok(None);
     }
     let source = runtimes.iter().find_map(|r| r.deployment_id).or(env.active_deployment_id);
@@ -1335,6 +1366,7 @@ pub async fn restart_locked(
             source_deployment_id: source,
             source_kind: Some(repo::compute::RESTART_KIND),
             app_source_id,
+            lost_disks,
             git: None,
             config_text: None,
             release_command: None,
@@ -1363,7 +1395,7 @@ pub async fn restart_after_rotation(state: &AppState, environment_ids: &[Uuid]) 
         let done: AppResult<()> = async {
             let mut tx = state.db.begin().await?;
             let Some(env) = repo::compute::lock_environment(&mut tx, *id).await? else { return Ok(()) };
-            let Some(deployment) = restart_locked(&mut tx, state, &env, None, &by, false).await? else {
+            let Some(deployment) = restart_locked(&mut tx, state, &env, None, &by, false, Lost::Refused).await? else {
                 return Ok(());
             };
             let audit = AuditCtx::system();
@@ -1426,8 +1458,8 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<De
     let env = repo::compute::lock_environment(&mut tx, row.environment_id).await?.ok_or_else(AppError::not_found)?;
     let row = repo::compute::deployment(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
     // The controller starts its first container under the same lock.
-    let waits =
-        row.status == DeploymentStatus::Releasing && repo::compute::awaited_images(&mut *tx, id).await?.is_some();
+    let waits = matches!(row.status, DeploymentStatus::Planned | DeploymentStatus::Releasing)
+        && repo::compute::awaited_images(&mut *tx, id).await?.is_some();
     if !row.status.is_cancelable() && !waits {
         return Err(if row.status.is_final() {
             AppError::conflict(ErrorCode::Conflict, "The deployment is already finished.")
@@ -1461,11 +1493,14 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
     let Some(deployment_id) = locked.deployment_id else {
         return Err(AppError::internal("deployment approval without a deployment"));
     };
+    // The disks of an app are backed up first.
+    let of_an_app =
+        repo::compute::deployment(&mut *conn, deployment_id).await?.is_some_and(|d| d.app_source_id.is_some());
     let applied = repo::compute::set_deployment_status(
         &mut *conn,
         deployment_id,
         &[DeploymentStatus::AwaitingApproval],
-        DeploymentStatus::Migrating,
+        if of_an_app { DeploymentStatus::Planned } else { DeploymentStatus::Migrating },
         None,
         None,
     )

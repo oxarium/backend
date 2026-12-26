@@ -283,8 +283,8 @@ pub struct VolumeRow {
     /// None: no container has been placed with it yet.
     pub node_id: Option<Uuid>,
     pub bytes_used: Option<i64>,
-    /// Its server is gone since then, and what was on it too. It begins empty with the next deployment
-    /// that somebody asks for, and not by itself.
+    /// Its server is gone since then, and what was on it too. Another one from a backup takes its place, or it
+    /// begins empty when somebody says so.
     pub lost_at: Option<OffsetDateTime>,
 }
 
@@ -329,13 +329,26 @@ pub async fn volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Ve
 
 /// The disks of an environment that have no server yet are on this one from now on: all containers of
 /// an app run on one.
-pub async fn place_volumes(db: impl PgExecutor<'_>, environment_id: Uuid, node_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE service_volumes SET node_id = $2, lost_at = NULL WHERE environment_id = $1 AND node_id IS NULL")
-        .bind(environment_id)
-        .bind(node_id)
-        .execute(db)
-        .await
-        .map(|_| ())
+///
+/// `deployment_id`: whose containers begin there. A disk whose place one from a backup takes with it is not made
+/// there, and stays lost until then.
+pub async fn place_volumes(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    node_id: Uuid,
+    deployment_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_volumes v SET node_id = $2, lost_at = NULL WHERE v.environment_id = $1 AND v.node_id IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM app_restores r CROSS JOIN LATERAL jsonb_array_elements(r.disks) AS x(disk) \
+                           WHERE r.deployment_id = $3 AND r.state = 'filled' AND x.disk->>'key' = v.key)",
+    )
+    .bind(environment_id)
+    .bind(node_id)
+    .bind(deployment_id)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Deletes one disk of an environment, a day from now; `false`: it has no such disk.
@@ -393,13 +406,17 @@ pub async fn volumes_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<(Uui
     .await
 }
 
-/// Its server has been told to delete it. Without an answer it is told again later.
-pub async fn volume_deleting(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE service_volumes SET delete_after = now() + interval '2 hours' WHERE id = $1")
-        .bind(id)
-        .execute(db)
-        .await
-        .map(|_| ())
+/// Its server is told to delete it. Without an answer it is told again later. `false`: somebody has taken it
+/// back since. The caller holds the server.
+pub async fn volume_deleting(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_volumes SET delete_after = now() + interval '2 hours' \
+         WHERE id = $1 AND deleted_at IS NOT NULL AND delete_after <= now()",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected() == 1)
 }
 
 /// What became of it: gone, or tried again after an hour. Any id that is no disk of an app is passed over.

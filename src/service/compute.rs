@@ -12,6 +12,7 @@ use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::apps::restores::Lost;
 use crate::compute::config::{self, ServiceConfig};
 use crate::compute::model::{
     AdminUpdateRuntimeRequest, CreateServiceRequest, CronRun, ProjectSummary, RestartRequest, Service, ServiceInstance,
@@ -30,11 +31,11 @@ use crate::principal::Caller;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, CronRunRow, EnvRow, RuntimeRow, ServiceRow};
 use crate::repo::{self};
-use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
 use crate::service::projects::project_access;
 use crate::service::variables::Outcome;
 use crate::service::workspaces::ConfirmNameRequest;
+use crate::service::{AuditCtx, deployments};
 use crate::state::AppState;
 
 const RESOURCES_CPU: std::ops::RangeInclusive<i64> = 50..=4000;
@@ -1290,7 +1291,7 @@ pub async fn restart(state: &AppState, caller: &Caller, environment_id: Uuid, re
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
     let deployment =
-        crate::service::deployments::restart_locked(&mut tx, state, &env, only.as_deref(), &audit.actor, true)
+        deployments::restart_locked(&mut tx, state, &env, only.as_deref(), &audit.actor, true, Lost::Refused)
             .await?
             .ok_or_else(|| not_runnable("Nothing is deployed in this environment."))?;
     repo::audit::insert(

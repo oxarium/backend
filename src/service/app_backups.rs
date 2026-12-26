@@ -1,0 +1,404 @@
+//! The backups of an app's disks as people and tokens see them (app-backups.md "API"): the list, one more
+//! now, and what the app does about them.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::apps::backups;
+use crate::db::storage;
+use crate::domain::{Actor, ApprovalAction};
+use crate::effects::Effects;
+use crate::error::{AppError, AppResult, ErrorCode};
+use crate::fleet::{DISKS_SINCE, agent_knows};
+use crate::models::Approval;
+use crate::policy::Action;
+use crate::principal::Caller;
+use crate::repo;
+use crate::repo::app_backups::{AppRow, BackupRow, DiskRow, Place};
+use crate::repo::app_restores::Shown;
+use crate::repo::audit::Resource;
+use crate::service::AuditCtx;
+use crate::service::projects::project_access;
+use crate::service::variables::Outcome;
+use crate::state::AppState;
+
+/// So many of an app are shown. A set has about a dozen.
+const SHOWN: i64 = 200;
+
+/// `GET /v1/projects/{id}/app/backups`.
+#[derive(Serialize)]
+pub struct AppBackups {
+    data: Vec<BackupRow>,
+    /// Why no more are made: `no_storage`, `no_disks`, `disks_lost`, `agent_too_old`.
+    reason: Option<&'static str>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    next_at: Option<OffsetDateTime>,
+    /// Whether a backup of the platform has the key of the set, so that a lost server does not take it
+    /// along. None: there is no set yet, or somebody else backs up the platform's database.
+    key_saved: Option<bool>,
+    /// All of the set in the bucket.
+    bytes_stored: Option<i64>,
+    /// They are on the app's server, and lost with it.
+    on_this_server: bool,
+    check: Check,
+    stop_app: bool,
+    disks: Vec<BackedUp>,
+    /// The newest time that disks came back from one, or were to.
+    restore: Option<Shown>,
+    /// Until then the last one that came to a good end can be taken back.
+    #[serde(with = "time::serde::rfc3339::option")]
+    undo_until: Option<OffsetDateTime>,
+}
+
+/// The monthly look at everything in the newest backup.
+#[derive(Serialize)]
+struct Check {
+    on: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_at: Option<OffsetDateTime>,
+    ok: Option<bool>,
+    /// So much it read.
+    bytes: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct BackedUp {
+    id: Uuid,
+    /// By which a backup knows it.
+    key: String,
+    name: String,
+    backed_up: bool,
+}
+
+impl From<DiskRow> for BackedUp {
+    fn from(DiskRow { id, key, name, backed_up, .. }: DiskRow) -> Self {
+        Self { id, key, name, backed_up }
+    }
+}
+
+/// `PATCH /v1/projects/{id}/app/backups`. What is not there stays as it is.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct Change {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_app: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disks: Vec<DiskChange>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct DiskChange {
+    id: Uuid,
+    backed_up: bool,
+}
+
+/// The app that a project is, in its production environment.
+pub(super) async fn app_of(conn: &mut PgConnection, project_id: Uuid) -> AppResult<AppRow> {
+    let environment = repo::compute::production_environment(&mut *conn, project_id).await?;
+    let environment = environment.ok_or_else(AppError::not_found)?.id;
+    repo::app_backups::app(&mut *conn, environment).await?.ok_or_else(AppError::not_found)
+}
+
+/// Where the disks are that are backed up. They are all on one server; those of an app that has never run
+/// are nowhere.
+fn home(disks: &[DiskRow]) -> Option<Uuid> {
+    disks.iter().filter(|disk| disk.backed_up).find_map(|disk| disk.node_id)
+}
+
+/// Whether their server is gone.
+fn lost(disks: &[DiskRow]) -> bool {
+    disks.iter().any(|disk| disk.lost_at.is_some())
+}
+
+pub(super) async fn knows(conn: &mut PgConnection, node: Uuid) -> AppResult<bool> {
+    let versions = repo::fleet::agent_versions(&mut *conn, &[node]).await?;
+    Ok(agent_knows(versions.get(&node).map(String::as_str), DISKS_SINCE))
+}
+
+pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<AppBackups> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::ProjectRead, project.id)?;
+    let mut conn = state.db.acquire().await?;
+    let app = app_of(&mut conn, project.id).await?;
+    let shown = page(&mut conn, state, &app).await;
+    conn.done();
+    shown
+}
+
+async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResult<AppBackups> {
+    let disks = repo::app_backups::disks(&mut *conn, app.environment_id).await?;
+    let set = repo::app_backups::open_set(&mut *conn, app.environment_id).await?;
+    let data = repo::app_backups::backups(&mut *conn, app.environment_id, SHOWN).await?;
+    let reason = if storage::of(&mut *conn, state).await?.is_none() {
+        Some("no_storage")
+    } else {
+        match home(&disks) {
+            None if lost(&disks) => Some("disks_lost"),
+            None => Some("no_disks"),
+            Some(node) if !knows(&mut *conn, node).await? => Some("agent_too_old"),
+            Some(_) => None,
+        }
+    };
+    let next_at = match reason {
+        None => repo::app_backups::next_night(&mut *conn, app.environment_id).await?,
+        Some(_) => None,
+    };
+    let set = set.as_ref();
+    Ok(AppBackups {
+        data,
+        reason,
+        next_at,
+        key_saved: set.filter(|_| !state.config.cloud()).map(|set| set.key_saved_at.is_some()),
+        bytes_stored: set.and_then(|set| set.stored_bytes),
+        on_this_server: state.config.storage_is_here(),
+        check: Check {
+            on: app.check_backups,
+            last_at: set.and_then(|set| set.checked_at),
+            ok: set.filter(|set| set.checked_at.is_some()).map(|set| set.damaged.is_none()),
+            bytes: set.and_then(|set| set.checked_bytes),
+        },
+        stop_app: app.stop_for_backup,
+        disks: disks.into_iter().map(BackedUp::from).collect(),
+        restore: repo::app_restores::shown(&mut *conn, app.environment_id).await?,
+        undo_until: repo::app_restores::last(&mut *conn, app.environment_id).await?.and_then(|last| last.undo_until()),
+    })
+}
+
+// ------------------------------------------------------------------ one more, now
+
+/// `POST /v1/projects/{id}/app/backups`.
+pub async fn back_up(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Outcome<BackupRow>> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::RuntimeWriteProduction, project.id)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let app = app_of(&mut tx, project.id).await?;
+    if caller.principal.is_token() {
+        let node = can(&mut tx, state, &app).await?;
+        not_running(&mut tx, &app, node).await?;
+        let detail = format!("Back up the disks of {}", app.project_name);
+        let held = hold(&mut tx, &audit, &app, ApprovalAction::AppBackup, &detail, json!({})).await?;
+        tx.commit().await?;
+        return Ok(Outcome::HeldForApproval(Box::new(held)));
+    }
+    let (id, effects) = back_up_locked(&mut tx, state, &audit, &app, json!({})).await?;
+    let made = repo::app_backups::backup(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
+    effects.commit(state, tx).await?;
+    Ok(Outcome::Applied(made))
+}
+
+/// The server that the app's disks are on. An error: they cannot be backed up.
+async fn can(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResult<Uuid> {
+    storage::require(state)?;
+    let no = |detail| AppError::conflict(ErrorCode::Conflict, detail);
+    let disks = repo::app_backups::disks(&mut *conn, app.environment_id).await?;
+    let none = if lost(&disks) {
+        "The disks of this app went with a lost server."
+    } else {
+        "This app has no disk to back up."
+    };
+    let node = home(&disks).ok_or_else(|| no(none))?;
+    if !knows(&mut *conn, node).await? {
+        return Err(no("The server of this app runs an agent that cannot back up disks yet. Update it first."));
+    }
+    Ok(node)
+}
+
+async fn not_running(conn: &mut PgConnection, app: &AppRow, node: Uuid) -> AppResult<()> {
+    let set = repo::app_backups::open_set(&mut *conn, app.environment_id).await?;
+    if let Some(set) = set.filter(|set| set.node_id == node)
+        && repo::app_backups::is_running(&mut *conn, set.id).await?
+    {
+        return Err(AppError::conflict(ErrorCode::BackupRunning, "A backup of this app is being made."));
+    }
+    Ok(())
+}
+
+/// Holds the server, and adds a backup that it makes when its turn comes.
+async fn back_up_locked(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    app: &AppRow,
+    extra: Value,
+) -> AppResult<(Uuid, Effects)> {
+    let node = can(conn, state, app).await?;
+    repo::fleet::lock_nodes(conn, &[node]).await?;
+    not_running(conn, app, node).await?;
+    let place = storage::of(&mut *conn, state).await?.map(Place::of);
+    let place = place.ok_or_else(|| {
+        AppError::conflict(ErrorCode::Conflict, "Another server has this installation now, and its backups with it.")
+    })?;
+    let set = backups::set_for(conn, state, app, node, &place).await?;
+    let id = backups::want(conn, &set, "asked").await?;
+    let mut meta = json!({ "environment_id": app.environment_id });
+    if let (Value::Object(meta), Value::Object(extra)) = (&mut meta, extra) {
+        meta.extend(extra);
+    }
+    let event = audit
+        .event(Some(app.workspace_id), "app.backup_requested")
+        .resource(Resource::new("app_backup", id, &app.project_name))
+        .project(app.project_id)
+        .meta(meta);
+    repo::audit::insert(&mut *conn, &event).await?;
+    let mut effects = Effects::default();
+    if backups::next(conn, state, node).await? {
+        effects.bumped = repo::fleet::bump_generations(conn, &[node], false).await?;
+    }
+    Ok((id, effects))
+}
+
+// ------------------------------------------------------------------ settings
+
+/// `PATCH /v1/projects/{id}/app/backups`.
+pub async fn change(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    change: Change,
+) -> AppResult<Outcome<AppBackups>> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::RuntimeWriteProduction, project.id)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let app = app_of(&mut tx, project.id).await?;
+    let what = differs(&mut tx, &app, &change).await?;
+    if what.is_empty() {
+        let page = page(&mut tx, state, &app).await?;
+        tx.commit().await?;
+        return Ok(Outcome::Applied(page));
+    }
+    if caller.principal.is_token() {
+        let detail = format!("Backups of {}: {}", app.project_name, what.join(", "));
+        let params = serde_json::to_value(&change).map_err(AppError::internal)?;
+        let held = hold(&mut tx, &audit, &app, ApprovalAction::AppBackupSettings, &detail, params).await?;
+        tx.commit().await?;
+        return Ok(Outcome::HeldForApproval(Box::new(held)));
+    }
+    change_locked(&mut tx, &audit, &app, &change, json!({})).await?;
+    let app = app_of(&mut tx, project.id).await?;
+    let page = page(&mut tx, state, &app).await?;
+    tx.commit().await?;
+    Ok(Outcome::Applied(page))
+}
+
+/// What a change would change, in words.
+async fn differs(conn: &mut PgConnection, app: &AppRow, change: &Change) -> AppResult<Vec<String>> {
+    let disks = repo::app_backups::disks(&mut *conn, app.environment_id).await?;
+    let mut what = Vec::new();
+    if let Some(stop) = change.stop_app.filter(|stop| *stop != app.stop_for_backup) {
+        what.push(if stop { "the app ends for each" } else { "the app goes on meanwhile" }.to_owned());
+    }
+    if let Some(check) = change.check.filter(|check| *check != app.check_backups) {
+        what.push(if check { "checked each month" } else { "never checked" }.to_owned());
+    }
+    for of in &change.disks {
+        let disk = disks.iter().find(|disk| disk.id == of.id);
+        let disk = disk.ok_or_else(|| AppError::field("disks", "not_found"))?;
+        if disk.backed_up != of.backed_up {
+            what.push(format!("{} {}", if of.backed_up { "with" } else { "without" }, disk.name));
+        }
+    }
+    Ok(what)
+}
+
+async fn change_locked(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    app: &AppRow,
+    change: &Change,
+    extra: Value,
+) -> AppResult<()> {
+    repo::app_backups::configure(&mut *conn, app.project_id, change.stop_app, change.check).await?;
+    let (ids, backed_up): (Vec<Uuid>, Vec<bool>) = change.disks.iter().map(|of| (of.id, of.backed_up)).unzip();
+    if !ids.is_empty() {
+        repo::app_backups::set_backed_up(&mut *conn, app.environment_id, &ids, &backed_up).await?;
+    }
+    let mut meta = json!({ "environment_id": app.environment_id, "changes": change });
+    if let (Value::Object(meta), Value::Object(extra)) = (&mut meta, extra) {
+        meta.extend(extra);
+    }
+    let event = audit
+        .event(Some(app.workspace_id), "app.backup_settings_changed")
+        .resource(Resource::new("app", app.project_id, &app.project_name))
+        .project(app.project_id)
+        .meta(meta);
+    Ok(repo::audit::insert(&mut *conn, &event).await?)
+}
+
+// ------------------------------------------------------------------ approvals
+
+/// A token asks. Somebody has to say yes: it is about production.
+pub(super) async fn hold(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    app: &AppRow,
+    action: ApprovalAction,
+    detail: &str,
+    params: Value,
+) -> AppResult<Approval> {
+    let new = repo::approvals::NewApproval {
+        id: Uuid::now_v7(),
+        workspace_id: app.workspace_id,
+        project_id: Some(app.project_id),
+        environment_id: Some(app.environment_id),
+        action,
+        key: None,
+        replaces_existing: false,
+        value: None,
+        requested_by: &audit.actor,
+        reason: audit.reason.as_deref(),
+        database: None,
+        compute: Some(repo::approvals::ComputeTarget {
+            deployment_id: None,
+            service_id: None,
+            detail: detail.to_owned(),
+            params,
+        }),
+        billing: None,
+        end_user: None,
+    };
+    let held = repo::approvals::insert(&mut *conn, &new).await?;
+    let event = audit
+        .event(Some(app.workspace_id), "approval.requested")
+        .resource(Resource::new("approval", held.id, action.as_str()))
+        .project(app.project_id)
+        .meta(json!({
+            "approval_action": action,
+            "environment_id": app.environment_id,
+            "has_reason": audit.reason.is_some(),
+        }));
+    repo::audit::insert(&mut *conn, &event).await?;
+    Ok(held)
+}
+
+/// Somebody said yes.
+pub async fn apply_approved(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    locked: &repo::approvals::Locked,
+    requester: &Actor,
+) -> AppResult<(Value, Effects)> {
+    let app = repo::app_backups::app(&mut *conn, locked.environment()?).await?.ok_or_else(AppError::not_found)?;
+    let extra = json!({ "approval_id": locked.id, "requested_by": requester });
+    match locked.action {
+        ApprovalAction::AppBackup => {
+            let (id, effects) = back_up_locked(conn, state, audit, &app, extra).await?;
+            Ok((json!({ "backup_id": id }), effects))
+        }
+        ApprovalAction::AppBackupSettings => {
+            let params = locked.params.clone().unwrap_or_default();
+            let change: Change = serde_json::from_value(params).map_err(AppError::internal)?;
+            // A disk may have gone since.
+            differs(conn, &app, &change).await?;
+            change_locked(conn, audit, &app, &change, extra).await?;
+            Ok((json!({ "applied": true }), Effects::default()))
+        }
+        _ => Err(AppError::internal("not about the backups of an app")),
+    }
+}

@@ -28,6 +28,9 @@ pub async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effec
     for (disk, node) in repo::apps::volumes_due(&mut *conn, AT_ONCE).await? {
         let mut tx = conn.begin().await?;
         repo::fleet::lock_nodes(&mut tx, &[node]).await?;
+        if !repo::apps::volume_deleting(&mut *tx, disk).await? {
+            continue;
+        }
         let (what, whose) = (json!({ "volume_id": disk }), Actor::system());
         let told = repo::databases::insert_operation(
             &mut tx,
@@ -40,7 +43,6 @@ pub async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effec
             DEADLINE_S,
         )
         .await?;
-        repo::apps::volume_deleting(&mut *tx, disk).await?;
         if told {
             effects.bumped.extend(repo::fleet::bump_generations(&mut tx, &[node], false).await?);
         }

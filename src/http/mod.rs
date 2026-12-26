@@ -29,9 +29,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, admin_console, agents, analytics, app_catalogue, approvals, apps, attributes, auth, billing, commands,
-    compute, data_api, databases, enduser, imports, instance, ledgers, me, platform, projects, system, users, webhooks,
-    workspaces,
+    admin, admin_console, agents, analytics, app_backups, app_catalogue, approvals, apps, attributes, auth, billing,
+    commands, compute, data_api, databases, enduser, imports, instance, ledgers, me, platform, projects, system, users,
+    webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -379,6 +379,11 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/summary", get(compute::project_summary))
         .route("/v1/projects/{project_id}/app", get(apps::get))
         .route("/v1/projects/{project_id}/app/source", get(apps::source))
+        .route(
+            "/v1/projects/{project_id}/app/backups",
+            get(app_backups::list).post(app_backups::back_up).patch(app_backups::change),
+        )
+        .route("/v1/projects/{project_id}/app/restore", post(app_backups::restore).delete(app_backups::undo))
         .route("/v1/projects/{project_id}/app/volumes/{volume_id}", delete(apps::delete_volume))
         .route("/v1/projects/{project_id}/services", get(compute::list_services).post(compute::create_service))
         .route(

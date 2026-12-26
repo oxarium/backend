@@ -1,10 +1,12 @@
 //! Apps from docker-compose files (apps.md).
 
 mod archive;
+pub mod backups;
 pub mod catalogue;
 pub mod containers;
 pub mod disks;
 pub mod images;
+pub mod restores;
 pub mod source;
 pub mod views;
 

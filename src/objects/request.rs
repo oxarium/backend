@@ -21,7 +21,7 @@ pub const PARTS_MAX: u16 = 10_000;
 /// there is no object yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
-    GetObject { key: String },
+    GetObject { key: String, range: Option<Range> },
     HeadObject { key: String },
     PutObject { key: String, only_new: bool },
     DeleteObject { key: String },
@@ -39,7 +39,7 @@ impl Operation {
     /// The key an object operation names.
     pub fn key(&self) -> Option<&str> {
         match self {
-            Operation::GetObject { key }
+            Operation::GetObject { key, .. }
             | Operation::HeadObject { key }
             | Operation::PutObject { key, .. }
             | Operation::DeleteObject { key }
@@ -49,6 +49,32 @@ impl Operation {
             | Operation::AbortMultipartUpload { key, .. } => Some(key),
             _ => None,
         }
+    }
+}
+
+/// The bytes of an object that a GET asks for. `to` is the last one, `None` that of the object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub from: u64,
+    pub to: Option<u64>,
+}
+
+impl Range {
+    /// `bytes=<from>-` and `bytes=<from>-<to>`; nothing else that a range may be.
+    fn parse(text: &str) -> Option<Self> {
+        let number = |text: &str| {
+            let is_one = !text.is_empty() && text.len() <= 19 && text.bytes().all(|b| b.is_ascii_digit());
+            is_one.then(|| text.parse::<u64>().ok()).flatten()
+        };
+        let (from, to) = text.strip_prefix("bytes=")?.split_once('-')?;
+        let (from, to) = (number(from)?, if to.is_empty() { None } else { Some(number(to)?) });
+        to.is_none_or(|to| from <= to).then_some(Self { from, to })
+    }
+
+    /// Where it begins in an object of `len` bytes, and how long it is there. `None`: behind its end.
+    pub fn within(self, len: u64) -> Option<(u64, u64)> {
+        let end = self.to.map_or(len, |to| len.min(to.saturating_add(1)));
+        (self.from < end).then(|| (self.from, end - self.from))
     }
 }
 
@@ -148,14 +174,13 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-customer-algorithm",
         "x-amz-server-side-encryption-aws-kms-key-id",
-        "range",
         "if-match",
         "if-modified-since",
         "if-unmodified-since",
         "x-amz-write-offset-bytes",
     ] {
         if headers.contains_key(refused) {
-            return Err(not_implemented("copies, tags, locks, encryption by the server, ranges and conditions"));
+            return Err(not_implemented("copies, tags, locks, encryption by the server and conditions"));
         }
     }
     // The one condition our clients set: WAL-G takes the name of a base backup with it.
@@ -163,6 +188,13 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
         None => false,
         Some(value) if value.as_bytes() == b"*" => true,
         Some(_) => return Err(not_implemented("the only condition is If-None-Match: *")),
+    };
+    let range = match headers.get(http::header::RANGE) {
+        None => None,
+        Some(value) => {
+            let range = value.to_str().ok().and_then(Range::parse);
+            Some(range.ok_or_else(|| not_implemented("the only range is bytes=<from>-<to>"))?)
+        }
     };
     if headers.keys().any(|n| n.as_str().starts_with("x-amz-meta-")) {
         return Err(not_implemented("metadata of one's own is not kept"));
@@ -196,7 +228,7 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
         check_key(&key)?;
         let upload_id = || value("uploadId").map(str::to_owned).filter(|id| upload_id_ok(id));
         match *method {
-            Method::GET if params.is_empty() => Operation::GetObject { key },
+            Method::GET if params.is_empty() => Operation::GetObject { key, range },
             Method::HEAD if params.is_empty() => Operation::HeadObject { key },
             Method::PUT if params.is_empty() => Operation::PutObject { key, only_new },
             Method::DELETE if params.is_empty() => Operation::DeleteObject { key },
@@ -221,6 +253,9 @@ pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Parsed, 
     };
     if only_new && !matches!(operation, Operation::PutObject { .. }) {
         return Err(not_implemented("only a PUT of an object has a condition"));
+    }
+    if range.is_some() && !matches!(operation, Operation::GetObject { .. }) {
+        return Err(not_implemented("only a GET of an object has a range"));
     }
     Ok(Parsed { bucket, operation })
 }
@@ -357,7 +392,7 @@ pub fn authorize(principal: &Principal, operation: &Operation) -> Result<(), S3E
             principal.may_read(&query.prefix)
                 && (query.start_after.is_empty() || principal.may_read(&query.start_after))
         }
-        Operation::GetObject { key } | Operation::HeadObject { key } => principal.may_read(key),
+        Operation::GetObject { key, .. } | Operation::HeadObject { key } => principal.may_read(key),
         Operation::DeleteObjects | Operation::GetBucketVersioning | Operation::HeadBucket => true,
         other => other.key().is_some_and(|key| principal.may_write(key)),
     };
@@ -398,7 +433,11 @@ mod tests {
     fn what_our_clients_ask() {
         let key = format!("databases/{DB}/wal_005/000000010000000000000003.lz4");
         let at = |q: &str| format!("/oxarium-backups/{key}{q}");
-        assert_eq!(op("GET", &at("?x-id=GetObject")), Ok(Operation::GetObject { key: key.clone() }));
+        let get = |range| Ok(Operation::GetObject { key: key.clone(), range });
+        assert_eq!(op("GET", &at("?x-id=GetObject")), get(None));
+        let part = |range: &str| op_with("GET", &at(""), &[("range", range)]);
+        assert_eq!(part("bytes=7-7"), get(Some(Range { from: 7, to: Some(7) })));
+        assert_eq!(part("bytes=0-"), get(Some(Range { from: 0, to: None })));
         assert_eq!(op("HEAD", &at("")), Ok(Operation::HeadObject { key: key.clone() }));
         let put = |only_new| Ok(Operation::PutObject { key: key.clone(), only_new });
         assert_eq!(op("PUT", &at("?x-id=PutObject")), put(false));
@@ -508,12 +547,26 @@ mod tests {
             assert_eq!(code(op_with("PUT", key, &[header])), Code::NotImplemented, "{header:?}");
         }
         assert!(op_with("PUT", key, &[("x-amz-storage-class", "STANDARD"), ("x-amz-acl", "private")]).is_ok());
+        for range in ["bytes=-5", "bytes=3-2", "bytes=0-1,3-4", "bytes=+1-2", "bytes=1", "lines=1-2", "bytes=-", ""] {
+            assert_eq!(code(op_with("GET", key, &[("range", range)])), Code::NotImplemented, "{range}");
+        }
+        assert_eq!(code(op_with("HEAD", key, &[("range", "bytes=0-1")])), Code::NotImplemented);
         // "Only where there is none" is for a PUT of an object, not for a read, a part or a list.
         let part = format!("{key}?partNumber=1&uploadId=71774f2e4d70456a91df81a6e1e0d6f9");
         for (method, target) in [("GET", key), ("DELETE", key), ("PUT", part.as_str()), ("HEAD", "/oxarium-backups")] {
             assert!(op(method, target).is_ok(), "{method} {target}");
             assert_eq!(code(op_with(method, target, &[("if-none-match", "*")])), Code::NotImplemented, "{method}");
         }
+    }
+
+    #[test]
+    fn a_range_ends_with_its_object() {
+        let within = |from, to, len| Range { from, to }.within(len);
+        assert_eq!(within(0, None, 10), Some((0, 10)));
+        assert_eq!(within(4, Some(9), 10), Some((4, 6)));
+        assert_eq!(within(4, Some(u64::MAX), 10), Some((4, 6)));
+        assert_eq!(within(9, Some(9), 10), Some((9, 1)));
+        assert_eq!((within(10, None, 10), within(0, None, 0), within(0, Some(5), 0)), (None, None, None));
     }
 
     fn body_of(operation: &Operation, pairs: &[(&str, &str)], payload: Payload) -> Result<Body, Code> {
@@ -523,7 +576,7 @@ mod tests {
     #[test]
     fn bodies_come_with_their_length() {
         let put = Operation::PutObject { key: "a".to_owned(), only_new: false };
-        let get = Operation::GetObject { key: "a".to_owned() };
+        let get = Operation::GetObject { key: "a".to_owned(), range: None };
         let sha = Payload::Sha256([0; 32]);
         assert_eq!(body_of(&put, &[("content-length", "4194")], sha), Ok(Body::Plain { len: 4194 }));
         assert_eq!(body_of(&put, &[("content-length", "0")], sha), Ok(Body::None));
@@ -560,12 +613,10 @@ mod tests {
     #[test]
     fn a_database_asks_only_inside_its_prefix() {
         let db = Principal::Database(Uuid::parse_str(DB).unwrap());
-        let mine = |key: &str| Operation::GetObject { key: format!("databases/{DB}/{key}") };
+        let get = |key: String| Operation::GetObject { key, range: None };
+        let mine = |key: &str| get(format!("databases/{DB}/{key}"));
         assert_eq!(authorize(&db, &mine("wal_005/x")), Ok(()));
-        assert_eq!(
-            authorize(&db, &Operation::GetObject { key: "platform/dump".to_owned() }).unwrap_err().code,
-            Code::AccessDenied
-        );
+        assert_eq!(authorize(&db, &get("platform/dump".to_owned())).unwrap_err().code, Code::AccessDenied);
         let list = |prefix: &str, start_after: &str| {
             Operation::ListObjectsV2(ListQuery {
                 prefix: prefix.to_owned(),
@@ -588,9 +639,11 @@ mod tests {
         let db = Principal::Restored { id, from };
         let key = || format!("databases/{SOURCE}/basebackups_005/x");
         let list = ListQuery { prefix: format!("databases/{SOURCE}/"), ..ListQuery::default() };
-        for read in
-            [Operation::GetObject { key: key() }, Operation::HeadObject { key: key() }, Operation::ListObjectsV2(list)]
-        {
+        for read in [
+            Operation::GetObject { key: key(), range: None },
+            Operation::HeadObject { key: key() },
+            Operation::ListObjectsV2(list),
+        ] {
             assert_eq!(authorize(&db, &read), Ok(()), "{read:?}");
         }
         let upload_id = "0".repeat(32);

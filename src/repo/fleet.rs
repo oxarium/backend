@@ -852,6 +852,19 @@ pub async fn record_instance_reports(
     Ok(InstanceReportOutcome { moved, postgres_changed, routes_changed, apps_changed, router_runs })
 }
 
+/// What these operations of a node are: `(id, kind)`.
+pub async fn operation_kinds(
+    db: impl PgExecutor<'_>,
+    node_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, kind FROM operations WHERE node_id = $1 AND id = ANY($2)")
+        .bind(node_id)
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
 /// Applies operation results for the node's own operations; final states
 /// are immutable. Returns how many operations reached a final state.
 pub async fn record_operation_reports(
