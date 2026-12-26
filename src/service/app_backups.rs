@@ -358,6 +358,7 @@ pub(super) async fn hold(
             service_id: None,
             detail: detail.to_owned(),
             params,
+            fingerprint: None,
         }),
         billing: None,
         end_user: None,
