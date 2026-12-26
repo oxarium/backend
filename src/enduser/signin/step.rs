@@ -23,6 +23,7 @@ use crate::enduser::factors::{
     self, Answers, Ask, Check, Kind, Look, Outcome, Owner, Proof, Slow, Verdict, Writes, Written,
 };
 use crate::enduser::flow::{self, Flow, token_hash};
+use crate::enduser::not_me::{About, App, Button};
 use crate::enduser::pages::{APP_CODE, Page, T, html_to};
 use crate::enduser::provider::Person;
 use crate::enduser::store::{self, Attempt, Login, NewSession, Rehash, Session, User, Way};
@@ -110,9 +111,11 @@ impl<'a> Proven<'a> {
         written: Written,
     ) -> Response {
         if let Then::Password { reset: true, .. } = self.then {
-            notices::password_changed(state, &ctx.tenant, c.lang, self.email, written.passkeys, None);
+            let button = Button::of(state, ctx, c.lang, None, About::PasswordChanged, written.since, self.email);
+            let (passkeys, button) = (written.passkeys, button.as_ref());
+            notices::password_changed(state, &ctx.tenant, c.lang, self.email, passkeys, None, button);
         }
-        let device = notices::device_seen(state, ctx, &mut conn, self.user, self.email, c.lang).await;
+        let device = notices::device_seen(state, ctx, &mut conn, self.user, self.email, c.lang, token).await;
         let cookies = [flow::sso_cookie(token), device];
         let page = continue_flow(state, ctx, &mut conn, c.flow.as_ref(), token, &cookies).await;
         drop(conn);
@@ -455,10 +458,10 @@ impl<'a> Step<'a> {
     }
 
     /// The app that it guards; none: these pages, and with them every app of the workspace.
-    fn app(&self) -> Option<&str> {
+    fn app(&self) -> Option<App<'_>> {
         match &self.whose {
             Whose::Person(_) | Whose::Again(_) => None,
-            Whose::Account { client, .. } => Some(&client.branding.app_name),
+            Whose::Account { client, .. } => Some(client.app()),
         }
     }
 
@@ -521,7 +524,8 @@ impl<'a> Step<'a> {
         page.h1(title);
         page.error(wrong.map(|(text, _)| page.t(text)));
         let ask = page.t(if recovery { T::StepAskRecovery } else { T::StepAsk });
-        page.p(&ask.replace("{name}", self.app().unwrap_or(&ctx.tenant.workspace_name)));
+        let name = self.app().map_or(ctx.tenant.workspace_name.as_str(), |app| app.name);
+        page.p(&ask.replace("{name}", name));
         let devices: Vec<(String, String)> = look
             .devices()
             .zip(1..)
@@ -592,14 +596,12 @@ impl<'a> Step<'a> {
         };
         match factors::settle(self.state, tenant.workspace_id, conn, &self.ask, decide).await? {
             Outcome::Written(done, written) => {
-                if let Some((to, change)) = &written.notice {
-                    notices::second_step(self.state, tenant, lang, to, self.app(), *change);
-                }
+                notices::own_step(self.state, self.ctx, lang, self.app(), &written);
                 Ok((done, written))
             }
             Outcome::Wrong(kind, locked) => {
-                if let Some(to) = locked {
-                    notices::codes_locked(self.state, tenant, lang, &to, self.app());
+                if let Some(locked) = locked {
+                    notices::codes_locked(self.state, self.ctx, lang, self.app(), &locked);
                 }
                 Err(Refusal::Wrong(kind))
             }

@@ -39,6 +39,7 @@ use crate::enduser::authorize::csrf_ok;
 use crate::enduser::ended::{self, Ended};
 use crate::enduser::factors::{Passkey, listed_sql, passkeys_sql};
 use crate::enduser::flow::{self, token_hash};
+use crate::enduser::not_me::{About, Button};
 use crate::enduser::pages::{Lang, MAILED_CODE, Page, T, esc, html};
 use crate::enduser::passkeys::{self, PASSKEY};
 use crate::enduser::signin::{PasswordOutcome, Recheck, check_password};
@@ -49,6 +50,7 @@ use crate::enduser::{connect, device, mail, relay};
 use crate::error::{AppError, AppResult};
 use crate::mailer::Priority;
 use crate::params;
+use crate::repo::enduser::{ProjectName, project_names};
 use crate::state::AppState;
 use crate::wsdb::{Conn, affected, statement};
 
@@ -362,7 +364,7 @@ async fn render(
     };
     let mut ids: Vec<Uuid> = overview.consents.iter().map(|c| c.project_id).collect();
     ids.extend(overview.guarded.iter().map(|account| account.project_id));
-    let names = match crate::repo::enduser::project_names(&state.db, ctx.tenant.workspace_id, &ids).await {
+    let names = match project_names(&state.db, ctx.tenant.workspace_id, &ids).await {
         Ok(names) => names,
         Err(err) => return failure_page(ctx, lang, err.into()),
     };
@@ -458,18 +460,18 @@ async fn render(
     page.end_section();
 
     page.section(a(lang, A::Projects), None);
-    let apps: Vec<&(Uuid, String)> = overview
+    let apps: Vec<&ProjectName> = overview
         .consents
         .iter()
-        .filter_map(|consent| names.iter().find(|(project, _)| *project == consent.project_id))
+        .filter_map(|consent| names.iter().find(|project| project.id == consent.project_id))
         .collect();
     if apps.is_empty() {
         page.p(a(lang, A::NoProjects));
     } else {
         page.rows();
-        for (project, name) in apps {
-            page.row(name, &[]);
-            page.form("/account/consents/withdraw", &csrf, &[("project_id", &project.to_string())]);
+        for project in apps {
+            page.row(&project.name, &[]);
+            page.form("/account/consents/withdraw", &csrf, &[("project_id", &project.id.to_string())]);
             page.button(a(lang, A::Withdraw), None, true);
             page.end_form().end_row();
         }
@@ -936,7 +938,7 @@ pub async fn email_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Err(err) => return failure_page(&ctx, me.lang, err),
     };
     let (text, status, wait) = match move_address(&state, &ctx, &mut me, &pre, &form, &accounts).await {
-        Ok(Moved::To(new, passed)) => return moved(&state, &ctx, me, &old, &new, passed),
+        Ok(Moved::To(new, passed)) => return moved(&state, &ctx, me, (&old, &new), passed, &accounts),
         Ok(Moved::Taken) => {
             let text = a(me.lang, A::EmailInUse);
             return again(&state, &ctx, &mut me, text, StatusCode::CONFLICT).await;
@@ -953,10 +955,17 @@ pub async fn email_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
 }
 
 /// The person has the address `new`: the apps hear of it, and `old` too.
-fn moved(state: &AppState, ctx: &Ctx, me: Me, old: &str, new: &str, passed: Passed) -> Response {
+fn moved(
+    state: &AppState,
+    ctx: &Ctx,
+    me: Me,
+    (old, new): (&str, &str),
+    passed: Passed,
+    accounts: &[Guarded],
+) -> Response {
     let Me { conn, lang, .. } = me;
     drop(conn);
-    passed.tell(state, ctx, lang);
+    passed.moved().tell(state, ctx, lang, accounts);
     relay::relay_soon(state, ctx.tenant.workspace_id);
     if let Some(sender) = mail::sender(state, &ctx.tenant) {
         let (subject, text) = match lang {
@@ -1017,7 +1026,9 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     match result {
         Ok(Some(written)) => {
             written.ended.tell(&state, ctx.tenant.workspace_id).await;
-            crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email, written.passkeys, None);
+            let button = Button::of(&state, &ctx, lang, None, About::PasswordChanged, written.since, &email);
+            let (passkeys, button) = (written.passkeys, button.as_ref());
+            crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email, passkeys, None, button);
             back("password")
         }
         Ok(None) => see_other("/signin", &[flow::clear_sso_cookie()]),
@@ -1136,8 +1147,9 @@ async fn codes_of_accounts(
     match step::passed(state, ctx, me, form, &accounts, needed).await.map_err(failed)? {
         Codes::Right(passed) => {
             me.conn.commit().await.map_err(|err| failed(err.into()))?;
-            accounts.retain(|account| passed.without.contains(&account.project_id));
-            passed.tell(state, ctx, lang);
+            let without = passed.without.clone();
+            passed.tell(state, ctx, lang, &accounts);
+            accounts.retain(|account| without.contains(&account.project_id));
             Ok(accounts)
         }
         Codes::Refused { text, status, wait } => {

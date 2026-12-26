@@ -26,10 +26,11 @@ use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, Ticket, token_hash};
 use crate::enduser::limits::{ADDRESS_FAILURES, Guess, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::mail::{self, Purpose};
+use crate::enduser::not_me::{About, Button};
 use crate::enduser::pages::{Lang, MAILED_CODE, Page, T, form_target, html_to};
 use crate::enduser::store;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
-use crate::enduser::{clients, connect, factors, notices};
+use crate::enduser::{clients, connect, notices};
 use crate::error::AppResult;
 use crate::mailer::Priority;
 use crate::service::enduser_auth::Methods;
@@ -496,18 +497,19 @@ pub(crate) async fn check_password(
         let failed = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES;
         over = failed || now.guarded || now.set_at != set_at;
     }
-    let elsewhere = check.user.as_ref().filter(|_| verified.valid && check.guarded);
-    let elsewhere = elsewhere.map(|user| factors::typed_key(user.id));
+    let elsewhere = check.user.as_ref().filter(|_| verified.valid && check.guarded).map(|user| user.id);
     let Some(user) = check.user.filter(|_| valid && !over) else {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        let tell = store::password_failed(&mut conn, &user_key, &address_key, elsewhere.as_deref()).await?;
+        let (tell, since) = store::password_failed(&mut conn, &user_key, &address_key, elsewhere).await?;
         if tell && let Some(api) = &ctx.api {
             let (state, tenant, project) = (state.clone(), ctx.tenant.clone(), api.project.project_ref.clone());
             let (lang, to) = (ctx.lang(None), email.to_owned());
+            let button = Button::of(&state, ctx, lang, None, About::PasswordElsewhere, since, &to);
             // The answer does not wait for it: how long it takes tells nothing.
             tokio::spawn(async move {
                 if let Ok(Some(client)) = clients::find(&state, tenant.workspace_id, &project).await {
-                    notices::password_elsewhere(&state, &tenant, lang, &to, &client.branding.app_name);
+                    let app = &client.branding.app_name;
+                    notices::password_elsewhere(&state, &tenant, lang, &to, app, button.as_ref());
                 }
             });
         }

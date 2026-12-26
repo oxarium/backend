@@ -625,16 +625,9 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         return end(Failed::Declined);
     }
     let user = match store::link_identity(&mut conn, &waiting.identity(project), true).await {
-        Ok(store::Linking::Linked { user, tell }) => {
+        Ok(store::Linking::Linked { user, tell, since }) => {
             if tell && !user.email.is_empty() {
-                crate::enduser::notices::way_added(
-                    &state,
-                    &ctx.tenant,
-                    c.lang,
-                    &user.email,
-                    &client.branding.app_name,
-                    &name,
-                );
+                crate::enduser::notices::way_added(&state, &ctx, c.lang, client.app(), &name, &user.email, since);
             }
             user
         }

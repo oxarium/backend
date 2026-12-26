@@ -12,7 +12,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
-use crate::enduser::factors::{Passed, Proof, Writes, Written, pages_gate, project_gate};
+use crate::enduser::factors::{Owner, Passed, Proof, Writes, Written, pages_gate, project_gate};
+use crate::enduser::not_me::Since;
 use crate::enduser::passkeys::{PASSKEY, Used, answered_sql};
 use crate::enduser::profile::{self, Metadata, Method, Profile, WayIn, account_of};
 use crate::enduser::token::{AAL1, AAL2};
@@ -245,18 +246,26 @@ pub async fn password_check(
 }
 
 /// Counts a failed password attempt for the user (by email) and the
-/// address. `told` is the key of a mail that this failure sends at most once
-/// a day: `true` when it does now. Without one the same statements run, so
-/// the time it takes tells nothing.
-pub async fn password_failed(conn: &mut Conn, user_key: &str, address_key: &str, told: Option<&str>) -> DbResult<bool> {
+/// address. It was the right password of the person `typed`: they hear of it
+/// by mail at most once a day, and it returns whether they do now and what
+/// the button of that mail needs. Without one the same statements run, so the
+/// time it takes tells nothing.
+pub async fn password_failed(
+    conn: &mut Conn,
+    user_key: &str,
+    address_key: &str,
+    typed: Option<Uuid>,
+) -> DbResult<(bool, Option<Since>)> {
     let mut writes = Writes::default();
     writes.add(
         "INSERT INTO auth_private.attempts (kind, key) VALUES ('password_user', decode($1, 'hex')), \
                                                              ('password_address', decode($2, 'hex'))",
         params![user_key, address_key],
     );
-    let claimed = claim_notice(&mut writes, told);
-    Ok(writes.run(conn).await?.wrote(claimed))
+    let claimed = claim_notice(&mut writes, typed.map(super::factors::typed_key).as_deref());
+    writes.since(Owner::Person(typed.unwrap_or_default()));
+    let written = writes.run(conn).await?;
+    Ok((written.wrote(claimed), written.since))
 }
 
 /// Claims the user's "was this you?" email of the day (auth.md "Limits"):
@@ -470,6 +479,7 @@ pub(crate) fn new_password(writes: &mut Writes, user: Uuid, hash: &str, email: &
         None,
     );
     writes.add(set, params![user, hash, email, session]);
+    writes.since(Owner::Person(user));
     let others = format!("user_id = $1 AND id <> $3::uuid AND {PASSWORD_IS_SET}");
     writes.ends(super::ended::sessions_sql(&others), params![user, hash, session]);
 }
@@ -2208,9 +2218,17 @@ pub struct AccountUpdate<'a> {
 
 /// What [`update_account`] did.
 pub enum Updated {
-    /// Written; the user as it is now, the sessions the sign-out ended, and
-    /// how many passkeys sign in all the same.
-    Done(Box<BearerUser>, crate::enduser::ended::Ended, i64),
+    /// Written.
+    Done {
+        /// As it is now.
+        user: Box<BearerUser>,
+        /// The sessions that the sign-out ended.
+        ended: crate::enduser::ended::Ended,
+        /// How many of them sign in all the same.
+        passkeys: i64,
+        /// What the button of the mail about a new password needs.
+        since: Option<Since>,
+    },
     /// The session is gone: nothing was written.
     Gone,
     /// The metadata changed since it was read: nothing was written.
@@ -2277,7 +2295,7 @@ pub async fn update_account(
     if gated {
         statements.push(statement(&allowed, params![u.project, u.sub, u.session, read]));
     }
-    let (mut sign_out_at, mut count_at) = (None, None);
+    let (mut sign_out_at, mut count_at, mut since_at) = (None, None, None);
     if let Some(hash) = u.hash {
         statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
         // Its own lock, then what it ends.
@@ -2291,6 +2309,9 @@ pub async fn update_account(
             count_at = Some(statements.len());
             statements.push(statement(&count, params![u.project, u.sub, name]));
         }
+        since_at = Some(statements.len());
+        let (since, account) = Since::of(Owner::Account { project: u.project, id: u.sub });
+        statements.push(statement(since, account));
     }
     if let Some(new) = u.metadata {
         statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
@@ -2307,7 +2328,9 @@ pub async fn update_account(
     }
     let ended = crate::enduser::ended::Ended::of(sign_out_at.and_then(|i| results.get(i)))?;
     let passkeys = super::factors::counted(count_at.and_then(|i| results.get(i)))?;
-    Ok(first(results.pop())?.map_or(Updated::Gone, |user| Updated::Done(Box::new(user), ended, passkeys)))
+    let since = Since::read(since_at.and_then(|i| results.get(i)))?;
+    let done = |user| Updated::Done { user: Box::new(user), ended, passkeys, since };
+    Ok(first(results.pop())?.map_or(Updated::Gone, done))
 }
 
 /// The two challenges of `updateUser({ email })` (auth.md "`updateUser`"):
@@ -2923,9 +2946,10 @@ pub struct LinkIdentity<'a> {
 
 /// What [`link_identity`] found.
 pub enum Linking {
-    /// Written: the account's user (as it was before the statement), and
-    /// whether its address hears of it (the first new way in of the day).
-    Linked { user: User, tell: bool },
+    /// Written: the account's user (as it was before the statement), whether
+    /// its address hears of it (the first new way in of the day), and what
+    /// the button of that mail needs.
+    Linked { user: User, tell: bool, since: Option<Since> },
     /// Free to link (only looked at): the account's address (empty for
     /// none), whether it is anonymous, and whether `address` has an account
     /// here. Read in the look itself, so nothing of it travels in a URL.
@@ -3036,11 +3060,17 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
     let lock = format!(
         "SELECT 1 FROM auth.consents c WHERE $3::boolean AND c.project_id = $1 AND {ACCOUNT_ID} = $2 FOR NO KEY UPDATE"
     );
-    let results = conn.run(&[statement(&lock, params![l.project, l.user, write]), statement(&sql, values)]).await?;
+    let mut statements = vec![statement(&lock, params![l.project, l.user, write]), statement(&sql, values)];
+    if write {
+        let (since, account) = Since::of(Owner::Account { project: l.project, id: l.user });
+        statements.push(statement(since, account));
+    }
+    let results = conn.run(&statements).await?;
+    let since = Since::read(results.get(2))?;
     let found = results.get(1).map(rows::<Found>).transpose()?.and_then(|rows| rows.into_iter().next());
     let Some(found) = found else { return Ok(Linking::Gone) };
     Ok(match found.user {
-        Some(user) => Linking::Linked { user, tell: !found.told },
+        Some(user) => Linking::Linked { user, tell: !found.told, since },
         None if !found.ok => Linking::Gone,
         None if !found.may => Linking::NeedsStep,
         None if found.taken => Linking::Taken,

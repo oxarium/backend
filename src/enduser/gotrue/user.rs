@@ -14,6 +14,7 @@ use super::{Error, answer, bearer, body};
 use crate::crypto::random_array;
 use crate::enduser::clients::Client;
 use crate::enduser::limits::Guess;
+use crate::enduser::not_me::{About, Button};
 use crate::enduser::pages::Lang;
 use crate::enduser::passkeys::Site;
 use crate::enduser::signin::{self, PasswordOutcome, Recheck};
@@ -160,14 +161,16 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
-            store::Updated::Done(found, ended, passkeys) => {
+            store::Updated::Done { user: found, ended, passkeys, since } => {
                 drop(conn);
                 ended.tell(state, ctx.tenant.workspace_id).await;
                 if hash.is_some()
                     && let Some(email) = &look.email
                 {
-                    let app = Some(client.branding.app_name.as_str());
-                    notices::password_changed(state, &ctx.tenant, ctx.lang(None), email, passkeys, app);
+                    let (lang, app) = (ctx.lang(None), client.app());
+                    let button = Button::of(state, ctx, lang, Some(app), About::PasswordChanged, since, email);
+                    let (app, button) = (Some(app.name), button.as_ref());
+                    notices::password_changed(state, &ctx.tenant, lang, email, passkeys, app, button);
                 }
                 let mut user = found.user();
                 if let Some(new) = &asked_change {

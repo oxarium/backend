@@ -850,7 +850,7 @@ async fn the_mail_about_a_new_password_counts_the_accounts_passkeys() {
     };
     let told = change(1).await;
     assert!(!told.contains("passkey") && !told.contains("/account"), "{told}");
-    assert!(told.contains("reset your password in Shop now and tell its support"), "{told}");
+    assert!(told.contains("If that was not you, open this page and press the button there."), "{told}");
     passkey(Some(site.a_id), NAME).await;
     let one = "A passkey still signs in to your account. If it is not yours, remove it in Shop or ask its support.";
     let told = change(2).await;

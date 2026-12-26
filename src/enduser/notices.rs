@@ -2,14 +2,20 @@
 //! and "new sign-in from a new device". Both are best effort: a sign-in or
 //! a password change never fails because a notice could not be queued, and
 //! the logs name neither the address nor the user.
+//!
+//! Whoever hears of a change that they did not make has a button for it
+//! ([`super::not_me`]), where the change was a user's and the address is a
+//! confirmed one. The other mails say whom to ask.
 
 use http::HeaderValue;
 use serde::Deserialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::enduser::factors::{Change, Kind};
+use crate::enduser::factors::{Change, Kind, Locked, Written};
 use crate::enduser::flow::{self, token_hash};
+use crate::enduser::mail::Block;
+use crate::enduser::not_me::{About, App, Button, Since, person_since};
 use crate::enduser::pages::Lang;
 use crate::enduser::web::Ctx;
 use crate::enduser::{Tenant, device, mail};
@@ -25,18 +31,41 @@ fn account_url(tenant: &Tenant) -> String {
     format!("{}/account", tenant.issuer)
 }
 
-fn queue(state: &AppState, tenant: &Tenant, to: &str, subject: String, paragraphs: &[&str], what: &str) {
+fn queue(state: &AppState, tenant: &Tenant, to: &str, subject: String, blocks: &[Block<'_>], what: &str) {
     let Some(sender) = mail::sender(state, tenant) else { return };
-    let message = mail::plain_mail(&sender, to, subject, paragraphs, None);
+    let message = mail::blocks_mail(&sender, to, subject, blocks);
     if state.mailer.send(message, Priority::Notice).is_err() {
         tracing::warn!(workspace = %tenant.workspace_id, notice = what, "end-user notice not queued");
     }
 }
 
+/// `body`, then for whoever did not do it the button, or `help` where there
+/// is none, and `more`.
+fn blocks<'a>(body: &'a str, button: Option<&'a Button>, help: &'a str, more: Option<&'a str>) -> Vec<Block<'a>> {
+    let mut blocks = vec![Block::Text(body)];
+    match button {
+        Some(Button { before, text, link, after }) => {
+            blocks.extend([Block::Text(before), Block::Button { text, link }, Block::Text(after)]);
+        }
+        None => blocks.push(Block::Text(help)),
+    }
+    blocks.extend(more.map(Block::Text));
+    blocks
+}
+
 /// "Your password was changed", after a reset or a change on the account
 /// page, or of an account at `app`, whose owner looks after it there. So
-/// many `passkeys` open the account all the same.
-pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, passkeys: i64, app: Option<&str>) {
+/// many `passkeys` open the account all the same. Without a `button` a key or
+/// the support changed it, or nobody has confirmed the address.
+pub fn password_changed(
+    state: &AppState,
+    tenant: &Tenant,
+    lang: Lang,
+    to: &str,
+    passkeys: i64,
+    app: Option<&str>,
+    button: Option<&Button>,
+) {
     let whose = app.unwrap_or(&tenant.workspace_name);
     let page = || account_url(tenant);
     let (subject, body, help, place) = match lang {
@@ -47,7 +76,10 @@ pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str,
                 || format!("If you did not do this, reset your password now and review your account: {}", page()),
                 |app| format!("If you did not do this, reset your password in {app} now and tell its support."),
             ),
-            app.map_or("there".to_owned(), |app| format!("in {app} or ask its support")),
+            app.map_or_else(
+                || format!("on your account page: {}", page()),
+                |app| format!("in {app} or ask its support."),
+            ),
         ),
         Lang::Id => (
             format!("Kata sandi Anda untuk {whose} telah diganti"),
@@ -56,23 +88,25 @@ pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str,
                 || format!("Jika bukan Anda, atur ulang kata sandi sekarang dan periksa akun Anda: {}", page()),
                 |app| format!("Jika bukan Anda, segera atur ulang kata sandi di {app} dan hubungi dukungannya."),
             ),
-            app.map_or("di sana".to_owned(), |app| format!("di {app} atau hubungi dukungannya")),
+            app.map_or_else(
+                || format!("di halaman akun Anda: {}", page()),
+                |app| format!("di {app} atau hubungi dukungannya."),
+            ),
         ),
     };
     let still = match (lang, passkeys) {
         (_, ..=0) => None,
         (Lang::En, 1) => {
-            Some(format!("A passkey still signs in to your account. If it is not yours, remove it {place}."))
+            Some(format!("A passkey still signs in to your account. If it is not yours, remove it {place}"))
         }
         (Lang::En, n) => {
-            Some(format!("{n} passkeys still sign in to your account. If one of them is not yours, remove it {place}."))
+            Some(format!("{n} passkeys still sign in to your account. If one of them is not yours, remove it {place}"))
         }
         (Lang::Id, n) => Some(format!(
-            "{n} passkey masih bisa dipakai untuk masuk ke akun Anda. Jika ada yang bukan milik Anda, hapus {place}."
+            "{n} passkey masih bisa dipakai untuk masuk ke akun Anda. Jika ada yang bukan milik Anda, hapus {place}"
         )),
     };
-    let paragraphs: Vec<&str> = [Some(body), Some(&help), still.as_deref()].into_iter().flatten().collect();
-    queue(state, tenant, to, subject, &paragraphs, "password_changed");
+    queue(state, tenant, to, subject, &blocks(body, button, &help, still.as_deref()), "password_changed");
 }
 
 /// After an address change (auth.md "`updateUser`"), to the address the
@@ -93,12 +127,22 @@ pub fn address_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, 
             "Jika bukan Anda, segera hubungi dukungan aplikasi tersebut.".to_owned(),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "address_changed");
+    queue(state, tenant, to, subject, &blocks(&body, None, &help, None), "address_changed");
 }
 
-/// A new way in to an account (`linkIdentity`), to its address: at most
-/// one a day (the account's events say when it was told last).
-pub fn way_added(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str, provider: &str) {
+/// A new way in to an account of `app` (`linkIdentity`), to its address: at
+/// most one a day (the account's events say when it was told last).
+pub fn way_added(
+    state: &AppState,
+    ctx: &Ctx,
+    lang: Lang,
+    app: App<'_>,
+    provider: &str,
+    to: &str,
+    since: Option<Since>,
+) {
+    let button = Button::of(state, ctx, lang, Some(app), About::ProviderAdded, since, to);
+    let App { name: app, .. } = app;
     let (subject, body, help) = match lang {
         Lang::En => (
             format!("{provider} can now sign in to your {app} account"),
@@ -113,7 +157,7 @@ pub fn way_added(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &
             "Jika bukan Anda, hapus di aplikasi tersebut dan hubungi dukungannya.".to_owned(),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "way_added");
+    queue(state, &ctx.tenant, to, subject, &blocks(&body, button.as_ref(), &help, None), "way_added");
 }
 
 /// An address change to an address that already has an account here (or a
@@ -137,7 +181,7 @@ pub fn address_taken(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, ap
                 .to_owned(),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "address_taken");
+    queue(state, tenant, to, subject, &blocks(&body, None, &help, None), "address_taken");
 }
 
 /// After a contested sign-up was confirmed (auth.md "Sign-up"): two
@@ -167,7 +211,7 @@ pub fn set_a_password(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, a
                 .to_owned(),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "set_a_password");
+    queue(state, tenant, to, subject, &blocks(&body, None, &help, None), "set_a_password");
 }
 
 /// "Was this you?": the password failures that just locked the user out
@@ -186,14 +230,14 @@ pub fn locked_out(state: &AppState, tenant: &Tenant, lang: Lang, to: &str) {
             format!("Jika bukan Anda, tidak ada yang berhasil masuk, tetapi pertimbangkan kata sandi baru: {url}"),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "locked_out");
+    queue(state, tenant, to, subject, &blocks(&body, None, &help, None), "locked_out");
 }
 
 /// "Your password does not sign in to this app": somebody typed the right
 /// password of a person with a second step in the own form of `app`, where it
 /// opens nothing (docs/auth-parity.md section 4, rule 4), at most once a day.
 /// The app hears of a wrong password only.
-pub fn password_elsewhere(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+pub fn password_elsewhere(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str, button: Option<&Button>) {
     let (url, workspace) = (account_url(tenant), &tenant.workspace_name);
     let (subject, body, help) = match lang {
         Lang::En => (
@@ -217,14 +261,31 @@ pub fn password_elsewhere(state: &AppState, tenant: &Tenant, lang: Lang, to: &st
             format!("Jika bukan Anda, ada orang yang tahu kata sandi Anda: segera ganti: {url}"),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "password_elsewhere");
+    queue(state, tenant, to, subject, &blocks(&body, button, &help, None), "password_elsewhere");
+}
+
+/// What somebody did to their own second step or passkeys, in the call that
+/// has `written` it: [`second_step`] with the button.
+pub fn own_step(state: &AppState, ctx: &Ctx, lang: Lang, app: Option<App<'_>>, written: &Written) {
+    let Some((to, change)) = &written.notice else { return };
+    let button = Button::of(state, ctx, lang, app, About::of(*change), written.since, to);
+    second_step(state, &ctx.tenant, lang, to, app.map(|app| app.name), *change, button.as_ref());
 }
 
 /// What happened to the second step or a passkey of an account of `app`
 /// (auth.md "Phase B: the second step", "Phase B: passkeys"), to its
 /// address; without one to the person's own, which are for the workspace's
-/// pages and stand on `/account`.
-pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: Option<&str>, change: Change) {
+/// pages and stand on `/account`. Without a `button` a key or the support did
+/// it, or nobody has confirmed the address.
+pub fn second_step(
+    state: &AppState,
+    tenant: &Tenant,
+    lang: Lang,
+    to: &str,
+    app: Option<&str>,
+    change: Change,
+    button: Option<&Button>,
+) {
     let own = app.is_none();
     let app = app.unwrap_or(&tenant.workspace_name);
     let device = |kind| match (lang, kind) {
@@ -410,45 +471,49 @@ pub fn second_step(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app:
         Lang::Id if passkey => "Passkey Anda ada di halaman akun Anda:",
         Lang::Id => "Langkah kedua Anda ada di halaman akun Anda:",
     };
-    let page = format!("{stands} {}", account_url(tenant));
-    let lines = [body.as_str(), help, page.as_str()];
-    queue(state, tenant, to, subject, &lines[..if own { 3 } else { 2 }], "second_step");
+    let page = own.then(|| format!("{stands} {}", account_url(tenant)));
+    queue(state, tenant, to, subject, &blocks(&body, button, help, page.as_deref()), "second_step");
 }
 
 /// The wrong codes that just locked an account's second step, or without an
 /// `app` the person's own, at most once a day: whoever types them has got
 /// past everything else.
-pub fn codes_locked(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: Option<&str>) {
-    let app = app.unwrap_or(&tenant.workspace_name);
+pub fn codes_locked(state: &AppState, ctx: &Ctx, lang: Lang, app: Option<App<'_>>, locked: &Locked) {
+    let Locked { to, since } = locked;
+    let button = Button::of(state, ctx, lang, app, About::WrongCodes, *since, to);
+    let app = app.map_or(ctx.tenant.workspace_name.as_str(), |app| app.name);
     let (subject, body, help) = match lang {
         Lang::En => (
             format!("Was this you? Wrong codes for your {app} account"),
-            "Someone signed in to your account and typed several wrong codes for its second step. No code of your \
-             authenticator app is taken for a while; your recovery codes still work.",
-            "If this was not you, nobody got past it, but they may know your password: change it as soon as you can.",
+            "Someone signed in to your account and typed several wrong codes for its second step. Nobody got past it, \
+             but they may know your password. No code of your authenticator app is taken for a while; your recovery \
+             codes still work.",
+            "If this was not you, change your password as soon as you can.",
         ),
         Lang::Id => (
             format!("Apakah ini Anda? Kode salah untuk akun {app} Anda"),
-            "Seseorang masuk ke akun Anda lalu beberapa kali memasukkan kode langkah kedua yang salah. Untuk sementara \
-             kode dari aplikasi autentikator Anda tidak diterima; kode pemulihan tetap bisa dipakai.",
-            "Jika bukan Anda, tidak ada yang berhasil melewatinya, tetapi orang itu mungkin tahu kata sandi Anda: \
-             ganti sesegera mungkin.",
+            "Seseorang masuk ke akun Anda lalu beberapa kali memasukkan kode langkah kedua yang salah. Tidak ada yang \
+             berhasil melewatinya, tetapi orang itu mungkin tahu kata sandi Anda. Untuk sementara kode dari aplikasi \
+             autentikator Anda tidak diterima; kode pemulihan tetap bisa dipakai.",
+            "Jika bukan Anda, ganti kata sandi Anda sesegera mungkin.",
         ),
     };
-    queue(state, tenant, to, subject, &[body, help], "codes_locked");
+    queue(state, &ctx.tenant, to, subject, &blocks(body, button.as_ref(), help, None), "codes_locked");
 }
 
 #[derive(Debug, Deserialize)]
 struct Seen {
     known: bool,
     first: bool,
+    since: Option<Since>,
 }
 
-/// After a sign-in: records this browser's device cookie for the user and,
-/// when the workspace asks for it, mails the user if the browser is new
-/// to them. A user's first browser never gets the mail. Returns the cookie
-/// to set (`None` when the browser keeps its cookie or the step failed,
-/// for instance on a database without `auth_0004_users` yet).
+/// After the sign-in that has opened the session of the cookie `session`:
+/// records this browser's device cookie for the user and, when the workspace
+/// asks for it, mails the user if the browser is new to them. A user's first
+/// browser never gets the mail. Returns the cookie to set (`None` when the
+/// browser keeps its cookie or the step failed, for instance on a database
+/// without `auth_0004_users` yet).
 pub async fn device_seen(
     state: &AppState,
     ctx: &Ctx,
@@ -456,6 +521,7 @@ pub async fn device_seen(
     user_id: Uuid,
     email: &str,
     lang: Lang,
+    session: &str,
 ) -> Option<HeaderValue> {
     let presented = flow::token_cookie(&ctx.headers, flow::DEVICE_COOKIE);
     let (token, cookie) = match presented {
@@ -477,9 +543,14 @@ pub async fn device_seen(
                      AND last_seen_at < now() - interval '{DEVICE_DAYS} days'), \
          up AS (INSERT INTO auth_private.devices (user_id, hash) VALUES ($1, decode($2, 'hex')) \
                 ON CONFLICT (user_id, hash) DO UPDATE SET last_seen_at = now()) \
-         SELECT jsonb_build_object('known', known, 'first', first) FROM seen"
+         SELECT jsonb_build_object('known', known, 'first', first, \
+                                   'since', CASE WHEN NOT known AND NOT first THEN ({since}) END) FROM seen",
+        // What was written with the session came with this browser too.
+        since = person_since(
+            "coalesce((SELECT s.created_at FROM auth_private.sessions s WHERE s.token_hash = decode($3, 'hex')), now())"
+        ),
     );
-    let seen: Seen = match conn.query_one(&sql, params![user_id, token_hash(&token)]).await {
+    let seen: Seen = match conn.query_one(&sql, params![user_id, token_hash(&token), token_hash(session)]).await {
         Ok(seen) => seen,
         Err(err) => {
             tracing::warn!(workspace = %ctx.tenant.workspace_id, error = %err, "device cookie not recorded");
@@ -487,29 +558,33 @@ pub async fn device_seen(
         }
     };
     if ctx.tenant.settings.notify_new_device && !seen.known && !seen.first {
-        new_device(state, ctx, email, lang);
+        new_device(state, ctx, email, lang, seen.since);
     }
     cookie
 }
 
-fn new_device(state: &AppState, ctx: &Ctx, to: &str, lang: Lang) {
+fn new_device(state: &AppState, ctx: &Ctx, to: &str, lang: Lang, since: Option<Since>) {
     let tenant = &ctx.tenant;
+    let button = Button::of(state, ctx, lang, None, About::NewBrowser, since, to);
     let when = device::utc_minute(OffsetDateTime::now_utc());
     let browser = device::label(ctx.user_agent());
     let ip = ctx.raw_ip.map(|ip| ip.to_string());
     let place = device::short_ip(ip.as_deref()).unwrap_or_else(|| "-".to_owned());
     let url = account_url(tenant);
-    let (subject, body, help) = match lang {
+    let (subject, body, help, page) = match lang {
         Lang::En => (
             format!("New sign-in to {}", tenant.workspace_name),
             format!("Your account was signed in from a new browser: {browser}, {place}, {when}."),
             format!("If this was not you, change your password and sign out the other sessions: {url}"),
+            format!("Your sessions are on your account page: {url}"),
         ),
         Lang::Id => (
             format!("Login baru ke {}", tenant.workspace_name),
             format!("Akun Anda masuk dari browser baru: {browser}, {place}, {when}."),
             format!("Jika bukan Anda, ganti kata sandi dan keluarkan sesi lain: {url}"),
+            format!("Sesi Anda ada di halaman akun Anda: {url}"),
         ),
     };
-    queue(state, tenant, to, subject, &[&body, &help], "new_device");
+    let page = button.is_some().then_some(page.as_str());
+    queue(state, tenant, to, subject, &blocks(&body, button.as_ref(), &help, page), "new_device");
 }

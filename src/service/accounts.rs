@@ -558,7 +558,7 @@ pub async fn reset_second_step(
     let Reset { meta, notice, person, done } = end_second_step(state, project.workspace_id, owner, &req).await?;
     if let Some((to, change)) = notice {
         let app = Some(client.branding.app_name.as_str());
-        notices::second_step(state, &ctx.tenant, ctx.lang(None), &to, app, change);
+        notices::second_step(state, &ctx.tenant, ctx.lang(None), &to, app, change, None);
     }
     audit(state, caller, &project, "user.second_step_reset", id, meta).await;
     if let Some(person) = person {

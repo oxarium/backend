@@ -209,10 +209,10 @@ async fn link(
         store::Linking::Gone | store::Linking::Linked { .. } => return Err(Error::session_not_found()),
     }
     let user = match store::link_identity(&mut conn, &l, true).await? {
-        store::Linking::Linked { user, tell } => {
+        store::Linking::Linked { user, tell, since } => {
             if tell && !user.email.is_empty() {
-                let (lang, app, name) = (ctx.lang(None), &client.branding.app_name, &configured.record.name);
-                crate::enduser::notices::way_added(state, &ctx.tenant, lang, &user.email, app, name);
+                let (lang, app, name) = (ctx.lang(None), client.app(), &configured.record.name);
+                crate::enduser::notices::way_added(state, ctx, lang, app, name, &user.email, since);
             }
             user
         }

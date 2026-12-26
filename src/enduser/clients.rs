@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::compute::hostnames;
 use crate::domain::EnvironmentKind;
+use crate::enduser::not_me::App;
 use crate::error::AppResult;
 use crate::names::Names;
 use crate::repo;
@@ -137,6 +138,11 @@ pub struct Client {
 impl Client {
     pub fn id(&self) -> &str {
         &self.row.project_ref
+    }
+
+    /// As the mails have it.
+    pub fn app(&self) -> App<'_> {
+        App { project: self.row.project_id, label: &self.row.api_label, name: &self.branding.app_name }
     }
 
     /// What a URI on a former name of this server is now. An app that has not started again since

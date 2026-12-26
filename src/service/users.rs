@@ -134,9 +134,9 @@ async fn with_project_names(state: &AppState, workspace_id: Uuid, mut detail: Va
         // A project deleted since keeps no name; it is left out.
         list.retain_mut(|p| {
             let id = p["id"].as_str().and_then(|s| Uuid::try_parse(s).ok());
-            match names.iter().find(|(pid, _)| Some(*pid) == id) {
-                Some((_, name)) => {
-                    p["name"] = json!(name);
+            match names.iter().find(|project| Some(project.id) == id) {
+                Some(project) => {
+                    p["name"] = json!(project.name);
                     true
                 }
                 None => false,
@@ -314,7 +314,7 @@ pub async fn reset_second_step(
     let tenant = tenant(state, &workspace.slug).await?;
     if let (Some(tenant), Some((to, change))) = (tenant, notice) {
         // Nobody knows the person's language here: English, as for every mail that the console causes.
-        notices::second_step(state, &tenant, Lang::En, &to, None, change);
+        notices::second_step(state, &tenant, Lang::En, &to, None, change, None);
     }
     audit(state, caller, workspace_id, "user.second_step_reset", user_id, meta).await?;
     Ok(done)

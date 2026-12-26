@@ -158,18 +158,16 @@ impl<'a> Call<'a> {
         let decide = |look: &Look| admitted(look).and_then(|()| decide(look));
         let outcome = factors::settle(self.state, self.workspace(), &mut conn, &self.ask, decide).await?;
         drop(conn);
-        let (tenant, lang, app) = (&self.ctx.tenant, self.ctx.lang(None), &self.client.branding.app_name);
+        let (lang, app) = (self.ctx.lang(None), Some(self.client.app()));
         match outcome {
             Outcome::Written(done, mut written) => {
-                if let Some((to, change)) = &written.notice {
-                    notices::second_step(self.state, tenant, lang, to, Some(app), *change);
-                }
+                notices::own_step(self.state, self.ctx, lang, app, &written);
                 std::mem::take(&mut written.ended).tell(self.state, self.workspace()).await;
                 Ok((done, written))
             }
             Outcome::Wrong(kind, locked) => {
-                if let Some(to) = locked {
-                    notices::codes_locked(self.state, tenant, lang, &to, Some(app));
+                if let Some(locked) = locked {
+                    notices::codes_locked(self.state, self.ctx, lang, app, &locked);
                 }
                 Err(wrong_code(kind))
             }

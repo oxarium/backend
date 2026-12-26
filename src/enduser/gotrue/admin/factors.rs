@@ -172,7 +172,7 @@ async fn take<T>(
     written.ended.tell(state, workspace).await;
     if let Some((to, change)) = written.notice {
         let app = Some(client.branding.app_name.as_str());
-        notices::second_step(state, &ctx.tenant, ctx.lang(None), &to, app, change);
+        notices::second_step(state, &ctx.tenant, ctx.lang(None), &to, app, change, None);
     }
     relay::relay_soon(state, workspace);
     Ok((answer, written.results))

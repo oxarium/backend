@@ -712,12 +712,12 @@ async fn link_exchange(
         return Err(unknown());
     }
     let user = match store::link_identity(&mut conn, &waiting.identity(project), true).await? {
-        store::Linking::Linked { user, tell } => {
+        store::Linking::Linked { user, tell, since } => {
             if tell && !user.email.is_empty() {
                 let name = crate::enduser::provider::Configured::of(&ctx.tenant, &waiting.provider)
                     .map_or_else(|| waiting.provider.clone(), |c| c.record.name.to_string());
-                let (lang, app) = (ctx.lang(None), &client.branding.app_name);
-                crate::enduser::notices::way_added(state, &ctx.tenant, lang, &user.email, app, &name);
+                let (lang, app) = (ctx.lang(None), client.app());
+                crate::enduser::notices::way_added(state, ctx, lang, app, &name, &user.email, since);
             }
             user
         }

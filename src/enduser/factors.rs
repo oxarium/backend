@@ -21,6 +21,7 @@ use super::ended::{Ended, ended_row, held_sql, sessions_sql};
 use super::limits::{
     self, ADDRESS_FAILURES, CODE_ATTEMPTS, FAILURE_WINDOW_MIN, STEP_FAILURES, STEP_FAILURES_DAY, USER_FAILURES,
 };
+use super::not_me::Since;
 use super::passkeys::answered_sql;
 use super::store::{Attempt, NewRefresh, OPENING_ANSWER, PERSON_STATUS, REFRESH_DAYS, add_event};
 use super::users::{ACCOUNT_ID, consented, may_act};
@@ -733,8 +734,8 @@ pub enum Verdict<T> {
 /// How a change ended.
 pub enum Outcome<T, E> {
     Written(T, Written),
-    /// The wrong code is counted. With an address, whose owner hears of it: no further one is looked at for a while.
-    Wrong(Kind, Option<String>),
+    /// The wrong code is counted, and who hears that no further one is looked at for a while.
+    Wrong(Kind, Option<Locked>),
     /// Nothing is written.
     Refused(E),
     /// The owner is gone or has withdrawn the consent.
@@ -785,8 +786,8 @@ async fn settle_once<T, E>(
     Ok(Ok(match decide(&look) {
         Ok(Verdict::Write(done, writes)) => Outcome::Written(done, writes.commit(conn).await?),
         Ok(Verdict::Wrong(kind)) => {
-            let locked = wrong(conn, ask, kind).await?;
-            Outcome::Wrong(kind, look.email.filter(|_| locked))
+            let counted = wrong(conn, ask, kind).await?;
+            Outcome::Wrong(kind, counted.told(&look))
         }
         Ok(Verdict::Slow(slow)) => return Ok(Err(slow)),
         Err(refused) => {
@@ -1007,10 +1008,33 @@ const COUNTED: &str = "INSERT INTO auth_private.attempts (kind, key) \
       FROM (VALUES ($1::text, $2::text), ('mfa_address', $3::text)) v (kind, key) \
      WHERE v.key IS NOT NULL";
 
+/// A wrong code that was counted.
+#[derive(Debug)]
+pub struct Counted {
+    /// No further code of the owner is looked at from now on, and they have not heard of it today: somebody has their
+    /// password.
+    pub locks: bool,
+    since: Option<Since>,
+}
+
+/// Whose second step wrong codes have just locked: where they hear of it, and what the button of that mail needs.
+#[derive(Debug)]
+pub struct Locked {
+    pub to: String,
+    pub since: Option<Since>,
+}
+
+impl Counted {
+    /// The owner, whose [`look`] this is, when they hear of it.
+    pub fn told(self, look: &Look) -> Option<Locked> {
+        let to = look.email.clone().filter(|_| self.locks)?;
+        Some(Locked { to, since: self.since })
+    }
+}
+
 /// Writes a wrong code down and commits: one of an authenticator for the owner, a recovery code for the session, both
-/// for the address and at what they answer. `true` when no further code of the owner is looked at from now on and they
-/// have not heard of it today: somebody has their password.
-pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
+/// for the address and at what they answer.
+pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<Counted> {
     let recovery = kind == Kind::RecoveryCode;
     let (answered, data) = ask.answered();
     let (counted, key) = if recovery {
@@ -1018,21 +1042,17 @@ pub async fn wrong(conn: &mut Conn, ask: &Ask, kind: Kind) -> DbResult<bool> {
     } else {
         ("mfa_user", Some(ask.owner_key()))
     };
-    let results = run(
-        conn,
-        vec![
-            part(COUNTED, params![counted, key, ask.address_key()]),
-            part(
-                "UPDATE auth_private.challenges SET attempts = attempts + 1 \
-                  WHERE id = $1 AND kind IN ('factor', 'second_step') AND data = coalesce($2::jsonb, data)",
-                params![answered, data],
-            ),
-            part(LOCKOUT_NOTICE.as_str(), params![ask.owner_key(), ask.owner.key(false), !recovery]),
-            part("COMMIT", Vec::new()),
-        ],
-    )
-    .await?;
-    Ok(results.get(2).is_some_and(|claim| affected(claim) == 1))
+    let mut writes = Writes::default();
+    writes.add(COUNTED, params![counted, key, ask.address_key()]);
+    writes.add(
+        "UPDATE auth_private.challenges SET attempts = attempts + 1 \
+          WHERE id = $1 AND kind IN ('factor', 'second_step') AND data = coalesce($2::jsonb, data)",
+        params![answered, data],
+    );
+    let claim = writes.add(LOCKOUT_NOTICE.as_str(), params![ask.owner_key(), ask.owner.key(false), !recovery]);
+    writes.since(ask.owner);
+    let written = writes.commit(conn).await?;
+    Ok(Counted { locks: written.wrote(claim), since: written.since })
 }
 
 /// Takes the owner's one mail of the day about wrong codes, `$2` their key for it, if `$3` and the count under `$1` now
@@ -1057,6 +1077,8 @@ pub struct Writes {
     ended: Vec<usize>,
     /// What the owner hears of, at which address, and which of them takes one of the day's mails for it.
     notice: Option<(usize, String, Change)>,
+    /// Which of them says when that is ([`Since`]).
+    since: Option<usize>,
     /// Which of them counts passkeys.
     passkeys: Option<usize>,
 }
@@ -1068,6 +1090,8 @@ pub struct Written {
     pub ended: Ended,
     /// What the owner hears of now, and at which address: nothing, or not once more today.
     pub notice: Option<(String, Change)>,
+    /// What the button of that mail needs, where the owner has done it.
+    pub since: Option<Since>,
     /// Passkeys with which the person signs in still, where that was asked ([`Writes::count_passkeys`]).
     pub passkeys: i64,
 }
@@ -1101,8 +1125,15 @@ impl Writes {
         }
         let claimed = |at: usize| results.get(at).is_some_and(|claim| affected(claim) == 1);
         let notice = self.notice.filter(|(at, ..)| claimed(*at)).map(|(_, to, change)| (to, change));
+        let since = Since::read(self.since.and_then(|at| results.get(at)))?;
         let passkeys = counted(self.passkeys.and_then(|at| results.get(at)))?;
-        Ok(Written { results, ended, notice, passkeys })
+        Ok(Written { results, ended, notice, since, passkeys })
+    }
+
+    /// Asks what the button of a mail about these needs. They are a change to what `owner` has.
+    pub fn since(&mut self, owner: Owner) {
+        let (sql, params) = Since::of(owner);
+        self.since = Some(self.add(sql, params));
     }
 
     /// Counts the passkeys with which the person `user` signs in to the pages of that `name`.
@@ -1120,6 +1151,9 @@ impl Writes {
             Change::NewCodes | Change::CodeUsed { .. } | Change::Reset { .. } => {}
         }
         self.mail(owner, look, change);
+        if self.notice.is_some() {
+            self.since(owner);
+        }
     }
 
     /// Writes into the events of an account, not of a person: every project of theirs would read it.

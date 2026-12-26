@@ -133,7 +133,7 @@ async fn a_code_passes_once_and_wrong_ones_count_for_the_account() {
         let factor = look.factor(device.id).unwrap();
         let check = look.check(&app.state.keyring, owner.workspace_id, factor, &device.no_code()).unwrap();
         assert_eq!(check, Check::Wrong, "{n}");
-        assert_eq!(factors::wrong(&mut conn, &anas, Kind::Totp).await.unwrap(), n == 5, "{n}");
+        assert_eq!(factors::wrong(&mut conn, &anas, Kind::Totp).await.unwrap().locks, n == 5, "{n}");
     }
     sql(&mut admin, fresh).await;
     for device in [&phone, &tablet] {
@@ -588,7 +588,8 @@ async fn a_challenge_is_the_sessions_and_a_recovery_code_is_used_up() {
                 let _ = factors::passed(ask, &look, proof).commit(conn).await.unwrap();
             }
             Check::Wrong => {
-                assert!(!factors::wrong(conn, ask, Kind::RecoveryCode).await.unwrap(), "that is no password known");
+                let counted = factors::wrong(conn, ask, Kind::RecoveryCode).await.unwrap();
+                assert!(!counted.locks, "that is no password known");
             }
             Check::Used | Check::Slow(_) | Check::Locked { .. } => conn.rollback().await.unwrap(),
         }
