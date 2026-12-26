@@ -1,0 +1,24 @@
+# A side branch, not for main. What it takes to count the values of a body (src/http/weight.rs), one function alone.
+name: bench-weight
+
+on:
+  push:
+    branches: ["bench/weight*"]
+
+permissions:
+  contents: read
+
+jobs:
+  weight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Measure
+        working-directory: tests/measure/weight
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          cargo build --release --quiet
+          for turn in 1 2 3; do echo "turn $turn"; ./target/release/weight; done
