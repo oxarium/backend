@@ -29,7 +29,7 @@ use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo::audit::Resource;
-use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow, ShownDeployment};
+use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow, ServiceRow, ShownDeployment};
 use crate::repo::{self};
 use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
@@ -149,6 +149,8 @@ struct Plan<'a> {
     source_type: &'a str,
     source_deployment_id: Option<Uuid>,
     source_kind: Option<&'a str>,
+    /// The compose file behind it ([`crate::apps::source`]).
+    app_source_id: Option<Uuid>,
     git: Option<Value>,
     config_text: Option<&'a str>,
     release_command: Option<Value>,
@@ -230,6 +232,7 @@ async fn insert_new(
             source_type: plan.source_type,
             source_deployment_id: plan.source_deployment_id,
             source_kind: plan.source_kind,
+            app_source_id: plan.app_source_id,
             git: plan.git.as_ref(),
             config_text: plan.config_text,
             release_command: plan.release_command.as_ref(),
@@ -718,6 +721,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
             source_type: "images",
             source_deployment_id: None,
             source_kind: None,
+            app_source_id: None,
             git: input.git.clone(),
             config_text: input.config.as_deref(),
             release_command,
@@ -925,6 +929,7 @@ async fn create_build(
         source_type,
         source_deployment_id: None,
         source_kind: None,
+        app_source_id: None,
         git,
         config_text: None,
         release_command: None,
@@ -1037,6 +1042,7 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
             source_type: "deployment",
             source_deployment_id: Some(source.id),
             source_kind: Some("promote"),
+            app_source_id: source.app_source_id,
             git: source.git.clone(),
             config_text: None,
             // Planned and run again against the target's database.
@@ -1127,6 +1133,7 @@ pub async fn rollback(
             source_type: "deployment",
             source_deployment_id: Some(target.id),
             source_kind: Some("rollback"),
+            app_source_id: target.app_source_id,
             git: target.git.clone(),
             config_text: None,
             // No migrations and no release command: a rollback never
@@ -1216,6 +1223,15 @@ pub async fn restart_locked(
         return Ok(None);
     }
     let source = runtimes.iter().find_map(|r| r.deployment_id).or(env.active_deployment_id);
+    // Services of a compose file get their containers from the file that runs now.
+    let of_a_file = |r: &&RuntimeRow| {
+        services.iter().any(|s| s.service_id == r.service_id) && ServiceConfig::from_stored(&r.config).compose.is_some()
+    };
+    let running = runtimes.iter().filter(of_a_file).find_map(|r| r.deployment_id);
+    let app_source_id = match running {
+        Some(id) => repo::compute::deployment(&mut *conn, id).await?.and_then(|d| d.app_source_id),
+        None => None,
+    };
     let row = insert_plan(
         conn,
         state,
@@ -1224,6 +1240,7 @@ pub async fn restart_locked(
             source_type: "deployment",
             source_deployment_id: source,
             source_kind: Some(repo::compute::RESTART_KIND),
+            app_source_id,
             git: None,
             config_text: None,
             release_command: None,

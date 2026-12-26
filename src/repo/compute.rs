@@ -703,6 +703,9 @@ pub struct DeploymentRow {
     pub source_type: String,
     pub source_deployment_id: Option<Uuid>,
     pub source_kind: Option<String>,
+    /// The compose file that it was made from ([`crate::repo::apps`]), also of a restart, a promotion
+    /// and a rollback.
+    pub app_source_id: Option<Uuid>,
     pub trigger: String,
     pub git: Option<Value>,
     /// The migration plan without its files: [`ShownDeployment`] has them.
@@ -735,7 +738,7 @@ impl DeploymentRow {
 macro_rules! deployment_columns {
     () => {
         "id, number, workspace_id, project_id, environment_id, status, status_message, \
-     status_detail, source_type, source_deployment_id, source_kind, trigger, git, \
+     status_detail, source_type, source_deployment_id, source_kind, app_source_id, trigger, git, \
      migration_plan - 'pending' AS migration_plan, release_command, \
      needs_approval, approval_id, schema_newer, variables_version, created_by_type, created_by_id, created_by_name, \
      created_at, started_at, switched_at, finished_at, migrated_at"
@@ -900,6 +903,7 @@ pub struct NewDeployment<'a> {
     pub source_type: &'a str,
     pub source_deployment_id: Option<Uuid>,
     pub source_kind: Option<&'a str>,
+    pub app_source_id: Option<Uuid>,
     pub git: Option<&'a Value>,
     pub config_text: Option<&'a str>,
     pub release_command: Option<&'a Value>,
@@ -948,9 +952,9 @@ pub async fn insert_deployment(conn: &mut PgConnection, d: &NewDeployment<'_>) -
         "INSERT INTO deployments (id, number, workspace_id, project_id, environment_id, status, status_message, \
                                   status_detail, source_type, source_deployment_id, source_kind, git, config_text, \
                                   release_command, needs_approval, schema_newer, created_by_type, created_by_id, \
-                                  created_by_name, finished_at) \
+                                  created_by_name, app_source_id, finished_at) \
          VALUES ($1, (SELECT COALESCE(max(number), 0) + 1 FROM deployments WHERE environment_id = $4), $2, $3, $4, \
-                 $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+                 $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
                  CASE WHEN $5 IN ('failed') THEN now() END) \
          RETURNING ",
         deployment_columns!()
@@ -973,6 +977,7 @@ pub async fn insert_deployment(conn: &mut PgConnection, d: &NewDeployment<'_>) -
     .bind(d.created_by.kind.as_str())
     .bind(d.created_by.id)
     .bind(&d.created_by.name)
+    .bind(d.app_source_id)
     .fetch_one(conn)
     .await
 }
