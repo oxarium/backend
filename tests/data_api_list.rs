@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::data_api::switch_on;
+use common::data_api::{roles, switch_on};
 use common::router::PgTarget;
 use oxarium_backend::db::data_api::objects_sql;
 use oxarium_backend::service::data_api::{DataApiAdvice, advise};
@@ -176,6 +176,8 @@ impl Database {
         let mut conn = PgConnection::connect(&pg.url_for(&name)).await.unwrap();
         run(&mut conn, &format!("ALTER SCHEMA public OWNER TO {name}; GRANT CREATE ON DATABASE {name} TO {name}"))
             .await;
+        // What a test grants before the switch needs them already.
+        roles(&mut conn).await;
         Self { name, pg, conn }
     }
 
