@@ -23,6 +23,8 @@ mod postgres;
 mod secret;
 mod service;
 mod settings;
+#[cfg(test)]
+mod tests;
 mod units;
 mod values;
 mod web;
@@ -31,8 +33,8 @@ mod yaml;
 
 pub use finding::{Code, Finding, Place};
 pub use plan::{
-    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Mount, Plan, Question, Reason, Role, Service,
-    ServiceFile, Tmpfs, Until, Volume, Wait, Wrong,
+    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Plan, Question, Ready, Reason, Role,
+    Service, ServiceFile, Tmpfs, Until, Volume, Wait, Wrong,
 };
 pub use secret::Secret;
 pub use settings::{Ask, Kind, Login, Settings, Source, Translation, Version, Web};

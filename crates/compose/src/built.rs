@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::coolify::{Magic, magic};
 use crate::finding::{Code, Finding, Place, shown};
 use crate::plan::{
-    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Mount, Postgres, Role, Service, ServiceFile, Shape,
-    Tmpfs, Until, Volume, Wait, environment,
+    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Postgres, Role, Service, ServiceFile,
+    Shape, Tmpfs, Until, Volume, Wait, environment,
 };
 use crate::values::{VALUE_MAX, Values};
 use crate::{names, order, postgres, service, units};
@@ -139,28 +139,30 @@ impl Built {
                 image: said.image(),
                 image_place: service.image.as_ref().map_or(service.place, |(_, place)| *place),
                 port,
-                command: said.words(command),
-                args: said.words(args),
-                user: said.user(),
-                groups: said.groups(),
-                working_dir: said.working_dir(),
-                stop_signal: said.stop_signal(),
-                stop_grace_s: said.stop_grace(),
-                shm_bytes,
-                hostname: said.hostname(),
                 names: std::mem::take(&mut names[n]),
-                environment: said.environment(values, all),
-                tmpfs,
-                mounts,
-                files,
                 waits_for: waits.collect(),
                 wave: waves[at],
                 job,
-                health: health(service, image.and_then(|i| i.health.as_ref()).filter(|_| healthy)),
                 cpu_millis: cpu_max_millis.map_or(CPU_MILLIS, |most| most.min(CPU_MILLIS)),
                 cpu_max_millis,
                 memory_bytes: counted.max(MEMORY_MIN).min(memory_max_bytes.unwrap_or(MEMORY_LIMIT_MAX)),
                 memory_max_bytes,
+                inside: Inside {
+                    command: said.words(command),
+                    args: said.words(args),
+                    user: said.user(),
+                    groups: said.groups(),
+                    working_dir: said.working_dir(),
+                    stop_signal: said.stop_signal(),
+                    stop_grace_s: said.stop_grace(),
+                    shm_bytes,
+                    hostname: said.hostname(),
+                    environment: said.environment(values, all),
+                    tmpfs,
+                    mounts,
+                    files,
+                    health: health(service, image.and_then(|i| i.health.as_ref()).filter(|_| healthy)),
+                },
             });
         }
         if built.services.iter().map(bytes).sum::<usize>() > APP_BYTES_MAX {
@@ -242,9 +244,10 @@ impl Built {
 
 /// What the agent is told about a service, without what is short anyway.
 fn bytes(service: &Service) -> usize {
-    let variables = service.environment.iter().map(|(name, value)| name.len() + value.len());
-    let files = service.files.iter().map(|f| f.path.len() + f.content.len());
-    let words = service.command.iter().chain(&service.args).flatten().map(|word| word.len());
+    let inside = &service.inside;
+    let variables = inside.environment.iter().map(|(name, value)| name.len() + value.len());
+    let files = inside.files.iter().map(|f| f.path.len() + f.content.len());
+    let words = inside.command.iter().chain(&inside.args).flatten().map(|word| word.len());
     variables.chain(files).chain(words).sum()
 }
 

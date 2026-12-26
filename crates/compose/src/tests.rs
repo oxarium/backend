@@ -1,9 +1,9 @@
-//! What is made of whole files, seen from outside.
+//! What is made of whole files.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use oxa_compose::{Code, Finding, Given, Image, Plan, Reason, Role, Secret, Settings, Until, Wrong};
+use crate::{Code, Finding, Given, Image, Plan, Reason, Role, Secret, Settings, Until, Wrong};
 
 fn plan(text: &str, given: &Given<'_>) -> Plan {
     Plan::of(text, given).unwrap_or_else(|e| panic!("{e}\n{text}"))
@@ -29,7 +29,7 @@ fn said(all: &[Finding]) -> Vec<String> {
 
 fn environment<'p>(plan: &'p Plan, service: &str) -> BTreeMap<&'p str, &'p str> {
     let service = plan.services.iter().find(|s| s.compose_name == service).unwrap_or_else(|| panic!("no {service}"));
-    service.environment.iter().map(|(name, value)| (&**name, &**value)).collect()
+    service.inside.environment.iter().map(|(name, value)| (&**name, &**value)).collect()
 }
 
 fn web(plan: &Plan) -> Vec<(&str, u16)> {
@@ -92,7 +92,7 @@ fn an_app_of_the_catalogue() {
     let umami = &first.services[0];
     assert!(umami.role == Role::Web && umami.port == Some(3000) && umami.wave == 0 && !umami.job);
     assert_eq!((umami.waits_for[0].service.as_str(), umami.waits_for[0].until), ("db", Until::Healthy));
-    assert_eq!((umami.cpu_millis, umami.memory_bytes, umami.hostname.as_str()), (250, 256 << 20, "umami"));
+    assert_eq!((umami.cpu_millis, umami.memory_bytes, umami.inside.hostname.as_str()), (250, 256 << 20, "umami"));
 
     // Once the project has its values.
     let kept = values(&[("DB_PASSWORD", "s3"), ("APP_SECRET", "abc"), ("LOG", "debug")]);
@@ -120,9 +120,48 @@ fn an_app_of_the_catalogue() {
         assert_eq!(plan.databases[0].reason, Some(reason));
         assert_eq!(plan.services.iter().map(|s| s.wave).collect::<Vec<_>>(), [1, 0]);
         assert_eq!(plan.volumes[0].services, ["db"]);
-        let health = plan.services[1].health.as_ref().unwrap_or_else(|| panic!("no check"));
+        let health = plan.services[1].inside.health.as_ref().unwrap_or_else(|| panic!("no check"));
         assert_eq!((health.interval_s, health.timeout_s, health.retries, health.start_timeout_s), (30, 30, 3, 300));
     }
+}
+
+/// Whatever is installed has the app's own values in it, and nothing that only stands for one.
+#[test]
+fn what_can_be_installed() {
+    let settings = settings(UMAMI_SETTINGS);
+    let given = Given { settings: Some(&settings), catalogue: true, ..Given::default() };
+    let first = plan(UMAMI, &given);
+    assert!(first.errors.is_empty() && first.make.len() == 2);
+    // A password that nobody has made yet is not shown either.
+    let login = first.login.as_ref().unwrap_or_else(|| panic!("no login"));
+    assert_eq!((login.user.as_deref(), login.password.as_deref()), (Some("admin"), None));
+    let stand_in = |text: &str| text.contains("AAAAAAAAAAAAAAAA") || text.contains("app.example");
+    assert!(environment(&first, "umami").values().any(|text| stand_in(text)));
+    assert!(first.ready().is_err());
+
+    let kept = values(&[("DB_PASSWORD", "s3"), ("APP_SECRET", "abc")]);
+    let addresses = names(&[("umami", "https://umami.example.com")]);
+    assert!(plan(UMAMI, &Given { kept: &kept, ..given }).ready().is_err(), "it has no address yet");
+    let given = Given { kept: &kept, addresses: &addresses, ..given };
+    let Ok(ready) = plan(UMAMI, &given).ready() else { panic!("it is not ready") };
+    let started: Vec<_> = ready.containers().map(|(service, inside)| (&*service.name, inside)).collect();
+    assert!(matches!(started[..], [("umami", inside)] if !inside.environment.iter().any(|(_, text)| stand_in(text))));
+    let provided: Vec<_> = ready.provided().map(|(service, access)| (service, &*access.password)).collect();
+    assert_eq!(provided, [("db", "s3")]);
+
+    // Nor one with an error, or with an answer that nothing asks for.
+    let refused = UMAMI.replace("expose: [3000]", "privileged: true");
+    assert!(plan(&refused, &given).ready().is_err());
+    let answers = values(&[("OTHER", "x")]);
+    assert!(plan(UMAMI, &Given { answers: &answers, ..given }).ready().is_err());
+
+    // An app without a web page has no address, and nothing in it says that it had one.
+    let none = self::settings(r#"{"web": [], "values": {"U": {"value": "${url}"}}}"#);
+    let given = Given { settings: Some(&none), ..Given::default() };
+    let Ok(ready) = plan("services: {a: {image: x, environment: ['U=<${U}>']}}", &given).ready() else {
+        panic!("it is not ready")
+    };
+    assert_eq!(environment(&ready, "a")["U"], "<>");
 }
 
 const OWN: &str = "
@@ -191,7 +230,7 @@ fn a_file_of_ones_own() {
     assert_eq!(environment(&first, "web")["ZONE"], "eu");
     let disks: Vec<_> = first.volumes.iter().map(|v| (v.key.as_str(), v.name.as_str())).collect();
     assert_eq!(disks, [("./data", "./data"), ("cache:/data", "cache-data")]);
-    assert!(!first.services[0].mounts[0].copy && first.services[1].mounts[0].copy);
+    assert!(!first.services[0].inside.mounts[0].copy && first.services[1].inside.mounts[0].copy);
 
     // Answered: they are kept, and what is left as it was is not.
     let answers =
@@ -530,7 +569,7 @@ services:
         ]
     );
     assert_eq!(said(&plan.notes), ["app-server volumes[0] disk_added"]);
-    let file = &plan.services[0].files[0];
+    let file = &plan.services[0].inside.files[0];
     assert_eq!((file.path.as_str(), file.mode), ("/start.sh", 0o555));
     assert!(file.content.contains("${NOT_OURS} $(date)"));
 }
@@ -566,9 +605,9 @@ volumes: { named: { name: other } }
     assert_eq!(said(&plan.errors), ["a volumes not_allowed", "a volumes not_allowed"]);
     let shared: Vec<_> = plan.notes.iter().filter(|n| n.code == Code::SharedDisk).collect();
     assert!(shared.len() == 1 && shared[0].service.as_deref() == Some("b"), "{shared:?}");
-    let b = &plan.services[1];
+    let b = &plan.services[1].inside;
     assert_eq!((b.shm_bytes, b.tmpfs.len(), b.tmpfs[0].bytes), (Some(64 << 20), 1, Some(1 << 20)));
-    assert!(plan.services[2].job && plan.services[2].mounts.is_empty());
+    assert!(plan.services[2].job && plan.services[2].inside.mounts.is_empty());
 }
 
 /// What a service has already goes before what the file would call it today.

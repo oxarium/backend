@@ -12,7 +12,7 @@ use crate::secret::Secret;
 use crate::service::Service;
 use crate::settings::{Kind, Source};
 
-/// The address of an app that has none yet.
+/// The address of an app that has not been given one yet.
 const STAND_IN: &str = "https://app.example";
 /// What a container takes as one value.
 pub(crate) const VALUE_MAX: usize = 32 * 1024;
@@ -94,6 +94,8 @@ pub(crate) struct Values<'g> {
     declared: HashMap<String, Arc<str>>,
     /// The service with the app's address.
     first: Option<Arc<str>>,
+    /// The file has been read once, so an app without a `first` has no address at all.
+    learned: bool,
     order: Vec<String>,
     fates: HashMap<String, Fate>,
 }
@@ -101,12 +103,12 @@ pub(crate) struct Values<'g> {
 impl<'g> Values<'g> {
     pub fn new(given: &'g Given<'g>) -> Self {
         let (services, order) = (Vec::new(), Vec::new());
-        Self { given, services, declared: HashMap::new(), first: None, order, fates: HashMap::new() }
+        Self { given, services, declared: HashMap::new(), first: None, learned: false, order, fates: HashMap::new() }
     }
 
     /// Takes over what the first reading of the file has shown.
     pub fn learn(&mut self, services: &[&Service], first: Option<Arc<str>>, names: &Names) {
-        self.first = first;
+        (self.first, self.learned) = (first, true);
         for service in services {
             self.services.push(service.name.clone());
             for variable in &service.environment {
@@ -258,7 +260,8 @@ impl<'g> Values<'g> {
     /// The address of a service, or of the app.
     fn address(&self, service: Option<Arc<str>>, scheme: bool) -> String {
         let of = |name: Arc<str>| self.given.addresses.get(&*name);
-        let url = service.and_then(of).or_else(|| of(self.first.clone()?)).map_or(STAND_IN, |url| url.as_str());
+        let none = if self.learned && self.first.is_none() { "" } else { STAND_IN };
+        let url = service.and_then(of).or_else(|| of(self.first.clone()?)).map_or(none, |url| url.as_str());
         let url = url.trim_end_matches('/');
         if scheme {
             return url.to_owned();

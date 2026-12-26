@@ -2,6 +2,7 @@
 //! their addresses, what a person is asked, and what stands in the way.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::built::{Built, SERVICES_MAX};
@@ -96,7 +97,8 @@ pub struct ImageHealth {
     pub retries: i64,
 }
 
-/// It has values in it, so nothing here can be printed.
+/// It has values in it, so nothing here can be printed. What a container is started with comes out of
+/// a [`Ready`] only.
 pub struct Plan {
     /// The containers, in the order of the file.
     pub services: Vec<Service>,
@@ -120,6 +122,33 @@ pub struct Plan {
     pub login: Option<Login>,
     /// What the app takes in normal use, where its settings or its file say so.
     pub memory_bytes: Option<u64>,
+    /// Every service with an address has been given it.
+    addressed: bool,
+}
+
+/// A plan that can be installed. Nothing stands in its way, and every value in it is the app's own:
+/// while a [`Plan`] has something to make, or no address yet, stand-ins are in it, and they are the
+/// same everywhere.
+pub struct Ready(Plan);
+
+impl Ready {
+    /// The containers in the order of the file, and what each one is started with.
+    pub fn containers(&self) -> impl Iterator<Item = (&Service, &Inside)> {
+        self.0.services.iter().map(|service| (service, &service.inside))
+    }
+
+    /// The databases that are provided, by their names in the file.
+    pub fn provided(&self) -> impl Iterator<Item = (&str, &DatabaseAccess)> {
+        self.0.databases.iter().filter_map(|database| Some((&*database.service, database.access.as_ref()?)))
+    }
+}
+
+impl Deref for Ready {
+    type Target = Plan;
+
+    fn deref(&self) -> &Plan {
+        &self.0
+    }
 }
 
 /// One container.
@@ -132,6 +161,27 @@ pub struct Service {
     pub image_place: Place,
     /// The port of its web page.
     pub port: Option<u16>,
+    /// The names that lead to it inside of the app, its own first.
+    pub names: Vec<String>,
+    pub waits_for: Vec<Wait>,
+    /// It starts when all services with a smaller number have.
+    pub wave: usize,
+    /// It runs once, to its end.
+    pub job: bool,
+    /// What it counts when somebody reckons what fits on a server, and its share while the CPUs are
+    /// busy.
+    pub cpu_millis: u32,
+    /// The file's own cap.
+    pub cpu_max_millis: Option<u32>,
+    /// What it counts when somebody reckons what fits on a server, and no limit.
+    pub memory_bytes: u64,
+    /// The file's own limit. None: it may take what the server has, as with Docker Compose.
+    pub memory_max_bytes: Option<u64>,
+    pub(crate) inside: Inside,
+}
+
+/// What a container is started with. The app's values are in it.
+pub struct Inside {
     /// What replaces the image's `ENTRYPOINT` and `CMD`.
     pub command: Option<Vec<Arc<str>>>,
     /// What replaces the image's `CMD` alone.
@@ -143,28 +193,12 @@ pub struct Service {
     pub stop_grace_s: Option<u32>,
     pub shm_bytes: Option<u64>,
     pub hostname: String,
-    /// The names that lead to it inside of the app, its own first.
-    pub names: Vec<String>,
     pub environment: Vec<(Arc<str>, Arc<str>)>,
     pub tmpfs: Vec<Tmpfs>,
     pub mounts: Vec<Mount>,
     pub files: Vec<ServiceFile>,
-    pub waits_for: Vec<Wait>,
-    /// It starts when all services with a smaller number have.
-    pub wave: usize,
-    /// It runs once, to its end.
-    pub job: bool,
     /// None: its web port has to answer, and without one it is enough that it runs.
     pub health: Option<Health>,
-    /// What it counts when somebody reckons what fits on a server, and its share while the CPUs are
-    /// busy.
-    pub cpu_millis: u32,
-    /// The file's own cap.
-    pub cpu_max_millis: Option<u32>,
-    /// What it counts when somebody reckons what fits on a server, and no limit.
-    pub memory_bytes: u64,
-    /// The file's own limit. None: it may take what the server has, as with Docker Compose.
-    pub memory_max_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +274,7 @@ pub struct Database {
     /// None: it is provided. Otherwise its container runs, and this is why.
     pub reason: Option<Reason>,
     /// What a provided one needs.
-    pub access: Option<DatabaseAccess>,
+    pub(crate) access: Option<DatabaseAccess>,
 }
 
 pub struct DatabaseAccess {
@@ -305,6 +339,12 @@ pub enum Wrong {
 }
 
 impl Plan {
+    /// Err: something stands in its way, or has still to be made.
+    pub fn ready(self) -> Result<Ready, Box<Self>> {
+        let open = !(self.errors.is_empty() && self.wrong.is_empty() && self.make.is_empty());
+        if open || !self.addressed { Err(Box::new(self)) } else { Ok(Ready(self)) }
+    }
+
     /// Err: what Docker Compose would refuse as well.
     pub fn of(text: &str, given: &Given<'_>) -> Result<Self, Finding> {
         let tree = Tree::read(text)?;
@@ -335,7 +375,10 @@ impl Plan {
         let built = Built::of(&shape, &values, given, &all, &mut notes, &mut errors);
 
         let login = given.settings.and_then(|s| s.login.as_ref()).map(|login| {
-            let value = |name: &str| values.value(name, true).or_else(|| values.default(name).map(Into::into));
+            let value = |name: &str| {
+                let known = !told.make.iter().any(|(made, _)| made == name);
+                known.then(|| values.value(name, true).or_else(|| values.default(name).map(Into::into)))?
+            };
             let filled = |text: &String| Some(values::filled(text, value).into_owned()).filter(|t| !t.is_empty());
             Login {
                 user: login.user.as_ref().and_then(filled),
@@ -344,6 +387,7 @@ impl Plan {
             }
         });
         let choices = |door: &Door| Web { service: door.service.to_string(), port: door.port, path: None };
+        let addressed = shape.web.iter().all(|web| given.addresses.contains_key(&web.service));
         Ok(Self {
             services: built.services,
             volumes: built.volumes,
@@ -359,6 +403,7 @@ impl Plan {
             keep: told.keep,
             login,
             memory_bytes: built.memory_bytes,
+            addressed,
         })
     }
 }
