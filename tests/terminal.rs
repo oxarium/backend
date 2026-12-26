@@ -775,7 +775,7 @@ async fn a_pause_holds_the_output_but_never_both_ways() {
 async fn a_server_hears_of_the_end_before_it_has_read_everything() {
     let _ = logs();
     let s = Site::start().await;
-    hurry(&s.app, Pace { ping: Duration::from_millis(100), ..Pace::default() });
+    hurry(&s.app, Pace { stuck: Duration::from_millis(100), ..Pace::default() });
     let at = listen(&s.app).await;
     let (mut person, server) = joined(&s, at, &s.owner.auth, s.staging).await;
     let much = Message::Binary([&[0], &[5; 32 * 1024][..]].concat().into());
