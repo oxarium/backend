@@ -14,6 +14,8 @@ use crate::{names, order, postgres, service, units};
 
 /// Containers of one app.
 pub(crate) const SERVICES_MAX: usize = 30;
+/// Names that lead to the databases which an app is given. Each of its containers knows them all.
+const DATABASE_NAMES_MAX: usize = 32;
 /// What the agent takes for one container.
 const VOLUMES_MAX: usize = 32;
 const TMPFS_MAX: usize = 16;
@@ -75,6 +77,11 @@ impl Built {
                 }
             };
             built.databases.push(Database { service: service.name.to_string(), reason, access });
+        }
+        let named = built.databases.iter().filter_map(|db| db.access.as_ref()).map(|access| access.names.len());
+        if named.sum::<usize>() > DATABASE_NAMES_MAX {
+            let message = "Its databases have more than 32 names together";
+            errors.push(Finding { service: None, key: Some("services".into()), ..not_allowed(message.to_owned()) });
         }
         let containers: Vec<usize> = (0..started.len()).filter(|n| !shape.provided(*n)).collect();
         if containers.len() > SERVICES_MAX {
@@ -161,7 +168,7 @@ impl Built {
                     tmpfs,
                     mounts,
                     files,
-                    health: health(service, image.and_then(|i| i.health.as_ref()).filter(|_| healthy)),
+                    health: said.health(image.and_then(|i| i.health.as_ref()).filter(|_| healthy)),
                 },
             });
         }
@@ -247,7 +254,8 @@ fn bytes(service: &Service) -> usize {
     let inside = &service.inside;
     let variables = inside.environment.iter().map(|(name, value)| name.len() + value.len());
     let files = inside.files.iter().map(|f| f.path.len() + f.content.len());
-    let words = inside.command.iter().chain(&inside.args).flatten().map(|word| word.len());
+    let check = inside.health.iter().map(|health| &health.command);
+    let words = inside.command.iter().chain(&inside.args).chain(check).flatten().map(|word| word.len());
     variables.chain(files).chain(words).sum()
 }
 
@@ -383,12 +391,18 @@ impl Said<'_> {
     }
 
     fn words(&mut self, words: Option<Words>) -> Option<Words> {
-        let all = words.iter().flatten();
-        let fits = words.as_ref().is_none_or(|w| w.len() <= WORDS_MAX);
-        if !fits || all.into_iter().any(|word| word.len() > WORD_BYTES_MAX || word.contains('\0')) {
+        if words.as_ref().is_some_and(|words| !is_command(words)) {
             self.wrong("command", "A command can have 256 words, 64 KiB each");
         }
         words
+    }
+
+    fn health(&mut self, image: Option<&ImageHealth>) -> Option<Health> {
+        let health = health(self.service, image)?;
+        if !is_command(&health.command) {
+            self.wrong("healthcheck.test", "A command can have 256 words, 64 KiB each");
+        }
+        Some(health)
     }
 
     fn user(&mut self) -> Option<Arc<str>> {
@@ -514,6 +528,10 @@ impl Said<'_> {
             }
         }
     }
+}
+
+fn is_command(words: &[Arc<str>]) -> bool {
+    words.len() <= WORDS_MAX && !words.iter().any(|word| word.len() > WORD_BYTES_MAX || word.contains('\0'))
 }
 
 /// The name or the number of a user or a group.

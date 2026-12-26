@@ -704,3 +704,25 @@ fn a_name_is_one_that_a_variable_can_have() {
     assert_eq!(said(&one.errors), ["- - not_allowed"]);
     assert_eq!(one.errors[0].place.map(|place| place.line), Some(5));
 }
+
+#[test]
+fn what_a_server_would_refuse_is_said_before() {
+    let check = |test: &str| format!("services:\n  app:\n    image: nginx:1\n    healthcheck: {{ test: {test} }}\n");
+    assert_eq!(said(&plan(&check(r#"[CMD, "a", "b"]"#), &Given::default()).errors), [""; 0]);
+    let many = format!("[CMD{}]", ", a".repeat(257));
+    for test in [r#"[CMD, "a\0b"]"#, &many] {
+        assert_eq!(said(&plan(&check(test), &Given::default()).errors), ["app healthcheck.test not_allowed"]);
+    }
+    let aliases = |first: char, n: usize| (0..n).map(|n| format!("{first}{n}")).collect::<Vec<_>>().join(", ");
+    let databases = |n: usize| {
+        let one = |name: char| {
+            let login = format!("{{ POSTGRES_USER: {name}{name}, POSTGRES_PASSWORD: x }}");
+            let networks = format!("{{ default: {{ aliases: [{}] }} }}", aliases(name, n));
+            format!("  {name}:\n    image: postgres:18\n    environment: {login}\n    networks: {networks}\n")
+        };
+        format!("services:\n  app: {{ image: 'nginx:1' }}\n{}{}", one('a'), one('b'))
+    };
+    let given = Given { databases: true, ..Given::default() };
+    assert_eq!(said(&plan(&databases(15), &given).errors), [""; 0], "with their own names these are 32");
+    assert_eq!(said(&plan(&databases(16), &given).errors), ["- services not_allowed"]);
+}
