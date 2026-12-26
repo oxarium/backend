@@ -86,7 +86,7 @@ impl Built {
             notes.extend(service.notes.iter().cloned());
             errors.extend(service.errors.iter().cloned());
             let mut said = Said { service, notes, errors };
-            let image = service.image.as_ref().and_then(|(text, _)| given.images.get(&**text));
+            let image = given.image(service);
             let web = shape.web.iter().position(|web| *web.service == *service.name);
             let port = web.map(|at| shape.web[at].port);
             let quiet = service.ports.is_empty() && service.expose.is_empty() && service.health.is_none();

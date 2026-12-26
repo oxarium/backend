@@ -37,6 +37,16 @@ pub struct Given<'g> {
     pub addresses: &'g BTreeMap<String, String>,
     /// What is known of the images, by their text in the file.
     pub images: &'g BTreeMap<String, Image>,
+    /// The same by the names of the services in the file, and it goes before the other: a restart keeps
+    /// the images that a service has, whatever the file would call them today.
+    pub images_of: &'g BTreeMap<String, Image>,
+}
+
+impl Given<'_> {
+    pub(crate) fn image(&self, service: &service::Service) -> Option<&Image> {
+        let by_text = || service.image.as_ref().and_then(|(text, _)| self.images.get(&**text));
+        self.images_of.get(&*service.name).or_else(by_text)
+    }
 }
 
 impl Default for Given<'_> {
@@ -57,6 +67,7 @@ impl Default for Given<'_> {
             names: &NAMES,
             addresses: &NAMES,
             images: &IMAGES,
+            images_of: &IMAGES,
         }
     }
 }
@@ -492,10 +503,7 @@ impl<'f> Shape<'f> {
             .filter(|n| !self.provided(*n) && !self.awaited(*n, service::Condition::Completed))
             .map(|n| self.services[n])
             .collect();
-        let ports = |service: &service::Service| {
-            let image = service.image.as_ref().and_then(|(text, _)| given.images.get(&**text));
-            image.map_or(Vec::new(), |image| image.ports.clone())
-        };
+        let ports = |service: &service::Service| given.image(service).map_or(Vec::new(), |image| image.ports.clone());
         let found = if given.catalogue { web::Doors::default() } else { web::find(text, &able, &ports) };
         self.choices = found.choices;
         let Some(settled) = given.settings.and_then(|s| s.web.as_ref()) else {
@@ -556,8 +564,13 @@ impl<'f> Shape<'f> {
             };
             self.errors.push(open("web".into(), message));
         }
-        for (name, _) in told.wrong.iter().filter(|(_, wrong)| *wrong == Wrong::Missing) {
-            self.errors.push(open(format!("values.{name}"), "This needs an answer"));
+        for (name, wrong) in &told.wrong {
+            let message = match wrong {
+                Wrong::Missing => "This needs an answer",
+                Wrong::Unfit => "This answer does not have the form that is asked for",
+                Wrong::Unknown => continue,
+            };
+            self.errors.push(open(format!("values.{name}"), message));
         }
         let postgres = |name: &str| {
             let at = self.services.iter().position(|s| *s.name == *name);

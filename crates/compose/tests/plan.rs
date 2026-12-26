@@ -229,6 +229,10 @@ fn answers_that_cannot_be_taken() {
         wrong(&[("N", ""), ("ADMIN_EMAIL", "a@b"), ("L", "a\0")]),
         [is("N", Wrong::Missing), is("L", Wrong::Unfit)]
     );
+    // Both are said among the errors as well, for whoever looks before the install.
+    let answers = values(&[("N", "one"), ("X", "")]);
+    let errors = plan(file, &Given { settings: Some(&settings), answers: &answers, ..Given::default() }).errors;
+    assert_eq!(said(&errors), ["- values.N needs_answer", "- values.ADMIN_EMAIL needs_answer"]);
     // An answer that breaks the file is said where it stands, and without it.
     let file = "services: {a: {image: x, ports: ['${P:-80}:80'], cpus: '${CPUS:-1}'}}";
     let answers = values(&[("CPUS", "many-hunter2")]);
@@ -501,6 +505,17 @@ volumes: { named: { name: other } }
     let b = &plan.services[1];
     assert_eq!((b.shm_bytes, b.tmpfs.len(), b.tmpfs[0].bytes), (Some(64 << 20), 1, Some(1 << 20)));
     assert!(plan.services[2].job && plan.services[2].mounts.is_empty());
+}
+
+/// What a service has already goes before what the file would call it today.
+#[test]
+fn images_of_services() {
+    let of = |volume: &str| Image { volumes: vec![volume.into()], ..Image::default() };
+    let images = BTreeMap::from([("x:2".to_owned(), of("/new"))]);
+    let images_of = BTreeMap::from([("a".to_owned(), of("/old"))]);
+    let given = Given { images: &images, images_of: &images_of, ..Given::default() };
+    let plan = plan("services: {a: {image: 'x:${V:-2}'}, b: {image: 'x:${V:-2}'}}", &given);
+    assert_eq!(plan.volumes.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(), ["a:/old", "b:/new"]);
 }
 
 #[test]
