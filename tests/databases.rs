@@ -1922,14 +1922,17 @@ async fn a_database_that_slept_for_days_has_missed_no_backup() {
     c.report_one(&c.db_node, instance, "sleeping").await;
     assert!(database_alerts(&c.app.state).await.is_empty(), "asleep");
     assert!(awake().await.is_empty(), "woken: the backup of five days ago held everything until last night");
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], true);
     reports(Some(120), None);
     assert_eq!(awake().await, missed, "an agent that does not say so");
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], false);
     reports(Some(120), Some(27));
     assert_eq!(awake().await, missed, "awake since, and the next night brought none");
     reports(Some(1), Some(27));
     assert!(awake().await.is_empty(), "a backup after it");
     reports(None, Some(20));
     assert_eq!(awake().await, missed, "of a backup that is no longer there it says nothing");
+    assert_eq!(c.get_db(id).await["backup"]["healthy"], false);
     c.drop_test_databases().await;
 }
 
