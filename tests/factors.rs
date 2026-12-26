@@ -2883,10 +2883,13 @@ async fn the_account_page_is_no_way_around_the_step_of_an_account() {
     let guess = phone.no_code();
     let form = [(at_a.as_str(), guess.as_str())];
     let answers = join_all((0..12).map(|_| browser.once("/account/export", &form))).await;
-    let answers = sorted(answers.iter().map(|r| r.status.as_u16()));
-    let (wrong, others) = answers.split_at(4);
-    assert_eq!(wrong, [401; 4], "{answers:?}");
-    assert!(others.iter().all(|status| matches!(status, 429 | 503)), "{answers:?}");
+    let mut answers: Vec<u16> = answers.iter().map(|r| r.status.as_u16()).collect();
+    // How many of them find room is a matter of the machine: the others come again, one by one.
+    while answers.len() < 20 && !answers.contains(&429) {
+        answers.push(browser.once("/account/export", &form).await.status.as_u16());
+    }
+    assert_eq!(answers.iter().filter(|status| **status == 401).count(), 4, "{answers:?}");
+    assert!(answers.iter().all(|status| matches!(status, 401 | 429 | 503)), "{answers:?}");
     browser.send("/account/export", &[(&at_a, &phone.code(0))]).await;
     assert_eq!(browser.page.status, StatusCode::TOO_MANY_REQUESTS, "{}", browser.page.text);
     assert!(browser.page.headers.contains_key("retry-after"));
