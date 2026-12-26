@@ -5,9 +5,10 @@
 //! answers all the while, and the budget is whole again afterwards.
 //!
 //! The service runs in a process of its own (this binary again, [`attacked`]), and that process's peak memory
-//! is the measure: what the attackers hold here is not the service's. Where the test may make a group of the
-//! kernel's (`OXA_DATA_TEST_CGROUP`), the process has one, and what the kernel holds for it is counted too: its
-//! sockets' buffers most of all. One test, the phases in turn.
+//! is the measure: what the attackers hold here is not the service's. The pages of its program do not count: the
+//! kernel drops them when it needs the room, and a test has more of them than the service. Where the test may make a
+//! group of the kernel's (`OXA_DATA_TEST_CGROUP`), the process has one, and what the kernel holds for it is counted
+//! too: its sockets' buffers most of all, which have a limit of their own here. One test, the phases in turn.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr, clippy::print_stdout)]
 
@@ -33,9 +34,12 @@ use tokio::time::Instant;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const LIMIT_MIB: u64 = 48;
+const LIMIT_MIB: u64 = 40;
 /// With two projects attacked at once: what the service's container has.
 const CONTAINER_MIB: u64 = 64;
+/// What the kernel holds for its sockets stays under this: half of the 91 MiB that it has for all connections of a
+/// server of 1 GB, and less than it takes there without holding the others back.
+const SOCKETS_MIB: u64 = 45;
 const ATTACKERS: usize = 1000;
 /// Connections of each project to the database.
 const POOL: usize = 8;
@@ -104,16 +108,26 @@ impl Target {
         self.free().0
     }
 
-    fn mib(&self, field: &str) -> u64 {
+    fn kib(&self, field: &str) -> u64 {
         let status = std::fs::read_to_string(format!("/proc/{}/status", self.process.id())).unwrap();
-        let line = status.lines().find(|l| l.starts_with(field)).unwrap();
-        let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-        kib / 1024
+        // One that has ended has none of them.
+        let line = status.lines().find(|l| l.starts_with(field)).expect("the service's process has ended");
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
     }
 
-    /// The peak counts from here (`5`: reset VmHWM to VmRSS).
-    fn new_peak(&self) {
+    fn mib(&self, field: &str) -> u64 {
+        self.kib(field) >> 10
+    }
+
+    /// The peak counts from here (`5`: reset VmHWM to VmRSS). Beside it: the pages of its program now, in KiB.
+    fn new_peak(&self) -> u64 {
         std::fs::write(format!("/proc/{}/clear_refs", self.process.id()), "5").unwrap();
+        self.kib("RssFile:")
+    }
+
+    /// The most that it held since then, in MiB. More pages of its program since then count as its own.
+    fn peak(&self, program: u64) -> u64 {
+        self.kib("VmHWM:").saturating_sub(program) >> 10
     }
 
     /// The processor time it has had, in ticks of 10 ms.
@@ -354,16 +368,16 @@ async fn slow_sender(
     }
 }
 
-/// Asks project `who` for a large page and reads nothing for `quiet`; then whether the server had closed the
-/// connection by then (all that is left is read; an end within a second means it was closed) and
-/// the status it answered.
-async fn reads_nothing(addr: SocketAddr, who: &'static str, quiet: Duration) -> (u16, bool) {
+/// Asks project `who` for a page of `rows` large rows and reads nothing for `quiet`; then whether the server had
+/// closed the connection by then (all that is left is read; an end within a second means it was closed) and the
+/// status it answered.
+async fn reads_nothing(addr: SocketAddr, who: &'static str, rows: usize, quiet: Duration) -> (u16, bool) {
     let socket = TcpSocket::new_v4().unwrap();
     // A small window: the answer stays on the server's side.
     socket.set_recv_buffer_size(4096).unwrap();
     let Ok(mut s) = socket.connect(addr).await else { return (0, false) };
     let req = format!(
-        "GET /rest/v1/big?select=id,body HTTP/1.1\r\nhost: {who}.apps.test\r\napikey: pk{who}\r\n\
+        "GET /rest/v1/big?select=id,body&limit={rows} HTTP/1.1\r\nhost: {who}.apps.test\r\napikey: pk{who}\r\n\
          connection: close\r\n\r\n"
     );
     if s.write_all(req.as_bytes()).await.is_err() {
@@ -579,7 +593,7 @@ impl Range {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.target.new_peak();
+        let program = self.target.new_peak();
         self.target.free();
         let watch = self.target.group.clone().map(Watch::start);
         let ticks = self.target.ticks();
@@ -601,17 +615,20 @@ impl Range {
             Some(b) => Some(b.await.unwrap()),
             None => None,
         };
-        let peak = self.target.mib("VmHWM:");
+        let peak = self.target.peak(program);
         let ticks = self.target.ticks() - ticks;
         let used = (BYTES - self.target.free().1.min(BYTES)) >> 10;
         if let Some([all, sockets, own]) = watch.map(Watch::end) {
             eprintln!("{what}: the group at its most {all}; the most in sockets {sockets}; the most without {own}");
+            let mib = sockets.sockets >> 10;
+            self.expect(mib < SOCKETS_MIB, format!("{what}: {mib} MiB in the buffers of its sockets"));
         }
         self.whole_again(what).await;
         let rss = self.target.mib("VmRSS:");
         eprintln!(
-            "{what}: VmHWM {peak} MiB, VmRSS {rss} MiB afterwards, {used} KiB of the budget in use at the most, \
-             {} ms of the processor",
+            "{what}: the process at its most {peak} MiB and {} of its program, VmRSS {rss} MiB afterwards, {used} KiB \
+             of the budget in use at the most, {} ms of the processor",
+            program >> 10,
             ticks * 10
         );
         self.expect(peak < limit, format!("{what}: a peak of {peak} MiB"));
@@ -626,6 +643,9 @@ impl Range {
     }
 }
 
+/// The rows of `big`: 2 MB.
+const ROWS: usize = 1000;
+
 /// The two projects in turn.
 fn who(i: usize) -> &'static str {
     if i.is_multiple_of(2) { "a" } else { "b" }
@@ -635,7 +655,7 @@ fn who(i: usize) -> &'static str {
 async fn pages_of_two(range: &mut Range, what: &str) {
     let addr = range.addr;
     let quiet = Duration::from_secs(5);
-    let outcomes = range.phase(what, CONTAINER_MIB, false, |i| reads_nothing(addr, who(i), quiet)).await;
+    let outcomes = range.phase(what, CONTAINER_MIB, false, |i| reads_nothing(addr, who(i), ROWS, quiet)).await;
     eprintln!("{what}: answers {}", tally(&outcomes.iter().map(|o| o.0).collect::<Vec<_>>()));
 }
 
@@ -711,7 +731,7 @@ async fn a_thousand_connections_do_not_take_the_memory() {
     let addr = target.addr;
     // Both projects loaded before the attacks: B's first answer is not a cold one.
     assert_eq!(ask_b(addr).await.0, 200);
-    let (status, _) = reads_nothing(addr, "a", Duration::ZERO).await;
+    let (status, _) = reads_nothing(addr, "a", ROWS, Duration::ZERO).await;
     assert_eq!(status, 200, "a large page answers");
     let mut range = Range { addr, target, attackers, found: Vec::new() };
     range.whole_again("before").await;
@@ -762,7 +782,7 @@ async fn a_thousand_connections_do_not_take_the_memory() {
 
     // Large pages that nobody reads; past 30 s their connections are closed.
     let quiet = UNREAD + Duration::from_secs(5);
-    let outcomes = range.phase("pages not read", LIMIT_MIB, true, |_| reads_nothing(addr, "a", quiet)).await;
+    let outcomes = range.phase("pages not read", LIMIT_MIB, true, |_| reads_nothing(addr, "a", ROWS, quiet)).await;
     let statuses: Vec<u16> = outcomes.iter().map(|o| o.0).collect();
     let stuck_open = outcomes.iter().filter(|o| o.0 == 200 && !o.1).count();
     eprintln!("pages not read: answers {}, {stuck_open} still open after {quiet:?}", tally(&statuses));
@@ -771,6 +791,15 @@ async fn a_thousand_connections_do_not_take_the_memory() {
     range.expect(odd <= attackers / 100, format!("pages: {}", tally(&statuses)));
     range.expect(statuses.contains(&503), "the budget turned no page away".to_owned());
     range.expect(stuck_open == 0, format!("{stuck_open} answers not taken for {UNREAD:?} keep their connections"));
+
+    // Smaller ones, one after the other: there is room in the budget for each when it is asked for.
+    let what = "pages of 80 KB not read";
+    let after = |i: usize| async move {
+        tokio::time::sleep(Duration::from_millis(4) * i as u32).await;
+        reads_nothing(addr, "a", 40, Duration::from_secs(10)).await
+    };
+    let outcomes = range.phase(what, LIMIT_MIB, true, after).await;
+    eprintln!("{what}: answers {}", tally(&outcomes.iter().map(|o| o.0).collect::<Vec<_>>()));
 
     // Both projects at once, the whole budget: it stays below what the container has.
     pages_of_two(&mut range, "pages not read, two projects").await;
