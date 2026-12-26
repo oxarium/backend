@@ -38,7 +38,8 @@ use crate::enduser::factors::Writes;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::member::Waiting;
-use crate::enduser::pages::{T, html_to, origin_of};
+use crate::enduser::not_me;
+use crate::enduser::pages::{T, html_to};
 use crate::enduser::profile;
 use crate::enduser::session::{self, ForApp, Proof, Refused};
 use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
@@ -83,6 +84,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/resend", post(signup::resend))
         .route("/auth/v1/verify", get(link_page).post(verify_otp))
         .route("/auth/v1/verify/link", post(link))
+        .route("/auth/v1/not-me", get(not_me::page).post(not_me::press))
         .route("/auth/v1/user", get(user).put(user::update_user))
         .route("/auth/v1/reauthenticate", get(user::reauthenticate))
         .route("/auth/v1/authorize", get(oauth::authorize))
@@ -1457,7 +1459,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
     let Some(form) = web::form(&ctx.headers, &raw_body) else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
     };
-    if !same_origin(&ctx) {
+    if !web::same_origin(&ctx) {
         return message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::Expired);
     }
     let bad = |status| message_page(&ctx, None, lang, status, T::BadCode);
@@ -1600,20 +1602,6 @@ pub(crate) fn error_location(redirect: &str, error: &str, code: Option<&str>, de
     let fragment = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.iter().copied()).finish();
     url.set_fragment(Some(&fragment));
     Some(url.into())
-}
-
-/// A form POST of this host's own page. No cookie exists here, so this is
-/// what keeps another site from using a link of its own in the user's
-/// browser. `Sec-Fetch-Site` decides when the browser sends it (with
-/// `no-referrer` a browser sends `Origin: null` even to its own origin);
-/// only without it is `Origin` compared, which the page's `same-origin`
-/// referrer policy makes real in older browsers. Neither header: refused.
-fn same_origin(ctx: &Ctx) -> bool {
-    let header = |name: &str| ctx.headers.get(name).and_then(|v| v.to_str().ok());
-    if let Some(site) = header("sec-fetch-site") {
-        return site == "same-origin";
-    }
-    header("origin").is_some_and(|origin| origin_of(ctx.base()).as_deref() == Some(origin))
 }
 
 /// `redirect_to#access_token=…` as GoTrue's implicit links answer; `type`

@@ -1153,6 +1153,11 @@ impl Writes {
         self.ends(weak, params![user, project, session]);
     }
 
+    /// Ends everything that hangs on the account of `user` in `project` ([`Self::end`]).
+    pub fn end_account(&mut self, user: Uuid, project: Uuid) {
+        self.end(&ALL_ENDS, user, project, None);
+    }
+
     /// Adds a statement that ends sessions and says which ([`Ended::of`]).
     pub fn ends(&mut self, sql: impl Into<Cow<'static, str>>, params: Vec<Option<String>>) {
         let at = self.add(sql, params);
@@ -1417,7 +1422,7 @@ pub fn take_away(writes: &mut Writes, owner: Owner, look: &Look, gone: &[Uuid], 
     match owner.ids().0 {
         Some(project) => {
             writes.add(ADDRESS_CHANGES_END, params![look.user, project]);
-            writes.end(&ALL_ENDS, look.user, project, None);
+            writes.end_account(look.user, project);
         }
         // On the pages a change of address needs the session that asked for it.
         None => writes.ends(sessions_sql("user_id = $1"), params![look.user]),

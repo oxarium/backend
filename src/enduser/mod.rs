@@ -14,6 +14,7 @@
 //!   [`attributes`] checks attribute writes.
 //! - [`account`]: the user's own page (`/account`); [`device`] names
 //!   browsers and addresses on it.
+//! - [`notices`]: the mails about changes; [`not_me`] is the button in them.
 //! - [`relay`]: moves `auth_private.outbox` rows to the webhook queue.
 //! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
 //!   workspace brings its own client) is [`google`], its pages in
@@ -37,6 +38,7 @@ pub mod limits;
 pub mod mail;
 pub mod member;
 pub mod moved;
+pub mod not_me;
 pub mod notices;
 pub mod pages;
 pub mod passkeys;

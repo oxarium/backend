@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
 use crate::enduser::factors::{listed_sql, passkey_ways_sql, passkeys_export_sql};
-use crate::enduser::store::PERSON_STATUS;
+use crate::enduser::store::{EVENTS_KEPT, PERSON_STATUS};
 use crate::enduser::users::{ACCOUNT_ID, consented, like_prefix};
 use crate::params;
 use crate::wsdb::{Conn, DbResult, rows, statement};
@@ -24,8 +24,6 @@ use crate::wsdb::{Conn, DbResult, rows, statement};
 pub const INVITE_DAYS: i64 = 7;
 /// Open sessions on an account's page, the last active first.
 const SESSIONS_MAX: i64 = 100;
-/// Events on an account's page, the newest first (the newest 100 are kept).
-const EVENTS_MAX: i64 = 100;
 /// A list's total is counted up to this; past it the answer says "more".
 pub const TOTAL_MAX: i64 = 10_001;
 
@@ -168,7 +166,7 @@ fn detail_object(project: &str) -> String {
                                 ORDER BY e.at DESC) \
                                  FROM (SELECT * FROM auth_private.account_events e \
                                         WHERE e.project_id = {project} AND e.user_id = c.user_id \
-                                        ORDER BY e.at DESC LIMIT {EVENTS_MAX}) e), '[]'::jsonb), \
+                                        ORDER BY e.at DESC LIMIT {EVENTS_KEPT}) e), '[]'::jsonb), \
            'attributes', {attributes}, \
            'user_metadata', coalesce(c.user_metadata, '{{}}'::jsonb), \
            'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb), \

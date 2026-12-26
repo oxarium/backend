@@ -400,12 +400,30 @@ pub async fn user_by_verified_email(
     Ok(results.last().map(rows::<User>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
+/// Events that an account keeps, the newest ones.
+pub(crate) const EVENTS_KEPT: i64 = 100;
+
+/// Deletes all but the newest [`EVENTS_KEPT`] events of each account that the
+/// CTE `ev` has just added one to (the index on the account serves it), so no
+/// sweep reads the table. That one is not visible to it: 99 older ones stay.
+fn old_events_go() -> String {
+    format!(
+        "DELETE FROM auth_private.account_events e \
+          USING (SELECT DISTINCT project_id, user_id FROM ev) a \
+          WHERE e.project_id = a.project_id AND e.user_id = a.user_id AND {goes} \
+            AND e.id IN (SELECT x.id FROM auth_private.account_events x \
+                          WHERE x.project_id = a.project_id AND x.user_id = a.user_id \
+                          ORDER BY x.at DESC OFFSET {older})",
+        goes = super::not_me::event_goes(),
+        older = EVENTS_KEPT - 1,
+    )
+}
+
 /// The one statement that records an event: kind `kind`
 /// (`EndUserEvent.kind`) for each account `(project_id, user_id)` of
 /// `accounts`, after the CTEs `with` (each ending in `, `). `by` and `way`
-/// go into its data. Each account keeps its newest 100 events: older ones
-/// go in the same statement (the index on the account serves it), so no
-/// sweep reads the table. `kind`, `by` and `way` are constants of the
+/// go into its data. Old ones go in the same statement
+/// ([`old_events_go`]). `kind`, `by` and `way` are constants of the
 /// code, never request text.
 pub(crate) fn add_event(
     with: &str,
@@ -415,18 +433,13 @@ pub(crate) fn add_event(
     way: Option<&'static str>,
 ) -> String {
     let way = way.map_or(String::new(), |w| format!(", 'way', '{w}'"));
-    // The new row is not visible to the DELETE: 99 old ones stay with it.
     format!(
         "WITH {with}ev AS (INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
                      SELECT gen_random_uuid(), a.project_id, a.user_id, '{kind}', \
                             jsonb_build_object('by', '{by}'{way}) \
                        FROM ({accounts}) a RETURNING project_id, user_id) \
-         DELETE FROM auth_private.account_events e \
-          USING (SELECT DISTINCT project_id, user_id FROM ev) a \
-          WHERE e.project_id = a.project_id AND e.user_id = a.user_id \
-            AND e.id IN (SELECT x.id FROM auth_private.account_events x \
-                          WHERE x.project_id = a.project_id AND x.user_id = a.user_id \
-                          ORDER BY x.at DESC OFFSET 99)"
+         {}",
+        old_events_go()
     )
 }
 
@@ -2961,8 +2974,8 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
             format!("end{n} AS (DELETE FROM {table} WHERE user_id IN (SELECT user_id FROM addr) RETURNING 1), ")
         })
         .collect();
-    // One statement: what it reads, the insert, its event (each account
-    // keeps its newest 100, as `add_event`), and the answer.
+    // One statement: what it reads, the insert, its event (as `add_event`)
+    // and the answer.
     let sql = format!(
         "WITH ok AS (SELECT c.user_id, coalesce(c.email, '') AS email, c.is_anonymous, {may} AS may \
                        FROM auth.consents c \
@@ -3005,11 +3018,7 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
                      SELECT gen_random_uuid(), $5::uuid, ins.user_id, 'way_added', \
                             jsonb_build_object('by', 'user') \
                        FROM ins RETURNING project_id, user_id), \
-              old AS (DELETE FROM auth_private.account_events e USING (SELECT DISTINCT project_id, user_id FROM ev) a \
-                       WHERE e.project_id = a.project_id AND e.user_id = a.user_id \
-                         AND e.id IN (SELECT x.id FROM auth_private.account_events x \
-                                       WHERE x.project_id = a.project_id AND x.user_id = a.user_id \
-                                       ORDER BY x.at DESC OFFSET 99)) \
+              old AS ({old}) \
          SELECT jsonb_build_object('ok', EXISTS (SELECT 1 FROM ok), 'may', EXISTS (SELECT 1 FROM ok WHERE may), \
                 'taken', EXISTS (SELECT 1 FROM taken), \
                 'address_taken', EXISTS (SELECT 1 FROM address_taken), 'told', EXISTS (SELECT 1 FROM told), \
@@ -3017,6 +3026,7 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
                 'user', (SELECT {user} FROM ins JOIN auth.users u ON u.id = ins.user_id LIMIT 1))",
         user = user_json_in("$5::uuid"),
         may = super::factors::may_change("s", "c", "$11::boolean"),
+        old = old_events_go(),
     );
     let values = params![
         l.provider, l.issuer, l.subject, l.email, l.project, l.session, l.user, write, l.address, l.owned, l.aal2
