@@ -1124,6 +1124,7 @@ pub struct RouteRow {
     pub id: Uuid,
     #[sqlx(rename = "ref")]
     pub db_ref: String,
+    pub kind: String,
     pub status: String,
     pub tier: String,
     pub instance_id: Option<Uuid>,
@@ -1152,7 +1153,7 @@ pub struct RouteRow {
 
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
-        "SELECT d.id, d.ref, \
+        "SELECT d.id, d.ref, d.kind, \
                 CASE WHEN d.status = 'ready' AND i.state = 'sleeping' THEN 'sleeping' ELSE d.status END AS status, \
                 d.tier, d.instance_id, i.node_id, i.address, n.overlay_address, \
                 c.role, c.client_key_key_id, c.client_key_sealed, c.iterations, c.salt, c.stored_key, c.server_key, \
