@@ -96,6 +96,31 @@ pub async fn upsert(
     Ok(out.map(|out| (out.row.into(), out.created)))
 }
 
+/// Creates a user variable. `false`: the environment has one of this name, and it stays.
+pub async fn add(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    key: &str,
+    sealed: &Sealed,
+    by: &Actor,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, updated_by_type, updated_by_id, \
+                                updated_by_name) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (environment_id, key) DO NOTHING",
+    )
+    .bind(environment_id)
+    .bind(key)
+    .bind(&sealed.key_id)
+    .bind(&sealed.blob)
+    .bind(by.kind.as_str())
+    .bind(by.id)
+    .bind(&by.name)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// Deletes a user variable (managed ones are left untouched).
 pub async fn delete(db: impl PgExecutor<'_>, environment_id: Uuid, key: &str) -> Result<bool, sqlx::Error> {
     let done = sqlx::query("DELETE FROM variables WHERE environment_id = $1 AND key = $2 AND NOT managed")

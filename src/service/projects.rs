@@ -1,7 +1,9 @@
 use serde_json::json;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::domain::EnvironmentKind;
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
 use crate::models::Project;
 use crate::policy::{Access, Action, workspace_access};
@@ -20,7 +22,7 @@ pub async fn project_access(state: &AppState, caller: &Caller, project_id: Uuid)
     Ok((project, access))
 }
 
-fn name_and_slug(name: Option<&str>) -> AppResult<(String, String)> {
+pub fn name_and_slug(name: Option<&str>) -> AppResult<(String, String)> {
     let name = validate_name(name)?;
     let slug = slugify(&name);
     if slug.is_empty() {
@@ -54,11 +56,33 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     crate::platform::prepaid::require_running(&state.db, workspace_id).await?;
     let (name, slug) = name_and_slug(req.name.as_deref())?;
     let mut tx = state.db.begin().await?;
+    let audit = AuditCtx::from_caller(caller);
+    let made = create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
+    made.effects.commit(state, tx).await?;
+    Ok(made.project.into())
+}
+
+/// A new project whose transaction goes on.
+pub struct Made {
+    pub project: ProjectRow,
+    pub production_id: Uuid,
+    pub effects: Effects,
+}
+
+/// Creates it in the caller's transaction, whose first lock is the one of the workspace.
+pub async fn create_in(
+    tx: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    workspace_id: Uuid,
+    name: &str,
+    slug: &str,
+) -> AppResult<Made> {
     // The plan's projects (prd.md "Cloud plans"); the lock keeps the count true.
-    repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
-    crate::platform::limits::ensure_project_room(&mut tx, state, workspace_id).await?;
+    repo::workspaces::lock(&mut *tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    crate::platform::limits::ensure_project_room(&mut *tx, state, workspace_id).await?;
     let project_ref = crate::crypto::new_project_ref()?;
-    let project = match repo::projects::insert(&mut *tx, workspace_id, &name, &slug, &project_ref).await {
+    let project = match repo::projects::insert(&mut *tx, workspace_id, name, slug, &project_ref).await {
         Ok(p) => p,
         Err(err) if unique_violation(&err) == Some(repo::projects::SLUG_CONSTRAINT) => return Err(name_taken()),
         Err(err) => return Err(err.into()),
@@ -71,7 +95,6 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
         EnvironmentKind::Production,
     )
     .await?;
-    let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,
         &audit
@@ -82,12 +105,11 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     )
     .await?;
     // A role in the Workspace DB and `WORKSPACE_DATABASE_URL` in production.
-    let effects = crate::service::databases::on_project_created(&mut tx, state, workspace_id, project.id).await?;
+    let effects = crate::service::databases::on_project_created(&mut *tx, state, workspace_id, project.id).await?;
     // `OXARIUM_*` of end-user sign-in when the workspace has it on.
-    crate::service::enduser_auth::on_environment_created(&mut tx, state, workspace_id, project.id, production.id)
+    crate::service::enduser_auth::on_environment_created(&mut *tx, state, workspace_id, project.id, production.id)
         .await?;
-    effects.commit(state, tx).await?;
-    Ok(project.into())
+    Ok(Made { project, production_id: production.id, effects })
 }
 
 pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Project> {

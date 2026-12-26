@@ -7,6 +7,7 @@
 
 use serde::Deserialize;
 use serde_json::json;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::crypto::Aad;
@@ -15,6 +16,7 @@ use crate::error::{AppError, AppResult, ErrorCode};
 use crate::models::{Approval, Variable};
 use crate::policy::Action;
 use crate::principal::Caller;
+use crate::repo::compute::EnvRow;
 use crate::repo::{self, approvals::NewApproval, audit::Resource, environments::EnvironmentRef};
 use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
@@ -116,6 +118,49 @@ pub async fn set(
     .await?;
     tx.commit().await?;
     Ok(Outcome::Applied(variable))
+}
+
+/// Sets a variable in the caller's transaction, as [`set`] does. `false`: it is the platform's.
+pub async fn put(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    key: &str,
+    value: &str,
+) -> AppResult<bool> {
+    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key })?;
+    let Some((_, created)) = repo::variables::upsert(&mut *conn, env.id, key, &sealed, &audit.actor).await? else {
+        return Ok(false);
+    };
+    audit_set(conn, audit, env, key, created).await?;
+    Ok(true)
+}
+
+/// Gives the environment a variable that it does not have. One that it has stays, whosever it is.
+pub async fn add(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    key: &str,
+    value: &str,
+) -> AppResult<()> {
+    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key })?;
+    if repo::variables::add(&mut *conn, env.id, key, &sealed, &audit.actor).await? {
+        audit_set(conn, audit, env, key, true).await?;
+    }
+    Ok(())
+}
+
+async fn audit_set(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, key: &str, created: bool) -> AppResult<()> {
+    let event = audit
+        .event(Some(env.workspace_id), "variable.set")
+        .resource(Resource { kind: "variable", id: None, name: key })
+        .project(env.project_id)
+        .meta(json!({ "environment_id": env.id, "environment_name": env.name, "key": key, "created": created }));
+    repo::audit::insert(conn, &event).await?;
+    Ok(())
 }
 
 pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key: &str) -> AppResult<Outcome<()>> {
