@@ -447,6 +447,8 @@ pub async fn schema(state: &AppState, db_ref: &str, place: &Place) -> AppResult<
             let room = bytes <= SCHEMA_MAX_BYTES && !shed;
             if room {
                 columns.push(row);
+            } else if shed {
+                columns = Vec::new();
             }
             room
         };

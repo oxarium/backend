@@ -74,10 +74,10 @@ struct Held {
     bytes: AtomicUsize,
 }
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        let bytes = *self.bytes.get_mut();
+impl Held {
+    fn give_back(&self) {
         let mut counts = self.answers.counts();
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
         counts.bytes = counts.bytes.saturating_sub(bytes);
         if let Some(mine) = counts.people.get_mut(&self.person) {
             *mine = mine.saturating_sub(bytes);
@@ -88,6 +88,12 @@ impl Drop for Held {
     }
 }
 
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
 /// An answer's bytes, given back when its last copy is dropped.
 #[derive(Clone)]
 pub struct Place {
@@ -95,10 +101,15 @@ pub struct Place {
 }
 
 impl Place {
-    /// Room for `bytes` in all, while the answer is still being read. `false`: there is none, and it has what it had.
+    /// Room for `bytes` in all, while the answer is still being read. `false`: there is none, and what it had is given
+    /// back; whoever reads the answer lets go of it. So of two that grow side by side one gets to its end.
     pub fn grow(&self, bytes: usize) -> bool {
-        bytes <= self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
-            || self.hold(bytes.next_multiple_of(STEP), false)
+        let room = bytes <= self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
+            || self.hold(bytes.next_multiple_of(STEP), false);
+        if !room {
+            self.held.give_back();
+        }
+        room
     }
 
     /// `anyway`: whether there is room or not.
@@ -270,6 +281,22 @@ mod tests {
         drop((place, other));
         let two = [answers.begin(person(1)), answers.begin(person(1))];
         assert!(two[0].grow(4 * MIB) && two[1].grow(PERSON_MAX - 4 * MIB) && !two[1].grow(PERSON_MAX));
+        drop(two);
+        assert!(answers.held() == 0 && answers.counts().people.is_empty());
+    }
+
+    #[test]
+    fn of_two_that_grow_side_by_side_one_gets_to_its_end() {
+        let answers = Answers::default();
+        let two = [answers.begin(person(1)), answers.begin(person(1))];
+        let mut on = [true; 2];
+        // Each as long as all that one person may have.
+        for step in 1..=PERSON_MAX / STEP {
+            for (place, on) in two.iter().zip(&mut on) {
+                *on = *on && place.grow(step * STEP);
+            }
+        }
+        assert_eq!((on, answers.held()), ([false, true], PERSON_MAX));
         drop(two);
         assert!(answers.held() == 0 && answers.counts().people.is_empty());
     }
