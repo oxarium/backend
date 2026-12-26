@@ -9,6 +9,7 @@ pub mod config;
 pub mod controller;
 pub mod domains;
 pub mod hostnames;
+pub mod image_lookup;
 pub mod jobs;
 pub mod logs;
 pub mod model;
@@ -52,6 +53,8 @@ pub struct Compute {
     pub signer: tokio::sync::OnceCell<registry::Signer>,
     /// Pull tokens from external registries, kept for a minute.
     pub pulls: registry::PullCache,
+    /// Images of other registries that compose files name.
+    pub images: image_lookup::Images,
     /// When this process last ran image retention.
     pub retention_ran: std::sync::Mutex<Option<std::time::Instant>>,
     /// The DNS resolver and certificate issuer of custom domains.
