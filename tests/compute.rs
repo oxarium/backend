@@ -24,6 +24,7 @@ use http::StatusCode;
 use oxarium_backend::compute::controller;
 use oxarium_backend::config::Config;
 use oxarium_backend::fleet::scheduler;
+use oxarium_backend::http::answers::BYTES_MAX;
 use oxarium_backend::names;
 use serde_json::{Value, json};
 use tracing_subscriber::fmt::MakeWriter;
@@ -4308,6 +4309,42 @@ async fn logs_are_stored_searched_tailed_and_pruned() {
     assert!(!s3.keys().contains(&first_key));
     assert_eq!(s3.keys().len(), 2);
     assert_eq!(texts(&app.get(&search, &developer).await), ["slept", "ERROR payment declined", "GET /cart 200"]);
+
+    // A page ends at 2 MiB of lines as they go out, however few those are, and the next one goes on after them.
+    let long = |n: i64, letter: &str| {
+        let line: &'static str = format!("{n:03}{}", letter.repeat(16_381)).leak();
+        (stamp(now + time::Duration::milliseconds(n - 20_000)), "stdout", line)
+    };
+    let (third, _) = upload(instance, (0..200).map(|n| long(n, "a")).collect()).await;
+    let (fourth, _) = upload(instance, (200..230).map(|n| long(n, "\u{1}")).collect()).await;
+    report["log_chunks"] = json!([third, fourth]);
+    c.node.call("POST", "/agent/v1/report", Some(&report)).await.assert(200, "");
+    for direction in ["forward", "backward"] {
+        let first = format!("{search}?direction={direction}&limit=1000&since={}", at(20).replace('+', "%2B"));
+        let (mut path, mut seen) = (first.clone(), Vec::new());
+        for _ in 0..10 {
+            let page = app.get(&path, &developer).await;
+            page.assert(StatusCode::OK, "");
+            assert!(page.text.len() < (2 << 20) + 1024, "{} bytes", page.text.len());
+            assert_eq!(page.body["complete"], true);
+            seen.extend(texts(&page).iter().map(|line| line[..3].parse::<i64>().unwrap()));
+            let Some(cursor) = page.body["next_cursor"].as_str() else { break };
+            path = format!("{first}&cursor={cursor}");
+        }
+        if direction == "backward" {
+            seen.reverse();
+        }
+        assert_eq!(seen, (0..230).collect::<Vec<_>>(), "{direction}: each line once");
+    }
+    // It is counted with the other large answers. Where they leave no room for it, it is asked for again.
+    let others = app.state.answers.begin(Some(Uuid::now_v7()));
+    assert!(others.grow(BYTES_MAX));
+    let refused = app.get(&search, &developer).await;
+    refused.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    assert!(refused.headers.contains_key("retry-after"));
+    drop(others);
+    app.get(&search, &developer).await.assert(StatusCode::OK, "");
+    assert_eq!(app.state.answers.held(), 0);
 
     // Nothing of the lines is audited; opening a tail would be.
     let audited = app.get(&format!("/v1/workspaces/{ws}/audit?limit=100"), owner).await;
