@@ -1,0 +1,16 @@
+[package]
+name = "weight"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+memchr = "=2.8.4"
+
+# As the server is built.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
