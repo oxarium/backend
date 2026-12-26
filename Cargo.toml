@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/compose"]
+# Each has a workspace and a lock file of its own.
+exclude = ["analytics", "data", "fuzz"]
+
 [package]
 name = "oxarium-backend"
 version = "0.1.0"

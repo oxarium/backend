@@ -1,0 +1,12 @@
+//! Reads `docker-compose.yml` as Docker Compose does, and says what Oxarium makes of it.
+//!
+//! A library without a network, a database, a clock or chance: the console, the CLI and the checks
+//! of the app catalogue read the same file with the same rules.
+//!
+//! No value of the file and no value that a person gave ever stands in a message, in an error or in
+//! what `Debug` prints: people paste passwords into these files.
+
+mod finding;
+mod yaml;
+
+pub use finding::{Code, Finding, Place};
