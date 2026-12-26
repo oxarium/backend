@@ -410,7 +410,20 @@ impl<'f> Shape<'f> {
             let environment = environment(service, all);
             let value = |name: &str| environment.iter().find(|(known, _)| **known == *name).map(|(_, value)| value);
             let alone = service.mounts.iter().filter_map(|m| m.volume.as_deref()).all(|disk| users[disk] == 1);
-            databases.push(Some(match postgres::access(service, value, alone) {
+            // Both names lead to one address, where only the user and the database tell them apart.
+            let same = |access: &Access| {
+                databases.iter().flatten().any(|other| match other {
+                    Postgres::Provided(known, _) => known.user == access.user && known.database == access.database,
+                    Postgres::Own(_) => false,
+                })
+            };
+            let access = postgres::access(service, value, alone).and_then(|access| {
+                if same(&access) {
+                    return Err("Another Postgres of the file has the same user and the same database");
+                }
+                Ok(access)
+            });
+            databases.push(Some(match access {
                 Ok(access) => Postgres::Provided(access, image),
                 Err(why) => {
                     let finding = Finding {

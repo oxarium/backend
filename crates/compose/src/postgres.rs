@@ -82,7 +82,19 @@ pub(crate) fn access<'v>(
     if user.len() > 63 || database.len() > 63 {
         return Err("The name of its user or its database is longer than 63 characters");
     }
+    if ours(&user) {
+        return Err("Its user is named like the logins that Oxarium makes");
+    }
     Ok(Access { user, password, database })
+}
+
+/// `<name>.<14 small letters and digits, a letter first>`: the database router looks for such a
+/// login in a database of the project, and never in one that is provided for an app.
+fn ours(user: &str) -> bool {
+    user.rsplit_once('.').is_some_and(|(name, id)| {
+        let small = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        !name.is_empty() && id.len() == 14 && id.starts_with(|c: char| c.is_ascii_lowercase()) && id.bytes().all(small)
+    })
 }
 
 #[cfg(test)]
@@ -118,6 +130,18 @@ mod tests {
             "",
         ] {
             assert_eq!(image(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn logins_of_our_own() {
+        for user in ["app.abcdefghij0123", "a.b.abcdefghijklmn"] {
+            assert!(ours(user), "{user}");
+        }
+        for user in
+            ["app", "app.short", "app.0bcdefghij0123", "app.Abcdefghij0123", ".abcdefghij0123", "abcdefghij0123"]
+        {
+            assert!(!ours(user), "{user}");
         }
     }
 }

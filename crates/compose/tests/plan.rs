@@ -328,6 +328,7 @@ fn which_postgres_is_provided() {
         ("environment: {POSTGRES_PASSWORD: x, POSTGRES_INITDB_ARGS: --locale=C}", Some("options of its own")),
         ("environment: {POSTGRES_PASSWORD_FILE: /run/x}", Some("comes from a file")),
         ("environment: {POSTGRES_PASSWORD: x}, volumes: ['shared:/a']", Some("has its disk as well")),
+        ("environment: {POSTGRES_PASSWORD: x, POSTGRES_USER: app.abcdefghij0123}", Some("named like the logins")),
         (
             "environment: {POSTGRES_PASSWORD: x}, volumes: ['./init.sql:/docker-entrypoint-initdb.d/init.sql']",
             Some("filled by scripts"),
@@ -354,6 +355,25 @@ fn which_postgres_is_provided() {
             );
         }
     }
+}
+
+#[test]
+fn two_of_the_same_postgres() {
+    let file = |user: &str| {
+        format!(
+            "services: {{a: {{image: postgres, environment: {{POSTGRES_PASSWORD: x}}}}, \
+             b: {{image: postgres, environment: {{POSTGRES_PASSWORD: y, POSTGRES_USER: {user}}}}}}}"
+        )
+    };
+    let reasons = |plan: &Plan| plan.databases.iter().map(|d| d.reason).collect::<Vec<_>>();
+    assert_eq!(reasons(&plan(&file("other"), &Given::default())), [None, None]);
+    // One address, one user, one database: nobody could tell which of the two is meant.
+    let same = plan(&file("postgres"), &Given::default());
+    assert_eq!(reasons(&same), [None, Some(Reason::NotManageable)]);
+    assert_eq!(said(&same.notes), ["b - not_manageable"]);
+    let yes = BTreeMap::from([("a".to_owned(), true), ("b".to_owned(), true)]);
+    let asked = plan(&file("postgres"), &Given { managed: &yes, ..Given::default() });
+    assert_eq!(said(&asked.errors), ["b - not_manageable"]);
 }
 
 #[test]
