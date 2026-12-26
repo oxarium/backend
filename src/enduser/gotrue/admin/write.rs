@@ -13,6 +13,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -34,6 +35,7 @@ use crate::enduser::store::{self, KeyAccount, NewAccount, USER_HELD};
 use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{connect, member, notices, signin, token};
+use crate::error::AppError;
 use crate::params;
 use crate::password;
 use crate::state::AppState;
@@ -375,10 +377,28 @@ struct Current {
     email: Option<String>,
     /// The holder is a person (it has an address of its own).
     person: bool,
-    user_metadata: Value,
-    app_metadata: Value,
+    user_metadata: Box<RawValue>,
+    app_metadata: Box<RawValue>,
     /// The new address has an account here already.
     taken: bool,
+}
+
+/// Refuses what `b` would make of the account's metadata when it is too
+/// long. The merge itself is the `UPDATE`'s; the values made here, many
+/// times as long as their text, end here too.
+fn metadata_fits(current: &Current, b: &UserBody) -> Result<(), Refused> {
+    let stored = |text: &RawValue| serde_json::from_str::<Value>(text.get()).map_err(AppError::internal);
+    let user = merged(&stored(&current.user_metadata)?, b.user_metadata.as_ref(), &[])
+        .ok_or(bad("user_metadata must be an object"))?;
+    let app = merged(&stored(&current.app_metadata)?, b.app_metadata.as_ref(), &["provider", "providers"])
+        .ok_or(bad("app_metadata must be an object"))?;
+    if !token::user_metadata_fits(&user) {
+        return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
+    }
+    if app.to_string().len() > APP_METADATA_MAX_BYTES {
+        return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
+    }
+    Ok(())
 }
 
 /// `PUT /admin/users/{id}`: `updateUserById`. Everything is checked
@@ -439,16 +459,7 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     if new_email.is_some() && current.taken {
         return Err(email_exists().into());
     }
-    let user_metadata =
-        merged(&current.user_metadata, b.user_metadata.as_ref(), &[]).ok_or(bad("user_metadata must be an object"))?;
-    let app_metadata = merged(&current.app_metadata, b.app_metadata.as_ref(), &["provider", "providers"])
-        .ok_or(bad("app_metadata must be an object"))?;
-    if !token::user_metadata_fits(&user_metadata) {
-        return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
-    }
-    if app_metadata.to_string().len() > APP_METADATA_MAX_BYTES {
-        return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
-    }
+    metadata_fits(&current, &b)?;
     let address = new_email.as_deref().or(current.email.as_deref()).unwrap_or("");
     let hash = match password {
         None => None,

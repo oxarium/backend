@@ -8,6 +8,7 @@
 //! project (`end_user_attributes`), so `/v1/attributes/{id}` finds the
 //! Workspace DB without asking every one.
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -76,19 +77,25 @@ impl Scope {
 
 // ------------------------------------------------------------------ reading
 
+/// Definitions as Postgres writes them: a default may be any JSON, which
+/// takes many times its text as values.
+#[derive(serde::Serialize)]
+pub struct Definitions {
+    pub data: Vec<Box<RawValue>>,
+}
+
 /// `GET /v1/workspaces/{id}/attributes`: the workspace-scope definitions.
-pub async fn list_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Value> {
+pub async fn list_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Definitions> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceAuthRead)?;
     let mut conn = open(state, workspace_id).await?;
     let sql = format!("SELECT {ATTRIBUTE_JSON} FROM auth.attributes a WHERE a.scope = 'workspace' ORDER BY a.name");
-    let data: Vec<Value> = conn.query(&sql, Vec::new()).await?;
-    Ok(json!({ "data": data }))
+    Ok(Definitions { data: conn.query(&sql, Vec::new()).await? })
 }
 
 /// `GET /v1/projects/{id}/attributes`: what the project sees, the
 /// workspace's definitions first.
-pub async fn list_project(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Value> {
+pub async fn list_project(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Definitions> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ProjectAuthRead, project.id)?;
     let mut conn = open(state, project.workspace_id).await?;
@@ -96,8 +103,7 @@ pub async fn list_project(state: &AppState, caller: &Caller, project_id: Uuid) -
         "SELECT {ATTRIBUTE_JSON} FROM auth.attributes a \
           WHERE a.scope = 'workspace' OR a.project_id = $1::uuid ORDER BY a.scope DESC, a.name"
     );
-    let data: Vec<Value> = conn.query(&sql, params![project.id]).await?;
-    Ok(json!({ "data": data }))
+    Ok(Definitions { data: conn.query(&sql, params![project.id]).await? })
 }
 
 // ------------------------------------------------------------------ checking
