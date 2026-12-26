@@ -585,6 +585,24 @@ impl World {
         if status == StatusCode::OK { Ok(body) } else { Err(body["code"].as_str().unwrap_or("none").to_owned()) }
     }
 
+    /// Somebody presses "That was not me" on the page behind the newest mail to `email`.
+    async fn not_me(&self, email: &str) {
+        let mails = self.stack.app.state.mailer.captured();
+        let text = &mails.iter().rev().find(|mail| mail.to == email).expect("a mail").text;
+        let link = text.split_whitespace().find_map(|word| word.split_once("/auth/v1/not-me?"));
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/v1/not-me")
+            .header("host", api_host(&self.client_id))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::from(link.expect("a button").1.to_owned()))
+            .unwrap();
+        req.extensions_mut().insert(PeerAddr("203.0.113.8:4000".parse().unwrap()));
+        let router = oxarium_backend::enduser::runtime::router(self.stack.app.state.clone());
+        assert_eq!(router.oneshot(req).await.unwrap().status(), StatusCode::OK, "{text}");
+    }
+
     /// The account that the user `id` of the source became, with its holder's rows.
     async fn account(&self, id: Uuid) -> Value {
         let sql = format!(
@@ -2806,6 +2824,84 @@ async fn a_second_run_brings_the_sessions_as_they_are_now() {
     assert_eq!(none, json!({ "wanted": false, "users": 0, "written": 0, "left": {} }));
     assert_eq!(w.ws_scalar(&of_blog).await, 1);
     assert_eq!(w.ws_scalar("SELECT count(*) FROM auth_private.sessions").await, 6);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// Whoever has pressed "That was not me" stays signed out, also where only a session of the source has used the
+/// account: neither another run of the import nor a look at the source brings a password or a session back. The
+/// others' come as ever.
+#[tokio::test]
+async fn a_second_run_brings_nothing_back_that_a_press_has_ended() {
+    let w = World::start().await;
+    let source = seed_source_with(SESSIONS_SQL).await;
+    let [ada, _, _, _, old, rosa] = source.users;
+    let there = [
+        session_there(Uuid::now_v7(), ada, "aal = 'aal1'", &["aaaaaaaa2222"]),
+        session_there(Uuid::now_v7(), ada, "aal = 'aal1'", &["bbbbbbbb2222"]),
+        session_there(Uuid::now_v7(), old, "aal = 'aal1'", &["ffffffff2222"]),
+        session_there(Uuid::now_v7(), rosa, "aal = 'aal2'", &["gggggggg2222"]),
+        session_there(Uuid::now_v7(), rosa, "aal = 'aal2'", &["hhhhhhhh2222"]),
+    ];
+    at_source(&source, &there.concat()).await;
+    let imports = format!("/v1/projects/{}/imports", w.project);
+    let r = w.stack.app.post(&imports, &w.stack.owner.auth, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    let run = async || {
+        let users = w.import_users(id, &source).await;
+        let sessions = w.import_sessions(id, &source, Limits::default()).await;
+        [&users["inserted"], &users["existing"], &sessions["users"], &sessions["written"]].map(|n| n.as_u64().unwrap())
+    };
+    assert_eq!(run().await, [6, 0, 3, 5]);
+
+    // Somebody comes with a session of each: they take a new password for ada, and give old an authenticator app.
+    let comes = async |token: &str| w.api_refresh(token).await.unwrap()["access_token"].as_str().unwrap().to_owned();
+    let call = async |access: &str, method: Method, path: &str, body: Value| {
+        let (status, body) = w.api_as(access, method, path, &w.client_id, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
+    };
+    let access = comes("aaaaaaaa2222").await;
+    call(&access, Method::PUT, "/auth/v1/user", json!({ "password": "one of somebody else" })).await;
+    w.not_me("ada@example.com").await;
+    let access = comes("ffffffff2222").await;
+    let made = call(&access, Method::POST, "/auth/v1/factors", json!({ "factor_type": "totp" })).await;
+    let factor = format!("/auth/v1/factors/{}", made["id"].as_str().unwrap());
+    let asked = call(&access, Method::POST, &format!("{factor}/challenge"), json!({})).await;
+    let secret = totp::decode_secret(made["totp"]["secret"].as_str().unwrap()).unwrap();
+    let answer = json!({ "challenge_id": asked["id"], "code": totp::generate(secret, totp::now_unix()).unwrap() });
+    call(&access, Method::POST, &format!("{factor}/verify"), answer).await;
+    w.not_me("old@example.com").await;
+
+    let nothing_is_back = async |tokens: &[&str]| {
+        for (user, email) in [(ada, "ada@example.com"), (old, "old@example.com")] {
+            assert_eq!(w.account(user).await["password"], Value::Null, "{email}");
+            assert!(w.api_signin(email, OLD_PASSWORD).await.is_err(), "{email}");
+        }
+        for token in tokens {
+            assert_eq!(w.api_refresh(token).await.unwrap_err(), "refresh_token_not_found", "{token}");
+        }
+    };
+    let theirs = ["aaaaaaaa2222", "bbbbbbbb2222", "ffffffff2222"];
+    nothing_is_back(&theirs).await;
+    assert_eq!(run().await, [4, 2, 1, 2], "the others are written anew");
+    nothing_is_back(&theirs).await;
+
+    // At the source every browser goes on and gets a newer token.
+    w.through(id, 0).await;
+    let goes_on = "UPDATE auth.refresh_tokens SET revoked = true; \
+                   INSERT INTO auth.refresh_tokens (token, user_id, session_id, revoked, parent) \
+                   SELECT replace(token, '2222', '3333'), user_id, session_id, false, token FROM auth.refresh_tokens";
+    at_source(&source, goes_on).await;
+    assert_eq!((w.look_for_tokens().await, w.look().await), (1, 1));
+    let looked = w.looks(id).await;
+    assert_eq!((&looked["renewed"], &looked["ended"]), (&json!(2), &json!(0)), "{looked}");
+    nothing_is_back(&["aaaaaaaa3333", "bbbbbbbb3333", "ffffffff3333"]).await;
+    for token in ["gggggggg3333", "hhhhhhhh3333"] {
+        assert!(w.api_refresh(token).await.is_ok(), "{token}");
+    }
 
     drop_source(&source).await;
     w.cleanup().await;
