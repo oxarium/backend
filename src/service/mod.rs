@@ -12,6 +12,7 @@ pub mod analytics_annotations;
 pub mod analytics_delivery;
 pub mod analytics_shards;
 pub mod analytics_v2;
+pub mod app_databases;
 pub mod approvals;
 pub mod attributes;
 pub mod audit;
