@@ -69,6 +69,7 @@ pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sql
             | "webhook.disabled"
             | "ledger.integrity_failed"
             | "approval.requested"
+            | "app.backup_damaged"
     ) {
         crate::alerts::poke();
     }

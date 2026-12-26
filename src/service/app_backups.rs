@@ -148,6 +148,7 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
         Some(_) => None,
     };
     let set = set.as_ref();
+    let check = repo::app_backups::last_check(&mut *conn, app.environment_id).await?;
     Ok(AppBackups {
         data,
         reason,
@@ -157,9 +158,9 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
         on_this_server: state.config.storage_is_here(),
         check: Check {
             on: app.check_backups,
-            last_at: set.and_then(|set| set.checked_at),
-            ok: set.filter(|set| set.checked_at.is_some()).map(|set| set.damaged.is_none()),
-            bytes: set.and_then(|set| set.checked_bytes),
+            last_at: check.map(|check| check.at),
+            ok: check.map(|check| check.ok),
+            bytes: check.and_then(|check| check.bytes),
         },
         stop_app: app.stop_for_backup,
         disks: disks.into_iter().map(BackedUp::from).collect(),

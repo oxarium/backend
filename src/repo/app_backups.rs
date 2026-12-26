@@ -81,7 +81,9 @@ pub async fn set_backed_up(
     backed_up: &[bool],
 ) -> Result<u64, sqlx::Error> {
     sqlx::query(
-        "UPDATE service_volumes v SET backed_up = w.backed_up FROM UNNEST($2::uuid[], $3::bool[]) AS w(id, backed_up) \
+        "UPDATE service_volumes v SET backed_up = w.backed_up, \
+                backed_up_since = CASE WHEN w.backed_up AND NOT v.backed_up THEN now() ELSE v.backed_up_since END \
+         FROM UNNEST($2::uuid[], $3::bool[]) AS w(id, backed_up) \
          WHERE v.id = w.id AND v.environment_id = $1 AND v.deleted_at IS NULL",
     )
     .bind(environment_id)
@@ -172,6 +174,40 @@ pub async fn night(
     .await
 }
 
+/// A set on this server whose newest backup nobody has read for a month, once its app was backed up this
+/// night. A check that came to no end is tried again another night, so many times in a month.
+pub async fn to_check(
+    db: impl PgExecutor<'_>,
+    node_id: Uuid,
+    place: &Place,
+    tries: i64,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT s.id FROM app_backup_sets s JOIN environments e ON e.id = s.environment_id \
+         JOIN project_apps a ON a.project_id = e.project_id ",
+        nights!(),
+        "CROSS JOIN LATERAL (SELECT count(*) AS made, max(o.created_at) AS last_at FROM operations o \
+                             WHERE o.kind = 'disks.check' AND o.node_id = $1 AND o.params->>'set_id' = s.id::text \
+                               AND o.created_at > now() - interval '30 days') t \
+         WHERE s.node_id = $1 AND s.ended_at IS NULL AND e.kind = 'production' AND a.check_backups \
+           AND s.place->>'endpoint' = $2 AND s.place->>'bucket' = $3 AND s.place->>'prefix' = $4 \
+           AND coalesce(s.checked_at, s.created_at) < now() - interval '30 days' \
+           AND t.made < $5 AND coalesce(t.last_at < now() - interval '20 hours', true) \
+           AND EXISTS (SELECT 1 FROM app_backups b WHERE b.set_id = s.id AND b.state = 'done' \
+                         AND b.finished_at > now() - interval '4 hours' \
+                         AND b.created_at >= night.due_at - interval '2 hours' \
+                         AND (b.why = 'night' OR b.created_at < night.due_at)) \
+         ORDER BY coalesce(s.checked_at, s.created_at), s.id LIMIT 1"
+    ))
+    .bind(node_id)
+    .bind(&place.endpoint)
+    .bind(&place.bucket)
+    .bind(&place.prefix)
+    .bind(tries)
+    .fetch_optional(db)
+    .await
+}
+
 // ------------------------------------------------------------------ sets
 
 /// Where a set is. The way in is the installation's.
@@ -218,15 +254,11 @@ pub struct SetRow {
     pub stored_bytes: Option<i64>,
     /// The backup that the disks came back from, when it was not the last one.
     pub based_on: Option<Uuid>,
-    pub checked_at: Option<OffsetDateTime>,
-    pub checked_bytes: Option<i64>,
-    pub damaged: Option<Value>,
 }
 
 macro_rules! set_columns {
     () => {
-        "id, workspace_id, project_id, environment_id, node_id, place, key_id, sealed, key_saved_at, stored_bytes, \
-         based_on, checked_at, checked_bytes, damaged"
+        "id, workspace_id, project_id, environment_id, node_id, place, key_id, sealed, key_saved_at, stored_bytes, based_on"
     };
 }
 
@@ -281,8 +313,8 @@ pub async fn insert_set(
     .await
 }
 
-/// Nobody writes to a set any more: the disks of its app are on another server now, or their backups go
-/// to another place. It stays for so many days.
+/// Nobody writes to a set any more: the disks of its app are on another server now, their backups go to another
+/// place, or it is damaged. It stays for so many days.
 pub async fn end_set(db: impl PgExecutor<'_>, id: Uuid, days: i32) -> Result<(), sqlx::Error> {
     sqlx::query(
         "WITH ended AS (UPDATE app_backup_sets SET ended_at = now(), delete_after = now() + make_interval(days => $2) \
@@ -374,6 +406,47 @@ pub async fn keys_saved(db: impl PgExecutor<'_>, sets: &[Uuid]) -> Result<(), sq
         .execute(db)
         .await
         .map(|_| ())
+}
+
+// ------------------------------------------------------------------ checks
+
+/// What came of a check of a set. `damaged`: a list of what is not as it was stored.
+pub async fn checked(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    bytes: Option<i64>,
+    damaged: Option<&Value>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE app_backup_sets SET checked_at = now(), checked_bytes = $2, damaged = $3 WHERE id = $1")
+        .bind(id)
+        .bind(bytes)
+        .bind(damaged)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The last look at everything in the newest backup of an app.
+#[derive(Clone, Copy, Debug, FromRow)]
+pub struct Checked {
+    pub at: OffsetDateTime,
+    /// So much it read, when it came that far.
+    pub bytes: Option<i64>,
+    pub ok: bool,
+}
+
+/// None as well when the newest good backup is in a set that nobody has checked yet.
+pub async fn last_check(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<Checked>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.checked_at AS at, s.checked_bytes AS bytes, s.damaged IS NULL AS ok FROM app_backup_sets s \
+         WHERE s.environment_id = $1 AND s.checked_at IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM app_backup_sets n JOIN app_backups b ON b.set_id = n.id \
+                           WHERE n.environment_id = $1 AND n.id > s.id AND b.state = 'done') \
+         ORDER BY s.id DESC LIMIT 1",
+    )
+    .bind(environment_id)
+    .fetch_optional(db)
+    .await
 }
 
 // ------------------------------------------------------------------ backups
@@ -737,17 +810,16 @@ pub async fn update_waits_for(
 
 // ------------------------------------------------------------------ operations
 
-/// The version of a server's agent, when the server answers and has nothing to do for any disk.
-pub async fn idle(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(concat!(
+/// The version of a server's agent, when the server answers and has none of these to do.
+pub async fn idle(db: impl PgExecutor<'_>, node_id: Uuid, kinds: &[&str]) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT n.agent_version FROM nodes n \
          WHERE n.id = $1 AND n.status IN ('ready', 'draining') AND n.health = 'healthy' AND n.agent_version IS NOT NULL \
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.node_id = n.id AND o.state IN ('pending', 'running') \
-                             AND o.kind IN ",
-        kinds!(),
-        ")"
-    ))
+                             AND o.kind = ANY($2))",
+    )
     .bind(node_id)
+    .bind(kinds)
     .fetch_optional(db)
     .await
 }
@@ -784,6 +856,8 @@ pub async fn insert_operation(
 pub struct Ended {
     pub id: Uuid,
     pub kind: String,
+    /// The set that it was about.
+    pub set_id: Option<Uuid>,
     pub succeeded: bool,
     pub message: Option<String>,
     pub result: Option<Value>,
@@ -803,7 +877,8 @@ impl Ended {
 
 pub async fn ended(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Ended>, sqlx::Error> {
     sqlx::query_as(concat!(
-        "SELECT id, kind, state = 'succeeded' AS succeeded, message, result FROM operations \
+        "SELECT id, kind, (params->>'set_id')::uuid AS set_id, state = 'succeeded' AS succeeded, message, result \
+         FROM operations \
          WHERE handled_at IS NULL AND node_id = $1 AND state IN ('succeeded', 'failed') AND kind IN ",
         kinds!(),
         " ORDER BY id"
