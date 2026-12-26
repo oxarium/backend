@@ -85,11 +85,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     let mut look = read_look(state, ctx, project, token.user_id, token.session_id, preview).await?;
     // Every refusal comes before the hash; the hash is made without a
     // connection held, and written with the rest in one transaction.
-    if let Some(changes) = &changes
-        && !crate::enduser::token::user_metadata_fits(&merge(look.metadata.clone(), changes.clone()))
-    {
-        return Err(too_large());
-    }
+    let mut merged = changes.as_ref().map(|c| merged_text(&look, c)).transpose()?;
     // The guess of `current_password` is held until the password is written.
     let (hash, _guess) = match password {
         Some(password) => {
@@ -117,17 +113,12 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     // Another call may change the metadata between the read and the write:
     // then it is read and merged once more.
     for _ in 0..2 {
-        let read = changes.as_ref().map(|_| look.metadata.clone());
-        let merged = changes.as_ref().map(|c| merge(look.metadata.clone(), c.clone()));
-        if merged.as_ref().is_some_and(|m| !crate::enduser::token::user_metadata_fits(m)) {
-            return Err(too_large());
-        }
-        let read_text = read.as_ref().map(Value::to_string);
+        let read = merged.as_ref().map(|_| look.metadata.get());
         let others = hash.as_ref().map(|_| {
             let (sub, session) = (token.user_id, token.session_id);
             [
                 statement(&held, crate::params![sub, project, None::<&str>]),
-                statement(&sign_out, crate::params![sub, project, session, "others", None::<&str>, read_text.clone()]),
+                statement(&sign_out, crate::params![sub, project, session, "others", None::<&str>, read]),
             ]
         });
         let update = store::AccountUpdate {
@@ -137,8 +128,8 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
             email: look.email.as_deref().unwrap_or_default(),
             client: client.id(),
             hash: hash.as_deref(),
-            read: read.as_ref(),
-            metadata: merged.as_ref(),
+            read,
+            metadata: merged.as_deref(),
             preview,
             keep: &keep,
         };
@@ -163,6 +154,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
             store::Updated::Changed => {
                 drop(conn);
                 look = read_look(state, ctx, project, token.user_id, token.session_id, preview).await?;
+                merged = changes.as_ref().map(|c| merged_text(&look, c)).transpose()?;
             }
         }
     }
@@ -504,6 +496,14 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
         }
         store::Unlinked::Gone => Err(Error::session_not_found().into()),
     }
+}
+
+/// The account's metadata with `changes`, as it is written: refused when it
+/// is too large. Its values are there only while this makes them.
+fn merged_text(look: &store::PasswordChangeLook, changes: &Map<String, Value>) -> Result<String, Refused> {
+    let current = serde_json::from_str(look.metadata.get()).map_err(AppError::internal)?;
+    let merged = merge(current, changes.clone()).to_string();
+    if merged.len() > crate::enduser::token::USER_METADATA_MAX_BYTES { Err(too_large()) } else { Ok(merged) }
 }
 
 /// `data` merged into `user_metadata` at the top level; a key set to

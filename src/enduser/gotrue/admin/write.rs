@@ -13,6 +13,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -335,8 +336,8 @@ fn first_today(address: &str) -> bool {
 
 /// A metadata object of `updateUserById` merged into `read` at the top
 /// level: `null` removes a key, `ours` are ignored. `None`: not an object.
-fn merged(read: &Value, patch: Option<&Value>, ours: &[&str]) -> Option<Value> {
-    let mut out = read.as_object().cloned().unwrap_or_default();
+fn merged(read: &RawValue, patch: Option<&Value>, ours: &[&str]) -> Option<Value> {
+    let mut out: Map<String, Value> = serde_json::from_str(read.get()).unwrap_or_default();
     match patch {
         None | Some(Value::Null) => {}
         Some(Value::Object(map)) => {
@@ -375,8 +376,10 @@ struct Current {
     email: Option<String>,
     /// The holder is a person (it has an address of its own).
     person: bool,
-    user_metadata: Value,
-    app_metadata: Value,
+    /// As their text: parsed they may take a hundred times as much, and
+    /// they are there while a hash and connections are waited for.
+    user_metadata: Box<RawValue>,
+    app_metadata: Box<RawValue>,
     /// The new address has an account here already.
     taken: bool,
 }
@@ -439,14 +442,17 @@ async fn update(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     if new_email.is_some() && current.taken {
         return Err(email_exists().into());
     }
-    let user_metadata =
-        merged(&current.user_metadata, b.user_metadata.as_ref(), &[]).ok_or(bad("user_metadata must be an object"))?;
+    // Only how long they will be: they are merged where they are stored.
+    let user_metadata = merged(&current.user_metadata, b.user_metadata.as_ref(), &[])
+        .ok_or(bad("user_metadata must be an object"))?
+        .to_string();
     let app_metadata = merged(&current.app_metadata, b.app_metadata.as_ref(), &["provider", "providers"])
-        .ok_or(bad("app_metadata must be an object"))?;
-    if !token::user_metadata_fits(&user_metadata) {
+        .ok_or(bad("app_metadata must be an object"))?
+        .to_string();
+    if user_metadata.len() > token::USER_METADATA_MAX_BYTES {
         return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
     }
-    if app_metadata.to_string().len() > APP_METADATA_MAX_BYTES {
+    if app_metadata.len() > APP_METADATA_MAX_BYTES {
         return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
     }
     let address = new_email.as_deref().or(current.email.as_deref()).unwrap_or("");
@@ -1268,11 +1274,12 @@ mod tests {
     #[test]
     fn metadata_merges_at_the_top_level_and_null_removes() {
         let read = serde_json::json!({ "a": 1, "b": { "x": 1 }, "c": 3 });
+        let stored = serde_json::value::to_raw_value(&read).unwrap();
         let patch = serde_json::json!({ "b": { "y": 2 }, "c": null, "provider": "x" });
-        let out = merged(&read, Some(&patch), &["provider", "providers"]);
+        let out = merged(&stored, Some(&patch), &["provider", "providers"]);
         assert_eq!(out, Some(serde_json::json!({ "a": 1, "b": { "y": 2 } })));
-        assert_eq!(merged(&read, None, &[]), Some(read.clone()));
-        assert_eq!(merged(&read, Some(&serde_json::json!([1])), &[]), None);
+        assert_eq!(merged(&stored, None, &[]), Some(read));
+        assert_eq!(merged(&stored, Some(&serde_json::json!([1])), &[]), None);
     }
 
     #[test]
