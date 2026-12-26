@@ -3,13 +3,15 @@
 //! An answer is made in memory, and its data stay there until the kernel has the last of them, however long its client
 //! takes. Above [`UNCOUNTED_MAX`] they are counted here for so long: at most [`BYTES_MAX`] on the console's listener,
 //! and [`PERSON_MAX`] of one person. Where there is no room for an answer `503 overloaded` goes out instead, if the
-//! request can be sent again without doing its work twice ([`crate::http::inflight::limit`]).
+//! request can be sent again without doing its work twice ([`crate::http::inflight::limit`]). What a database answers to
+//! the SQL console is counted from its first rows on, while it is read ([`Place::grow`]).
 //!
 //! Not here: what the kernel holds of an answer, each connection has a limit for that ([`crate::server`]); what is the
 //! same for everybody (the dashboard's files and all else outside `/v1/`); files that are passed on ([`InPieces`]).
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -28,6 +30,8 @@ pub const BYTES_MAX: usize = 48 * 1024 * 1024;
 pub const PERSON_MAX: usize = BYTES_MAX / 3;
 /// An answer is not counted up to this.
 pub const UNCOUNTED_MAX: usize = 16 * 1024;
+/// What an answer's place grows by at least.
+const STEP: usize = 256 * 1024;
 
 /// How long a request waits for the room that its answer may need ([`Answers::wait`]).
 const WAIT: Duration = Duration::from_secs(3);
@@ -38,13 +42,14 @@ const LOOK: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy, Debug)]
 pub struct InPieces;
 
-/// Whether somebody whose answers have `mine` bytes may take `more` while `used` of [`BYTES_MAX`] is in use. A first
-/// answer needs nothing but room, and with nobody else's beside it, it may be longer than all of it: a database's
-/// schema is one answer, however large it is. More of them go up to [`PERSON_MAX`], and only into three quarters of the
-/// room: a few who do not take theirs leave the rest for the first ones of everybody else.
-fn may_take(used: usize, mine: usize, more: usize) -> bool {
-    if mine == 0 {
-        return used == 0 || used + more <= BYTES_MAX;
+/// Whether an answer that has `own` bytes may take `more`, for somebody whose answers have `mine`, while `used` of
+/// [`BYTES_MAX`] is in use. A first answer needs nothing but room, and with nobody else's beside it, it may be longer
+/// than all of it: a database's schema is one answer, however large it is. More of them go up to [`PERSON_MAX`], and
+/// only into three quarters of the room: a few who do not take theirs leave the rest for the first ones of everybody
+/// else.
+fn may_take(used: usize, mine: usize, own: usize, more: usize) -> bool {
+    if mine == own {
+        return used == own || used + more <= BYTES_MAX;
     }
     mine + more <= PERSON_MAX && used + more <= BYTES_MAX / 4 * 3
 }
@@ -65,15 +70,17 @@ pub struct Answers {
 struct Held {
     answers: Answers,
     person: Option<Uuid>,
-    bytes: usize,
+    /// Changed only while the counts are locked.
+    bytes: AtomicUsize,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        let bytes = *self.bytes.get_mut();
         let mut counts = self.answers.counts();
-        counts.bytes = counts.bytes.saturating_sub(self.bytes);
+        counts.bytes = counts.bytes.saturating_sub(bytes);
         if let Some(mine) = counts.people.get_mut(&self.person) {
-            *mine = mine.saturating_sub(self.bytes);
+            *mine = mine.saturating_sub(bytes);
             if *mine == 0 {
                 counts.people.remove(&self.person);
             }
@@ -84,7 +91,31 @@ impl Drop for Held {
 /// An answer's bytes, given back when its last copy is dropped.
 #[derive(Clone)]
 pub struct Place {
-    _held: Arc<Held>,
+    held: Arc<Held>,
+}
+
+impl Place {
+    /// Room for `bytes` in all, while the answer is still being read. `false`: there is none, and it has what it had.
+    pub fn grow(&self, bytes: usize) -> bool {
+        bytes <= self.held.bytes.load(Ordering::Relaxed).max(UNCOUNTED_MAX)
+            || self.hold(bytes.next_multiple_of(STEP), false)
+    }
+
+    /// `anyway`: whether there is room or not.
+    fn hold(&self, bytes: usize, anyway: bool) -> bool {
+        let Held { answers, person, bytes: held } = &*self.held;
+        let mut counts = answers.counts();
+        let own = held.load(Ordering::Relaxed);
+        let more = bytes.saturating_sub(own);
+        let mine = counts.people.get(person).copied().unwrap_or(0);
+        if !anyway && !may_take(counts.bytes, mine, own, more) {
+            return false;
+        }
+        counts.bytes += more;
+        *counts.people.entry(*person).or_insert(0) += more;
+        held.store(own + more, Ordering::Relaxed);
+        true
+    }
 }
 
 /// The body of an answer that has a place: its data keep it until the last of them is written.
@@ -125,7 +156,7 @@ impl HttpBody for Counted {
 }
 
 /// The answer where there is no room for one.
-fn no_room() -> AppError {
+pub fn no_room() -> AppError {
     note_shed("answers");
     AppError::overloaded()
 }
@@ -135,17 +166,17 @@ impl Answers {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A place without bytes, for an answer that is counted while it is read ([`Place::grow`]) and then goes out in any
+    /// case: it goes with the answer as an extension.
+    pub fn begin(&self, person: Option<Uuid>) -> Place {
+        Place { held: Arc::new(Held { answers: self.clone(), person, bytes: AtomicUsize::new(0) }) }
+    }
+
     /// A place for `bytes` of an answer to `person`, or `None` when there is no room. `anyway`: it goes out whether
     /// there is room or not.
     fn take(&self, person: Option<Uuid>, bytes: usize, anyway: bool) -> Option<Place> {
-        let mut counts = self.counts();
-        let mine = counts.people.get(&person).copied().unwrap_or(0);
-        if !anyway && !may_take(counts.bytes, mine, bytes) {
-            return None;
-        }
-        counts.bytes += bytes;
-        *counts.people.entry(person).or_insert(0) += bytes;
-        Some(Place { _held: Arc::new(Held { answers: self.clone(), person, bytes }) })
+        let place = self.begin(person);
+        place.hold(bytes, anyway).then_some(place)
     }
 
     /// Room for an answer of up to `bytes`, before the work for it that must not be done twice; it goes with the answer
@@ -223,6 +254,23 @@ mod tests {
         drop((first, others));
         assert_eq!(fill(&answers, person(5)).len(), 3);
         drop(last);
+        assert!(answers.held() == 0 && answers.counts().people.is_empty());
+    }
+
+    #[test]
+    fn a_place_grows_while_there_is_room() {
+        let answers = Answers::default();
+        let place = answers.begin(person(1));
+        assert!(place.grow(UNCOUNTED_MAX) && answers.held() == 0, "a short one is not counted");
+        assert!(place.grow(UNCOUNTED_MAX + 1) && answers.held() == STEP);
+        assert!(place.grow(4 * MIB) && place.grow(MIB) && answers.held() == 4 * MIB, "it keeps what it has");
+        // The only one of its person: up to the last of the room. Another of theirs has what one person may have.
+        let other = answers.take(person(2), 4 * MIB, false);
+        assert!(place.grow(BYTES_MAX - 4 * MIB) && !place.grow(BYTES_MAX - 4 * MIB + 1));
+        drop((place, other));
+        let two = [answers.begin(person(1)), answers.begin(person(1))];
+        assert!(two[0].grow(4 * MIB) && two[1].grow(PERSON_MAX - 4 * MIB) && !two[1].grow(PERSON_MAX));
+        drop(two);
         assert!(answers.held() == 0 && answers.counts().people.is_empty());
     }
 

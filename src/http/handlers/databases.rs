@@ -282,7 +282,9 @@ pub async fn schema(
     Auth(caller): Auth,
     Path(database_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::schema(&state, &caller, path_id(&database_id)?).await?))
+    let place = state.answers.begin(Some(caller.principal.person()));
+    let schema = service::schema(&state, &caller, path_id(&database_id)?, &place).await?;
+    Ok((Extension(place), Json(schema)))
 }
 
 pub async fn query(
@@ -293,11 +295,15 @@ pub async fn query(
     ApiJson(req): ApiJson<QueryRequest>,
 ) -> AppResult<Response> {
     let approval = approval.map(|a| a.0);
+    let person = caller.principal.person();
     // A statement that writes must not run a second time because there was no room for its answer.
-    let writes = req.read_only == Some(false);
-    let room = if writes { Some(state.answers.wait(caller.principal.person(), RESULT_MAX_BYTES).await?) } else { None };
-    let outcome = service::query(&state, &caller, path_id(&database_id)?, approval, req).await?;
-    Ok((room.map(Extension), held(outcome, StatusCode::OK)).into_response())
+    let place = if req.read_only == Some(false) {
+        state.answers.wait(person, RESULT_MAX_BYTES).await?
+    } else {
+        state.answers.begin(Some(person))
+    };
+    let outcome = service::query(&state, &caller, path_id(&database_id)?, approval, req, &place).await?;
+    Ok((Extension(place), held(outcome, StatusCode::OK)).into_response())
 }
 
 pub async fn list_migrations(

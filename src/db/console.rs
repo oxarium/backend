@@ -15,6 +15,7 @@ use crate::db::migrations::LOCKED_SCHEMAS;
 use crate::db::pgwire::{Column, PgConn, PgError, StatementResult, builtin_type_name};
 use crate::db::spec::DATABASE_NAME;
 use crate::error::{AppError, AppResult};
+use crate::http::answers::{Place, no_room};
 use crate::state::AppState;
 
 /// Result bytes kept per query (`truncated` beyond): of its rows, as they are sent and as they are answered.
@@ -96,6 +97,8 @@ pub struct QueryRequest<'a> {
     pub read_only: bool,
     pub max_rows: u32,
     pub timeout_ms: u32,
+    /// Where its result is counted while it is read.
+    pub place: &'a Place,
 }
 
 pub(crate) fn map_error(err: PgError) -> AppError {
@@ -139,26 +142,34 @@ pub fn json_value(type_oid: u32, text: Option<String>) -> Value {
 
 /// The rows of a result as the text of the answer's array, written while they arrive. As values of their own they
 /// would take some thirty bytes for each cell beside its text, and a result may have a million cells.
-struct Rows {
+struct Rows<'a> {
     text: Vec<u8>,
     count: i64,
+    place: &'a Place,
+    /// The server had no room for them.
+    shed: bool,
 }
 
-impl Rows {
-    fn new() -> Self {
-        Self { text: vec![b'['], count: 0 }
+impl<'a> Rows<'a> {
+    fn new(place: &'a Place) -> Self {
+        Self { text: vec![b'['], count: 0, place, shed: false }
     }
 
-    /// `false`: the answer would be longer than [`RESULT_MAX_BYTES`] with this row, and is as it was before.
+    /// `false`: the answer would be longer than [`RESULT_MAX_BYTES`] with this row, and is as it was before, or there
+    /// is no answer.
     fn push(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
         let before = self.text.len();
-        let written = self.write(columns, row).is_ok();
-        if written {
-            self.count += 1;
-        } else {
+        if self.write(columns, row).is_err() {
             self.text.truncate(before);
+            return false;
         }
-        written
+        self.shed = !self.place.grow(self.text.len());
+        if self.shed {
+            self.text = Vec::new();
+            return false;
+        }
+        self.count += 1;
+        true
     }
 
     fn write(&mut self, columns: &[Column], row: Vec<Option<String>>) -> std::io::Result<()> {
@@ -198,7 +209,7 @@ impl Write for Limited<'_> {
 }
 
 /// Rows returned, or the count at the end of the command tag (`INSERT 0 5`).
-fn row_count(result: &StatementResult, rows: &Rows) -> i64 {
+fn row_count(result: &StatementResult, rows: &Rows<'_>) -> i64 {
     if !result.columns.is_empty() {
         return rows.count;
     }
@@ -260,7 +271,7 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryR
     let _turn = turn(req.db_ref).await?;
     let work = async {
         let mut conn = open(state, req.db_ref, role).await?;
-        let mut rows = Rows::new();
+        let mut rows = Rows::new(req.place);
         let mut keep = |columns: &[Column], row| rows.push(columns, row);
         let started = Instant::now();
         let timeout = format!("SET LOCAL statement_timeout = {}", req.timeout_ms);
@@ -278,6 +289,9 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryR
         };
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let result = result.map_err(map_error)?;
+        if rows.shed {
+            return Err(no_room());
+        }
         let oids: Vec<u32> = result.columns.iter().map(|c| c.type_oid).collect();
         let extra = type_names(&mut conn, &oids).await;
         conn.close().await;
@@ -406,6 +420,10 @@ const COLUMNS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind::t
 
 /// At most this many columns are listed.
 const SCHEMA_MAX_ROWS: u32 = 50_000;
+/// And at most this much of them, as they lie in memory: about 100 bytes of names and defaults for each of so many. It
+/// is what one person may have of the large answers ([`crate::http::answers`]), so that there is always room for it once
+/// the others are gone.
+const SCHEMA_MAX_BYTES: usize = 4 * RESULT_MAX_BYTES;
 
 fn kind_name(relkind: &str) -> &'static str {
     match relkind {
@@ -416,21 +434,34 @@ fn kind_name(relkind: &str) -> &'static str {
     }
 }
 
-pub async fn schema(state: &AppState, db_ref: &str) -> AppResult<DatabaseSchema> {
+pub async fn schema(state: &AppState, db_ref: &str, place: &Place) -> AppResult<DatabaseSchema> {
     // It holds one of the router's session connections like any console query.
     let _turn = turn(db_ref).await?;
     let work = async {
         let mut conn = open(state, db_ref, "readonly").await?;
         let names = conn.run(&[SCHEMAS_SQL], 0, 10_000, RESULT_MAX_BYTES).await.map_err(map_error)?;
-        let columns = conn.run(&[COLUMNS_SQL], 0, SCHEMA_MAX_ROWS, 4 * RESULT_MAX_BYTES).await.map_err(map_error)?;
+        let (mut columns, mut bytes, mut shed) = (Vec::new(), 0, false);
+        let mut keep = |_: &[Column], row: Vec<Option<String>>| {
+            bytes += row.iter().map(|value| size_of_val(value) + value.as_ref().map_or(0, String::len)).sum::<usize>();
+            shed = !place.grow(bytes.min(SCHEMA_MAX_BYTES));
+            let room = bytes <= SCHEMA_MAX_BYTES && !shed;
+            if room {
+                columns.push(row);
+            }
+            room
+        };
+        conn.run_into(&[COLUMNS_SQL], 0, SCHEMA_MAX_ROWS, SCHEMA_MAX_BYTES, &mut keep).await.map_err(map_error)?;
         conn.close().await;
+        if shed {
+            return Err(no_room());
+        }
         let mut schemas: BTreeMap<String, Vec<SchemaTable>> = BTreeMap::new();
         for row in names.rows {
             if let Some(Some(name)) = row.into_iter().next() {
                 schemas.entry(name).or_default();
             }
         }
-        for row in columns.rows {
+        for row in columns {
             let mut it = row.into_iter();
             let mut next = || it.next().flatten();
             let (Some(schema), Some(table), Some(relkind)) = (next(), next(), next()) else { continue };
@@ -472,6 +503,7 @@ pub async fn schema(state: &AppState, db_ref: &str) -> AppResult<DatabaseSchema>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::answers::{Answers, BYTES_MAX};
 
     #[tokio::test]
     async fn console_queries_take_turns_per_database() {
@@ -505,22 +537,30 @@ mod tests {
         assert_eq!(json_value(1700, Some("1.10".into())), serde_json::json!("1.10"));
         assert_eq!(json_value(25, None), Value::Null);
         let tag = StatementResult { command_tag: "INSERT 0 5".into(), ..Default::default() };
-        assert_eq!(row_count(&tag, &Rows::new()), 5);
+        assert_eq!(row_count(&tag, &Rows::new(&Answers::default().begin(None))), 5);
     }
 
     #[test]
     fn rows_are_written_as_they_arrive() {
         let columns = [23, 25, 16].map(|type_oid| Column { name: "c".into(), type_oid });
         let row = |n: &str, text: Option<&str>| vec![Some(n.to_owned()), text.map(str::to_owned), Some("t".to_owned())];
-        let mut rows = Rows::new();
+        let answers = Answers::default();
+        let place = answers.begin(None);
+        let mut rows = Rows::new(&place);
         assert!(rows.push(&columns, row("7", Some("a \"b\"\n\u{1}"))));
         assert!(rows.push(&columns, row("8", None)));
         // Six bytes of the answer for each of its own: it would fit as it was sent, and does not as it is answered.
         assert!(!rows.push(&columns, row("9", Some(&"\u{1}".repeat(RESULT_MAX_BYTES / 4)))));
         assert!(rows.text.capacity() <= 2 * RESULT_MAX_BYTES, "{}", rows.text.capacity());
         assert_eq!(rows.count, 2);
-        let said = |rows: Rows| rows.finish().map(|rows| rows.get().to_owned()).unwrap_or_default();
+        let said = |rows: Rows<'_>| rows.finish().map(|rows| rows.get().to_owned()).unwrap_or_default();
         assert_eq!(said(rows), r#"[[7,"a \"b\"\n\u0001",true],[8,null,true]]"#);
-        assert_eq!(said(Rows::new()), "[]");
+        assert_eq!(said(Rows::new(&place)), "[]");
+        // Somebody else has all the room: a short result finds its place, a long one is let go.
+        let other = answers.begin(Some(uuid::Uuid::nil()));
+        let mut rows = Rows::new(&place);
+        assert!(other.grow(BYTES_MAX) && rows.push(&columns, row("1", Some("short"))));
+        assert!(!rows.push(&columns, row("2", Some(&"x".repeat(100_000)))));
+        assert!(rows.shed && rows.text.is_empty());
     }
 }

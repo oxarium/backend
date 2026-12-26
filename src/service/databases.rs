@@ -30,6 +30,7 @@ use crate::db::user_migrations::{self, MigrationPlan};
 use crate::db::{spec, window};
 use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, EnvironmentKind, Extension};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, check_violation, unique_violation};
+use crate::http::answers::Place;
 use crate::models::Approval;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::{Caller, Principal};
@@ -771,11 +772,16 @@ fn ensure_serving(row: &DatabaseRow) -> AppResult<()> {
     }
 }
 
-pub async fn schema(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<console::DatabaseSchema> {
+pub async fn schema(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    place: &Place,
+) -> AppResult<console::DatabaseSchema> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
     ensure_serving(&row)?;
-    console::schema(state, &row.db_ref).await
+    console::schema(state, &row.db_ref, place).await
 }
 
 // ------------------------------------------------------------------ create
@@ -1929,6 +1935,7 @@ pub async fn query(
     database_id: Uuid,
     approval_id: Option<Uuid>,
     req: QueryRequest,
+    place: &Place,
 ) -> AppResult<Outcome<QueryResult>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let (sql, read_only, max_rows, timeout_ms) = query_params(&req)?;
@@ -1955,7 +1962,7 @@ pub async fn query(
     let production = row.is_production() || row.kind == DatabaseKind::Workspace;
     let result = console::query(
         state,
-        &console::QueryRequest { db_ref: &row.db_ref, sql: &sql, read_only, max_rows, timeout_ms },
+        &console::QueryRequest { db_ref: &row.db_ref, sql: &sql, read_only, max_rows, timeout_ms, place },
     )
     .await;
     if production || !read_only {
