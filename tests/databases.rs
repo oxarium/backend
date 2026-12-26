@@ -1185,6 +1185,15 @@ async fn approval_gated_retry_and_applied_approvals() {
         .await
         .assert(StatusCode::CONFLICT, "approval_invalid");
     retry(token.clone(), write.clone(), "not-a-uuid".into()).await.assert(StatusCode::CONFLICT, "approval_invalid");
+    // Of a long statement whoever decides reads first how much of it they see.
+    let long = format!("DELETE FROM notes WHERE id = 1 /* {} */ OR true", "x".repeat(400));
+    let held = c.query(&token, id, json!({ "sql": long, "read_only": false })).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    let told = held.body["resource"]["detail"].as_str().unwrap();
+    assert!(told.starts_with("[the first 240 of 445 characters] DELETE FROM notes"), "{told}");
+    app.post(&format!("/v1/approvals/{}/reject", uuid_at(&held.body, "/id")), &c.owner.auth, json!({}))
+        .await
+        .assert(StatusCode::OK, "");
     // The matching retry runs once.
     let done = retry(token.clone(), write.clone(), approval.to_string()).await;
     done.assert(StatusCode::OK, "");

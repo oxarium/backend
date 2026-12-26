@@ -880,7 +880,7 @@ async fn hold(
             compute: Some(repo::approvals::ComputeTarget {
                 deployment_id: None,
                 service_id: Some(rt.service_id),
-                detail: detail.chars().take(300).collect(),
+                detail,
                 params,
             }),
             billing: None,
