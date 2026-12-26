@@ -368,7 +368,8 @@ pub async fn databases(
                 return Ok(Databases::Failed(why));
             }
             Outcome::Pending => all = Databases::Pending,
-            Outcome::Failed(why) => return Ok(Databases::Failed(format!("service `{service}`: {why}"))),
+            // It begins with the service's name.
+            Outcome::Failed(why) => return Ok(Databases::Failed(why)),
             Outcome::Off => {
                 let why = "databases have been turned off on this server since the app was installed";
                 return Ok(Databases::Failed(format!("service `{service}`: {why}")));
