@@ -312,6 +312,8 @@ text_enum!(
         BillingEntitlement => "billing.entitlement",
         LedgerAdjust => "ledger.adjust",
         MigrationCutover => "migration.cutover",
+        AppBackup => "app.backup",
+        AppBackupSettings => "app.backup_settings",
         AuthPasskeys => "auth.passkeys",
         DataApiUpdate => "data_api.update",
     }

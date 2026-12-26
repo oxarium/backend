@@ -101,6 +101,8 @@ pub enum ErrorCode {
     ComposeNotSupported,
     /// The app's newest file still names this disk.
     VolumeInUse,
+    /// A backup of this app is being made (app-backups.md).
+    BackupRunning,
     // Imports (migration.md).
     ImportInProgress,
     ImportNotReady,
@@ -209,6 +211,7 @@ impl ErrorCode {
             Self::ComposeInvalid => "compose_invalid",
             Self::ComposeNotSupported => "compose_not_supported",
             Self::VolumeInUse => "volume_in_use",
+            Self::BackupRunning => "backup_running",
             Self::AuthNotReady => "auth_not_ready",
             Self::AuthDisabled => "auth_disabled",
             Self::NotInPreview => "not_in_preview",

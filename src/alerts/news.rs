@@ -242,6 +242,8 @@ impl Waiting {
             ApprovalAction::MigrationCutover => "switch over to the imported database".into(),
             ApprovalAction::AuthPasskeys => "change the passkeys of its users".into(),
             ApprovalAction::DataApiUpdate => "change the Data API".into(),
+            ApprovalAction::AppBackup => "back up the app's disks".into(),
+            ApprovalAction::AppBackupSettings => "change how the app is backed up".into(),
         }
     }
 }
