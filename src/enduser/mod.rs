@@ -663,43 +663,20 @@ pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
     Ok(done)
 }
 
-/// One of them; answers how many sessions it had.
+/// One of them; answers how many sessions it had, or why not.
 async fn revoke_restored(
     state: &AppState,
     mut conn: crate::wsdb::Conn,
     workspace_id: Uuid,
     database_id: Uuid,
-) -> AppResult<i64> {
-    let counts: Vec<serde_json::Value> = conn
-        .query(
-            "SELECT CASE WHEN to_regclass('auth_private.sessions') IS NULL THEN to_jsonb(0) ELSE \
-               (SELECT to_jsonb(count(*)) FROM auth_private.sessions) END",
-            Vec::new(),
-        )
-        .await?;
-    let with_sign_in = conn
-        .query::<serde_json::Value>(
-            "SELECT to_jsonb(to_regclass('auth_private.refresh_tokens') IS NOT NULL)",
-            Vec::new(),
-        )
-        .await?
-        .first()
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let mut ended = ended::Ended::default();
-    if with_sign_in {
-        conn.begin().await?;
-        conn.execute("DELETE FROM auth_private.refresh_tokens", Vec::new()).await?;
-        let results = conn.run(&[crate::wsdb::statement(&ended::sessions_sql("true"), Vec::new())]).await?;
-        ended = ended::Ended::of(results.first())?;
-        conn.commit().await?;
-    }
+) -> Result<u64, String> {
+    let (sessions, ended) = ended::every_session(&mut conn).await.map_err(|err| err.to_string())?;
     drop(conn);
     // Tokens of the revived sessions issued before the restore.
     ended.tell(state, workspace_id).await;
-    crate::repo::enduser::sessions_revoked(&state.db, database_id).await?;
+    crate::repo::enduser::sessions_revoked(&state.db, database_id).await.map_err(|err| err.to_string())?;
     state.enduser.forget_workspace(workspace_id);
-    Ok(counts.first().and_then(serde_json::Value::as_i64).unwrap_or(0))
+    Ok(sessions)
 }
 
 #[cfg(test)]

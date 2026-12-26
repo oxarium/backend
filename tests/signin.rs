@@ -978,36 +978,55 @@ async fn password_reset_signs_out_everywhere_else() {
 #[tokio::test]
 async fn a_restore_of_the_workspace_db_revokes_its_sessions() {
     let site = Site::open().await;
-    let mut b = Browser::new("198.51.100.11:5000");
-    let r = site.sign_up(&mut b, "rani@example.test").await;
-    site.consent(&mut b, &r).await;
-    assert_eq!(site.sessions().await, 1);
-    // More than one statement answers.
-    site.signed_in_before(10_500).await;
+    let (mut b, _) = site.signed_up("198.51.100.11:5000", "rani@example.test").await;
     let state = &site.stack.app.state;
     let ws = site.stack.owner.workspace_id;
     // What the controller marks when a restore of the Workspace DB finishes.
-    sqlx::query("UPDATE databases SET revoke_sessions = true WHERE workspace_id = $1 AND kind = 'workspace'")
-        .bind(ws)
-        .execute(&state.db)
-        .await
-        .unwrap();
-    state.enduser.forget_workspace(ws);
+    let restored = async || {
+        sqlx::query("UPDATE databases SET revoke_sessions = true WHERE workspace_id = $1 AND kind = 'workspace'")
+            .bind(ws)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        state.enduser.forget_workspace(ws);
+    };
+    // Every table that refers to a session, a code or a token: what is not known here would keep the sessions.
+    const OPEN: [&str; 3] = ["auth_private.sessions", "auth_private.grants", "auth_private.refresh_tokens"];
+    let refer = "SELECT string_agg(DISTINCT conrelid::regclass::text, ' ' ORDER BY conrelid::regclass::text) \
+                   FROM pg_constraint WHERE contype = 'f' AND confrelid IN ('auth_private.sessions'::regclass, \
+                                        'auth_private.grants'::regclass, 'auth_private.refresh_tokens'::regclass)";
+    assert_eq!(site.stack.text(refer.to_owned()).await, format!("{} {}", OPEN[1], OPEN[2]));
+    // One of each, and more sessions than one statement answers.
+    for table in OPEN {
+        assert!(site.stack.scalar(&format!("SELECT count(*) FROM {table}")).await > 0, "{table}");
+    }
+    site.signed_in_before(10_500).await;
+    restored().await;
     // Until the sessions are gone, sign-in waits instead of serving them.
     let r = site.get(&mut b, &site.authorize_path("")).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
     assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 1);
-    assert_eq!(site.sessions().await, 0);
-    let mut admin = site.stack.admin().await;
-    let tokens: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM auth_private.refresh_tokens").fetch_one(&mut admin).await.unwrap();
-    assert_eq!(tokens, 0);
+    for table in OPEN {
+        assert_eq!(site.stack.scalar(&format!("SELECT count(*) FROM {table}")).await, 0, "{table}");
+    }
     // The browser is signed out and may sign in again, and the pass has nothing left to do.
     let r = site.get(&mut b, &site.authorize_path("")).await;
     assert!(r.location().starts_with("/signin?flow="), "{} {}", r.status, r.location());
     site.password_session("198.51.100.12:5000", "rani@example.test", PASSWORD).await;
     assert_eq!(site.sessions().await, 1);
     assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 0);
+
+    // It may go back to before one of the tables, or before all of them.
+    let mut admin = site.stack.admin().await;
+    for older in [
+        "DROP TABLE auth_private.grants CASCADE; ALTER TABLE auth_private.sessions DROP COLUMN project_id CASCADE",
+        "DROP TABLE auth_private.refresh_tokens CASCADE; DROP TABLE auth_private.sessions CASCADE",
+    ] {
+        assert_eq!(site.sessions().await, i64::from(older.contains("grants")));
+        sqlx::raw_sql(older).execute(&mut admin).await.unwrap();
+        restored().await;
+        assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 1, "{older}");
+    }
     site.stack.teardown().await;
 }
 

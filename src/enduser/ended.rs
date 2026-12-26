@@ -24,7 +24,7 @@ use crate::db::pgwire::StatementResult;
 use crate::domain::EnvironmentKind;
 use crate::service::data_revocations::{self as revocations, Scope};
 use crate::state::AppState;
-use crate::wsdb::{DbResult, rows};
+use crate::wsdb::{Conn, DbResult, first, rows, statement};
 
 /// So many ended sessions a statement returns at the most, though it ends all of them: with more rows than a caller may
 /// get ([`crate::wsdb`]) the call would fail, and after a restore those of a whole workspace end at once. What it does
@@ -60,6 +60,43 @@ pub fn sessions_sql(condition: &str) -> String {
          SELECT {} FROM ended ORDER BY last_seen_at DESC LIMIT {TOLD_MAX}",
         ended_row("id", "project_id", "NULL")
     )
+}
+
+/// Ends every session of the workspace, with its codes and tokens, in one transaction. Answers how many there were, and
+/// the [`TOLD_MAX`] used last.
+///
+/// The tables are emptied as a whole, which takes the same time for any number: a `DELETE` looks for what refers to
+/// each session, and with some hundred thousand that is longer than a statement may take. No row of theirs has a
+/// trigger. A table that refers to one of them and is not named here makes it fail.
+pub async fn every_session(conn: &mut Conn) -> DbResult<(u64, Ended)> {
+    // A restore may go back to before one of them, or before the sign-in.
+    let there: Vec<String> = conn
+        .query(
+            "SELECT to_jsonb(t) FROM unnest(ARRAY['auth_private.sessions', 'auth_private.grants', \
+                                                  'auth_private.refresh_tokens']) t WHERE to_regclass(t) IS NOT NULL",
+            Vec::new(),
+        )
+        .await?;
+    let (mut sessions, mut ended) = (0, Ended::default());
+    if there.is_empty() {
+        return Ok((sessions, ended));
+    }
+    conn.begin().await?;
+    conn.execute("SET LOCAL lock_timeout = '5s'", Vec::new()).await?;
+    if there.iter().any(|table| table == "auth_private.sessions") {
+        // The project's column came later than the table: through the row it may be missing.
+        let last = format!(
+            "SELECT {} FROM (SELECT * FROM auth_private.sessions ORDER BY last_seen_at DESC LIMIT {TOLD_MAX}) s",
+            ended_row("s.id", "to_jsonb(s) -> 'project_id'", "NULL")
+        );
+        let count = "SELECT count(*) FROM auth_private.sessions";
+        let mut results = conn.run(&[statement(count, Vec::new()), statement(&last, Vec::new())]).await?.into_iter();
+        sessions = first(results.next())?.unwrap_or(0);
+        ended = Ended::of(results.next().as_ref())?;
+    }
+    conn.execute(&format!("TRUNCATE {}", there.join(", ")), Vec::new()).await?;
+    conn.commit().await?;
+    Ok((sessions, ended))
 }
 
 /// Deletes the refresh tokens matching `condition` (SQL over the tokens)
