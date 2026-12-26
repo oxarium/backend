@@ -2,6 +2,8 @@
 
 mod archive;
 pub mod catalogue;
+pub mod containers;
+pub mod disks;
 pub mod images;
 pub mod source;
 pub mod views;

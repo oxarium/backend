@@ -460,6 +460,11 @@ impl ServiceConfig {
         self.health.as_ref().and_then(|h| h.start_timeout_s).unwrap_or(60)
     }
 
+    /// Runs once per deployment, to its end (compose files only).
+    pub fn job(&self) -> bool {
+        self.compose.as_ref().is_some_and(|compose| compose.job)
+    }
+
     pub fn recreate(&self) -> bool {
         self.deploy_strategy.as_deref() == Some("recreate")
     }

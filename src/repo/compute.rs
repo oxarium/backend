@@ -447,6 +447,53 @@ pub async fn set_runtime_release(
     .map(|_| ())
 }
 
+/// What a released compose file says of a service beyond its configuration: what an instance counts,
+/// and its kind. One that becomes a web service is public, one that is none any more is not.
+pub async fn set_runtime_of_file(
+    conn: &mut PgConnection,
+    rt: &RuntimeRow,
+    kind: ServiceKind,
+    cpu_millis: i32,
+    memory_bytes: i64,
+) -> Result<(), sqlx::Error> {
+    let public = if kind == rt.kind { rt.public } else { kind.routed() };
+    sqlx::query(
+        "UPDATE service_runtimes SET cpu_millis = $2, memory_bytes = $3, public = $4, updated_at = now() WHERE id = $1",
+    )
+    .bind(rt.id)
+    .bind(cpu_millis)
+    .bind(memory_bytes)
+    .bind(public)
+    .execute(&mut *conn)
+    .await?;
+    if kind != rt.kind {
+        sqlx::query("UPDATE services SET kind = $2, updated_at = now() WHERE id = $1")
+            .bind(rt.service_id)
+            .bind(kind.as_str())
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The services of an earlier compose file that the released one does not have run no more. Their
+/// definitions stay: older deployments name them, and a later file may have them again.
+pub async fn delete_runtimes_left_out(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    released: &[Uuid],
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "DELETE FROM service_runtimes r USING services s \
+         WHERE s.id = r.service_id AND r.environment_id = $1 AND s.config ? 'compose' AND r.service_id <> ALL($2)",
+    )
+    .bind(environment_id)
+    .bind(released)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 pub async fn set_route_status(db: impl PgExecutor<'_>, id: Uuid, status: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE service_runtimes SET route_status = $2, updated_at = now() WHERE id = $1 AND route_status <> $2",
@@ -1198,6 +1245,41 @@ pub async fn insert_deployment_service(
     .bind(s.image_bytes)
     .bind(s.reused)
     .bind(s.config)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// What a deployment of a compose file knows of a service only when it begins.
+pub async fn set_deployment_service(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    service_id: Uuid,
+    kind: ServiceKind,
+    config: &Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployment_services SET kind = $3, config = $4 WHERE deployment_id = $1 AND service_id = $2")
+        .bind(deployment_id)
+        .bind(service_id)
+        .bind(kind.as_str())
+        .bind(config)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The deadline of a service runs from now on: its server is still on the way with the image.
+pub async fn restart_service_phase(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    service_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE deployment_services SET phase_since = now() \
+         WHERE deployment_id = $1 AND service_id = ANY($2) AND phase = 'starting'",
+    )
+    .bind(deployment_id)
+    .bind(service_ids)
     .execute(db)
     .await
     .map(|_| ())

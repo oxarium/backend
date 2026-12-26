@@ -137,7 +137,8 @@ pub async fn put(
     Ok(true)
 }
 
-/// Gives the environment a variable that it does not have. One that it has stays, whosever it is.
+/// Gives the environment a variable that it does not have. `false`: it has one, and that stays,
+/// whosever it is.
 pub async fn add(
     conn: &mut PgConnection,
     state: &AppState,
@@ -145,12 +146,13 @@ pub async fn add(
     env: &EnvRow,
     key: &str,
     value: &str,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key })?;
-    if repo::variables::add(&mut *conn, env.id, key, &sealed, &audit.actor).await? {
+    let added = repo::variables::add(&mut *conn, env.id, key, &sealed, &audit.actor).await?;
+    if added {
         audit_set(conn, audit, env, key, true).await?;
     }
-    Ok(())
+    Ok(added)
 }
 
 async fn audit_set(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, key: &str, created: bool) -> AppResult<()> {

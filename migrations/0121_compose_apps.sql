@@ -29,11 +29,15 @@ CREATE TABLE project_apps (
 );
 
 -- The containers of such a deployment with every value filled in, one sealed JSON object by the ids of its
--- services: what an agent is told of their instances beyond `instances.spec`.
+-- services: what an agent is told of their instances beyond `instances.spec`. It is there from the moment on
+-- that the deployment takes the variables, for as long as something may run with it.
 CREATE TABLE deployment_containers (
     deployment_id uuid PRIMARY KEY REFERENCES deployments (id) ON DELETE CASCADE,
     key_id        text NOT NULL,
-    sealed        bytea NOT NULL
+    sealed        bytea NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    -- It is released, and nothing of an earlier deployment runs any more.
+    settled_at    timestamptz
 );
 
 -- NOT VALID in this file: existing rows satisfy the narrower checks they were written under, so no scan is

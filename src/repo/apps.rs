@@ -189,6 +189,60 @@ pub async fn containers(
         .await
 }
 
+/// The sealed containers of one deployment, and since when they are written down.
+pub async fn containers_of(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+) -> Result<Option<(String, Vec<u8>, OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as("SELECT key_id, sealed, created_at FROM deployment_containers WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// A deployment has failed: nothing runs with its containers.
+pub async fn delete_containers(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM deployment_containers WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The newest released deployment of an environment, once: as soon as no container of a compose file
+/// is left there but those that serve. None: not yet, or it was said before.
+pub async fn settled(conn: &mut PgConnection, environment_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    let settled: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE deployment_containers c SET settled_at = now() FROM deployments d \
+         WHERE d.id = c.deployment_id AND d.environment_id = $1 AND d.status = 'ready' AND c.settled_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM instances i JOIN deployment_containers o ON o.deployment_id = i.deployment_id \
+                           WHERE i.environment_id = $1 \
+                             AND NOT EXISTS (SELECT 1 FROM service_runtimes r \
+                                             WHERE r.service_id = i.service_id AND r.environment_id = $1 \
+                                               AND r.deployment_id = i.deployment_id)) \
+         RETURNING c.deployment_id",
+    )
+    .bind(environment_id)
+    .fetch_all(conn)
+    .await?;
+    // Their ids are in the order of their time.
+    Ok(settled.into_iter().max())
+}
+
+/// Deletes the containers of those deployments of an environment that serve no more.
+pub async fn forget_containers(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM deployment_containers c USING deployments d \
+         WHERE c.deployment_id = d.id AND d.environment_id = $1 \
+           AND d.status IN ('ready', 'failed', 'canceled', 'superseded') \
+           AND NOT EXISTS (SELECT 1 FROM service_runtimes r WHERE r.deployment_id = d.id)",
+    )
+    .bind(environment_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 // ------------------------------------------------------------------ disks
 
 #[derive(Clone, Debug, FromRow)]
@@ -242,13 +296,11 @@ pub async fn volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Ve
     .await
 }
 
-/// The disks that have no server yet are on this one from now on.
-pub async fn place_volumes(db: impl PgExecutor<'_>, ids: &[Uuid], node_id: Uuid) -> Result<(), sqlx::Error> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    sqlx::query("UPDATE service_volumes SET node_id = $2 WHERE id = ANY($1) AND node_id IS NULL")
-        .bind(ids)
+/// The disks of an environment that have no server yet are on this one from now on: all containers of
+/// an app run on one.
+pub async fn place_volumes(db: impl PgExecutor<'_>, environment_id: Uuid, node_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_volumes SET node_id = $2 WHERE environment_id = $1 AND node_id IS NULL")
+        .bind(environment_id)
         .bind(node_id)
         .execute(db)
         .await
