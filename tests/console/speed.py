@@ -147,8 +147,9 @@ def measure(release, out, group, rounds, seconds, programs):
             {"what": "signed in: a change with a body, refused for its name", "path": f"/v1/workspaces/{workspace}/projects", "heads": {**member, **change},
              "body": '{"name": ""}', "refused": 422},
         ]
-    elif group == "api":
-        # What a program of somebody's asks with a token, and what the console's own pages ask.
+    elif group in ("api", "alone"):
+        # What a program of somebody's asks with a token, and what the console's own pages ask. `alone`: only the first,
+        # from few clients, so that the memory after it is what this one request takes.
         status, data, _ = held.ask("POST", f"/v1/workspaces/{workspace}/projects", {"name": "Shop"}, cookie)
         assert status == 201, (status, data)
         project = json.loads(data)["id"]
@@ -159,6 +160,8 @@ def measure(release, out, group, rounds, seconds, programs):
             {"what": "signed in: /v1/me", "path": "/v1/me", "heads": member},
             {"what": "/v1/meta", "path": "/v1/meta"},
         ]
+        if group == "alone":
+            lines = [{**lines[0], "clients": CLIENTS[:2]}]
     elif group == "requests":
         # A long answer; and what a request brings: a long head (cookies of other pages of the domain), and a body near
         # the most of a change.
@@ -170,6 +173,13 @@ def measure(release, out, group, rounds, seconds, programs):
             {"what": "signed in: /v1/me with a head of 6 KiB", "path": "/v1/me", "heads": {"Cookie": f"{cookie}; theirs={'x' * 5400}"}},
             {"what": "signed in: a change with a body of 60 KiB, refused for its name", "path": f"/v1/workspaces/{workspace}/projects",
              "heads": {**member, **change}, "body": json.dumps({"name": "x" * 60_000}), "refused": 422},
+        ]
+    elif group == "bodies":
+        # What a change brings: a word, a long text, and near the most there is.
+        lines = [
+            {"what": f"signed in: a change with a body of {name}, refused for its name", "path": f"/v1/workspaces/{workspace}/projects",
+             "heads": {**member, **change}, "body": json.dumps({"name": "x" * length}), "refused": 422}
+            for name, length in (("200 bytes", 180), ("12 KiB", 12_000), ("60 KiB", 60_000))
         ]
     else:
         lists = []

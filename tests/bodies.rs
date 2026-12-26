@@ -302,9 +302,33 @@ impl Took {
     }
 }
 
+/// Reads an answer to its end.
+async fn whole(client: &mut TcpStream) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(client.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
+    client.read_exact(&mut vec![0; length]).await.unwrap();
+}
+
 /// `many` requests at once to each of `to`: `pieces` pieces of a byte, one after the other, then the rest of the
 /// longest body but its last byte; `fill` as [`To::head`] has it. Ends early once the process has more than its unit.
 async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool, fill: usize) -> Took {
+    send_after(server, to, many, pieces, rest, fill, false).await
+}
+
+/// As [`send`]; `long`: each connection has brought a whole body of 64 KiB before.
+async fn send_after(
+    server: &Server,
+    to: &[To],
+    many: usize,
+    pieces: usize,
+    rest: bool,
+    fill: usize,
+    long: bool,
+) -> Took {
     let before = server.kib();
     let mut took = Took::default();
     let mut clients = Vec::new();
@@ -312,6 +336,11 @@ async fn send(server: &Server, to: &[To], many: usize, pieces: usize, rest: bool
         for n in 0..many {
             let mut client = TcpStream::connect(server.addr(to)).await.unwrap();
             client.set_nodelay(true).unwrap();
+            if long {
+                client.write_all(to.head(n, 64 << 10, 0).as_bytes()).await.unwrap();
+                client.write_all(&vec![b' '; 64 << 10]).await.unwrap();
+                whole(&mut client).await;
+            }
             client.write_all(to.head(n, to.longest, fill).as_bytes()).await.unwrap();
             clients.push((to, client));
         }
@@ -409,6 +438,15 @@ async fn a_body_takes_its_own_length() {
     let took = send(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, FILL).await;
     let all = format!("{MANY} requests each to the console, a notice and a sign-in page, with the largest heads");
     say(all, &took, UNIT_KIB - NORMAL_KIB);
+    for (fill, heads) in [(0, "small heads"), (3 << 10, "heads of 3 KiB"), (FILL, "the largest heads")] {
+        let server = Server::start(true).await;
+        let took = send_after(&server, &[LOGIN, GITHUB_APP, SIGN_IN], MANY, 16, true, fill, true).await;
+        say(
+            format!("the same on connections that brought a body of 64 KiB before, with {heads}"),
+            &took,
+            UNIT_KIB - NORMAL_KIB,
+        );
+    }
     // Their clients are gone: others are served.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = [asked(&server, &LOGIN).await, asked(&server, &GITHUB_APP).await, asked(&server, &SIGN_IN).await];
