@@ -81,6 +81,10 @@ pub struct Compose {
     /// It runs once per deployment, to its end.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub job: bool,
+    /// It is started again until it ends with code 0, and then not before the next deployment. A job without it has
+    /// one try.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_failure: bool,
     /// The file has a check for it, which may fail so often. Without one it is ready when its port
     /// answers, or as soon as it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -463,6 +467,11 @@ impl ServiceConfig {
     /// Runs once per deployment, to its end (compose files only).
     pub fn job(&self) -> bool {
         self.compose.as_ref().is_some_and(|compose| compose.job)
+    }
+
+    /// It serves, and may come to its end nevertheless (compose files only).
+    pub fn may_end(&self) -> bool {
+        self.compose.as_ref().is_some_and(|compose| compose.on_failure && !compose.job)
     }
 
     pub fn recreate(&self) -> bool {
@@ -937,6 +946,7 @@ service = "api"
             name: "My_App".into(),
             names: vec!["My_App".into()],
             job: true,
+            on_failure: true,
             waits_for: vec![Wait { service: "db".into(), until: Until::Healthy }],
             cpu_millis: 250,
             memory_bytes: 256 << 20,
@@ -948,6 +958,7 @@ service = "api"
             "name": "My_App",
             "names": ["My_App"],
             "job": true,
+            "on_failure": true,
             "waits_for": [{ "service": "db", "until": "healthy" }],
             "cpu_millis": 250,
             "memory_bytes": 268_435_456,

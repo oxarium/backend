@@ -20,7 +20,7 @@ use crate::compute::model::{
     SummaryDeployment, UpdateRuntimeRequest, UpdateServiceRequest,
 };
 use crate::compute::sizes::{self, Availability};
-use crate::compute::{ensure_enabled, hostnames, release, spec};
+use crate::compute::{controller, ensure_enabled, hostnames, release, spec};
 use crate::config::{ComputeConfig, Sandbox};
 use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind, ServiceTier};
 use crate::effects::Effects;
@@ -315,14 +315,12 @@ fn max_replicas(kind: ServiceKind, config: &ServiceConfig) -> i32 {
     if kind == ServiceKind::Cron || config.job() || writes { 1 } else { crate::limits::SELF_HOST_MAX_REPLICAS }
 }
 
-/// `ServiceStatus` and `status_message` from the runtime's own instances. `job`: it runs once per
-/// deployment, to its end.
-fn status_of(rt: &RuntimeRow, job: bool, own: &[&AppInstanceRow]) -> (&'static str, Option<String>) {
+/// `ServiceStatus` and `status_message` from the runtime's own instances. `ended`: it has done its work.
+fn status_of(rt: &RuntimeRow, ended: bool, own: &[&AppInstanceRow]) -> (&'static str, Option<String>) {
     if rt.deployment_id.is_none() {
         return ("not_deployed", None);
     }
-    // Its deployment would not be there without its good end.
-    if job {
+    if ended {
         return ("stopped", None);
     }
     if rt.paused_at.is_some() {
@@ -388,7 +386,9 @@ fn runtime_view(
         .filter(|i| i.draining_since.is_none())
         .collect();
     let config = ServiceConfig::from_stored(&rt.config);
-    let (status, status_message) = status_of(rt, config.job(), &own);
+    // A deployment would not be there without the good end of its jobs.
+    let ended = rt.deployment_id.is_some() && (config.job() || controller::has_ended(rt, &config, &own));
+    let (status, status_message) = status_of(rt, ended, &own);
     let routed = rt.kind.routed();
     let url = (routed && rt.public).then(|| {
         let domain = compute.apps_domain.as_deref().unwrap_or_default();
@@ -419,6 +419,7 @@ fn runtime_view(
         tier: rt.tier,
         status,
         status_message,
+        ended,
         deployment_id: rt.deployment_id,
         image: rt.image.clone(),
         url,

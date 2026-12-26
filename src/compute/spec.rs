@@ -185,7 +185,9 @@ pub fn build(i: &SpecInput<'_>) -> Value {
 /// of ours, and the other containers of the app by their names.
 fn as_its_file_says(spec: &mut Value, i: &SpecInput<'_>, compose: &Compose) {
     spec["env"] = json!({});
-    if compose.job {
+    if compose.on_failure {
+        spec["restart"] = json!("on_failure");
+    } else if compose.job {
         spec["restart"] = json!("never");
     }
     if let Some(retries) = compose.retries {
@@ -418,6 +420,11 @@ mod tests {
         config.compose = Some(Box::new(Compose { job: true, ..Compose::default() }));
         let job = build(&input(&config, &routers, &names, ServiceKind::Worker));
         assert_eq!((&job["restart"], &job["health"]), (&json!("never"), &Value::Null));
+        for job in [true, false] {
+            config.compose = Some(Box::new(Compose { job, on_failure: true, ..Compose::default() }));
+            let spec = build(&input(&config, &routers, &names, ServiceKind::Worker));
+            assert_eq!(spec["restart"], "on_failure");
+        }
         config.compose = Some(Box::default());
         config.port = Some(3000);
         let page = build(&input(&config, &routers, &names, ServiceKind::Web));

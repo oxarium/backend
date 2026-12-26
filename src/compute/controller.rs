@@ -1145,6 +1145,20 @@ async fn remove_instances(
     Ok(())
 }
 
+/// A service has done its work: it has no container until a deployment starts one again (the release clears the
+/// message).
+const ENDED: &str = "ended";
+
+/// Whether a service that need not last has come to its end. `own`: the containers of what serves.
+pub fn has_ended(rt: &RuntimeRow, config: &ServiceConfig, own: &[&AppInstanceRow]) -> bool {
+    let well = |i: &&AppInstanceRow| {
+        let said = report(i);
+        said.current && said.state == "stopped" && said.exit_code == Some(0) && i.desired_state == "running"
+    };
+    let all = || !own.is_empty() && own.iter().all(well);
+    config.may_end() && (rt.status_message.as_deref() == Some(ENDED) || all())
+}
+
 /// How many instances a runtime has with this configuration, `in_release`: of the deployment that is
 /// being released.
 fn wanted(rt: &RuntimeRow, config: &ServiceConfig, in_release: bool) -> usize {
@@ -1158,6 +1172,7 @@ fn wanted(rt: &RuntimeRow, config: &ServiceConfig, in_release: bool) -> usize {
         ServiceKind::Cron => 1,
         // It runs once, before the release is over.
         _ if config.job() => usize::from(in_release),
+        _ if !in_release && has_ended(rt, config, &[]) => 0,
         // Two at once would write to one disk.
         _ if config.compose.is_some() && config.recreate() => replicas.min(1),
         _ => replicas,
@@ -1807,6 +1822,11 @@ async fn steady(
             .iter()
             .filter(|i| i.service_id == rt.service_id && i.deployment_id == deployment_id && i.draining_since.is_none())
             .collect();
+        if has_ended(rt, &config, &current) {
+            repo::compute::set_runtime_message(&mut *conn, rt.id, Some(ENDED)).await?;
+            remove.extend(current);
+            continue;
+        }
         let (lost, alive): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
             current.into_iter().partition(|i| cap.is_down(i.node_id));
         remove.extend(lost);

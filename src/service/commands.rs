@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::compute::config::ServiceConfig;
 use crate::compute::model::{CreateCommandRequest, MAX_NAMES, MAX_WORDS, ServiceCommand, StartTerminal};
-use crate::compute::{ensure_enabled, exec, spec};
+use crate::compute::{controller, ensure_enabled, exec, spec};
 use crate::domain::{ApprovalAction, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
@@ -212,10 +212,13 @@ pub(super) async fn service_of(state: &AppState, env: &EnvRow, service_id: Uuid)
             "A static site has no container that a command could run in.",
         ));
     }
+    let config = ServiceConfig::from_stored(&rt.config);
     let why = if rt.kind == ServiceKind::Cron {
         "A cron service has a container only while it is its turn."
-    } else if ServiceConfig::from_stored(&rt.config).job() {
+    } else if config.job() {
         "This service does its work once with each deployment and has no container afterwards."
+    } else if controller::has_ended(&rt, &config, &[]) {
+        "This service has done its work and ended. Restart it to have a container again."
     } else if rt.deployment_id.is_none() {
         "The service is not deployed in this environment."
     } else if rt.paused_at.is_some() {

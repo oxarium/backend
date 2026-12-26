@@ -101,6 +101,8 @@ pub struct ServiceRuntime {
     pub tier: ServiceTier,
     pub status: &'static str,
     pub status_message: Option<String>,
+    /// Of a compose file: it has done its work, and has no container before the next deployment.
+    pub ended: bool,
     pub deployment_id: Option<Uuid>,
     pub image: Option<String>,
     pub url: Option<String>,

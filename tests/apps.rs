@@ -760,6 +760,110 @@ async fn an_app_that_crashes_at_its_start_is_given_time() {
     assert_eq!(server.rest().await.spec("web")["image"], before.spec("web")["image"]);
 }
 
+/// A page whose tables are made first, and beside it something that fills them, which nobody waits for.
+const SEEDED: &str = "
+services:
+  web:
+    image: REGISTRY/acme/web:1
+    ports: ['8080:3000']
+    depends_on: { tables: { condition: service_completed_successfully } }
+  tables: { image: REGISTRY/acme/web:1, command: [migrate], restart: on-failure }
+  seeds: { image: REGISTRY/acme/web:1, command: [seed] }
+";
+
+/// Docker starts neither of the two again after a good end, and the first has more than one try.
+#[tokio::test]
+async fn what_has_done_its_work_is_not_started_again() {
+    let server = Server::start().await;
+    let why = "crash_loop: exited with code 1 (5 failures in 10 minutes); restarting in 60s";
+    let fails = json!({ "state": "failed", "healthy": null, "message": why });
+    let ends = json!({ "state": "stopped", "healthy": null, "app": { "exit_code": 0 } });
+    let says = |name, how: &Value| server.goes.lock().unwrap().insert(name, how.clone());
+    let failing = async || {
+        for _ in 0..12 {
+            server.settle().await;
+            server.run().await;
+            let failed = "SELECT EXISTS (SELECT 1 FROM instances WHERE state = 'failed')";
+            if sqlx::query_scalar(failed).fetch_one(&server.app.owner_db).await.unwrap() {
+                return;
+            }
+        }
+        panic!("the job is never started");
+    };
+    let later = async |seconds: f64| {
+        let ago = "UPDATE deployment_services SET phase_since = phase_since - make_interval(secs => $1)";
+        sqlx::query(ago).bind(seconds).execute(&server.app.owner_db).await.unwrap();
+        let due = "UPDATE compute_attention SET due_at = now()";
+        sqlx::query(due).execute(&server.app.owner_db).await.unwrap();
+        server.settle().await;
+    };
+    let seen = async |environment: Uuid, name: &str| {
+        let services = server.services(environment).await;
+        let s = services.into_iter().find(|s| s["service_name"] == name).unwrap();
+        (s["status"].clone(), s["status_message"].clone(), s["ended"] == true, s["instances"].as_array().unwrap().len())
+    };
+
+    // Its database may take longer than anything that serves is given.
+    says("tables", &fails);
+    let file = json!({ "compose": server.file(SEEDED), "name": "Seeded" });
+    let (project, environment, install) = server.install(file.clone()).await;
+    failing().await;
+    later(300.0).await;
+    assert_eq!(server.deployment(install).await["status"], "releasing");
+    says("tables", &ends);
+    let d = server.finish(install).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let asked = server.rest().await;
+    assert_eq!(asked.names(), ["seeds", "web"]);
+    let how = |name: &str| asked.spec(name)["restart"].clone();
+    assert_eq!((how("seeds"), how("web")), (json!("on_failure"), json!("always")));
+    assert_eq!(seen(environment, "seeds").await, (json!("running"), Value::Null, false, 1));
+    assert_eq!(seen(environment, "tables").await, (json!("stopped"), Value::Null, true, 0));
+
+    // Nobody waits for the other. When it has ended, its container goes, and nobody is told of a fault.
+    says("seeds", &ends);
+    assert_eq!(server.rest().await.names(), ["web"]);
+    let ended = (json!("stopped"), Value::Null, true, 0);
+    assert_eq!(seen(environment, "seeds").await, ended);
+    let services = server.services(environment).await;
+    let id = &services.iter().find(|s| s["service_name"] == "seeds").unwrap()["service_id"];
+    let path = format!("/v1/environments/{environment}/services/{}/commands", id.as_str().unwrap());
+    let r = server.app.post(&path, &server.owner.auth, json!({ "command": ["ls"] })).await;
+    r.assert(StatusCode::CONFLICT, "service_not_running");
+    assert!(r.text.contains("has done its work"), "{}", r.text);
+
+    // It works again when the app is started again. An end with another code is none.
+    let again = "exited with code 2; restarting in 4s";
+    says("seeds", &json!({ "state": "starting", "healthy": null, "message": again }));
+    let restart = server.restart(environment, json!({})).await;
+    for _ in 0..8 {
+        server.settle().await;
+        server.run().await;
+    }
+    assert_eq!(server.deployment(restart).await["status"], "releasing");
+    says("seeds", &json!({ "restarts": 1 }));
+    assert_eq!(server.finish(restart).await["status"], "ready");
+    assert_eq!(server.rest().await.names(), ["seeds", "web"]);
+    says("seeds", &ends);
+    assert_eq!(server.rest().await.names(), ["web"]);
+    assert_eq!(seen(environment, "seeds").await, ended);
+
+    // What others wait for has as long as a release command.
+    says("tables", &fails);
+    let update = server.update(project, json!({ "compose": file["compose"] })).await;
+    failing().await;
+    let time = server.app.state.config.compute.release_command_timeout;
+    later(time.as_secs_f64()).await;
+    assert_eq!(server.deployment(update).await["status"], "releasing");
+    later(121.0).await;
+    let d = server.deployment(update).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+    let late = format!("service `tables` did not come to its end within {} s: {why}", time.as_secs());
+    assert_eq!(d["status_detail"], late);
+    assert_eq!(server.rest().await.names(), ["web"]);
+    assert_eq!(seen(environment, "seeds").await, ended);
+}
+
 #[tokio::test]
 async fn an_update_waits_for_its_images() {
     let server = Server::start().await;

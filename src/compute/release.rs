@@ -99,7 +99,7 @@ pub struct Report<'a> {
 impl Report<'_> {
     /// Its process has been started, whether all is well with it or not.
     pub fn started(&self) -> bool {
-        let state = matches!(self.state, "starting" | "running" | "restarting" | "sleeping" | "stopped");
+        let state = matches!(self.state, "starting" | "running" | "sleeping" | "stopped");
         self.current && (state || self.crashes())
     }
 
@@ -118,9 +118,11 @@ pub fn observe_app(kind: ServiceKind, compose: &Compose, report: &Report<'_>, pa
     let ready = |well: bool| if well { Observed::Ready } else { Observed::Waiting };
     let failed = |message: Option<String>| Observed::Failed { message };
     match report.state {
-        "failed" if patient && report.crashes() => Observed::Waiting,
+        // A job has all of its time.
+        "failed" if report.crashes() && (patient || (compose.job && compose.on_failure)) => Observed::Waiting,
         "failed" => failed(report.message.map(str::to_owned)),
-        "stopped" if compose.job => match (report.exit_code, report.message) {
+        "stopped" if compose.job || compose.on_failure => match (report.exit_code, report.message) {
+            (Some(0), _) if kind.routed() => failed(Some("it ended with code 0 before it was ready".to_owned())),
             (Some(0), _) => Observed::Ready,
             (_, Some(message)) => failed(Some(message.to_owned())),
             (Some(code), None) => failed(Some(format!("it ended with code {code}"))),
@@ -477,6 +479,8 @@ mod tests {
         let plain = Compose::default();
         let checked = Compose { retries: Some(3), ..Compose::default() };
         let job = Compose { job: true, ..Compose::default() };
+        let tries = Compose { on_failure: true, ..job.clone() };
+        let may_end = Compose { on_failure: true, ..Compose::default() };
         let of = |kind, compose: &Compose, report: Report<'_>| observe_app(kind, compose, &report, true);
 
         assert_eq!(of(Worker, &plain, says("running", None, None)), Observed::Ready);
@@ -495,16 +499,24 @@ mod tests {
         assert_eq!(of(Worker, &job, ended(Some(3), Some("exited with code 3"))), failed("exited with code 3"));
         assert_eq!(of(Worker, &job, ended(Some(3), None)), failed("it ended with code 3"));
         assert_eq!(of(Worker, &plain, ended(None, None)), Observed::Waiting);
+        // What is not to last has done all it is there for, but a page has to answer.
+        assert_eq!(of(Worker, &may_end, says("running", None, None)), Observed::Ready);
+        assert_eq!(of(Worker, &may_end, ended(Some(0), None)), Observed::Ready);
+        assert_eq!(of(Web, &may_end, ended(Some(0), None)), failed("it ended with code 0 before it was ready"));
 
         // It may end a few times while others come up, but not for ever.
         let crashes = says("failed", None, Some("crash_loop: exited with code 1 (5 failures in 10 minutes)"));
         assert_eq!(of(Web, &plain, crashes), Observed::Waiting);
-        assert!(matches!(observe_app(Web, &plain, &crashes, false), Observed::Failed { .. }));
+        for ends in [&plain, &may_end, &job] {
+            assert!(matches!(observe_app(Web, ends, &crashes, false), Observed::Failed { .. }));
+        }
+        assert_eq!(observe_app(Worker, &tries, &crashes, false), Observed::Waiting);
+        assert_eq!(of(Worker, &tries, ended(Some(0), None)), Observed::Ready);
         let pull = says("failed", None, Some("image_pull_failed: no such image"));
         assert_eq!(of(Web, &plain, pull), failed("image_pull_failed: no such image"));
 
-        let begun = ["starting", "running", "restarting", "stopped"].map(|state| says(state, None, None).started());
-        assert_eq!((begun, crashes.started()), ([true; 4], true));
+        let begun = ["starting", "running", "stopped"].map(|state| says(state, None, None).started());
+        assert_eq!((begun, crashes.started()), ([true; 3], true));
         let not_begun = [says("pending", None, None), says("pulling", None, None), pull, old].map(|r| r.started());
         assert_eq!(not_begun, [false; 4]);
     }
