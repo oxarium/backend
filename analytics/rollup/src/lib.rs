@@ -76,6 +76,27 @@ impl Sketch {
         }
     }
 
+    /// [`Sketch::add`]; one that may not `grow` takes the register only if there is place for it.
+    pub fn add_within(&mut self, idx: u16, rho: u8, grow: bool) {
+        if !grow && self.full() {
+            self.normalize();
+            if self.full() {
+                return;
+            }
+        }
+        self.add(idx, rho);
+    }
+
+    fn full(&self) -> bool {
+        self.dense.is_none() && self.sparse.len() == self.sparse.capacity()
+    }
+
+    /// The bytes it holds outside itself.
+    #[must_use]
+    pub fn heap(&self) -> usize {
+        self.sparse.capacity() * size_of::<(u16, u8)>() + self.dense.as_ref().map_or(0, |d| d.len())
+    }
+
     /// One pair per register; dense past [`SPARSE_MAX`].
     fn normalize(&mut self) {
         if self.dense.is_some() {
@@ -503,6 +524,26 @@ mod tests {
         }
         let n = wide.estimate();
         assert!(wide.dense.is_some() && (45_000.0..55_000.0).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn a_sketch_that_may_not_grow_keeps_what_it_has() {
+        let mut s = Sketch::default();
+        s.add_within(1, 1, false);
+        assert_eq!((s.heap(), s.estimate().round()), (0, 0.0), "nothing was there, nothing comes");
+        for i in 0..8 {
+            s.add_within(i, 1, true);
+        }
+        let heap = s.heap();
+        for _ in 0..100 {
+            // Repeats make place for themselves, new registers do not.
+            s.add_within(3, 1, false);
+            s.add_within(1_000, 1, false);
+        }
+        assert_eq!(s.heap(), heap);
+        let mut known = Sketch::default();
+        (0..8).for_each(|i| known.add(i, 1));
+        assert!(s.estimate() >= known.estimate() && s.estimate() < 11.0, "{}", s.estimate());
     }
 
     fn splitmix(mut x: u64) -> u64 {

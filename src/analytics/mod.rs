@@ -342,7 +342,7 @@ async fn run(state: AppState) {
         .forwarder(state.config.analytics_v2.as_ref())
         .map(|forward| (forward.clone(), forward::spawn(forward, state.clone())));
     if forwarder.is_none() && state.config.analytics_embedded {
-        let _ = analytics.embedded.set(Arc::new(embedded::Embedded::default()));
+        let _ = analytics.embedded.set(Arc::new(embedded::Embedded::start()));
     }
     let mut last_embedded = tokio::time::Instant::now();
     // One rollup write at a time, in its own task: the writer never waits on the pool for it.
