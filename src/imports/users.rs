@@ -13,6 +13,7 @@ use super::JobError;
 use super::catalog;
 use super::report::AuthReport;
 use super::source::SourceConn;
+use crate::crypto::sha256;
 use crate::password::is_bcrypt;
 use crate::wsdb;
 
@@ -20,6 +21,8 @@ pub const BATCH: usize = 500;
 /// Emails remembered to find duplicates (a source with more users than this
 /// leaves later duplicates to the Workspace DB's unique index).
 const SEEN_MAX: usize = 200_000;
+/// Providers named in the counts; those of a source that has more are "other".
+const PROVIDERS_MAX: usize = 100;
 
 #[derive(Debug, Deserialize)]
 struct Identity {
@@ -105,7 +108,8 @@ const QUERY: &str = concat!(
 pub struct Reader {
     pub report: AuthReport,
     query: String,
-    seen: HashSet<String>,
+    /// The hashes of the emails.
+    seen: HashSet<[u8; 32]>,
     after: Uuid,
     done: bool,
 }
@@ -164,13 +168,14 @@ fn bump(map: &mut BTreeMap<String, u64>, key: &str) {
 }
 
 /// Counts `user` and returns it when it can be imported.
-fn check(user: SourceUser, report: &mut AuthReport, seen: &mut HashSet<String>) -> Option<NewUser> {
+fn check(user: SourceUser, report: &mut AuthReport, seen: &mut HashSet<[u8; 32]>) -> Option<NewUser> {
     report.users += 1;
     let mut providers: Vec<&str> = user.identities.iter().map(|i| i.provider.as_str()).collect();
     providers.sort_unstable();
     providers.dedup();
     for provider in providers {
-        let provider = if provider.len() <= 40 { provider } else { "other" };
+        let named = report.providers.len() < PROVIDERS_MAX || report.providers.contains_key(provider);
+        let provider = if provider.len() <= 40 && named { provider } else { "other" };
         bump(&mut report.providers, provider);
         if !matches!(provider, "email" | "google") {
             bump(&mut report.unsupported_providers, provider);
@@ -193,7 +198,7 @@ fn check(user: SourceUser, report: &mut AuthReport, seen: &mut HashSet<String>) 
     if !valid_email(&email) {
         return skip(report, "invalid_email");
     }
-    if seen.len() < SEEN_MAX && !seen.insert(email.clone()) {
+    if seen.len() < SEEN_MAX && !seen.insert(sha256(email.as_bytes())) {
         return skip(report, "duplicate_email");
     }
     let hash = match user.hash.as_deref().filter(|h| !h.is_empty()) {
@@ -353,5 +358,18 @@ mod tests {
         assert_eq!(report.unsupported_providers.get("github"), Some(&1));
         assert_eq!(report.unsupported_providers.get("phone"), Some(&1));
         assert_eq!(report.providers.get("google"), Some(&2));
+
+        // A source may name as many providers as it likes: the counts stay a short list.
+        let names: Vec<String> = (0..PROVIDERS_MAX * 2).map(|n| format!("p{n:03}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut report = AuthReport::default();
+        for n in 0..2 {
+            assert!(check(user(Some(&format!("{n}@example.com")), None, &names), &mut report, &mut seen).is_some());
+        }
+        assert_eq!(
+            (report.providers.len(), report.unsupported_providers.len()),
+            (PROVIDERS_MAX + 1, PROVIDERS_MAX + 1)
+        );
+        assert_eq!((report.providers.get("p000"), report.providers.get("other")), (Some(&2), Some(&200)));
     }
 }
