@@ -352,7 +352,7 @@ pub async fn send_due(state: &AppState) -> AppResult<usize> {
                 tracing::warn!(wait_s = secs, "Telegram rate limit: operator notices wait");
                 break;
             }
-            Err(err @ (SendError::Gone(_) | SendError::Failed(_))) => {
+            Err(err @ (SendError::Gone(_) | SendError::Failed { .. })) => {
                 let why: String = err.to_string().chars().take(300).collect();
                 if d.attempts >= MAX_ATTEMPTS {
                     tracing::error!(notice_id = %d.id, error = %why, "operator notice given up");

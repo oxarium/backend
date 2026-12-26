@@ -12,7 +12,10 @@
 pub mod address;
 pub mod links;
 pub mod message;
+pub mod queue;
+pub mod send;
 pub mod telegram;
+mod tell;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -25,8 +28,9 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::http::inflight::{PassGate, starved};
-use crate::mailer::{Mail, Priority};
 use crate::state::AppState;
+
+pub use tell::{link, tell};
 
 /// A rule as the API shows it.
 pub struct Rule {
@@ -388,7 +392,7 @@ impl Audience {
 
 const LOCK: i64 = 0x0A1E_0B02;
 
-/// Evaluates every rule once; the alerts that fired or resolved.
+/// Evaluates every rule once; the alerts that fired or resolved. Their messages wait in the queue.
 pub async fn pass(state: &AppState) -> Result<Vec<Change>, sqlx::Error> {
     let mut tx = state.db.begin().await?;
     let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)").bind(LOCK).fetch_one(&mut *tx).await?;
@@ -403,7 +407,11 @@ pub async fn pass(state: &AppState) -> Result<Vec<Change>, sqlx::Error> {
         reconcile(&mut tx, rule, &holding, &mut changes).await?;
     }
     one_message(&mut tx, &mut changes).await?;
+    let told = tell(&mut tx, &state.config, &changes).await?;
     tx.commit().await?;
+    if told > 0 {
+        state.alerts.kick();
+    }
     Ok(changes)
 }
 
@@ -581,7 +589,7 @@ const EVERY: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_secs(2);
 
 pub fn spawn(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut tasks = vec![tokio::spawn(run(state.clone()))];
+    let mut tasks = vec![tokio::spawn(run(state.clone())), tokio::spawn(queue::run(state.clone()))];
     if let Some(cfg) = state.config.telegram.clone() {
         match cfg.webhook_secret.clone() {
             Some(secret) => {
@@ -615,235 +623,12 @@ async fn run(state: AppState) {
         let Some(turn) = gate.enter(&state, "alerts pass").await else { continue };
         let passed = pass(&state).await;
         drop(turn);
-        match passed {
-            // Its own turn for the reads and records; the first message to Telegram
-            // ends it (`turns::outside`).
-            Ok(changes) => {
-                let _turn = state.turns.take("alert messages").await;
-                notify(&state, &changes).await;
-            }
-            Err(e) => {
-                let err = crate::error::AppError::from(e);
-                if !starved(&err, "alerts") {
-                    tracing::warn!(error = %err, "alert pass failed");
-                }
+        if let Err(e) = passed {
+            let err = crate::error::AppError::from(e);
+            if !starved(&err, "alerts") {
+                tracing::warn!(error = %err, "alert pass failed");
             }
         }
-    }
-}
-
-// ------------------------------------------------------------------ messages
-
-#[derive(sqlx::FromRow)]
-struct Outgoing {
-    id: Uuid,
-    workspace_id: Uuid,
-    workspace_name: String,
-    workspace_slug: String,
-    rule: String,
-    project_id: Option<Uuid>,
-    project_name: Option<String>,
-    summary: String,
-    started_at: OffsetDateTime,
-    resolved_at: Option<OffsetDateTime>,
-}
-
-/// A channel that receives messages.
-#[derive(Clone, Debug, sqlx::FromRow)]
-pub struct Target {
-    pub id: Uuid,
-    pub workspace_id: Uuid,
-    #[sqlx(rename = "type")]
-    pub kind: String,
-    pub rules: Option<Vec<String>>,
-    pub project_ids: Option<Vec<Uuid>>,
-    pub telegram_chat_id: Option<i64>,
-}
-
-impl Target {
-    fn wants(&self, rule: &str, project_id: Option<Uuid>) -> bool {
-        self.rules.as_ref().is_none_or(|rules| rules.iter().any(|r| r == rule))
-            && match (&self.project_ids, project_id) {
-                (Some(ids), Some(project)) => ids.contains(&project),
-                // Workspace-level targets go to every channel.
-                _ => true,
-            }
-    }
-
-    fn hears(&self, to: Audience, o: &Outgoing) -> bool {
-        self.wants(&o.rule, o.project_id)
-            && match to {
-                Audience::Everyone => true,
-                Audience::Without(other) => !self.wants(other, o.project_id),
-                Audience::Only(other) => self.wants(other, o.project_id),
-            }
-    }
-}
-
-fn utc(t: OffsetDateTime) -> String {
-    let t = t.to_offset(time::UtcOffset::UTC);
-    format!("{}-{:02}-{:02} {:02}:{:02} UTC", t.year(), u8::from(t.month()), t.day(), t.hour(), t.minute())
-}
-
-/// Subject and text of one change. Never a secret, a variable or a log line:
-/// only what the alert row holds.
-fn message(state: &AppState, o: &Outgoing) -> (String, String) {
-    let (word, mark) = if o.resolved_at.is_some() { ("Resolved", "✅") } else { ("Firing", "🔴") };
-    let subject = format!("[Oxarium] {word}: {}", o.summary);
-    let mut text = format!("{mark} {word}: {}\nWorkspace: {}", o.summary, o.workspace_name);
-    if let Some(project) = &o.project_name {
-        text.push_str(&format!(" · Project: {project}"));
-    }
-    match o.resolved_at {
-        Some(end) => text.push_str(&format!("\nFrom {} to {}", utc(o.started_at), utc(end))),
-        None => text.push_str(&format!("\nSince {}", utc(o.started_at))),
-    }
-    let dashboard = state.config.public_dashboard_url.trim_end_matches('/');
-    text.push_str(&format!("\n{dashboard}/w/{}/alerts", o.workspace_slug));
-    (subject, text)
-}
-
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// Sends one message for each change to the channels that want it.
-pub async fn notify(state: &AppState, changes: &[Change]) {
-    if changes.is_empty() {
-        return;
-    }
-    if let Err(e) = notify_inner(state, changes).await {
-        tracing::warn!(error = %e, "alert messages not sent");
-    }
-}
-
-async fn notify_inner(state: &AppState, changes: &[Change]) -> Result<(), sqlx::Error> {
-    let ids: Vec<Uuid> = changes.iter().map(|c| c.alert_id).collect();
-    let outgoing: Vec<Outgoing> = sqlx::query_as(
-        "SELECT a.id, a.workspace_id, w.name AS workspace_name, w.slug AS workspace_slug, a.rule, a.project_id, \
-                p.name AS project_name, a.summary, a.started_at, a.resolved_at \
-           FROM alerts a JOIN workspaces w ON w.id = a.workspace_id LEFT JOIN projects p ON p.id = a.project_id \
-          WHERE a.id = ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(&state.db)
-    .await?;
-    let workspaces: Vec<Uuid> = outgoing.iter().map(|o| o.workspace_id).collect::<HashSet<_>>().into_iter().collect();
-    let channels: Vec<Target> = sqlx::query_as(
-        "SELECT id, workspace_id, type, rules, project_ids, telegram_chat_id FROM alert_channels \
-          WHERE workspace_id = ANY($1) AND enabled AND status <> 'pending'",
-    )
-    .bind(&workspaces)
-    .fetch_all(&state.db)
-    .await?;
-    for (change, o) in changes.iter().filter_map(|c| Some((c, outgoing.iter().find(|o| o.id == c.alert_id)?))) {
-        let (subject, text) = message(state, o);
-        for channel in channels.iter().filter(|c| c.workspace_id == o.workspace_id && c.hears(change.to, o)) {
-            let result = deliver(state, channel, &subject, &text).await;
-            record(state, channel.id, &result).await;
-        }
-    }
-    Ok(())
-}
-
-/// The outcome of one send.
-pub enum Delivery {
-    Delivered,
-    /// The channel needs a new link (the bot left the chat).
-    Gone(String),
-    Failed(String),
-}
-
-/// Email recipients of a channel: its confirmed addresses, or the
-/// workspace's owners and admins.
-async fn recipients(state: &AppState, channel: &Target) -> Result<Vec<String>, sqlx::Error> {
-    let listed: Option<Option<Vec<String>>> = sqlx::query_scalar("SELECT addresses FROM alert_channels WHERE id = $1")
-        .bind(channel.id)
-        .fetch_optional(&state.db)
-        .await?;
-    match listed.flatten() {
-        Some(_) => {
-            sqlx::query_scalar(
-                "SELECT address FROM alert_channel_addresses WHERE channel_id = $1 AND confirmed_at IS NOT NULL \
-                  ORDER BY address",
-            )
-            .bind(channel.id)
-            .fetch_all(&state.db)
-            .await
-        }
-        None => {
-            sqlx::query_scalar(
-                "SELECT a.email FROM memberships m JOIN accounts a ON a.id = m.account_id \
-                  WHERE m.workspace_id = $1 AND m.role::text IN ('owner', 'admin') ORDER BY a.email",
-            )
-            .bind(channel.workspace_id)
-            .fetch_all(&state.db)
-            .await
-        }
-    }
-}
-
-pub async fn deliver(state: &AppState, channel: &Target, subject: &str, text: &str) -> Delivery {
-    match channel.kind.as_str() {
-        "telegram" => {
-            let (Some(cfg), Some(chat)) = (state.config.telegram.as_ref(), channel.telegram_chat_id) else {
-                return Delivery::Failed("This installation has no Telegram bot.".into());
-            };
-            match telegram::send_message(state, cfg, chat, text).await {
-                Ok(()) => Delivery::Delivered,
-                Err(telegram::SendError::Gone(why)) => Delivery::Gone(why),
-                Err(telegram::SendError::Failed(why)) => Delivery::Failed(why),
-                Err(err @ telegram::SendError::RateLimited(_)) => Delivery::Failed(err.to_string()),
-            }
-        }
-        _ => {
-            let auth = &state.config.auth;
-            let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else {
-                return Delivery::Failed("This installation has no mail sender.".into());
-            };
-            let to = match recipients(state, channel).await {
-                Ok(to) if to.is_empty() => return Delivery::Failed("No confirmed address yet.".into()),
-                Ok(to) => to,
-                Err(_) => return Delivery::Failed("The recipients could not be read.".into()),
-            };
-            let html = format!(
-                "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
-                text.lines().map(|l| format!("<p>{}</p>", escape(l))).collect::<String>()
-            );
-            for address in to {
-                let mail = Mail {
-                    smtp: smtp.clone(),
-                    from: from.clone(),
-                    to: address,
-                    subject: subject.to_owned(),
-                    text: text.to_owned(),
-                    html: html.clone(),
-                };
-                if state.mailer.send(mail, Priority::Notice).is_err() {
-                    return Delivery::Failed("The mail queue is full; try again later.".into());
-                }
-            }
-            Delivery::Delivered
-        }
-    }
-}
-
-/// A channel's health after a send: `failing` once the chat is gone or
-/// after 3 failures in a row.
-pub async fn record(state: &AppState, channel_id: Uuid, result: &Delivery) {
-    let sql = match result {
-        Delivery::Delivered => {
-            "UPDATE alert_channels SET failures = 0, status = 'active' \
-              WHERE id = $1 AND (failures <> 0 OR status <> 'active')"
-        }
-        Delivery::Gone(_) => "UPDATE alert_channels SET failures = failures + 1, status = 'failing' WHERE id = $1",
-        Delivery::Failed(_) => {
-            "UPDATE alert_channels SET failures = failures + 1, \
-                    status = CASE WHEN failures + 1 >= 3 THEN 'failing' ELSE status END WHERE id = $1"
-        }
-    };
-    if let Err(e) = sqlx::query(sql).bind(channel_id).execute(&state.db).await {
-        tracing::warn!(error = %e, %channel_id, "alert channel health not recorded");
     }
 }
 
@@ -860,25 +645,5 @@ mod tests {
         assert_eq!(Value::Object(s.thresholds), json!({ "error_rate": 0.05, "min_errors": 5.0 }));
         assert!(Setting::of(ledger, Some((false, json!({})))).enabled);
         assert!(!Setting::of(crash, Some((false, json!({})))).enabled);
-    }
-
-    #[test]
-    fn channels_filter_by_rule_and_project() {
-        let p = Uuid::now_v7();
-        let mut t = Target {
-            id: Uuid::nil(),
-            workspace_id: Uuid::nil(),
-            kind: "email".into(),
-            rules: None,
-            project_ids: None,
-            telegram_chat_id: None,
-        };
-        assert!(t.wants("deploy_failed", Some(p)));
-        t.rules = Some(vec!["crash_loop".into()]);
-        assert!(!t.wants("deploy_failed", Some(p)));
-        t.rules = None;
-        t.project_ids = Some(vec![Uuid::now_v7()]);
-        assert!(!t.wants("deploy_failed", Some(p)));
-        assert!(t.wants("ledger_integrity_failed", None));
     }
 }

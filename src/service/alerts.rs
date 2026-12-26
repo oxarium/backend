@@ -6,7 +6,9 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::alerts::{self, Delivery, RULES, Setting, Target, links};
+use crate::alerts::message::{Fact, Kind, Message, Workspace};
+use crate::alerts::send::{WAY, Way};
+use crate::alerts::{self, RULES, Setting, links, queue, send};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::policy::{Action, workspace_access};
 use crate::principal::{Caller, Principal};
@@ -149,8 +151,10 @@ pub async fn acknowledge(state: &AppState, caller: &Caller, workspace_id: Uuid, 
             .meta(json!({ "rule": row.rule, "project_id": row.project_id })),
     )
     .await?;
+    let closed = alerts::Change { alert_id, fired: false, to: alerts::Audience::Everyone };
+    alerts::tell(&mut tx, &state.config, &[closed]).await?;
     tx.commit().await?;
-    alerts::notify(state, &[alerts::Change { alert_id, fired: false, to: alerts::Audience::Everyone }]).await;
+    state.alerts.kick();
     Ok(alert_view(row))
 }
 
@@ -641,27 +645,39 @@ pub async fn delete_channel(state: &AppState, caller: &Caller, channel_id: Uuid)
 /// Sends a test message now.
 pub async fn test_channel(state: &AppState, caller: &Caller, channel_id: Uuid) -> AppResult<Value> {
     let c = channel_for(state, caller, channel_id).await?;
-    if c.kind == "telegram" && c.telegram_chat_id.is_none() {
-        return Ok(json!({ "delivered": false, "error": "The channel is not linked to a chat yet." }));
+    if c.status == "pending" {
+        let telegram = c.kind == "telegram";
+        let why = if telegram { "The channel is not linked to a chat yet." } else { "No confirmed address yet." };
+        return Ok(json!({ "delivered": false, "error": why }));
     }
     spend_messages(state, caller, c.workspace_id, 1)?;
-    let workspace: String = sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1")
+    let (slug, name): (String, String) = sqlx::query_as("SELECT slug, name FROM workspaces WHERE id = $1")
         .bind(c.workspace_id)
         .fetch_one(&state.db)
         .await?;
-    let text = format!("Test message from Oxarium: alerts of the workspace “{workspace}” arrive here.");
-    let target = Target {
-        id: c.id,
-        workspace_id: c.workspace_id,
-        kind: c.kind.clone(),
-        rules: None,
-        project_ids: None,
-        telegram_chat_id: c.telegram_chat_id,
+    let way: Way = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {WAY} FROM alert_channels c WHERE c.id = $1")))
+        .bind(c.id)
+        .fetch_one(&state.db)
+        .await?;
+    let test = Message::one(Fact {
+        kind: Kind::Test,
+        created_at: OffsetDateTime::now_utc(),
+        text: format!("Test message from Oxarium: alerts of the workspace “{name}” arrive here."),
+        url: alerts::link(&state.config, &slug, "/alerts"),
+        workspace: Workspace { id: c.workspace_id, slug, name },
+        project: None,
+        environment: None,
+        alert: None,
+        deployment: None,
+        approval: None,
+    });
+    let result = send::send(state, &way, Uuid::now_v7(), &test, 0).await;
+    let noted = match &result {
+        Ok(()) => queue::arrived(&state.db, &way, None, 0).await,
+        Err(failure) => queue::lost(&state.db, &way, None, failure).await,
     };
-    let result = alerts::deliver(state, &target, "[Oxarium] Test message", &text).await;
-    alerts::record(state, c.id, &result).await;
-    Ok(match result {
-        Delivery::Delivered => json!({ "delivered": true, "error": null }),
-        Delivery::Gone(why) | Delivery::Failed(why) => json!({ "delivered": false, "error": why }),
-    })
+    if let Err(e) = noted {
+        tracing::warn!(error = %e, %channel_id, "the outcome of an alert test is not noted");
+    }
+    Ok(json!({ "delivered": result.is_ok(), "error": result.err().map(|f| f.code.sentence()) }))
 }

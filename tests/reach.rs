@@ -277,8 +277,8 @@ async fn one_fault_is_one_message() {
         };
         let all = || [OWNER_EMAIL, "sign-in@example.test", "databases@example.test"].map(subjects);
         let before = all().map(|mails| mails.len());
-        let changes = alerts::pass(&app.state).await.unwrap();
-        alerts::notify(&app.state, &changes).await;
+        alerts::pass(&app.state).await.unwrap();
+        alerts::queue::send_waiting(&app.state).await.unwrap();
         let mut now = all();
         for (mails, before) in now.iter_mut().zip(before) {
             mails.drain(..before);
