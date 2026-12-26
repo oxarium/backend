@@ -10,10 +10,15 @@ mod access;
 mod file;
 mod finding;
 mod interpolate;
+mod json;
 mod order;
+mod secret;
 mod service;
+mod settings;
 mod units;
 mod words;
 mod yaml;
 
 pub use finding::{Code, Finding, Place};
+pub use secret::Secret;
+pub use settings::{Ask, Kind, Login, Settings, Source, Translation, Version, Web};
