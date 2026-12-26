@@ -94,7 +94,7 @@ pub async fn look_up(
                 key: Some("image".to_owned()),
                 line: Some(service.image_place.line),
                 column: Some(service.image_place.column),
-                code: *code,
+                code,
                 message: message.clone(),
             });
         }
