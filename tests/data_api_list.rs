@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::data_api::switch_on;
+use common::data_api::{roles, switch_on};
 use common::router::PgTarget;
 use oxarium_backend::db::data_api::objects_sql;
 use oxarium_backend::service::data_api::{DataApiAdvice, advise};
@@ -216,6 +216,8 @@ fn columns(found: &[DataApiAdvice]) -> Vec<(&str, &str)> {
 #[tokio::test]
 async fn the_list_before_the_switch_is_what_the_agent_opens() {
     let mut db = Database::new().await;
+    // They belong to the whole server: an earlier project's switch made them.
+    roles(&mut db.conn).await;
     db.as_owner(BEFORE).await;
     switch_on(&mut db.conn, &db.name, &["public"]).await;
     db.as_owner(WHILE_ON).await;
