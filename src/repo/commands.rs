@@ -385,14 +385,21 @@ pub async fn record(db: impl PgExecutor<'_>, news: &[News]) -> Result<Vec<Change
     .await
 }
 
-/// Ends what is overdue, one command or all. What no server was given has not run and never will. How another one ended
-/// nobody can say, unless its server speaks after all: it stays in the desired state for that.
+/// What has become of a command that nobody has said the end of: what no server was given has not run and never will.
+macro_rules! unsaid {
+    () => {
+        "CASE WHEN c.handed_at IS NULL THEN 'not_started' ELSE 'unknown_end' END"
+    };
+}
+
+/// Ends what is overdue, one command or all. How one ended that its server was given it may still say: it stays in the
+/// desired state for that.
 pub async fn give_up(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<Vec<Changed>, sqlx::Error> {
     sqlx::query_as(concat!(
         "WITH u AS (UPDATE service_commands c \
-                    SET state = 'failed', ended_at = now(), \
-                        problem = CASE WHEN c.handed_at IS NULL THEN 'not_started' ELSE 'unknown_end' END, \
-                        settled = c.handed_at IS NULL, secret_key_id = NULL, secret_sealed = NULL \
+                    SET state = 'failed', ended_at = now(), problem = ",
+        unsaid!(),
+        ", settled = c.handed_at IS NULL, secret_key_id = NULL, secret_sealed = NULL \
                     WHERE ($3::uuid IS NULL OR c.id = $3) AND ",
         overdue!(),
         changed!()
@@ -400,6 +407,21 @@ pub async fn give_up(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<Vec<
     .bind(START_S)
     .bind(SILENCE_S)
     .bind(only)
+    .fetch_all(db)
+    .await
+}
+
+/// Ends all of a node that is taken away, which the caller has locked: it says nothing more.
+pub async fn forget_node(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Changed>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "WITH u AS (UPDATE service_commands c \
+                    SET state = 'failed', ended_at = COALESCE(c.ended_at, now()), problem = COALESCE(c.problem, ",
+        unsaid!(),
+        "), settled = true, secret_key_id = NULL, secret_sealed = NULL \
+                    WHERE c.node_id = $1 AND NOT c.settled",
+        changed!()
+    ))
+    .bind(node_id)
     .fetch_all(db)
     .await
 }
@@ -476,7 +498,7 @@ pub async fn close(
 
 /// Whether a server is there, as far as its reports tell.
 pub async fn answers(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND health <> 'down')")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND health <> 'down' AND status <> 'removed')")
         .bind(node_id)
         .fetch_one(db)
         .await

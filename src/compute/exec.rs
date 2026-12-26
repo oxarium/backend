@@ -289,6 +289,12 @@ pub async fn ended(state: &AppState, mut command: CommandRow, until: Instant, sl
     }
 }
 
+/// A server is taken away, and nobody will say any more how what runs there ends. The caller has it locked.
+pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<(), sqlx::Error> {
+    let changed = repo::commands::forget_node(&mut *conn, node_id).await?;
+    follow_up(conn, &changed).await
+}
+
 async fn give_up(state: &AppState, only: Option<Uuid>) -> AppResult<()> {
     let mut tx = state.db.begin().await?;
     let changed = repo::commands::give_up(&mut *tx, only).await?;

@@ -627,6 +627,35 @@ async fn a_server_can_refuse_or_break_off_or_never_come() {
     assert!(s.listed().await.iter().all(|listed| listed["id"] != given["id"]));
 }
 
+#[tokio::test]
+async fn what_runs_on_a_server_ends_when_that_is_taken_away() {
+    let _ = logs();
+    let s = Site::start().await;
+    let (app, owner) = (&s.app, &s.owner.auth);
+    hurry(app, Pace { look: Duration::from_millis(100), ..Pace::default() });
+    let at = listen(app).await;
+    let (person, mut server) = joined(&s, at, owner, s.staging).await;
+    // The server has heard of one command, and not of the other.
+    let body = json!({ "command": ["sleep", "60"], "wait_s": 0 });
+    s.run(owner, s.staging, &body).await.assert(StatusCode::CREATED, "");
+    s.given().await;
+    s.run(owner, s.staging, &body).await.assert(StatusCode::CREATED, "");
+
+    for drained in ["DELETE FROM instances", "UPDATE nodes SET status = 'draining'"] {
+        sqlx::query(drained).execute(&app.owner_db).await.unwrap();
+    }
+    let node: Uuid = sqlx::query_scalar("SELECT id FROM nodes").fetch_one(&app.owner_db).await.unwrap();
+    let path = format!("/v1/admin/nodes/{node}");
+    app.delete_json(&path, owner, json!({ "confirm_name": "compute-1" })).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(person.ends().await, ended(None, Some("unknown_end")));
+    assert_eq!(server.hears().await, None);
+    assert_eq!(audited(&s, "service.terminal_closed", 1).await[0]["problem"], "unknown_end");
+    let ends: Vec<Value> =
+        audited(&s, "service.exec_ended", 2).await.into_iter().map(|entry| entry["problem"].clone()).collect();
+    assert!(ends.contains(&json!("unknown_end")) && ends.contains(&json!("not_started")), "{ends:?}");
+    assert_eq!(s.count("SELECT count(*) FROM service_commands WHERE NOT settled").await, 0);
+}
+
 /// Nobody is left who could say how it ended, and the next minute gives it up.
 #[tokio::test]
 async fn nothing_secret_stays_of_a_terminal_whose_console_is_gone() {

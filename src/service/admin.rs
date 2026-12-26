@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::compute::exec;
 use crate::crypto::new_join_token;
 use crate::domain::{NodeHealth, NodeStatus, Pool};
 use crate::effects::Effects;
@@ -253,6 +254,7 @@ pub async fn remove_node(state: &AppState, caller: &Caller, node_id: Uuid, req: 
     }
     repo::fleet::set_status(&mut tx, node_id, NodeStatus::Removed).await?;
     repo::fleet::evict_node(&mut tx, node_id).await?;
+    exec::forget_node(&mut tx, node_id).await?;
     let bumped = repo::fleet::bump_generations(&mut tx, &[node_id], true).await?;
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
