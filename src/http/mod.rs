@@ -29,8 +29,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, admin_console, agents, analytics, approvals, attributes, auth, billing, compute, data_api, databases,
-    enduser, imports, instance, ledgers, me, platform, projects, system, users, webhooks, workspaces,
+    admin, admin_console, agents, analytics, app_catalogue, approvals, attributes, auth, billing, compute, data_api,
+    databases, enduser, imports, instance, ledgers, me, platform, projects, system, users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -105,6 +105,10 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/me/sessions", get(me::list_sessions))
         .route("/v1/me/sessions/{session_id}", delete(me::revoke_session))
         .route("/v1/compute/sizes", get(compute::sizes))
+        // the catalogue of apps
+        .route("/v1/apps", get(app_catalogue::list))
+        .route("/v1/apps/{app_slug}", get(app_catalogue::get))
+        .route("/v1/apps/{app_slug}/logo", get(app_catalogue::logo))
         // workspaces
         .route("/v1/workspaces", get(workspaces::list).post(workspaces::create))
         .route(

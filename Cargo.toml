@@ -41,6 +41,8 @@ sqlx-core = { version = "=0.9.1", default-features = false }
 # Analytics rollups shared with oxa-analytics (sketches, answers, the realtime ring):
 # the embedded mode answers with the shard's code.
 oxa-rollup = { path = "analytics/rollup" }
+# Reads the compose files of apps (apps.md).
+oxa-compose = { path = "crates/compose" }
 
 # Serialisation & observability
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
@@ -82,6 +84,8 @@ rustls-webpki = { version = "0.103.17", default-features = false, features = ["r
 ring = { version = "0.17.14", default-features = false, features = ["std"] }
 # Log chunks are zstd frames (pure Rust, no C toolchain).
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
+# The catalogue of apps is a `.tar.gz` (pure Rust as well; `apps/archive.rs` reads the tar).
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto", "full"] }
 webpki-roots = { version = "1.0.12", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["std"] }

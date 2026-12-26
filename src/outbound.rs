@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{HOST, HeaderMap, USER_AGENT};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -36,8 +36,8 @@ const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 const HEAD_MAX: usize = 16 * 1024;
 /// An answer is not counted up to this.
 const UNCOUNTED_MAX: usize = 16 * 1024;
-/// Longer ones share this many KiB. Each has as much of it as it may become until it is dropped, and waits for that
-/// within its request's time: users name the servers, and those say how much comes and how slowly.
+/// Longer ones share this many KiB. Each has as much of it as it says it has, or else as much as it may become, until it
+/// is dropped, and waits for that within its request's time: users name the servers, and those say how slowly it comes.
 const ROOM_KIB: usize = 8 * 1024;
 static ROOM: Semaphore = Semaphore::const_new(ROOM_KIB);
 /// So many times the memory that an answer may have as text it may take as JSON: a short one takes a hundred times.
@@ -233,6 +233,16 @@ fn tls() -> Result<TlsConnector, FetchError> {
 pub fn allowed(allow: &[String], host: &str, port: u16) -> bool {
     let with_port = format!("{host}:{port}");
     allow.iter().any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(&with_port))
+}
+
+/// Whether [`fetch`] asks `url`, as far as its text says: only https, or a host that the operator exempted.
+pub fn accepts(allow: &[String], url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else { return false };
+    match (url.scheme(), url.host_str(), url.port_or_known_default()) {
+        ("https", Some(_), _) => true,
+        ("http", Some(host), Some(port)) => allowed(allow, host, port),
+        _ => false,
+    }
 }
 
 /// The checked target of `url`: (host, port, https, addresses to connect to).
@@ -480,12 +490,13 @@ where
 
 /// An answer's body, `max` bytes at most, and its part of [`ROOM`] when it is a longer one.
 async fn whole(body: Incoming, max: usize) -> Result<(Bytes, Option<SemaphorePermit<'static>>), FetchError> {
+    let most = body.size_hint().upper().and_then(|bytes| usize::try_from(bytes).ok()).map_or(max, |said| said.min(max));
     let mut body = Limited::new(body, max);
     let (mut whole, mut room) = (Vec::new(), None);
     while let Some(frame) = body.frame().await {
         let Ok(piece) = frame.map_err(|_| FetchError::TooLarge)?.into_data() else { continue };
         if room.is_none() && whole.len() + piece.len() > UNCOUNTED_MAX {
-            let kib = u32::try_from(max.div_ceil(1024).min(ROOM_KIB)).map_err(io)?;
+            let kib = u32::try_from(most.div_ceil(1024).min(ROOM_KIB)).map_err(io)?;
             room = Some(ROOM.acquire_many(kib).await.map_err(io)?);
         }
         whole.extend_from_slice(&piece);
@@ -649,8 +660,14 @@ mod tests {
         let long = serde_json::json!({ "groups": vec!["a group of an ordinary length"; 4_000] }).to_string();
         assert!((UNCOUNTED_MAX..max).contains(&long.len()));
         let one = asked(saying(&long), max).await.unwrap();
-        assert_eq!(ROOM.available_permits(), ROOM_KIB - 256, "as much as it might have become");
+        assert_eq!(ROOM.available_permits(), ROOM_KIB - long.len().div_ceil(1024), "as much as it says it has");
         assert_eq!(one.json().unwrap()["groups"].as_array().unwrap().len(), 4_000);
+        drop(one);
+        let in_pieces =
+            format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{long}\r\n0\r\n\r\n", long.len());
+        let one = asked(in_pieces.into_bytes(), max).await.unwrap();
+        assert_eq!(ROOM.available_permits(), ROOM_KIB - 256, "as much as it might have become");
+        assert_eq!(one.body.len(), long.len());
         drop(one);
 
         let all = ROOM.acquire_many(u32::try_from(ROOM_KIB).unwrap()).await.unwrap();

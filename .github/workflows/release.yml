@@ -69,6 +69,17 @@ jobs:
           cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-musl \
             | python3 scripts/third_party.py --package "$BIN" > THIRD-PARTY-NOTICES.md
 
+      # The newest catalogue of apps is compiled in (src/apps/catalogue.rs), so that a server without the
+      # internet has one.
+      - name: The catalogue of apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download --repo oxarium/apps --pattern catalog.tar.gz --pattern SHA256SUMS --dir "$RUNNER_TEMP/apps"
+          (cd "$RUNNER_TEMP/apps" && sha256sum --check --strict --ignore-missing SHA256SUMS)
+          cp "$RUNNER_TEMP/apps/catalog.tar.gz" src/apps/catalog.tar.gz
+
       - name: Version from the tag (or the commit)
         id: v
         env:
@@ -105,6 +116,7 @@ jobs:
           [[ "$kind" == *"static-pie linked"* || "$kind" == *"statically linked"* ]]
           if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
           "$f" version
+          "$f" apps
           size=$(stat -c %s "$f")
           mkdir -p dist
           cp "$f" "dist/$BIN-${{ steps.v.outputs.version }}-linux-amd64"

@@ -6,6 +6,7 @@ pub mod agents;
 pub mod alerts;
 pub mod analytics;
 pub mod analytics_delivery;
+pub mod app_catalogue;
 pub mod approvals;
 pub mod attributes;
 pub mod auth;
