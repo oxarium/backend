@@ -168,6 +168,9 @@ pub struct Service {
     pub wave: usize,
     /// It runs once, to its end.
     pub job: bool,
+    /// It is started again until it ends with code 0, and not after that. A job without it has one try; everything
+    /// else without it is started again whatever its code is.
+    pub on_failure: bool,
     /// What it counts when somebody reckons what fits on a server, and its share while the CPUs are
     /// busy.
     pub cpu_millis: u32,

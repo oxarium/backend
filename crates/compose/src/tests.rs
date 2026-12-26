@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::{Code, Finding, Given, Image, Plan, Reason, Role, Secret, Settings, Until, Wrong};
+use crate::{Code, Finding, Given, Image, Plan, Reason, Role, Secret, Service, Settings, Until, Wrong};
 
 fn plan(text: &str, given: &Given<'_>) -> Plan {
     Plan::of(text, given).unwrap_or_else(|e| panic!("{e}\n{text}"))
@@ -381,6 +381,69 @@ services:
         ]
     );
     assert_eq!(said(&plan.notes), ["profile profiles not_started", "none scale not_started"]);
+}
+
+/// What Docker does not start again after a good end is not started again here either.
+#[test]
+fn what_comes_to_an_end() {
+    let file = "
+services:
+  page: { image: a, ports: [80], restart: on-failure }
+  other: { image: a, ports: [81], restart: 'no' }
+  lasts: { image: a, ports: [82] }
+  checked: { image: a, healthcheck: { test: 'true' } }
+  cache: { image: a }
+  first:
+    image: a
+    depends_on:
+      cache: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      setup: { condition: service_completed_successfully }
+  seeds: { image: a }
+  always: { image: a, restart: always }
+  stopped: { image: a, restart: unless-stopped }
+  migrate: { image: a, restart: 'on-failure:5' }
+  setup: { image: a, restart: 'on-failure:0' }
+  swarm: { image: a, deploy: { restart_policy: { condition: on-failure, max_attempts: 3 } } }
+  once: { image: a, restart: 'no' }
+";
+    let settings = settings(r#"{ "web": [{ "service": "page", "port": 80 }] }"#);
+    let plan = plan(file, &Given { settings: Some(&settings), ..Given::default() });
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    let of = |s: &Service| match (s.job, s.on_failure) {
+        (true, false) => "one try",
+        (true, true) => "a job until it ends well",
+        (false, true) => "until it ends well",
+        (false, false) => "always",
+    };
+    let services: Vec<_> = plan.services.iter().map(|s| (s.name.as_str(), of(s))).collect();
+    assert_eq!(
+        services,
+        [
+            ("page", "until it ends well"),
+            ("other", "until it ends well"),
+            ("lasts", "always"),
+            ("checked", "always"),
+            ("cache", "always"),
+            ("first", "until it ends well"),
+            ("seeds", "until it ends well"),
+            ("always", "always"),
+            ("stopped", "always"),
+            ("migrate", "a job until it ends well"),
+            ("setup", "a job until it ends well"),
+            ("swarm", "until it ends well"),
+            ("once", "one try"),
+        ]
+    );
+    assert_eq!(
+        said(&plan.notes),
+        [
+            "other ports port_not_opened",
+            "lasts ports port_not_opened",
+            "migrate restart not_followed",
+            "swarm deploy.restart_policy.max_attempts not_followed"
+        ]
+    );
 }
 
 #[test]

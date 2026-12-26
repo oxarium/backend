@@ -115,6 +115,14 @@ impl Built {
             let job = web.is_none()
                 && (shape.awaited(n, service::Condition::Completed)
                     || (quiet && service.restart.as_deref() == Some("no") && !healthy));
+            let policy = service.restart.as_deref().map(|r| r.split_once(':').map_or(r, |(name, _)| name));
+            let on_failure = match policy {
+                Some("on-failure") => true,
+                // Docker starts neither of these again. What has not ended well is started again here.
+                Some("no") => !job,
+                None => !job && web.is_none() && quiet && !healthy,
+                Some(_) => false,
+            };
             let cpu_max_millis = service.cpus.map(|n| (n * 1000.0).round().clamp(10.0, 256_000.0) as u32);
             let memory_max_bytes = size(service.memory).map(|n| n.max(MEMORY_LIMIT_MIN));
             let counted = size(service.reserved).or(share).unwrap_or(MEMORY);
@@ -150,6 +158,7 @@ impl Built {
                 waits_for: waits.collect(),
                 wave: waves[at],
                 job,
+                on_failure,
                 cpu_millis: cpu_max_millis.map_or(CPU_MILLIS, |most| most.min(CPU_MILLIS)),
                 cpu_max_millis,
                 memory_bytes: counted.max(MEMORY_MIN).min(memory_max_bytes.unwrap_or(MEMORY_LIMIT_MAX)),
