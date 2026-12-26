@@ -13,6 +13,7 @@ use crate::db::control;
 use crate::db::migrations::LOCKED_SCHEMAS;
 use crate::db::pgwire::{Column, PgConn, PgError, StatementResult, TakeRows, builtin_type_name};
 use crate::db::spec::DATABASE_NAME;
+use crate::db::sqlscan;
 use crate::error::{AppError, AppResult};
 use crate::http::answers::{JsonText, Place, no_room};
 use crate::http::inflight::note_change_recorded;
@@ -149,6 +150,7 @@ pub fn json_value(type_oid: u32, text: Option<String>) -> Value {
 struct Rows<'a> {
     text: JsonText,
     count: i64,
+    max_rows: i64,
     place: &'a Place,
     /// Bytes of text that may be written before the place is asked for more.
     left: usize,
@@ -162,8 +164,9 @@ struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    fn new(place: &'a Place, read_only: bool) -> Self {
-        Self { text: JsonText::default(), count: 0, place, left: 0, beside: 0, read_only, shed: false }
+    fn new(place: &'a Place, read_only: bool, max_rows: u32) -> Self {
+        let (text, max_rows) = (JsonText::default(), i64::from(max_rows));
+        Self { text, count: 0, max_rows, place, left: 0, beside: 0, read_only, shed: false }
     }
 
     /// Whether the server has room for `bytes` in all.
@@ -217,14 +220,14 @@ impl TakeRows for Rows<'_> {
     fn room(&mut self, length: usize) -> bool {
         (self.beside, self.left) = (length, 0);
         // As it was sent and as values; then as values and as text.
-        self.has_room(self.text.length() + 2 * length)
+        self.count < self.max_rows && self.has_room(self.text.length() + 2 * length)
     }
 
     /// `false`: the answer has no room for this row, in [`RESULT_MAX_BYTES`] or on the server, and is as it was before,
     /// or there is no answer.
     fn keep(&mut self, columns: &[Column], row: Vec<Option<String>>) -> bool {
         let before = self.text.length();
-        let kept = self.put(columns, row).is_ok();
+        let kept = self.count < self.max_rows && self.put(columns, row).is_ok();
         if kept {
             self.count += 1;
         } else {
@@ -258,12 +261,15 @@ impl Write for Rows<'_> {
     }
 }
 
-/// Rows returned, or the count at the end of the command tag (`INSERT 0 5`).
+/// Rows returned. Of a statement that writes the count at the end of its tag (`INSERT 0 5`), however many of its rows
+/// are in the answer.
 fn row_count(result: &StatementResult, rows: &Rows<'_>) -> i64 {
-    if !result.columns.is_empty() {
+    let mut tag = result.command_tag.split(' ');
+    let wrote = matches!(tag.next(), Some("INSERT" | "UPDATE" | "DELETE" | "MERGE"));
+    if !wrote && !result.columns.is_empty() {
         return rows.count;
     }
-    result.command_tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+    tag.next_back().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
 /// A console session through a router's `control` listener.
@@ -321,7 +327,7 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<JsonTe
     let _turn = turn(req.db_ref).await?;
     let work = async {
         let mut conn = open(state, req.db_ref, role).await?;
-        let mut rows = Rows::new(req.place, req.read_only);
+        let mut rows = Rows::new(req.place, req.read_only, req.max_rows);
         let started = Instant::now();
         let timeout = format!("SET LOCAL statement_timeout = {}", req.timeout_ms);
         let result = if req.read_only {
@@ -335,7 +341,8 @@ pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<JsonTe
                 Ok(_) => {
                     // Whatever becomes of its answer, no client is asked to send it a second time.
                     note_change_recorded();
-                    conn.run_into(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES, &mut rows).await
+                    let sent = if sqlscan::writes_rows(req.sql) { u32::MAX } else { req.max_rows };
+                    conn.run_into(&[req.sql], 0, sent, RESULT_MAX_BYTES, &mut rows).await
                 }
                 Err(err) => Err(err),
             }
@@ -643,8 +650,25 @@ mod tests {
         assert_eq!(json_value(701, Some("Infinity".into())), serde_json::json!("Infinity"));
         assert_eq!(json_value(1700, Some("1.10".into())), serde_json::json!("1.10"));
         assert_eq!(json_value(25, None), Value::Null);
-        let tag = StatementResult { command_tag: "INSERT 0 5".into(), ..Default::default() };
-        assert_eq!(row_count(&tag, &Rows::new(&Answers::default().begin(None), false)), 5);
+    }
+
+    #[test]
+    fn the_count_of_a_statement_that_writes_is_of_all_its_rows() {
+        let place = Answers::default().begin(None);
+        let rows = Rows { count: 2, ..Rows::new(&place, false, 10) };
+        for (tag, returned, count) in [
+            ("INSERT 0 5", false, 5),
+            ("INSERT 0 5", true, 5),
+            ("DELETE 7", true, 7),
+            ("COPY 3", false, 3),
+            ("SELECT 1000", true, 2),
+            ("EXPLAIN", true, 2),
+            ("VACUUM", false, 0),
+        ] {
+            let columns = if returned { vec![Column { name: "c".into(), type_oid: 25 }] } else { Vec::new() };
+            let result = StatementResult { command_tag: tag.into(), columns, ..Default::default() };
+            assert_eq!(row_count(&result, &rows), count, "{tag}");
+        }
     }
 
     async fn said(rows: Rows<'_>, columns: &[QueryColumn]) -> String {
@@ -660,12 +684,15 @@ mod tests {
         let row = |n: &str, text: Option<&str>| vec![Some(n.to_owned()), text.map(str::to_owned), Some("t".to_owned())];
         let answers = Answers::default();
         let place = answers.begin(None);
-        let mut rows = Rows::new(&place, true);
+        let mut rows = Rows::new(&place, true, 10);
         assert!(rows.keep(&columns, row("7", Some("a \"b\"\n\u{1}"))));
         assert!(rows.keep(&columns, row("8", None)));
         // Six bytes of the answer for each of its own: it would fit as it was sent, and does not as it is answered.
         assert!(!rows.keep(&columns, row("9", Some(&"\u{1}".repeat(RESULT_MAX_BYTES / 4)))));
         assert_eq!((rows.count, rows.text.length()), (2, r#"[7,"a \"b\"\n\u0001",true],[8,null,true]"#.len()));
+        // More than were asked for are not taken, whatever there is room for.
+        rows.max_rows = 2;
+        assert!(!rows.room(100_000) && !rows.keep(&columns, row("9", None)) && !rows.gives_up());
         let named = [QueryColumn { name: "\"n\"".into(), type_name: "int4".into() }];
         assert_eq!(
             said(rows, &named).await,
@@ -675,7 +702,7 @@ mod tests {
             )
         );
         assert_eq!(
-            said(Rows::new(&place, true), &[]).await,
+            said(Rows::new(&place, true, 10), &[]).await,
             r#"{"columns":[],"rows":[],"row_count":0,"truncated":true,"command_tag":"SELECT","duration_ms":3}"#
         );
     }
@@ -793,20 +820,20 @@ mod tests {
         assert!(other.grow(used));
         for read_only in [true, false] {
             let place = answers.begin(None);
-            let mut rows = Rows::new(&place, read_only);
+            let mut rows = Rows::new(&place, read_only, 10);
             let mut push = |bytes: usize| rows.keep(&columns, vec![Some("x".repeat(bytes))]);
             assert!(push(10) && push(HALF) && !push(HALF), "read only: {read_only}");
             let kept = if read_only { (0, true, 0) } else { (HALF + 10 + 2 * 4 + 1, false, 3 * HALF / 2) };
             assert_eq!((rows.text.length(), rows.shed, answers.held() - used), kept);
             // A long row is there twice.
-            let mut rows = Rows::new(&place, read_only);
+            let mut rows = Rows::new(&place, read_only, 10);
             assert_eq!((rows.room(HALF), rows.room(HALF + 1), rows.gives_up()), (true, false, read_only));
         }
         // Nothing is left: a short result needs no room, whoever has it all.
         assert!(other.grow(BYTES_MAX));
         for read_only in [true, false] {
             let place = answers.begin(None);
-            let mut rows = Rows::new(&place, read_only);
+            let mut rows = Rows::new(&place, read_only, 10);
             let mut push = |bytes: usize| rows.keep(&columns, vec![Some("x".repeat(bytes))]);
             assert!(push(10) && !push(100_000), "read only: {read_only}");
             assert_eq!((rows.count, rows.shed), (1, read_only));

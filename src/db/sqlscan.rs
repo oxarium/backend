@@ -285,6 +285,17 @@ pub fn statements(sql: &str) -> Vec<Statement> {
     out
 }
 
+/// Whether the first statement's own command writes rows, after its `WITH` if it has one. Looks for it in 64 KiB: the
+/// words of a longer text would take many times its length.
+pub fn writes_rows(sql: &str) -> bool {
+    const WRITE: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "MERGE"];
+    let begin = &sql[..sql.floor_char_boundary(64 * 1024)];
+    statements(begin).first().is_some_and(|statement| {
+        let own = statement.top().find(|word| WRITE.contains(word) || ["SELECT", "VALUES", "TABLE"].contains(word));
+        own.is_some_and(|word| WRITE.contains(&word))
+    })
+}
+
 impl Statement {
     /// `CREATE INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY` and the like:
     /// they wait without blocking anyone.
@@ -513,6 +524,27 @@ mod tests {
         // A parameter is not a dollar quote; an unterminated literal ends the file.
         assert_eq!(statements("SELECT $1; SELECT 2").len(), 2);
         assert_eq!(statements("SELECT 'open; SELECT 2").len(), 1);
+    }
+
+    #[test]
+    fn statements_that_write_rows() {
+        let long = format!("INSERT INTO t VALUES ('{}')", "é".repeat(64 * 1024));
+        for (sql, writes) in [
+            ("insert into t values (1) returning *", true),
+            ("/* select */ UPDATE t SET a = (SELECT 1)", true),
+            ("WITH a AS (SELECT 1), b AS (VALUES (2)) DELETE FROM t USING a", true),
+            ("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DO NOTHING", true),
+            (&long, true),
+            ("SELECT 'INSERT'", false),
+            ("WITH a AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM a", false),
+            ("(SELECT 1) UNION (SELECT 2)", false),
+            ("VALUES (1)", false),
+            ("CREATE TABLE t AS SELECT 1", false),
+            ("VACUUM", false),
+            ("", false),
+        ] {
+            assert_eq!(writes_rows(sql), writes, "{}", &sql[..sql.len().min(80)]);
+        }
     }
 
     #[test]

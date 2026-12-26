@@ -747,7 +747,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     /// [`PgConn::run`], with the rows given to `rows` one by one instead of
     /// kept in the result. What it was given counts for nothing when this
     /// returns an error. A row longer than `max_bytes`, or that `rows` has
-    /// no room for, is not read into memory.
+    /// no room for, is not read into memory. With `u32::MAX` for `max_rows`
+    /// the server sends all: of a statement that writes the tag says how many
+    /// rows there were only at their end.
     pub async fn run_into(
         &mut self,
         statements: &[&str],
@@ -759,8 +761,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         self.begin_request(Vec::new(), Vec::new())?;
         let mut out = Vec::new();
         for (i, sql) in statements.iter().enumerate() {
-            // One extra row tells whether more existed.
-            let limit = if i == capture { max_rows.saturating_add(1) } else { 0 };
+            // One extra row tells whether more existed. None: all are sent.
+            let limit = if i == capture { max_rows.checked_add(1).unwrap_or(0) } else { 0 };
             Self::queue_statement(&mut out, sql, limit, i == capture);
         }
         put_message(&mut out, b'S', &[]);

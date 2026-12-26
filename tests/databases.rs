@@ -643,6 +643,23 @@ async fn console_writes_errors_limits_schema_and_extensions() {
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
     assert_eq!(r.body["sqlstate"], "22P02");
     assert!(r.body["detail"].as_str().unwrap().starts_with("invalid input syntax") && r.text.len() < 32 << 10);
+    // One that writes says how many rows it has written, not how many of them it answers. One that reads is not read to
+    // its end for that.
+    let few = |sql: &str| c.query(auth, id, json!({ "sql": sql, "read_only": false, "max_rows": 2 }));
+    few("CREATE TABLE many (n int)").await.assert(StatusCode::OK, "");
+    for (sql, count, tag) in [
+        ("INSERT INTO many SELECT generate_series(1, 5000) RETURNING n", 5000, "INSERT 0 5000"),
+        ("WITH old AS (SELECT 10 AS most) DELETE FROM many USING old WHERE n > most RETURNING n", 4990, "DELETE 4990"),
+        ("SELECT n FROM many", 2, "SELECT 2"),
+        ("SELECT generate_series(1, 1000000000)", 2, "SELECT 2"),
+    ] {
+        let r = few(sql).await;
+        r.assert(StatusCode::OK, "");
+        assert_eq!(r.body["rows"].as_array().unwrap().len(), 2, "{sql}");
+        assert_eq!((&r.body["row_count"], &r.body["command_tag"]), (&json!(count), &json!(tag)), "{sql}");
+        assert_eq!(r.body["truncated"], true, "{sql}");
+    }
+
     // One statement only.
     let r = c.query(auth, id, json!({ "sql": "SELECT 1; SELECT 2" })).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
@@ -768,7 +785,7 @@ async fn statements_that_write_wait_for_no_room() {
     r.assert(StatusCode::OK, "");
     let rows = r.body["rows"].as_array().unwrap().len();
     assert!((1..100).contains(&rows), "{rows} rows");
-    assert_eq!((&r.body["truncated"], &r.body["row_count"]), (&json!(true), &json!(rows)));
+    assert_eq!((&r.body["truncated"], &r.body["row_count"]), (&json!(true), &json!(100)));
     assert_eq!(r.body["command_tag"], "INSERT 0 100");
     // One that reads has no answer, and may be sent again.
     let read = || c.query(auth, ids[0], json!({ "sql": "SELECT text FROM notes" }));
