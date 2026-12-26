@@ -699,6 +699,62 @@ async fn a_version_that_does_not_start_leaves_the_one_before() {
     assert!(after.spec("web")["image"].as_str().unwrap().contains("/acme/web:2@sha256:"), "{}", after.spec("web"));
 }
 
+/// Many apps end and are started again until their database answers.
+#[tokio::test]
+async fn an_app_that_crashes_at_its_start_is_given_time() {
+    let server = Server::start().await;
+    let why = "crash_loop: exited with code 1 (5 failures in 10 minutes)";
+    let crashes = json!({ "state": "failed", "healthy": null, "message": why });
+    let crashing = async |deployment: Uuid| {
+        for _ in 0..12 {
+            server.settle().await;
+            server.run().await;
+            server.settle().await;
+            // The server has nothing new to say from now on: the console has to look again by itself.
+            let looks_after: Option<f64> = sqlx::query_scalar(
+                "SELECT extract(epoch FROM a.due_at - s.phase_since)::float8 \
+                 FROM deployment_services s JOIN instances i USING (deployment_id, service_id) \
+                 JOIN compute_attention a ON a.environment_id = i.environment_id \
+                 WHERE s.deployment_id = $1 AND s.phase = 'starting' AND i.state = 'failed'",
+            )
+            .bind(deployment)
+            .fetch_optional(&server.app.owner_db)
+            .await
+            .unwrap();
+            if let Some(seconds) = looks_after {
+                let d = server.deployment(deployment).await;
+                assert_eq!(d["status"], "releasing", "{d}");
+                return assert!((239.0..241.0).contains(&seconds), "{seconds}");
+            }
+        }
+        panic!("it never started: {}", server.deployment(deployment).await);
+    };
+    server.goes.lock().unwrap().insert("web", crashes.clone());
+    let (project, _, install) = server.install(json!({ "compose": server.file(NOTES), "name": "Notes" })).await;
+    crashing(install).await;
+    server.goes.lock().unwrap().clear();
+    let d = server.finish(install).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let before = server.rest().await;
+
+    // Whatever has not come up after four minutes does not, and the one before is back.
+    server.goes.lock().unwrap().insert("web", crashes);
+    let update = server.update(project, json!({ "compose": server.file(&second_version()) })).await;
+    crashing(update).await;
+    for later in [
+        "UPDATE deployment_services SET phase_since = phase_since - interval '241 seconds' WHERE phase = 'starting'",
+        "UPDATE compute_attention SET due_at = now()",
+    ] {
+        sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    }
+    server.settle().await;
+    let d = server.deployment(update).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+    assert_eq!(d["status_detail"], format!("service `web`: {why}"));
+    server.goes.lock().unwrap().clear();
+    assert_eq!(server.rest().await.spec("web")["image"], before.spec("web")["image"]);
+}
+
 #[tokio::test]
 async fn an_update_waits_for_its_images() {
     let server = Server::start().await;
