@@ -369,11 +369,50 @@ fn two_of_the_same_postgres() {
     assert_eq!(reasons(&plan(&file("other"), &Given::default())), [None, None]);
     // One address, one user, one database: nobody could tell which of the two is meant.
     let same = plan(&file("postgres"), &Given::default());
-    assert_eq!(reasons(&same), [None, Some(Reason::NotManageable)]);
+    assert_eq!(reasons(&same), [None, Some(Reason::SameLogin)]);
     assert_eq!(said(&same.notes), ["b - not_manageable"]);
     let yes = BTreeMap::from([("a".to_owned(), true), ("b".to_owned(), true)]);
     let asked = plan(&file("postgres"), &Given { managed: &yes, ..Given::default() });
     assert_eq!(said(&asked.errors), ["b - not_manageable"]);
+    // The one that is there already stays, wherever it stands in the file.
+    let placed = BTreeMap::from([("b".to_owned(), None)]);
+    let updated = plan(&file("postgres"), &Given { placed: &placed, ..Given::default() });
+    assert_eq!(reasons(&updated), [Some(Reason::SameLogin), None]);
+    assert_eq!(said(&updated.notes), ["a - not_manageable"]);
+}
+
+#[test]
+fn an_update_leaves_a_database_where_it_is() {
+    let file = |more: &str| format!("services: {{db: {{{more}, environment: {{POSTGRES_PASSWORD: x}}}}}}");
+    let plain = file("image: postgres");
+    let no = BTreeMap::from([("db".to_owned(), false)]);
+    let yes = BTreeMap::from([("db".to_owned(), true)]);
+    let shared = BTreeMap::from([("db".to_owned(), None)]);
+    let nothing = BTreeMap::new();
+    // Provided: also when databases have been turned off since, and when the app's settings no longer
+    // say so.
+    let settings = settings("{}");
+    let mut given =
+        Given { placed: &shared, databases: false, catalogue: true, settings: Some(&settings), ..Given::default() };
+    let updated = plan(&plain, &given);
+    assert!(updated.databases[0].access.is_some() && updated.services.is_empty());
+    assert_eq!((said(&updated.notes), said(&updated.errors)), (vec![], vec![]));
+    // What cannot be provided any more is an error, and not an empty container.
+    let other = plan(&file("image: postgres, command: postgres -c a=b"), &given);
+    assert_eq!(said(&other.errors), ["db - not_manageable"]);
+    assert_eq!(said(&plan(&file("image: mysql"), &given).errors), ["db - not_manageable"]);
+    given.managed = &no;
+    assert_eq!(said(&plan(&plain, &given).errors), ["- managed.db not_allowed"]);
+
+    for reason in [Reason::Chosen, Reason::NotManageable, Reason::SameLogin, Reason::DatabasesOff] {
+        assert_eq!(Reason::read(reason.as_str()), Some(reason));
+        let own = BTreeMap::from([("db".to_owned(), Some(reason))]);
+        for (managed, errors) in [(&nothing, vec![]), (&no, vec![]), (&yes, vec!["- managed.db not_allowed"])] {
+            let updated = plan(&plain, &Given { placed: &own, managed, ..Given::default() });
+            assert_eq!((updated.databases[0].reason, updated.services.len()), (Some(reason), 1));
+            assert_eq!(said(&updated.errors), errors);
+        }
+    }
 }
 
 #[test]

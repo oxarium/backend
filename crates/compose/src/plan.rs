@@ -26,6 +26,9 @@ pub struct Given<'g> {
     pub answers: &'g BTreeMap<String, Arc<str>>,
     /// Whether a Postgres of the file is provided (`true`) or runs as its container (`false`).
     pub managed: &'g BTreeMap<String, bool>,
+    /// Where each Postgres of the app is already, as [`Database::reason`] said it. An update leaves it
+    /// there: the other place is empty, and the app would begin in it as a new one.
+    pub placed: &'g BTreeMap<String, Option<Reason>>,
     /// Whether this server has databases at all.
     pub databases: bool,
     /// The names that services have already, by their names in the file.
@@ -40,6 +43,7 @@ impl Default for Given<'_> {
     fn default() -> Self {
         static VALUES: BTreeMap<String, Arc<str>> = BTreeMap::new();
         static CHOICES: BTreeMap<String, bool> = BTreeMap::new();
+        static PLACES: BTreeMap<String, Option<Reason>> = BTreeMap::new();
         static NAMES: BTreeMap<String, String> = BTreeMap::new();
         static IMAGES: BTreeMap<String, Image> = BTreeMap::new();
         Self {
@@ -48,6 +52,7 @@ impl Default for Given<'_> {
             kept: &VALUES,
             answers: &VALUES,
             managed: &CHOICES,
+            placed: &PLACES,
             databases: true,
             names: &NAMES,
             addresses: &NAMES,
@@ -232,6 +237,8 @@ pub enum Reason {
     /// Somebody wants it like this: a person, or the app.
     Chosen,
     NotManageable,
+    /// Another one has the same user and the same database.
+    SameLogin,
     DatabasesOff,
 }
 
@@ -240,8 +247,14 @@ impl Reason {
         match self {
             Self::Chosen => "chosen",
             Self::NotManageable => "not_manageable",
+            Self::SameLogin => "same_login",
             Self::DatabasesOff => "databases_off",
         }
+    }
+
+    pub fn read(word: &str) -> Option<Self> {
+        let all = [Self::Chosen, Self::NotManageable, Self::SameLogin, Self::DatabasesOff];
+        all.into_iter().find(|reason| reason.as_str() == word)
     }
 }
 
@@ -389,23 +402,52 @@ impl<'f> Shape<'f> {
             disks.into_iter().for_each(|disk| *users.entry(disk).or_default() += 1);
         }
         let listed = given.settings.and_then(|s| s.managed.as_ref());
-        let mut databases = Vec::with_capacity(self.services.len());
-        for service in &self.services {
-            let image = service.image.as_ref().and_then(|(text, _)| postgres::image(text));
-            let Some(image) = image else {
-                databases.push(None);
+        let mut databases: Vec<Option<Postgres>> = self.services.iter().map(|_| None).collect();
+        // Those that have a place come first: a new one has to give way to them.
+        let mut order: Vec<usize> = (0..self.services.len()).collect();
+        order.sort_by_key(|n| !given.placed.contains_key(&*self.services[*n].name));
+        for n in order {
+            let service = self.services[n];
+            let kept = given.placed.get(&*service.name).copied();
+            let provided = kept == Some(None);
+            let finding = |message: String| Finding {
+                service: Some(shown(&service.name)),
+                key: None,
+                place: Some(service.place),
+                code: Code::NotManageable,
+                message,
+            };
+            let Some(image) = service.image.as_ref().and_then(|(text, _)| postgres::image(text)) else {
+                if provided {
+                    let message = "The data of this service is in a Postgres that Oxarium provides, and this image is \
+                                   something else. With another name the service begins without data";
+                    self.errors.push(finding(message.into()));
+                }
                 continue;
             };
-            let chosen = given.managed.get(&*service.name).copied();
-            let chosen = chosen.or_else(|| listed.map(|l| l.iter().any(|name| **name == *service.name)));
-            // Nobody has said anything about a file of one's own: it is proposed.
-            if !chosen.unwrap_or(!given.catalogue) {
-                databases.push(Some(Postgres::Own(Reason::Chosen)));
+            let asked = given.managed.get(&*service.name).copied();
+            if asked.is_some_and(|yes| kept.is_some_and(|reason| yes != reason.is_none())) {
+                self.errors.push(Finding {
+                    service: None,
+                    key: Some(format!("managed.{}", shown(&service.name))),
+                    place: None,
+                    code: Code::NotAllowed,
+                    message: "An update leaves a database where it is: the other place would be empty".into(),
+                });
+            }
+            if let Some(Some(reason)) = kept {
+                databases[n] = Some(Postgres::Own(reason));
                 continue;
             }
-            if !given.databases {
-                databases.push(Some(Postgres::Own(Reason::DatabasesOff)));
-                continue;
+            let chosen = asked.or_else(|| listed.map(|l| l.iter().any(|name| **name == *service.name)));
+            if !provided {
+                // Nobody has said anything about a file of one's own: it is proposed.
+                let wanted = chosen.unwrap_or(!given.catalogue);
+                if !wanted || !given.databases {
+                    let reason = if wanted { Reason::DatabasesOff } else { Reason::Chosen };
+                    databases[n] = Some(Postgres::Own(reason));
+                    continue;
+                }
             }
             let environment = environment(service, all);
             let value = |name: &str| environment.iter().find(|(known, _)| **known == *name).map(|(_, value)| value);
@@ -417,31 +459,23 @@ impl<'f> Shape<'f> {
                     Postgres::Own(_) => false,
                 })
             };
-            let access = postgres::access(service, value, alone).and_then(|access| {
-                if same(&access) {
-                    return Err("Another Postgres of the file has the same user and the same database");
+            let (why, reason) = match postgres::access(service, value, alone) {
+                Ok(access) if same(&access) => {
+                    ("Another Postgres of the file has the same user and the same database", Reason::SameLogin)
                 }
-                Ok(access)
-            });
-            databases.push(Some(match access {
-                Ok(access) => Postgres::Provided(access, image),
-                Err(why) => {
-                    let finding = Finding {
-                        service: Some(shown(&service.name)),
-                        key: None,
-                        place: Some(service.place),
-                        code: Code::NotManageable,
-                        message: format!("Oxarium cannot provide this Postgres. {why}, so its own container runs"),
-                    };
-                    if chosen.is_some() {
-                        let message = format!("Oxarium cannot provide this Postgres. {why}");
-                        self.errors.push(Finding { message, ..finding });
-                    } else {
-                        self.notes.push(finding);
-                    }
-                    Postgres::Own(Reason::NotManageable)
+                Ok(access) => {
+                    databases[n] = Some(Postgres::Provided(access, image));
+                    continue;
                 }
-            }));
+                Err(why) => (why, Reason::NotManageable),
+            };
+            if provided || chosen.is_some() {
+                self.errors.push(finding(format!("Oxarium cannot provide this Postgres. {why}")));
+            } else {
+                let message = format!("Oxarium cannot provide this Postgres. {why}, so its own container runs");
+                self.notes.push(finding(message));
+            }
+            databases[n] = Some(Postgres::Own(reason));
         }
         self.databases = databases;
     }
