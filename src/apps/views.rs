@@ -1,9 +1,13 @@
 //! Apps in the words of the API (contract openapi.yaml, tag `apps`). No type here has `Debug`: a default
 //! of somebody's own file can be a password.
 
-use oxa_compose::{Plan, Reason, Service};
+use oxa_compose::{Login, Plan, Reason, Service};
 use serde::Serialize;
+use serde_json::value::RawValue;
+use time::OffsetDateTime;
+use uuid::Uuid;
 
+use super::catalogue::Translations;
 use super::images::{Images, download_bytes};
 use super::source::{config_of, kind_of};
 use crate::domain::ServiceKind;
@@ -75,7 +79,8 @@ pub struct AppQuestion {
 #[derive(Serialize)]
 pub struct AppVariable {
     pub name: String,
-    pub default: String,
+    /// None: whoever asks may not read the file that it stands in.
+    pub default: Option<String>,
 }
 
 /// A Postgres of the file, and where it is.
@@ -98,9 +103,76 @@ pub fn databases(plan: &Plan) -> Vec<AppDatabase> {
     plan.databases.iter().map(of).collect()
 }
 
-pub fn variables(plan: &Plan) -> Vec<AppVariable> {
-    let of = |(name, default): &(String, String)| AppVariable { name: name.clone(), default: default.clone() };
+/// `with_defaults`: people paste passwords there, in files of their own.
+pub fn variables(plan: &Plan, with_defaults: bool) -> Vec<AppVariable> {
+    let of = |(name, default): &(String, String)| AppVariable {
+        name: name.clone(),
+        default: with_defaults.then(|| default.clone()),
+    };
     plan.variables.iter().map(of).collect()
+}
+
+/// The app that a project is.
+#[derive(Serialize)]
+pub struct ProjectApp {
+    pub slug: Option<String>,
+    pub name: String,
+    pub revision: Option<String>,
+    pub update: Option<NewerRevision>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub installed_at: OffsetDateTime,
+    pub web: Vec<AppAddress>,
+    pub volumes: Vec<AppVolume>,
+    pub databases: Vec<AppDatabase>,
+    pub variables: Vec<AppVariable>,
+    pub notes: Vec<AppFinding>,
+    pub login: Option<AppLogin>,
+    pub translations: Translations,
+}
+
+#[derive(Serialize)]
+pub struct NewerRevision {
+    pub revision: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Serialize)]
+pub struct AppAddress {
+    pub service_id: Uuid,
+    pub service_name: String,
+    pub url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AppVolume {
+    pub id: Uuid,
+    pub name: String,
+    pub service_names: Vec<String>,
+    pub bytes_used: Option<i64>,
+    pub in_use: bool,
+}
+
+/// How somebody gets in the first time.
+#[derive(Serialize)]
+pub struct AppLogin {
+    user: Option<String>,
+    password: Option<String>,
+    note: Option<String>,
+}
+
+impl From<Login> for AppLogin {
+    fn from(login: Login) -> Self {
+        let Login { user, password, note } = login;
+        Self { user, password, note }
+    }
+}
+
+/// A compose file as it was installed, to be changed and sent back.
+#[derive(Serialize)]
+pub struct AppSourceText {
+    pub compose: String,
+    pub settings: Option<Box<RawValue>>,
 }
 
 /// `errors`: everything that stands in the way, those of the plan among them.
@@ -135,7 +207,7 @@ pub fn check(plan: &Plan, images: &Images, space: &Space, errors: Vec<AppFinding
         web: plan.web.iter().map(port).collect(),
         web_choices: plan.web_choices.iter().map(port).collect(),
         questions: plan.questions.iter().map(question).collect(),
-        variables: variables(plan),
+        variables: variables(plan, true),
         notes: plan.notes.iter().cloned().map(AppFinding::from).chain(space.note.clone()).collect(),
         errors,
         memory_mb: plan.memory_bytes.map(|bytes| mib(i64::try_from(bytes).unwrap_or(i64::MAX))),

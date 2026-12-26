@@ -368,6 +368,9 @@ fn api_routes() -> Router<AppState> {
         )
         // compute and deploy (iteration 4, slice 1)
         .route("/v1/projects/{project_id}/summary", get(compute::project_summary))
+        .route("/v1/projects/{project_id}/app", get(apps::get))
+        .route("/v1/projects/{project_id}/app/source", get(apps::source))
+        .route("/v1/projects/{project_id}/app/volumes/{volume_id}", delete(apps::delete_volume))
         .route("/v1/projects/{project_id}/services", get(compute::list_services).post(compute::create_service))
         .route(
             "/v1/services/{service_id}",
