@@ -212,6 +212,11 @@ impl Write for JsonText {
             self.full.push(std::mem::replace(&mut self.last, Vec::with_capacity(STEP)));
         }
         let taken = &bytes[..bytes.len().min(STEP - self.last.len())];
+        let (length, has) = (self.last.len() + taken.len(), self.last.capacity());
+        if length > has && 2 * has > STEP {
+            // The first piece grows by doubling, but to no more than is counted for it.
+            self.last.reserve_exact(STEP - self.last.len());
+        }
         self.last.extend_from_slice(taken);
         Ok(taken.len())
     }
@@ -409,6 +414,13 @@ mod tests {
             let read = axum::body::to_bytes(body, usize::MAX).await.unwrap();
             assert!(read.strip_prefix(b"first") == Some(&bytes[..]), "cut at {length}");
         }
+        // The first piece grows with what is written, up to its own length.
+        let mut text = JsonText::default();
+        for length in [100, 150 << 10, 50 << 10, 60 << 10] {
+            text.write_all(&bytes[..length]).unwrap();
+            assert!(text.last.capacity() <= STEP, "{} bytes for {}", text.last.capacity(), text.length());
+        }
+        assert_eq!(text.full.len(), 1);
     }
 
     #[tokio::test]
