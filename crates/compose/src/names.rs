@@ -1,0 +1,125 @@
+//! The names of a service: the short one that Oxarium gives it, and those that lead to it inside of
+//! the app.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::service::Service;
+
+/// It is part of the service's web address.
+const LONGEST: usize = 20;
+/// Names of one service inside of the app.
+const MOST: usize = 32;
+
+/// A name for each service: small letters, digits and `-`, a letter first. `known` has those that
+/// services have already, by their names in the file: they stay.
+pub(crate) fn short<'s>(services: impl Iterator<Item = &'s str>, known: &BTreeMap<String, String>) -> Vec<String> {
+    let mut taken: HashSet<String> = known.values().cloned().collect();
+    let mut name = |service: &str| {
+        if let Some(name) = known.get(service) {
+            return name.clone();
+        }
+        let base = plain(service);
+        let mut name = base.clone();
+        for number in 2_usize.. {
+            if taken.insert(name.clone()) {
+                break;
+            }
+            let end = format!("-{number}");
+            let kept = &base[..base.len().min(LONGEST - end.len())];
+            name = format!("{}{end}", kept.trim_end_matches('-'));
+        }
+        name
+    };
+    services.map(&mut name).collect()
+}
+
+fn plain(service: &str) -> String {
+    let mut name = String::new();
+    for sign in service.chars() {
+        let sign = if sign.is_ascii_alphanumeric() { sign.to_ascii_lowercase() } else { '-' };
+        if name.is_empty() && sign.is_ascii_digit() {
+            name.push('s');
+        }
+        if sign != '-' || !(name.is_empty() || name.ends_with('-')) {
+            name.push(sign);
+        }
+    }
+    name.truncate(LONGEST);
+    name.truncate(name.trim_end_matches('-').len());
+    if name.is_empty() { "service".into() } else { name }
+}
+
+/// The names that lead to each service inside of the app: a service's own name goes before a second
+/// one that another service asks for. Beside them each service that did not get all of its names.
+pub(crate) fn inside(services: &[&Service]) -> (Vec<Vec<String>>, BTreeSet<usize>) {
+    // Names have no capitals and small letters of their own.
+    let mut taken: HashMap<String, usize> = HashMap::new();
+    let mut names: Vec<Vec<String>> = vec![Vec::new(); services.len()];
+    let mut lost = BTreeSet::new();
+    let mut take = |n: usize, name: &Arc<str>| {
+        let of = *taken.entry(name.to_ascii_lowercase()).or_insert(n);
+        if !fits(name) || of != n || names[n].len() == MOST {
+            lost.insert(n);
+        } else if !names[n].iter().any(|known| **known == **name) {
+            names[n].push(name.to_string());
+        }
+    };
+    for (n, service) in services.iter().enumerate() {
+        take(n, &service.name);
+    }
+    for (n, service) in services.iter().enumerate() {
+        service.names.iter().chain(&service.hostname).for_each(|name| take(n, name));
+    }
+    for service in services {
+        for (to, alias) in &service.links {
+            if let Some(n) = services.iter().position(|s| s.name == *to) {
+                take(n, alias);
+            }
+        }
+    }
+    (names, lost)
+}
+
+fn fits(name: &str) -> bool {
+    let fits = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    name.len() <= 253
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.bytes().all(fits)
+        && !name.eq_ignore_ascii_case("localhost")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_names() {
+        let known = BTreeMap::from([("Old_One".to_owned(), "db".to_owned()), ("gone".to_owned(), "web".to_owned())]);
+        let services = [
+            "db",
+            "Old_One",
+            "web",
+            "My_App.v2",
+            "evolution-api-database",
+            "evolution-api-database-2",
+            "2fauth",
+            "_-_",
+            "a__b--",
+        ];
+        assert_eq!(
+            short(services.into_iter(), &known),
+            [
+                "db-2",
+                "db",
+                "web-2",
+                "my-app-v2",
+                "evolution-api-databa",
+                "evolution-api-data-2",
+                "s2fauth",
+                "service",
+                "a-b"
+            ]
+        );
+    }
+}

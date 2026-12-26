@@ -1,0 +1,268 @@
+# The corners of the format, one file after each `###`. `src/compared.rs` shows them to Docker Compose
+# and to this crate. Those that begin with "refused:" are refused by both.
+### numbers
+services:
+  a:
+    image: x
+    environment: {A: 1.50, B: 1000000.0, C: 0777, D: 08, E: 1_000, F: 1e3, G: 0.00001, H: -0, I: 123456789.0,
+      J: 0x1F, K: 1.0, L: .5, M: -1.25, N: 18446744073709551615, O: 1e400, Q: 0b11, R: 0o17, S: 1e-7}
+### words
+services:
+  a:
+    image: x
+    environment: {A: yes, B: true, C: ~, D: '', E: null, F: off, G: 'true', H: False, I: "a\tb\u00e9", J: a b,
+      K: 'it''s', L: "\x41\\n"}
+### dates
+services:
+  a:
+    image: x
+    environment:
+      A: 2026-12-26
+      B: 12:30
+      C: 2026-12-26T10:00:00Z
+      D: 2026-1-2t03:04:05.120+02:00
+      E: 2026-12-26 10:00:00.5
+      F: 2026-02-30
+      G: 2026-12-26-preview
+      H: '2026-12-26'
+      I: 2026-12-26T10:00:00-05:30
+      J: 2024-02-29
+### a list of variables
+services:
+  a:
+    image: x
+    environment: [A=1, 'B=', C, 'D=a=b', A=2, 'E=${X:-y}', 'F= x ']
+### block texts
+services:
+  a:
+    image: x
+    environment:
+      A: |
+        one
+          two
+      B: >-
+        one
+        two
+
+        three
+      C: one
+        two
+      D: "one
+        two\
+        three"
+    command: >
+      sh -c "echo one &&
+      echo two"
+### commands
+services:
+  a: {image: x, command: 'sh -c "a && b" ''c d'' e\ f', entrypoint: ''}
+  b: {image: x, command: [], entrypoint: [a, 'b c', '']}
+  c: {image: x, command: a && b | c}
+  d: {image: x, command: "a\n  b", entrypoint: ~}
+  e: {image: x, command: 'echo $$HOME $${A} "${A}"'}
+  f: {image: x, command: 'a 2>&1', entrypoint: ["a;b"]}
+  g: {image: x, command: 'a --b="c d" `date` $$(x y)'}
+### ports
+services:
+  a:
+    image: x
+    ports: ['80', 81, '8080:82', '127.0.0.1:8081:83/udp', '3000-3002:3000-3002', '9000-9001:84', '[::1]:8085:85',
+      '127.0.0.1::86', {target: 87, published: 8087, protocol: udp}, {target: 88, published: '8088'}, {target: 89}]
+    expose: ['90', 91, '92-93', '94/udp', '95/tcp']
+### volumes
+services:
+  a:
+    image: x
+    volumes:
+      - dd:/a
+      - 'dd:/b/:ro'
+      - /c
+      - ./e:/e
+      - ~/f:/f
+      - dd:/g/../h
+      - {type: volume, source: dd, target: /i, read_only: true, volume: {nocopy: true}}
+      - {type: tmpfs, target: /j, tmpfs: {size: 64m}}
+      - {type: volume, target: /k}
+      - {type: bind, source: ./l, target: /l}
+      - dd:/a:ro
+      - ee:/m:rw,z
+volumes:
+  dd:
+  ee: {}
+### folders and files beside the file
+services:
+  a:
+    image: x
+    volumes: ['./data:/data', '../files/db/:/var/lib/db', './app.conf:/etc/app.conf', './init:/docker-entrypoint-initdb.d',
+      './read:/read:ro', {type: bind, source: ./long, target: /long}, './Caddyfile:/etc/caddy/Caddyfile']
+### sizes
+services:
+  a: {image: x, mem_limit: 1.5g, shm_size: 64mb, cpus: 0.5}
+  b: {image: x, mem_limit: 1048576, cpus: '1.25', deploy: {resources: {limits: {memory: 1024k, cpus: 1.25}}}}
+  c: {image: x, deploy: {resources: {limits: {memory: 256M, cpus: '0.1'}}}}
+  d: {image: x, mem_limit: 64m, deploy: {resources: {reservations: {memory: 1m}}}}
+### times
+services:
+  a:
+    image: x
+    stop_grace_period: 1m30s
+    healthcheck: {test: curl x, interval: 1.5h, timeout: 500ms, start_period: 1d, retries: '3'}
+  b: {image: x, healthcheck: {disable: true}}
+  c: {image: x, healthcheck: {test: [NONE]}}
+  d: {image: x, healthcheck: {test: [CMD, a, b], retries: 0}}
+  e: {image: x, healthcheck: {test: [], interval: 90s}}
+### order
+services:
+  a: {image: x, depends_on: [b, c]}
+  b: {image: x, depends_on: {c: {condition: service_healthy, required: false}}}
+  c: {image: x}
+  d: {image: x, links: ['c:db', a], depends_on: {c: {condition: service_completed_successfully, restart: true}}}
+### nobody waits for none
+services:
+  a: {image: x, scale: 0}
+  b: {image: x, depends_on: {a: {condition: service_completed_successfully}}}
+  c: {image: x, depends_on: {d: {condition: service_started, required: false}}}
+  d: {image: x, profiles: [e]}
+### networks
+services:
+  a: {image: x, networks: [n, m]}
+  b: {image: x, networks: {n: {aliases: [c, d]}, m: }}
+  c: {image: x, networks: {default: {aliases: [e]}}}
+networks: {n: , m: {driver: bridge, internal: true}}
+### files
+services:
+  a:
+    image: x
+    configs: [c, {source: c, target: /etc/c, mode: 0440}, {source: c, target: d, mode: '440'}, e]
+    secrets: [s, {source: s, target: t}, {source: s, target: /u}]
+configs:
+  c: {content: 'a ${X:-b} $$c'}
+  e: {environment: E}
+secrets:
+  s: {environment: S}
+### restarts
+services:
+  a: {image: x, restart: 'no'}
+  b: {image: x, restart: on-failure:3}
+  c: {image: x, deploy: {restart_policy: {condition: on-failure, max_attempts: 2}}}
+  d: {image: x, restart: always, deploy: {restart_policy: {condition: none}}}
+  e: {image: x, deploy: {restart_policy: {condition: any}}}
+  f: {image: x, restart: unless-stopped}
+### profiles
+services:
+  a: {image: x}
+  b: {image: x, profiles: [dev]}
+  c: {image: x, profiles: []}
+### scale
+services:
+  a: {image: x, scale: 0}
+  b: {image: x, deploy: {replicas: 2}}
+  c: {image: x, scale: '1', deploy: {replicas: 1}}
+### merges
+x-a: &a {image: x, environment: &e {A: 1, B: 2}}
+x-l: &l [a, b]
+services:
+  a: {<<: *a, environment: {<<: *e, B: 3}}
+  b: {<<: [*a, {user: '5'}], user: root}
+  c: {<<: *a, command: *l}
+  d: *a
+### defaults
+services:
+  a:
+    image: 'x:${V:-1}'
+    environment:
+      A: '${A:-${B:-c}}'
+      B: '${B-}'
+      C: '${C:+d}'
+      D: '$${D}'
+      E: 'a$'
+      F: '${F:-{"a": "b"}}'
+      G: '${A:-a}-${B:-b}'
+      H: $H
+      I: '${I:-a:b-c?d}'
+      J: '${J:-${K:-${L:-m}}n}o'
+      ${NOT_A_KEY:-x}: 1
+### single keys
+services:
+  a: {image: x, tmpfs: /run, cap_add: [CHOWN, KILL], container_name: bb, hostname: h, user: '1:2', working_dir: /w,
+    stop_signal: SIGINT}
+  c: {image: x, tmpfs: ['/a:size=1m', /b], user: '', hostname: ''}
+### twice
+services:
+  a:
+    image: x
+    expose: ['1', '1']
+    tmpfs: [/a, /a]
+    cap_add: [KILL, KILL]
+    configs: [c, c, {source: d, target: /c}]
+    ports: ['80:80', '80:80']
+configs:
+  c: {content: a}
+  d: {content: b}
+### brackets below their key
+services:
+  a:
+    image: x
+    command: [
+      a,
+
+      # b
+    c
+    ]
+    environment: {
+      A: 1
+    }
+### refused: unknown key
+services: {a: {image: x, imagee: y}}
+### refused: no image
+services: {a: {command: x}}
+### refused: a number without an end
+services: {a: {image: x, environment: {A: .inf}}}
+### refused: no number at all
+services: {a: {image: x}}
+x-a: {b: .nan}
+### refused: a dependency twice
+services: {a: {image: x, depends_on: [b, b]}, b: {image: x}}
+### refused: a network twice
+services: {a: {image: x, networks: [n, n]}}
+networks: {n: }
+### refused: a rule twice
+services: {a: {image: x, security_opt: ['label:disable', 'label:disable']}}
+### refused: a host twice
+services: {a: {image: x, extra_hosts: ['a:1.2.3.4', 'a:1.2.3.4']}}
+### refused: a circle
+services: {a: {image: x, depends_on: [b]}, b: {image: x, depends_on: [a]}}
+### refused: nobody is called so
+services: {a: {image: x, depends_on: [b]}}
+### refused: unknown network
+services: {a: {image: x, networks: [n]}}
+### refused: unknown volume that has no name
+services: {a: {image: x, volumes: ['n/n:/a']}}
+### refused: a number in a command
+services: {a: {image: x, command: [sleep, 1]}}
+### refused: a date as a word
+services: {a: {image: x, command: [echo, 2026-12-26]}}
+### refused: distinct limits
+services: {a: {image: x, cpus: 1, deploy: {resources: {limits: {memory: 1m}}}}}
+### refused: distinct memory
+services: {a: {image: x, mem_limit: 2m, deploy: {resources: {limits: {memory: 1m}}}}}
+### refused: a name of one letter
+services: {a: {image: x, container_name: b}}
+### refused: below zero
+services: {a: {image: x, scale: -1}}
+### refused: a profile that others need
+services: {a: {image: x, depends_on: [b]}, b: {image: x, profiles: [c]}}
+### refused: the same key twice
+services: {a: {image: x, image: y}}
+### refused: a time without its unit
+services: {a: {image: x, stop_grace_period: 30}}
+### refused: a list without its beginning
+services: {a: {image: x, healthcheck: {test: [curl, x]}}}
+### refused: two texts for one file
+services: {a: {image: x}}
+configs: {c: {content: a, file: ./b}}
+### refused: a brace that never closes
+services: {a: {image: x, environment: {A: '${B'}}}
+### refused: the same path twice
+services: {a: {image: x, tmpfs: /a, volumes: ['nn:/a']}}
+volumes: {nn: }
