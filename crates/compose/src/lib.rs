@@ -7,6 +7,9 @@
 //! what `Debug` prints: people paste passwords into these files.
 
 mod finding;
+mod interpolate;
+mod units;
+mod words;
 mod yaml;
 
 pub use finding::{Code, Finding, Place};
