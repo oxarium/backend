@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
 
-use crate::compute::model::{DeploymentNeeds, NeededAddon, NeededVariable};
+use crate::compute::config::{ServiceConfig, is_service_name, kept_folder};
+use crate::compute::model::{DeploymentNeeds, NeededAddon, NeededDisk, NeededVariable};
 use crate::crypto::fill_random;
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
@@ -29,6 +30,8 @@ pub type Names = BTreeMap<String, String>;
 /// Names of one deployment, of all kinds together.
 const MAX_NAMES: usize = 60;
 const MAX_EXAMPLE_CHARS: usize = 200;
+/// Names that say where the files on the disk of one service are.
+const MAX_DISK_NAMES: usize = 10;
 const ADDONS: [&str; 3] = ["redis", "mysql", "mongodb"];
 const PARTS: [&str; 7] = ["host", "port", "user", "password", "name", "url", "direct_url"];
 
@@ -43,7 +46,8 @@ pub struct Wants {
     pub secrets: Names,
     /// It works with PostgreSQL, and has these names beside `DATABASE_URL`.
     pub database: Option<Names>,
-    pub disk: bool,
+    /// Services that keep their data in a file beside their code.
+    pub disks: Vec<NeededDisk>,
     pub addons: BTreeMap<String, Names>,
     pub variables: Vec<NeededVariable>,
 }
@@ -83,6 +87,23 @@ pub(crate) fn is_name(name: &str) -> bool {
     is_variable_key(name) && (name == "DATABASE_URL" || !is_ours(name))
 }
 
+/// What a build says of a service that keeps its data in a file. `true` says only that it does.
+fn disk_of(service: &str, said: &Value) -> Option<NeededDisk> {
+    if !(said.is_object() || said == true) || !is_service_name(service) {
+        return None;
+    }
+    let path = said["path"].as_str().filter(|path| path.len() <= 200).and_then(kept_folder);
+    // Without a folder they lead nowhere.
+    let asked = said["variables"].as_object().filter(|_| path.is_some()).into_iter().flatten();
+    let is_short = |value: &&str| value.len() <= 200 && !value.chars().any(char::is_control);
+    let right = asked.filter(|(name, _)| is_name(name)).filter_map(|(name, value)| {
+        let value = value.as_str().filter(is_short)?;
+        Some((name.clone(), value.to_owned()))
+    });
+    let variables = right.take(MAX_DISK_NAMES).collect();
+    Some(NeededDisk { service_name: service.to_owned(), path, variables })
+}
+
 impl Wants {
     fn len(&self) -> usize {
         let addons: usize = self.addons.values().map(Names::len).sum();
@@ -94,7 +115,7 @@ impl Wants {
     }
 
     /// Takes what a build says of one service. What makes no sense is passed over.
-    pub fn take(&mut self, said: &Value) {
+    pub fn take(&mut self, service: &str, said: &Value) {
         let mut room = MAX_NAMES.saturating_sub(self.len());
         let mut add = |names: &mut Names, from: &Value, right: fn(&str) -> bool, own: bool| {
             for (name, value) in from.as_object().into_iter().flatten() {
@@ -112,7 +133,7 @@ impl Wants {
         for slug in ADDONS.into_iter().filter(|slug| said["addons"][slug].is_object()) {
             add(self.addons.entry(slug.to_owned()).or_default(), &said["addons"][slug], is_part, false);
         }
-        self.disk |= said["disk"] == true;
+        self.disks.extend(disk_of(service, &said["disk"]));
         for asked in said["variables"].as_array().into_iter().flatten() {
             let Some(key) = asked["name"].as_str().filter(|name| is_name(name)) else { continue };
             if room == 0 || self.variables.iter().any(|known| known.key == key) {
@@ -171,7 +192,11 @@ pub async fn settle(
     let audit = AuditCtx { actor: d.created_by(), ip: None, reason: Some(reason.into()) };
     addons::hold_inside(&mut *conn, env.id).await?;
     let has = repo::variables::keys(&mut *conn, env.id).await?;
-    let mut needs = DeploymentNeeds { disk: wants.disk, ..DeploymentNeeds::default() };
+    let mut needs = DeploymentNeeds { disks: wants.disks.clone(), ..DeploymentNeeds::default() };
+    needs.disks.retain(|of| {
+        let service = services.iter().find(|service| service.service_name == of.service_name);
+        service.is_none_or(|service| ServiceConfig::from_stored(&service.config).disks.is_none())
+    });
     let mut asked = wants.variables.clone();
     let ask = |name: &String| NeededVariable { key: name.clone(), example: String::new() };
 
@@ -229,10 +254,11 @@ mod tests {
     #[test]
     fn a_report_is_checked() {
         let mut wants = Wants::default();
-        wants.take(&Value::Null);
-        wants.take(&json!({ "secrets": [], "database": "yes", "addons": 1, "disk": "true", "variables": {} }));
+        wants.take("web", &Value::Null);
+        let nonsense = json!({ "secrets": [], "database": "yes", "addons": 1, "disk": "true", "variables": {} });
+        wants.take("web", &nonsense);
         assert!(wants.is_empty(), "{wants:?}");
-        wants.take(&json!({
+        let said = json!({
             "secrets": {
                 "APP_KEY": "base64:32", "JWT_SECRET": "hex:32", "SHORT": "hex:8", "LONG": "hex:4096", "ODD": "rot13:32",
                 "PORT": "hex:32", "OXARIUM_URL": "hex:32", "DATABASE_URL": "hex:32", "not a name": "hex:32", "N": 32,
@@ -248,26 +274,55 @@ mod tests {
                 { "name": "TWO", "example": "a\nb" }, { "name": "OXARIUM_X" }, { "name": 5 }, "LOG",
                 { "name": "LOG", "example": "x".repeat(300) },
             ],
-        }));
+        });
+        wants.take("web", &said);
         assert_eq!(wants.secrets, names(&[("APP_KEY", "base64:32"), ("JWT_SECRET", "hex:32")]));
         assert_eq!(wants.database, Some(names(&[("DB_HOST", "host"), ("DB_TYPE", "type:postgres")])));
         assert_eq!(wants.addons["redis"], names(&[("REDIS_URL", "url")]));
         assert_eq!(wants.addons["mysql"], names(&[("DATABASE_URL", "url")]));
-        assert_eq!((wants.addons.len(), wants.disk), (2, true));
+        assert_eq!(wants.addons.len(), 2);
+        assert_eq!(wants.disks, [NeededDisk { service_name: "web".to_owned(), path: None, variables: Names::new() }]);
         let said: Vec<(&str, usize)> =
             wants.variables.iter().map(|asked| (asked.key.as_str(), asked.example.chars().count())).collect();
         assert_eq!(said, [("MAIL_HOST", 16), ("TWO", 0), ("LOG", 200)]);
     }
 
     #[test]
+    fn a_file_with_data_asks_for_a_disk() {
+        let set = json!({
+            "SQLITE_FILE": "/data/app.db", "PORT": "1", "not a name": "x", "LONG": "x".repeat(201), "TWO": "a\nb",
+            "N": 1, "DATABASE_URL": "file:/data/app.db",
+        });
+        let said = |path: &str| json!({ "path": path, "variables": set });
+        let disk = disk_of("web", &said("/data/")).unwrap();
+        assert_eq!((&*disk.service_name, disk.path.as_deref()), ("web", Some("/data")));
+        let expected = [("DATABASE_URL", "file:/data/app.db"), ("SQLITE_FILE", "/data/app.db")];
+        assert_eq!(disk.variables, names(&expected));
+        // A folder that cannot be a disk is none, and then its variables are of no use.
+        for path in ["/app", "data", "/data/../etc", "/proc/x", ""] {
+            let disk = disk_of("web", &said(path)).unwrap();
+            assert_eq!((disk.path, disk.variables.len()), (None, 0), "{path}");
+        }
+        assert_eq!(disk_of("Not a service", &said("/data")), None);
+        assert_eq!(disk_of("web", &json!(false)), None);
+        let many: serde_json::Map<String, Value> = (0..20).map(|n| (format!("FILE_{n}"), json!("/data/x"))).collect();
+        let many = disk_of("web", &json!({ "path": "/data", "variables": many })).unwrap();
+        assert_eq!(many.variables.len(), MAX_DISK_NAMES);
+    }
+
+    #[test]
     fn several_services_and_too_many_names() {
         let mut wants = Wants::default();
-        wants.take(&json!({ "secrets": { "JWT_SECRET": "hex:32" }, "database": { "DB_HOST": "host" } }));
-        wants.take(&json!({ "secrets": { "JWT_SECRET": "base64:16", "API_SALT": "hex:16" }, "database": {} }));
+        let api = json!({ "secrets": { "JWT_SECRET": "hex:32" }, "database": { "DB_HOST": "host" }, "disk": true });
+        wants.take("api", &api);
+        let web = json!({ "secrets": { "JWT_SECRET": "base64:16", "API_SALT": "hex:16" }, "database": {}, "disk": {} });
+        wants.take("web", &web);
+        let disks: Vec<&str> = wants.disks.iter().map(|disk| &*disk.service_name).collect();
+        assert_eq!(disks, ["api", "web"]);
         assert_eq!(wants.secrets, names(&[("API_SALT", "hex:16"), ("JWT_SECRET", "hex:32")]));
         assert_eq!(wants.database, Some(names(&[("DB_HOST", "host")])));
         let many: serde_json::Map<String, Value> = (0..100).map(|n| (format!("KEY_{n}"), json!("hex:32"))).collect();
-        wants.take(&json!({ "secrets": many, "variables": [{ "name": "ONE_MORE" }] }));
+        wants.take("web", &json!({ "secrets": many, "variables": [{ "name": "ONE_MORE" }] }));
         assert_eq!((wants.len(), wants.variables.len()), (MAX_NAMES, 0));
     }
 

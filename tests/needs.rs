@@ -224,7 +224,7 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     let first = shop.deploys(shop.production, laravel()).await;
     let made = OF_THE_DATABASE.into_iter().chain(["APP_KEY"]).collect::<Vec<_>>();
     let needs = json!({
-        "made": made, "database": "made", "disk": false, "build": [],
+        "made": made, "database": "made", "disks": [], "build": [],
         "addons": [{ "slug": "redis", "variables": { "REDIS_URL": "url" } }],
         "variables": [{ "key": "MAIL_HOST", "example": "smtp.example.com" }],
     });
@@ -292,8 +292,7 @@ async fn what_somebody_has_set_stays() {
     let missing = ["DB_CONNECTION", "DB_DATABASE", "DB_PASSWORD", "DB_PORT", "DB_USERNAME"];
     let mut asked = vec![json!({ "key": "MAIL_HOST", "example": "smtp.example.com" })];
     asked.extend(missing.map(|key| json!({ "key": key, "example": "" })));
-    let needs =
-        json!({ "made": [], "database": "there", "disk": false, "addons": [], "variables": asked, "build": [] });
+    let needs = json!({ "made": [], "database": "there", "disks": [], "addons": [], "variables": asked, "build": [] });
     assert_eq!(d["needs"], needs, "it has a database elsewhere");
     shop.database(shop.production).await.assert(StatusCode::NOT_FOUND, "");
     assert_eq!(shop.container(&d).await["secret_env"]["APP_KEY"], "mine");
@@ -357,7 +356,7 @@ async fn an_add_on_has_the_names_that_the_code_reads() {
     shop.offers().await;
     let first = shop.deploys(shop.production, cached()).await;
     let needs = json!({
-        "made": [], "database": null, "disk": false, "variables": [], "build": [],
+        "made": [], "database": null, "disks": [], "variables": [], "build": [],
         "addons": [{ "slug": "redis", "variables": { "CACHE_HOST": "host", "CACHE_PASSWORD": "password" } }],
     });
     assert_eq!(first["needs"], needs);
@@ -375,7 +374,7 @@ async fn an_add_on_has_the_names_that_the_code_reads() {
 
     let second = shop.deploys(shop.production, cached()).await;
     let needs = json!({
-        "made": [], "database": null, "disk": false, "addons": [], "variables": [], "build": [],
+        "made": [], "database": null, "disks": [], "addons": [], "variables": [], "build": [],
     });
     assert_eq!(second["needs"], needs);
     let has = shop.container(&second).await["secret_env"].clone();
@@ -443,6 +442,40 @@ async fn a_deployment_gives_an_add_on_the_names_of_its_code() {
     let all = ["DATABASE_URL", "DB_PORT", "PASSWORD", "CACHE_HOST", "CACHE_PASSWORD", "CACHE_PORT"];
     assert_eq!(shop.names(production).await, all);
     assert_eq!(shop.deploys(production, cached()).await["needs"]["made"], json!([]));
+}
+
+/// Code that keeps its data in a file says so, and says where a disk would hold that file. With one it says no more.
+#[tokio::test]
+async fn code_with_its_data_in_a_file_asks_for_a_disk() {
+    let shop = Shop::start().await;
+    let in_a_file = json!({ "disk": { "path": "/data", "variables": { "SQLITE_FILE": "/data/app.db", "PORT": "1" } } });
+    let d = shop.deploys(shop.production, in_a_file.clone()).await;
+    let disks = json!([{ "service_name": "web", "path": "/data", "variables": { "SQLITE_FILE": "/data/app.db" } }]);
+    assert_eq!((&d["needs"]["disks"], &d["needs"]["made"]), (&disks, &json!([])), "nobody has asked for one");
+    assert_eq!(shop.variables(shop.production).await, []);
+    // One that only knows that there is such a file.
+    let d = shop.deploys(shop.production, json!({ "disk": true })).await;
+    assert_eq!(d["needs"]["disks"], json!([{ "service_name": "web", "path": null, "variables": {} }]));
+
+    let services = shop.server.services(shop.production).await;
+    let web = format!("/v1/services/{}", services[0]["service_id"].as_str().unwrap());
+    let kept = json!({ "config": { "disks": { "data": "/data" } } });
+    shop.server.app.patch(&web, shop.owner(), kept).await.assert(StatusCode::OK, "");
+    let d = shop.deploys(shop.production, in_a_file).await;
+    assert_eq!(d["needs"]["disks"], json!([]));
+    let volumes = shop.container(&d).await["volumes"].clone();
+    assert_eq!((volumes.as_array().unwrap().len(), &volumes[0]["path"]), (1, &json!("/data")), "{volumes}");
+
+    // Files alone have nobody who writes: a disk in the settings of such a site is a mistake that it is told.
+    let (id, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+    let site = json!({
+        "name": "web", "state": "succeeded", "builder": "node", "framework": "Astro", "runtime": "static",
+        "digest": format!("sha256:{}", "5f".repeat(32)), "image_bytes": 1_234_567, "duration_ms": 9_000, "needs": {},
+    });
+    shop.ends(&build, json!({ "phase": "done", "failure": null, "services": [site] })).await;
+    let d = shop.server.finish(id).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("config_invalid")), "{d}");
+    assert!(d["status_detail"].as_str().unwrap().starts_with("`web` is a static site, which has no disks"), "{d}");
 }
 
 /// With two of a kind nobody knows which one is meant, until somebody says it.

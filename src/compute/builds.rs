@@ -516,7 +516,7 @@ fn built_services(report: &Value) -> Result<Vec<BuiltService>, String> {
 fn wants(report: &Value) -> Wants {
     let mut all = Wants::default();
     for service in report["services"].as_array().into_iter().flatten() {
-        all.take(&service["needs"]);
+        all.take(service["name"].as_str().unwrap_or_default(), &service["needs"]);
     }
     all
 }
