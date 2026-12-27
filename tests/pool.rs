@@ -442,6 +442,8 @@ async fn the_connection_that_was_opened_first_does_the_work() {
     while db.refreshed() < 1 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // From here on the keeper replaces nothing.
+    db.lower_times(Duration::from_secs(600), Duration::from_secs(1800), Duration::from_millis(50));
     let first = pid_of_the_next(&db).await;
     assert!(!all.contains(&first), "a replacement goes behind the others: {first} of {all:?}");
     // The others come back after it, and it goes on.
