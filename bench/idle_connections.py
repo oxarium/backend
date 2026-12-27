@@ -30,14 +30,14 @@ def cpu(pid):
 def heap(pid):
     """The heap and the rest of what the process has for itself, in KiB."""
     sizes, name = collections.Counter(), None
-    with open(f"/proc/{pid}/smaps") as f:
-        for line in f:
-            if re.match(r"[0-9a-f]+-[0-9a-f]+ ", line):
-                words = line.split(None, 5)
-                name = words[5].strip() if len(words) > 5 else "(no name)"
-                name = name if name in ("[heap]", "(no name)") else "files"
-            elif line.startswith("Anonymous:"):
-                sizes[name] += int(line.split()[1])
+    # Of another user's process, so it takes root.
+    for line in subprocess.run(["sudo", "cat", f"/proc/{pid}/smaps"], capture_output=True, text=True, check=True).stdout.splitlines():
+        if re.match(r"[0-9a-f]+-[0-9a-f]+ ", line):
+            words = line.split(None, 5)
+            name = words[5].strip() if len(words) > 5 else "(no name)"
+            name = name if name in ("[heap]", "(no name)") else "files"
+        elif line.startswith("Anonymous:"):
+            sizes[name] += int(line.split()[1])
     return dict(sizes)
 
 
@@ -84,17 +84,19 @@ def main(minutes, words):
             spent.setdefault(name, []).append(sum(cpu(pid) for pid in workers(db)))
         if minute < int(minutes):
             time.sleep(60)
-    print("| console | connections, MiB | together | CPU, ms a minute | " + " | ".join(KINDS) + " | others | contexts together | free in them | beyond them | heap, other |")
-    print("| --- | --- | ---: | ---: |" + " ---: |" * (len(KINDS) + 5))
+    print("| console | connections, MiB | together | CPU, ms a minute |\n| --- | --- | ---: | ---: |")
     for name, db in links.items():
-        pids = workers(db)
-        sizes = [anon(pid) for pid in pids]
-        print(f"| {name} | {', '.join(f'{s / 1024:.1f}' for s in sizes)} | {sum(sizes) / 1024:.1f} | {(spent[name][-1] - spent[name][0]) / int(minutes):.0f} |" + " |" * (len(KINDS) + 5))
-        for pid, size in list(zip(pids, sizes))[:2]:
+        sizes = [anon(pid) for pid in workers(db)]
+        print(f"| {name} | {', '.join(f'{s / 1024:.1f}' for s in sizes)} | {sum(sizes) / 1024:.1f} | {(spent[name][-1] - spent[name][0]) / int(minutes):.0f} |", flush=True)
+    print("\nThe two that work, KiB (and how many):\n")
+    print("| console | all | " + " | ".join(KINDS) + " | others | contexts together | free in them | beyond them | heap, other |")
+    print("| --- | ---: |" + " ---: |" * (len(KINDS) + 5))
+    for name, db in links.items():
+        for pid in workers(db)[:2]:
             total, count, free = contexts(name, db, pid)
-            together = sum(total.values())
+            size, together = anon(pid), sum(total.values())
             cells = [f"{total[k] / 1024:.0f} ({count[k]})" for k in (*KINDS, "others")]
-            print(f"| | {size / 1024:.1f} | | | " + " | ".join(cells) + f" | {together / 1024:.0f} | {free / 1024:.0f} | {size - together / 1024:.0f} | {json.dumps(heap(pid))} |")
+            print(f"| {name} | {size} | " + " | ".join(cells) + f" | {together / 1024:.0f} | {free / 1024:.0f} | {size - together / 1024:.0f} | {json.dumps(heap(pid))} |", flush=True)
 
 
 main(sys.argv[1], sys.argv[2:])
