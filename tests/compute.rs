@@ -1275,7 +1275,7 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     let addresses = |domain: &str, below: &str| {
         [
             ("OXARIUM_API_URL", format!("https://{project_ref}.apps.{domain}{below}")),
-            ("OXARIUM_AUTH_ISSUER", format!("https://{slug}.auth.{domain}")),
+            ("OXARIUM_AUTH_ISSUER", format!("https://{project_ref}.apps.{domain}{below}/auth/v1")),
             ("OXARIUM_SIGN_IN_URL", format!("https://{slug}.auth.{domain}")),
         ]
     };
@@ -1419,12 +1419,8 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     assert_eq!(told.len(), 2);
 }
 
-/// The addresses that a new release tells apps of (auth.md "The project's API host") reach the
-/// environments of the release before, and nobody notices: no app is shown as behind or starts
-/// again on their account, a release in progress neither. The next deployment has them.
-#[tokio::test]
-async fn an_environment_gets_its_new_addresses_unnoticed() {
-    use oxarium_backend::service::enduser_auth::add_new_addresses;
+/// A server with sign-in on, and an app `web` that is not there yet: (project, its ref, production, preview `pr-7`).
+async fn with_sign_in() -> (Cluster, Uuid, String, Uuid, Uuid) {
     let c = Cluster::start_with(|env| {
         for (k, v) in [
             ("POSTGRES_IMAGE", "registry.example/postgres:18"),
@@ -1441,12 +1437,30 @@ async fn an_environment_gets_its_new_addresses_unnoticed() {
         }
     })
     .await;
-    let (app, owner) = (&c.app, &c.owner.auth);
-    let sign_in = format!("/v1/workspaces/{}/auth", c.owner.workspace_id);
-    app.put(&sign_in, owner, json!({ "enabled": true, "slug": "kopi" })).await.assert(StatusCode::OK, "");
-    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let (owner, workspace) = (&c.owner.auth, c.owner.workspace_id);
+    let sign_in = json!({ "enabled": true, "slug": "kopi" });
+    c.app.put(&format!("/v1/workspaces/{workspace}/auth"), owner, sign_in).await.assert(StatusCode::OK, "");
+    let (project, prod) = c.app.create_project(owner, workspace, "Shop").await;
     let project_ref = c.project_ref(project).await;
-    let preview = app.create_environment(owner, project, "pr-7").await;
+    let preview = c.app.create_environment(owner, project, "pr-7").await;
+    (c, project, project_ref, prod, preview)
+}
+
+/// How often each environment's variables changed.
+async fn changes(app: &TestApp) -> HashMap<Uuid, i64> {
+    let sql = "SELECT environment_id, variables FROM environment_versions";
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(sql).fetch_all(&app.owner_db).await.unwrap();
+    rows.into_iter().collect()
+}
+
+/// The addresses that a new release tells apps of (auth.md "The project's API host") reach the
+/// environments of the release before, and nobody notices: no app is shown as behind or starts
+/// again on their account, a release in progress neither. The next deployment has them.
+#[tokio::test]
+async fn an_environment_gets_its_new_addresses_unnoticed() {
+    use oxarium_backend::service::enduser_auth::add_new_addresses;
+    let (c, _, project_ref, prod, preview) = with_sign_in().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
 
     // As the release before left them. Somebody had written one of the names by hand.
     let new = ["OXARIUM_API_URL", "OXARIUM_PUBLISHABLE_KEY", "OXARIUM_SIGN_IN_URL"];
@@ -1468,17 +1482,11 @@ async fn an_environment_gets_its_new_addresses_unnoticed() {
         .unwrap();
     assert!(taken.is_some(), "it read its variables");
 
-    let counts = async || -> Vec<(Uuid, i64)> {
-        sqlx::query_as("SELECT environment_id, variables FROM environment_versions ORDER BY environment_id")
-            .fetch_all(&app.owner_db)
-            .await
-            .unwrap()
-    };
-    let before = counts().await;
+    let before = changes(app).await;
     // Every start does it, and every replica.
     for _ in 0..2 {
         add_new_addresses(&app.state).await.unwrap();
-        assert_eq!(counts().await, before, "what is measured by the count is as it was");
+        assert_eq!(changes(app).await, before, "what is measured by the count is as it was");
     }
     let api = format!("https://{project_ref}.{APPS_DOMAIN}");
     let preview_api = format!("{api}/preview/pr-7");
@@ -1503,6 +1511,60 @@ async fn an_environment_gets_its_new_addresses_unnoticed() {
     let desired = c.desired(&c.node).await;
     let next = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 3)).unwrap();
     assert_eq!(next["spec"]["secret_env"][new[0]], api);
+}
+
+/// Before 0.2.0 `OXARIUM_AUTH_ISSUER` was the sign-in host. The next start corrects it where it still is, and only
+/// there: what runs is behind by it until somebody starts it again, and a later start changes nothing.
+#[tokio::test]
+async fn an_environment_from_before_gets_its_projects_issuer() {
+    use oxarium_backend::{crypto::Aad, repo, service::enduser_auth::correct_issuers};
+    const KEY: &str = "OXARIUM_AUTH_ISSUER";
+    let (c, project, project_ref, prod, preview) = with_sign_in().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let made_now = app.create_environment(owner, project, "pr-8").await;
+    let keyring = &app.state.keyring;
+    let before = async |environment_id: Uuid, under: Uuid| {
+        let aad = Aad::Variable { environment_id: under, key: KEY };
+        let sealed = keyring.seal(b"https://kopi.auth.example.test", aad).unwrap();
+        repo::variables::upsert_managed(&app.owner_db, environment_id, KEY, &sealed).await.unwrap();
+    };
+    before(prod, prod).await;
+    before(preview, preview).await;
+    // One that this server cannot read stays as it is, and ends nothing.
+    let unread = app.create_environment(owner, project, "pr-1").await;
+    before(unread, prod).await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], false);
+
+    let at_first = changes(app).await;
+    // Two replicas start at once.
+    let start = || {
+        let state = app.state.clone();
+        tokio::spawn(async move { correct_issuers(&state).await.unwrap() })
+    };
+    let (one, two) = tokio::join!(start(), start());
+    assert_eq!(one.unwrap() + two.unwrap(), 2, "each one once");
+    let api = format!("https://{project_ref}.{APPS_DOMAIN}");
+    let issuer = format!("{api}/auth/v1");
+    assert_eq!(variable(app, prod, KEY).await, issuer);
+    assert_eq!(variable(app, preview, KEY).await, format!("{api}/preview/pr-7/auth/v1"));
+    let corrected = changes(app).await;
+    for (environment, was) in &at_first {
+        let more = i64::from([prod, preview].contains(environment));
+        assert_eq!(corrected[environment], was + more, "{environment} of {prod}, {preview}, {made_now}, {unread}");
+    }
+    assert_eq!(correct_issuers(&app.state).await.unwrap(), 0, "a later start");
+    assert_eq!(changes(app).await, corrected);
+
+    // It is behind, and goes on as it was. Its next deployment has the address.
+    c.settle().await;
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], true);
+    assert_eq!(deployments(app).await, 1);
+    c.released(prod, json!({ "web": image("web", 2) }), None).await;
+    let desired = c.desired(&c.node).await;
+    let next = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 2)).unwrap();
+    assert_eq!(next["spec"]["secret_env"][KEY], issuer);
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], false);
 }
 
 /// Of the names a server had, the last two sets lead to it, each for 90 days.

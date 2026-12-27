@@ -250,6 +250,29 @@ pub async fn upsert_managed(
     Ok(done.rows_affected() == 1)
 }
 
+/// Writes a managed variable anew that still is what the caller read (`was`, sealed); `false`: somebody has changed it.
+pub async fn replace_managed(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    key: &str,
+    was: &[u8],
+    sealed: &Sealed,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE variables SET value_key_id = $4, value_sealed = $5, updated_at = now(), updated_by_type = 'system', \
+                              updated_by_id = NULL, updated_by_name = 'system' \
+          WHERE environment_id = $1 AND key = $2 AND managed AND value_sealed = $3",
+    )
+    .bind(environment_id)
+    .bind(key)
+    .bind(was)
+    .bind(&sealed.key_id)
+    .bind(&sealed.blob)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// Adds managed variables that everything which runs can do without. A variable of that name
 /// that an environment has stays, also one that a person wrote.
 ///

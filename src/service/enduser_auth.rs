@@ -19,7 +19,9 @@ use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation}
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
 use crate::reach::Unavailable;
-use crate::repo::enduser::{Addressed, ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow};
+use crate::repo::enduser::{
+    Addressed, AddressedAs, ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow,
+};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::enduser_providers::{self, ProviderUpdate};
@@ -586,15 +588,13 @@ async fn issue_secret_key(
 /// What an environment's apps are told of its sign-in (auth.md "The project's API host"): its
 /// managed variables without the secret key, those that the server has an address for.
 fn addresses(config: &Config, env: &Addressed) -> Vec<(&'static str, String)> {
-    let sign_in = enduser::issuer(config, &env.slug);
-    let api = enduser::environment_url(config, &env.api_label, env.preview.as_deref());
+    let (label, preview) = (&env.api_label, env.preview.as_deref());
     let all = [
-        (VAR_API_URL, api),
+        (VAR_API_URL, enduser::environment_url(config, label, preview)),
         (VAR_PUBLISHABLE_KEY, Some(env.project_ref.clone())),
-        (VAR_SIGN_IN_URL, sign_in.clone()),
+        (VAR_SIGN_IN_URL, enduser::issuer(config, &env.slug)),
         (VAR_CLIENT_ID, Some(env.project_ref.clone())),
-        // The project's issuer from 0.1.0 on.
-        (VAR_ISSUER, sign_in),
+        (VAR_ISSUER, enduser::environment_issuer(config, label, preview)),
     ];
     all.into_iter().filter_map(|(key, value)| Some((key, value?))).collect()
 }
@@ -709,8 +709,11 @@ pub async fn take_api_label(state: &AppState, project_id: Uuid, label: &str) -> 
 const ADD_AT_ONCE: i64 = 50;
 const ADD_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 const ADD_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Environments that [`correct_issuers`] reads at once.
+const READ_AT_ONCE: i64 = 500;
 
-/// After the start: the environments of earlier releases get the addresses that are new.
+/// After the start: the environments of earlier releases get the addresses that are new, and their
+/// project's issuer.
 pub fn spawn_new_addresses(state: &AppState) {
     if !state.config.auth_enabled() {
         return;
@@ -719,6 +722,10 @@ pub fn spawn_new_addresses(state: &AppState) {
     tokio::spawn(async move {
         while let Err(err) = add_new_addresses(&state).await {
             tracing::warn!(error = ?err, "giving the environments their new addresses; again in 30 s");
+            tokio::time::sleep(ADD_AGAIN).await;
+        }
+        while let Err(err) = correct_issuers(&state).await {
+            tracing::warn!(error = ?err, "giving the environments their project's issuer; again in 30 s");
             tokio::time::sleep(ADD_AGAIN).await;
         }
     });
@@ -748,6 +755,46 @@ pub async fn add_new_addresses(state: &AppState) -> AppResult<()> {
         tx.commit().await?;
         tokio::time::sleep(ADD_PAUSE).await;
     }
+}
+
+/// Before 0.2.0 `OXARIUM_AUTH_ISSUER` was the sign-in host, where nobody issues tokens any more.
+/// Each start looks for environments that still have it so (a server that went back to 0.1 for a
+/// while may have some again) and gives them their project's. What runs keeps what it took and is
+/// behind by it, until somebody restarts or deploys it. Returns how many environments changed.
+pub async fn correct_issuers(state: &AppState) -> AppResult<usize> {
+    let (mut after, mut corrected, mut unread) = (Uuid::nil(), 0, 0);
+    loop {
+        let found = repo::enduser::addressed_as(&state.db, VAR_ISSUER, after, READ_AT_ONCE).await?;
+        let Some(last) = found.last() else { break };
+        after = last.env.environment_id;
+        for AddressedAs { env, key_id, sealed } in &found {
+            let (environment_id, preview) = (env.environment_id, env.preview.as_deref());
+            let Some(issuer) = enduser::environment_issuer(&state.config, &env.api_label, preview) else { continue };
+            let aad = || Aad::Variable { environment_id, key: VAR_ISSUER };
+            match state.keyring.open(key_id, sealed, aad()) {
+                Ok(says) if says == issuer.as_bytes() => continue,
+                Ok(_) => {}
+                // Not to be overwritten: perhaps this server has the wrong key.
+                Err(_) => {
+                    unread += 1;
+                    continue;
+                }
+            }
+            let new = state.keyring.seal(issuer.as_bytes(), aad())?;
+            // Each one by itself: nobody waits for this, and a change that comes in between wins.
+            if repo::variables::replace_managed(&state.db, environment_id, VAR_ISSUER, sealed, &new).await? {
+                corrected += 1;
+            }
+        }
+        tokio::time::sleep(ADD_PAUSE).await;
+    }
+    if corrected > 0 {
+        tracing::info!(environments = corrected, "OXARIUM_AUTH_ISSUER names the project's issuer now");
+    }
+    if unread > 0 {
+        tracing::warn!(environments = unread, "OXARIUM_AUTH_ISSUER cannot be opened with this ENCRYPTION_KEY");
+    }
+    Ok(corrected)
 }
 
 /// Google's entry of `providers` is the old `methods.google` and `google`:

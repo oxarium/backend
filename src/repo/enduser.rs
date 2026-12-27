@@ -674,13 +674,26 @@ pub struct Addressed {
     pub slug: String,
 }
 
+/// An environment, and what one of its managed variables says.
+#[derive(Clone, Debug, FromRow)]
+pub struct AddressedAs {
+    #[sqlx(flatten)]
+    pub env: Addressed,
+    pub key_id: String,
+    pub sealed: Vec<u8>,
+}
+
 macro_rules! addressed {
     ($rest:literal) => {
+        addressed!("", $rest)
+    };
+    ($more:literal, $rest:literal) => {
         concat!(
             "SELECT e.id AS environment_id, p.id AS project_id, w.id AS workspace_id, p.ref AS project_ref, \
                     COALESCE(p.api_label, p.ref) AS api_label, \
-                    CASE e.kind WHEN 'preview' THEN e.name END AS preview, w.slug \
-               FROM environments e JOIN projects p ON p.id = e.project_id \
+                    CASE e.kind WHEN 'preview' THEN e.name END AS preview, w.slug",
+            $more,
+            " FROM environments e JOIN projects p ON p.id = e.project_id \
                JOIN workspaces w ON w.id = p.workspace_id ",
             $rest
         )
@@ -738,6 +751,25 @@ pub async fn addressed_without(
     ))
     .bind(key)
     .bind(others)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// The next environments after `after` that have the managed variable `key`, with what it says, at most `limit`.
+pub async fn addressed_as(
+    db: impl PgExecutor<'_>,
+    key: &str,
+    after: Uuid,
+    limit: i64,
+) -> Result<Vec<AddressedAs>, sqlx::Error> {
+    sqlx::query_as(addressed!(
+        ", v.value_key_id AS key_id, v.value_sealed AS sealed",
+        "JOIN variables v ON v.environment_id = e.id AND v.key = $1 AND v.managed \
+         WHERE e.id > $2 ORDER BY e.id LIMIT $3"
+    ))
+    .bind(key)
     .bind(after)
     .bind(limit)
     .fetch_all(db)

@@ -745,7 +745,7 @@ async fn a_restore_under_other_names_gives_apps_the_new_sign_in_address() {
     let addresses = |domain: &str| -> BTreeMap<String, String> {
         [
             ("OXARIUM_API_URL", format!("https://{project_ref}.apps.{domain}")),
-            ("OXARIUM_AUTH_ISSUER", format!("https://{slug}.auth.{domain}")),
+            ("OXARIUM_AUTH_ISSUER", format!("https://{project_ref}.apps.{domain}/auth/v1")),
             ("OXARIUM_SIGN_IN_URL", format!("https://{slug}.auth.{domain}")),
         ]
         .map(|(key, value)| (key.to_owned(), value))

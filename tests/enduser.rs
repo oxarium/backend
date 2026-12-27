@@ -467,7 +467,7 @@ async fn an_environment_is_told_its_addresses() {
     let addresses = |label: &str, below: &str, slug: &str| -> BTreeMap<String, String> {
         [
             ("OXARIUM_API_URL", format!("https://{label}.apps.example.test{below}")),
-            ("OXARIUM_AUTH_ISSUER", format!("https://{slug}.{AUTH_DOMAIN}")),
+            ("OXARIUM_AUTH_ISSUER", format!("https://{label}.apps.example.test{below}/auth/v1")),
             ("OXARIUM_CLIENT_ID", project_ref.to_owned()),
             ("OXARIUM_PUBLISHABLE_KEY", project_ref.to_owned()),
             ("OXARIUM_SIGN_IN_URL", format!("https://{slug}.{AUTH_DOMAIN}")),
@@ -491,11 +491,11 @@ async fn an_environment_is_told_its_addresses() {
     // Another slug moves the sign-in host, and only that.
     let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi-two" })).await;
     r.assert(StatusCode::OK, "");
-    assert_eq!(without_the_key(production).await, (addresses(project_ref, "", "kopi-two"), at_first + 2));
+    assert_eq!(without_the_key(production).await, (addresses(project_ref, "", "kopi-two"), at_first + 1));
     assert_eq!(without_the_key(preview).await.0, addresses(project_ref, "/preview/pr-7", "kopi-two"));
 
-    // A project that keeps the API host's name it had elsewhere: one variable changes in each environment, the
-    // routers hear of the host, and nobody else gets that name.
+    // A project that keeps the API host's name it had elsewhere: its address and its issuer change in each
+    // environment, the routers hear of the host, and nobody else gets that name.
     let take = async |project: Uuid, label: &str| {
         oxarium_backend::service::enduser_auth::take_api_label(&app.state, project, label).await.unwrap()
     };
