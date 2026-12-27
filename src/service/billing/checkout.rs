@@ -144,16 +144,16 @@ fn price(product: &ProductRow, asked: Option<i64>, errors: &mut Vec<FieldError>)
 }
 
 pub async fn checkout_url(state: &AppState, slug: &str, payment_id: Uuid) -> AppResult<String> {
-    let issuer = enduser::issuer(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
+    let pages = enduser::sign_in_url(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
     let token = links::token(&links::key(state).await?, Purpose::Checkout, payment_id)?;
-    Ok(format!("{issuer}/pay/{token}"))
+    Ok(format!("{pages}/pay/{token}"))
 }
 
 /// A subscription's renewal link (billing.md "Subscriptions").
 pub async fn renew_url(state: &AppState, slug: &str, subscription_id: Uuid) -> AppResult<String> {
-    let issuer = enduser::issuer(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
+    let pages = enduser::sign_in_url(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
     let token = links::token(&links::key(state).await?, Purpose::Renew, subscription_id)?;
-    Ok(format!("{issuer}/renew/{token}"))
+    Ok(format!("{pages}/renew/{token}"))
 }
 
 /// What renewing a subscription costs now. `None`: its product is no
@@ -252,9 +252,9 @@ pub async fn create_renewal(state: &AppState, tenant: &Tenant, token: &str) -> A
 }
 
 pub async fn receipt_url(state: &AppState, slug: &str, payment_id: Uuid) -> AppResult<String> {
-    let issuer = enduser::issuer(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
+    let pages = enduser::sign_in_url(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
     let token = links::token(&links::key(state).await?, Purpose::Receipt, payment_id)?;
-    Ok(format!("{issuer}/receipts/{token}"))
+    Ok(format!("{pages}/receipts/{token}"))
 }
 
 /// `POST /v1/checkouts` (server API). The bool: answered from an earlier

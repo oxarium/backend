@@ -55,7 +55,7 @@ const CODE_MAX: usize = 2048;
 const APPLE_USER_MAX: usize = 1024;
 
 fn redirect_uri(ctx: &Ctx, key: &str) -> String {
-    format!("{}/signin/{key}/callback", ctx.tenant.issuer)
+    format!("{}/signin/{key}/callback", ctx.tenant.sign_in_url)
 }
 
 /// The provider `key` as this page may use it: on for the workspace and
@@ -198,7 +198,7 @@ pub async fn callback_post(State(state): State<AppState>, Path(key): Path<String
             query.append_pair(name, value);
         }
     }
-    let target = format!("{}/signin/{key}/callback?{}", ctx.tenant.issuer, query.finish());
+    let target = format!("{}/signin/{key}/callback?{}", ctx.tenant.sign_in_url, query.finish());
     see_other(&target, &[])
 }
 

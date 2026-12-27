@@ -1628,10 +1628,10 @@ pub async fn project_summary(
         match (settings.filter(|s| s.enabled), repo::enduser::project_settings(&state.db, project.id).await?) {
             (Some(_), Some(row)) => {
                 let slug = repo::workspaces::get(&state.db, project.workspace_id).await?.map(|w| w.slug);
-                let issuer = slug.and_then(|slug| crate::enduser::issuer(&state.config, &slug));
+                let pages = slug.and_then(|slug| crate::enduser::sign_in_url(&state.config, &slug));
                 Some(crate::compute::model::SummaryAuth {
                     enabled: true,
-                    login_url: issuer.map(|issuer| crate::enduser::project_login_url(&issuer, &row.project_ref)),
+                    login_url: pages.map(|pages| crate::enduser::project_login_url(&pages, &row.project_ref)),
                     users: row.users_total,
                     new_users_7d: row.users_new_7d,
                     sign_ins_24h: repo::numbers::project_active_24h(&state.db, project.id).await?,

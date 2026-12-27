@@ -352,7 +352,7 @@ fn flow_of(ctx: &Ctx, client: &Client, pairs: &[(String, String)], link: Option<
 /// Where the browser starts at the sign-in host.
 fn start_url(tenant: &Tenant, key: &str, sealed: &str) -> String {
     let flow: String = url::form_urlencoded::byte_serialize(sealed.as_bytes()).collect();
-    format!("{}/signin/{key}/start?flow={flow}", tenant.issuer)
+    format!("{}/signin/{key}/start?flow={flow}", tenant.sign_in_url)
 }
 
 /// The API host of the flow, as `/authorize` saw it: the same project of

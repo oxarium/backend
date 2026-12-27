@@ -147,7 +147,7 @@ fn no_store(headers: &mut HeaderMap) {
 /// host's; a preview's document names the preview there (RFC 6749 3.1: a
 /// client keeps that query).
 pub async fn discovery(ctx: Ctx) -> Result<Response, AppError> {
-    let (pages, api) = (&ctx.tenant.issuer, ctx.api_host()?);
+    let (pages, api) = (&ctx.tenant.sign_in_url, ctx.api_host()?);
     let issuer = &api.issuer;
     let named = api.preview.as_ref().map(|(_, name)| format!("?preview={name}")).unwrap_or_default();
     let doc = json!({

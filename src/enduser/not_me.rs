@@ -324,7 +324,7 @@ impl Button {
         let Since { at, id, whole } = since?;
         let place = match app {
             Some(app) => environment_issuer(&state.config, app.label, None)?,
-            None => ctx.tenant.issuer.clone(),
+            None => ctx.tenant.sign_in_url.clone(),
         };
         let link = Link { about: about.into()?, whole, since: at, id, address: Link::hashed(&ctx.macs, id, to) };
         let workspace = ctx.tenant.workspace_name.as_str();

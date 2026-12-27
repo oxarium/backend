@@ -216,7 +216,7 @@ async fn read(state: &AppState, ctx: &Ctx, me: &Me, credential: &str) -> Result<
         Not::Says(t(me.lang, T::PasskeyNotAdded), StatusCode::BAD_REQUEST)
     };
     let off = || Not::Says(p(me.lang, P::Off), StatusCode::BAD_REQUEST);
-    let site = Site::pages(&ctx.tenant.issuer).ok_or_else(off)?;
+    let site = Site::pages(&ctx.tenant.sign_in_url).ok_or_else(off)?;
     let answer: Answer = serde_json::from_str(credential).map_err(|err| refused(&err))?;
     let new = site.place().added(&answer).map_err(|why| refused(&why))?;
     let asked = question(&site, me).answered(&ctx.macs, &new.challenge, OffsetDateTime::now_utc());

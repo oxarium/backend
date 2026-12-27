@@ -32,7 +32,7 @@ fn question<'a>(site: &'a Site, pre: &'a str) -> Question<'a> {
 /// The button, for whoever's browser knows passkeys. It stands with the providers', and so above the line between them
 /// and the form: without any of them that line comes and goes with the button.
 pub(super) fn button(page: &mut Page, ctx: &Ctx, c: &Context, pre: &str) -> AppResult<()> {
-    let Some(site) = Site::pages(&ctx.tenant.issuer) else { return Ok(()) };
+    let Some(site) = Site::pages(&ctx.tenant.sign_in_url) else { return Ok(()) };
     let options = question(&site, pre).ask(&ctx.macs, OffsetDateTime::now_utc())?.to_sign_in(&site);
     page.passkey_form(
         "/signin/passkey",
@@ -128,7 +128,7 @@ async fn proven(
     pre: &str,
     credential: &str,
 ) -> Result<(Used, Held, Conn), No> {
-    let site = Site::pages(&ctx.tenant.issuer).filter(|_| c.methods.passkey).ok_or(No::Off)?;
+    let site = Site::pages(&ctx.tenant.sign_in_url).filter(|_| c.methods.passkey).ok_or(No::Off)?;
     if state.enduser.limits.token_blocked(ctx.ip) {
         return Err(No::Blocked);
     }

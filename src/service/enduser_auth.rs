@@ -117,6 +117,7 @@ pub struct WorkspaceAuth {
     pub workspace_id: Uuid,
     pub enabled: bool,
     pub slug: String,
+    /// Where the sign-in pages are. It issued tokens before 0.2.0.
     pub issuer: Option<String>,
     pub login_url: Option<String>,
     /// Custom sign-in domains are not part of this slice: always `null`.
@@ -226,7 +227,7 @@ fn workspace_view(
     providers: (&[ProviderRow], &[ProviderAppRow]),
     readiness: Readiness,
 ) -> WorkspaceAuth {
-    let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
+    let pages = row.enabled.then(|| enduser::sign_in_url(&state.config, slug)).flatten();
     let own_sender = row.smtp_host.is_some();
     // `none`: no mail can be sent, so sign-in cannot be turned on yet.
     let source = match (own_sender, state.config.auth.mail.is_some()) {
@@ -238,14 +239,14 @@ fn workspace_view(
         workspace_id: row.workspace_id,
         enabled: row.enabled,
         slug: slug.to_owned(),
-        login_url: issuer.as_deref().map(enduser::workspace_login_url),
+        login_url: pages.as_deref().map(enduser::workspace_login_url),
         google: GoogleView {
             client_id: row.google_client_id.clone(),
             has_client_secret: row.google_secret_sealed.is_some(),
-            redirect_uri: issuer.as_deref().map(enduser::google_redirect_uri),
+            redirect_uri: pages.as_deref().map(enduser::google_redirect_uri),
         },
-        providers: enduser_providers::views(issuer.as_deref(), row, providers.0, providers.1),
-        issuer,
+        providers: enduser_providers::views(pages.as_deref(), row, providers.0, providers.1),
+        issuer: pages,
         custom_domain: None,
         signup: row.signup.clone(),
         methods: Methods::of(&state.config, row),
@@ -595,7 +596,7 @@ fn addresses(config: &Config, env: &Addressed) -> Vec<(&'static str, String)> {
     let all = [
         (VAR_API_URL, enduser::environment_url(config, label, preview)),
         (VAR_PUBLISHABLE_KEY, Some(env.project_ref.clone())),
-        (VAR_SIGN_IN_URL, enduser::issuer(config, &env.slug)),
+        (VAR_SIGN_IN_URL, enduser::sign_in_url(config, &env.slug)),
         (VAR_CLIENT_ID, Some(env.project_ref.clone())),
         (VAR_ISSUER, enduser::environment_issuer(config, label, preview)),
     ];
@@ -1227,7 +1228,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow, stopped: Option<i6
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(row.workspace_id));
     let workspace = repo::workspaces::get(&state.db, row.workspace_id).await?.ok_or_else(AppError::not_found)?;
-    let sign_in = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
+    let pages = settings.enabled.then(|| enduser::sign_in_url(&state.config, &workspace.slug)).flatten();
     let automatic = enduser::clients::automatic_uris(state, row).await?;
     let ready = readiness(state, row.workspace_id, settings.enabled).await?;
     let api_label = repo::data_api::api_label(&state.db, row.project_id).await?;
@@ -1235,7 +1236,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow, stopped: Option<i6
     Ok(ProjectAuth {
         project_id: row.project_id,
         enabled: settings.enabled,
-        login_url: sign_in.as_deref().map(|sign_in| enduser::project_login_url(sign_in, &row.project_ref)),
+        login_url: pages.as_deref().map(|pages| enduser::project_login_url(pages, &row.project_ref)),
         api: ProjectApi {
             url: api_label.as_deref().and_then(|label| enduser::api_url(&state.config, label)),
             publishable_key: row.project_ref.clone(),

@@ -68,9 +68,9 @@ fn scope_of(row: &ConnectionRow) -> &'static str {
     if row.project_id.is_some() { "project" } else { "workspace" }
 }
 
-/// `https://<workspace host>/webhooks/<connection_id>`.
+/// `https://<sign-in host>/webhooks/<connection_id>`.
 pub fn notification_url(state: &AppState, slug: &str, connection_id: Uuid) -> Option<String> {
-    enduser::issuer(&state.config, slug).map(|issuer| format!("{issuer}/webhooks/{connection_id}"))
+    enduser::sign_in_url(&state.config, slug).map(|pages| format!("{pages}/webhooks/{connection_id}"))
 }
 
 pub fn view(state: &AppState, slug: &str, row: ConnectionRow) -> Connection {

@@ -155,9 +155,9 @@ pub fn sign_in_host(config: &Config, slug: &str) -> Option<String> {
     config.auth.domain.as_deref().map(|domain| format!("{slug}.{domain}"))
 }
 
-/// The issuer of a workspace: `https://<sign-in host>` (with the edge's
-/// public port when it is not 443).
-pub fn issuer(config: &Config, slug: &str) -> Option<String> {
+/// Where a workspace's sign-in pages are: `https://<sign-in host>` (with the
+/// edge's public port when it is not 443).
+pub fn sign_in_url(config: &Config, slug: &str) -> Option<String> {
     sign_in_host(config, slug).map(|host| config.edge_url(&host))
 }
 
@@ -324,19 +324,19 @@ pub fn slug_of_host(config: &Config, host: &str) -> Option<String> {
 
 /// What `WorkspaceAuth.login_url` names: the workspace's sign-in host
 /// (contract question: the document does not say which page).
-pub fn workspace_login_url(issuer: &str) -> String {
-    format!("{issuer}/signin")
+pub fn workspace_login_url(sign_in_url: &str) -> String {
+    format!("{sign_in_url}/signin")
 }
 
 /// What `ProjectAuth.login_url` names: the sign-in page branded for the
 /// project. A sign-in itself always starts at the app (`/oauth/authorize`).
-pub fn project_login_url(issuer: &str, client_id: &str) -> String {
-    format!("{issuer}/signin?client_id={client_id}")
+pub fn project_login_url(sign_in_url: &str, client_id: &str) -> String {
+    format!("{sign_in_url}/signin?client_id={client_id}")
 }
 
 /// Where Google sends the browser back (to register in the Google console).
-pub fn google_redirect_uri(issuer: &str) -> String {
-    format!("{issuer}/signin/google/callback")
+pub fn google_redirect_uri(sign_in_url: &str) -> String {
+    format!("{sign_in_url}/signin/google/callback")
 }
 
 /// A workspace as its sign-in host serves it.
@@ -345,7 +345,8 @@ pub struct Tenant {
     pub workspace_id: Uuid,
     pub workspace_name: String,
     pub slug: String,
-    pub issuer: String,
+    /// [`sign_in_url`].
+    pub sign_in_url: String,
     pub settings: crate::repo::enduser::WorkspaceAuthRow,
     /// The sign-in providers besides Google (`auth_providers`), by key.
     pub providers: Vec<crate::repo::enduser::ProviderRow>,
@@ -543,12 +544,12 @@ async fn load_tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenan
     let found = match crate::repo::enduser::host(&state.db, slug).await? {
         Some(host) => {
             let settings = crate::repo::enduser::settings(&state.db, host.workspace_id).await?;
-            match (settings, issuer(&state.config, &host.slug)) {
-                (Some(settings), Some(issuer)) if settings.enabled => Some(Arc::new(Tenant {
+            match (settings, sign_in_url(&state.config, &host.slug)) {
+                (Some(settings), Some(sign_in_url)) if settings.enabled => Some(Arc::new(Tenant {
                     workspace_id: host.workspace_id,
                     workspace_name: host.workspace_name,
                     slug: host.slug,
-                    issuer,
+                    sign_in_url,
                     providers: crate::repo::enduser::providers(&state.db, host.workspace_id).await?,
                     provider_apps: crate::repo::enduser::provider_apps(&state.db, host.workspace_id).await?,
                     settings,
@@ -732,16 +733,16 @@ mod tests {
         ] {
             assert_eq!(slug_of_host(&config, bad), None, "{bad}");
         }
-        assert_eq!(issuer(&config, "kopi").as_deref(), Some("https://kopi.auth.example.test"));
+        assert_eq!(sign_in_url(&config, "kopi").as_deref(), Some("https://kopi.auth.example.test"));
     }
 
-    /// self-host.md "The edge's public port": behind a port forward the issuer
+    /// self-host.md "The edge's public port": behind a port forward the address
     /// carries the port, and the host still selects the workspace without it.
     #[test]
-    fn the_issuer_carries_a_forwarded_edge_port() {
+    fn the_address_carries_a_forwarded_edge_port() {
         let mut config = config("auth.example.test");
         config.public_edge_port = 5191;
-        assert_eq!(issuer(&config, "kopi").as_deref(), Some("https://kopi.auth.example.test:5191"));
+        assert_eq!(sign_in_url(&config, "kopi").as_deref(), Some("https://kopi.auth.example.test:5191"));
         assert_eq!(slug_of_host(&config, "kopi.auth.example.test:5191").as_deref(), Some("kopi"));
     }
 

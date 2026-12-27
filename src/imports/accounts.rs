@@ -335,9 +335,9 @@ async fn to_set_up(
     }
     let google = repo::enduser::settings(&state.db, workspace).await?.is_some_and(|s| s.method_google);
     let others = repo::enduser::providers(&state.db, workspace).await?;
-    let issuer = repo::workspaces::get(&state.db, workspace)
+    let pages = repo::workspaces::get(&state.db, workspace)
         .await?
-        .and_then(|workspace| enduser::issuer(&state.config, &workspace.slug));
+        .and_then(|workspace| enduser::sign_in_url(&state.config, &workspace.slug));
     let on = |key: &str| if key == "google" { google } else { others.iter().any(|p| p.key == key && p.enabled) };
     Ok(logins
         .keys()
@@ -345,7 +345,7 @@ async fn to_set_up(
         .filter(|(_, key)| !on(key))
         .map(|(name, key)| ProviderToSetUp {
             provider: name.clone(),
-            callback: issuer.as_ref().map(|issuer| format!("{issuer}/signin/{key}/callback")),
+            callback: pages.as_ref().map(|pages| format!("{pages}/signin/{key}/callback")),
         })
         .collect())
 }

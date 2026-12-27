@@ -28,7 +28,7 @@ use crate::wsdb::Conn;
 pub const DEVICE_DAYS: i64 = 90;
 
 fn account_url(tenant: &Tenant) -> String {
-    format!("{}/account", tenant.issuer)
+    format!("{}/account", tenant.sign_in_url)
 }
 
 fn queue(state: &AppState, tenant: &Tenant, to: &str, subject: String, blocks: &[Block<'_>], what: &str) {

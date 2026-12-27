@@ -356,12 +356,12 @@ pub fn seal(state: &AppState, workspace_id: Uuid, planned: &mut Planned) -> AppR
 /// The list as `GET` shows it: Google first, then the others by key; no
 /// secret, `has_*` instead; `redirect_uri` is what to register.
 pub fn views(
-    issuer: Option<&str>,
+    pages: Option<&str>,
     google: &WorkspaceAuthRow,
     rows: &[ProviderRow],
     apps: &[ProviderAppRow],
 ) -> Vec<Value> {
-    let mut list = entries(issuer, google, rows);
+    let mut list = entries(pages, google, rows);
     for view in &mut list {
         let key = view["key"].as_str().unwrap_or_default().to_owned();
         let app = apps.iter().find(|a| a.key == key).cloned().unwrap_or_default();
@@ -384,8 +384,8 @@ fn protocol(key: &str, custom_kind: Option<&str>) -> &'static str {
     }
 }
 
-fn entries(issuer: Option<&str>, google: &WorkspaceAuthRow, rows: &[ProviderRow]) -> Vec<Value> {
-    let callback = |key: &str| issuer.map(|i| format!("{i}/signin/{key}/callback"));
+fn entries(pages: Option<&str>, google: &WorkspaceAuthRow, rows: &[ProviderRow]) -> Vec<Value> {
+    let callback = |key: &str| pages.map(|pages| format!("{pages}/signin/{key}/callback"));
     let mut list = vec![json!({
         "key": "google", "enabled": google.method_google, "client_id": google.google_client_id,
         "has_client_secret": google.google_secret_sealed.is_some(), "redirect_uri": callback("google"),

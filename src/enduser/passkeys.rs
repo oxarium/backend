@@ -78,7 +78,7 @@ pub fn on_pages(config: &Config) -> bool {
 /// shown or told, and nothing opens by it ([`on_now`]).
 pub fn pages_of(state: &AppState, tenant: &Tenant) -> Option<Site> {
     let on = Methods::of(&state.config, &tenant.settings).passkey;
-    Site::pages(&tenant.issuer).filter(|_| on)
+    Site::pages(&tenant.sign_in_url).filter(|_| on)
 }
 
 /// Whether the workspace has passkeys on its pages now. This process remembers the settings for a while, and passkeys
@@ -124,9 +124,9 @@ pub struct Site {
 }
 
 impl Site {
-    /// The sign-in pages at `issuer`: the whole name of their host, and no other page.
-    pub fn pages(issuer: &str) -> Option<Self> {
-        let url = Url::parse(issuer).ok()?;
+    /// The sign-in pages at `sign_in_url`: the whole name of their host, and no other page.
+    pub fn pages(sign_in_url: &str) -> Option<Self> {
+        let url = Url::parse(sign_in_url).ok()?;
         let origins = vec![url.origin().ascii_serialization()];
         Some(Self { project: None, name: url.host_str()?.to_owned(), origins })
     }

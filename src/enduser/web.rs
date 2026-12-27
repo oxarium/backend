@@ -157,7 +157,7 @@ impl Ctx {
     /// Where this host's paths start: an API host's environment (with its
     /// `/preview/<name>`), else the sign-in host.
     pub fn base(&self) -> &str {
-        self.api.as_ref().map_or(self.tenant.issuer.as_str(), |api| api.base.as_str())
+        self.api.as_ref().map_or(self.tenant.sign_in_url.as_str(), |api| api.base.as_str())
     }
 
     /// The keys that sign and check the tokens here: the project's, of its
