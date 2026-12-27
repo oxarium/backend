@@ -26,6 +26,7 @@ pub mod ledgers;
 pub mod me;
 pub mod platform;
 pub mod projects;
+pub mod repository;
 pub mod status;
 pub mod system;
 pub mod users;

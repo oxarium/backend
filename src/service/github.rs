@@ -20,12 +20,13 @@ use crate::compute::model::SourceInput;
 use crate::crypto::Aad;
 use crate::domain::Actor;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
+use crate::git::push::is_sha;
 use crate::outbound;
 use crate::policy::{Action, workspace_access};
 use crate::principal::{AccountPrincipal, Caller, Principal};
-use crate::repo::{self, audit::Resource, github::LinkRow};
+use crate::repo::{self, github::LinkRow, projects::ProjectRow};
 use crate::service::AuditCtx;
-use crate::service::projects::project_access;
+use crate::service::repository::{LinkRepositoryRequest, RepositoryLink, not_linked, noted};
 use crate::state::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -37,10 +38,6 @@ pub const WEBHOOK_BODY_MAX: usize = 1 << 20;
 
 fn not_configured() -> AppError {
     AppError::conflict(ErrorCode::GithubNotConfigured, "No GitHub App is registered on this instance.")
-}
-
-fn not_linked() -> AppError {
-    AppError::conflict(ErrorCode::RepositoryNotLinked, "The project has no linked repository.")
 }
 
 fn state_invalid() -> AppError {
@@ -554,54 +551,26 @@ pub async fn repositories(
 
 // --------------------------------------------------------- repository link
 
-#[derive(Debug, Serialize)]
-pub struct RepositoryLink {
-    pub provider: &'static str,
-    pub installation_id: i64,
-    pub repository: String,
-    pub production_branch: String,
-    pub previews: String,
-    pub linked_by: Actor,
-    #[serde(with = "time::serde::rfc3339")]
-    pub linked_at: OffsetDateTime,
-}
-
-fn link_view(row: LinkRow) -> RepositoryLink {
+pub fn link_view(row: LinkRow) -> RepositoryLink {
     RepositoryLink {
         provider: "github",
-        installation_id: row.installation_id,
+        installation_id: Some(row.installation_id),
         repository: row.repository,
-        production_branch: row.production_branch,
+        production_branch: Some(row.production_branch),
         previews: row.previews,
+        git: None,
         linked_by: Actor::from_columns(&row.linked_by_type, row.linked_by_id, row.linked_by_name),
         linked_at: row.linked_at,
     }
 }
 
-pub async fn get_link(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<RepositoryLink> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::ComputeRead, project.id)?;
-    repo::github::link(&state.db, project.id).await?.map(link_view).ok_or_else(AppError::not_found)
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct LinkRepositoryRequest {
-    pub installation_id: Option<i64>,
-    pub repository: Option<String>,
-    pub production_branch: Option<String>,
-    pub previews: Option<String>,
-}
-
-/// `PUT /v1/projects/{id}/repository`: admins, humans only. The
-/// installation must be the workspace's and must reach the repository.
-pub async fn put_link(
+/// Links the project to a repository of one of the workspace's installations, which must reach it.
+pub async fn link(
     state: &AppState,
-    caller: &Caller,
-    project_id: Uuid,
+    audit: &AuditCtx,
+    project: &ProjectRow,
     req: LinkRepositoryRequest,
 ) -> AppResult<RepositoryLink> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::ProjectSettingsWrite, project.id)?;
     let app = app_record(state).await?.ok_or_else(not_configured)?;
     let mut errors = Vec::new();
     let installation_id = req.installation_id.unwrap_or(0);
@@ -641,64 +610,38 @@ pub async fn put_link(
             .unwrap_or("main")
             .to_owned(),
     };
-    let audit = AuditCtx::from_caller(caller);
-    repo::github::put_link(
-        &state.db,
-        &repo::github::NewLink {
-            project_id: project.id,
-            workspace_id: project.workspace_id,
-            installation_id,
-            repository: &repository,
-            production_branch: &branch,
-            previews,
-            by: &audit.actor,
-        },
-    )
-    .await?;
-    repo::audit::insert(
-        &state.db,
-        &audit
-            .event(Some(project.workspace_id), "repository.linked")
-            .resource(Resource::new("project", project.id, &project.name))
-            .project(project.id)
-            .meta(json!({ "repository": repository, "production_branch": branch, "previews": previews })),
-    )
-    .await?;
-    repo::github::link(&state.db, project.id).await?.map(link_view).ok_or_else(AppError::not_found)
-}
-
-pub async fn delete_link(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<()> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::ProjectSettingsWrite, project.id)?;
-    if let Some(repository) = repo::github::delete_link(&state.db, project.id).await? {
-        repo::audit::insert(
-            &state.db,
-            &AuditCtx::from_caller(caller)
-                .event(Some(project.workspace_id), "repository.unlinked")
-                .resource(Resource::new("project", project.id, &project.name))
-                .project(project.id)
-                .meta(json!({ "repository": repository })),
-        )
-        .await?;
-    }
-    Ok(())
+    let mut tx = state.db.begin().await?;
+    repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
+    repo::git::delete(&mut *tx, project.id).await?;
+    let new = repo::github::NewLink {
+        project_id: project.id,
+        workspace_id: project.workspace_id,
+        installation_id,
+        repository: &repository,
+        production_branch: &branch,
+        previews,
+        by: &audit.actor,
+    };
+    repo::github::put_link(&mut *tx, &new).await?;
+    let meta = json!({
+        "provider": "github", "repository": repository, "production_branch": branch, "previews": previews,
+    });
+    noted(&mut tx, audit, project, "repository.linked", meta).await?;
+    let row = repo::github::link(&mut *tx, project.id).await?.ok_or_else(AppError::not_found)?;
+    tx.commit().await?;
+    Ok(link_view(row))
 }
 
 // ----------------------------------------------------------------- sources
 
-fn is_sha(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// The stored source of a `git` build asked for through the API: the
 /// linked repository and a commit (a branch is resolved at GitHub now).
-pub async fn git_source(
+pub async fn source(
     state: &AppState,
-    project_id: Uuid,
+    link: &LinkRow,
     source: &SourceInput,
     errors: &mut Vec<FieldError>,
 ) -> AppResult<Value> {
-    let link = repo::github::link(&state.db, project_id).await?.ok_or_else(not_linked)?;
     let app = app_record(state).await?.ok_or_else(not_configured)?;
     let sha = match (source.sha.as_deref(), source.branch.as_deref()) {
         (Some(sha), _) if is_sha(sha) => sha.to_owned(),
@@ -732,20 +675,19 @@ fn urlencode(text: &str) -> String {
     url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
 }
 
-/// `source` of a build spec for a git build: clone URL, commit and a token
-/// for that repository only (`contents: read`, 1 h).
-pub async fn clone_source(state: &AppState, source: &Value) -> AppResult<Value> {
-    let app = app_record(state).await?.ok_or_else(not_configured)?;
+/// `source` of a build spec for a git build: clone URL, commit and, until the builder has it, a token for that
+/// repository only (`contents: read`, 1 h).
+pub async fn clone_source(state: &AppState, stored: &Value, fetched: bool) -> AppResult<Value> {
     let repository =
-        source.get("repository").and_then(Value::as_str).filter(|r| is_repository(r)).ok_or_else(not_linked)?;
-    let installation_id = source.get("installation_id").and_then(Value::as_i64).ok_or_else(not_linked)?;
-    let token = installation_token(state, &app, installation_id, Some(repository)).await?;
-    Ok(json!({
-        "type": "git",
-        "clone_url": format!("{}/{repository}.git", state.config.compute.github_url),
-        "sha": source.get("sha"),
-        "token": token,
-    }))
+        stored.get("repository").and_then(Value::as_str).filter(|r| is_repository(r)).ok_or_else(not_linked)?;
+    let clone_url = format!("{}/{repository}.git", state.config.compute.github_url);
+    let mut source = json!({ "type": "git", "clone_url": clone_url, "sha": stored.get("sha") });
+    if !fetched {
+        let app = app_record(state).await?.ok_or_else(not_configured)?;
+        let installation_id = stored.get("installation_id").and_then(Value::as_i64).ok_or_else(not_linked)?;
+        source["token"] = json!(installation_token(state, &app, installation_id, Some(repository)).await?);
+    }
+    Ok(source)
 }
 
 // ---------------------------------------------------------------- webhooks
@@ -835,7 +777,7 @@ async fn deploy(
     trigger: &str,
     preview_allowed: bool,
 ) -> AppResult<()> {
-    if !crate::compute::builds::available(state).await? {
+    if !crate::compute::builds::from_github(state).await? {
         return Ok(());
     }
     let Some(production) = repo::compute::production_environment(&state.db, link.project_id).await? else {

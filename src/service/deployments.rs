@@ -23,7 +23,7 @@ use crate::compute::model::{
     CreateDeploymentRequest, Deployment, DeploymentBuild, DeploymentCreated, DeploymentSource, GitInput, MAX_IMAGES,
     PromoteRequest, RollbackRequest,
 };
-use crate::compute::{ensure_enabled, spec};
+use crate::compute::{builds, ensure_enabled, spec};
 use crate::db::user_migrations;
 use crate::domain::{Actor, ActorType, DeploymentStatus, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
@@ -384,7 +384,7 @@ fn git_value(git: Option<&GitInput>, errors: &mut Vec<FieldError>) -> Option<Val
     }))
 }
 
-fn builds_unavailable() -> AppError {
+pub fn builds_unavailable() -> AppError {
     AppError::conflict(
         ErrorCode::BuildsUnavailable,
         "This installation cannot build from source yet: push the images and deploy with source.type = images.",
@@ -948,6 +948,8 @@ struct BuildSource {
     stored: Value,
     /// upload: the archive's size.
     size: Option<u64>,
+    /// git: the commit that the deployment shows when its caller names none.
+    shown: Option<Value>,
 }
 
 fn is_hex(text: &str, len: usize) -> bool {
@@ -961,7 +963,9 @@ async fn build_source(
     source: &crate::compute::model::SourceInput,
     errors: &mut Vec<FieldError>,
 ) -> AppResult<BuildSource> {
-    if !crate::compute::builds::available(state).await? {
+    let git = source.kind.as_deref() == Some("git");
+    let possible = if git { builds::from_github(state).await? } else { builds::available(state).await? };
+    if !possible {
         return Err(builds_unavailable());
     }
     // Builds by tokens use builder time before any approval.
@@ -973,9 +977,9 @@ async fn build_source(
             return Err(AppError::rate_limited(wait.unwrap_or(60.0).clamp(1.0, 3600.0).ceil() as u64));
         }
     }
-    if source.kind.as_deref() == Some("git") {
-        let stored = crate::service::github::git_source(state, env.project_id, source, errors).await?;
-        return Ok(BuildSource { stored, size: None });
+    if git {
+        let asked = crate::service::repository::source(state, env.project_id, source, errors).await?;
+        return Ok(BuildSource { stored: asked.stored, size: None, shown: asked.shown });
     }
     match source.sha256.as_deref() {
         None => errors.push(FieldError::new("source.sha256", "required")),
@@ -993,7 +997,7 @@ async fn build_source(
         }
         Some(n) => u64::try_from(n).unwrap_or(u64::MAX),
     };
-    if size > crate::compute::builds::SOURCE_MAX_BYTES {
+    if size > builds::SOURCE_MAX_BYTES {
         return Err(AppError::new(
             hyper::StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::SourceTooLarge,
@@ -1003,6 +1007,7 @@ async fn build_source(
     Ok(BuildSource {
         stored: json!({ "type": "upload", "sha256": source.sha256, "size_bytes": size }),
         size: Some(size),
+        shown: None,
     })
 }
 
@@ -1030,7 +1035,7 @@ async fn create_build(
         source_kind: None,
         app_source_id: None,
         lost_disks: Lost::Refused,
-        git,
+        git: git.or(build.shown.take()),
         config_text: None,
         release_command: None,
         needs_approval: env.kind == EnvironmentKind::Production && (by_token || by_setting),
@@ -1043,7 +1048,7 @@ async fn create_build(
     let row = insert_new(&mut tx, &plan, status, None, None).await?;
     repo::compute::close_superseded_approvals(&mut *tx, env.id, row.id).await?;
     repo::compute::supersede_open(&mut *tx, env.id, row.id).await?;
-    let key = crate::compute::builds::source_key(row.id);
+    let key = builds::source_key(row.id);
     if build.size.is_some() {
         build.stored["key"] = json!(key);
     }
@@ -1065,8 +1070,8 @@ async fn create_build(
     let upload = match build.size {
         Some(size) => {
             let storage = crate::compute::logs::storage(state).ok_or_else(builds_unavailable)?;
-            let url = storage.presign_put(&key, Some(size), crate::compute::builds::UPLOAD_VALID);
-            let expires = OffsetDateTime::now_utc() + crate::compute::builds::UPLOAD_VALID;
+            let url = storage.presign_put(&key, Some(size), builds::UPLOAD_VALID);
+            let expires = OffsetDateTime::now_utc() + builds::UPLOAD_VALID;
             Some(json!({
                 "url": url.as_str(),
                 "headers": {},
@@ -1074,7 +1079,7 @@ async fn create_build(
             }))
         }
         None => {
-            crate::compute::builds::kick(state);
+            builds::kick(state);
             None
         }
     };
@@ -1430,7 +1435,7 @@ pub async fn start(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Dep
         return Err(AppError::conflict(ErrorCode::Conflict, "The deployment is not waiting for an upload."));
     }
     let storage = crate::compute::logs::storage(state).ok_or_else(builds_unavailable)?;
-    let key = crate::compute::builds::source_key(id);
+    let key = builds::source_key(id);
     let expected = repo::builds::source_size(&state.db, id).await?;
     // The signed length makes any other size impossible; a missing object
     // means nothing was uploaded.
@@ -1444,7 +1449,7 @@ pub async fn start(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Dep
         return Err(AppError::conflict(ErrorCode::Conflict, "The deployment is not waiting for an upload."));
     }
     tx.commit().await?;
-    crate::compute::builds::kick(state);
+    builds::kick(state);
     load_view(state, id).await
 }
 
@@ -1510,8 +1515,8 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
 }
 
 /// A deployment of a commit of the project's linked repository, made by a
-/// GitHub event (`trigger`): no caller, the actor is the system with the
-/// GitHub login in `git`.
+/// push or a pull request (`trigger`): no caller, the actor is the system with
+/// who pushed in `git`.
 pub async fn deploy_git(
     state: &AppState,
     environment_id: Uuid,
@@ -1520,7 +1525,7 @@ pub async fn deploy_git(
     trigger: &str,
 ) -> AppResult<Uuid> {
     let env_ref = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
-    let build = BuildSource { stored, size: None };
+    let build = BuildSource { stored, size: None, shown: None };
     let created = create_build(state, false, &AuditCtx::system(), &env_ref, build, Some(git)).await?;
     repo::github::set_trigger(&state.db, created.deployment.id, trigger).await?;
     Ok(created.deployment.id)

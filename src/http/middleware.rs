@@ -147,6 +147,8 @@ pub async fn csrf(State(state): State<AppState>, req: Request, next: Next) -> Re
     let allowed = match req.uri().path() {
         // GitHub's deliveries carry no cookie and are verified by their signature.
         "/webhooks/github" => true,
+        // Nor do the pushes of any other Git: the secret of the link proves them.
+        path if path.starts_with("/webhooks/git/") => true,
         // Telegram's updates neither: checked by `X-Telegram-Bot-Api-Secret-Token`.
         "/webhooks/telegram" => true,
         // The button of an alert confirmation link's page: no cookie is read,
