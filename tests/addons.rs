@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use common::s3::FakeS3;
 use common::server::{DATABASES, Server, digest, disks_of, image, storage};
 use common::{Auth, Resp, routes};
+use data_encoding::BASE64;
 use http::{Method, StatusCode};
 use oxarium_backend::apps::backups;
 use serde_json::{Value, json};
@@ -771,6 +772,45 @@ async fn whoever_reads_the_passwords_is_written_down() {
 }
 
 /// Somebody says yes once: to what a token wants, or to each deployment when the project is set so.
+/// Such as a look into the cache: it is a service of the project to whoever runs one.
+#[tokio::test]
+async fn a_command_runs_in_its_container() {
+    let shop = Shop::start().await;
+    let (app, server, owner) = (&shop.server.app, &shop.server, &shop.server.owner);
+    let addon = shop.adds(json!({ "slug": "cache" })).await;
+    let service = shop.seen(addon).await["services"][0]["service_id"].clone();
+    let at = format!("/v1/environments/{}/services/{}/commands", shop.production, service.as_str().unwrap());
+    let body = json!({ "command": ["cache-cli", "ping"], "wait_s": 0 });
+
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["services:exec"], None).await;
+    let held = app.post(&at, &token, body.clone()).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    let of = &held.body["resource"];
+    assert_eq!((&of["project_id"], &of["environment_id"]), (&json!(shop.project), &json!(shop.production)), "{of}");
+    assert_eq!((&of["addon_id"], &of["service_id"]), (&json!(addon), &service), "{of}");
+    assert_eq!(of["detail"], "cache: cache-cli ping");
+
+    let command = app.post(&at, &owner.auth, body).await;
+    command.assert(StatusCode::CREATED, "");
+    let order = server.order("instance.exec").await;
+    assert_eq!((&order["id"], &order["params"]["command"]), (&command.body["id"], &json!(["cache-cli", "ping"])));
+    let printed = json!({ "exit_code": 0, "stdout": BASE64.encode(b"PONG\n"), "stderr": "", "truncated": false });
+    server.says(&order, json!({ "state": "succeeded", "result": printed })).await;
+    let ended = app.get(&format!("{at}/{}", command.id_at("/id")), &owner.auth).await;
+    ended.assert(StatusCode::OK, "");
+    assert_eq!((&ended.body["state"], &ended.body["stdout"]), (&json!("ended"), &json!("PONG\n")), "{}", ended.text);
+
+    let audit = app.get(&format!("/v1/workspaces/{}/audit?limit=100", owner.workspace_id), &owner.auth).await;
+    for action in ["service.exec", "service.exec_ended"] {
+        let events = audit.body["data"].as_array().unwrap().iter();
+        let about: Vec<_> = events.filter(|event| event["action"] == action).collect();
+        let [one] = about[..] else { panic!("{action}: {about:?}") };
+        let (project, metadata) = (&one["project_id"], &one["metadata"]);
+        let ids = (&metadata["environment_id"], &metadata["addon_id"]);
+        assert_eq!((project, ids), (&json!(shop.project), (&json!(shop.production), &json!(addon))), "{one}");
+    }
+}
+
 #[tokio::test]
 async fn one_yes_is_enough() {
     let shop = Shop::start().await;
