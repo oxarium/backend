@@ -11,6 +11,7 @@ use common::s3::FakeS3;
 use common::server::{DATABASES, Server, digest, disks_of, image, storage};
 use common::{Auth, Resp, routes};
 use http::{Method, StatusCode};
+use oxarium_backend::apps::backups;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1027,6 +1028,52 @@ async fn its_disks_come_back_from_a_backup_as_an_apps_do() {
 }
 
 // ------------------------------------------------------------------ gone, for a day
+
+#[tokio::test]
+async fn after_a_lost_server_its_disks_come_back_by_themselves() {
+    let bucket = FakeS3::start().await;
+    let mut shop = Shop::on(Server::with(&storage(&bucket)).await).await;
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    shop.deploys(shop.production).await;
+    let before = shop.server.rest().await;
+    let (seen, given) = (shop.seen(id).await, shop.gives(id).await);
+    let path = format!("/v1/addons/{id}/backups");
+    let r = shop.server.app.post_empty(&path, &shop.server.owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let order = shop.server.order("disks.backup").await;
+    shop.server.saves(&order, 50_000_000).await;
+    let backup = order["params"]["backup_id"].clone();
+
+    let config = shop.server.app.state.config.clone();
+    let done = shop.server.restored(config).await;
+    assert_eq!(done.disk_lost, 1, "{done:?}");
+    shop.server.node.version = "0.8.0-sim".to_owned();
+    assert!(shop.server.rest().await.names().is_empty(), "it would be an empty one");
+
+    // The newest backup comes back, and with it what the project knows it by.
+    let server = &shop.server;
+    backups::tick(&server.app.state).await;
+    let order = server.order("disks.restore").await;
+    assert_eq!(order["params"]["newest"], true, "{order}");
+    let result = json!({ "backup_id": backup, "disks": ["data"], "files": 3, "bytes": 1500, "left_out": 0 });
+    server.says(&order, json!({ "state": "succeeded", "result": result })).await;
+    let page = server.app.get(&path, &server.owner.auth).await;
+    page.assert(StatusCode::OK, "");
+    shop.ready(page.id_at("/restore/deployment_id")).await;
+    let after = server.rest().await;
+    assert_eq!(after.names(), ["cache"]);
+    for part in ["secret_env", "stack", "isolation"] {
+        assert_eq!(after.spec("cache")[part], before.spec("cache")[part], "{part}");
+    }
+    let filled = order["params"]["disks"][0]["volume_id"].as_str().unwrap();
+    assert_eq!(disks_of(after.spec("cache")), [(filled, "/data")]);
+    let now = shop.seen(id).await;
+    for name in ["name", "services", "variables", "questions", "memory_mb", "latest_deployment"] {
+        assert_eq!(now[name], seen[name], "{name}");
+    }
+    assert_eq!(shop.gives(id).await, given);
+    assert_eq!(shop.own().await["web"]["stack"], json!({ "id": shop.production, "joins": true }));
+}
 
 #[tokio::test]
 async fn it_can_come_back_for_a_day() {
