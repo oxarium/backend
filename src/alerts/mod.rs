@@ -590,9 +590,13 @@ pub async fn look(state: &AppState, nights: bool) -> Result<Vec<Change>, sqlx::E
     let settings = settings(&mut tx).await?;
     let mut changes = Vec::new();
     for rule in &RULES {
-        // What does not apply here, or not any more, holds nowhere.
-        let rows: Vec<Condition> =
-            if rule.applies(&state.config) { sqlx::query_as(rule.sql).fetch_all(&mut *tx).await? } else { Vec::new() };
+        // What does not apply here, or not any more, holds nowhere. Not kept prepared: these are the largest
+        // statements of the console, once a minute, and the server process would hold the plan of each.
+        let rows: Vec<Condition> = if rule.applies(&state.config) {
+            sqlx::query_as(rule.sql).persistent(false).fetch_all(&mut *tx).await?
+        } else {
+            Vec::new()
+        };
         // One that is open does not end because the console has started again.
         let counts = |c: &Condition| nights || !c.missed || c.open;
         let holding: Vec<Condition> = rows.into_iter().filter(|c| counts(c) && holds(rule, c, &settings)).collect();

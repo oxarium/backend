@@ -46,8 +46,9 @@ impl Place {
 
 /// What is new since the last pass, as part of its transaction.
 pub async fn take(conn: &mut PgConnection, config: &Config) -> Result<Vec<News>, sqlx::Error> {
-    let live: Vec<Live> = sqlx::query_as(DEPLOYMENTS).bind(BATCH).fetch_all(&mut *conn).await?;
-    let waiting: Vec<Waiting> = sqlx::query_as(APPROVALS).bind(BATCH).fetch_all(conn).await?;
+    // Not kept prepared, as the statements of the rules.
+    let live: Vec<Live> = sqlx::query_as(DEPLOYMENTS).bind(BATCH).persistent(false).fetch_all(&mut *conn).await?;
+    let waiting: Vec<Waiting> = sqlx::query_as(APPROVALS).bind(BATCH).persistent(false).fetch_all(conn).await?;
     let live = live.into_iter().map(|d| News { fact: d.fact(config), about: About::Deployment });
     let waiting = waiting.into_iter().map(|a| News { fact: a.fact(config), about: About::Approval });
     Ok(live.chain(waiting).collect())
