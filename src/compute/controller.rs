@@ -1080,7 +1080,7 @@ async fn request_approval(
         detail.push_str("; no pending migrations");
     }
     if let Some(wants) = d.wants.as_ref() {
-        let made = needs::will_make(conn, state, &world.env, &wants.0).await?;
+        let made = needs::will_make(conn, state, &world.env, d, &wants.0).await?;
         if !made.is_empty() {
             detail.push_str(&format!("; makes what the project needs: {}", made.join(", ")));
         }

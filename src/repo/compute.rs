@@ -201,6 +201,16 @@ pub async fn services_of_project(db: impl PgExecutor<'_>, project_id: Uuid) -> R
         .await
 }
 
+/// Those services of a project that a deployment has started somewhere.
+pub async fn services_that_ran(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT service_id FROM service_runtimes WHERE project_id = $1 AND deployment_id IS NOT NULL",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}
+
 /// A service, and the project that it is seen in: one of an add-on is seen in the project that this was added to.
 #[derive(FromRow)]
 pub struct ShownService {

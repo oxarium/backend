@@ -243,7 +243,8 @@ pub struct DeploymentNeeds {
     pub made: Vec<String>,
     /// It works with PostgreSQL: `made` with the deployment, or `there` before it.
     pub database: Option<String>,
-    /// Services that keep their data in a file beside their code, and have no disk.
+    /// Services that keep their data in a file beside their code: those that got a disk with the deployment, and those
+    /// where a person has to look at it.
     pub disks: Vec<NeededDisk>,
     pub addons: Vec<NeededAddon>,
     /// What its example of a `.env` lists and the environment does not have.
@@ -260,6 +261,12 @@ pub struct NeededDisk {
     pub path: Option<String>,
     /// What has to be set for that, name and value.
     pub variables: std::collections::BTreeMap<String, String>,
+    /// The deployment has made it.
+    #[serde(default)]
+    pub made: bool,
+    /// The file comes with the repository, and nothing in the code writes to it, as far as the builder can see.
+    #[serde(default)]
+    pub only_read: bool,
 }
 
 /// A disk of a project's own service.

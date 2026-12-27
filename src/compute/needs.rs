@@ -1,7 +1,7 @@
 //! What a project needs beside its code (compute.md "What a project needs beside its code"). The builder finds it in
 //! the source and reports it. The first deployment that says so gets what nobody has to be asked for: random keys, the
-//! environment's database, and the names that the project has for its address and for those of the add-ons that are
-//! there. The rest is said on the deployment.
+//! environment's database, a disk for the files of a service that has never run, and the names that the project has for
+//! all this and for the add-ons that are there. The rest is said on the deployment.
 //!
 //! The report is somebody else's text, so it is checked here. What a person has set is never touched.
 
@@ -12,13 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
 
-use crate::compute::config::{ServiceConfig, is_service_name, kept_folder};
+use crate::compute::config::{ServiceConfig, is_service_name, is_within, kept_folder};
 use crate::compute::model::{DeploymentNeeds, NeededAddon, NeededDisk, NeededVariable};
+use crate::compute::spec;
 use crate::crypto::fill_random;
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
 use crate::repo;
-use crate::repo::compute::{DeploymentRow, EnvRow};
+use crate::repo::audit::Resource;
+use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow};
 use crate::service::addon_variables::is_ours;
 use crate::service::{AuditCtx, addons, databases, variables};
 use crate::state::AppState;
@@ -101,7 +103,119 @@ fn disk_of(service: &str, said: &Value) -> Option<NeededDisk> {
         Some((name.clone(), value.to_owned()))
     });
     let variables = right.take(MAX_DISK_NAMES).collect();
-    Some(NeededDisk { service_name: service.to_owned(), path, variables })
+    let only_read = said["only_read"] == true;
+    Some(NeededDisk { service_name: service.to_owned(), path, variables, made: false, only_read })
+}
+
+/// Whether the value of a variable leads into a folder: `file:/data/app.db` into `/data`.
+fn leads_into(value: &str, folder: &str) -> bool {
+    value.match_indices(folder).any(|(at, _)| {
+        let begins = !value[..at].ends_with(|c: char| c.is_alphanumeric() || "._-".contains(c));
+        let rest = &value[at + folder.len()..];
+        begins && (rest.is_empty() || rest.starts_with(['/', '?']))
+    })
+}
+
+/// Whether it is the address of a server: what the example keeps in a file is there.
+fn is_elsewhere(value: &str) -> bool {
+    let of_a_file = |kind: &str| kind.starts_with("file") || kind.starts_with("sqlite");
+    value.split_once("://").is_some_and(|(kind, _)| !of_a_file(kind))
+}
+
+/// The file with the data of a service, and what the deployment does about it.
+struct Kept<'a> {
+    of: &'a NeededDisk,
+    /// Its service gets a disk.
+    new: Option<ServiceRow>,
+    /// Variables that lead to its disk, and that the environment does not have.
+    missing: Vec<&'a String>,
+    /// It lies on a disk, as far as anybody can see from here.
+    is_kept: bool,
+}
+
+/// The files of the services that a deployment starts. A service that has never run gets a disk for one that its code
+/// writes to: without it the data would be gone with the next deployment. One that has run gets none by itself, because
+/// what it has now would not be on it.
+async fn files<'a>(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    services: &[DeploymentServiceRow],
+    wants: &'a Wants,
+    has: &Has,
+) -> AppResult<Vec<Kept<'a>>> {
+    if wants.disks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let is_set = wants.disks.iter().flat_map(|of| of.variables.keys()).any(|name| has.contains_key(name));
+    let values = if is_set {
+        let sealed = repo::compute::sealed_variables(&mut *conn, env.id).await?;
+        spec::open_variables(state, env.id, sealed)?
+    } else {
+        BTreeMap::new()
+    };
+    let ran = repo::compute::services_that_ran(&mut *conn, env.project_id).await?;
+    let mut rows = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
+    // Beside a compose file nothing else has a disk, and what the last oxarium.toml says of them stays.
+    let is_an_app = repo::apps::app(&mut *conn, env.project_id).await?.is_some();
+    let says = |row: &ServiceRow| row.config_keys_from_file.iter().any(|key| key == "disks");
+    rows.retain(|row| !is_an_app && !says(row) && !ran.contains(&row.id));
+
+    let mut files = Vec::new();
+    for of in &wants.disks {
+        let Some(service) = services.iter().find(|service| service.service_name == of.service_name) else { continue };
+        let set = |name: &String| values.get(name).map(String::as_str);
+        if of.variables.keys().filter_map(set).any(is_elsewhere) {
+            continue;
+        }
+        let config = ServiceConfig::from_stored(&service.config);
+        let mut folders: Vec<&str> = config.disks.iter().flat_map(BTreeMap::values).map(String::as_str).collect();
+        let mut new = None;
+        if let Some(path) = of.path.as_deref().filter(|_| folders.is_empty() && !of.only_read)
+            && of.variables.keys().filter_map(set).all(|value| leads_into(value, path))
+            && let Some(at) = rows.iter().position(|row| row.id == service.service_id)
+        {
+            new = Some(rows.swap_remove(at));
+            folders.push(path);
+        }
+        let covers = |folder: &&str| of.path.as_deref().is_none_or(|path| is_within(path, folder));
+        let is_covered = folders.iter().any(covers);
+        let leads = |name: &String| match set(name) {
+            Some(value) => folders.iter().any(|folder| leads_into(value, folder)),
+            None => is_covered,
+        };
+        let is_kept =
+            (is_covered || !(folders.is_empty() || of.variables.is_empty())) && of.variables.keys().all(leads);
+        let missing = of.variables.keys().filter(|name| is_covered && !has.contains_key(*name)).collect();
+        files.push(Kept { of, new, missing, is_kept });
+    }
+    Ok(files)
+}
+
+/// The first disk of a service, for each environment that it will run in, and for the deployment that is on its way.
+async fn give_disk(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    d: &DeploymentRow,
+    service: &DeploymentServiceRow,
+    path: &str,
+) -> AppResult<()> {
+    let row = repo::compute::lock_service(&mut *conn, service.service_id).await?.ok_or_else(AppError::not_found)?;
+    let mut config = ServiceConfig::from_stored(&row.config);
+    // It has one already where a first deployment to another environment was faster.
+    let disks = config.disks.get_or_insert_with(|| BTreeMap::from([("data".to_owned(), path.to_owned())])).clone();
+    let from_file = &row.config_keys_from_file;
+    repo::compute::update_service(&mut *conn, row.id, &row.root, &config.to_stored(), from_file).await?;
+    let mut planned = ServiceConfig::from_stored(&service.config);
+    planned.disks = Some(disks);
+    repo::compute::set_deployment_service(&mut *conn, d.id, row.id, service.kind, &planned.to_stored()).await?;
+    let event = audit
+        .event(Some(row.workspace_id), "service.updated")
+        .resource(Resource::new("service", row.id, &row.name))
+        .project(row.project_id)
+        .meta(serde_json::json!({ "keys": ["disks"], "root_changed": false }));
+    repo::audit::insert(&mut *conn, &event).await?;
+    Ok(())
 }
 
 impl Wants {
@@ -158,6 +272,7 @@ pub async fn will_make(
     conn: &mut PgConnection,
     state: &AppState,
     env: &EnvRow,
+    d: &DeploymentRow,
     wants: &Wants,
 ) -> AppResult<Vec<String>> {
     let has = repo::variables::keys(&mut *conn, env.id).await?;
@@ -168,6 +283,13 @@ pub async fn will_make(
         && repo::migrations::environment_database(&mut *conn, env.id).await?.is_none()
     {
         all.push("a PostgreSQL database".to_owned());
+    }
+    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+    for file in files(&mut *conn, state, env, &services, wants, &has).await? {
+        if let (Some(service), Some(path)) = (&file.new, &file.of.path) {
+            all.push(format!("a disk for {} at {path}", service.name));
+        }
+        all.extend(file.missing.into_iter().cloned());
     }
     all.extend(wants.secrets.keys().filter(|name| !has.contains_key(*name)).cloned());
     all.extend(addons::for_code(conn, state, env.id, wants).await?.told());
@@ -192,11 +314,7 @@ pub async fn settle(
     let audit = AuditCtx { actor: d.created_by(), ip: None, reason: Some(reason.into()) };
     addons::hold_inside(&mut *conn, env.id).await?;
     let has = repo::variables::keys(&mut *conn, env.id).await?;
-    let mut needs = DeploymentNeeds { disks: wants.disks.clone(), ..DeploymentNeeds::default() };
-    needs.disks.retain(|of| {
-        let service = services.iter().find(|service| service.service_name == of.service_name);
-        service.is_none_or(|service| ServiceConfig::from_stored(&service.config).disks.is_none())
-    });
+    let mut needs = DeploymentNeeds::default();
     let mut asked = wants.variables.clone();
     let ask = |name: &String| NeededVariable { key: name.clone(), example: String::new() };
 
@@ -217,6 +335,21 @@ pub async fn settle(
         } else {
             asked.push(ask(&"DATABASE_URL".to_owned()));
             asked.extend(names.keys().map(ask));
+        }
+    }
+    for file in files(&mut *conn, state, env, &services, wants, &has).await? {
+        let of = file.of;
+        let service = services.iter().find(|service| service.service_name == of.service_name);
+        if let (Some(_), Some(service), Some(path)) = (&file.new, service, &of.path) {
+            give_disk(&mut *conn, &audit, d, service, path).await?;
+        }
+        for name in file.missing {
+            if variables::add(&mut *conn, state, &audit, env, name, &of.variables[name]).await? {
+                needs.made.push(name.clone());
+            }
+        }
+        if file.new.is_some() || !file.is_kept {
+            needs.disks.push(NeededDisk { made: file.new.is_some(), ..of.clone() });
         }
     }
     for (name, form) in wants.secrets.iter().filter(|(name, _)| !has.contains_key(*name)) {
@@ -281,7 +414,8 @@ mod tests {
         assert_eq!(wants.addons["redis"], names(&[("REDIS_URL", "url")]));
         assert_eq!(wants.addons["mysql"], names(&[("DATABASE_URL", "url")]));
         assert_eq!(wants.addons.len(), 2);
-        assert_eq!(wants.disks, [NeededDisk { service_name: "web".to_owned(), path: None, variables: Names::new() }]);
+        let of = |disk: &NeededDisk| (disk.service_name.clone(), disk.path.clone(), disk.variables.len());
+        assert_eq!(wants.disks.iter().map(of).collect::<Vec<_>>(), [("web".to_owned(), None, 0)]);
         let said: Vec<(&str, usize)> =
             wants.variables.iter().map(|asked| (asked.key.as_str(), asked.example.chars().count())).collect();
         assert_eq!(said, [("MAIL_HOST", 16), ("TWO", 0), ("LOG", 200)]);
@@ -308,6 +442,30 @@ mod tests {
         let many: serde_json::Map<String, Value> = (0..20).map(|n| (format!("FILE_{n}"), json!("/data/x"))).collect();
         let many = disk_of("web", &json!({ "path": "/data", "variables": many })).unwrap();
         assert_eq!(many.variables.len(), MAX_DISK_NAMES);
+        assert!(!disk.only_read && disk_of("web", &json!({ "path": "/data", "only_read": true })).unwrap().only_read);
+    }
+
+    #[test]
+    fn what_a_variable_says_of_a_file() {
+        for (value, is_there) in [
+            ("/data", true),
+            ("/data/app.db", true),
+            ("file:/data/app.db", true),
+            ("file:///data/app.db?mode=rwc", true),
+            ("sqlite:////data/app.db", true),
+            ("file:./data/app.db", false),
+            ("../data/app.db", false),
+            ("/srv/data/app.db", false),
+            ("/database/app.db", false),
+            ("app.db", false),
+            ("", false),
+        ] {
+            assert_eq!(leads_into(value, "/data"), is_there, "{value}");
+        }
+        assert!(is_elsewhere("libsql://shop.example.com") && is_elsewhere("postgres://a@b/c"));
+        for file in ["file:///data/app.db", "sqlite+aiosqlite:///app.db", "sqlite://app.db", "/data/app.db"] {
+            assert!(!is_elsewhere(file), "{file}");
+        }
     }
 
     #[test]

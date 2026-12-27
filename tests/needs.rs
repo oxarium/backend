@@ -89,12 +89,7 @@ impl Shop {
     /// Somebody deploys the code, and its build says that `web` needs `needs`.
     async fn builds(&self, auth: &Auth, environment: Uuid, more: Value, needs: Value) -> Uuid {
         let (id, build) = self.begins(auth, environment, more).await;
-        let web = json!({
-            "name": "web", "state": "succeeded", "builder": "php", "framework": "Laravel", "runtime": "container",
-            "digest": format!("sha256:{}", "5e".repeat(32)), "image_bytes": 81_234_567, "port": 3000, "start": "serve",
-            "duration_ms": 84_211, "needs": needs,
-        });
-        self.ends(&build, json!({ "phase": "done", "failure": null, "services": [web] })).await;
+        self.ends(&build, built(needs)).await;
         id
     }
 
@@ -167,6 +162,16 @@ impl Shop {
         let all = r.body["data"].as_array().unwrap().iter().flat_map(of);
         all.map(|name| name["key"].as_str().unwrap().to_owned()).collect()
     }
+}
+
+/// What a build leaves whose `web` needs `needs`.
+fn built(needs: Value) -> Value {
+    let web = json!({
+        "name": "web", "state": "succeeded", "builder": "php", "framework": "Laravel", "runtime": "container",
+        "digest": format!("sha256:{}", "5e".repeat(32)), "image_bytes": 81_234_567, "port": 3000, "start": "serve",
+        "duration_ms": 84_211, "needs": needs,
+    });
+    json!({ "phase": "done", "failure": null, "services": [web] })
 }
 
 /// An add-on of one container that is spoken to at `address`.
@@ -444,25 +449,116 @@ async fn a_deployment_gives_an_add_on_the_names_of_its_code() {
     assert_eq!(shop.deploys(production, cached()).await["needs"]["made"], json!([]));
 }
 
-/// Code that keeps its data in a file says so, and says where a disk would hold that file. With one it says no more.
+/// What the builder says of code that keeps its data in a file.
+fn in_a_file() -> Value {
+    json!({ "disk": { "path": "/data", "variables": { "SQLITE_FILE": "/data/app.db", "PORT": "1" } } })
+}
+
+/// The same as a deployment says it.
+fn file_of_web(made: bool) -> Value {
+    let variables = json!({ "SQLITE_FILE": "/data/app.db" });
+    json!([{ "service_name": "web", "path": "/data", "variables": variables, "made": made, "only_read": false }])
+}
+
+impl Shop {
+    /// What the settings say of them.
+    async fn disks_of_web(&self) -> Value {
+        let services = format!("/v1/projects/{}/services", self.project);
+        self.server.app.get(&services, self.owner()).await.body["data"][0]["config"]["disks"].clone()
+    }
+
+    async fn sets_disks(&self, disks: Value) {
+        let services = self.server.services(self.production).await;
+        let web = format!("/v1/services/{}", services[0]["service_id"].as_str().unwrap());
+        let r = self.server.app.patch(&web, self.owner(), json!({ "config": { "disks": disks } })).await;
+        r.assert(StatusCode::OK, "");
+    }
+}
+
+/// Code that keeps its data in a file has a disk from its first deployment on, in each environment one of its own.
+#[tokio::test]
+async fn new_code_with_its_data_in_a_file_gets_a_disk() {
+    let shop = Shop::start().await;
+    let app = &shop.server.app;
+    // Whoever has to say yes reads it first.
+    let (_, token) = app.create_token(shop.owner(), shop.server.owner.workspace_id, &["deployments:write"], None).await;
+    let id = shop.builds(&token, shop.production, json!({}), in_a_file()).await;
+    let d = shop.server.finish(id).await;
+    assert_eq!(d["status"], "awaiting_approval", "{d}");
+    let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
+    let seen = app.get(&approval, shop.owner()).await.text;
+    assert!(seen.contains("; makes what the project needs: a disk for web at /data, SQLITE_FILE\""), "{seen}");
+    assert_eq!(shop.disks_of_web().await, json!({}));
+    app.post_empty(&format!("{approval}/approve"), shop.owner()).await.assert(StatusCode::OK, "");
+
+    let first = shop.ready(id).await;
+    assert_eq!((&first["needs"]["disks"], &first["needs"]["made"]), (&file_of_web(true), &json!(["SQLITE_FILE"])));
+    let container = shop.container(&first).await;
+    let volumes = &container["volumes"];
+    assert_eq!((volumes.as_array().unwrap().len(), &volumes[0]["path"]), (1, &json!("/data")), "{volumes}");
+    assert_eq!(container["secret_env"]["SQLITE_FILE"], "/data/app.db");
+    assert_eq!(shop.disks_of_web().await, json!({ "data": "/data" }));
+    let summary = app.get(&format!("/v1/projects/{}/summary", shop.project), shop.owner()).await;
+    assert_eq!(summary.body["compute"]["disks"], 1, "{}", summary.text);
+    let audit = format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id);
+    let audit = app.get(&audit, shop.owner()).await;
+    let changed = audit.body["data"].as_array().unwrap().iter().find(|event| event["action"] == "service.updated");
+    let changed = changed.unwrap_or_else(|| panic!("{}", audit.text));
+    assert_eq!(changed["metadata"]["keys"], json!(["disks"]));
+    assert_eq!(changed["metadata"]["reason"], "Deployment #1 needs it (Laravel).");
+
+    // The next one finds it there, and its build knows of it.
+    let (id, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+    assert_eq!(build["spec"]["services"][0]["disks"], json!({ "data": "/data" }), "{build}");
+    shop.ends(&build, built(in_a_file())).await;
+    let second = shop.ready(id).await;
+    assert_eq!((&second["needs"]["disks"], &second["needs"]["made"]), (&json!([]), &json!([])));
+    assert_eq!(shop.container(&second).await["volumes"][0]["id"], volumes[0]["id"]);
+
+    // Another environment has the settings already. The variable is made for it, and its disk is another one.
+    let staging = app.create_environment(shop.owner(), shop.project, "staging").await;
+    let there = shop.deploys(staging, in_a_file()).await;
+    assert_eq!((&there["needs"]["disks"], &there["needs"]["made"]), (&json!([]), &json!(["SQLITE_FILE"])));
+    let of_staging = shop.container(&there).await["volumes"].clone();
+    assert!(of_staging[0]["path"] == "/data" && of_staging[0]["id"] != volumes[0]["id"], "{of_staging}");
+
+    // A disk is no help to code that looks elsewhere.
+    shop.server.sets(shop.production, "SQLITE_FILE", Some("./app.db")).await;
+    let d = shop.deploys(shop.production, in_a_file()).await;
+    assert_eq!((&d["needs"]["disks"], &d["needs"]["made"]), (&file_of_web(false), &json!([])));
+    shop.server.sets(shop.production, "SQLITE_FILE", Some("libsql://shop.example.com")).await;
+    assert_eq!(shop.deploys(shop.production, in_a_file()).await["needs"]["disks"], json!([]), "there is no file");
+}
+
+/// Where nobody can be sure, a person says it.
 #[tokio::test]
 async fn code_with_its_data_in_a_file_asks_for_a_disk() {
     let shop = Shop::start().await;
-    let in_a_file = json!({ "disk": { "path": "/data", "variables": { "SQLITE_FILE": "/data/app.db", "PORT": "1" } } });
-    let d = shop.deploys(shop.production, in_a_file.clone()).await;
-    let disks = json!([{ "service_name": "web", "path": "/data", "variables": { "SQLITE_FILE": "/data/app.db" } }]);
-    assert_eq!((&d["needs"]["disks"], &d["needs"]["made"]), (&disks, &json!([])), "nobody has asked for one");
+    // Nothing writes to it: a disk would hide the next version of the file.
+    let words = json!({ "disk": { "path": "/data", "only_read": true } });
+    let d = shop.deploys(shop.production, words).await;
+    let disk = json!([{ "service_name": "web", "path": "/data", "variables": {}, "made": false, "only_read": true }]);
+    assert_eq!(d["needs"]["disks"], disk);
+    // It has run without one: what it has now would not be on a new disk.
+    let d = shop.deploys(shop.production, in_a_file()).await;
+    assert_eq!((&d["needs"]["disks"], &d["needs"]["made"]), (&file_of_web(false), &json!([])));
     assert_eq!(shop.variables(shop.production).await, []);
     // One that only knows that there is such a file.
     let d = shop.deploys(shop.production, json!({ "disk": true })).await;
-    assert_eq!(d["needs"]["disks"], json!([{ "service_name": "web", "path": null, "variables": {} }]));
+    let disk = json!([{ "service_name": "web", "path": null, "variables": {}, "made": false, "only_read": false }]);
+    assert_eq!(d["needs"]["disks"], disk);
+    assert_eq!(shop.disks_of_web().await, json!({}));
 
-    let services = shop.server.services(shop.production).await;
-    let web = format!("/v1/services/{}", services[0]["service_id"].as_str().unwrap());
-    let kept = json!({ "config": { "disks": { "data": "/data" } } });
-    shop.server.app.patch(&web, shop.owner(), kept).await.assert(StatusCode::OK, "");
-    let d = shop.deploys(shop.production, in_a_file).await;
-    assert_eq!(d["needs"]["disks"], json!([]));
+    // One somewhere else is not the one for this file, unless a variable leads there.
+    shop.sets_disks(json!({ "uploads": "/uploads" })).await;
+    let d = shop.deploys(shop.production, in_a_file()).await;
+    assert_eq!((&d["needs"]["disks"], &d["needs"]["made"]), (&file_of_web(false), &json!([])));
+    shop.server.sets(shop.production, "SQLITE_FILE", Some("/uploads/app.db")).await;
+    assert_eq!(shop.deploys(shop.production, in_a_file()).await["needs"]["disks"], json!([]));
+    shop.server.sets(shop.production, "SQLITE_FILE", None).await;
+    shop.sets_disks(json!({ "data": "/data" })).await;
+    let d = shop.deploys(shop.production, in_a_file()).await;
+    assert_eq!((&d["needs"]["disks"], &d["needs"]["made"]), (&json!([]), &json!(["SQLITE_FILE"])));
     let volumes = shop.container(&d).await["volumes"].clone();
     assert_eq!((volumes.as_array().unwrap().len(), &volumes[0]["path"]), (1, &json!("/data")), "{volumes}");
 

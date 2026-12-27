@@ -190,7 +190,7 @@ pub fn kept_folder(path: &str) -> Option<String> {
 }
 
 /// Whether `folder` is `of` or lies in it.
-fn is_within(folder: &str, of: &str) -> bool {
+pub fn is_within(folder: &str, of: &str) -> bool {
     folder.strip_prefix(of).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
