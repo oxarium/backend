@@ -236,6 +236,8 @@ struct State {
     stale: Stale,
     last_flush: Instant,
     last_retention: Option<Instant>,
+    /// Whose events are dropped as they come (erase.rs).
+    gone: crate::erase::Gone,
     /// A flush or a compaction running on its own thread.
     flushing: Option<std::thread::JoinHandle<()>>,
     last_compaction_check: Instant,
@@ -284,6 +286,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
     let expired = Expired::default();
     let stale = Stale::default();
     let (tx, rx) = sync_channel(4);
+    let gone = crate::erase::Gone::read(&conn)?;
     let state = State {
         conn,
         cfg,
@@ -296,6 +299,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         stale: stale.clone(),
         last_flush: Instant::now(),
         last_retention: None,
+        gone,
         flushing: None,
         last_compaction_check: Instant::now(),
     };
@@ -344,7 +348,11 @@ fn run(mut s: State, rx: &Receiver<Job>) {
                 for env in &request.environment_ids {
                     crate::live::forget(*env);
                 }
-                let _ = reply.send(crate::erase::request(&s.conn, &request));
+                let done = crate::erase::request(&s.conn, &request);
+                if done.is_ok() {
+                    s.gone.add(&request);
+                }
+                let _ = reply.send(done);
             }
             Ok(Job::Rewrite(only, reply)) => {
                 let _ = reply.send(rewrite(&mut s, only));
@@ -354,7 +362,7 @@ fn run(mut s: State, rx: &Receiver<Job>) {
             }
             Ok(Job::Drop(env, reply)) => {
                 crate::live::forget(env);
-                let _ = reply.send(drop_environment(&s, env));
+                let _ = reply.send(drop_environment(&mut s, env));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -437,9 +445,7 @@ fn rewrite(s: &mut State, only: Option<Uuid>) -> Result<usize, String> {
     }
     flush(s)?;
     let touched = crate::erase::rewrite(&s.conn, &s.cfg.data_dir, &s.cfg.shard, &envs)?;
-    for (env, day) in &touched {
-        crate::rollup::rebuild(&s.conn, &s.cfg.data_dir, *env, Some(day))?;
-    }
+    s.gone = crate::erase::Gone::read(&s.conn)?;
     if !touched.is_empty() {
         let prefixes = touched.iter().map(|(env, day)| format!("env={env}/day={day}/"));
         s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(prefixes);
@@ -448,8 +454,9 @@ fn rewrite(s: &mut State, only: Option<Uuid>) -> Result<usize, String> {
     Ok(touched.len())
 }
 
-fn drop_environment(s: &State, env: Uuid) -> Result<(), String> {
+fn drop_environment(s: &mut State, env: Uuid) -> Result<(), String> {
     crate::erase::drop_environment(&s.conn, &s.cfg.data_dir, env)?;
+    s.gone = crate::erase::Gone::read(&s.conn)?;
     crate::rollup::delete(&s.conn, env, None)?;
     if !released(s, env) {
         s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("env={env}/"));
@@ -613,8 +620,12 @@ fn append(s: &mut State, events: Vec<(Incoming, i64)>, received_at_us: i64) -> R
 fn store_rows(s: &mut State, events: Vec<(Incoming, i64)>, received_at_us: i64) -> Result<usize, String> {
     let rows: Vec<Row> = events
         .into_iter()
+        .filter(|(e, _)| !s.gone.has(e))
         .map(|(e, at_us)| enrich(e, at_us, received_at_us, s.geo.as_ref(), &mut s.sessions))
         .collect();
+    if rows.is_empty() {
+        return Ok(0);
+    }
     let n = rows.len();
     let e = |err: duckdb::Error| format!("append: {err}");
     let tx = s.conn.transaction().map_err(e)?;

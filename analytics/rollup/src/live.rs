@@ -11,8 +11,8 @@
 //!   per dimension and minute (later ones count in the totals only), and
 //!   [`MAX_ENVIRONMENTS`] environments (the quietest go first). [`sweep`] drops
 //!   what is older than the window.
-//! - **A room for all together**, where the process sets one ([`bound`]: the
-//!   backend, which answers for every app beside it). While there is place, an
+//! - **A room for all together**, which the process sets ([`bound`]: the shard,
+//!   and the backend, which answers for every app beside it). While there is place, an
 //!   environment takes what it needs. Once it is full, a second one as large is
 //!   there in equal parts ([`PARTS`] or more), so that a busy environment leaves
 //!   the others their values; past its part one gets no new value and no longer
@@ -158,6 +158,12 @@ fn live() -> MutexGuard<'static, Live> {
 /// Sets the room of all environments together, in bytes (none at first).
 pub fn bound(room: usize) {
     live().room = room;
+}
+
+/// What all environments take, in bytes, reckoned.
+#[must_use]
+pub fn held() -> usize {
+    live().held
 }
 
 fn visitor_hash(visitor: &str) -> u64 {

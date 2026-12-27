@@ -22,6 +22,7 @@ use crate::apps::views::{self, AppCheck, Space};
 use crate::compute::config::of_a_compose_file;
 use crate::compute::model::{MAX_MANAGED, MAX_VALUES, SourceInput, managed, values};
 use crate::compute::{ensure_enabled, spec};
+use crate::config::Edition;
 use crate::domain::{EnvironmentKind, Pool};
 use crate::effects::Effects;
 use crate::error::{AppError, AppFinding, AppResult, ErrorCode, FieldError};
@@ -386,11 +387,17 @@ impl Examined {
     }
 }
 
-/// What the servers have left for an app. Refused is one that no server could start, because its agent
-/// is older than the containers of a compose file.
-pub(super) async fn space(state: &AppState, plan: &Plan, update: bool) -> AppResult<Space> {
+/// What the servers have left for an app of this workspace. Refused is one that no server could start,
+/// because its agent is older than the containers of a compose file.
+pub(super) async fn space(state: &AppState, workspace_id: Uuid, plan: &Plan, update: bool) -> AppResult<Space> {
     let mut conn = state.db.acquire().await?;
-    let room = crate::db::controller::free_room(&mut conn, Pool::Compute).await?;
+    let (room, full) = crate::db::controller::room_for_an_app(&mut conn).await?;
+    // Only the first app with a database needs a new Postgres: the others get theirs in the one that is there. In the
+    // cloud another server comes.
+    let needs_one = full.is_some()
+        && state.config.console.edition == Edition::SelfHost
+        && plan.databases.iter().any(|database| database.reason.is_none())
+        && repo::app_databases::server_of(&mut *conn, workspace_id).await?.is_none();
     conn.done();
     // No server is there, or none is ready: a deployment waits for one and says so.
     if room.alone_memory <= 0 {
@@ -402,7 +409,14 @@ pub(super) async fn space(state: &AppState, plan: &Plan, update: bool) -> AppRes
             "The agent on this server is older than 0.6.0 and cannot start apps. Upgrade Oxarium, then try again.",
         ));
     }
-    Ok(space_in(&room, plan, update))
+    let mut space = space_in(&room, plan, update);
+    space.error = space.error.or(full.filter(|_| needs_one).map(|why| of_the_server("disk_full", why)));
+    Ok(space)
+}
+
+/// A finding about no line of the file.
+fn of_the_server(code: &'static str, message: String) -> AppFinding {
+    AppFinding { service: None, key: None, line: None, column: None, code, message }
 }
 
 /// `update`: the containers that the app has now make room for the new ones.
@@ -416,14 +430,7 @@ fn space_in(room: &Room, plan: &Plan, update: bool) -> Space {
         memory += counted_memory;
     }
     let free = room.memory.max(0);
-    let about = |message: String| AppFinding {
-        service: None,
-        key: None,
-        line: None,
-        column: None,
-        code: "too_much_memory",
-        message,
-    };
+    let about = |message: String| of_the_server("too_much_memory", message);
     let error = if update {
         None
     } else if memory > room.memory {
@@ -694,7 +701,7 @@ pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: A
         None => Known::default(),
     };
     let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
-    let space = space(state, &app.plan, project.is_some()).await?;
+    let space = space(state, workspace_id, &app.plan, project.is_some()).await?;
     let errors = app.errors(&space);
     Ok(views::check(&app.plan, &app.images, &space, errors))
 }
@@ -727,7 +734,7 @@ pub async fn install(
     let said = said(req.values, req.managed, &mut errors);
     let origin = origin(state, (req.slug, req.compose, req.settings), None, errors).await?;
     let app = examine(state, Some(caller.principal.person()), origin, Known::default(), said).await?;
-    app.refuse(&space(state, &app.plan, false).await?)?;
+    app.refuse(&space(state, workspace_id, &app.plan, false).await?)?;
 
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
@@ -787,7 +794,7 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Ap
         return Err(AppError::validation(errors));
     }
     let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
-    app.refuse(&space(state, &app.plan, true).await?)?;
+    app.refuse(&space(state, project.workspace_id, &app.plan, true).await?)?;
     let disks = Disks { without_backup: req.without_backup, empty: req.empty_disks };
     start(state, caller, env.id, &app, None, disks).await
 }
@@ -874,6 +881,6 @@ pub async fn deploy_file(
     let known = known(state, env, caller.principal.is_token()).await?;
     let update = known.newest.is_some();
     let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
-    app.refuse(&space(state, &app.plan, update).await?)?;
+    app.refuse(&space(state, env.workspace_id, &app.plan, update).await?)?;
     start(state, caller, env.id, &app, git, Disks::default()).await
 }

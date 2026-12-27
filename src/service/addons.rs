@@ -235,7 +235,7 @@ pub async fn check(state: &AppState, caller: &Caller, environment_id: Uuid, req:
     may_write(caller, &access, env.kind, env.project_id)?;
     ensure_on(state)?;
     let mut new = look(state, caller, &env, req).await?;
-    let space = space(state, &new.app.plan, false).await?;
+    let space = space(state, env.workspace_id, &new.app.plan, false).await?;
     let mut conn = state.db.acquire().await?;
     let Called { name, keys, clash } = call(&mut conn, &env, &mut new).await?;
     conn.done();
@@ -267,7 +267,7 @@ pub async fn add(
     let held = may_write(caller, &access, env.kind, env.project_id)?;
     ensure_on(state)?;
     let mut new = look(state, caller, &env, req).await?;
-    let space = space(state, &new.app.plan, false).await?;
+    let space = space(state, env.workspace_id, &new.app.plan, false).await?;
     new.app.refuse(&Space::default())?;
     if let Some(full) = space.error {
         return Err(AppError::capacity(full.message));

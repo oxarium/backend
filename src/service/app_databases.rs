@@ -261,10 +261,11 @@ async fn standing(conn: &mut PgConnection, state: &AppState, row: &AppDatabaseRo
         ("archived", _) => failed("The Postgres of the apps is archived."),
         // In the cloud another server comes. An agent that is too old for it is updated soon.
         (_, Some("unschedulable")) if state.config.console.edition == Edition::SelfHost => {
-            let agents = repo::app_databases::agents(conn).await?;
+            let agents = repo::app_databases::agents(&mut *conn).await?;
             let knows = |v: &Option<String>| crate::fleet::agent_knows(v.as_deref(), crate::fleet::APPS_SINCE);
             if agents.iter().any(|(_, version)| knows(version)) {
-                failed("No server has room for the Postgres of the apps.")
+                let full = crate::db::controller::full_disks(conn).await?;
+                failed(full.as_deref().unwrap_or("No server has room for the Postgres of the apps."))
             } else {
                 Ok(Outcome::Pending)
             }

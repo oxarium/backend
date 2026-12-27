@@ -48,9 +48,10 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     if config.platform.enabled {
         features.push("platform_billing");
     }
-    // The platform's own backup: for whoever runs the server (self-host.md).
+    // The platform's own backup and its releases: for whoever runs the server (self-host.md).
     if config.console.edition == Edition::SelfHost {
         features.push("instance_backups");
+        features.push("instance_release");
     }
     features
 }

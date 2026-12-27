@@ -166,7 +166,7 @@ impl SchedNode {
         self.pool == pool || self.pool == Pool::System
     }
 
-    fn accepts(&self, pool: Pool) -> bool {
+    pub fn accepts(&self, pool: Pool) -> bool {
         self.status == NodeStatus::Ready && self.health == NodeHealth::Healthy && self.serves(pool)
     }
 

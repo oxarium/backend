@@ -8,7 +8,8 @@
 //!
 //! - **One new file** gets a new flush id (`part-<shard>-<id>-0.parquet`).
 //!   Rows of erased users, and of the sessions they were identified in among
-//!   these files, are left out (erase.rs; its rewrite still covers the rest).
+//!   these files, are left out (erase.rs; its rewrite still covers the rest
+//!   and builds the day's rollups again).
 //! - **Readers never see a row twice:** the transaction that records the new
 //!   flush also records the old files in `retired`. A reader whose snapshot
 //!   sees the new flush skips the old files ([`hidden`]); one whose snapshot
@@ -223,6 +224,13 @@ fn write(conn: &Connection, plan: &Plan, id: &str, new: &Path) -> Result<u64, St
         .map_err(e("compaction"))?;
     let tx = conn.unchecked_transaction().map_err(e("compaction"))?;
     tx.execute("INSERT INTO flushes (id, rows) VALUES (?, ?)", params![id, rows]).map_err(e("flushes"))?;
+    if erased > 0 {
+        let before: i64 =
+            tx.query_row(&format!("SELECT count(*) FROM {src}"), [], |r| r.get(0)).map_err(e("compaction"))?;
+        if before > rows {
+            crate::erase::note_day(&tx, &env, &plan.day)?;
+        }
+    }
     {
         let mut stmt = tx.prepare("INSERT INTO retired (file, flush) VALUES (?, ?)").map_err(e("retired"))?;
         for f in &plan.files {

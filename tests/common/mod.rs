@@ -213,6 +213,7 @@ pub fn base_env(database_url: &str) -> HashMap<String, String> {
         ("DATA_ADDR".to_owned(), "127.0.0.1:18444".to_owned()),
         // No test asks the public one.
         ("APPS_CATALOG_URL".to_owned(), "off".to_owned()),
+        ("RELEASES_URL".to_owned(), "off".to_owned()),
     ])
 }
 

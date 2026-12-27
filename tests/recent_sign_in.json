@@ -30,6 +30,10 @@
    "path": "/v1/instance/backups/recovery-key/confirm"
   },
   {
+   "method": "POST",
+   "path": "/v1/instance/release/upgrade"
+  },
+  {
    "method": "DELETE",
    "path": "/v1/instance/settings/{group}"
   },

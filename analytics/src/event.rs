@@ -108,6 +108,13 @@ fn name_ok(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+impl Incoming {
+    /// The user as the row names them.
+    pub fn user(&self) -> Option<String> {
+        text(self.user_id.clone(), 255)
+    }
+}
+
 /// At most `max` characters, no control characters; empty is none.
 fn text(value: Option<String>, max: usize) -> Option<String> {
     let v = value?;
@@ -255,8 +262,8 @@ pub fn enrich(e: Incoming, at_us: i64, received_at_us: i64, geo: Option<&Geo>, s
         _ => (None, None, None),
     };
     let environment_id = e.environment_id.to_string();
+    let user_id = e.user();
     let visitor_id = text(e.visitor, 64);
-    let user_id = text(e.user_id, 255);
     // Server events have no browser visitor: their sessions follow the user.
     let session_key = visitor_id.clone().or_else(|| user_id.as_ref().map(|u| format!("u:{u}")));
     let session_id = session_key.map(|k| sessions.session(&environment_id, &k, at_us));
