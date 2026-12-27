@@ -238,7 +238,7 @@ pub struct Deployment {
 /// What a project needs beside its code, and what has come of it ([`crate::compute::needs`]).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeploymentNeeds {
-    /// Variables that the deployment made: keys, and the names that the project has for its database.
+    /// Variables that the deployment made: keys, and the names that the project has for its database and its add-ons.
     pub made: Vec<String>,
     /// It works with PostgreSQL: `made` with the deployment, or `there` before it.
     pub database: Option<String>,

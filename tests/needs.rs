@@ -1,5 +1,6 @@
 //! What a project needs beside its code (compute.md "What a project needs beside its code"): the first deployment makes
-//! the keys and the database that its build speaks of, and says the rest.
+//! the keys and the database that its build speaks of, gives the names that the code has for its add-ons, and says the
+//! rest.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -141,6 +142,58 @@ impl Shop {
     async fn database(&self, environment: Uuid) -> Resp {
         self.server.app.get(&format!("/v1/environments/{environment}/database"), self.owner()).await
     }
+
+    /// From now on the catalogue has a Redis and a MySQL.
+    async fn offers(&self) {
+        let redis = offered(&self.server, "redis", "redis://default:${STORE_PASSWORD}@${name}:6379");
+        let mysql = offered(&self.server, "mysql", "mysql://app:${STORE_PASSWORD}@${name}:3306/app");
+        self.server.offers(&[redis, mysql]).await;
+    }
+
+    /// The owner adds one of them to production, and it runs.
+    async fn adds(&self, body: Value) -> Value {
+        let path = format!("/v1/environments/{}/addons", self.production);
+        let r = self.server.app.post(&path, self.owner(), body).await;
+        r.assert(StatusCode::CREATED, "");
+        self.ready(r.id_at("/latest_deployment/id")).await;
+        r.body
+    }
+
+    /// The names that the project has for the add-ons of an environment.
+    async fn names(&self, environment: Uuid) -> Vec<String> {
+        let r = self.server.app.get(&format!("/v1/environments/{environment}/addons"), self.owner()).await;
+        r.assert(StatusCode::OK, "");
+        let of = |addon: &Value| addon["names"].as_array().unwrap().clone();
+        let all = r.body["data"].as_array().unwrap().iter().flat_map(of);
+        all.map(|name| name["key"].as_str().unwrap().to_owned()).collect()
+    }
+}
+
+/// An add-on of one container that is spoken to at `address`.
+fn offered(server: &Server, slug: &str, address: &str) -> Value {
+    let file = "
+services:
+  store:
+    image: REGISTRY/acme/store:8
+    environment: { PASSWORD: '${STORE_PASSWORD}' }
+";
+    let settings = json!({
+        "name": slug, "description": "Something for a project", "category": "development", "tags": ["test"],
+        "website": "https://apps.example.com", "source": "https://github.com/example/apps", "memory": 80,
+        "values": { "STORE_PASSWORD": { "generate": "password" } },
+        "gives": { format!("{}_URL", slug.to_uppercase()): address },
+    });
+    server.entry(slug, "000000000001", &server.file(file), settings)
+}
+
+/// What the builder says of code that reads where its Redis is, and the password.
+fn cached() -> Value {
+    json!({ "addons": { "redis": { "CACHE_HOST": "host", "CACHE_PASSWORD": "password" } } })
+}
+
+/// Variables that somebody has to say.
+fn asked(keys: &[&str]) -> Value {
+    keys.iter().map(|key| json!({ "key": key, "example": "" })).collect()
 }
 
 /// What the builder says of a new Laravel project.
@@ -295,6 +348,142 @@ async fn a_preview_has_keys_of_its_own() {
     assert_eq!(of_preview["GREETING"], "hi");
     assert_ne!(of_preview["APP_KEY"], of_staging["APP_KEY"]);
     assert_ne!(of_preview["DATABASE_URL"], of_staging["DATABASE_URL"]);
+}
+
+/// The code is there first: whoever adds a Redis then says nothing about names, and has those that the code reads.
+#[tokio::test]
+async fn an_add_on_has_the_names_that_the_code_reads() {
+    let shop = Shop::start().await;
+    shop.offers().await;
+    let first = shop.deploys(shop.production, cached()).await;
+    let needs = json!({
+        "made": [], "database": null, "disk": false, "variables": [], "build": [],
+        "addons": [{ "slug": "redis", "variables": { "CACHE_HOST": "host", "CACHE_PASSWORD": "password" } }],
+    });
+    assert_eq!(first["needs"], needs);
+
+    let names = json!([
+        { "key": "CACHE_HOST", "part": "host", "text": "redis" },
+        { "key": "CACHE_PASSWORD", "part": "password", "text": "••••••••" },
+    ]);
+    let check = format!("/v1/environments/{}/addons/check", shop.production);
+    let r = shop.server.app.post(&check, shop.owner(), json!({ "slug": "redis" })).await;
+    assert_eq!(r.body["names"], names, "{}", r.text);
+    let none = json!({ "slug": "redis", "names": {} });
+    assert_eq!(shop.server.app.post(&check, shop.owner(), none).await.body["names"], json!([]));
+    assert_eq!(shop.adds(json!({ "slug": "redis" })).await["names"], names);
+
+    let second = shop.deploys(shop.production, cached()).await;
+    let needs = json!({
+        "made": [], "database": null, "disk": false, "addons": [], "variables": [], "build": [],
+    });
+    assert_eq!(second["needs"], needs);
+    let has = shop.container(&second).await["secret_env"].clone();
+    assert_eq!((&has["CACHE_HOST"], &has["CACHE_PASSWORD"]), (&json!("redis"), &json!(password(&has["REDIS_URL"]))));
+}
+
+/// The add-on is there first: the deployment that brings the code gives it the names, and has them itself.
+#[tokio::test]
+async fn a_deployment_gives_an_add_on_the_names_of_its_code() {
+    let shop = Shop::start().await;
+    shop.offers().await;
+    let (app, production) = (&shop.server.app, shop.production);
+    let redis = shop.adds(json!({ "slug": "redis" })).await;
+    assert_eq!(redis["names"], json!([]));
+
+    // Somebody has said where the project's Redis is. It is another one, and gets no password of this one.
+    shop.server.sets(production, "CACHE_HOST", Some("redis.example.com")).await;
+    let d = shop.deploys(production, cached()).await;
+    let needs = &d["needs"];
+    assert_eq!((&needs["made"], &needs["addons"]), (&json!([]), &json!([])));
+    assert_eq!(needs["variables"], asked(&["CACHE_PASSWORD"]));
+    shop.server.sets(production, "CACHE_HOST", None).await;
+
+    // Whoever has to say yes reads what is given, and nothing is given before.
+    let (_, token) = app.create_token(shop.owner(), shop.server.owner.workspace_id, &["deployments:write"], None).await;
+    let mut code = cached();
+    code["addons"]["mysql"] = json!({ "DATABASE_URL": "url" });
+    let id = shop.builds(&token, production, json!({}), code.clone()).await;
+    let d = shop.server.finish(id).await;
+    assert_eq!(d["status"], "awaiting_approval", "{d}");
+    let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
+    let seen = app.get(&approval, shop.owner()).await.text;
+    let made = "; makes what the project needs: CACHE_HOST of redis, CACHE_PASSWORD of redis\"";
+    assert!(seen.contains(made), "{seen}");
+    assert!(shop.names(production).await.is_empty());
+    app.post_empty(&format!("{approval}/approve"), shop.owner()).await.assert(StatusCode::OK, "");
+    let d = shop.ready(id).await;
+    let missing = json!([{ "slug": "mysql", "variables": { "DATABASE_URL": "url" } }]);
+    let needs = &d["needs"];
+    assert_eq!((&needs["made"], &needs["addons"]), (&json!(["CACHE_HOST", "CACHE_PASSWORD"]), &missing));
+    assert_eq!(needs["variables"], json!([]));
+    let has = shop.container(&d).await["secret_env"].clone();
+    assert_eq!((&has["CACHE_HOST"], &has["CACHE_PASSWORD"]), (&json!("redis"), &json!(password(&has["REDIS_URL"]))));
+    let audit = format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id);
+    let audit = app.get(&audit, shop.owner()).await;
+    let changed = audit.body["data"].as_array().unwrap().iter().find(|event| event["action"] == "addon.changed");
+    let changed = changed.unwrap_or_else(|| panic!("{}", audit.text));
+    assert_eq!(changed["metadata"]["names"], json!({ "CACHE_HOST": "host", "CACHE_PASSWORD": "password" }));
+    assert_eq!(changed["metadata"]["reason"], "Deployment #2 needs it (Laravel).");
+    assert!(!audit.text.contains(password(&has["REDIS_URL"])));
+
+    // Newer code reads more, and has one name for both. Those of before stay, for what is rolled back to.
+    let mysql = shop.adds(json!({ "slug": "mysql" })).await;
+    assert_eq!(mysql["names"][0]["key"], "DATABASE_URL");
+    let newer = json!({ "addons": {
+        "mysql": { "DATABASE_URL": "url", "DB_PORT": "port", "PASSWORD": "password" },
+        "redis": { "CACHE_HOST": "host", "CACHE_PORT": "port", "PASSWORD": "password", "REDIS_URL": "url" },
+    } });
+    let d = shop.deploys(production, newer).await;
+    assert_eq!(d["needs"]["made"], json!(["DB_PORT", "PASSWORD", "CACHE_PORT"]));
+    assert_eq!((&d["needs"]["addons"], &d["needs"]["variables"]), (&json!([]), &json!([])));
+    let has = shop.container(&d).await["secret_env"].clone();
+    assert_eq!(has["PASSWORD"], password(&has["DATABASE_URL"]));
+    assert_eq!((&has["DB_PORT"], &has["CACHE_PORT"]), (&json!("3306"), &json!("6379")));
+    let all = ["DATABASE_URL", "DB_PORT", "PASSWORD", "CACHE_HOST", "CACHE_PASSWORD", "CACHE_PORT"];
+    assert_eq!(shop.names(production).await, all);
+    assert_eq!(shop.deploys(production, cached()).await["needs"]["made"], json!([]));
+}
+
+/// With two of a kind nobody knows which one is meant, until somebody says it.
+#[tokio::test]
+async fn nobody_guesses_which_add_on_is_meant() {
+    let shop = Shop::start().await;
+    shop.offers().await;
+    let first = shop.adds(json!({ "slug": "redis", "name": "sessions" })).await;
+    let second = shop.adds(json!({ "slug": "redis", "name": "jobs" })).await;
+    let d = shop.deploys(shop.production, cached()).await;
+    let needs = &d["needs"];
+    assert_eq!((&needs["made"], &needs["addons"]), (&json!([]), &json!([])));
+    assert_eq!(needs["variables"], asked(&["CACHE_HOST", "CACHE_PASSWORD"]));
+
+    // From then on they are what was said, also when only one is left.
+    let app = &shop.server.app;
+    let of = |addon: &Value| format!("/v1/addons/{}", addon["id"].as_str().unwrap());
+    let r = app.patch(&of(&second), shop.owner(), json!({ "names": { "CACHE_HOST": "host" } })).await;
+    r.assert(StatusCode::OK, "");
+    let r = app.delete_json(&of(&first), shop.owner(), json!({ "confirm_name": "sessions" })).await;
+    r.assert(StatusCode::NO_CONTENT, "");
+    let d = shop.deploys(shop.production, cached()).await;
+    assert_eq!((&d["needs"]["made"], &d["needs"]["variables"]), (&json!([]), &asked(&["CACHE_PASSWORD"])));
+    assert_eq!(shop.container(&d).await["secret_env"]["CACHE_HOST"], "jobs");
+}
+
+/// The code of a branch may read other names than that of production.
+#[tokio::test]
+async fn a_preview_gives_the_names_to_its_own_add_on() {
+    let shop = Shop::start().await;
+    shop.offers().await;
+    shop.adds(json!({ "slug": "redis" })).await;
+    let branch = json!({ "preview": { "branch": "try" } });
+    let id = shop.builds(shop.owner(), shop.production, branch, cached()).await;
+    let d = shop.ready(id).await;
+    assert_eq!(d["needs"]["made"], json!(["CACHE_HOST", "CACHE_PASSWORD"]), "{d}");
+    let preview = d["environment_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(shop.names(preview).await, ["CACHE_HOST", "CACHE_PASSWORD"]);
+    assert!(shop.names(shop.production).await.is_empty());
+    let has = shop.container(&d).await["secret_env"].clone();
+    assert_eq!((&has["CACHE_HOST"], &has["CACHE_PASSWORD"]), (&json!("redis"), &json!(password(&has["REDIS_URL"]))));
 }
 
 /// A build sees what a framework writes into its pages, what somebody has chosen, and what the project's file lists.

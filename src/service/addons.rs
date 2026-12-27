@@ -6,7 +6,7 @@
 //! Locks: the environment that it is added to, then that one's project, then the environment that it is inside. What
 //! writes variables of the first takes no lock of the last afterwards.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use oxa_compose::{Kind, Plan, Question, service_name};
 use serde::de::DeserializeOwned;
@@ -22,7 +22,7 @@ use crate::apps::source::{Draft, Source, Values, names_of};
 use crate::apps::views::{self, AppCheck, AppQuestion, NewerRevision, Space};
 use crate::compute::config::{ServiceConfig, is_service_name};
 use crate::compute::model::{MAX_KEYS, SummaryDeployment, keys, values};
-use crate::compute::needs::Names;
+use crate::compute::needs::{Names, Wants};
 use crate::compute::spec;
 use crate::crypto::{Aad, Sealed, new_project_ref};
 use crate::domain::{Actor, AddonPreviews, ApprovalAction, EnvironmentKind};
@@ -1273,6 +1273,108 @@ async fn like(conn: &mut PgConnection, state: &AppState, addon: AddonRow) -> App
     app.refuse(&Space::default())?;
     let naming = Naming::Free { names: addon.names, said: addon.names_said };
     Ok(New { app, name, wished: Keys::new(), had: addon.variables, naming, previews: AddonPreviews::Own })
+}
+
+// ------------------------------------------------------------------ what the code reads
+
+/// What an environment has for the servers that the code of its project works with ([`Wants::addons`]).
+#[derive(Default)]
+pub struct ForCode {
+    /// The kinds of which there is one at least.
+    pub kinds: BTreeSet<&'static str>,
+    /// The names that the code has and an add-on can have, beside those that it has. Nobody has been asked which one is
+    /// meant, so there are none for a kind of which there are two, nor for one whose names somebody has said.
+    names: Vec<(AddonRow, Names)>,
+}
+
+impl ForCode {
+    /// In words for whoever says yes: `CACHE_HOST of redis`.
+    pub fn told(&self) -> Vec<String> {
+        let of = |(addon, names): &(AddonRow, Names)| {
+            names.keys().map(|name| format!("{name} of {}", addon.name)).collect::<Vec<_>>()
+        };
+        self.names.iter().flat_map(of).collect()
+    }
+}
+
+/// Looks at the add-ons of an environment for the code of its next deployment.
+pub async fn for_code(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    wants: &Wants,
+) -> AppResult<ForCode> {
+    let mut found = ForCode::default();
+    if wants.addons.is_empty() {
+        return Ok(found);
+    }
+    let mut of_a_kind: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for addon in repo::addons::of_environment(&mut *conn, environment_id).await? {
+        if addon.removed_at.is_none() {
+            let values = addon_variables::own(&mut *conn, state, &addon).await?;
+            if let Some(kind) = addon_names::kind(addon_variables::read(&values)) {
+                found.kinds.insert(kind);
+                of_a_kind.entry(kind).or_default().push((addon, values));
+            }
+        }
+    }
+    // Two kinds can have one name: the first one has it then.
+    let mut new = BTreeSet::new();
+    for (kind, mut all) in of_a_kind {
+        let Some((addon, values)) = all.pop().filter(|(addon, _)| all.is_empty() && !addon.names_said) else {
+            continue;
+        };
+        let Some(names) = wants.addons.get(kind) else { continue };
+        let mut taken = addon_variables::taken(&mut *conn, environment_id, Some(addon.id)).await?;
+        taken.extend(new.iter().cloned());
+        let mut names = Given::new(addon_variables::read(&values), &addon.variables, &taken).free(names);
+        names.retain(|name, _| !addon.names.contains_key(name));
+        new.extend(names.keys().cloned());
+        if !names.is_empty() {
+            found.names.push((addon, names));
+        }
+    }
+    Ok(found)
+}
+
+/// Holds the environments that the add-ons of an environment run in: whoever writes what one gives does it under this
+/// lock. The caller holds the environment itself, and has written none of its variables yet.
+pub async fn hold_inside(conn: &mut PgConnection, environment_id: Uuid) -> AppResult<()> {
+    let addons = repo::addons::of_environment(&mut *conn, environment_id).await?;
+    let mut inside: Vec<Uuid> = addons.iter().map(|addon| addon.inside_id).collect();
+    inside.sort();
+    for id in inside {
+        repo::compute::lock_environment(&mut *conn, id).await?;
+    }
+    Ok(())
+}
+
+/// Gives the names, and answers with them. The caller holds the environments ([`hold_inside`]).
+pub async fn give_names(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    found: ForCode,
+) -> AppResult<Vec<String>> {
+    let mut given = Vec::new();
+    for (addon, new) in found.names {
+        let mut names = addon.names.clone();
+        names.extend(new.clone());
+        // A savepoint: somebody who sets one of them at this moment has it, and the deployment goes on.
+        let mut attempt = conn.begin().await?;
+        match addon_variables::rename(&mut attempt, state, &addon, &addon.variables, &names).await {
+            Ok(()) => attempt.commit().await?,
+            Err(err) if err.status().is_server_error() => return Err(err),
+            Err(_) => {
+                attempt.rollback().await?;
+                continue;
+            }
+        }
+        let inside = repo::compute::environment(&mut *conn, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
+        say(&mut *conn, audit, &inside, "addon.changed", json!({ "names": names }), None).await?;
+        given.extend(new.into_keys());
+    }
+    Ok(given)
 }
 
 // ------------------------------------------------------------------ what waits for a yes

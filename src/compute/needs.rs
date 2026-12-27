@@ -1,6 +1,7 @@
 //! What a project needs beside its code (compute.md "What a project needs beside its code"). The builder finds it in
 //! the source and reports it. The first deployment that says so gets what nobody has to be asked for: random keys, the
-//! environment's database, and the names that the project has for its address. The rest is said on the deployment.
+//! environment's database, and the names that the project has for its address and for those of the add-ons that are
+//! there. The rest is said on the deployment.
 //!
 //! The report is somebody else's text, so it is checked here. What a person has set is never touched.
 
@@ -18,7 +19,7 @@ use crate::error::{AppError, AppResult};
 use crate::repo;
 use crate::repo::compute::{DeploymentRow, EnvRow};
 use crate::service::addon_variables::is_ours;
-use crate::service::{AuditCtx, databases, variables};
+use crate::service::{AuditCtx, addons, databases, variables};
 use crate::state::AppState;
 use crate::validation::is_variable_key;
 
@@ -148,6 +149,7 @@ pub async fn will_make(
         all.push("a PostgreSQL database".to_owned());
     }
     all.extend(wants.secrets.keys().filter(|name| !has.contains_key(*name)).cloned());
+    all.extend(addons::for_code(conn, state, env.id, wants).await?.told());
     Ok(all)
 }
 
@@ -167,13 +169,14 @@ pub async fn settle(
         all => format!("Deployment #{} needs it ({}).", d.number, all.join(", ")),
     };
     let audit = AuditCtx { actor: d.created_by(), ip: None, reason: Some(reason.into()) };
+    addons::hold_inside(&mut *conn, env.id).await?;
     let has = repo::variables::keys(&mut *conn, env.id).await?;
     let mut needs = DeploymentNeeds { disk: wants.disk, ..DeploymentNeeds::default() };
     let mut asked = wants.variables.clone();
+    let ask = |name: &String| NeededVariable { key: name.clone(), example: String::new() };
 
     // The database goes first: whoever gives it another password locks it before the variables too.
     if let Some(names) = &wants.database {
-        let ask = |name: &String| NeededVariable { key: name.clone(), example: String::new() };
         if wants.has_address(&has) {
             needs.database = Some("there".to_owned());
             asked.extend(names.keys().map(ask));
@@ -196,11 +199,16 @@ pub async fn settle(
             needs.made.push(name.clone());
         }
     }
+    let there = addons::for_code(&mut *conn, state, env.id, wants).await?;
     for (slug, names) in &wants.addons {
-        if !names.iter().any(|(name, part)| is_address(part) && has.contains_key(name)) {
+        if there.kinds.contains(slug.as_str()) {
+            // What it cannot give stays somebody's to say.
+            asked.extend(names.keys().map(ask));
+        } else if !names.iter().any(|(name, part)| is_address(part) && has.contains_key(name)) {
             needs.addons.push(NeededAddon { slug: slug.clone(), variables: names.clone() });
         }
     }
+    needs.made.extend(addons::give_names(&mut *conn, state, &audit, there).await?);
     let known = |key: &String| has.contains_key(key) || needs.made.contains(key) || wants.secrets.contains_key(key);
     let mut said = BTreeSet::new();
     needs.variables = asked.into_iter().filter(|asked| !known(&asked.key) && said.insert(asked.key.clone())).collect();

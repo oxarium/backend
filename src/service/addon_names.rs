@@ -69,8 +69,14 @@ impl<'a> Address<'a> {
     }
 }
 
+/// The kind of an add-on, as the builder calls it ([`Wants::addons`]). `gives`: what its own variables say, by their
+/// names in the catalogue.
+pub fn kind<'a>(gives: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<&'static str> {
+    Address::of(gives)?.kind()
+}
+
 /// What each of the names says: `(name, part, text)`. One whose part the address does not have is not among them.
-/// `gives`: what the add-on's own variables say, by their names in the catalogue.
+/// `gives`: as of [`kind`].
 pub fn texts<'a>(
     gives: impl IntoIterator<Item = (&'a str, &'a str)>,
     names: &'a Names,
@@ -111,7 +117,7 @@ pub struct Given<'a> {
 }
 
 impl<'a> Given<'a> {
-    /// `gives`: as of [`texts`]. `keys`: what these are called there.
+    /// `gives`: as of [`kind`]. `keys`: what these are called there.
     pub fn new(
         gives: impl IntoIterator<Item = (&'a str, &'a str)>,
         keys: &'a Keys,
@@ -206,14 +212,13 @@ mod tests {
 
     #[test]
     fn the_kind_of_one() {
-        let kind = |gives: &[(&'static str, &'static str)]| Address::of(gives.iter().copied())?.kind();
-        assert_eq!(kind(&[("REDIS_URL", REDIS)]), Some("redis"));
-        assert_eq!(kind(&MYSQL), Some("mysql"));
-        assert_eq!(kind(&[("MONGODB_URI", "mongodb://mongo:27017")]), Some("mongodb"));
-        assert_eq!(kind(&[("QDRANT_API_KEY", "key"), ("QDRANT_URL", "http://qdrant:6333")]), None);
-        assert_eq!(kind(&[("HOST", "redis")]), None);
+        assert_eq!(kind([("REDIS_URL", REDIS)]), Some("redis"));
+        assert_eq!(kind(MYSQL), Some("mysql"));
+        assert_eq!(kind([("MONGODB_URI", "mongodb://mongo:27017")]), Some("mongodb"));
+        assert_eq!(kind([("QDRANT_API_KEY", "key"), ("QDRANT_URL", "http://qdrant:6333")]), None);
+        assert_eq!(kind([("HOST", "redis")]), None);
         // The first of several, by their names.
-        assert_eq!(kind(&[("B", REDIS), ("A", "mysql://mysql")]), Some("mysql"));
+        assert_eq!(kind([("B", REDIS), ("A", "mysql://mysql")]), Some("mysql"));
     }
 
     #[test]
