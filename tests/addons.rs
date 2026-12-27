@@ -401,6 +401,35 @@ async fn what_is_added_runs_beside_the_projects_own_code() {
 // ------------------------------------------------------------------ names
 
 #[tokio::test]
+async fn a_projects_guide_for_agents_names_them() {
+    let shop = Shop::start().await;
+    let guide = async |environment: Uuid| {
+        let path = format!("/v1/projects/{}/agents.md?environment_id={environment}", shop.project);
+        let r = shop.server.app.get(&path, &shop.server.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.text
+    };
+    let none = guide(shop.production).await;
+    assert!(none.contains("## Add-ons\n\nNone yet. `oxa addons add redis` adds"), "{none}");
+
+    let cache = shop.adds(json!({ "slug": "cache", "variables": { "CACHE_URL": "SESSIONS" } })).await;
+    let some = guide(shop.production).await;
+    assert!(some.contains("- `cache` (Cache): gives `CACHE_LIMIT`, `SESSIONS`\n\n`oxa addons add redis`"), "{some}");
+    assert!(some.contains("- `SESSIONS` (from the add-on `cache`)\n"), "{some}");
+    for password in shop.gives(cache).await.into_values().filter(|value| value.contains("://")) {
+        assert!(!some.contains(&password), "{some}");
+    }
+    // A preview has its own, and gets no others.
+    let (preview, _) = shop.branch("new-shop").await;
+    let own = guide(preview).await;
+    assert!(own.contains("- `cache` (Cache): gives") && !own.contains("oxa addons add"), "{own}");
+
+    shop.removes(&shop.server.owner.auth, cache).await.assert(StatusCode::NO_CONTENT, "");
+    let gone = guide(shop.production).await;
+    assert!(gone.contains("None yet.") && !gone.contains("SESSIONS"), "{gone}");
+}
+
+#[tokio::test]
 async fn no_two_things_of_a_project_have_one_name() {
     let shop = Shop::start().await;
     let (app, owner) = (&shop.server.app, &shop.server.owner.auth);

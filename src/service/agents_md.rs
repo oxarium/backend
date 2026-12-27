@@ -14,7 +14,9 @@ use crate::error::{AppError, AppResult};
 use crate::principal::Caller;
 use crate::service::billing::products;
 use crate::service::repository::{self, RepositoryLink};
-use crate::service::{attributes, compute, databases, enduser_auth, environments, ledgers, projects, variables};
+use crate::service::{
+    addons, attributes, compute, databases, enduser_auth, environments, ledgers, projects, variables,
+};
 use crate::state::AppState;
 
 /// The lines `oxa agents-md` writes between in `AGENTS.md`.
@@ -84,6 +86,27 @@ fn deploying(link: &RepositoryLink) -> String {
     md
 }
 
+/// What runs beside the project's own services and what these get from it, and in production how more of it comes
+/// there: a preview gets what production has.
+fn added(addons: &[Value], production: bool) -> String {
+    let mut md = String::new();
+    for addon in addons {
+        let gives = addon.get("variables").and_then(Value::as_array).into_iter().flatten();
+        let gives: Vec<String> = gives.filter_map(|variable| s(variable, "key")).map(code).collect();
+        let (name, title) = (s(addon, "name").unwrap_or(""), s(addon, "title").unwrap_or("?"));
+        let _ = writeln!(md, "- {} ({}): gives {}", code(name), plain(title), gives.join(", "));
+    }
+    if production {
+        md += if addons.is_empty() { "None yet. " } else { "\n" };
+        md += "`oxa addons add redis` adds a Redis, and `oxa apps --addons` lists what else there is, such as MySQL \
+               or a queue. Its address and password are variables that the project's services have from their next \
+               start on.\n";
+    } else if addons.is_empty() {
+        md += "None in this environment.\n";
+    }
+    md
+}
+
 pub async fn render(
     state: &AppState,
     caller: &Caller,
@@ -110,6 +133,8 @@ pub async fn render(
     let runtimes: Vec<Value> = optional(compute::list_runtimes(state, caller, env_id).await)?
         .map(|v| v.iter().map(json).collect())
         .unwrap_or_default();
+    let addons: Option<Vec<Value>> = optional(addons::list(state, caller, env_id).await)?
+        .map(|v| v.iter().map(json).filter(|addon| s(addon, "removed_at").is_none()).collect());
     let link = optional(repository::get_link(state, caller, project_id).await)?;
     let vars: Option<Vec<Value>> =
         optional(variables::list(state, caller, env_id).await)?.map(|v| v.iter().map(json).collect());
@@ -189,6 +214,10 @@ pub async fn render(
         let _ = writeln!(md);
     }
 
+    if let Some(addons) = &addons {
+        let _ = writeln!(md, "## Add-ons\n\n{}", added(addons, production));
+    }
+
     if let Some(link) = &link {
         let _ = writeln!(md, "## Deploying\n\n{}\n", deploying(link));
     }
@@ -204,12 +233,12 @@ pub async fn render(
         }
         for v in vars {
             let managed = v.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            let _ = writeln!(
-                md,
-                "- {}{}",
-                code(s(v, "key").unwrap_or("")),
-                if managed { " (managed by the platform)" } else { "" }
-            );
+            let from = match v.get("addon").and_then(|addon| s(addon, "name")) {
+                Some(addon) => format!(" (from the add-on {})", code(addon)),
+                None if managed => " (managed by the platform)".to_owned(),
+                None => String::new(),
+            };
+            let _ = writeln!(md, "- {}{from}", code(s(v, "key").unwrap_or("")));
         }
         let _ = writeln!(md);
     }
