@@ -77,12 +77,16 @@ pub fn placed(row: &DatabaseRow) -> Placed {
 /// The backup windows of a database: its workspace's plan with platform
 /// billing on (database.md "Retention by plan"); on a self-hosted server
 /// [`self_host_windows`]; else none (the tier rules).
-pub async fn plan_windows(state: &AppState, row: &DatabaseRow) -> AppResult<Option<super::windows::Windows>> {
+pub async fn plan_windows(
+    db: impl sqlx::PgExecutor<'_>,
+    state: &AppState,
+    row: &DatabaseRow,
+) -> AppResult<Option<super::windows::Windows>> {
     if !state.config.cloud() {
         return Ok(Some(self_host_windows(state)));
     }
     let Some(workspace_id) = row.workspace_id.filter(|_| state.config.platform.enabled) else { return Ok(None) };
-    let periods = crate::platform::usage::periods(&state.db, workspace_id).await?;
+    let periods = crate::platform::usage::periods(db, workspace_id).await?;
     Ok(Some(super::windows::at(&periods, time::OffsetDateTime::now_utc())))
 }
 
@@ -169,7 +173,7 @@ pub async fn respec_learned(state: &AppState) {
 /// caller); returns the bumped node generations.
 pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid) -> AppResult<Vec<(Uuid, i64)>> {
     let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
-    let windows = plan_windows(state, &row).await?;
+    let windows = plan_windows(&mut *conn, state, &row).await?;
     repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let instances = repo::databases::instances_of(conn, database_id).await?;
     if instances.is_empty() {
@@ -274,7 +278,7 @@ pub(super) async fn create_instance(
     let ingress = repo::databases::stored_ingress(&mut *conn).await?;
     let id = Uuid::now_v7();
     let volume_id = Uuid::now_v7();
-    let windows = plan_windows(state, row).await?;
+    let windows = plan_windows(&mut *conn, state, row).await?;
     repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let versions = repo::fleet::agent_versions(&mut *conn, &[node_id]).await?;
     let left = crate::db::storage::woken_from(state, row);
