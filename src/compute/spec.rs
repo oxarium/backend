@@ -63,6 +63,10 @@ pub struct SpecInput<'a> {
     pub service_name: &'a str,
     pub kind: ServiceKind,
     pub environment_id: Uuid,
+    /// The environment whose containers reach this one: its own, and for one of an add-on the one that it was added to.
+    pub network: Uuid,
+    /// Whether that environment has add-ons: a service of the project's own code finds them there by their names.
+    pub joins: bool,
     pub environment_name: &'a str,
     pub environment_kind: EnvironmentKind,
     pub project_id: Uuid,
@@ -163,7 +167,7 @@ pub fn build(i: &SpecInput<'_>) -> Value {
             "deployment_id": i.deployment_id,
             "kind": i.kind,
         },
-        "isolation": { "group": i.environment_id, "ingress_from": ingress, "egress_routers": egress },
+        "isolation": { "group": i.network, "ingress_from": ingress, "egress_routers": egress },
         "hosts": hosts,
         "schedule": schedule,
     });
@@ -177,6 +181,8 @@ pub fn build(i: &SpecInput<'_>) -> Value {
     }
     if let Some(compose) = i.config.compose.as_deref() {
         as_its_file_says(&mut spec, i, compose);
+    } else if i.joins && !is_static {
+        spec["stack"] = json!({ "id": i.network, "joins": true });
     }
     spec
 }
@@ -205,7 +211,7 @@ fn as_its_file_says(spec: &mut Value, i: &SpecInput<'_>, compose: &Compose) {
     if let Some(max) = compose.memory_max_bytes {
         spec["resources"]["memory_max_bytes"] = json!(max);
     }
-    spec["stack"] = json!({ "id": i.environment_id, "names": compose.names });
+    spec["stack"] = json!({ "id": i.network, "names": compose.names });
     if let Some(router) = Routers::pick(&i.routers.db, i.instance_id) {
         for name in &compose.databases {
             spec["hosts"][name.as_str()] = json!(router);
@@ -213,9 +219,24 @@ fn as_its_file_says(spec: &mut Value, i: &SpecInput<'_>, compose: &Compose) {
     }
 }
 
-/// Whether a spec is one of a container from a compose file.
+/// Whether a spec is one of a container from a compose file. One of the project's own code that only [`joins`] the
+/// network of such containers is otherwise as without it.
 pub fn of_a_stack(spec: &Value) -> bool {
-    spec.get("stack").is_some_and(Value::is_object)
+    spec.get("stack").is_some_and(Value::is_object) && !joins(spec)
+}
+
+/// Whether it finds the add-ons of its environment by their names, which it does on their server only.
+pub fn joins(spec: &Value) -> bool {
+    spec.pointer("/stack/joins").and_then(Value::as_bool).unwrap_or_default()
+}
+
+/// What an agent that does not know how to join gets: it would refuse the whole instance.
+pub fn alone(spec: &mut Value) {
+    if joins(spec)
+        && let Some(spec) = spec.as_object_mut()
+    {
+        spec.remove("stack");
+    }
 }
 
 /// The deployment an app instance's spec belongs to (`None`: not an app
@@ -237,6 +258,15 @@ pub fn seal_env(
     let sealed = keyring.seal(&plain, Aad::DeploymentEnv { deployment_id });
     plain.fill(0);
     sealed
+}
+
+/// Opens the variables that a release took.
+pub fn open_env(keyring: &Keyring, (deployment_id, key_id, blob): &SealedRow) -> AppResult<BTreeMap<String, String>> {
+    let mut plain = keyring.open(key_id, blob, Aad::DeploymentEnv { deployment_id: *deployment_id })?;
+    // What serde says can have a value in it.
+    let env = serde_json::from_slice(&plain).map_err(|_| AppError::internal("the variables of a release"));
+    plain.fill(0);
+    env
 }
 
 /// Opens every variable of an environment (for a release's snapshot).
@@ -356,6 +386,8 @@ mod tests {
             service_name: "api",
             kind,
             environment_id: Uuid::from_u128(3),
+            network: Uuid::from_u128(3),
+            joins: false,
             environment_name: "production",
             environment_kind: EnvironmentKind::Production,
             project_id: Uuid::from_u128(4),
@@ -401,6 +433,12 @@ mod tests {
         assert_eq!(spec["resources"], resources);
         assert_eq!(spec["stack"], json!({ "id": spec["isolation"]["group"], "names": ["db", "database"] }));
         assert_eq!(spec["hosts"]["pg"], "10.90.0.4", "the database that it is given");
+        // One of an add-on is reached where it was added, and its logs are its own.
+        let added = SpecInput { network: Uuid::from_u128(9), ..input(&config, &routers, &names, ServiceKind::Worker) };
+        let added = build(&added);
+        assert_eq!(added["stack"], json!({ "id": Uuid::from_u128(9), "names": ["db", "database"] }));
+        assert_eq!(added["isolation"]["group"], json!(Uuid::from_u128(9)));
+        assert_eq!(added["service"]["environment_id"], spec["service"]["environment_id"]);
 
         // The rest is added when the state is sent.
         let own = json!({ "secret_env": { "A": "b" }, "health_command": ["pg_isready"], "hostname": "db" });
@@ -430,6 +468,29 @@ mod tests {
         let page = build(&input(&config, &routers, &names, ServiceKind::Web));
         assert_eq!((&page["health"]["port"], &page["health"]["start_timeout_s"]), (&json!(3000), &json!(400)));
         assert_eq!(page["env"], json!({}));
+    }
+
+    #[test]
+    fn a_service_that_finds_what_was_added_is_otherwise_as_without_it() {
+        let (config, names) = (ServiceConfig::default(), vec!["web".to_owned()]);
+        let routers = Routers { http: vec!["10.90.0.3".into()], db: vec!["10.90.0.4".into()], edge: None };
+        let of = |joins: bool, runtime: &'static str| {
+            build(&SpecInput { joins, runtime, ..input(&config, &routers, &names, ServiceKind::Web) })
+        };
+        let (mut with, without) = (of(true, CONTAINER_RUNTIME), of(false, CONTAINER_RUNTIME));
+        assert_eq!(with["stack"], json!({ "id": Uuid::from_u128(3), "joins": true }));
+        assert!(joins(&with) && !of_a_stack(&with) && !joins(&without));
+        // An agent from before gets it without a word about that.
+        alone(&mut with);
+        assert_eq!(with, without);
+        assert_eq!(of(true, STATIC_RUNTIME), of(false, STATIC_RUNTIME), "files look for nobody");
+
+        // A container of a compose file has its own names there, and keeps them.
+        let config = ServiceConfig { compose: Some(Box::default()), ..ServiceConfig::default() };
+        let mut spec = build(&SpecInput { joins: true, ..input(&config, &routers, &names, ServiceKind::Worker) });
+        alone(&mut spec);
+        assert_eq!(spec["stack"], json!({ "id": Uuid::from_u128(3), "names": [] }));
+        assert!(of_a_stack(&spec) && !joins(&spec));
     }
 
     #[test]

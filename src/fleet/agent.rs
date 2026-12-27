@@ -533,6 +533,9 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
         inject_database_memory(state, &mut instances, node.agent_version.as_deref(), node.memory_bytes);
         inject_app_memory(&mut instances, node.pool, node.memory_bytes);
+        if !crate::fleet::agent_knows(node.agent_version.as_deref(), crate::fleet::JOINS_SINCE) {
+            instances.iter_mut().for_each(|inst| crate::compute::spec::alone(&mut inst.spec));
+        }
         // Leaves out a build whose source is not to be had.
         crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances

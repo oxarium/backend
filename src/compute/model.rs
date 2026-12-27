@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::db::user_migrations::MAX_FILES;
 use crate::domain::{Actor, DeploymentStatus, ServiceKind, ServiceTier};
 use crate::http::first;
+use crate::models::AddonRef;
 
 // ------------------------------------------------------------------ services
 
@@ -104,6 +105,8 @@ pub struct ServiceRuntime {
     /// Of a compose file: it has done its work, and has no container before the next deployment.
     pub ended: bool,
     pub deployment_id: Option<Uuid>,
+    /// It is a part of this add-on, and not of the project's own code.
+    pub addon: Option<AddonRef>,
     pub image: Option<String>,
     pub url: Option<String>,
     pub internal_host: Option<String>,
@@ -215,6 +218,8 @@ pub struct Deployment {
     pub awaited_images: Option<AwaitedImages>,
     pub approval_id: Option<Uuid>,
     pub schema_newer: bool,
+    /// It starts this add-on.
+    pub addon: Option<AddonRef>,
     pub created_by: Actor,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -337,6 +342,8 @@ pub struct ServiceCommand {
 pub const MAX_VALUES: usize = 200;
 /// Services of an app that one request decides about.
 pub const MAX_MANAGED: usize = 30;
+/// Variables of an add-on that one request names.
+pub const MAX_KEYS: usize = 30;
 
 pub fn values<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
     first::by_name(from, MAX_VALUES)
@@ -344,6 +351,10 @@ pub fn values<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<Stri
 
 pub fn managed<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, bool>>, D::Error> {
     first::by_name(from, MAX_MANAGED)
+}
+
+pub fn keys<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    first::by_name(from, MAX_KEYS)
 }
 
 /// Deliberately no `Debug`: people paste passwords into compose files.

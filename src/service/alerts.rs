@@ -399,12 +399,8 @@ fn filters(v: &mut Validator, rules: Option<&Value>, projects: Option<&Value>) -
 
 async fn check_projects(state: &AppState, workspace_id: Uuid, ids: Option<&Vec<Uuid>>) -> AppResult<()> {
     let Some(ids) = ids.filter(|ids| !ids.is_empty()) else { return Ok(()) };
-    let found: i64 = sqlx::query_scalar("SELECT count(*) FROM projects WHERE workspace_id = $1 AND id = ANY($2)")
-        .bind(workspace_id)
-        .bind(ids)
-        .fetch_one(&state.db)
-        .await?;
-    if usize::try_from(found).unwrap_or(0) != ids.len() {
+    let found = crate::repo::projects::ids_in_workspace(&state.db, workspace_id, ids).await?;
+    if found.len() != ids.len() {
         return Err(AppError::field("project_ids", "not_found"));
     }
     Ok(())

@@ -7,9 +7,10 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::policy::{Action, workspace_access};
+use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo;
+use crate::service::compute::compute_access;
 use crate::service::databases::{metrics_range, state_spans};
 use crate::state::AppState;
 
@@ -20,13 +21,10 @@ pub async fn metrics(
     environment_id: Uuid,
     range: Option<&str>,
 ) -> AppResult<Value> {
-    let service = repo::compute::service(&state.db, service_id).await?.ok_or_else(AppError::not_found)?;
-    let access = workspace_access(&state.db, &caller.principal, service.workspace_id).await?;
-    access.ensure_project_visible(service.project_id)?;
-    access.require_in_project(Action::MetricsRead, service.project_id)?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
+    access.require_in_project(Action::MetricsRead, env.project_id)?;
     let (span, step) = metrics_range(range)?;
-    let runtime =
-        repo::compute::runtime(&state.db, environment_id, service_id).await?.ok_or_else(AppError::not_found)?;
+    let runtime = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     let points = span.whole_seconds() / step;
     let now = OffsetDateTime::now_utc();
     let last = now.unix_timestamp() - now.unix_timestamp().rem_euclid(step);

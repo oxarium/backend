@@ -25,9 +25,10 @@ use crate::compute::model::{
 };
 use crate::compute::{builds, ensure_enabled, spec};
 use crate::db::user_migrations;
-use crate::domain::{Actor, ActorType, DeploymentStatus, EnvironmentKind, ServiceKind};
+use crate::domain::{Actor, ActorType, ApprovalStatus, DeploymentStatus, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
+use crate::models::AddonRef;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo::audit::Resource;
@@ -35,6 +36,7 @@ use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeR
 use crate::repo::{self};
 use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
+use crate::service::projects::access_within;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest, parse_uuid};
 
@@ -64,12 +66,16 @@ fn build_view(row: &DeploymentServiceRow) -> DeploymentBuild {
 fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment {
     let row = shown.row;
     let created_by = row.created_by();
+    // An add-on is a part of the project that it was added to.
+    let added = shown.added.map(|added| added.0);
+    let (project_id, environment_id) =
+        added.as_ref().map_or((row.project_id, row.environment_id), |added| (added.project_id, added.environment_id));
     Deployment {
         builds: services.iter().filter(|s| s.deployment_id == row.id).map(build_view).collect(),
         id: row.id,
         number: row.number,
-        project_id: row.project_id,
-        environment_id: row.environment_id,
+        project_id,
+        environment_id,
         status: row.status,
         status_message: row.status_message,
         status_detail: row.status_detail,
@@ -85,6 +91,7 @@ fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment
         awaited_images: shown.awaited_images.map(|awaited| awaited.0),
         approval_id: row.approval_id,
         schema_newer: row.schema_newer,
+        addon: added.map(|added| AddonRef { id: added.id, name: added.name }),
         created_by,
         created_at: row.created_at,
         started_at: row.started_at,
@@ -101,7 +108,7 @@ async fn load_view(state: &AppState, id: Uuid) -> AppResult<Deployment> {
 async fn deployment_access(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(DeploymentRow, Access)> {
     let row = repo::compute::deployment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
     let access = workspace_access(&state.db, &caller.principal, row.workspace_id).await?;
-    access.ensure_project_visible(row.project_id)?;
+    let access = access_within(state, access, row.project_id).await?;
     Ok((row, access))
 }
 
@@ -112,17 +119,26 @@ pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deplo
     load_view(state, id).await
 }
 
+/// Those of the environment itself, or those of one of its add-ons.
 pub async fn list(
     state: &AppState,
     caller: &Caller,
     environment_id: Uuid,
+    addon_id: Option<Uuid>,
     status: Option<DeploymentStatus>,
     page: PageRequest,
 ) -> AppResult<Page<Deployment>> {
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
-    let rows = repo::compute::deployments_page(&state.db, env.id, status, page.before, page.fetch_limit()).await?;
+    let of = match addon_id {
+        None => env.id,
+        Some(id) => {
+            let addon = repo::addons::get(&state.db, id).await?.filter(|addon| addon.environment_id == env.id);
+            addon.ok_or_else(AppError::not_found)?.inside_id
+        }
+    };
+    let rows = repo::compute::deployments_page(&state.db, of, status, page.before, page.fetch_limit()).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.row.id).collect();
     let services = repo::compute::deployment_services(&state.db, &ids).await?;
     let page = Page::from_rows(rows, page, |r| r.row.id);
@@ -190,7 +206,7 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
     }
     // A deploy starts the project: the account's active Free projects (prd.md "Cloud plans").
     if plan.failure.is_none() {
-        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.project_id).await?;
+        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.shown_project()).await?;
     }
     let (status, message, detail) = match &plan.failure {
         Some((message, detail)) => (DeploymentStatus::Failed, Some(*message), Some(detail.as_str())),
@@ -664,6 +680,9 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
             let (there, most) = repo::compute::service_room(&mut *tx, env.project_id).await?;
             let too_many = !resolved.create.is_empty()
                 && there.saturating_add(i64::try_from(resolved.create.len()).unwrap_or(i64::MAX)) > most;
+            let new: Vec<&str> = resolved.create.iter().map(|(name, ..)| name.as_str()).collect();
+            let taken =
+                if new.is_empty() { None } else { repo::addons::have_name(&mut *tx, env.project_id, &new).await? };
             if input.fill.is_some() && (!unknown.is_empty() || too_many) {
                 // Nobody waits for an answer: the built deployment fails.
                 let detail = match unknown.first() {
@@ -683,6 +702,12 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                 return Err(AppError::validation(unknown));
             } else if too_many {
                 return Err(crate::service::compute::too_many_services(most));
+            } else if let Some(name) = taken {
+                if input.fill.is_none() {
+                    return Err(crate::service::compute::an_addon_has(&name));
+                }
+                let detail = format!("oxarium.toml: an add-on of the project is called `{name}` already");
+                failure = Some(("config_invalid", detail));
             }
             for (id, root, cfg, keys) in resolved.update.iter().filter(|_| failure.is_none()) {
                 if let Some(updated) =
@@ -834,6 +859,8 @@ pub struct App {
     pub source_id: Uuid,
     pub services: Vec<AppService>,
     pub by_token: bool,
+    /// Somebody has said yes to it already.
+    pub approved: bool,
     pub lost_disks: Lost,
     pub git: Option<Value>,
 }
@@ -860,7 +887,7 @@ pub async fn release_app(
         image_bytes: Some(service.image_bytes),
         duration_ms: None,
     };
-    let by_setting = repo::settings::production_needs_approval(&mut *conn, env.project_id).await?;
+    let by_setting = repo::settings::production_needs_approval(&mut *conn, env.shown_project()).await?;
     let plan = Plan {
         env,
         source_type: "compose",
@@ -871,7 +898,7 @@ pub async fn release_app(
         git: app.git,
         config_text: None,
         release_command: None,
-        needs_approval: env.kind == EnvironmentKind::Production && (app.by_token || by_setting),
+        needs_approval: env.kind == EnvironmentKind::Production && !app.approved && (app.by_token || by_setting),
         schema_newer: false,
         failure: None,
         services: app.services.into_iter().map(planned).collect(),
@@ -1025,7 +1052,7 @@ async fn create_build(
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
     // Refused before building, not after (the fill checks again, in `insert_plan`).
-    crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.project_id).await?;
+    crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.shown_project()).await?;
     let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
     let status = if build.size.is_some() { DeploymentStatus::AwaitingUpload } else { DeploymentStatus::Queued };
     let plan = Plan {
@@ -1475,20 +1502,33 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<De
             )
         });
     }
+    call_off(&mut tx, state, &audit, &env, &row, waits).await?.commit(state, tx).await?;
+    load_view(state, id).await
+}
+
+/// Ends a deployment that has not ended. `begun`: the controller may hold something for it, and that is given back.
+/// The caller holds its environment.
+pub(super) async fn call_off(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    row: &DeploymentRow,
+    begun: bool,
+) -> AppResult<Effects> {
     if let Some(approval_id) = row.approval_id {
         // Nothing is left to approve (approval rows are locked before deployment rows).
         let note = Some("The deployment was canceled.");
-        repo::approvals::decide(&mut *tx, approval_id, crate::domain::ApprovalStatus::Rejected, &audit.actor, note)
-            .await?;
+        repo::approvals::decide(&mut *conn, approval_id, ApprovalStatus::Rejected, &audit.actor, note).await?;
     }
     let mut effects = Effects { attention: vec![env.id], ..Effects::default() };
-    if waits {
-        effects.merge(crate::compute::controller::take_back(&mut tx, state, &env, &row).await?);
+    if begun {
+        effects.merge(crate::compute::controller::take_back(&mut *conn, state, env, row).await?);
     }
-    repo::compute::set_deployment_status(&mut *tx, id, &[row.status], DeploymentStatus::Canceled, None, None).await?;
-    audit_created(&mut tx, &audit, &env, &row, "deployment.canceled", json!({ "from_status": row.status })).await?;
-    effects.commit(state, tx).await?;
-    load_view(state, id).await
+    let canceled = DeploymentStatus::Canceled;
+    repo::compute::set_deployment_status(&mut *conn, row.id, &[row.status], canceled, None, None).await?;
+    audit_created(conn, audit, env, row, "deployment.canceled", json!({ "from_status": row.status })).await?;
+    Ok(effects)
 }
 
 /// Applies an approved `deployment.release`: the deployment continues with

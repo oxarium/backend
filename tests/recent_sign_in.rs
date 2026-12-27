@@ -98,12 +98,14 @@ async fn every_marked_operation_needs_a_recent_sign_in() {
             .replace("{environment_id}", &prod.to_string())
             .replace("{database_id}", &stack.db_id.to_string())
             .replace("{approval_id}", &approval.to_string())
+            .replace("{addon_id}", &Uuid::now_v7().to_string())
             .replace("{account_id}", &Uuid::now_v7().to_string())
             .replace("{user_id}", &Uuid::now_v7().to_string())
             .replace("{group}", "mail");
         // Bodies that would act: an admin, a new way in, the right names.
         let body = match (method.as_str(), template.as_str()) {
             ("POST", "/v1/approvals/{approval_id}/approve")
+            | ("POST", "/v1/addons/{addon_id}/variables/reveal")
             | ("POST", "/v1/environments/{environment_id}/auth/secret-key/rotate")
             | ("DELETE", "/v1/instance/settings/{group}")
             | ("POST", "/v1/projects/{project_id}/workspace-database/rotate-preview") => None,

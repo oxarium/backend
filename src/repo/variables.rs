@@ -7,12 +7,14 @@ use uuid::Uuid;
 
 use crate::crypto::Sealed;
 use crate::domain::Actor;
-use crate::models::Variable;
+use crate::models::{AddonRef, Variable};
 
 #[derive(FromRow)]
 struct VariableRow {
     key: String,
     managed: bool,
+    addon_id: Option<Uuid>,
+    addon_name: Option<String>,
     updated_at: OffsetDateTime,
     updated_by_type: String,
     updated_by_id: Option<Uuid>,
@@ -24,6 +26,7 @@ impl From<VariableRow> for Variable {
         Variable {
             key: r.key,
             managed: r.managed,
+            addon: r.addon_id.zip(r.addon_name).map(|(id, name)| AddonRef { id, name }),
             updated_at: r.updated_at,
             updated_by: Actor::from_columns(&r.updated_by_type, r.updated_by_id, r.updated_by_name),
         }
@@ -32,8 +35,9 @@ impl From<VariableRow> for Variable {
 
 pub async fn list(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<Variable>, sqlx::Error> {
     let rows: Vec<VariableRow> = sqlx::query_as(
-        "SELECT key, managed, updated_at, updated_by_type, updated_by_id, updated_by_name \
-         FROM variables WHERE environment_id = $1 ORDER BY key",
+        "SELECT v.key, v.managed, v.addon_id, a.name AS addon_name, v.updated_at, v.updated_by_type, v.updated_by_id, \
+                v.updated_by_name \
+         FROM variables v LEFT JOIN addons a ON a.id = v.addon_id WHERE v.environment_id = $1 ORDER BY v.key",
     )
     .bind(environment_id)
     .fetch_all(db)
@@ -82,7 +86,8 @@ pub async fn upsert(
            updated_by_type = EXCLUDED.updated_by_type, updated_by_id = EXCLUDED.updated_by_id, \
            updated_by_name = EXCLUDED.updated_by_name \
          WHERE NOT variables.managed \
-         RETURNING key, managed, updated_at, updated_by_type, updated_by_id, updated_by_name, (xmax = 0) AS created",
+         RETURNING key, managed, addon_id, NULL::text AS addon_name, updated_at, updated_by_type, updated_by_id, \
+                   updated_by_name, (xmax = 0) AS created",
     )
     .bind(environment_id)
     .bind(key)
@@ -131,7 +136,7 @@ pub async fn delete(db: impl PgExecutor<'_>, environment_id: Uuid, key: &str) ->
     Ok(done.rows_affected() == 1)
 }
 
-/// Writes a managed variable (taking over a user variable of the same key).
+/// Writes a managed variable of the platform (taking over a user variable of the same key, or an add-on's).
 pub async fn upsert_managed(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
@@ -144,7 +149,8 @@ pub async fn upsert_managed(
          VALUES ($1, $2, $3, $4, true, 'system', NULL, 'system') \
          ON CONFLICT (environment_id, key) DO UPDATE SET \
            value_key_id = EXCLUDED.value_key_id, value_sealed = EXCLUDED.value_sealed, managed = true, \
-           updated_at = now(), updated_by_type = 'system', updated_by_id = NULL, updated_by_name = 'system'",
+           addon_id = NULL, updated_at = now(), updated_by_type = 'system', updated_by_id = NULL, \
+           updated_by_name = 'system'",
     )
     .bind(environment_id)
     .bind(key)
@@ -193,16 +199,18 @@ pub async fn add_managed_uncounted(
     .map(|_| ())
 }
 
-/// Removes managed variables `keys` from the environments.
+/// Removes managed variables `keys` of the platform from the environments.
 pub async fn delete_managed(
     db: impl PgExecutor<'_>,
     environment_ids: &[Uuid],
     keys: &[&str],
 ) -> Result<u64, sqlx::Error> {
-    let done = sqlx::query("DELETE FROM variables WHERE environment_id = ANY($1) AND key = ANY($2) AND managed")
-        .bind(environment_ids)
-        .bind(keys)
-        .execute(db)
-        .await?;
+    let done = sqlx::query(
+        "DELETE FROM variables WHERE environment_id = ANY($1) AND key = ANY($2) AND managed AND addon_id IS NULL",
+    )
+    .bind(environment_ids)
+    .bind(keys)
+    .execute(db)
+    .await?;
     Ok(done.rows_affected())
 }

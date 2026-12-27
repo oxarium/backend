@@ -25,7 +25,7 @@ use crate::repo::app_restores::RestoreRow;
 use crate::repo::apps::VolumeRow;
 use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow};
 use crate::service::app_databases::{self, Outcome, Wish};
-use crate::service::{AuditCtx, variables};
+use crate::service::{AuditCtx, addon_variables, variables};
 use crate::state::AppState;
 
 /// The first answer of a web page whose file has no check for it. Docker does not wait for one at all,
@@ -45,6 +45,9 @@ pub struct Containers {
     pub databases: Vec<Login>,
     /// By the ids of the services: fields of their containers' specs, in the agent's words.
     pub services: BTreeMap<Uuid, Map<String, Value>>,
+    /// Of an add-on: the variables that lead to these containers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives: Vec<(String, String)>,
 }
 
 /// How an app signs in to a database that it is given.
@@ -158,6 +161,7 @@ pub async fn prepare(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_
         draft.placed.extend(Source::open(&state.keyring, &serving.source)?.placed());
     }
     let draft = Draft {
+        addon: env.addon().map(|addon| addon.name),
         kept,
         databases: app_databases::available(state),
         names: source::names_of(&rows),
@@ -239,9 +243,24 @@ async fn write(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_>, rea
         repo::compute::set_deployment_service(&mut *conn, d.id, row.service_id, kind, &config).await?;
         all.services.insert(row.service_id, container(inside, ready, &rows)?);
     }
+    if env.parent_id.is_some() {
+        all.gives = ready.gives().map(|(name, value)| (name.to_owned(), value.to_string())).collect();
+    }
     let sealed = all.seal(&state.keyring, d.id)?;
     repo::apps::put_containers(&mut *conn, d.id, &sealed).await?;
     Ok(Prepared::Done)
+}
+
+/// The containers of this deployment serve from now on. Those of an add-on give their variables to the environment that
+/// it was added to: not before, because the ones from before go on when a deployment fails. The caller holds the
+/// environment, and no server yet.
+pub async fn give(conn: &mut PgConnection, state: &AppState, env: &EnvRow, deployment_id: Uuid) -> AppResult<()> {
+    if env.parent_id.is_none() {
+        return Ok(());
+    }
+    let Some((key_id, sealed, _)) = repo::apps::containers_of(&mut *conn, deployment_id).await? else { return Ok(()) };
+    let containers = Containers::open(&state.keyring, deployment_id, &key_id, &sealed)?;
+    addon_variables::write(conn, state, env, &containers.gives).await
 }
 
 /// A value can decide which services start (`COMPOSE_PROFILES`), and it may have changed since the
@@ -575,7 +594,7 @@ volumes:
             database: "notes".to_owned(),
             extensions: Vec::new(),
         };
-        let all = Containers { databases: vec![login], services: [(id, Map::new())].into() };
+        let all = Containers { databases: vec![login], services: [(id, Map::new())].into(), ..Containers::default() };
         let Sealed { key_id, blob } = all.seal(&ring, id).unwrap();
         assert!(!blob.windows(6).any(|part| part == b"S3CRET"));
         let opened = Containers::open(&ring, id, &key_id, &blob).unwrap();

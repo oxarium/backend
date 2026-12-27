@@ -116,5 +116,8 @@ pub async fn credentials_of_deployments(
 
 /// The project a registry repository (`<project ref>/<service>`) belongs to.
 pub async fn project_by_ref(db: impl PgExecutor<'_>, project_ref: &str) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, workspace_id FROM projects WHERE ref = $1").bind(project_ref).fetch_optional(db).await
+    sqlx::query_as("SELECT id, workspace_id FROM projects WHERE ref = $1 AND addon_of IS NULL")
+        .bind(project_ref)
+        .fetch_optional(db)
+        .await
 }

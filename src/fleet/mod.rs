@@ -62,6 +62,9 @@ pub const DUMPS_SINCE: (u64, u64, u64) = DISKS_SINCE;
 /// The first agent version that builds from any Git, and brings what a build leaves behind itself (fleet-protocol.md
 /// "Build instances").
 pub const GIT_SINCE: (u64, u64, u64) = (0, 8, 0);
+/// The first agent version that lets a service of a project into the network of its add-ons (`stack.joins`, apps.md
+/// "Server agent").
+pub const JOINS_SINCE: (u64, u64, u64) = (0, 8, 0);
 
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.

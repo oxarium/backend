@@ -32,6 +32,7 @@ struct ApprovalRow {
     database_ref: Option<String>,
     deployment_id: Option<Uuid>,
     service_id: Option<Uuid>,
+    addon_id: Option<Uuid>,
     data_api: Option<Value>,
     detail: Option<String>,
     exec: Option<Value>,
@@ -74,6 +75,7 @@ impl From<ApprovalRow> for Approval {
                 database_ref: r.database_ref,
                 deployment_id: r.deployment_id,
                 service_id: r.service_id,
+                addon_id: r.addon_id,
                 data_api: r.data_api,
                 detail: r.detail,
                 exec: r.exec,
@@ -212,27 +214,47 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
     get(&mut *conn, a.id).await?.ok_or(sqlx::Error::RowNotFound)
 }
 
-/// Approval as clients see it; a pending approval past its expiry reads as
-/// `expired` even before the background sweep persists that.
+/// Approvals as clients see them; a pending one past its expiry reads as `expired` even before the background sweep
+/// persists that. One about an add-on (addons.md) is shown where the add-on was added.
+macro_rules! approval_select {
+    ($exec:literal, $sql:literal) => {
+        concat!(
+            "SELECT a.id, a.workspace_id, coalesce(q.id, a.project_id) AS project_id, \
+                    coalesce(q.name, p.name) AS project_name, coalesce(o.id, a.environment_id) AS environment_id, \
+                    coalesce(o.name, e.name) AS environment_name, coalesce(o.kind, e.kind) AS environment_kind, \
+                    a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, a.deployment_id, \
+                    a.service_id, CASE WHEN o.id IS NOT NULL THEN p.id END AS addon_id, \
+                    CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, a.detail, ",
+            $exec,
+            " AS exec, ",
+            $sql,
+            " AS sql, \
+                    CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END \
+                      AS status, a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, \
+                    a.expires_at, a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, \
+                    a.reason \
+             FROM approvals a LEFT JOIN projects p ON p.id = a.project_id \
+             LEFT JOIN environments e ON e.id = a.environment_id \
+             LEFT JOIN environments o ON o.id = p.addon_of LEFT JOIN projects q ON q.id = o.project_id "
+        )
+    };
+}
+
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, sqlx::Error> {
-    let row: Option<ApprovalRow> = sqlx::query_as(
-        "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
-                e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
-                a.detail, CASE WHEN a.action = 'service.exec' THEN a.params END AS exec, \
-                CASE WHEN a.action = 'database.query' THEN a.params ->> 'sql' END AS sql, \
-                CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
-                a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
-                a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
-         FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
-         WHERE a.id = $1",
-    )
+    let row: Option<ApprovalRow> = sqlx::query_as(concat!(
+        approval_select!(
+            "CASE WHEN a.action = 'service.exec' THEN a.params END",
+            "CASE WHEN a.action = 'database.query' THEN a.params ->> 'sql' END"
+        ),
+        "WHERE a.id = $1"
+    ))
     .bind(id)
     .fetch_optional(db)
     .await?;
     Ok(row.map(Approval::from))
 }
 
+/// `project`: those about its add-ons are among them.
 pub async fn list(
     db: impl PgExecutor<'_>,
     workspace_id: Uuid,
@@ -241,23 +263,16 @@ pub async fn list(
     before: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<Approval>, sqlx::Error> {
-    let rows: Vec<ApprovalRow> = sqlx::query_as(
-        "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
-                e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.deployment_id, a.service_id, CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, \
-                a.detail, NULL::jsonb AS exec, NULL::text AS sql, \
-                CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
-                a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
-                a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
-         FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
-         WHERE a.workspace_id = $1 \
-           AND ($2::uuid IS NULL OR a.project_id = $2) \
+    let rows: Vec<ApprovalRow> = sqlx::query_as(concat!(
+        approval_select!("NULL::jsonb", "NULL::text"),
+        "WHERE a.workspace_id = $1 \
+           AND ($2::uuid IS NULL OR a.project_id = $2 OR o.project_id = $2) \
            AND ($3::uuid IS NULL OR a.id < $3) \
            AND ($4::text IS NULL \
                 OR (a.status = $4 AND ($4 <> 'pending' OR a.expires_at > now())) \
                 OR ($4 = 'expired' AND a.status = 'pending' AND a.expires_at <= now())) \
-         ORDER BY a.id DESC LIMIT $5",
-    )
+         ORDER BY a.id DESC LIMIT $5"
+    ))
     .bind(workspace_id)
     .bind(project)
     .bind(before)

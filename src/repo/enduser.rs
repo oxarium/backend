@@ -315,7 +315,7 @@ pub async fn api_labels(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Er
         "SELECT l.label FROM projects p \
            JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
           CROSS JOIN LATERAL (VALUES (p.ref), (p.api_label)) AS l(label) \
-          WHERE p.suspended_at IS NULL AND l.label IS NOT NULL ORDER BY 1",
+          WHERE p.suspended_at IS NULL AND p.addon_of IS NULL AND l.label IS NOT NULL ORDER BY 1",
     )
     .fetch_all(db)
     .await
@@ -338,7 +338,7 @@ pub async fn api_project(db: impl PgExecutor<'_>, label: &str) -> Result<Option<
         "SELECT p.id AS project_id, p.ref AS project_ref, coalesce(p.api_label, p.ref) AS label, \
                 w.slug AS workspace_slug \
            FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
-          WHERE (p.api_label = $1 OR p.ref = $1) AND p.suspended_at IS NULL \
+          WHERE (p.api_label = $1 OR p.ref = $1) AND p.suspended_at IS NULL AND p.addon_of IS NULL \
           LIMIT 1",
     )
     .bind(label)
@@ -427,11 +427,13 @@ pub async fn client(
     workspace_id: Uuid,
     client_id: &str,
 ) -> Result<Option<ProjectAuthRow>, sqlx::Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("{PROJECT_AUTH_SELECT} WHERE p.workspace_id = $1 AND p.ref = $2")))
-        .bind(workspace_id)
-        .bind(client_id)
-        .fetch_optional(db)
-        .await
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{PROJECT_AUTH_SELECT} WHERE p.workspace_id = $1 AND p.ref = $2 AND p.addon_of IS NULL"
+    )))
+    .bind(workspace_id)
+    .bind(client_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow) -> Result<(), sqlx::Error> {
@@ -782,11 +784,13 @@ pub async fn addressed(
     workspace_id: Uuid,
     environment_id: Option<Uuid>,
 ) -> Result<Vec<Addressed>, sqlx::Error> {
-    sqlx::query_as(addressed!("WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR e.id = $2) ORDER BY e.id"))
-        .bind(workspace_id)
-        .bind(environment_id)
-        .fetch_all(db)
-        .await
+    sqlx::query_as(addressed!(
+        "WHERE p.workspace_id = $1 AND p.addon_of IS NULL AND ($2::uuid IS NULL OR e.id = $2) ORDER BY e.id"
+    ))
+    .bind(workspace_id)
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
 }
 
 /// Every environment that has the managed variable `key`, or those of `project`.
@@ -1125,7 +1129,8 @@ pub async fn production_environments(
 ) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.project_id, e.id FROM environments e JOIN databases d ON d.workspace_id = e.workspace_id \
-          WHERE d.id = $1 AND e.kind = 'production' ORDER BY e.project_id",
+           JOIN projects p ON p.id = e.project_id \
+          WHERE d.id = $1 AND e.kind = 'production' AND p.addon_of IS NULL ORDER BY e.project_id",
     )
     .bind(database_id)
     .fetch_all(db)

@@ -35,6 +35,7 @@ pub const PLACED_INSTANCES_SQL: &str = placed_instances!();
 
 pub mod accounts;
 pub mod acme;
+pub mod addons;
 pub mod admin_console;
 pub mod analytics;
 pub mod analytics_annotations;

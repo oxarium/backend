@@ -46,6 +46,7 @@ pub const SAVED: &[&str] = &[
     "accounts",
     "acme_accounts",
     "acme_orders",
+    "addons",
     "alert_channel_addresses",
     "alert_channels",
     "alert_rule_settings",

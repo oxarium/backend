@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::built::{Built, SERVICES_MAX};
 use crate::file::File;
 use crate::finding::{Code, Finding, Place, shown};
+use crate::gives::{self, Gift};
 use crate::guess;
 use crate::postgres::{self, Access};
 use crate::secret::Secret;
@@ -22,6 +23,9 @@ pub struct Given<'g> {
     pub settings: Option<&'g Settings>,
     /// It is an app of the catalogue: its settings say everything, and nothing is guessed.
     pub catalogue: bool,
+    /// It is added to a project and has this name there. Then none of its services has an address of its own: the
+    /// project's services reach them.
+    pub addon: Option<&'g str>,
     /// The values that the project has already.
     pub kept: &'g BTreeMap<String, Arc<str>>,
     /// What a person gave now.
@@ -61,6 +65,7 @@ impl Default for Given<'_> {
         Self {
             settings: None,
             catalogue: false,
+            addon: None,
             kept: &VALUES,
             answers: &VALUES,
             managed: &CHOICES,
@@ -120,6 +125,8 @@ pub struct Plan {
     /// Values that have to be kept with the project.
     pub keep: Vec<(String, Arc<str>)>,
     pub login: Option<Login>,
+    /// What a project gets when the app is added to it.
+    pub gives: Vec<Gift>,
     /// What the app takes in normal use, where its settings or its file say so.
     pub memory_bytes: Option<u64>,
     /// Every service with an address has been given it.
@@ -141,6 +148,11 @@ impl Ready {
     pub fn provided(&self) -> impl Iterator<Item = (&str, &DatabaseAccess)> {
         self.0.databases.iter().filter_map(|database| Some((&*database.service, database.access.as_ref()?)))
     }
+
+    /// The variables that the project gets, with their values.
+    pub fn gives(&self) -> impl Iterator<Item = (&str, &Arc<str>)> {
+        self.0.gives.iter().map(|gift| (&*gift.name, &gift.value))
+    }
 }
 
 impl Deref for Ready {
@@ -161,7 +173,8 @@ pub struct Service {
     pub image_place: Place,
     /// The port of its web page.
     pub port: Option<u16>,
-    /// The names that lead to it inside of the app, its own first.
+    /// The names that lead to it inside of the app, its own first. The services of a project know what was added to
+    /// it by the same ones.
     pub names: Vec<String>,
     pub waits_for: Vec<Wait>,
     /// It starts when all services with a smaller number have.
@@ -376,6 +389,8 @@ impl Plan {
         errors.append(&mut shape.errors);
         let mut notes = std::mem::take(&mut shape.notes);
         let built = Built::of(&shape, &values, given, &all, &mut notes, &mut errors);
+        let gives = given.settings.map_or(&[][..], |settings| &settings.gives[..]);
+        let gives = gives::of(gives, &built.services, &values, &names, &mut errors);
 
         let login = given.settings.and_then(|s| s.login.as_ref()).map(|login| {
             let value = |name: &str| {
@@ -405,6 +420,7 @@ impl Plan {
             make: told.make,
             keep: told.keep,
             login,
+            gives,
             memory_bytes: built.memory_bytes,
             addressed,
         })
@@ -558,6 +574,9 @@ impl<'f> Shape<'f> {
     }
 
     fn addresses(&mut self, text: &str, file: &File, given: &Given<'_>) {
+        if given.addon.is_some() {
+            return;
+        }
         let able: Vec<&service::Service> = (0..self.services.len())
             .filter(|n| !self.provided(*n) && !self.awaited(*n, service::Condition::Completed))
             .map(|n| self.services[n])
@@ -676,7 +695,9 @@ impl<'f> Shape<'f> {
                 self.notes.push(Finding { code: Code::NotFollowed, ..finding });
             }
             let Source::Value(text) = source else { continue };
-            if values::named(text).any(|service| !self.web.iter().any(|web| web.service == service)) {
+            if given.addon.is_none()
+                && values::named(text).any(|service| !self.web.iter().any(|web| web.service == service))
+            {
                 let message = "`${url.…}` and `${host.…}` name a service that `web` lists";
                 errors.push(about(&format!("values.{name}.value"), message));
             }

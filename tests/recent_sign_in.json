@@ -3,6 +3,10 @@
  "operations": [
   {
    "method": "POST",
+   "path": "/v1/addons/{addon_id}/variables/reveal"
+  },
+  {
+   "method": "POST",
    "path": "/v1/approvals/{approval_id}/approve"
   },
   {

@@ -201,11 +201,20 @@ pub struct Environment {
     pub created_at: OffsetDateTime,
 }
 
+/// An add-on of a project (addons.md), where something says that it is a part of one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AddonRef {
+    pub id: Uuid,
+    pub name: String,
+}
+
 /// Variables never carry their value.
 #[derive(Clone, Debug, Serialize)]
 pub struct Variable {
     pub key: String,
     pub managed: bool,
+    /// It gives the variable and has its name.
+    pub addon: Option<AddonRef>,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
     pub updated_by: Actor,
@@ -253,6 +262,8 @@ pub struct ApprovalResource {
     pub deployment_id: Option<Uuid>,
     /// `service.*` only.
     pub service_id: Option<Uuid>,
+    /// The add-on that it is about, whatever the action is. None of an `addon.add`: there is none yet.
+    pub addon_id: Option<Uuid>,
     /// `data_api.update` only: the whole setting as it was asked for.
     pub data_api: Option<serde_json::Value>,
     /// One line that says what will happen. A long one is only the beginning, and says so.

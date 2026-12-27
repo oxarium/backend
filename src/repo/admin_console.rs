@@ -187,7 +187,7 @@ pub async fn list_projects(db: impl PgExecutor<'_>, f: &ProjectFilter<'_>) -> Re
         "SELECT ",
         project_columns!(),
         " FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
-          WHERE ($1::uuid IS NULL OR p.id < $1) \
+          WHERE p.addon_of IS NULL AND ($1::uuid IS NULL OR p.id < $1) \
             AND ($2::text IS NULL OR p.name ILIKE $2 ESCAPE '\\' OR p.ref ILIKE $2 ESCAPE '\\') \
             AND ($3::uuid IS NULL OR p.workspace_id = $3) \
             AND ($4::boolean IS NULL OR (p.suspended_at IS NOT NULL) = $4) \
@@ -206,7 +206,7 @@ pub async fn get_project(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Pro
     sqlx::query_as(concat!(
         "SELECT ",
         project_columns!(),
-        " FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1"
+        " FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1 AND p.addon_of IS NULL"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -228,12 +228,16 @@ pub async fn project_environments(db: impl PgExecutor<'_>, id: Uuid) -> Result<V
         .await
 }
 
-/// Whether new deployments of the project are refused (an operator suspended it).
+/// Whether new deployments of the project are refused: an operator suspended it, or the one that this add-on is a part
+/// of.
 pub async fn project_suspended(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND suspended_at IS NOT NULL)")
-        .bind(id)
-        .fetch_one(db)
-        .await
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM projects WHERE suspended_at IS NOT NULL AND (id = $1 OR id = ( \
+           SELECT o.project_id FROM projects p JOIN environments o ON o.id = p.addon_of WHERE p.id = $1)))",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
 }
 
 // ------------------------------------------------------------------ compute
@@ -272,15 +276,17 @@ pub struct ComputeFilter<'a> {
 pub async fn list_compute(db: impl PgExecutor<'_>, f: &ComputeFilter<'_>) -> Result<Vec<ComputeRow>, sqlx::Error> {
     sqlx::query_as(
         "WITH items AS ( \
-             SELECT 'service' AS kind, r.id, s.id AS service_id, s.name, s.workspace_id, s.project_id, \
-                    r.environment_id, r.cpu_millis, r.memory_bytes, r.size, \
+             SELECT 'service' AS kind, r.id, s.id AS service_id, s.name, s.workspace_id, \
+                    COALESCE(o.project_id, s.project_id) AS project_id, \
+                    COALESCE(o.id, r.environment_id) AS environment_id, r.cpu_millis, r.memory_bytes, r.size, \
                     CASE WHEN EXISTS (SELECT 1 FROM instances i WHERE i.service_id = s.id \
                                          AND i.environment_id = r.environment_id AND i.state = 'running') \
-                         THEN 'running' ELSE 'idle' END AS status \
+                         THEN 'running' ELSE 'idle' END AS status, r.environment_id AS runs_in \
                FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+               JOIN projects q ON q.id = s.project_id LEFT JOIN environments o ON o.id = q.addon_of \
              UNION ALL \
              SELECT 'database', d.id, NULL, d.ref, d.workspace_id, d.project_id, d.environment_id, \
-                    d.cpu_millis, d.memory_bytes, d.size, d.status \
+                    d.cpu_millis, d.memory_bytes, d.size, d.status, NULL \
                FROM databases d WHERE d.status <> 'deleting' AND d.workspace_id IS NOT NULL) \
          SELECT it.kind, it.id, it.service_id, it.name, it.workspace_id, w.name AS workspace_name, \
                 it.project_id, p.name AS project_name, p.ref AS project_ref, \
@@ -294,7 +300,7 @@ pub async fn list_compute(db: impl PgExecutor<'_>, f: &ComputeFilter<'_>) -> Res
             AND ($4::uuid IS NULL OR it.workspace_id = $4) \
             AND ($5::uuid IS NULL OR it.project_id = $5) \
             AND ($6::uuid IS NULL OR EXISTS (SELECT 1 FROM instances i WHERE i.node_id = $6 \
-                 AND ((it.kind = 'service' AND i.service_id = it.service_id AND i.environment_id = it.environment_id) \
+                 AND ((it.kind = 'service' AND i.service_id = it.service_id AND i.environment_id = it.runs_in) \
                       OR (it.kind = 'database' AND i.database_id = it.id)))) \
           ORDER BY it.id DESC LIMIT $7",
     )
@@ -321,15 +327,18 @@ pub struct ComputeInstance {
     pub pool: String,
 }
 
-/// The instances (not builds, not stopped) of the listed services and databases.
+/// The instances (not builds, not stopped) of the listed services and databases, an add-on's in the environment that it
+/// was added to.
 pub async fn compute_instances(
     db: impl PgExecutor<'_>,
     service_ids: &[Uuid],
     database_ids: &[Uuid],
 ) -> Result<Vec<ComputeInstance>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT i.id, i.state, i.service_id, i.environment_id, i.database_id, n.id AS node_id, n.hostname, n.pool \
+        "SELECT i.id, i.state, i.service_id, COALESCE(p.addon_of, i.environment_id) AS environment_id, i.database_id, \
+                n.id AS node_id, n.hostname, n.pool \
            FROM instances i JOIN nodes n ON n.id = i.node_id \
+           LEFT JOIN services s ON s.id = i.service_id LEFT JOIN projects p ON p.id = s.project_id \
           WHERE i.kind <> 'build' AND i.state <> 'stopped' \
             AND (i.service_id = ANY($1) OR i.database_id = ANY($2)) \
           ORDER BY i.id",
@@ -383,7 +392,7 @@ macro_rules! workspace_columns {
     () => {
         "w.id, w.name, w.slug, cp.plan, w.status, o.id AS owner_id, o.email AS owner_email, o.name AS owner_name, \
          (SELECT count(*) FROM memberships m WHERE m.workspace_id = w.id) AS members, \
-         (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id) AS projects, \
+         (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id AND p.addon_of IS NULL) AS projects, \
          w.period_end, w.pending_plan, w.purge_at, w.currency, w.credit_idr, w.created_at"
     };
 }

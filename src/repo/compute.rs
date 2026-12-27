@@ -12,6 +12,8 @@ use uuid::Uuid;
 use crate::compute::model::AwaitedImages;
 use crate::crypto::Sealed;
 use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
+use crate::models::AddonRef;
+use crate::repo::addons::Added;
 
 pub const HTTP_ROUTES_CHANNEL: &str = "oxarium_http_routes";
 pub const SERVICE_NAME_CONSTRAINT: &str = "services_project_name_key";
@@ -36,15 +38,37 @@ pub struct EnvRow {
     pub workspace_slug: String,
     pub variables_version: i64,
     pub active_deployment_id: Option<Uuid>,
+    /// Of an add-on ([`crate::repo::addons`]), which is inside a project of its own: the environment that it was added
+    /// to, and that one's project.
+    pub parent_id: Option<Uuid>,
+    pub parent_project_id: Option<Uuid>,
+}
+
+impl EnvRow {
+    /// The environment that people know it as: an add-on is a part of the one that it was added to.
+    pub fn shown_id(&self) -> Uuid {
+        self.parent_id.unwrap_or(self.id)
+    }
+
+    pub fn shown_project(&self) -> Uuid {
+        self.parent_project_id.unwrap_or(self.project_id)
+    }
+
+    /// The add-on that it is inside: its project has its name.
+    pub fn addon(&self) -> Option<AddonRef> {
+        self.parent_id.map(|_| AddonRef { id: self.project_id, name: self.project_name.clone() })
+    }
 }
 
 macro_rules! env_select {
     () => {
         "SELECT e.id, e.project_id, e.workspace_id, e.name, e.kind, p.ref AS project_ref, p.name AS project_name, \
-                w.slug AS workspace_slug, v.variables AS variables_version, e.active_deployment_id \
+                w.slug AS workspace_slug, v.variables AS variables_version, e.active_deployment_id, \
+                o.id AS parent_id, o.project_id AS parent_project_id \
          FROM environments e JOIN projects p ON p.id = e.project_id \
          JOIN workspaces w ON w.id = e.workspace_id \
-         JOIN environment_versions v ON v.environment_id = e.id "
+         JOIN environment_versions v ON v.environment_id = e.id \
+         LEFT JOIN environments o ON o.id = p.addon_of "
     };
 }
 
@@ -52,13 +76,59 @@ pub async fn environment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Env
     sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1")).bind(id).fetch_optional(db).await
 }
 
+/// The environment, or that of one of its add-ons when the service is a part of it.
+pub async fn environment_of(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    service_id: Option<Uuid>,
+) -> Result<Option<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        env_select!(),
+        "WHERE e.id = COALESCE((SELECT a.inside_id FROM addons a JOIN services s ON s.project_id = a.id \
+                                WHERE a.environment_id = $1 AND s.id = $2), $1)"
+    ))
+    .bind(id)
+    .bind(service_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// The environment first, and then those of its add-ons by their names.
+pub async fn environment_with_addons(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        env_select!(),
+        "WHERE e.id IN (SELECT $1 UNION ALL SELECT inside_id FROM addons WHERE environment_id = $1) \
+         ORDER BY e.id <> $1, p.name"
+    ))
+    .bind(id)
+    .fetch_all(db)
+    .await
+}
+
+/// Where these services run, of what is reached through the environment: there, or in the environments of its add-ons.
+pub async fn environments_of(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    service_ids: &[Uuid],
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT COALESCE(a.inside_id, $1) FROM unnest($2::uuid[]) AS asked(id) \
+         LEFT JOIN services s ON s.id = asked.id \
+         LEFT JOIN addons a ON a.id = s.project_id AND a.environment_id = $1",
+    )
+    .bind(id)
+    .bind(service_ids)
+    .fetch_all(db)
+    .await
+}
+
 /// Locks the environment row: the first lock of every compute change.
 pub async fn lock_environment(conn: &mut PgConnection, id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
     sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1 FOR NO KEY UPDATE OF e")).bind(id).fetch_optional(conn).await
 }
 
-/// Locks the environments of an owner that is about to be deleted, in id
-/// order (the first locks of that transaction).
+/// Locks the environments of an owner that is about to be deleted, those of their add-ons among them, in id order (the
+/// first locks of that transaction). The owner is a workspace, a project or an environment.
 pub async fn lock_environments(
     conn: &mut PgConnection,
     workspace_id: Option<Uuid>,
@@ -66,10 +136,11 @@ pub async fn lock_environments(
     environment_id: Option<Uuid>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM environments \
-         WHERE ($1::uuid IS NOT NULL OR $2::uuid IS NOT NULL OR $3::uuid IS NOT NULL) \
-           AND ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR project_id = $2) \
-           AND ($3::uuid IS NULL OR id = $3) \
+        "SELECT id FROM environments WHERE id IN ( \
+           SELECT id FROM environments WHERE workspace_id = $1 OR project_id = $2 OR id = $3 \
+           UNION ALL \
+           SELECT a.inside_id FROM addons a JOIN environments e ON e.id = a.environment_id \
+           WHERE e.project_id = $2 OR e.id = $3) \
          ORDER BY id FOR NO KEY UPDATE",
     )
     .bind(workspace_id)
@@ -129,11 +200,25 @@ pub async fn services_of_project(db: impl PgExecutor<'_>, project_id: Uuid) -> R
         .await
 }
 
-pub async fn service(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ServiceRow>, sqlx::Error> {
-    sqlx::query_as(concat!("SELECT ", service_columns!(), " FROM services WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(db)
-        .await
+/// A service, and the project that it is seen in: one of an add-on is seen in the project that this was added to.
+#[derive(FromRow)]
+pub struct ShownService {
+    #[sqlx(flatten)]
+    pub row: ServiceRow,
+    pub shown_project_id: Uuid,
+}
+
+pub async fn shown_service(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ShownService>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        service_columns!(),
+        ", COALESCE((SELECT o.project_id FROM projects p JOIN environments o ON o.id = p.addon_of \
+                     WHERE p.id = services.project_id), project_id) AS shown_project_id \
+         FROM services WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn lock_service(conn: &mut PgConnection, id: Uuid) -> Result<Option<ServiceRow>, sqlx::Error> {
@@ -280,6 +365,13 @@ pub async fn runtimes_of_environment(
 ) -> Result<Vec<RuntimeRow>, sqlx::Error> {
     sqlx::query_as(concat!(runtime_select!(), "WHERE r.environment_id = $1 ORDER BY s.name"))
         .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn runtimes_of_environments(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<RuntimeRow>, sqlx::Error> {
+    sqlx::query_as(concat!(runtime_select!(), "WHERE r.environment_id = ANY($1) ORDER BY s.name"))
+        .bind(ids)
         .fetch_all(db)
         .await
 }
@@ -580,6 +672,20 @@ pub async fn instances_of_environment(
     .await
 }
 
+pub async fn instances_of_environments(
+    db: impl PgExecutor<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<AppInstanceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        app_instance_columns!(),
+        " FROM instances WHERE environment_id = ANY($1) AND NOT one_off ORDER BY id"
+    ))
+    .bind(ids)
+    .fetch_all(db)
+    .await
+}
+
 /// One-off instances of the environment (release commands).
 pub async fn one_offs_of_environment(
     db: impl PgExecutor<'_>,
@@ -685,37 +791,19 @@ pub async fn set_instance_spec(conn: &mut PgConnection, id: Uuid, spec: &Value) 
     Ok(done.rows_affected() == 1)
 }
 
-/// Nodes that hold app instances of the environment, project or service
-/// runtime (to lock before deleting them).
+/// App instances of the environments, or of one service there, and the nodes that hold them (to lock before deleting
+/// them).
 pub async fn instance_nodes(
     db: impl PgExecutor<'_>,
-    project_id: Option<Uuid>,
-    environment_id: Option<Uuid>,
+    environments: &[Uuid],
     service_id: Option<Uuid>,
 ) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT i.id, i.node_id FROM instances i JOIN environments e ON e.id = i.environment_id \
-         WHERE ($1::uuid IS NULL OR e.project_id = $1) AND ($2::uuid IS NULL OR i.environment_id = $2) \
-           AND ($3::uuid IS NULL OR i.service_id = $3) \
-         ORDER BY i.node_id, i.id",
+        "SELECT id, node_id FROM instances \
+         WHERE environment_id = ANY($1) AND ($2::uuid IS NULL OR service_id = $2) ORDER BY node_id, id",
     )
-    .bind(project_id)
-    .bind(environment_id)
+    .bind(environments)
     .bind(service_id)
-    .fetch_all(db)
-    .await
-}
-
-/// App instances of a workspace (to remove before the workspace goes).
-pub async fn workspace_instance_nodes(
-    db: impl PgExecutor<'_>,
-    workspace_id: Uuid,
-) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT i.id, i.node_id FROM instances i JOIN environments e ON e.id = i.environment_id \
-         WHERE e.workspace_id = $1 ORDER BY i.node_id, i.id",
-    )
-    .bind(workspace_id)
     .fetch_all(db)
     .await
 }
@@ -827,6 +915,8 @@ pub struct ShownDeployment {
     /// As Postgres wrote it.
     pub shown_plan: Option<Json<Box<RawValue>>>,
     pub awaited_images: Option<Json<AwaitedImages>>,
+    /// The add-on that it starts, and where that was added.
+    pub added: Option<Json<Added>>,
 }
 
 /// Of the update of an app that waits for its images, and only as long as nothing of it has started: how many of them
@@ -844,6 +934,14 @@ macro_rules! awaited_images {
     };
 }
 
+/// The `added` of a [`ShownDeployment`].
+macro_rules! added {
+    () => {
+        "(SELECT jsonb_build_object('id', p.id, 'name', p.name, 'project_id', o.project_id, 'environment_id', o.id) \
+          FROM projects p JOIN environments o ON o.id = p.addon_of WHERE p.id = deployments.project_id) AS added"
+    };
+}
+
 /// The columns of a [`ShownDeployment`], with at most `$listed` findings in its plan and as many warnings: the first
 /// ones over all its files, the true numbers beside them. Postgres leaves out the rest: a plan may be stored from the
 /// time when it kept them all, tens of MiB long.
@@ -853,6 +951,8 @@ macro_rules! shown_columns {
             deployment_columns!(),
             ", ",
             awaited_images!(),
+            ", ",
+            added!(),
             ", (SELECT (migration_plan - 'pending') || jsonb_build_object('pending', COALESCE(jsonb_agg( \
                   (file - 'findings' - 'warnings') || jsonb_build_object( \
                     'findings', jsonb_path_query_array(file, '$.findings[0 to $n]', \
@@ -2043,9 +2143,13 @@ pub async fn summary_deployments(
     .await
 }
 
+/// Those about its add-ons are among them.
 pub async fn pending_approvals(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT count(*) FROM approvals WHERE project_id = $1 AND status = 'pending' AND expires_at > now()",
+        "SELECT count(*) FROM approvals \
+         WHERE project_id = ANY (ARRAY(SELECT $1 UNION ALL SELECT p.id FROM environments e \
+                                       JOIN projects p ON p.addon_of = e.id WHERE e.project_id = $1)) \
+           AND status = 'pending' AND expires_at > now()",
     )
     .bind(project_id)
     .fetch_one(db)

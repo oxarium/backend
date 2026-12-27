@@ -21,7 +21,7 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
         features.push("databases");
     }
     if crate::apps::on(config) {
-        features.push("apps");
+        features.extend(["apps", "addons"]);
     }
     if config.compute.enabled() {
         features.push("compute");

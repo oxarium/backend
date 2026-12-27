@@ -125,6 +125,57 @@ fn an_app_of_the_catalogue() {
     }
 }
 
+/// Added to a project, nobody reaches it from outside, and the project's services are told where it is.
+#[test]
+fn what_is_added_to_a_project() {
+    let file = "
+services:
+  broker:
+    image: a
+    environment: { PASSWORD: '${BROKER_PASSWORD}', ROOM: '${ROOM:-64mb}', URL: '${PUBLIC_URL}' }
+    ports: ['8080:80']
+    depends_on: [Keeper]
+  Keeper: { image: a }
+";
+    let settings = settings(
+        r#"{
+            "web": [{ "service": "broker", "port": 80 }],
+            "values": {
+                "BROKER_PASSWORD": { "generate": "password" }, "PUBLIC_URL": { "value": "${url}" },
+                "ROOM": { "ask": "How much room?", "choices": ["64mb", "1gb"] }
+            },
+            "gives": {
+                "BROKER_URL": "amqp://app:${BROKER_PASSWORD}@${name}:5672/${ROOM}", "KEEPER": "${name.Keeper}:80"
+            }
+        }"#,
+    );
+    let given = Given { settings: Some(&settings), catalogue: true, addon: Some("queue"), ..Given::default() };
+    let first = plan(file, &given);
+    assert!(first.errors.is_empty() && first.web.is_empty(), "{:?}", first.errors);
+    let names = |plan: &Plan| plan.services.iter().map(|s| (s.name.clone(), s.names.join(" "))).collect::<Vec<_>>();
+    let own = |name: &str, names: &str| (name.to_owned(), names.to_owned());
+    assert_eq!(names(&first), [own("queue", "queue broker"), own("queue-keeper", "queue-keeper Keeper")]);
+    let shown: Vec<_> = first.gives.iter().map(|gift| format!("{}={}", gift.name, gift.shown)).collect();
+    assert_eq!(shown, ["BROKER_URL=amqp://app:••••••••@queue:5672/64mb", "KEEPER=queue-keeper:80"]);
+    assert!(first.ready().is_err(), "its password is still to be made");
+
+    let kept = values(&[("BROKER_PASSWORD", "s3"), ("ROOM", "1gb")]);
+    let Ok(ready) = plan(file, &Given { kept: &kept, ..given }).ready() else { panic!("it is not ready") };
+    let gives: Vec<_> = ready.gives().map(|(name, value)| (name, &**value)).collect();
+    assert_eq!(gives, [("BROKER_URL", "amqp://app:s3@queue:5672/1gb"), ("KEEPER", "queue-keeper:80")]);
+    assert_eq!(environment(&ready, "broker")["URL"], "");
+
+    // The same app as a project of its own.
+    let alone = plan(file, &Given { addon: None, ..given });
+    assert_eq!((web(&alone), &names(&alone)[0]), (vec![("broker", 80)], &own("broker", "broker")));
+
+    let wrong = r#"{ "gives": { "A": "${NOBODY}", "B": "${name.db}", "C": "${host}" } }"#;
+    let wrong = Settings::read(wrong).unwrap_or_else(|e| panic!("{e:?}"));
+    let plan = plan(file, &Given { settings: Some(&wrong), ..Given::default() });
+    let of = ["- settings.gives.A invalid", "- settings.gives.B invalid", "- settings.gives.C invalid"];
+    assert_eq!(said(&plan.errors), of);
+}
+
 /// Whatever is installed has the app's own values in it, and nothing that only stands for one.
 #[test]
 fn what_can_be_installed() {

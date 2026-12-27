@@ -84,20 +84,60 @@ pub async fn insert(
     .await
 }
 
+/// The project that an add-on is inside ([`crate::repo::addons`]), with the environment that it runs in. Both are
+/// hidden: whoever looks for a project or an environment by its id does not find them.
+pub async fn insert_addon(
+    db: impl PgExecutor<'_>,
+    parent: &super::compute::EnvRow,
+    name: &str,
+    project_ref: &str,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
+    sqlx::query_as(
+        "WITH made AS (INSERT INTO projects (id, workspace_id, name, slug, ref, addon_of) \
+                       VALUES ($1, $2, $3, 'addon-' || $4, $4, $5) RETURNING id, workspace_id) \
+         INSERT INTO environments (id, project_id, workspace_id, name, kind) \
+         SELECT $6, id, workspace_id, $7, $8 FROM made RETURNING project_id, id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(parent.workspace_id)
+    .bind(name)
+    .bind(project_ref)
+    .bind(parent.id)
+    .bind(Uuid::now_v7())
+    .bind(&parent.name)
+    .bind(parent.kind.as_str())
+    .fetch_one(db)
+    .await
+}
+
+/// The project that an add-on was added to, by the one that it is inside.
+pub async fn added_to(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT o.project_id FROM projects p JOIN environments o ON o.id = p.addon_of WHERE p.id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
 /// Locks the project row (serializes changes of its set of services).
 pub async fn lock(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE").bind(id).fetch_optional(conn).await
 }
 
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ProjectRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects WHERE id = $1")
-        .bind(id)
-        .fetch_optional(db)
-        .await
+    sqlx::query_as(
+        "SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects \
+         WHERE id = $1 AND addon_of IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn get_shown(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ShownRow>, sqlx::Error> {
-    sqlx::query_as(concat!(shown_select!("projects"), "WHERE p.id = $1")).bind(id).fetch_optional(db).await
+    sqlx::query_as(concat!(shown_select!("projects"), "WHERE p.id = $1 AND p.addon_of IS NULL"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
 }
 
 /// Keyset page, newest first. `only` restricts to one project (pinned tokens).
@@ -110,7 +150,8 @@ pub async fn list(
 ) -> Result<Vec<ShownRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         shown_select!("projects"),
-        "WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR p.id = $2) AND ($3::uuid IS NULL OR p.id < $3) \
+        "WHERE p.workspace_id = $1 AND p.addon_of IS NULL AND ($2::uuid IS NULL OR p.id = $2) \
+           AND ($3::uuid IS NULL OR p.id < $3) \
          ORDER BY p.id DESC LIMIT $4"
     ))
     .bind(workspace_id)
@@ -171,7 +212,7 @@ pub async fn ids_in_workspace(
     workspace_id: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND id = ANY($2)")
+    sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND id = ANY($2) AND addon_of IS NULL")
         .bind(workspace_id)
         .bind(ids)
         .fetch_all(db)

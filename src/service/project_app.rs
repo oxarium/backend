@@ -1,13 +1,13 @@
 //! The app that a project is (apps.md "API"): what of it runs and where, its file, and its disks, of
 //! which a person may delete those that the file does not name any more.
 
-use oxa_compose::{Plan, Settings};
+use oxa_compose::Plan;
 use serde_json::json;
 use serde_json::value::RawValue;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::apps::catalogue;
+use crate::apps::catalogue::{self, Entry};
 use crate::apps::source::{self, Draft, Source};
 use crate::apps::views::{self, AppAddress, AppSourceText, AppVolume, NewerRevision, ProjectApp};
 use crate::compute::controller::address;
@@ -15,7 +15,7 @@ use crate::error::{AppError, AppFinding, AppResult, ErrorCode};
 use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo;
-use crate::repo::apps::VersionRow;
+use crate::repo::apps::{VersionRow, VolumeRow};
 use crate::repo::audit::Resource;
 use crate::repo::compute::ServiceRow;
 use crate::service::apps::variables_of;
@@ -25,13 +25,14 @@ use crate::service::{AuditCtx, app_databases};
 use crate::state::AppState;
 
 /// A version of an app, planned with the variables that its project has now.
-struct Version {
-    row: VersionRow,
-    settings: Option<Settings>,
+pub(super) struct Version {
+    pub row: VersionRow,
+    /// What its plan is made from.
+    pub draft: Draft,
     /// None: with these variables there is none.
-    plan: Option<Plan>,
+    pub plan: Option<Plan>,
     /// Why it could not be deployed again as it is.
-    wrong: Vec<AppFinding>,
+    pub wrong: Vec<AppFinding>,
 }
 
 impl Version {
@@ -42,12 +43,14 @@ impl Version {
 }
 
 /// The newest version of an environment's app and the one that serves, which are often the same.
+/// `addon`: what it is called in the project that it was added to.
 /// `by_token`: an API token asks. It learns nothing of production's variables from a file that may be
 /// its own, as long as no person has said yes to it.
-async fn versions(
+pub(super) async fn versions(
     conn: &mut PgConnection,
     state: &AppState,
     environment_id: Uuid,
+    addon: Option<&str>,
     services: &[ServiceRow],
     by_token: bool,
 ) -> AppResult<Vec<Version>> {
@@ -69,7 +72,8 @@ async fn versions(
         }
         let (draft, unread) = source.draft(row.source.slug.is_some());
         let databases = app_databases::available(state);
-        let draft = Draft { kept, databases, names: source::names_of(services), ..draft };
+        let (addon, names) = (addon.map(str::to_owned), source::names_of(services));
+        let draft = Draft { addon, kept, databases, names, ..draft };
         let mut wrong: Vec<_> = unread.into_iter().map(AppFinding::from).collect();
         let plan = match draft.plan() {
             Ok(plan) => {
@@ -84,9 +88,39 @@ async fn versions(
         if withheld {
             wrong.clear();
         }
-        all.push(Version { row, settings: draft.settings, plan, wrong });
+        all.push(Version { row, draft, plan, wrong });
     }
     Ok(all)
+}
+
+/// The revision of the catalogue, when it is news. One that serves or is on its way is none. Neither is the first one,
+/// when it has failed: it is tried again.
+pub(super) fn newer(entry: Option<&Entry>, versions: &[Version]) -> Option<NewerRevision> {
+    let serving = versions.iter().any(|version| version.row.serves);
+    let taken = |version: &Version, revision: &str| {
+        (version.row.serves || version.row.open || !serving) && version.row.source.revision.as_deref() == Some(revision)
+    };
+    let entry = entry.filter(|entry| !versions.iter().any(|version| taken(version, &entry.revision)))?;
+    Some(NewerRevision { revision: entry.revision.clone(), updated_at: entry.updated_at })
+}
+
+/// The disks of an app, and which of its services have them.
+pub(super) fn volumes(disks: Vec<VolumeRow>, versions: &[Version]) -> Vec<AppVolume> {
+    let of = |disk: VolumeRow| {
+        let service_names = versions.iter().filter_map(|version| version.plan.as_ref()).find_map(|plan| {
+            let volume = plan.volumes.iter().find(|volume| volume.key == disk.key)?;
+            let uses = plan.services.iter().filter(|service| volume.services.contains(&service.compose_name));
+            Some(uses.map(|service| service.name.clone()).collect())
+        });
+        AppVolume {
+            id: disk.id,
+            service_names: service_names.unwrap_or_default(),
+            bytes_used: disk.bytes_used,
+            in_use: versions.iter().any(|version| version.mounts(&disk.key)),
+            name: disk.name,
+        }
+    };
+    disks.into_iter().map(of).collect()
 }
 
 async fn production(state: &AppState, project_id: Uuid) -> AppResult<Uuid> {
@@ -107,7 +141,7 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
 
     let mut conn = state.db.acquire().await?;
     let services = repo::compute::services_of_project(&mut *conn, project.id).await?;
-    let versions = versions(&mut conn, state, environment_id, &services, caller.principal.is_token()).await?;
+    let versions = versions(&mut conn, state, environment_id, None, &services, caller.principal.is_token()).await?;
     let runtimes = repo::compute::runtimes_of_environment(&mut *conn, environment_id).await?;
     let primary = repo::domains::primary_domains(&mut *conn, environment_id).await?;
     let disks = repo::apps::volumes(&mut *conn, environment_id).await?;
@@ -136,34 +170,14 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
         });
         Some(AppAddress { service_id: service.id, service_name: service.name.clone(), url })
     });
-    let volumes = disks.into_iter().map(|disk| {
-        let service_names = versions.iter().filter_map(|version| version.plan.as_ref()).find_map(|plan| {
-            let volume = plan.volumes.iter().find(|volume| volume.key == disk.key)?;
-            let uses = plan.services.iter().filter(|service| volume.services.contains(&service.compose_name));
-            Some(uses.map(|service| service.name.clone()).collect())
-        });
-        AppVolume {
-            id: disk.id,
-            service_names: service_names.unwrap_or_default(),
-            bytes_used: disk.bytes_used,
-            in_use: versions.iter().any(|version| version.mounts(&disk.key)),
-            name: disk.name,
-        }
-    });
-    // One that serves or is on its way is no news. Neither is the first one, when it has failed: it is tried again.
-    let taken = |version: &Version, revision: &str| {
-        (version.row.serves || version.row.open || serving.is_none())
-            && version.row.source.revision.as_deref() == Some(revision)
-    };
-    let newer = entry.filter(|entry| !versions.iter().any(|version| taken(version, &entry.revision)));
     let notes = plan.map(|plan| plan.notes.iter().cloned().map(AppFinding::from)).into_iter().flatten();
     Ok(ProjectApp {
         name: app.name.unwrap_or(project.name),
         revision: shown.and_then(|version| version.row.source.revision.clone()),
-        update: newer.map(|entry| NewerRevision { revision: entry.revision.clone(), updated_at: entry.updated_at }),
+        update: newer(entry.as_deref(), &versions),
         installed_at: app.installed_at,
         web: web.collect(),
-        volumes: volumes.collect(),
+        volumes: volumes(disks, &versions),
         databases,
         variables: plan.map(|plan| views::variables(plan, reads_file || app.slug.is_some())).unwrap_or_default(),
         notes: shown.into_iter().flat_map(|version| version.wrong.iter().cloned()).chain(notes).collect(),
@@ -172,7 +186,7 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
             .filter(|plan| reads_file && plan.make.is_empty())
             .and_then(|plan| plan.login.clone().map(Into::into)),
         translations: shown
-            .and_then(|version| version.settings.as_ref())
+            .and_then(|version| version.draft.settings.as_ref())
             .map(catalogue::translations)
             .unwrap_or_default(),
         slug: app.slug,
@@ -216,7 +230,7 @@ pub async fn delete_volume(
         ));
     }
     let services = repo::compute::services_of_project(&mut *tx, project.id).await?;
-    let versions = versions(&mut tx, state, environment_id, &services, false).await?;
+    let versions = versions(&mut tx, state, environment_id, None, &services, false).await?;
     if versions.iter().any(|version| version.mounts(&disk.key)) {
         return Err(AppError::conflict(
             ErrorCode::VolumeInUse,

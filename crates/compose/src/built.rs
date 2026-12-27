@@ -91,7 +91,12 @@ impl Built {
                 Finding { service: None, key: Some("services".into()), place: Some(place), ..not_allowed(message) };
             errors.push(finding);
         }
-        let short = names::short(containers.iter().map(|n| &*started[*n].name), given.names);
+        let short = names::short(containers.iter().map(|n| &*started[*n].name), given.names, given.addon);
+        if given.addon.is_some() {
+            for (n, own) in containers.iter().zip(&short) {
+                names::added(&mut names[*n], own, containers.len() > 1);
+            }
+        }
         let labels: Vec<&str> = containers.iter().map(|n| &*started[*n].name).collect();
         let waits = |n: usize| started[containers[n]].depends_on.iter().map(|d| &*d.service);
         let waves = order::waves(&labels, waits).unwrap_or_else(|_| vec![0; labels.len()]);

@@ -31,6 +31,16 @@ async fn access_to(state: &AppState, caller: &Caller, project: &ProjectRow) -> A
     Ok(access)
 }
 
+/// [`Access::ensure_project_visible`] for what has an id of its own, a deployment or a service, and may be a part of an
+/// add-on: then it is seen with the project that this was added to.
+pub async fn access_within(state: &AppState, access: Access, project_id: Uuid) -> AppResult<Access> {
+    let Some(pinned) = access.project_filter().filter(|pinned| *pinned != project_id) else { return Ok(access) };
+    if repo::projects::added_to(&state.db, project_id).await? != Some(pinned) {
+        return Err(AppError::not_found());
+    }
+    Ok(access.within(project_id))
+}
+
 pub fn name_and_slug(name: Option<&str>) -> AppResult<(String, String)> {
     let name = validate_name(name)?;
     let slug = slugify(&name);

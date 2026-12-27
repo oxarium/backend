@@ -12,26 +12,52 @@ const LONGEST: usize = 20;
 const MOST: usize = 32;
 
 /// A name for each service: small letters, digits and `-`, a letter first. `known` has those that
-/// services have already, by their names in the file: they stay.
-pub(crate) fn short<'s>(services: impl Iterator<Item = &'s str>, known: &BTreeMap<String, String>) -> Vec<String> {
+/// services have already, by their names in the file: they stay. In a project that they are added to as
+/// `addon` the first one is called so, and the names of the others begin with it.
+pub(crate) fn short<'s>(
+    services: impl Iterator<Item = &'s str>,
+    known: &BTreeMap<String, String>,
+    addon: Option<&str>,
+) -> Vec<String> {
     let mut taken: HashSet<String> = known.values().cloned().collect();
-    let mut name = |service: &str| {
+    let mut name = |(at, service): (usize, &str)| {
         if let Some(name) = known.get(service) {
             return name.clone();
         }
-        let base = plain(service);
-        let mut name = base.clone();
-        for number in 2_usize.. {
-            if taken.insert(name.clone()) {
-                break;
-            }
-            let end = format!("-{number}");
-            let kept = &base[..base.len().min(LONGEST - end.len())];
-            name = format!("{}{end}", kept.trim_end_matches('-'));
+        let base = match addon {
+            Some(addon) if at == 0 => addon.to_owned(),
+            Some(addon) => plain(&format!("{addon}-{service}")),
+            None => plain(service),
+        };
+        let mut number = 1;
+        while !taken.insert(numbered(&base, number)) {
+            number += 1;
         }
-        name
+        numbered(&base, number)
     };
-    services.map(&mut name).collect()
+    services.enumerate().map(&mut name).collect()
+}
+
+/// A name that a service can have, after `text`. The first one has no `number`: `redis`, `redis-2`.
+pub fn service_name(text: &str, number: usize) -> String {
+    numbered(&plain(text), number)
+}
+
+fn numbered(base: &str, number: usize) -> String {
+    if number < 2 {
+        return base.to_owned();
+    }
+    let end = format!("-{number}");
+    let kept = &base[..base.len().min(LONGEST.saturating_sub(end.len()))];
+    format!("{}{end}", kept.trim_end_matches('-'))
+}
+
+/// The names of a service that is added to a project: first the one that it has there, and after it those by which
+/// the others of its file know it, if there are others.
+pub(crate) fn added(names: &mut Vec<String>, own: &str, others: bool) {
+    names.retain(|name| others && !name.eq_ignore_ascii_case(own));
+    names.truncate(MOST - 1);
+    names.insert(0, own.to_owned());
 }
 
 fn plain(service: &str) -> String {
@@ -108,7 +134,7 @@ mod tests {
             "a__b--",
         ];
         assert_eq!(
-            short(services.into_iter(), &known),
+            short(services.into_iter(), &known, None),
             [
                 "db-2",
                 "db",
@@ -121,5 +147,36 @@ mod tests {
                 "a-b"
             ]
         );
+        let known = BTreeMap::from([("store".to_owned(), "queue-old".to_owned())]);
+        let services = ["broker", "store", "Keeper", "a-very-long-name", "a-very-long-name-2"];
+        assert_eq!(
+            short(services.into_iter(), &known, Some("queue")),
+            ["queue", "queue-old", "queue-keeper", "queue-a-very-long-na", "queue-a-very-long-2"]
+        );
+    }
+
+    #[test]
+    fn a_name_after_a_text() {
+        let names = |text: &str| [1, 2, 10].map(|number| service_name(text, number));
+        assert_eq!(names("redis"), ["redis", "redis-2", "redis-10"]);
+        assert_eq!(
+            names("2-a-very-long-name-of-one"),
+            ["s2-a-very-long-name", "s2-a-very-long-nam-2", "s2-a-very-long-na-10"]
+        );
+    }
+
+    #[test]
+    fn names_beside_others() {
+        let names = |own: &str, others: bool| {
+            let mut names = vec!["Broker".to_owned(), "mq".to_owned()];
+            added(&mut names, own, others);
+            names
+        };
+        assert_eq!(names("queue", false), ["queue"]);
+        assert_eq!(names("queue", true), ["queue", "Broker", "mq"]);
+        assert_eq!(names("broker", true), ["broker", "mq"]);
+        let mut many: Vec<_> = (0..MOST).map(|n| format!("n{n}")).collect();
+        added(&mut many, "queue", true);
+        assert_eq!((many.len(), many[0].as_str()), (MOST, "queue"));
     }
 }

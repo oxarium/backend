@@ -9,12 +9,12 @@ use uuid::Uuid;
 
 use crate::apps::backups::{self, Data};
 use crate::db::storage;
-use crate::domain::{Actor, ApprovalAction};
+use crate::domain::{Actor, ApprovalAction, EnvironmentKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::{DISKS_SINCE, DUMPS_SINCE, agent_knows};
 use crate::models::Approval;
-use crate::policy::Action;
+use crate::policy::{Access, Action};
 use crate::principal::Caller;
 use crate::repo;
 use crate::repo::app_backups::{AppRow, BackupRow, DiskRow, Place};
@@ -22,6 +22,7 @@ use crate::repo::app_databases::InUse;
 use crate::repo::app_restores::Shown;
 use crate::repo::audit::Resource;
 use crate::service::AuditCtx;
+use crate::service::addons::{addon_access, ensure_there};
 use crate::service::projects::project_access;
 use crate::service::variables::Outcome;
 use crate::state::AppState;
@@ -29,7 +30,60 @@ use crate::state::AppState;
 /// So many of an app are shown. A set has about a dozen.
 const SHOWN: i64 = 200;
 
-/// `GET /v1/projects/{id}/app/backups`.
+/// Whose backups a call is about: those of the app that a project is, or those of one of its add-ons, which is an app
+/// inside (addons.md). Only what runs in production has any.
+#[derive(Clone, Copy, Debug)]
+pub enum Whose {
+    Project(Uuid),
+    Addon(Uuid),
+}
+
+impl Whose {
+    /// The environment that the app runs in, the project that people know it by, and what the caller may do there.
+    async fn find(self, state: &AppState, caller: &Caller) -> AppResult<(Uuid, Uuid, Access)> {
+        match self {
+            Self::Project(id) => {
+                let (project, access) = project_access(state, caller, id).await?;
+                let environment = repo::compute::production_environment(&state.db, project.id).await?;
+                Ok((environment.ok_or_else(AppError::not_found)?.id, project.id, access))
+            }
+            Self::Addon(id) => {
+                let (addon, access) = addon_access(state, caller, id).await?;
+                if addon.environment_kind != EnvironmentKind::Production {
+                    return Err(AppError::not_found());
+                }
+                Ok((addon.inside_id, addon.project_id, access))
+            }
+        }
+    }
+
+    /// The environment, for who may see what is there.
+    async fn seen_by(self, state: &AppState, caller: &Caller) -> AppResult<Uuid> {
+        let (environment, project, access) = self.find(state, caller).await?;
+        let action = match self {
+            Self::Project(_) => Action::ProjectRead,
+            Self::Addon(_) => Action::ComputeRead,
+        };
+        access.require_in_project(action, project)?;
+        Ok(environment)
+    }
+
+    /// The same for who may make one, go back to one or say how they are made. `true`: an API token wants it, and it
+    /// waits until a person has said yes.
+    pub(super) async fn changed_by(self, state: &AppState, caller: &Caller) -> AppResult<(Uuid, bool)> {
+        let (environment, project, access) = self.find(state, caller).await?;
+        let by_token = caller.principal.is_token();
+        let action = match self {
+            Self::Project(_) => Action::RuntimeWriteProduction,
+            Self::Addon(_) if by_token => Action::AddonWrite,
+            Self::Addon(_) => Action::AddonWriteProduction,
+        };
+        access.require_in_project(action, project)?;
+        Ok((environment, by_token))
+    }
+}
+
+/// `GET /v1/projects/{id}/app/backups`, and the same of an add-on.
 #[derive(Serialize)]
 pub struct AppBackups {
     data: Vec<BackupRow>,
@@ -123,11 +177,16 @@ pub struct DiskChange {
     backed_up: bool,
 }
 
-/// The app that a project is, in its production environment.
-pub(super) async fn app_of(conn: &mut PgConnection, project_id: Uuid) -> AppResult<AppRow> {
-    let environment = repo::compute::production_environment(&mut *conn, project_id).await?;
-    let environment = environment.ok_or_else(AppError::not_found)?.id;
-    repo::app_backups::app(&mut *conn, environment).await?.ok_or_else(AppError::not_found)
+async fn app_in(conn: &mut PgConnection, environment_id: Uuid) -> AppResult<AppRow> {
+    repo::app_backups::app(&mut *conn, environment_id).await?.ok_or_else(AppError::not_found)
+}
+
+/// The app that an environment runs, for who wants something done with it: an add-on that was removed has to come back
+/// first.
+pub(super) async fn app_of(conn: &mut PgConnection, environment_id: Uuid) -> AppResult<AppRow> {
+    let app = app_in(conn, environment_id).await?;
+    ensure_there(app.removed_at)?;
+    Ok(app)
 }
 
 /// The version of a server's agent.
@@ -139,11 +198,10 @@ pub(super) async fn knows(conn: &mut PgConnection, node: Uuid) -> AppResult<bool
     Ok(agent_knows(agent(conn, node).await?.as_deref(), DISKS_SINCE))
 }
 
-pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<AppBackups> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::ProjectRead, project.id)?;
+pub async fn list(state: &AppState, caller: &Caller, whose: Whose) -> AppResult<AppBackups> {
+    let environment = whose.seen_by(state, caller).await?;
     let mut conn = state.db.acquire().await?;
-    let app = app_of(&mut conn, project.id).await?;
+    let app = app_in(&mut conn, environment).await?;
     let shown = page(&mut conn, state, &app).await;
     conn.done();
     shown
@@ -199,13 +257,12 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
 // ------------------------------------------------------------------ one more, now
 
 /// `POST /v1/projects/{id}/app/backups`.
-pub async fn back_up(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Outcome<BackupRow>> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::RuntimeWriteProduction, project.id)?;
+pub async fn back_up(state: &AppState, caller: &Caller, whose: Whose) -> AppResult<Outcome<BackupRow>> {
+    let (environment, held) = whose.changed_by(state, caller).await?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
-    let app = app_of(&mut tx, project.id).await?;
-    if caller.principal.is_token() {
+    let app = app_of(&mut tx, environment).await?;
+    if held {
         let (node, what) = can(&mut tx, state, &app).await?;
         not_running(&mut tx, &app, node).await?;
         let detail = format!("Back up the {what} of {}", app.project_name);
@@ -287,24 +344,18 @@ async fn back_up_locked(
 // ------------------------------------------------------------------ settings
 
 /// `PATCH /v1/projects/{id}/app/backups`.
-pub async fn change(
-    state: &AppState,
-    caller: &Caller,
-    project_id: Uuid,
-    change: Change,
-) -> AppResult<Outcome<AppBackups>> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::RuntimeWriteProduction, project.id)?;
+pub async fn change(state: &AppState, caller: &Caller, whose: Whose, change: Change) -> AppResult<Outcome<AppBackups>> {
+    let (environment, held) = whose.changed_by(state, caller).await?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
-    let app = app_of(&mut tx, project.id).await?;
+    let app = app_of(&mut tx, environment).await?;
     let what = differs(&mut tx, &app, &change).await?;
     if what.is_empty() {
         let page = page(&mut tx, state, &app).await?;
         tx.commit().await?;
         return Ok(Outcome::Applied(page));
     }
-    if caller.principal.is_token() {
+    if held {
         let detail = format!("Backups of {}: {}", app.project_name, what.join(", "));
         let params = serde_json::to_value(&change).map_err(AppError::internal)?;
         let held = hold(&mut tx, &audit, &app, ApprovalAction::AppBackupSettings, &detail, params).await?;
@@ -312,7 +363,7 @@ pub async fn change(
         return Ok(Outcome::HeldForApproval(Box::new(held)));
     }
     change_locked(&mut tx, &audit, &app, &change, json!({})).await?;
-    let app = app_of(&mut tx, project.id).await?;
+    let app = app_of(&mut tx, environment).await?;
     let page = page(&mut tx, state, &app).await?;
     tx.commit().await?;
     Ok(Outcome::Applied(page))
@@ -417,7 +468,7 @@ pub async fn apply_approved(
     locked: &repo::approvals::Locked,
     requester: &Actor,
 ) -> AppResult<(Value, Effects)> {
-    let app = repo::app_backups::app(&mut *conn, locked.environment()?).await?.ok_or_else(AppError::not_found)?;
+    let app = app_of(conn, locked.environment()?).await?;
     let extra = json!({ "approval_id": locked.id, "requested_by": requester });
     match locked.action {
         ApprovalAction::AppBackup => {

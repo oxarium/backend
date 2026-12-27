@@ -77,7 +77,7 @@ SELECT w.id AS workspace_id, w.slug AS workspace_slug, w.name AS workspace_name,
        a.label, a.domain
   FROM told t
   JOIN environments e ON e.id = t.environment_id AND e.kind = 'production'
-  JOIN projects p ON p.id = e.project_id
+  JOIN projects p ON p.id = e.project_id AND p.addon_of IS NULL
   JOIN workspaces w ON w.id = p.workspace_id
   LEFT JOIN deployments s ON s.id = t.source_deployment_id
   LEFT JOIN environments n ON n.id = s.environment_id
@@ -163,13 +163,16 @@ WITH fresh AS (
               a.database_ref, a.service_id, a.deployment_id, a.requested_by_name, a.expires_at
 )
 SELECT w.id AS workspace_id, w.slug AS workspace_slug, w.name AS workspace_name,
-       p.id AS project_id, p.name AS project_name, e.id AS environment_id, e.name AS environment_name,
+       coalesce(q.id, p.id) AS project_id, coalesce(q.name, p.name) AS project_name,
+       coalesce(o.id, e.id) AS environment_id, coalesce(o.name, e.name) AS environment_name,
        t.id, t.action, t.key, t.replaces_existing, t.database_ref, s.name AS service_name, d.number AS deployment_number,
-       t.requested_by_name AS requested_by, t.expires_at
+       CASE WHEN o.id IS NOT NULL THEN p.name END AS addon_name, t.requested_by_name AS requested_by, t.expires_at
   FROM told t
   JOIN workspaces w ON w.id = t.workspace_id
   LEFT JOIN projects p ON p.id = t.project_id
   LEFT JOIN environments e ON e.id = t.environment_id
+  LEFT JOIN environments o ON o.id = p.addon_of
+  LEFT JOIN projects q ON q.id = o.project_id
   LEFT JOIN services s ON s.id = t.service_id
   LEFT JOIN deployments d ON d.id = t.deployment_id
  WHERE t.expires_at > now()
@@ -187,6 +190,8 @@ struct Waiting {
     database_ref: Option<String>,
     service_name: Option<String>,
     deployment_number: Option<i32>,
+    /// The add-on that it is about.
+    addon_name: Option<String>,
     requested_by: String,
     expires_at: OffsetDateTime,
 }
@@ -214,7 +219,9 @@ impl Waiting {
         let database = || named("the database", self.database_ref.as_deref());
         let service = || named("the service", self.service_name.as_deref());
         let variable = || named("the variable", self.key.as_deref());
+        let addon = || named("the add-on", self.addon_name.as_deref());
         match self.action {
+            ApprovalAction::DeploymentRelease if self.addon_name.is_some() => format!("update {}", addon()),
             ApprovalAction::VariableSet if self.replaces_existing => format!("change {}", variable()),
             ApprovalAction::VariableSet => format!("set {}", variable()),
             ApprovalAction::VariableDelete => format!("delete {}", variable()),
@@ -244,9 +251,19 @@ impl Waiting {
             ApprovalAction::MigrationCutover => "switch over to the imported database".into(),
             ApprovalAction::AuthPasskeys => "change the passkeys of its users".into(),
             ApprovalAction::DataApiUpdate => "change the Data API".into(),
+            ApprovalAction::AppBackup if self.addon_name.is_some() => format!("back up the disks of {}", addon()),
             ApprovalAction::AppBackup => "back up the app's disks".into(),
+            ApprovalAction::AppRestore if self.addon_name.is_some() => {
+                format!("bring the disks of {} back from a backup", addon())
+            }
             ApprovalAction::AppRestore => "bring the app's disks back from a backup".into(),
+            ApprovalAction::AppBackupSettings if self.addon_name.is_some() => {
+                format!("change how {} is backed up", addon())
+            }
             ApprovalAction::AppBackupSettings => "change how the app is backed up".into(),
+            ApprovalAction::AddonAdd => "add an add-on".into(),
+            ApprovalAction::AddonChange => format!("change {}", addon()),
+            ApprovalAction::AddonRemove => format!("remove {}", addon()),
         }
     }
 }
@@ -278,7 +295,7 @@ mod tests {
             environment_id: None,
             environment_name: None,
         };
-        let asked = |action: ApprovalAction, named: bool| {
+        let about = |action: ApprovalAction, named: bool, addon: Option<&str>| {
             Waiting {
                 place: place(),
                 id: Uuid::nil(),
@@ -288,15 +305,22 @@ mod tests {
                 database_ref: named.then(|| "db1".into()),
                 service_name: named.then(|| "web".into()),
                 deployment_number: named.then_some(42),
+                addon_name: addon.map(Into::into),
                 requested_by: "claude".into(),
                 expires_at: OffsetDateTime::UNIX_EPOCH,
             }
             .asked()
         };
+        let asked = |action: ApprovalAction, named: bool| about(action, named, None);
         assert_eq!(asked(ApprovalAction::VariableSet, true), "set the variable API_KEY");
         assert_eq!(asked(ApprovalAction::DeploymentRelease, true), "release deployment #42");
         assert_eq!(asked(ApprovalAction::ServiceRun, true), "run the service web now");
         assert_eq!(asked(ApprovalAction::DatabaseQuery, true), "run a query on the database db1");
+        let of_redis = |action| about(action, true, Some("redis"));
+        assert_eq!(of_redis(ApprovalAction::DeploymentRelease), "update the add-on redis");
+        assert_eq!(of_redis(ApprovalAction::AppBackupSettings), "change how the add-on redis is backed up");
+        assert_eq!(of_redis(ApprovalAction::AddonRemove), "remove the add-on redis");
+        assert_eq!(of_redis(ApprovalAction::ServiceRun), "run the service web now");
         // What it is about may be gone by now.
         for action in ApprovalAction::ALL {
             let said = asked(*action, false);

@@ -289,6 +289,9 @@ text_enum!(ActorType { Account => "account", Token => "token", System => "system
 
 text_enum!(EnvironmentKind { Production => "production", Preview => "preview" });
 
+// What a new preview gets of an add-on: one like it, or none (addons.md).
+text_enum!(AddonPreviews { Own => "own", None => "none" });
+
 text_enum!(ApprovalStatus { Pending => "pending", Approved => "approved", Rejected => "rejected", Expired => "expired" });
 
 text_enum!(
@@ -321,6 +324,9 @@ text_enum!(
         AppBackupSettings => "app.backup_settings",
         AuthPasskeys => "auth.passkeys",
         DataApiUpdate => "data_api.update",
+        AddonAdd => "addon.add",
+        AddonChange => "addon.change",
+        AddonRemove => "addon.remove",
     }
 );
 

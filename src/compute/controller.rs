@@ -104,11 +104,11 @@ impl Capacity {
         self.node(id).is_some_and(|n| n.status == NodeStatus::Ready && n.health == NodeHealth::Suspect)
     }
 
-    /// Places `count` instances of `spec` (what they count: [`Placed::of_instance`]) or none. Those of a
-    /// compose file go to `home` only.
+    /// Places `count` instances of `spec` (what they count: [`Placed::of_instance`]) or none, on `home` only when they
+    /// have one ([`World::home`]). Those of a compose file have to.
     fn place(&mut self, count: usize, cpu: i64, memory: i64, spec: &Value, home: Option<Uuid>) -> Option<Vec<Uuid>> {
         let what = Placed::of_instance("container", None, spec);
-        let home = if spec::of_a_stack(spec) { Some(home?) } else { None };
+        let home = if spec::of_a_stack(spec) { Some(home?) } else { home };
         let mut used = self.used.clone();
         let mut placed = Vec::with_capacity(count);
         for _ in 0..count {
@@ -318,10 +318,13 @@ async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) 
         effects.http_routes_changed = true;
     }
     // What has been done above is committed: it does not wait for a disk that cannot be deleted.
-    if crate::apps::on(&state.config)
-        && let Err(err) = crate::apps::disks::pass(conn, state, effects).await
-    {
-        tracing::warn!(error = ?err, "the disks of apps could not be looked at");
+    if crate::apps::on(&state.config) {
+        if let Err(err) = crate::service::addons::purge(conn, effects).await {
+            tracing::warn!(error = ?err, "the add-ons that were removed could not be looked at");
+        }
+        if let Err(err) = crate::apps::disks::pass(conn, state, effects).await {
+            tracing::warn!(error = ?err, "the disks of apps could not be looked at");
+        }
     }
     let next = repo::compute::next_due_in(&mut *conn).await?.map(|s| Duration::from_secs_f64(s.clamp(0.0, 3600.0)));
     Ok(Pass { more: more || asked, next })
@@ -409,6 +412,8 @@ struct World {
     primary: Vec<(Uuid, String)>,
     /// `PUBLIC_EDGE_PORT`: service URLs carry it when it is not 443.
     edge_port: u16,
+    /// The add-ons of the environment. For one of them: those that were added to the same one, itself too.
+    added: Option<repo::addons::Beside>,
 }
 
 /// Where a service is found from outside, once it is routed and public. `primary`: the custom
@@ -423,6 +428,23 @@ pub fn address(primary: &[(Uuid, String)], edge_port: u16, rt: &RuntimeRow, apps
 impl World {
     fn runtime(&self, service_id: Uuid) -> Option<&RuntimeRow> {
         self.runtimes.iter().find(|r| r.service_id == service_id)
+    }
+
+    /// The server of the add-ons, once one of them has begun.
+    fn beside(&self, cap: &Capacity) -> Option<Uuid> {
+        self.added?.node_id.filter(|node| !cap.is_down(*node) && !cap.is_draining(*node))
+    }
+
+    /// Where what `spec` says has to go to be found by its names, or to find others by theirs: with its app ([`home`]),
+    /// or to the add-ons of the project.
+    fn home(&self, cx: &Cx<'_>, cap: &Capacity, spec: &Value) -> Option<Uuid> {
+        if spec::of_a_stack(spec) {
+            cx.home
+        } else if spec::joins(spec) {
+            self.beside(cap)
+        } else {
+            None
+        }
     }
 
     /// compute.md "Variables at run time": a public routed service's URL,
@@ -504,7 +526,8 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
     let primary = repo::domains::primary_domains(&mut *conn, id).await?;
     let own_names = own_names(&cx.state.config, &env, &runtimes, &primary);
     let edge_port = cx.state.config.public_edge_port;
-    let world = World { env, runtimes, instances, one_offs, internal, own_names, primary, edge_port };
+    let added = repo::addons::beside(&mut *conn, env.shown_id()).await?;
+    let world = World { env, runtimes, instances, one_offs, internal, own_names, primary, edge_port, added };
 
     let open = repo::compute::open_deployments(&mut *conn, id).await?;
     let active = open.iter().find(|d| matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing));
@@ -834,7 +857,7 @@ async fn release_command(
             value["health"] = Value::Null;
             value["sleep_after_s"] = Value::Null;
             value["schedule"] = Value::Null;
-            let Some(placed) = cap.place(1, cpu, memory, &value, None) else {
+            let Some(placed) = cap.place(1, cpu, memory, &value, world.home(cx, cap, &value)) else {
                 repo::migrations::set_release_command(&mut *conn, d.id, &with_state("failed"), false).await?;
                 let detail = "no node has room for the release command";
                 return fail(conn, cx, cap, world, d, "insufficient_capacity", detail).await.map(Some);
@@ -1013,6 +1036,8 @@ fn build_spec(
         service_name: &rt.service_name,
         kind: rt.kind,
         environment_id: world.env.id,
+        network: world.env.shown_id(),
+        joins: world.added.is_some(),
         environment_name: &world.env.name,
         environment_kind: world.env.kind,
         project_id: world.env.project_id,
@@ -1052,7 +1077,8 @@ async fn place_instances(
         return Ok(true);
     }
     let (probe, cpu, memory) = build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, config, git_sha);
-    let Some(placed) = cap.place(count, cpu, memory, &probe, cx.home) else { return Ok(false) };
+    let home = world.home(cx, cap, &probe);
+    let Some(placed) = cap.place(count, cpu, memory, &probe, home) else { return Ok(false) };
     let mut sorted = placed.clone();
     sorted.sort();
     sorted.dedup();
@@ -1082,9 +1108,9 @@ async fn place_instances(
     Ok(true)
 }
 
-/// The server of an app: that of its disks, else the one where its containers are, else one with room
-/// for all of them, `(cpu, memory)` of `each`. They find each other by their names only there. Else the
-/// scheduler's word for what is missing.
+/// The server of an app: that of its disks, else the one where its containers are, for an add-on else that of the
+/// others in its project, else one with room for all of them, `(cpu, memory)` of `each`. They find each other by
+/// their names only there. Else the scheduler's word for what is missing.
 ///
 /// `asked_at`: when somebody asked for the deployment that starts them. What runs already begins on no
 /// other server after the one with its disks is gone: with empty disks it would be a new app, and
@@ -1106,6 +1132,7 @@ async fn home(
             |i: &&AppInstanceRow| spec::of_a_stack(&i.spec) && !cap.is_down(i.node_id) && !cap.is_draining(i.node_id);
         let known = disks.iter().find_map(|disk| disk.node_id);
         let known = known.or_else(|| world.instances.iter().find(there).map(|i| i.node_id));
+        let known = known.or_else(|| world.beside(cap));
         match known.map_or_else(|| place_apps(&cap.nodes, &cap.used, each), Ok) {
             Ok(node) => cx.home = Some(node),
             Err(code) => return Ok(Err(code)),
@@ -1638,6 +1665,9 @@ async fn switch(
     d: &DeploymentRow,
     services: &[DeploymentServiceRow],
 ) -> AppResult<()> {
+    if d.app_source_id.is_some() {
+        containers::give(conn, cx.state, &world.env, d.id).await?;
+    }
     cx.nodes.extend(forget_images(conn, d).await?);
     // What it has waited for is the app's now. This locks the server of it: before any instance.
     let restored = if d.app_source_id.is_some() { restores::take_place(conn, d.id).await? } else { None };
@@ -1725,12 +1755,10 @@ async fn managed_changed(
         return Ok(false);
     }
     let current = spec::open_variables(state, environment_id, managed)?;
-    let Some((_, key_id, blob)) = repo::compute::deployment_envs(&mut *conn, &[d.id]).await?.into_iter().next() else {
+    let Some(sealed) = repo::compute::deployment_envs(&mut *conn, &[d.id]).await?.into_iter().next() else {
         return Ok(true);
     };
-    let plain = state.keyring.open(&key_id, &blob, crate::crypto::Aad::DeploymentEnv { deployment_id: d.id })?;
-    let taken: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&plain).map_err(crate::error::AppError::internal)?;
+    let taken = spec::open_env(&state.keyring, &sealed)?;
     Ok(current.iter().any(|(key, value)| taken.get(key).is_some_and(|taken| taken != value)))
 }
 

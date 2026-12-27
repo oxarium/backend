@@ -203,6 +203,41 @@ fn what_is_newer_than_this_version() {
     assert!(said.contains("cannot read it at line 1") && !said.contains("S3CRET"), "{said}");
 }
 
+/// One that a project can have beside its own services (addons.md).
+#[test]
+fn an_app_may_have_something_to_give() {
+    let with = |slug: &str, web: Value, gives: Value| {
+        let mut entry = notes(slug);
+        entry["settings"]["web"] = web;
+        entry["settings"]["gives"] = gives;
+        // A database that Oxarium provides is no container of the app, so `${name.db}` would lead nowhere.
+        entry["settings"]["managed"] = json!({});
+        entry
+    };
+    let page = json!([{ "service": "notes", "port": 3000 }]);
+    let gives = json!({
+        "NOTES_DATABASE_URL": "postgresql://notes:${DB_PASSWORD}@${name.db}:5432/notes",
+        "NOTES_URL": "http://${name}:3000",
+    });
+    let apps = [
+        with("both", page.clone(), gives.clone()),
+        with("inside", json!([]), gives),
+        with("neither", json!([]), json!({})),
+        with("odd", page, json!({ "NOTES_URL": "http://${name.gone}:3000" })),
+    ];
+    let (catalogue, left_out) = Catalogue::read(&archive(&made(OffsetDateTime::now_utc(), &apps))).unwrap();
+    let of = |slug: &str| {
+        let app = catalogue.get(slug).unwrap();
+        (app.alone, app.gives.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    assert_eq!(slugs(&catalogue.list), ["both", "inside"]);
+    let both = vec!["NOTES_DATABASE_URL", "NOTES_URL"];
+    assert_eq!([of("both"), of("inside")], [(true, both.clone()), (false, both)]);
+    let [(neither, no_web), (odd, no_host)] = &left_out[..] else { panic!("{left_out:?}") };
+    assert_eq!((neither.as_str(), odd.as_str()), ("neither", "odd"));
+    assert!(no_web.contains("no `web`") && no_host.starts_with("settings.gives.NOTES_URL: "), "{left_out:?}");
+}
+
 #[test]
 fn an_app_that_cannot_be_read_does_not_hide_the_others() {
     let long = "x".repeat(70 * 1024);
@@ -337,6 +372,8 @@ async fn people_see_the_apps_and_their_logos() {
         "tags": ["notes", "wiki"],
         "memory_mb": 200,
         "managed": ["postgres"],
+        "gives": [],
+        "alone": true,
         "logo_url": logo_url,
         "revision": "0123456789ab",
         "translations": {

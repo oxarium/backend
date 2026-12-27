@@ -73,10 +73,20 @@ pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sql
     ) {
         crate::alerts::poke();
     }
+    // What an add-on does happened in the project and the environment that it was added to: whoever writes the event
+    // names the ones that it is inside, which nobody else knows, and here they become the others and its `addon_id`.
     let result = sqlx::query(
         "INSERT INTO audit_events (workspace_id, actor_type, actor_id, actor_name, action, resource_type, \
                                    resource_id, resource_name, project_id, ip, metadata) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         SELECT $1, $2, $3, $4, $5, CASE WHEN a.id::text = $7 THEN 'addon' ELSE $6 END, \
+                CASE WHEN a.inside_id::text = $7 THEN a.environment_id::text ELSE $7 END, $8, \
+                COALESCE(e.project_id, $9), $10, \
+                CASE WHEN a.id IS NULL THEN $11 \
+                     WHEN $11 ? 'environment_id' \
+                     THEN $11 || jsonb_build_object('addon_id', a.id, 'environment_id', a.environment_id) \
+                     ELSE $11 || jsonb_build_object('addon_id', a.id) END \
+         FROM (VALUES ($9::uuid)) AS named (project_id) \
+         LEFT JOIN addons a ON a.id = named.project_id LEFT JOIN environments e ON e.id = a.environment_id",
     )
     .bind(e.workspace_id)
     .bind(e.actor.kind.as_str())

@@ -222,11 +222,12 @@ pub async fn listed_keys_by_ref(
     project_ref: &str,
     preview: bool,
 ) -> Result<Option<Vec<SigningKeyRow>>, sqlx::Error> {
-    let project: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND ref = $2")
-        .bind(workspace_id)
-        .bind(project_ref)
-        .fetch_optional(&mut *conn)
-        .await?;
+    let project: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND ref = $2 AND addon_of IS NULL")
+            .bind(workspace_id)
+            .bind(project_ref)
+            .fetch_optional(&mut *conn)
+            .await?;
     match project {
         Some(id) => Ok(Some(listed_keys(conn, id, preview).await?)),
         None => Ok(None),

@@ -489,8 +489,9 @@ pub async fn workspace_environments(
         .await
 }
 
+/// Those that an add-on is inside have nothing in the Workspace DB.
 pub async fn workspace_projects(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND addon_of IS NULL ORDER BY id")
         .bind(workspace_id)
         .fetch_all(db)
         .await

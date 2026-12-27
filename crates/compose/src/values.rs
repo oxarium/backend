@@ -211,6 +211,16 @@ impl<'g> Values<'g> {
         }
     }
 
+    /// Whether the value of a name is for nobody's eyes.
+    pub fn secret(&self, name: &str) -> bool {
+        match self.described(name) {
+            Some(Source::Generate(_)) => true,
+            Some(Source::Ask(ask)) => ask.kind == Kind::Secret,
+            Some(Source::Value(_)) => false,
+            None => matches!(magic(name), Some(Magic::Secret(_))) || guess::kind(name) == Kind::Secret,
+        }
+    }
+
     /// A text that a person gave now. An empty field is none, unless it stands against another text.
     fn answer(&self, name: &str) -> Option<&'g Arc<str>> {
         let instead = || self.given.kept.contains_key(name) || self.default(name).is_some();

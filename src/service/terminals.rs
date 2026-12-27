@@ -45,13 +45,13 @@ pub struct Opening {
 
 /// Whether the caller can see this service at all.
 pub async fn visible(state: &AppState, caller: &Caller, environment_id: Uuid, service_id: Uuid) -> AppResult<()> {
-    let (env, _) = compute_access(state, caller, environment_id).await?;
+    let (env, _) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     repo::compute::runtime(&state.db, env.id, service_id).await?.map(|_| ()).ok_or_else(AppError::not_found)
 }
 
 /// Whether the caller may have a terminal here. That is asked again as long as it is open.
-async fn allowed(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<EnvRow> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+async fn allowed(state: &AppState, caller: &Caller, opening: &Opening) -> AppResult<EnvRow> {
+    let (env, access) = compute_access(state, caller, opening.environment_id, Some(opening.service_id)).await?;
     // The request is a `GET`, which every person may make without a second factor.
     if matches!(&caller.principal, Principal::Account(account) if account.mfa_required) {
         return Err(AppError::mfa_setup_required());
@@ -145,7 +145,7 @@ async fn open(state: &AppState, opening: &Opening, client: &mut Client) -> Optio
 
 /// Sends it to its server.
 async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> AppResult<Open> {
-    let env = allowed(state, &opening.caller, opening.environment_id).await?;
+    let env = allowed(state, &opening.caller, opening).await?;
     ensure_enabled(state)?;
     let asked = Asked::terminal(start)?;
     state.limits.commands_workspace.check(&env.workspace_id)?;
@@ -251,7 +251,7 @@ async fn over(state: &AppState, opening: &Opening, open: &Open, every: Duration)
 /// Whether its server is there. An error: the caller may not have the terminal any longer, or nobody knows.
 async fn look(state: &AppState, opening: &Opening, node_id: Uuid) -> AppResult<bool> {
     let caller = auth::renewed(state, &opening.caller).await?;
-    allowed(state, &caller, opening.environment_id).await?;
+    allowed(state, &caller, opening).await?;
     Ok(repo::commands::answers(&state.db, node_id).await?)
 }
 

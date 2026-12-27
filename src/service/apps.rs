@@ -11,7 +11,7 @@ use oxa_compose::{Finding, Plan, Reason, Wrong};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use crate::apps::catalogue::{self, Entry};
@@ -74,12 +74,12 @@ pub struct AppRequest {
 
 /// What somebody says about an app beside its file.
 #[derive(Default)]
-struct Said {
-    values: Values,
-    managed: BTreeMap<String, bool>,
+pub(super) struct Said {
+    pub values: Values,
+    pub managed: BTreeMap<String, bool>,
 }
 
-fn said(
+pub(super) fn said(
     values: Option<BTreeMap<String, String>>,
     managed: Option<BTreeMap<String, bool>>,
     errors: &mut Vec<FieldError>,
@@ -106,22 +106,25 @@ fn said(
 }
 
 /// The file of an app, and where it is from.
-struct Origin {
-    compose: String,
-    settings: Option<String>,
+pub(super) struct Origin {
+    pub compose: String,
+    pub settings: Option<String>,
     /// The app of the catalogue and its revision. None: a file of somebody's own.
-    from: Option<(String, String)>,
+    pub from: Option<(String, String)>,
     /// The digests that it was tried with, by the images' texts in the file.
-    tested: BTreeMap<String, String>,
+    pub tested: BTreeMap<String, String>,
+    /// Its images when somebody has looked them up before. They are not asked for again if these are all of them.
+    pub images: Images,
 }
 
 impl Origin {
-    fn of_catalogue(entry: &Entry) -> Self {
+    pub(super) fn of_catalogue(entry: &Entry) -> Self {
         Self {
             compose: entry.compose.clone(),
             settings: Some(entry.settings.get().to_owned()),
             from: Some((entry.slug.clone(), entry.revision.clone())),
             tested: entry.images.iter().map(|(text, image)| (text.clone(), image.digest.clone())).collect(),
+            images: Images::new(),
         }
     }
 
@@ -140,18 +143,19 @@ impl Origin {
             }
             _ => {}
         }
-        Self { compose, settings, from: None, tested: BTreeMap::new() }
+        Self { compose, settings, from: None, tested: BTreeMap::new(), images: Images::new() }
     }
 
     /// The same file again. An app of the catalogue takes the same images too; the tags of an own
     /// file may mean newer ones by now.
-    fn again(source: &Source, from: Option<(String, String)>) -> Self {
+    pub(super) fn again(source: &Source, from: Option<(String, String)>) -> Self {
         let digest = |image: &source::SourceImage| {
             let (_, digest) = image.image.split_once('@')?;
             Some((image.text.clone(), digest.to_owned()))
         };
         let tested = if from.is_some() { source.images.values().filter_map(digest).collect() } else { BTreeMap::new() };
-        Self { compose: source.compose.clone(), settings: source.settings.clone(), from, tested }
+        let (compose, settings) = (source.compose.clone(), source.settings.clone());
+        Self { compose, settings, from, tested, images: Images::new() }
     }
 }
 
@@ -166,19 +170,21 @@ const SEEN_THROUGH: &str = "The file uses this variable of production outside of
 
 /// What a project has of an app already. A new one has nothing.
 #[derive(Default)]
-struct Known {
+pub(super) struct Known {
+    /// It is added to a project, and called so there ([`crate::service::addons`]).
+    pub addon: Option<String>,
     /// The values of its variables are not among them.
-    withheld: bool,
+    pub withheld: bool,
     /// The source that the next change begins with: another one has come meanwhile if it is not the same.
-    newest: Option<Uuid>,
-    source: Option<Source>,
-    from: Option<(String, String)>,
+    pub newest: Option<Uuid>,
+    pub source: Option<Source>,
+    pub from: Option<(String, String)>,
     /// The names of its services by those in the file.
-    names: BTreeMap<String, String>,
+    pub names: BTreeMap<String, String>,
     /// Its variables, and what an API token gave that is no variable yet.
-    kept: Values,
-    pending: Values,
-    placed: BTreeMap<String, Option<Reason>>,
+    pub kept: Values,
+    pub pending: Values,
+    pub placed: BTreeMap<String, Option<Reason>>,
 }
 
 /// The variables of an environment. `withheld`: only that they are there.
@@ -198,13 +204,26 @@ pub(super) fn variables_of(
 /// `by_token`: an API token reads nothing of production's variables, neither here nor in what a file
 /// makes of them. Its deployments there wait for a person's yes, and until then it has seen nothing.
 async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
+    let mut conn = state.db.acquire().await?;
+    let known = known_in(&mut conn, state, env, by_token).await?;
+    conn.done();
+    Ok(known)
+}
+
+/// [`known`] over a connection of the caller's.
+pub(super) async fn known_in(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvironmentRef,
+    by_token: bool,
+) -> AppResult<Known> {
     let withheld = by_token && env.kind == EnvironmentKind::Production;
-    let rows = repo::compute::services_of_project(&state.db, env.project_id).await?;
-    let sealed = repo::compute::sealed_variables(&state.db, env.id).await?;
+    let rows = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
+    let sealed = repo::compute::sealed_variables(&mut *conn, env.id).await?;
     let kept = variables_of(state, env.id, sealed, withheld)?;
     let mut known = Known { withheld, names: source::names_of(&rows), kept, ..Known::default() };
     // The newest one first: where it has put a database counts before what serves now.
-    for version in repo::apps::sources_of(&state.db, env.id).await? {
+    for version in repo::apps::sources_of(&mut *conn, env.id).await? {
         let row = version.source;
         if known.newest == Some(row.id) {
             continue;
@@ -231,31 +250,38 @@ async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppRes
 // ------------------------------------------------------------------ examining
 
 /// An app with everything that can be said of it before something is made.
-struct Examined {
-    draft: Draft,
-    settings: Option<String>,
-    from: Option<(String, String)>,
-    known: Known,
-    plan: Plan,
-    images: Images,
+pub(super) struct Examined {
+    pub draft: Draft,
+    pub settings: Option<String>,
+    pub from: Option<(String, String)>,
+    pub known: Known,
+    pub plan: Plan,
+    pub images: Images,
     /// What stands in its way beside what the plan says: its settings, and its images.
-    wrong: Vec<AppFinding>,
+    pub wrong: Vec<AppFinding>,
 }
 
 /// What Docker Compose itself would refuse.
-fn invalid(finding: Finding) -> AppError {
+pub(super) fn invalid(finding: Finding) -> AppError {
     AppError::compose(ErrorCode::ComposeInvalid, finding.to_string(), vec![finding.into()])
 }
 
 /// Plans a file, and once more with what its images say about themselves. `person` pays for the
-/// questions to strangers' registries.
-async fn examine(state: &AppState, person: Uuid, origin: Origin, mut known: Known, said: Said) -> AppResult<Examined> {
-    let Origin { compose, settings: text, from, tested } = origin;
+/// questions to strangers' registries. None: nobody asks them, because a transaction is open.
+pub(super) async fn examine(
+    state: &AppState,
+    person: Option<Uuid>,
+    origin: Origin,
+    mut known: Known,
+    said: Said,
+) -> AppResult<Examined> {
+    let Origin { compose, settings: text, from, tested, images } = origin;
     let (settings, unread) = source::settings(text.as_deref(), from.is_some());
     let mut draft = Draft {
         compose,
         settings,
         catalogue: from.is_some(),
+        addon: known.addon.take(),
         kept: std::mem::take(&mut known.kept),
         answers: said.values,
         managed: said.managed,
@@ -265,7 +291,11 @@ async fn examine(state: &AppState, person: Uuid, origin: Origin, mut known: Know
         ..Draft::default()
     };
     let plan = draft.plan().map_err(invalid)?;
-    let (images, not_had) = images::look_up(state, person, &plan, &tested).await?;
+    let (images, not_had) = if plan.services.iter().all(|service| images.contains_key(&*service.image)) {
+        (images, Vec::new())
+    } else {
+        images::look_up(state, person.ok_or_else(changed_meanwhile)?, &plan, &tested).await?
+    };
     draft.images = images.iter().map(|(text, image)| (text.clone(), image.known())).collect();
     let plan = draft.plan().map_err(invalid)?;
     let mut wrong: Vec<_> = unread.into_iter().map(AppFinding::from).chain(not_had).collect();
@@ -312,6 +342,15 @@ fn seen_through(draft: &mut Draft, plan: &Plan) -> AppResult<Vec<AppFinding>> {
     Ok(found)
 }
 
+/// What is wrong with an answer, as the code of its field.
+pub(super) fn code_of(wrong: Wrong) -> &'static str {
+    match wrong {
+        Wrong::Missing => "required",
+        Wrong::Unfit => "invalid_format",
+        Wrong::Unknown => "unknown",
+    }
+}
+
 /// Whether a finding is about an answer that is missing or does not fit.
 fn unanswered(finding: &AppFinding) -> bool {
     finding.code == "needs_answer" && finding.key.as_deref().is_some_and(|key| key.starts_with("values."))
@@ -319,14 +358,14 @@ fn unanswered(finding: &AppFinding) -> bool {
 
 impl Examined {
     /// Everything that stands in the way. `space`: what the server has left.
-    fn errors(&self, space: &Space) -> Vec<AppFinding> {
+    pub(super) fn errors(&self, space: &Space) -> Vec<AppFinding> {
         let own = self.plan.errors.iter().cloned().map(AppFinding::from);
         self.wrong.iter().cloned().chain(own).chain(space.error.clone()).collect()
     }
 
     /// Refuses what cannot run: with the same list as the check has, or with the answers that are
     /// missing when there is nothing else.
-    fn refuse(&self, space: &Space) -> AppResult<()> {
+    pub(super) fn refuse(&self, space: &Space) -> AppResult<()> {
         let errors = self.errors(space);
         if let Some(first) = errors.iter().find(|finding| !unanswered(finding)) {
             let place = first.line.map(|line| format!("Line {line}: ")).unwrap_or_default();
@@ -337,14 +376,9 @@ impl Examined {
             let detail = format!("{place}{}{more}", first.message);
             return Err(AppError::compose(ErrorCode::ComposeNotSupported, detail, errors));
         }
-        let code = |wrong: &Wrong| match wrong {
-            Wrong::Missing => "required",
-            Wrong::Unfit => "invalid_format",
-            Wrong::Unknown => "unknown",
-        };
         let wrong = self.plan.wrong.iter();
         let mut fields: Vec<_> =
-            wrong.map(|(name, wrong)| FieldError::new(format!("values.{name}"), code(wrong))).collect();
+            wrong.map(|(name, wrong)| FieldError::new(format!("values.{name}"), code_of(*wrong))).collect();
         for key in errors.into_iter().filter_map(|finding| finding.key) {
             if !fields.iter().any(|field| field.field == key) {
                 fields.push(FieldError::new(key, "required"));
@@ -356,7 +390,7 @@ impl Examined {
 
 /// What the servers have left for an app of this workspace. Refused is one that no server could start,
 /// because its agent is older than the containers of a compose file.
-async fn space(state: &AppState, workspace_id: Uuid, plan: &Plan, update: bool) -> AppResult<Space> {
+pub(super) async fn space(state: &AppState, workspace_id: Uuid, plan: &Plan, update: bool) -> AppResult<Space> {
     let mut conn = state.db.acquire().await?;
     // Only the first app with a database needs a new Postgres: the others get theirs in the one that is there. In the
     // cloud another server comes.
@@ -436,30 +470,32 @@ fn space_in(there: &ForAnApp, plan: &Plan, update: bool) -> Space {
 // ------------------------------------------------------------------ writing
 
 /// What a deployment of an app is made with, beside the app.
-struct Wanted<'a> {
-    audit: &'a AuditCtx,
+pub(super) struct Wanted<'a> {
+    pub audit: &'a AuditCtx,
     /// An API token wants it: production waits for a person's yes, its values too.
-    by_token: bool,
-    git: Option<Value>,
-    disks: Disks,
+    pub by_token: bool,
+    /// Somebody has said yes to it before.
+    pub approved: bool,
+    pub git: Option<Value>,
+    pub disks: Disks,
 }
 
 /// What an update does about the disks of the app.
 #[derive(Clone, Copy, Default)]
-struct Disks {
+pub(super) struct Disks {
     /// They are not backed up first.
-    without_backup: bool,
+    pub without_backup: bool,
     /// They went with a lost server, and the app begins with empty ones.
-    empty: bool,
+    pub empty: bool,
 }
 
-fn changed_meanwhile() -> AppError {
+pub(super) fn changed_meanwhile() -> AppError {
     AppError::conflict(ErrorCode::Conflict, "The app was changed by somebody else a moment ago. Try again.")
 }
 
 /// Writes a deployment of an app: its values, its services, its source. The caller holds the locks of
 /// the environment and of the project, and sets the deployment going once this is committed.
-async fn deploy(
+pub(super) async fn deploy(
     conn: &mut PgConnection,
     state: &AppState,
     env: &EnvRow,
@@ -544,7 +580,8 @@ async fn deploy(
     let new = repo::apps::NewSource { id, project_id: env.project_id, from, sealed: &sealed };
     repo::apps::insert_source(&mut *conn, &new).await?;
     let lost_disks = if wanted.disks.empty { Lost::BeginEmpty } else { Lost::Refused };
-    let app = App { source_id: id, services, by_token: wanted.by_token, lost_disks, git: wanted.git };
+    let Wanted { by_token, approved, git, .. } = wanted;
+    let app = App { source_id: id, services, by_token, approved, lost_disks, git };
     let deployment = release_app(&mut *conn, state, audit, env, app).await?;
     // An app that has never run has nothing yet that anybody could miss.
     if env.kind == EnvironmentKind::Production && env.active_deployment_id.is_some() {
@@ -604,7 +641,7 @@ async fn store(
 // ------------------------------------------------------------------ the calls
 
 /// Apps are for servers of one's own; the cloud does not know them yet.
-fn ensure_on(state: &AppState) -> AppResult<()> {
+pub(super) fn ensure_on(state: &AppState) -> AppResult<()> {
     if state.config.cloud() { Err(AppError::not_found()) } else { ensure_enabled(state) }
 }
 
@@ -625,6 +662,11 @@ async fn origin(
                 errors.push(FieldError::new("slug", "not_allowed"));
             }
             match catalogue::get(state, &slug).await? {
+                // Nobody could open it: it is there for a project (addons.md).
+                Some(entry) if of.is_none() && !entry.alone => {
+                    errors.push(FieldError::new("slug", "not_allowed"));
+                    None
+                }
                 Some(entry) => Some(Origin::of_catalogue(&entry)),
                 None => {
                     errors.push(FieldError::new("slug", "not_found"));
@@ -675,7 +717,7 @@ pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: A
         Some(project) => known(state, &production(state, project.id).await?, caller.principal.is_token()).await?,
         None => Known::default(),
     };
-    let app = examine(state, caller.principal.person(), origin, known, said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
     let space = space(state, workspace_id, &app.plan, project.is_some()).await?;
     let errors = app.errors(&space);
     Ok(views::check(&app.plan, &app.images, &space, errors))
@@ -683,7 +725,7 @@ pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: A
 
 async fn production(state: &AppState, project_id: Uuid) -> AppResult<EnvironmentRef> {
     let env = repo::compute::production_environment(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
-    repo::environments::get_ref(&state.db, env.id).await?.ok_or_else(AppError::not_found)
+    repo::environments::inside(&state.db, env.id).await?.ok_or_else(AppError::not_found)
 }
 
 /// A project that was made for an app.
@@ -708,7 +750,7 @@ pub async fn install(
     let mut errors = Vec::new();
     let said = said(req.values, req.managed, &mut errors);
     let origin = origin(state, (req.slug, req.compose, req.settings), None, errors).await?;
-    let app = examine(state, caller.principal.person(), origin, Known::default(), said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, Known::default(), said).await?;
     app.refuse(&space(state, workspace_id, &app.plan, false).await?)?;
 
     let audit = AuditCtx::from_caller(caller);
@@ -716,7 +758,7 @@ pub async fn install(
     let made = projects::create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
     let env = repo::compute::lock_environment(&mut tx, made.production_id).await?.ok_or_else(AppError::not_found)?;
     let by_token = caller.principal.is_token();
-    let wanted = Wanted { audit: &audit, by_token, git: None, disks: Disks::default() };
+    let wanted = Wanted { audit: &audit, by_token, approved: false, git: None, disks: Disks::default() };
     let deployment = deploy(&mut tx, state, &env, &app, wanted).await?;
     let mut effects = made.effects;
     effects.merge(Effects { attention: vec![env.id], ..Effects::default() });
@@ -768,7 +810,7 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Ap
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
-    let app = examine(state, caller.principal.person(), origin, known, said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
     app.refuse(&space(state, project.workspace_id, &app.plan, true).await?)?;
     let disks = Disks { without_backup: req.without_backup, empty: req.empty_disks };
     start(state, caller, env.id, &app, None, disks).await
@@ -787,10 +829,23 @@ async fn start(
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
-    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git, disks };
+    ensure_alone(&mut *tx, env.project_id).await?;
+    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), approved: false, git, disks };
     let deployment = deploy(&mut tx, state, &env, app, wanted).await?;
     Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
     Ok(deployment.id)
+}
+
+/// A project that is an app has everything in its file, and nothing beside it: one with add-ons does not become one.
+async fn ensure_alone(db: impl PgExecutor<'_>, project_id: Uuid) -> AppResult<()> {
+    if !repo::addons::any(db, project_id).await? {
+        return Ok(());
+    }
+    Err(AppError::conflict(
+        ErrorCode::Conflict,
+        "This project has add-ons. A compose file needs a project of its own, or put what they do into the file and \
+         remove them first.",
+    ))
 }
 
 /// A compose file in the words of a deployment (`source.type` is `compose`).
@@ -839,9 +894,10 @@ pub async fn deploy_file(
             "This project is an app of the catalogue and is updated as one. Your own file needs a project of its own.",
         ));
     }
+    ensure_alone(&state.db, env.project_id).await?;
     let known = known(state, env, caller.principal.is_token()).await?;
     let update = known.newest.is_some();
-    let app = examine(state, caller.principal.person(), origin, known, said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
     app.refuse(&space(state, env.workspace_id, &app.plan, update).await?)?;
     start(state, caller, env.id, &app, git, Disks::default()).await
 }

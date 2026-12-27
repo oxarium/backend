@@ -29,9 +29,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, admin_console, agents, analytics, app_backups, app_catalogue, approvals, apps, attributes, auth, billing,
-    commands, compute, data_api, databases, enduser, imports, instance, ledgers, me, platform, projects, system, users,
-    webhooks, workspaces,
+    addons, admin, admin_console, agents, analytics, app_backups, app_catalogue, approvals, apps, attributes, auth,
+    billing, commands, compute, data_api, databases, enduser, imports, instance, ledgers, me, platform, projects,
+    system, users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -392,6 +392,12 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/v1/projects/{project_id}/app/restore", post(app_backups::restore).delete(app_backups::undo))
         .route("/v1/projects/{project_id}/app/volumes/{volume_id}", delete(apps::delete_volume))
+        .route("/v1/addons/{addon_id}/variables/reveal", post(addons::reveal))
+        .route(
+            "/v1/addons/{addon_id}/backups",
+            get(app_backups::list).post(app_backups::back_up).patch(app_backups::change),
+        )
+        .route("/v1/addons/{addon_id}/restore", post(app_backups::restore).delete(app_backups::undo))
         .route("/v1/projects/{project_id}/services", get(compute::list_services).post(compute::create_service))
         .route(
             "/v1/services/{service_id}",
@@ -524,6 +530,20 @@ fn long_routes() -> Router<AppState> {
         )
         .route("/v1/workspaces/{workspace_id}/apps", post(apps::install).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)))
         .route("/v1/projects/{project_id}/app/update", post(apps::update).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)))
+        .route(
+            "/v1/environments/{environment_id}/addons/check",
+            post(addons::check).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/environments/{environment_id}/addons",
+            get(addons::list).post(addons::add).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/addons/{addon_id}",
+            get(addons::get).patch(addons::change).delete(addons::remove).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)),
+        )
+        .route("/v1/addons/{addon_id}/recover", post(addons::recover))
+        .route("/v1/addons/{addon_id}/update", post(addons::update))
         .route(
             "/v1/environments/{environment_id}/deployments",
             get(compute::list_deployments)

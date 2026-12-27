@@ -109,6 +109,8 @@ pub enum ErrorCode {
     BackupRunning,
     /// The disks of this app went with a lost server.
     DisksLost,
+    /// The environment has as many add-ons as it can have (addons.md).
+    AddonLimitReached,
     // Imports (migration.md).
     ImportInProgress,
     ImportNotReady,
@@ -223,6 +225,7 @@ impl ErrorCode {
             Self::VolumeInUse => "volume_in_use",
             Self::BackupRunning => "backup_running",
             Self::DisksLost => "disks_lost",
+            Self::AddonLimitReached => "addon_limit_reached",
             Self::AuthNotReady => "auth_not_ready",
             Self::AuthDisabled => "auth_disabled",
             Self::NotInPreview => "not_in_preview",

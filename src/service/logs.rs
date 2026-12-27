@@ -23,7 +23,8 @@ use crate::policy::{Action, workspace_access};
 use crate::principal::{Caller, Principal};
 use crate::repo::{self, audit::Resource, logs::Filter};
 use crate::service::AuditCtx;
-use crate::service::environments::environment_access;
+use crate::service::compute::compute_access;
+use crate::service::projects::access_within;
 use crate::state::AppState;
 
 const DEFAULT_LIMIT: usize = 200;
@@ -145,7 +146,13 @@ async fn page(state: &AppState, project_id: Uuid, scan: Scan, place: &Place) -> 
     written(lines, &rest).map_err(AppError::internal)
 }
 
-/// `GET /v1/environments/{id}/logs`: runtime logs, newest first by default.
+/// The service that is asked for. What is no id is refused later, when the caller has been let in.
+fn named(service_id: Option<&str>) -> Option<Uuid> {
+    Uuid::try_parse(service_id?).ok()
+}
+
+/// `GET /v1/environments/{id}/logs`: runtime logs, newest first by default. Without a service those of the project's
+/// own: an add-on's lines are there for whoever asks for them.
 pub async fn search(
     state: &AppState,
     caller: &Caller,
@@ -153,7 +160,7 @@ pub async fn search(
     q: LogsQuery,
     place: &Place,
 ) -> AppResult<JsonText> {
-    let (env, access) = environment_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, named(q.service_id.as_deref())).await?;
     access.require_in_project(Action::LogsRead, env.project_id)?;
     ensure_enabled(state)?;
     let mut errors = Vec::new();
@@ -207,6 +214,7 @@ pub async fn of_deployment(
 ) -> AppResult<JsonText> {
     let row = repo::compute::deployment(&state.db, deployment_id).await?.ok_or_else(AppError::not_found)?;
     let access = workspace_access(&state.db, &caller.principal, row.workspace_id).await?;
+    let access = access_within(state, access, row.project_id).await?;
     access.require_in_project(Action::LogsRead, row.project_id)?;
     ensure_enabled(state)?;
     let mut errors = Vec::new();
@@ -288,7 +296,7 @@ pub struct StreamQuery {
 /// `GET /v1/environments/{id}/logs/stream`: Server-Sent Events, `line` per
 /// log line and `ping` every 15 s; ends after 15 min without a line.
 pub async fn stream(state: &AppState, caller: &Caller, environment_id: Uuid, q: StreamQuery) -> AppResult<Response> {
-    let (env, access) = environment_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, named(q.service_id.as_deref())).await?;
     access.require_in_project(Action::LogsRead, env.project_id)?;
     ensure_enabled(state)?;
     let mut errors = Vec::new();

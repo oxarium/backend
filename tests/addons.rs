@@ -1,0 +1,1458 @@
+//! Add-ons (contract addons.md): what the catalogue has for a project beside its own services. The test plays the
+//! server and the catalogue as in `apps.rs`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use common::s3::FakeS3;
+use common::server::{DATABASES, Server, digest, disks_of, image, storage};
+use common::{Auth, Resp, routes};
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+/// One service with a password that is made for it, a question, and a disk.
+const CACHE: &str = "
+services:
+  store:
+    image: REGISTRY/acme/cache:8
+    environment:
+      PASSWORD: ${CACHE_PASSWORD}
+      MEMORY: ${MEMORY:-64}
+    volumes: [data:/data]
+    healthcheck: { test: [CMD, cache-cli, ping], interval: 5s, timeout: 5s, retries: 10 }
+volumes:
+  data:
+";
+
+/// Two services, of which the first finds the second by its name in the file.
+const QUEUE: &str = "
+services:
+  broker:
+    image: REGISTRY/acme/queue:3
+    environment: { SECRET: '${QUEUE_SECRET}', DISK: 'disk:7000' }
+    depends_on: [disk]
+  disk:
+    image: REGISTRY/acme/disk:2
+    volumes: [data:/data]
+volumes:
+  data:
+";
+
+/// One with a database that the server has for it.
+const TRACKER: &str = "
+services:
+  tracker:
+    image: REGISTRY/acme/tracker:1
+    environment: { DATABASE_URL: 'postgres://tracker:${DB_PASSWORD}@db:5432/tracker' }
+    depends_on: [db]
+  db:
+    image: postgres:18.7-alpine
+    environment: { POSTGRES_USER: tracker, POSTGRES_PASSWORD: '${DB_PASSWORD}', POSTGRES_DB: tracker }
+    volumes: [db:/var/lib/postgresql]
+volumes:
+  db:
+";
+
+/// An app of its own, which has nothing for a project.
+const PAGE: &str = "
+services:
+  web:
+    image: REGISTRY/acme/page:1
+    ports: ['8080:3000']
+";
+
+fn entry(server: &Server, slug: &str, name: &str, file: &str, more: Value) -> Value {
+    let mut settings = json!({
+        "name": name, "description": "Something for a project", "category": "development", "tags": ["test"],
+        "website": "https://apps.example.com", "source": "https://github.com/example/apps", "memory": 80,
+    });
+    settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    server.entry(slug, "000000000001", &server.file(file), settings)
+}
+
+fn cache(server: &Server) -> Value {
+    let more = json!({
+        "values": {
+            "CACHE_PASSWORD": { "generate": "password" },
+            "MEMORY": { "ask": "How much it may keep, in MB", "type": "number" },
+        },
+        "gives": { "CACHE_LIMIT": "${MEMORY}", "CACHE_URL": "cache://:${CACHE_PASSWORD}@${name}:6379" },
+    });
+    entry(server, "cache", "Cache", CACHE, more)
+}
+
+/// A newer version of it: another image, one variable more, and what `more` has after its service.
+fn newer_cache(server: &Server, more: &str) -> Value {
+    let mut settings = cache(server)["settings"].clone();
+    settings["gives"]["CACHE_HOST"] = json!("${name}");
+    let file = CACHE.replace("cache:8", "cache:9").replace("\nvolumes:\n", &format!("\n{more}volumes:\n"));
+    server.entry("cache", "000000000002", &server.file(&file), settings)
+}
+
+fn queue(server: &Server) -> Value {
+    let more = json!({
+        "values": { "QUEUE_SECRET": { "generate": "hex" } },
+        "gives": { "QUEUE_DISK": "${name.disk}:7000", "QUEUE_URL": "queue://${QUEUE_SECRET}@${name}:4222" },
+    });
+    entry(server, "queue", "Queue", QUEUE, more)
+}
+
+fn tracker(server: &Server) -> Value {
+    let more = json!({
+        "managed": { "db": "postgres" },
+        "values": { "DB_PASSWORD": { "generate": "password" } },
+        "gives": { "TRACKER_URL": "http://${name}:9000" },
+    });
+    entry(server, "tracker", "Tracker", TRACKER, more)
+}
+
+fn page(server: &Server) -> Value {
+    entry(server, "page", "Page", PAGE, json!({ "web": [{ "service": "web", "port": 3000 }] }))
+}
+
+/// A project of somebody's own code, and a catalogue with something to add to it.
+struct Shop {
+    server: Server,
+    project: Uuid,
+    production: Uuid,
+}
+
+impl Shop {
+    async fn start() -> Self {
+        Self::on(Server::start().await).await
+    }
+
+    async fn on(mut server: Server) -> Self {
+        // The first agent that lets the project's own services into the network of what is added.
+        server.node.version = "0.8.0-sim".to_owned();
+        server.run().await;
+        server.offers(&[cache(&server), queue(&server), tracker(&server), page(&server)]).await;
+        let owner = &server.owner;
+        let (project, production) = server.app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+        Self { server, project, production }
+    }
+
+    /// The add-ons of its production environment.
+    fn path(&self) -> String {
+        format!("/v1/environments/{}/addons", self.production)
+    }
+
+    async fn wants(&self, auth: &Auth, body: Value) -> Resp {
+        self.server.app.post(&self.path(), auth, body).await
+    }
+
+    /// What somebody is told who only asks.
+    async fn check(&self, body: Value) -> Resp {
+        self.server.app.post(&format!("{}/check", self.path()), &self.server.owner.auth, body).await
+    }
+
+    /// The owner adds something, and it runs.
+    async fn adds(&self, body: Value) -> Uuid {
+        let r = self.wants(&self.server.owner.auth, body).await;
+        r.assert(StatusCode::CREATED, "");
+        self.ready(r.id_at("/latest_deployment/id")).await;
+        r.id_at("/id")
+    }
+
+    async fn ready(&self, deployment: Uuid) -> Value {
+        let d = self.server.finish(deployment).await;
+        assert_eq!(d["status"], "ready", "{d}");
+        d
+    }
+
+    async fn seen(&self, id: Uuid) -> Value {
+        let r = self.server.app.get(&format!("/v1/addons/{id}"), &self.server.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    /// Somebody removes it who knows what it is called.
+    async fn removes(&self, auth: &Auth, id: Uuid) -> Resp {
+        let name = self.seen(id).await["name"].clone();
+        self.server.app.delete_json(&format!("/v1/addons/{id}"), auth, json!({ "confirm_name": name })).await
+    }
+
+    async fn recovers(&self, auth: &Auth, id: Uuid) -> Resp {
+        self.server.app.post_empty(&format!("/v1/addons/{id}/recover"), auth).await
+    }
+
+    /// Somebody says yes to what waits for it. That is possible once.
+    async fn approves(&self, approval: &Value) {
+        let path = format!("/v1/approvals/{}/approve", approval.as_str().unwrap());
+        let owner = &self.server.owner.auth;
+        self.server.app.post_empty(&path, owner).await.assert(StatusCode::OK, "");
+        self.server.app.post_empty(&path, owner).await.assert(StatusCode::CONFLICT, "approval_not_pending");
+    }
+
+    async fn changes(&self, id: Uuid, body: Value) -> Resp {
+        self.server.app.patch(&format!("/v1/addons/{id}"), &self.server.owner.auth, body).await
+    }
+
+    /// What it gives with the passwords, by the names in the project. One account can ask ten times in a row.
+    async fn gives(&self, id: Uuid) -> BTreeMap<String, String> {
+        let path = format!("/v1/addons/{id}/variables/reveal");
+        let r = self.server.app.post_empty(&path, &self.server.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        let of = |v: &Value| (v["key"].as_str().unwrap().to_owned(), v["value"].as_str().unwrap().to_owned());
+        r.body["data"].as_array().unwrap().iter().map(of).collect()
+    }
+
+    /// The project's own code: one service.
+    fn code(&self, service: &str) -> Value {
+        let image = format!("{}/acme/site@{}", self.server.registry.host, digest(&image("acme/site").0));
+        let config = format!("[services.{service}]\nkind = \"web\"\n");
+        json!({ "source": { "type": "images", "images": { service: image }, "config": config } })
+    }
+
+    /// Deploys it as `web`, and answers with the deployment once it serves.
+    async fn deploys(&self, environment: Uuid) -> Uuid {
+        let path = format!("/v1/environments/{environment}/deployments");
+        let r = self.server.app.post(&path, &self.server.owner.auth, self.code("web")).await;
+        r.assert(StatusCode::CREATED, "");
+        self.ready(r.id_at("/id")).await;
+        r.id_at("/id")
+    }
+
+    /// The containers of the project's own code, by the names of their services.
+    async fn own(&self) -> BTreeMap<String, Value> {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        let named = |i: &Value| Some((i["spec"]["env"]["OXARIUM_SERVICE"].as_str()?.to_owned(), i["spec"].clone()));
+        r.body["instances"].as_array().unwrap().iter().filter_map(named).collect()
+    }
+
+    /// The variables in the container of such a deployment.
+    async fn has(&self, deployment: Uuid) -> Value {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        let instances = r.body["instances"].as_array().unwrap().iter();
+        let of: Vec<_> = instances.filter(|i| i["spec"]["service"]["deployment_id"] == json!(deployment)).collect();
+        assert_eq!(of.len(), 1, "{}", r.body);
+        of[0]["spec"]["secret_env"].clone()
+    }
+}
+
+/// What a list has under one name, in its order.
+fn each<'a>(list: &'a Value, name: &str) -> Vec<&'a str> {
+    list.as_array().unwrap().iter().map(|of| of[name].as_str().unwrap()).collect()
+}
+
+/// The fields of a request that are wrong, and why.
+#[track_caller]
+fn wrong(r: &Resp) -> Vec<(&str, &str)> {
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    each(&r.body["errors"], "field").into_iter().zip(each(&r.body["errors"], "code")).collect()
+}
+
+#[tokio::test]
+async fn what_is_added_runs_beside_the_projects_own_code() {
+    let shop = Shop::start().await;
+    let (server, project, production) = (&shop.server, shop.project, shop.production);
+    let (app, owner) = (&server.app, &server.owner.auth);
+
+    // What it would make is said before anything is made.
+    let r = shop.check(json!({ "slug": "cache" })).await;
+    r.assert(StatusCode::OK, "");
+    let gives = json!([
+        { "name": "CACHE_LIMIT", "key": "CACHE_LIMIT", "text": "64" },
+        { "name": "CACHE_URL", "key": "CACHE_URL", "text": "cache://:••••••••@cache:6379" },
+    ]);
+    assert_eq!((&r.body["name"], &r.body["errors"], &r.body["gives"]), (&json!("cache"), &json!([]), &gives));
+    assert_eq!((&r.body["memory_mb"], &r.body["web"]), (&json!(80), &json!([])), "{}", r.text);
+    assert_eq!(app.get(&shop.path(), owner).await.body, json!({ "data": [] }));
+
+    // It is there at once, and runs a moment later.
+    let r = shop.wants(owner, json!({ "slug": "cache" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let (id, deployment) = (r.id_at("/id"), r.id_at("/latest_deployment/id"));
+    assert_eq!((&r.body["deployment_id"], &r.body["variables"]), (&Value::Null, &gives), "{}", r.text);
+    let d = shop.ready(deployment).await;
+    let addon = json!({ "id": id, "name": "cache" });
+    assert_eq!((&d["project_id"], &d["environment_id"]), (&json!(project), &json!(production)), "{d}");
+    assert_eq!(d["addon"], addon);
+
+    let seen = shop.seen(id).await;
+    for (key, expected) in [
+        ("project_id", json!(project)),
+        ("environment_id", json!(production)),
+        ("slug", json!("cache")),
+        ("name", json!("cache")),
+        ("title", json!("Cache")),
+        ("revision", json!("000000000001")),
+        ("update", Value::Null),
+        ("variables", gives),
+        ("previews", json!("own")),
+        ("memory_mb", json!(80)),
+        ("deployment_id", json!(deployment)),
+        ("latest_deployment", Value::Null),
+        ("removed_at", Value::Null),
+    ] {
+        assert_eq!(seen[key], expected, "{key}: {seen}");
+    }
+    assert_eq!(app.get(&shop.path(), owner).await.body, json!({ "data": [seen] }));
+    assert_eq!(
+        (each(&seen["services"], "service_name"), each(&seen["services"], "compose_name")),
+        (vec!["cache"], vec!["store"])
+    );
+    assert_eq!(
+        (&seen["volumes"][0]["name"], &seen["volumes"][0]["service_names"]),
+        (&json!("data"), &json!(["cache"]))
+    );
+    let question = &seen["questions"][0];
+    assert_eq!((&question["name"], &question["default"]), (&json!("MEMORY"), &json!("64")), "{seen}");
+
+    // Its container stands in the project's own network, under the add-on's name alone.
+    let asked = server.asked().await;
+    assert_eq!(asked.names(), ["cache"]);
+    let spec = asked.spec("cache");
+    assert_eq!(spec["stack"], json!({ "id": production, "names": ["cache"] }));
+    assert_eq!(spec["isolation"]["group"], json!(production));
+    assert_eq!(disks_of(spec), [(seen["volumes"][0]["id"].as_str().unwrap(), "/data")]);
+
+    // The project's own services have what it gives from their next start on, and nobody writes over it.
+    let password = spec["secret_env"]["PASSWORD"].as_str().unwrap();
+    let url = format!("cache://:{password}@cache:6379");
+    let given = BTreeMap::from([("CACHE_LIMIT".to_owned(), "64".to_owned()), ("CACHE_URL".to_owned(), url.clone())]);
+    assert_eq!(shop.gives(id).await, given);
+    let own = shop.deploys(production).await;
+    let has = shop.has(own).await;
+    assert_eq!((&has["CACHE_URL"], &has["CACHE_LIMIT"]), (&json!(url), &json!("64")));
+    let variables = app.get(&format!("/v1/environments/{production}/variables"), owner).await;
+    let of_it: Vec<_> = variables.body["data"].as_array().unwrap().iter().filter(|v| v["addon"] == addon).collect();
+    assert_eq!(
+        of_it.iter().map(|v| (&v["key"], &v["managed"])).collect::<Vec<_>>(),
+        [(&json!("CACHE_LIMIT"), &json!(true)), (&json!("CACHE_URL"), &json!(true)),]
+    );
+    let r =
+        app.put(&format!("/v1/environments/{production}/variables/CACHE_URL"), owner, json!({ "value": "x" })).await;
+    r.assert(StatusCode::CONFLICT, "variable_managed");
+
+    // Its services run in the environment that it was added to. The project's own list and its deployments have none
+    // of them.
+    let services = server.services(production).await;
+    let mut all: Vec<_> = services.iter().map(|s| (s["service_name"].as_str().unwrap(), &s["addon"])).collect();
+    all.sort_by_key(|(name, _)| *name);
+    assert_eq!(all, [("cache", &addon), ("web", &Value::Null)]);
+    assert!(services.iter().all(|s| s["environment_id"] == json!(production)), "{services:?}");
+    let services = app.get(&format!("/v1/projects/{project}/services"), owner).await;
+    assert_eq!(each(&services.body["data"], "name"), ["web"]);
+    let deployments = format!("/v1/environments/{production}/deployments");
+    let (theirs, its) = (json!([own]), json!([deployment]));
+    for (path, expected) in [(deployments.clone(), theirs), (format!("{deployments}?addon_id={id}"), its)] {
+        let r = app.get(&path, owner).await;
+        r.assert(StatusCode::OK, "");
+        assert_eq!(json!(each(&r.body["data"], "id")), expected, "{path}");
+    }
+    app.get(&format!("{deployments}?addon_id={}", Uuid::now_v7()), owner)
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+}
+
+// ------------------------------------------------------------------ names
+
+#[tokio::test]
+async fn no_two_things_of_a_project_have_one_name() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner.auth);
+    shop.adds(json!({ "slug": "cache" })).await;
+
+    // The next one is called something else, and so are its variables.
+    let second = shop.adds(json!({ "slug": "cache" })).await;
+    let seen = shop.seen(second).await;
+    assert_eq!(seen["name"], "cache-2");
+    assert_eq!(each(&seen["variables"], "key"), ["CACHE_2_CACHE_LIMIT", "CACHE_2_CACHE_URL"]);
+    assert_eq!(shop.server.asked().await.names(), ["cache", "cache-2"]);
+    let given = shop.gives(second).await;
+    assert!(given["CACHE_2_CACHE_URL"].ends_with("@cache-2:6379"), "it leads to the second one");
+
+    // A name that somebody wants: whoever asks is told at its field that it is taken.
+    let taken = json!({ "slug": "cache", "name": "cache" });
+    assert_eq!(wrong(&shop.check(taken.clone()).await), [("name", "taken")]);
+    shop.wants(owner, taken).await.assert(StatusCode::CONFLICT, "name_taken");
+    let wished = json!({ "slug": "cache", "name": "sessions", "variables": { "CACHE_URL": "SESSIONS" } });
+    let r = shop.check(wished).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(each(&r.body["gives"], "key"), ["SESSIONS_CACHE_LIMIT", "SESSIONS"]);
+    assert_eq!(r.body["gives"][1]["text"], "cache://:••••••••@sessions:6379");
+
+    // The project's own services keep away from the names of both, and an add-on from theirs.
+    let services = format!("/v1/projects/{}/services", shop.project);
+    let deployments = format!("/v1/environments/{}/deployments", shop.production);
+    for name in ["cache", "cache-2"] {
+        let r = app.post(&services, owner, json!({ "name": name, "kind": "worker" })).await;
+        r.assert(StatusCode::CONFLICT, "name_taken");
+        app.post(&deployments, owner, shop.code(name)).await.assert(StatusCode::CONFLICT, "name_taken");
+    }
+    shop.deploys(shop.production).await;
+    shop.wants(owner, json!({ "slug": "cache", "name": "web" })).await.assert(StatusCode::CONFLICT, "name_taken");
+}
+
+#[tokio::test]
+async fn one_of_several_services_brings_the_names_of_its_file() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner.auth);
+    let id = shop.adds(json!({ "slug": "queue", "name": "jobs" })).await;
+    let seen = shop.seen(id).await;
+    let mut names = each(&seen["services"], "service_name");
+    names.sort_unstable();
+    assert_eq!(names, ["jobs", "jobs-disk"]);
+
+    // Each finds the other as the file says, and the project finds both under the add-on's name.
+    let asked = shop.server.asked().await;
+    assert_eq!(asked.names(), ["jobs", "jobs-disk"]);
+    let stack = |name: &str| asked.spec(name)["stack"].clone();
+    assert_eq!(stack("jobs"), json!({ "id": shop.production, "names": ["jobs", "broker"] }));
+    assert_eq!(stack("jobs-disk"), json!({ "id": shop.production, "names": ["jobs-disk", "disk"] }));
+    let given = shop.gives(id).await;
+    let secret = asked.spec("jobs")["secret_env"]["SECRET"].as_str().unwrap();
+    assert_eq!(given["QUEUE_URL"], format!("queue://{secret}@jobs:4222"));
+    assert_eq!(given["QUEUE_DISK"], "jobs-disk:7000");
+
+    // The names of its file are the same whatever it is called, so no second one has room beside it.
+    let r = shop.check(json!({ "slug": "queue" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(
+        (&r.body["name"], each(&r.body["errors"], "code")),
+        (&json!("queue"), vec!["not_allowed"]),
+        "{}",
+        r.text
+    );
+    shop.wants(owner, json!({ "slug": "queue" })).await.assert(StatusCode::CONFLICT, "name_taken");
+    let services = format!("/v1/projects/{}/services", shop.project);
+    let r = app.post(&services, owner, json!({ "name": "disk", "kind": "worker" })).await;
+    r.assert(StatusCode::CONFLICT, "name_taken");
+}
+
+#[tokio::test]
+async fn where_nothing_can_be_added() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    for (body, expected) in [
+        (json!({}), vec![("slug", "required")]),
+        (json!({ "slug": "gone" }), vec![("slug", "not_found")]),
+        (json!({ "slug": "page" }), vec![("slug", "not_allowed")]),
+        (
+            json!({ "slug": "cache", "name": "Cache", "previews": "some" }),
+            vec![("previews", "invalid_value"), ("name", "invalid_format")],
+        ),
+        (json!({ "slug": "cache", "values": { "MEMORY": "much" } }), vec![("values.MEMORY", "invalid_format")]),
+        (json!({ "slug": "cache", "values": { "OTHER": "1" } }), vec![("values.OTHER", "unknown")]),
+        (json!({ "slug": "cache", "variables": { "OTHER": "A" } }), vec![("variables.OTHER", "unknown")]),
+        (json!({ "slug": "cache", "variables": { "CACHE_URL": "PORT" } }), vec![("variables.CACHE_URL", "taken")]),
+    ] {
+        assert_eq!(wrong(&shop.wants(owner, body.clone()).await), expected, "{body}");
+    }
+    assert_eq!(app.get(&shop.path(), owner).await.body, json!({ "data": [] }), "nothing was made for any of them");
+
+    // An app is a project of its own, and its file says what belongs to it.
+    let cache = || json!({ "slug": "cache" });
+    let file = server.file(PAGE);
+    let (_, of_an_app, _) = server.install(json!({ "compose": file, "name": "Page" })).await;
+    let preview = app.create_environment(owner, shop.project, "try").await;
+    for (environment, code) in [(of_an_app, "conflict"), (preview, "not_in_preview")] {
+        for path in ["addons", "addons/check"] {
+            let r = app.post(&format!("/v1/environments/{environment}/{path}"), owner, cache()).await;
+            r.assert(StatusCode::CONFLICT, code);
+        }
+    }
+
+    // Ten are the most. A project that has one does not become an app any more.
+    for n in 1..=10 {
+        let r = shop.wants(owner, cache()).await;
+        r.assert(StatusCode::CREATED, "");
+        assert_eq!(r.body["name"], if n == 1 { "cache".to_owned() } else { format!("cache-{n}") });
+    }
+    shop.wants(owner, cache()).await.assert(StatusCode::CONFLICT, "addon_limit_reached");
+    shop.check(cache()).await.assert(StatusCode::CONFLICT, "addon_limit_reached");
+    let source = json!({ "source": { "type": "compose", "compose": file } });
+    let r = app.post(&format!("/v1/environments/{}/deployments", shop.production), owner, source).await;
+    r.assert(StatusCode::CONFLICT, "conflict");
+}
+
+// ------------------------------------------------------------------ changes
+
+#[tokio::test]
+async fn a_new_answer_starts_it_anew_and_a_new_name_does_not() {
+    let shop = Shop::start().await;
+    let (server, production) = (&shop.server, shop.production);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let before = shop.gives(id).await;
+    let password = server.asked().await.spec("cache")["secret_env"]["PASSWORD"].clone();
+    let limit = |addon: &Value| addon["variables"][0]["text"].clone();
+
+    // A variable has another name, and nothing starts for it.
+    let r = shop.changes(id, json!({ "variables": { "CACHE_URL": "STORE" } })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["latest_deployment"], Value::Null, "{}", r.text);
+    assert_eq!(each(&r.body["variables"], "key"), ["CACHE_LIMIT", "STORE"]);
+    let given = shop.gives(id).await;
+    assert_eq!(given.keys().collect::<Vec<_>>(), ["CACHE_LIMIT", "STORE"]);
+    assert_eq!(given["STORE"], before["CACHE_URL"]);
+
+    // Another answer: its containers are made anew, with the password of before. What it gives is what the ones that
+    // serve have, until the others do.
+    let r = shop.changes(id, json!({ "values": { "MEMORY": "128" } })).await;
+    r.assert(StatusCode::OK, "");
+    let second = r.id_at("/latest_deployment/id");
+    assert_eq!((&r.body["questions"][0]["default"], limit(&r.body)), (&json!("128"), json!("64")), "{}", r.text);
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "64");
+    shop.ready(second).await;
+    let seen = shop.seen(id).await;
+    assert_eq!((&seen["deployment_id"], limit(&seen)), (&json!(second), json!("128")));
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "128");
+    let asked = server.rest().await;
+    assert_eq!(asked.spec("cache")["secret_env"], json!({ "PASSWORD": password, "MEMORY": "128" }));
+
+    // The same once more changes nothing, and neither does nothing.
+    for same in [json!({ "values": { "MEMORY": "128" }, "variables": { "CACHE_URL": "STORE" } }), json!({})] {
+        let r = shop.changes(id, same).await;
+        r.assert(StatusCode::OK, "");
+        assert_eq!(r.body, seen);
+    }
+
+    // One that does not start leaves the project what it has.
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1: out of memory" });
+    server.goes.lock().unwrap().insert("cache", fails);
+    let r = shop.changes(id, json!({ "values": { "MEMORY": "1" } })).await;
+    let third = r.id_at("/latest_deployment/id");
+    assert_eq!(server.finish(third).await["status"], "failed");
+    server.goes.lock().unwrap().clear();
+    let seen = shop.seen(id).await;
+    assert_eq!((&seen["deployment_id"], &seen["latest_deployment"]["id"]), (&json!(second), &json!(third)));
+    assert_eq!((&seen["latest_deployment"]["status"], limit(&seen)), (&json!("failed"), json!("128")));
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "128");
+
+    // What is written about it names what has changed, and never a value.
+    let path = format!("/v1/workspaces/{}/audit", server.owner.workspace_id);
+    let audit = server.app.get(&path, &server.owner.auth).await;
+    let events = audit.body["data"].as_array().unwrap().iter();
+    let about: Vec<_> = events.filter(|event| event["resource"]["type"] == "addon").collect();
+    let changed: Vec<_> = about.iter().filter(|event| event["action"] == "addon.changed").collect();
+    assert_eq!(changed.len(), 3, "{about:?}");
+    let resource = json!({ "type": "addon", "id": id, "name": "cache" });
+    assert!(about.iter().all(|event| event["resource"] == resource), "{about:?}");
+    assert!(about.iter().all(|event| event["metadata"]["environment_id"] == json!(production)), "{about:?}");
+    assert!(!audit.text.contains(password.as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn what_nobody_can_change() {
+    let shop = Shop::start().await;
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    shop.server.sets(shop.production, "OWN", Some("of the project")).await;
+    let seen = shop.seen(id).await;
+    for (body, field, code) in [
+        // The disk was made with this password.
+        (json!({ "values": { "CACHE_PASSWORD": "my-own-password" } }), "values.CACHE_PASSWORD", "not_allowed"),
+        (json!({ "values": { "MEMORY": "much" } }), "values.MEMORY", "invalid_format"),
+        (json!({ "values": { "OTHER": "1" } }), "values.OTHER", "unknown"),
+        (json!({ "variables": { "OTHER": "A" } }), "variables.OTHER", "unknown"),
+        (json!({ "variables": { "CACHE_URL": "OWN" } }), "variables.CACHE_URL", "taken"),
+        (json!({ "variables": { "CACHE_URL": "CACHE_LIMIT" } }), "variables.CACHE_URL", "taken"),
+        (json!({ "variables": { "CACHE_URL": "1A" } }), "variables.CACHE_URL", "invalid_format"),
+        (json!({ "previews": "some" }), "previews", "invalid_value"),
+    ] {
+        assert_eq!(wrong(&shop.changes(id, body.clone()).await), [(field, code)], "{body}");
+    }
+    assert_eq!(shop.seen(id).await, seen);
+    let r = shop.changes(id, json!({ "previews": "none" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["previews"], "none");
+    shop.server
+        .app
+        .patch(&format!("/v1/addons/{}", Uuid::now_v7()), &shop.server.owner.auth, json!({}))
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+}
+
+/// Each release takes the variables as they are when it begins, whatever version of the code it brings.
+#[tokio::test]
+async fn a_version_of_before_has_the_variables_of_now() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner.auth);
+    let first = shop.deploys(shop.production).await;
+    assert_eq!(shop.has(first).await["CACHE_URL"], Value::Null);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let url = json!(shop.gives(id).await["CACHE_URL"]);
+    let second = shop.deploys(shop.production).await;
+    assert_eq!(shop.has(second).await["CACHE_URL"], url);
+
+    // Back to the code that knows nothing of it.
+    let r = app.post_empty(&format!("/v1/environments/{}/rollback", shop.production), owner).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["source"]["deployment_id"], json!(first));
+    shop.ready(r.id_at("/id")).await;
+    assert_eq!(shop.has(r.id_at("/id")).await["CACHE_URL"], url);
+
+    // Code that comes from a preview, once the variable has another name.
+    shop.changes(id, json!({ "variables": { "CACHE_URL": "STORE" } })).await.assert(StatusCode::OK, "");
+    let preview = app.create_environment(owner, shop.project, "try").await;
+    let tried = shop.deploys(preview).await;
+    let r = app.post_empty(&format!("/v1/deployments/{tried}/promote"), owner).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/id")).await;
+    let has = shop.has(r.id_at("/id")).await;
+    assert_eq!((&has["STORE"], &has["CACHE_URL"]), (&url, &Value::Null));
+}
+
+// ------------------------------------------------------------------ who may do what
+
+#[tokio::test]
+async fn who_may_do_what_with_an_add_on() {
+    let shop = Shop::start().await;
+    let (app, owner, ws) = (&shop.server.app, &shop.server.owner.auth, shop.server.owner.workspace_id);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let (one, list) = (format!("/v1/addons/{id}"), shop.path());
+    let (other, _) = app.create_project(owner, ws, "Other").await;
+    let elsewhere = app.post("/v1/workspaces", owner, json!({ "name": "Elsewhere" })).await.id_at("/id");
+    let person =
+        async |ws: Uuid, role: &str| app.add_member(owner, ws, &format!("{role}@example.com"), role).await.auth;
+    let token = async |scope: &str, project: Option<Uuid>| app.create_token(owner, ws, &[scope], project).await.1;
+    let (reads, writes) = ("deployments:read", "deployments:write");
+
+    let (ok, no, gone, nobody) = ((200, ""), (403, "forbidden"), (404, "not_found"), (401, "unauthenticated"));
+    // What a token wants in production waits for a person.
+    let waits = (202, "");
+    // These get as far as to hear that its name is another, that it was not removed, and that there is no storage.
+    let (mismatch, there, nowhere) = ((422, "confirmation_mismatch"), (409, "conflict"), (501, "not_supported"));
+    let further = |writing: (u16, &'static str)| {
+        if writing == waits { [(201, ""), mismatch, there, nowhere] } else { [writing; 4] }
+    };
+    for (who, auth, reading, asking, writing, passwords) in [
+        ("a viewer", person(ws, "viewer").await, ok, no, no, no),
+        ("a developer", person(ws, "developer").await, ok, no, no, no),
+        ("a token that reads", token(reads, None).await, ok, no, no, no),
+        ("a token that writes", token(writes, None).await, no, ok, waits, no),
+        ("one of the project that reads", token(reads, Some(shop.project)).await, ok, no, no, no),
+        ("one of the project that writes", token(writes, Some(shop.project)).await, no, ok, waits, no),
+        ("one of another project that reads", token(reads, Some(other)).await, gone, gone, gone, no),
+        ("one of another project that writes", token(writes, Some(other)).await, gone, gone, gone, no),
+        ("somebody of another workspace", person(elsewhere, "admin").await, gone, gone, gone, gone),
+        ("nobody", Auth::None, nobody, nobody, nobody, nobody),
+    ] {
+        let cache = || json!({ "slug": "cache" });
+        let [updating, removing, recovering, saving] = further(writing);
+        for (what, r, expected) in [
+            ("one", app.get(&one, &auth).await, reading),
+            ("all", app.get(&list, &auth).await, reading),
+            ("backups", app.get(&format!("{one}/backups"), &auth).await, reading),
+            ("update", app.post_empty(&format!("{one}/update"), &auth).await, updating),
+            ("remove", app.delete_json(&one, &auth, json!({ "confirm_name": "it" })).await, removing),
+            ("recover", app.post_empty(&format!("{one}/recover"), &auth).await, recovering),
+            ("back up", app.post_empty(&format!("{one}/backups"), &auth).await, saving),
+            (
+                "restore",
+                app.delete(&format!("{one}/restore"), &auth).await,
+                // Its update waits for a yes.
+                if writing == waits { (409, "deployment_in_progress") } else { writing },
+            ),
+            ("check", app.post(&format!("{list}/check"), &auth, cache()).await, asking),
+            ("add", app.post(&list, &auth, cache()).await, writing),
+            ("change", app.patch(&one, &auth, json!({ "variables": { "CACHE_LIMIT": "LIMIT" } })).await, writing),
+            ("reveal", app.post_empty(&format!("{one}/variables/reveal"), &auth).await, passwords),
+        ] {
+            assert_eq!((r.status.as_u16(), r.code()), expected, "{who}, {what}: {}", r.text);
+        }
+    }
+    assert_eq!(each(&shop.seen(id).await["variables"], "key"), ["CACHE_LIMIT", "CACHE_URL"], "nothing was changed");
+}
+
+#[tokio::test]
+async fn whoever_reads_the_passwords_is_written_down() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let r = app.post_empty(&format!("/v1/addons/{id}/variables/reveal"), &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let password = shop.server.asked().await.spec("cache")["secret_env"]["PASSWORD"].as_str().unwrap().to_owned();
+    let url = format!("cache://:{password}@cache:6379");
+    let expected = json!([
+        { "name": "CACHE_LIMIT", "key": "CACHE_LIMIT", "value": "64" },
+        { "name": "CACHE_URL", "key": "CACHE_URL", "value": url },
+    ]);
+    assert_eq!(r.body, json!({ "data": expected }));
+
+    let audit = app.get(&format!("/v1/workspaces/{}/audit", owner.workspace_id), &owner.auth).await;
+    let newest = &audit.body["data"][0];
+    assert_eq!(
+        (&newest["action"], &newest["actor"]["id"]),
+        (&json!("addon.credentials_revealed"), &json!(owner.account_id))
+    );
+    assert_eq!(newest["project_id"], json!(shop.project));
+    assert_eq!(newest["metadata"]["variables"], json!(["CACHE_LIMIT", "CACHE_URL"]));
+    // Nobody else is shown one: not in the add-on, the project's variables or the audit log.
+    for path in [format!("/v1/addons/{id}"), shop.path(), format!("/v1/environments/{}/variables", shop.production)] {
+        let r = app.get(&path, &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        assert!(!r.text.contains(&password), "{path}");
+    }
+    assert!(!audit.text.contains(&password));
+}
+
+/// Somebody says yes once: to what a token wants, or to each deployment when the project is set so.
+#[tokio::test]
+async fn one_yes_is_enough() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    let scopes = ["deployments:read", "deployments:write"];
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+    let settings = format!("/v1/projects/{}/deploy-settings", shop.project);
+    let r = app.patch(&settings, &owner.auth, json!({ "production_deploys": "approval" })).await;
+    r.assert(StatusCode::OK, "");
+    let about = |approval: &Value| {
+        let of = &approval["resource"];
+        assert_eq!((&of["project_id"], &of["project_name"]), (&json!(shop.project), &json!("Shop")), "{approval}");
+        assert_eq!((&of["environment_id"], &of["environment_kind"]), (&json!(shop.production), &json!("production")));
+        (approval["action"].as_str().unwrap().to_owned(), of["addon_id"].clone(), of["detail"].clone())
+    };
+
+    // A token adds one.
+    let r = shop.wants(&token, json!({ "slug": "cache", "values": { "MEMORY": "256" } })).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let detail = "Add Cache as cache. It gives CACHE_LIMIT, CACHE_URL. Answered: MEMORY";
+    assert_eq!(about(&r.body), ("addon.add".to_owned(), Value::Null, json!(detail)));
+    assert_eq!(app.get(&shop.path(), &token).await.body, json!({ "data": [] }), "nothing is made before");
+    shop.approves(&r.body["id"]).await;
+    let list = app.get(&shop.path(), &token).await;
+    let addon = &list.body["data"][0];
+    let id: Uuid = addon["id"].as_str().unwrap().parse().unwrap();
+    shop.ready(addon["latest_deployment"]["id"].as_str().unwrap().parse().unwrap()).await;
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "256");
+
+    // It changes one.
+    let body = json!({ "values": { "MEMORY": "512" }, "variables": { "CACHE_URL": "STORE" } });
+    let r = app.patch(&format!("/v1/addons/{id}"), &token, body).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let detail = "Change cache: new answers for MEMORY; CACHE_URL is called STORE";
+    assert_eq!(about(&r.body), ("addon.change".to_owned(), json!(id), json!(detail)));
+    let pending = format!("/v1/workspaces/{}/approvals?status=pending", owner.workspace_id);
+    assert_eq!(app.get(&pending, &owner.auth).await.body["data"], json!([r.body]));
+    let seen = shop.seen(id).await;
+    assert_eq!(
+        (each(&seen["variables"], "key"), &seen["latest_deployment"]),
+        (vec!["CACHE_LIMIT", "CACHE_URL"], &Value::Null)
+    );
+    shop.approves(&r.body["id"]).await;
+    let seen = shop.seen(id).await;
+    assert_eq!(each(&seen["variables"], "key"), ["CACHE_LIMIT", "STORE"]);
+    shop.ready(seen["latest_deployment"]["id"].as_str().unwrap().parse().unwrap()).await;
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "512");
+
+    // A person does it by themselves, and its deployment waits as every other one of the project.
+    let r = shop.changes(id, json!({ "values": { "MEMORY": "128" } })).await;
+    r.assert(StatusCode::OK, "");
+    let deployment = r.id_at("/latest_deployment/id");
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "awaiting_approval", "{d}");
+    let approval = app.get(&format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap()), &owner.auth).await;
+    let (action, addon, _) = about(&approval.body);
+    assert_eq!((action.as_str(), addon), ("deployment.release", json!(id)));
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "512");
+    shop.approves(&d["approval_id"]).await;
+    shop.ready(deployment).await;
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "128");
+}
+
+/// So it is with a token that wants one to go, or to come back.
+#[tokio::test]
+async fn a_token_removes_one_when_somebody_says_yes() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    let of = |r: &Resp| {
+        r.assert(StatusCode::ACCEPTED, "");
+        let of = &r.body["resource"];
+        assert_eq!((&of["project_id"], &of["environment_id"]), (&json!(shop.project), &json!(shop.production)));
+        assert_eq!(of["addon_id"], json!(id));
+        (r.body["action"].clone(), of["detail"].clone())
+    };
+
+    let r = shop.removes(&token, id).await;
+    let detail = "Remove cache. What it gives goes at once (CACHE_LIMIT, CACHE_URL), and its disks a day later";
+    assert_eq!(of(&r), (json!("addon.remove"), json!(detail)));
+    let changes = app.patch(&format!("/v1/addons/{id}"), &token, json!({ "previews": "none" })).await;
+    changes.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(shop.seen(id).await["removed_at"], Value::Null, "it goes on until somebody has said yes");
+    shop.approves(&r.body["id"]).await;
+    assert!(shop.seen(id).await["removed_at"].is_string());
+    assert!(shop.server.asked().await.names().is_empty());
+    // What else waited is about something that is not there now.
+    let path = format!("/v1/approvals/{}/approve", changes.id_at("/id"));
+    app.post_empty(&path, &owner.auth).await.assert(StatusCode::CONFLICT, "conflict");
+
+    let r = shop.recovers(&token, id).await;
+    assert_eq!(of(&r), (json!("addon.change"), json!("Bring cache back, which was removed")));
+    assert!(shop.seen(id).await["removed_at"].is_string());
+    shop.approves(&r.body["id"]).await;
+    let seen = shop.seen(id).await;
+    shop.ready(seen["latest_deployment"]["id"].as_str().unwrap().parse().unwrap()).await;
+    assert_eq!(shop.server.asked().await.names(), ["cache"]);
+}
+
+// ------------------------------------------------------------------ newer versions, and backups
+
+/// The project's own services go on meanwhile, and take a new variable at their next start.
+#[tokio::test]
+async fn it_is_updated_as_an_app_is() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    shop.deploys(shop.production).await;
+    let before = server.rest().await;
+    let (own, given) = (shop.own().await, shop.gives(id).await);
+    let update = format!("/v1/addons/{id}/update");
+    let updates = async |auth: &Auth| {
+        let r = app.post_empty(&update, auth).await;
+        r.assert(StatusCode::CREATED, "");
+        r.id_at("/deployment_id")
+    };
+    assert_eq!(shop.seen(id).await["update"], Value::Null);
+
+    server.offers(&[newer_cache(server, ""), queue(server)]).await;
+    let newer = json!({ "revision": "000000000002", "updated_at": "2026-12-20T08:00:00Z" });
+    assert_eq!(shop.seen(id).await["update"], newer);
+    let second = updates(&owner.auth).await;
+    shop.ready(second).await;
+    let seen = shop.seen(id).await;
+    assert_eq!((&seen["revision"], &seen["update"]), (&json!("000000000002"), &Value::Null), "{seen}");
+    assert_eq!((&seen["deployment_id"], &seen["latest_deployment"]), (&json!(second), &Value::Null));
+    assert_eq!(each(&seen["variables"], "key"), ["CACHE_HOST", "CACHE_LIMIT", "CACHE_URL"]);
+    let after = server.rest().await;
+    let image = after.spec("cache")["image"].as_str().unwrap();
+    assert!(image.contains("/acme/cache:9@"), "{image}");
+    assert_eq!(disks_of(after.spec("cache")), disks_of(before.spec("cache")));
+    let mut now = shop.gives(id).await;
+    assert_eq!(now.remove("CACHE_HOST").as_deref(), Some("cache"));
+    assert_eq!(now, given, "its password is the one of before");
+    assert_eq!(shop.own().await, own);
+
+    // With nothing newer it is the same again: so somebody tries a start once more that has failed.
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1" });
+    server.goes.lock().unwrap().insert("cache", fails);
+    let third = updates(&owner.auth).await;
+    assert_eq!(server.finish(third).await["status"], "failed");
+    server.goes.lock().unwrap().clear();
+    shop.ready(updates(&owner.auth).await).await;
+
+    // What a token wants waits as every deployment of one does.
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    let waits = updates(&token).await;
+    let d = server.finish(waits).await;
+    assert_eq!((&d["status"], &d["addon"]["id"]), (&json!("awaiting_approval"), &json!(id)), "{d}");
+    shop.approves(&d["approval_id"]).await;
+    shop.ready(waits).await;
+
+    // A version with a service more: the project has one of its name, and nothing is made.
+    let services = format!("/v1/projects/{}/services", shop.project);
+    app.post(&services, &owner.auth, json!({ "name": "cache-warmer", "kind": "worker" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    server.offers(&[newer_cache(server, "  warmer:\n    image: REGISTRY/acme/warmer:1\n")]).await;
+    app.post_empty(&update, &owner.auth).await.assert(StatusCode::CONFLICT, "name_taken");
+    assert_eq!(shop.seen(id).await["deployment_id"], json!(waits));
+
+    // One that the catalogue has no more is what it was.
+    server.offers(&[queue(server)]).await;
+    shop.ready(updates(&owner.auth).await).await;
+    assert_eq!(shop.seen(id).await["revision"], "000000000002");
+
+    let audit = format!("/v1/workspaces/{}/audit?limit=100", owner.workspace_id);
+    let audit = app.get(&audit, &owner.auth).await;
+    let updated = audit.body["data"].as_array().unwrap().iter().filter(|event| event["action"] == "addon.updated");
+    let revisions: Vec<_> = updated.map(|event| event["metadata"]["revision"].as_str().unwrap()).collect();
+    assert_eq!(revisions, ["000000000002"; 4], "those of a person; the token's is an event of its deployment");
+}
+
+#[tokio::test]
+async fn its_disks_come_back_from_a_backup_as_an_apps_do() {
+    let bucket = FakeS3::start().await;
+    let shop = Shop::on(Server::with(&storage(&bucket)).await).await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    // The night of an add-on is the project's.
+    let zone = "INSERT INTO analytics_settings (project_id, time_zone) VALUES ($1, 'Pacific/Kiritimati') \
+                ON CONFLICT (project_id) DO UPDATE SET time_zone = EXCLUDED.time_zone";
+    sqlx::query(zone).bind(shop.project).execute(&app.owner_db).await.unwrap();
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let first = server.rest().await;
+    let (backups, restore) = (format!("/v1/addons/{id}/backups"), format!("/v1/addons/{id}/restore"));
+    let page = async || {
+        let r = app.get(&backups, &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    };
+    let seen = page().await;
+    assert_eq!(
+        (&seen["data"], &seen["reason"], each(&seen["disks"], "name")),
+        (&json!([]), &Value::Null, vec!["data"])
+    );
+    let next = OffsetDateTime::parse(seen["next_at"].as_str().unwrap(), &Rfc3339).unwrap();
+    // Fourteen hours before the clocks there.
+    assert!((11..15).contains(&next.hour()), "{next}");
+
+    // An agent wants one, and somebody says yes.
+    let scopes = ["deployments:read", "deployments:write"];
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+    let r = app.post_empty(&backups, &token).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let of = &r.body["resource"];
+    assert_eq!((&r.body["action"], &of["detail"]), (&json!("app.backup"), &json!("Back up the disks of cache")));
+    assert_eq!((&of["project_id"], &of["addon_id"]), (&json!(shop.project), &json!(id)));
+    assert!(server.orders("disks.backup").await.is_empty());
+    shop.approves(&r.body["id"]).await;
+    let order = server.order("disks.backup").await;
+    server.saves(&order, 50_000_000).await;
+    let backup = order["params"]["backup_id"].clone();
+    let seen = app.get(&backups, &token).await;
+    assert_eq!((&seen.body["data"][0]["id"], &seen.body["data"][0]["state"]), (&backup, &json!("done")));
+
+    // Before it is made anew with another answer it is backed up by itself.
+    let r = shop.changes(id, json!({ "values": { "MEMORY": "128" } })).await;
+    r.assert(StatusCode::OK, "");
+    let second = r.id_at("/latest_deployment/id");
+    server.settle().await;
+    server.run().await;
+    server.settle().await;
+    let order = server.order("disks.backup").await;
+    assert_eq!(order["params"]["why"], "update");
+    server.saves(&order, 50_000_000).await;
+    shop.ready(second).await;
+    server.rest().await;
+
+    // Back to the first one, on a disk of its own, and within a day to what was there until then.
+    let r = app.post(&restore, &owner.auth, json!({ "backup_id": backup })).await;
+    r.assert(StatusCode::CREATED, "");
+    let order = server.order("disks.restore").await;
+    server.fills(&order).await;
+    shop.ready(r.id_at("/deployment_id")).await;
+    let filled = order["params"]["disks"][0]["volume_id"].as_str().unwrap();
+    assert_eq!(disks_of(server.rest().await.spec("cache")), [(filled, "/data")]);
+    assert_eq!(shop.seen(id).await["volumes"][0]["id"], filled);
+    let r = app.delete(&restore, &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/deployment_id")).await;
+    assert_eq!(disks_of(server.rest().await.spec("cache")), disks_of(first.spec("cache")));
+    assert_eq!(page().await["restore"]["undo"], true);
+
+    // How they are made can be changed as an app's.
+    let r = app.patch(&backups, &owner.auth, json!({ "stop_app": true })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["stop_app"], true);
+
+    // One that was removed shows them. It has to come back before another one is made.
+    shop.removes(&owner.auth, id).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(page().await["data"].as_array().unwrap().len(), 2);
+    app.post_empty(&backups, &owner.auth).await.assert(StatusCode::CONFLICT, "conflict");
+    app.post(&restore, &owner.auth, json!({ "backup_id": backup })).await.assert(StatusCode::CONFLICT, "conflict");
+}
+
+// ------------------------------------------------------------------ gone, for a day
+
+#[tokio::test]
+async fn it_can_come_back_for_a_day() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let id = shop.adds(json!({ "slug": "cache", "variables": { "CACHE_URL": "STORE" } })).await;
+    let web = shop.deploys(shop.production).await;
+    let before = server.rest().await;
+    let (seen, given, own) = (shop.seen(id).await, shop.gives(id).await, shop.own().await);
+    let one = format!("/v1/addons/{id}");
+
+    let r = app.delete_json(&one, owner, json!({ "confirm_name": "Cache" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    shop.recovers(owner, id).await.assert(StatusCode::CONFLICT, "conflict");
+    assert_eq!(shop.seen(id).await, seen);
+    let r = shop.removes(owner, id).await;
+    r.assert(StatusCode::NO_CONTENT, "");
+
+    // It ends, and what it gave is gone. The project's own services go on with what they started with.
+    assert!(server.asked().await.names().is_empty());
+    assert_eq!(shop.own().await, own);
+    assert_eq!(server.services(shop.production).await.len(), 1);
+    let variables = app.get(&format!("/v1/environments/{}/variables", shop.production), owner).await;
+    assert!(!each(&variables.body["data"], "key").contains(&"STORE"), "{}", variables.text);
+    let gone = shop.seen(id).await;
+    for name in ["name", "title", "revision", "volumes", "added_at", "previews"] {
+        assert_eq!(gone[name], seen[name], "{name}");
+    }
+    for name in ["services", "variables", "questions"] {
+        assert_eq!(gone[name], json!([]), "{name}");
+    }
+    for name in ["deployment_id", "latest_deployment", "update"] {
+        assert_eq!(gone[name], Value::Null, "{name}");
+    }
+    let at = |name: &str| OffsetDateTime::parse(gone[name].as_str().unwrap(), &Rfc3339).unwrap();
+    assert_eq!(at("purge_at") - at("removed_at"), time::Duration::hours(24));
+    assert_eq!(app.get(&shop.path(), owner).await.body, json!({ "data": [gone] }));
+
+    // Nothing else can be done with it. What it did can still be read.
+    let service = seen["services"][0]["service_id"].as_str().unwrap();
+    let restart = format!("/v1/environments/{}/restart", shop.production);
+    for r in [
+        app.patch(&one, owner, json!({ "previews": "none" })).await,
+        app.post_empty(&format!("{one}/update"), owner).await,
+        app.delete_json(&one, owner, json!({ "confirm_name": "cache" })).await,
+    ] {
+        r.assert(StatusCode::CONFLICT, "conflict");
+    }
+    let r = app.post(&restart, owner, json!({ "service_ids": [service] })).await;
+    assert_eq!(wrong(&r), [("service_ids", "not_found")]);
+    let deployments = format!("/v1/environments/{}/deployments?addon_id={id}", shop.production);
+    assert_eq!(app.get(&deployments, owner).await.body["data"][0]["id"], seen["deployment_id"]);
+
+    // It comes back as it was, passwords and disks and all, and its services with their ids.
+    let r = shop.recovers(owner, id).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["removed_at"], &r.body["purge_at"]), (&Value::Null, &Value::Null), "{}", r.text);
+    assert_eq!(r.body["deployment_id"], Value::Null, "nothing serves before it has started");
+    assert_eq!(shop.gives(id).await, given);
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    let back = server.rest().await;
+    for part in ["secret_env", "volumes", "stack", "isolation"] {
+        assert_eq!(back.spec("cache")[part], before.spec("cache")[part], "{part}");
+    }
+    let now = shop.seen(id).await;
+    for (name, was) in seen.as_object().unwrap() {
+        if name != "deployment_id" {
+            assert_eq!(now[name], *was, "{name}");
+        }
+    }
+    assert_eq!(server.deployment(web).await["status"], "ready", "nothing of the project was started for it");
+    assert_eq!(shop.own().await, own);
+
+    let audit = app.get(&format!("/v1/workspaces/{}/audit?limit=100", shop.server.owner.workspace_id), owner).await;
+    let told = |action: &str| {
+        let events = audit.body["data"].as_array().unwrap().iter();
+        let about: Vec<_> = events.filter(|event| event["action"] == action).collect();
+        let [one] = about[..] else { panic!("{action}: {about:?}") };
+        assert_eq!(one["resource"], json!({ "type": "addon", "id": id, "name": "cache" }));
+        one["metadata"]["variables"].clone()
+    };
+    let names = json!(["CACHE_LIMIT", "STORE"]);
+    assert_eq!([told("addon.removed"), told("addon.recovered")], [names.clone(), names]);
+}
+
+/// What others have got meanwhile stays theirs.
+#[tokio::test]
+async fn what_comes_back_takes_nobodys_name() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let first = shop.adds(json!({ "slug": "cache" })).await;
+    let service = shop.seen(first).await["services"][0]["service_id"].clone();
+    shop.removes(owner, first).await.assert(StatusCode::NO_CONTENT, "");
+    let second = shop.adds(json!({ "slug": "cache" })).await;
+    let theirs = shop.seen(second).await;
+    assert_eq!(
+        (&theirs["name"], each(&theirs["variables"], "key")),
+        (&json!("cache"), vec!["CACHE_LIMIT", "CACHE_URL"])
+    );
+
+    let r = shop.recovers(owner, first).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    let seen = shop.seen(first).await;
+    assert_eq!((&seen["name"], &seen["services"][0]["service_name"]), (&json!("cache-2"), &json!("cache-2")), "{seen}");
+    assert_eq!(seen["services"][0]["service_id"], service, "what it has logged is still its own");
+    assert_eq!(each(&seen["variables"], "key"), ["CACHE_2_CACHE_LIMIT", "CACHE_2_CACHE_URL"]);
+    assert!(shop.gives(first).await["CACHE_2_CACHE_URL"].ends_with("@cache-2:6379"));
+    assert_eq!(shop.seen(second).await, theirs);
+    assert_eq!(server.rest().await.names(), ["cache", "cache-2"]);
+
+    // Removed once more it finds its last name again, and not the one that is free by now.
+    shop.removes(owner, second).await.assert(StatusCode::NO_CONTENT, "");
+    shop.removes(owner, first).await.assert(StatusCode::NO_CONTENT, "");
+    let r = shop.recovers(owner, first).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["name"], "cache-2");
+
+    // A name of its file is the same whatever it is called itself.
+    let queue = shop.adds(json!({ "slug": "queue" })).await;
+    shop.removes(owner, queue).await.assert(StatusCode::NO_CONTENT, "");
+    let services = format!("/v1/projects/{}/services", shop.project);
+    let r = app.post(&services, owner, json!({ "name": "disk", "kind": "worker" })).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.recovers(owner, queue).await.assert(StatusCode::CONFLICT, "name_taken");
+    assert!(shop.seen(queue).await["removed_at"].is_string());
+
+    // Ten are the most, also when one comes back.
+    for _ in 2..=10 {
+        shop.wants(owner, json!({ "slug": "cache" })).await.assert(StatusCode::CREATED, "");
+    }
+    shop.recovers(owner, second).await.assert(StatusCode::CONFLICT, "addon_limit_reached");
+}
+
+/// Somebody has changed their mind while it was starting.
+#[tokio::test]
+async fn one_that_never_ran_comes_back_too() {
+    let shop = Shop::start().await;
+    let (server, owner) = (&shop.server, &shop.server.owner.auth);
+    let r = shop.wants(owner, json!({ "slug": "queue" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let (id, deployment) = (r.id_at("/id"), r.id_at("/latest_deployment/id"));
+    server.settle().await;
+    assert_eq!(server.asked().await.names(), ["queue-disk"], "the first of its containers starts");
+    shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");
+    server.settle().await;
+    assert_eq!(server.deployment(deployment).await["status"], "canceled");
+    assert!(server.rest().await.names().is_empty());
+    assert_eq!(shop.seen(id).await["revision"], "000000000001");
+
+    let r = shop.recovers(owner, id).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    assert_eq!(server.rest().await.names(), ["queue", "queue-disk"]);
+}
+
+/// The database that the server has for it has the same day as its disks.
+#[tokio::test]
+async fn nobody_gets_into_its_database_meanwhile() {
+    let shop = Shop::on(Server::with(&DATABASES).await).await;
+    let owner = &shop.server.owner.auth;
+    let id = shop.adds(json!({ "slug": "tracker" })).await;
+    let databases = async || -> Vec<(String, bool, Option<i64>)> {
+        let all = "SELECT name, locked_at IS NULL, ceil(extract(epoch FROM delete_after - now()) / 3600)::bigint \
+                   FROM app_databases WHERE deleted_at IS NULL ORDER BY id";
+        sqlx::query_as(all).fetch_all(&shop.server.app.owner_db).await.unwrap()
+    };
+    let before = databases().await;
+    let [(name, true, None)] = &before[..] else { panic!("{before:?}") };
+    shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(databases().await, [(name.clone(), false, Some(24))]);
+    let r = shop.recovers(owner, id).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    assert_eq!(databases().await, before);
+}
+
+#[tokio::test]
+async fn after_its_day_nothing_of_it_is_left() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let count = async || -> (i64, i64, i64) {
+        let of = "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM environments), \
+                         (SELECT count(*) FROM services)";
+        sqlx::query_as(of).fetch_one(&app.owner_db).await.unwrap()
+    };
+    let before = count().await;
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let disk = shop.seen(id).await["volumes"][0]["id"].clone();
+    shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");
+    server.settle().await;
+    assert!(shop.seen(id).await["removed_at"].is_string(), "its day has only begun");
+    assert!(server.orders("volume.delete").await.is_empty());
+
+    // In the last minute it is too late: the server may be deleting them.
+    let soon = "UPDATE addons SET purge_at = now() + interval '30 seconds'";
+    sqlx::query(soon).execute(&app.owner_db).await.unwrap();
+    shop.recovers(owner, id).await.assert(StatusCode::CONFLICT, "conflict");
+    for over in [
+        "UPDATE addons SET purge_at = now()",
+        "UPDATE service_volumes SET delete_after = now() WHERE deleted_at < now()",
+    ] {
+        sqlx::query(over).execute(&app.owner_db).await.unwrap();
+    }
+    server.settle().await;
+    app.get(&format!("/v1/addons/{id}"), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(app.get(&shop.path(), owner).await.body, json!({ "data": [] }));
+    assert_eq!(count().await, before);
+    let order = server.order("volume.delete").await;
+    assert_eq!(order["params"]["volume_id"], disk);
+}
+
+// ------------------------------------------------------------------ the network
+
+#[tokio::test]
+async fn the_projects_services_find_it_from_their_next_start_on() {
+    let mut shop = Shop::start().await;
+    let (production, owner) = (shop.production, shop.server.owner.auth.clone());
+    let image = format!("{}/acme/site@{}", shop.server.registry.host, digest(&image("acme/site").0));
+    let config = "[services.web]\nkind = \"web\"\n\n[services.nightly]\nkind = \"cron\"\nstart = \"node nightly.js\"\n\
+                  schedule = \"0 18 * * *\"\n\n[release]\ncommand = \"node migrate.js\"\nservice = \"web\"\n";
+    let images = json!({ "web": image, "nightly": image });
+    let code = json!({ "source": { "type": "images", "images": images, "config": config } });
+    let path = format!("/v1/environments/{production}/deployments");
+    let r = shop.server.app.post(&path, &owner, code.clone()).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/id")).await;
+    shop.server.rest().await;
+    let before = shop.own().await;
+    assert_eq!(before.keys().collect::<Vec<_>>(), ["nightly", "web"]);
+    assert!(before.values().all(|spec| spec["stack"].is_null()), "{before:?}");
+
+    // Adding something starts none of them again.
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    assert_eq!(shop.own().await, before);
+
+    // From their next start on they are in its network, without a name there, and otherwise as before.
+    let joins = json!({ "id": production, "joins": true });
+    let restarted = shop.server.restart(production, json!({})).await;
+    shop.ready(restarted).await;
+    shop.server.rest().await;
+    let after = shop.own().await;
+    assert_eq!(after.keys().collect::<Vec<_>>(), ["nightly", "web"]);
+    for (name, spec) in &after {
+        assert_eq!(spec["stack"], joins, "{name}");
+        for key in ["image", "command", "resources", "ports", "health", "restart", "schedule", "sandbox", "isolation"] {
+            assert_eq!(spec[key], before[name][key], "{key} of {name}");
+        }
+    }
+
+    // What a release does first finds it too.
+    let r = shop.server.app.post(&path, &owner, code).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.server.settle().await;
+    let asked = shop.server.node.desired(0, 0).await.body;
+    let migrates = |i: &&Value| i["spec"]["command"] == json!(["/bin/sh", "-c", "node migrate.js"]);
+    let first = asked["instances"].as_array().unwrap().iter().find(migrates).expect("the release command");
+    assert_eq!(first["spec"]["stack"], joins);
+    shop.ready(r.id_at("/id")).await;
+
+    // An older agent would refuse them: they run there as they always have, and nothing more can be added.
+    shop.server.node.version = "0.7.3-sim".to_owned();
+    shop.server.run().await;
+    assert!(shop.own().await.values().all(|spec| spec["stack"].is_null()));
+    assert_eq!(shop.server.asked().await.names(), ["cache"]);
+    let r = shop.wants(&owner, json!({ "slug": "queue" })).await;
+    r.assert(StatusCode::CONFLICT, "agent_outdated");
+    assert!(r.body["detail"].as_str().unwrap().contains("older than 0.8.0"), "{}", r.text);
+    shop.check(json!({ "slug": "queue" })).await.assert(StatusCode::CONFLICT, "agent_outdated");
+    assert_eq!(shop.seen(id).await["latest_deployment"], Value::Null, "what is there goes on");
+}
+
+/// Names lead to containers of the same server only.
+#[tokio::test]
+async fn the_projects_services_go_to_its_server() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    shop.adds(json!({ "slug": "cache" })).await;
+    let first = server.node.node_id.unwrap();
+    let fleet = app.start_fleet().await;
+    let second = app.ready_node(&fleet, &owner.auth, "compute", "server-2").await.node_id.unwrap();
+    let (_, other) = app.create_project(&owner.auth, owner.workspace_id, "Other").await;
+    let deploys = async |environment: Uuid, service: &str| {
+        let path = format!("/v1/environments/{environment}/deployments");
+        let r = app.post(&path, &owner.auth, shop.code(service)).await;
+        r.assert(StatusCode::CREATED, "");
+        server.settle().await;
+        let id = r.id_at("/id");
+        let on = "SELECT node_id FROM instances WHERE deployment_id = $1";
+        let on: Vec<Uuid> = sqlx::query_scalar(on).bind(id).fetch_all(&app.owner_db).await.unwrap();
+        (id, on)
+    };
+    // The new server is the first choice for everything else.
+    assert_eq!(deploys(other, "web").await.1, [second]);
+    let (id, on) = deploys(shop.production, "web").await;
+    assert_eq!(on, [first]);
+    shop.ready(id).await;
+
+    // No room there is no room, as always. (One that runs already would begin once the old one is gone.)
+    let less = "UPDATE nodes SET memory_bytes = 1 WHERE id = $1";
+    sqlx::query(less).bind(first).execute(&app.owner_db).await.unwrap();
+    let (id, on) = deploys(shop.production, "api").await;
+    let d = server.finish(id).await;
+    assert_eq!((on, &d["status_message"]), (vec![], &json!("insufficient_capacity")), "{d}");
+}
+
+// ------------------------------------------------------------------ what it is made of
+
+/// Where in an answer a text stands: the names of the last two things around it, as in `addon.id`.
+fn places(of: &Value, text: &str, around: &str, found: &mut BTreeSet<String>) {
+    match of {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                if value == text {
+                    found.insert(format!("{around}.{name}"));
+                }
+                places(value, text, name, found);
+            }
+        }
+        Value::Array(list) => {
+            for value in list {
+                if value == text {
+                    found.insert(around.to_owned());
+                }
+                places(value, text, around, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An add-on is an app in a project of its own, which nobody is told of.
+#[tokio::test]
+async fn nobody_sees_the_project_that_it_is_inside() {
+    let shop = Shop::on(Server::with_databases().await).await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    let addon = shop.adds(json!({ "slug": "cache" })).await;
+    let own = shop.deploys(shop.production).await;
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    let r = app.patch(&format!("/v1/addons/{addon}"), &token, json!({ "previews": "none" })).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let approval = r.id_at("/id");
+    let one = async |sql: &'static str| -> Uuid { sqlx::query_scalar(sql).fetch_one(&app.owner_db).await.unwrap() };
+    let inside = one("SELECT inside_id FROM addons").await;
+    let node = one("SELECT id FROM nodes").await;
+    let theirs = shop.seen(addon).await["deployment_id"].as_str().unwrap().to_owned();
+    let services = server.services(shop.production).await;
+    let service = |added: bool| {
+        let mut found = services.iter().filter(|s| s["addon"].is_object() == added);
+        found.next().unwrap()["service_id"].as_str().unwrap().to_owned()
+    };
+    // What each part of a path stands for, with the ids of the add-on or those of the project's own code.
+    let id = |name: &str, project: Uuid, environment: Uuid, added: bool| match name {
+        "workspace_id" => owner.workspace_id.to_string(),
+        "account_id" => owner.account_id.to_string(),
+        "project_id" => project.to_string(),
+        "environment_id" => environment.to_string(),
+        "addon_id" => addon.to_string(),
+        "approval_id" => approval.to_string(),
+        "node_id" => node.to_string(),
+        "app_slug" => "cache".to_owned(),
+        "service_id" => service(added),
+        "deployment_id" if added => theirs.clone(),
+        "deployment_id" => own.to_string(),
+        _ => Uuid::now_v7().to_string(),
+    };
+
+    // Whoever finds its ids somewhere gets the answer that ids of nothing get.
+    let mut wrong = Vec::new();
+    for (method, path) in routes::all() {
+        if !path.contains("{project_id}") && !path.contains("{environment_id}") {
+            continue;
+        }
+        let answer = async |project: Uuid, environment: Uuid| {
+            let path = routes::filled(path, |name| id(name, project, environment, true));
+            let body = (method != Method::GET).then(|| json!({}));
+            let r = app.call(method.clone(), &path, &owner.auth, body).await;
+            (r.status, r.code().to_owned())
+        };
+        let (known, unknown) = (answer(addon, inside).await, answer(Uuid::now_v7(), Uuid::now_v7()).await);
+        if known != unknown || known.0.is_success() {
+            wrong.push(format!("{method} {path}: {known:?}, and {unknown:?} of nothing"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // And no answer has them. Its own id is that of an add-on everywhere.
+    let mut answered = 0;
+    for (method, path) in routes::all() {
+        let streams = ["/stream", "/terminal", "/tunnel"].iter().any(|end| path.ends_with(end));
+        if method != Method::GET || streams {
+            continue;
+        }
+        for added in [false, true] {
+            let path = routes::filled(path, |name| id(name, shop.project, shop.production, added));
+            let r = app.get(&path, &owner.auth).await;
+            answered += usize::from(r.status.is_success());
+            let mut found = BTreeSet::new();
+            places(&r.body, &addon.to_string(), "", &mut found);
+            found.retain(|at| !at.ends_with("addon.id") && !at.ends_with(".addon_id") && at != "resource.id");
+            if path.contains("/addons") {
+                found.retain(|at| at != ".id" && at != "data.id");
+            }
+            if !found.is_empty() || r.text.contains(&inside.to_string()) {
+                wrong.push(format!("{path}: {found:?} in {}", r.text));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(answered > 100, "only {answered} answers were looked at");
+}
+
+#[tokio::test]
+async fn its_services_start_again_by_themselves() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let id = shop.adds(json!({ "slug": "queue" })).await;
+    let own = shop.deploys(shop.production).await;
+    let services = server.services(shop.production).await;
+    let named = |name: &str| {
+        let found = services.iter().find(|s| s["service_name"] == name).unwrap();
+        found["service_id"].as_str().unwrap().to_owned()
+    };
+    let (web, broker) = (named("web"), named("queue"));
+    let containers = async || {
+        let asked = server.rest().await;
+        asked.0.iter().map(|(name, i)| (name.clone(), i["id"].clone())).collect::<BTreeMap<_, _>>()
+    };
+    let newest = async || {
+        let r = app.get(&format!("/v1/environments/{}/deployments", shop.production), owner).await;
+        r.id_at("/data/0/id")
+    };
+    let before = containers().await;
+    let restart = format!("/v1/environments/{}/restart", shop.production);
+
+    // Without a word about it, only the project's own code starts again.
+    app.post(&restart, owner, json!({})).await.assert(StatusCode::NO_CONTENT, "");
+    let second = newest().await;
+    assert_ne!(second, own);
+    shop.ready(second).await;
+    assert_eq!(containers().await, before);
+
+    // Both at once would be two deployments.
+    let r = app.post(&restart, owner, json!({ "service_ids": [web, broker] })).await;
+    assert_eq!(wrong(&r), [("service_ids", "conflict")]);
+
+    // One of its services, and nothing else.
+    app.post(&restart, owner, json!({ "service_ids": [broker] })).await.assert(StatusCode::NO_CONTENT, "");
+    let seen = shop.seen(id).await;
+    shop.ready(seen["latest_deployment"]["id"].as_str().unwrap().parse().unwrap()).await;
+    assert_eq!(newest().await, second);
+    let after = containers().await;
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    assert_ne!(after["queue"], before["queue"]);
+    assert_eq!(after["queue-disk"], before["queue-disk"]);
+
+    // What a service has a page for is there for it too.
+    let its = format!("/v1/environments/{}/services/{broker}", shop.production);
+    for path in [
+        its.clone(),
+        format!("{its}/runs"),
+        format!("/v1/services/{broker}"),
+        format!("/v1/services/{broker}/metrics?environment_id={}", shop.production),
+    ] {
+        app.get(&path, owner).await.assert(StatusCode::OK, "");
+    }
+    // This server keeps no logs, and says so to those who may read them.
+    for path in [
+        format!("/v1/environments/{}/logs?service_id={broker}", shop.production),
+        format!("/v1/deployments/{}/logs", seen["latest_deployment"]["id"].as_str().unwrap()),
+    ] {
+        app.get(&path, owner).await.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
+    }
+}
+
+#[tokio::test]
+async fn they_end_with_their_project() {
+    let shop = Shop::on(Server::with_databases().await).await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    shop.adds(json!({ "slug": "cache" })).await;
+    let tracker = shop.adds(json!({ "slug": "tracker" })).await;
+    assert_eq!(shop.gives(tracker).await["TRACKER_URL"], "http://tracker:9000");
+    shop.deploys(shop.production).await;
+
+    // Its database is in the Postgres that the apps of the workspace share.
+    let asked = server.rest().await;
+    assert_eq!(asked.names(), ["cache", "tracker"]);
+    assert!(asked.spec("tracker")["hosts"]["db"].is_string(), "{}", asked.spec("tracker"));
+    let databases = "SELECT count(*) FROM app_databases WHERE locked_at IS NULL";
+    let kept = "SELECT (SELECT count(*) FROM service_volumes WHERE delete_after > now() + interval '23 hours') \
+                     + (SELECT count(*) FROM app_databases WHERE delete_after > now() + interval '23 hours')";
+    let count = async |sql: &'static str| -> i64 { sqlx::query_scalar(sql).fetch_one(&app.owner_db).await.unwrap() };
+    assert_eq!((count(databases).await, count(kept).await), (1, 0));
+
+    let path = format!("/v1/projects/{}", shop.project);
+    app.delete_json(&path, owner, json!({ "confirm_name": "Shop" })).await.assert(StatusCode::NO_CONTENT, "");
+    assert!(server.asked().await.names().is_empty());
+    assert_eq!(count("SELECT count(*) FROM projects").await, 0);
+    assert_eq!(count("SELECT count(*) FROM addons").await, 0);
+    // The disk of the one and the database of the other are kept for a day.
+    assert_eq!((count(databases).await, count(kept).await), (0, 2));
+}
