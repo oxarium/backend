@@ -814,6 +814,8 @@ pub async fn put_workspace(
     {
         return Err(AppError::issuer_in_use());
     }
+    // Asked here as well, and only heeded below: the transaction holds a connection already.
+    let recent = caller.recent(state).await;
 
     let mut tx = state.db.begin().await?;
     let workspace = repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
@@ -847,7 +849,7 @@ pub async fn put_workspace(
     if providers_change
         || changes_ways_in(&current, &row, google_secret.is_some() || smtp_password.is_some(), slug_changes)
     {
-        caller.recent(state).await?;
+        recent?;
     }
     if let Some(secret) = google_secret {
         let sealed =
