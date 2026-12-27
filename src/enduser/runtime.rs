@@ -37,7 +37,7 @@ pub const CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 const JWKS_CACHE: &str = "public, max-age=600";
 
 pub fn router(state: AppState) -> Router {
-    use crate::enduser::{account, authorize, signin, token};
+    use crate::enduser::{account, authorize, not_me, signin, token};
     let form_limit = axum::extract::DefaultBodyLimit::max(crate::enduser::web::FORM_MAX);
     // Called by apps (browser-only public clients included): no cookies, so
     // any origin may call them.
@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
         .route("/signin/email", post(signin::email_code))
         .route("/signin/code", post(signin::code))
         .route("/signin/link", get(signin::link_page).post(signin::link))
+        .route("/not-me", get(not_me::page).post(not_me::press))
         .route("/signin/password/set", post(signin::set_password))
         .route("/signin/step", get(signin::step::page).post(signin::step::answer))
         .route("/signin/passkey", post(signin::passkey::answer))

@@ -18,12 +18,14 @@ use crate::enduser::factors::{
     self, Answers, Ask, Enrolment, Kind, Look, MAX_NAME, Outcome, Owner, Proof, RecoveryCodes, Tried, Verdict, Written,
     name_fits,
 };
+use crate::enduser::not_me::App;
 use crate::enduser::notices;
 use crate::enduser::pages::{APP_CODE, Lang, Page, T, esc, html, t};
 use crate::enduser::signin::step::{AGAIN, Refusal, Typed, proof_of};
 use crate::enduser::web::{Ctx, failure_page};
 use crate::error::{AppError, AppResult};
 use crate::params;
+use crate::repo::enduser::{ProjectName, project_names};
 use crate::state::AppState;
 
 /// The section's own texts.
@@ -308,15 +310,13 @@ pub(super) async fn change<D>(
         Ok(Outcome::Written(done, written)) => {
             // The Data API is told without a connection of the Workspace DB.
             drop(me);
-            if let Some((to, change)) = &written.notice {
-                notices::second_step(state, tenant, lang, to, None, *change);
-            }
+            notices::own_step(state, ctx, lang, None, &written);
             written.ended.tell(state, tenant.workspace_id).await;
             return Ok(done);
         }
         Ok(Outcome::Wrong(kind, locked)) => {
-            if let Some(to) = locked {
-                notices::codes_locked(state, tenant, lang, &to, None);
+            if let Some(locked) = locked {
+                notices::codes_locked(state, ctx, lang, None, &locked);
             }
             Refusal::Wrong(kind).into()
         }
@@ -502,6 +502,16 @@ pub(super) struct Guarded {
     /// Its project's; none when that is gone for good, and then no form has a field for its code.
     #[serde(skip)]
     pub name: Option<String>,
+    /// Its project's API address begins with it.
+    #[serde(skip)]
+    label: String,
+}
+
+impl Guarded {
+    fn app(&self) -> Option<App<'_>> {
+        let name = self.name.as_deref()?;
+        Some(App { project: self.project_id, label: &self.label, name })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -526,14 +536,16 @@ pub(super) async fn guarded(state: &AppState, ctx: &Ctx, me: &mut Me) -> AppResu
     let mut accounts: Vec<Guarded> =
         me.conn.query_one(&format!("SELECT {GUARDED}"), params![me.session.user.id]).await?;
     let ids: Vec<Uuid> = accounts.iter().map(|account| account.project_id).collect();
-    name(&mut accounts, &crate::repo::enduser::project_names(&state.db, ctx.tenant.workspace_id, &ids).await?);
+    name(&mut accounts, &project_names(&state.db, ctx.tenant.workspace_id, &ids).await?);
     Ok(accounts)
 }
 
-pub(super) fn name(accounts: &mut [Guarded], names: &[(Uuid, String)]) {
+pub(super) fn name(accounts: &mut [Guarded], names: &[ProjectName]) {
     for account in accounts {
-        let named = names.iter().find(|(id, _)| *id == account.project_id);
-        account.name = named.map(|(_, name)| name.clone());
+        if let Some(named) = names.iter().find(|named| named.id == account.project_id) {
+            account.name = Some(named.name.clone());
+            account.label.clone_from(&named.api_label);
+        }
     }
 }
 
@@ -580,20 +592,27 @@ pub(super) enum Codes {
 /// The codes were right and are used up, in a transaction that is still open: the change comes into it.
 #[derive(Default)]
 pub(super) struct Passed {
-    /// The name of the project and what its code wrote.
-    written: Vec<(String, Written)>,
+    /// The account's project and what its code wrote.
+    written: Vec<(Uuid, Written)>,
     /// The projects whose code was not given.
     pub without: Vec<Uuid>,
 }
 
 impl Passed {
+    /// The accounts have left the address where they hear of it, and with that no button in a mail there counts.
+    pub fn moved(mut self) -> Self {
+        for (_, written) in &mut self.written {
+            written.since = None;
+        }
+        self
+    }
+
     /// After the commit: it was a right code, so whoever got into these projects without one is out.
-    pub fn tell(self, state: &AppState, ctx: &Ctx, lang: Lang) {
+    pub fn tell(self, state: &AppState, ctx: &Ctx, lang: Lang, accounts: &[Guarded]) {
         let mut ended = Ended::default();
-        for (name, written) in self.written {
-            if let Some((to, change)) = &written.notice {
-                notices::second_step(state, &ctx.tenant, lang, to, Some(&name), *change);
-            }
+        for (project, written) in self.written {
+            let app = accounts.iter().find(|account| account.project_id == project).and_then(Guarded::app);
+            notices::own_step(state, ctx, lang, app, &written);
             ended.add(written.ended);
         }
         ended.tell_later(state, ctx.tenant.workspace_id);
@@ -633,23 +652,20 @@ async fn passed_once(
 ) -> AppResult<Result<Codes, (Uuid, Tried)>> {
     let (tenant, lang, user) = (&ctx.tenant, me.lang, me.session.user.id);
     let looks = factors::look_at_accounts(&mut me.conn, user, me.session.id, ctx.ip, tried).await?;
-    let mut right: Vec<(&Ask, &Look, &str, Proof)> = Vec::new();
+    let mut right: Vec<(&Ask, &Look, Proof)> = Vec::new();
     let mut passed = Passed::default();
     for (ask, look) in &looks {
         let Owner::Account { project, .. } = ask.owner else { continue };
-        let name = match accounts.iter().find(|account| account.project_id == project) {
-            Some(Guarded { name: None, .. }) => {
-                if !needed {
-                    passed.without.push(project);
-                }
-                continue;
-            }
-            Some(Guarded { name: Some(name), .. }) => name.as_str(),
+        let Some(account) = accounts.iter().find(|account| account.project_id == project) else {
             // It has its second step since the form was asked for.
-            None => {
-                me.conn.rollback().await?;
-                return Ok(Ok(refused(a(lang, A::NeedsConfirm).to_owned(), StatusCode::CONFLICT, None)));
+            me.conn.rollback().await?;
+            return Ok(Ok(refused(a(lang, A::NeedsConfirm).to_owned(), StatusCode::CONFLICT, None)));
+        };
+        let Some(app) = account.app() else {
+            if !needed {
+                passed.without.push(project);
             }
+            continue;
         };
         let typed = typed(form, project, look);
         if typed.code.is_empty() && !needed {
@@ -658,7 +674,7 @@ async fn passed_once(
         }
         let refusal = match typed.check(state, tenant.workspace_id, look) {
             Ok(proof) => {
-                right.push((ask, look, name, proof));
+                right.push((ask, look, proof));
                 continue;
             }
             Err(Refusal::Slow(slow)) => {
@@ -668,9 +684,8 @@ async fn passed_once(
             Err(refusal) => refusal,
         };
         if let Refusal::Wrong(kind) = refusal {
-            let locked = factors::wrong(&mut me.conn, ask, kind).await?;
-            if let Some(to) = look.email.as_deref().filter(|_| locked) {
-                notices::codes_locked(state, tenant, lang, to, Some(name));
+            if let Some(locked) = factors::wrong(&mut me.conn, ask, kind).await?.told(look) {
+                notices::codes_locked(state, ctx, lang, Some(app), &locked);
             }
         } else {
             me.conn.rollback().await?;
@@ -681,11 +696,11 @@ async fn passed_once(
             Refusal::Wrong(_) | Refusal::Used(_) => (S::AccountWrong, StatusCode::UNAUTHORIZED, None),
             Refusal::Nothing | Refusal::Closed | Refusal::Slow(_) => (S::AccountMissing, StatusCode::BAD_REQUEST, None),
         };
-        return Ok(Ok(refused(s(lang, text).replace("{name}", name), status, wait)));
+        return Ok(Ok(refused(s(lang, text).replace("{name}", app.name), status, wait)));
     }
-    for (ask, look, name, proof) in right {
-        let written = factors::passed(ask, look, &proof).run(&mut me.conn).await?;
-        passed.written.push((name.to_owned(), written));
+    for (ask, look, proof) in right {
+        let Owner::Account { project, .. } = ask.owner else { continue };
+        passed.written.push((project, factors::passed(ask, look, &proof).run(&mut me.conn).await?));
     }
     Ok(Ok(Codes::Right(passed)))
 }

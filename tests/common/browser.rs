@@ -220,6 +220,7 @@ impl<'a> Browser<'a> {
         let headers = [
             ("cookie", if cookie.is_empty() { "none" } else { cookie.as_str() }),
             ("content-type", if form.is_some() { "application/x-www-form-urlencoded" } else { "none" }),
+            ("sec-fetch-site", if form.is_some() { "same-origin" } else { "none" }),
         ];
         self.site.call_from(&self.peer, HOST, method, path, &headers, form).await
     }

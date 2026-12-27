@@ -23,9 +23,10 @@ use crate::enduser::factors::{
     self, Answers, Ask, Check, Kind, Look, Outcome, Owner, Proof, Slow, Verdict, Writes, Written,
 };
 use crate::enduser::flow::{self, Flow, token_hash};
+use crate::enduser::not_me::{About, App, Button};
 use crate::enduser::pages::{APP_CODE, Page, T, html_to};
 use crate::enduser::provider::Person;
-use crate::enduser::store::{self, Attempt, NewSession, Rehash, Session, User, Way};
+use crate::enduser::store::{self, Attempt, Login, NewSession, Rehash, Session, User, Way};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, limit_tripped, notices, passkeys};
 use crate::error::{AppError, AppResult};
@@ -110,9 +111,11 @@ impl<'a> Proven<'a> {
         written: Written,
     ) -> Response {
         if let Then::Password { reset: true, .. } = self.then {
-            notices::password_changed(state, &ctx.tenant, c.lang, self.email, written.passkeys, None);
+            let button = Button::of(state, ctx, c.lang, None, About::PasswordChanged, written.since, self.email);
+            let (passkeys, button) = (written.passkeys, button.as_ref());
+            notices::password_changed(state, &ctx.tenant, c.lang, self.email, passkeys, None, button);
         }
-        let device = notices::device_seen(state, ctx, &mut conn, self.user, self.email, c.lang).await;
+        let device = notices::device_seen(state, ctx, &mut conn, self.user, self.email, c.lang, token).await;
         let cookies = [flow::sso_cookie(token), device];
         let page = continue_flow(state, ctx, &mut conn, c.flow.as_ref(), token, &cookies).await;
         drop(conn);
@@ -155,7 +158,8 @@ enum Waits {
 
 /// Signs `proven` in and goes on with the flow, or asks for their second step first. `None`: the attempt of their
 /// password is over ([`Attempt`]). It is counted, and the caller answers exactly like a wrong one. Or their passkey is
-/// gone, or what it has signed was used before: then nothing more is asked, for it was to be both steps.
+/// gone, or what it has signed was used before: then nothing more is asked, for it was to be both steps. Or the login
+/// that they came with is gone, or the proof of their address is good for nothing by now ([`Way::proved_at`]).
 pub(super) async fn sign_in(
     state: &AppState,
     ctx: &Ctx,
@@ -181,6 +185,9 @@ pub(super) async fn sign_in(
             Waits::Not => {}
         }
     }
+    if proven.way.login.is_some() || proven.way.proved_at.is_some() {
+        return Ok(None);
+    }
     Err(AppError::internal("sign-in session not opened"))
 }
 
@@ -194,7 +201,7 @@ pub(super) async fn signed_in(
 ) -> Response {
     match sign_in(state, ctx, conn, (c, pre), proven).await {
         Ok(Some(page)) => page,
-        Ok(None) => failure_page(ctx, c.lang, AppError::internal("sign-in session not opened")),
+        Ok(None) => start_over(ctx, c, T::Expired),
         Err(err) => failure_page(ctx, c.lang, err),
     }
 }
@@ -203,11 +210,17 @@ pub(super) async fn signed_in(
 #[derive(Serialize, Deserialize)]
 struct Waiting {
     amr: String,
+    /// The login that they came with: its provider, issuer and subject.
     provider: Option<String>,
+    issuer: Option<String>,
+    subject: Option<String>,
     /// Since when the password that they typed is the password: with another one meanwhile the ticket is good for
     /// nothing.
     set_at: Option<String>,
+    /// When they proved the address, for a new password ([`Way::proved_at`]).
+    proved_at: Option<i64>,
     password: Option<NewPassword>,
+    /// The login that is connected with it.
     login: Option<Person>,
 }
 
@@ -225,10 +238,14 @@ impl Waiting {
             // The page has the flow.
             Then::Login(person) => (None, Some(Person { flow: String::new(), ..person.clone() })),
         };
+        let came = proven.way.login;
         Self {
             amr: proven.way.amr.to_owned(),
-            provider: proven.way.provider.map(str::to_owned),
+            provider: came.map(|login| login.provider.to_owned()),
+            issuer: came.and_then(|login| login.issuer).map(str::to_owned),
+            subject: came.map(|login| login.subject.to_owned()),
             set_at: proven.attempt.and_then(|attempt| attempt.set_at.clone()),
+            proved_at: proven.way.proved_at,
             password,
             login,
         }
@@ -244,7 +261,9 @@ impl Waiting {
             (None, Some(person)) => Then::Login(person),
             (None, None) => Then::Nothing,
         };
-        let way = Way { provider: self.provider.as_deref(), ..Way::from(self.amr.as_str()) };
+        let login = self.provider.as_deref().zip(self.subject.as_deref());
+        let login = login.map(|(provider, subject)| Login { provider, issuer: self.issuer.as_deref(), subject });
+        let way = Way { login, proved_at: self.proved_at, ..Way::from(self.amr.as_str()) };
         Proven { user, email, way, attempt, rehash: None, then }
     }
 }
@@ -446,10 +465,10 @@ impl<'a> Step<'a> {
     }
 
     /// The app that it guards; none: these pages, and with them every app of the workspace.
-    fn app(&self) -> Option<&str> {
+    fn app(&self) -> Option<App<'_>> {
         match &self.whose {
             Whose::Person(_) | Whose::Again(_) => None,
-            Whose::Account { client, .. } => Some(&client.branding.app_name),
+            Whose::Account { client, .. } => Some(client.app()),
         }
     }
 
@@ -512,7 +531,8 @@ impl<'a> Step<'a> {
         page.h1(title);
         page.error(wrong.map(|(text, _)| page.t(text)));
         let ask = page.t(if recovery { T::StepAskRecovery } else { T::StepAsk });
-        page.p(&ask.replace("{name}", self.app().unwrap_or(&ctx.tenant.workspace_name)));
+        let name = self.app().map_or(ctx.tenant.workspace_name.as_str(), |app| app.name);
+        page.p(&ask.replace("{name}", name));
         let devices: Vec<(String, String)> = look
             .devices()
             .zip(1..)
@@ -583,14 +603,12 @@ impl<'a> Step<'a> {
         };
         match factors::settle(self.state, tenant.workspace_id, conn, &self.ask, decide).await? {
             Outcome::Written(done, written) => {
-                if let Some((to, change)) = &written.notice {
-                    notices::second_step(self.state, tenant, lang, to, self.app(), *change);
-                }
+                notices::own_step(self.state, self.ctx, lang, self.app(), &written);
                 Ok((done, written))
             }
             Outcome::Wrong(kind, locked) => {
-                if let Some(to) = locked {
-                    notices::codes_locked(self.state, tenant, lang, &to, self.app());
+                if let Some(locked) = locked {
+                    notices::codes_locked(self.state, self.ctx, lang, self.app(), &locked);
                 }
                 Err(Refusal::Wrong(kind))
             }
@@ -626,7 +644,7 @@ impl<'a> Step<'a> {
                         let proven = waiting.proven(user, &email, None);
                         return proven.entered(state, ctx, conn, c, &token, written).await;
                     }
-                    // The password that they came with is another one by now.
+                    // The password that they came with is another one by now, or the login is gone.
                     Ok(_) => Refusal::Closed,
                     Err(refusal) => refusal,
                 }

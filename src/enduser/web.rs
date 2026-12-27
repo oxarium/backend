@@ -19,7 +19,7 @@ use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, Macs};
 use crate::enduser::keys::KeySet;
 use crate::enduser::limits::address_key;
-use crate::enduser::pages::{Brand, Lang, Page, T, html};
+use crate::enduser::pages::{Brand, Lang, Page, T, html, origin_of};
 use crate::enduser::{ApiHost, Tenant, clients};
 use crate::error::{AppError, AppResult};
 use crate::repo::enduser::SecretKeyOwner;
@@ -392,6 +392,21 @@ pub fn form(headers: &HeaderMap, body: &[u8]) -> Option<HashMap<String, String>>
         return None;
     }
     pairs(body)
+}
+
+/// A form POST of this host's own page, where no cookie tells: an API host
+/// has none, and a mailed link opens in any browser. So another site cannot
+/// use a link of its own in the user's browser. `Sec-Fetch-Site` decides when
+/// the browser sends it (with `no-referrer` a browser sends `Origin: null`
+/// even to its own origin); only without it is `Origin` compared, which the
+/// page's `same-origin` referrer policy makes real in older browsers. Neither
+/// header: refused.
+pub fn same_origin(ctx: &Ctx) -> bool {
+    let header = |name: &str| ctx.headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = header("sec-fetch-site") {
+        return site == "same-origin";
+    }
+    header("origin").is_some_and(|origin| origin_of(ctx.base()).as_deref() == Some(origin))
 }
 
 /// A normalised email: trimmed, lower case, of a plausible shape.

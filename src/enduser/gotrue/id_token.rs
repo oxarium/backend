@@ -135,7 +135,7 @@ pub(super) async fn grant(state: &AppState, ctx: &Ctx, b: IdTokenBody) -> Result
         }
         Err(_) => return Err(needs_proof()),
     };
-    let proof = Proof::of(&user, Way::oauth(&person.key));
+    let proof = Proof::of(&user, Way::oauth(person.login()));
     signed_in(state, ctx, &mut conn, &client, proof, env_of(ctx)).await
 }
 
@@ -211,10 +211,10 @@ async fn link(
         store::Linking::Gone | store::Linking::Linked { .. } => return Err(Error::session_not_found()),
     }
     let user = match store::link_identity(&mut conn, &l, true).await? {
-        store::Linking::Linked { user, tell } => {
+        store::Linking::Linked { user, tell, since } => {
             if tell && !user.email.is_empty() {
-                let (lang, app, name) = (ctx.lang(None), &client.branding.app_name, &configured.record.name);
-                crate::enduser::notices::way_added(state, &ctx.tenant, lang, &user.email, app, name);
+                let (lang, app, name) = (ctx.lang(None), client.app(), &configured.record.name);
+                crate::enduser::notices::way_added(state, ctx, lang, app, name, &user.email, since);
             }
             user
         }
@@ -229,7 +229,7 @@ async fn link(
         Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
         None => user,
     };
-    let proof = Proof { step_of: Some(bearer.session_id), ..Proof::of(&user, Way::oauth(&person.key)) };
+    let proof = Proof { step_of: Some(bearer.session_id), ..Proof::of(&user, Way::oauth(person.login())) };
     signed_in(state, ctx, &mut conn, &client, proof, env_of(ctx)).await
 }
 

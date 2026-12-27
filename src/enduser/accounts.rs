@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::db::pgwire::Statement;
 use crate::enduser::factors::{listed_sql, passkey_ways_sql, passkeys_export_sql};
-use crate::enduser::store::PERSON_STATUS;
+use crate::enduser::store::{EVENTS_KEPT, PERSON_STATUS};
 use crate::enduser::users::{ACCOUNT_ID, EXPORTED_MAX, Fields, consented, like_prefix};
 use crate::params;
 use crate::wsdb::{Conn, DbError, DbResult, rows, statement};
@@ -25,8 +25,6 @@ use crate::wsdb::{Conn, DbError, DbResult, rows, statement};
 pub const INVITE_DAYS: i64 = 7;
 /// Open sessions on an account's page, the last active first.
 const SESSIONS_MAX: i64 = 100;
-/// Events on an account's page, the newest first (the newest 100 are kept).
-const EVENTS_MAX: i64 = 100;
 /// A list's total is counted up to this; past it the answer says "more".
 pub const TOTAL_MAX: i64 = 10_001;
 
@@ -164,12 +162,7 @@ fn detail_object(project: &str) -> String {
                                                  OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
                                                              WHERE t.session_id = s.id AND t.project_id = {project})) \
                                           ORDER BY s.last_seen_at DESC LIMIT {SESSIONS_MAX}) s), '[]'::jsonb), \
-           'events', coalesce((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', e.id, 'kind', e.kind, \
-                                                    'at', e.at, 'by', e.data ->> 'by', 'way', e.data ->> 'way')) \
-                                ORDER BY e.at DESC) \
-                                 FROM (SELECT * FROM auth_private.account_events e \
-                                        WHERE e.project_id = {project} AND e.user_id = c.user_id \
-                                        ORDER BY e.at DESC LIMIT {EVENTS_MAX}) e), '[]'::jsonb), \
+           'events', {events}, \
            'attributes', {attributes}, \
            'user_metadata', coalesce(c.user_metadata, '{{}}'::jsonb), \
            'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb), \
@@ -186,7 +179,31 @@ fn detail_object(project: &str) -> String {
         ways = ways_in(project),
         factors = factors_of(project),
         recoverable = recoverable(project),
+        events = events_shown(&format!("e.project_id = {project} AND e.user_id = c.user_id")),
         attributes = crate::enduser::users::attributes_sql("c.user_id", project),
+    )
+}
+
+/// An event `e` (`EndUserEvent`), SQL of its JSON: a field that it does not have is left out.
+const EVENT: &str = "jsonb_strip_nulls(jsonb_build_object( \
+    'id', e.id, 'kind', e.kind, 'at', e.at, 'by', e.data ->> 'by', 'way', e.data ->> 'way', \
+    'about', e.data ->> 'about', 'changed_at', e.data ->> 'changed_at'))";
+
+/// The newest events that are `whose` (SQL of a condition on `e`), the newest first.
+pub(super) fn events_shown(whose: &str) -> String {
+    format!(
+        "coalesce((SELECT jsonb_agg({EVENT} ORDER BY e.at DESC) \
+                     FROM (SELECT * FROM auth_private.account_events e WHERE {whose} \
+                            ORDER BY e.at DESC LIMIT {EVENTS_KEPT}) e), '[]'::jsonb)"
+    )
+}
+
+/// The newest [`EXPORTED_MAX`] of them for an export, the oldest first, each with the fields `more`.
+pub(super) fn events_exported(whose: &str, more: &str) -> String {
+    format!(
+        "coalesce((SELECT jsonb_agg(({EVENT} - 'id') || jsonb_build_object({more}) ORDER BY e.at) \
+                     FROM (SELECT * FROM auth_private.account_events e WHERE {whose} \
+                            ORDER BY e.at DESC LIMIT {EXPORTED_MAX}) e), '[]'::jsonb)"
     )
 }
 
@@ -294,12 +311,7 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
                                                  OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
                                                              WHERE t.session_id = s.id AND t.project_id = $1)) \
                                           ORDER BY s.created_at DESC LIMIT {EXPORTED_MAX}) s), '[]'::jsonb), \
-           'events', coalesce((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('kind', e.kind, 'at', e.at, \
-                                                    'by', e.data ->> 'by', 'way', e.data ->> 'way')) \
-                                ORDER BY e.at) \
-                                 FROM (SELECT * FROM auth_private.account_events e \
-                                        WHERE e.project_id = $1 AND e.user_id = c.user_id \
-                                        ORDER BY e.at DESC LIMIT {EXPORTED_MAX}) e), '[]'::jsonb), \
+           'events', {events}, \
            'attributes', {attributes}, \
            'user_metadata', coalesce(c.user_metadata, '{{}}'::jsonb), \
            'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb)) \
@@ -308,6 +320,7 @@ pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option
         account = account_object("$1::uuid"),
         factors = factors_of("$1::uuid"),
         passkeys = passkeys_export_sql("f.user_id = c.user_id AND f.project_id = $1", ""),
+        events = events_exported("e.project_id = $1 AND e.user_id = c.user_id", ""),
         attributes = crate::enduser::users::attributes_sql("c.user_id", "$1::uuid"),
         live = live(),
     );

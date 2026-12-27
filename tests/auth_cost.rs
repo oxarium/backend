@@ -346,6 +346,48 @@ async fn passkeys_of_an_account_stay_within_their_round_trips() {
     site.stack.teardown().await;
 }
 
+/// "That was not me": the page behind the link reads nothing in the Workspace DB. The press looks, and then writes all
+/// of it at once.
+#[tokio::test]
+async fn that_was_not_me_stays_within_its_round_trips() {
+    let site = Site::with_passkeys().await;
+    let of_the_newest_mail = || {
+        let mail = site.stack.app.state.mailer.captured().pop().unwrap().text;
+        let link = mail.split_whitespace().find(|word| word.contains("/not-me?t="));
+        link.unwrap_or_else(|| panic!("no button: {mail}")).strip_prefix("https://").unwrap().to_owned()
+    };
+    let another_mail = async || {
+        let sql = "DELETE FROM auth_private.codes; DELETE FROM auth_private.attempts";
+        sqlx::raw_sql(sql).execute(&mut site.stack.admin().await).await.unwrap();
+    };
+    let [mut asking, mut pressing] = [[NONE_YET; 2]; 2];
+    for _ in 0..3 {
+        another_mail().await;
+        let session = Session::by_mail(&site).await;
+        session.new_passkey().await;
+        let r = session.call(Method::PUT, "/user", Some(json!({ "password": "violet lantern orbit seven" }))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let at_shop = of_the_newest_mail();
+        another_mail().await;
+        let mut browser = Browser::new(&site);
+        browser.open("/account").await.mailed().await.open("/account").await;
+        browser.send("/account/password", &[("password", "one more for the sign-in pages")]).await;
+        assert_eq!(browser.at, "/account?done=password", "{}", browser.page.text);
+        for (n, link) in [of_the_newest_mail(), at_shop].iter().enumerate() {
+            let (host, path) = link.split_at(link.find('/').unwrap());
+            let r = counted(&site, &mut asking[n], site.call(host, Method::GET, path, &[], None)).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            let (path, form) = path.split_once('?').unwrap();
+            let headers = [("content-type", "application/x-www-form-urlencoded"), ("sec-fetch-site", "same-origin")];
+            let press = site.call_from("203.0.113.9:40000", host, Method::POST, path, &headers, Some(form.to_owned()));
+            let r = counted(&site, &mut pressing[n], press).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        }
+    }
+    assert_eq!((asking, pressing), ([(0, 0); 2], [(2, 1); 2]), "(round trips, commits) of the page and of the press");
+    site.stack.teardown().await;
+}
+
 /// How often a statement has looked into the table of the factors. A connection hands in what it counted when it ends,
 /// so all the others end first.
 async fn looks_at_factors(stack: &Stack) -> i64 {

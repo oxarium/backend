@@ -187,21 +187,57 @@ pub fn code_mail(sender: &Sender, m: &CodeMail<'_>) -> Mail {
     Mail { smtp: sender.smtp.clone(), from: sender.from.clone(), to: to.to_owned(), subject, text, html }
 }
 
-/// A plain message: a subject and paragraphs (an optional code shown
-/// large), text and simple HTML, every value escaped. Used for the notices
-/// and for codes that are not a sign-in (no magic link).
+/// A plain message: a subject and paragraphs, with an optional code after the
+/// first. Used for codes that are not a sign-in (no magic link).
 pub fn plain_mail(sender: &Sender, to: &str, subject: String, paragraphs: &[&str], code: Option<&str>) -> Mail {
+    let mut blocks: Vec<Block<'_>> = paragraphs.iter().map(|text| Block::Text(text)).collect();
+    if let Some(code) = code {
+        blocks.insert(blocks.len().min(1), Block::Code(code));
+    }
+    blocks_mail(sender, to, subject, &blocks)
+}
+
+/// A part of a plain message.
+#[derive(Clone, Copy, Debug)]
+pub enum Block<'a> {
+    Text(&'a str),
+    /// Shown large.
+    Code(&'a str),
+    /// Opens a page. The address stands beside it as text: some programs show
+    /// no button, and who is careful looks where it goes.
+    Button {
+        text: &'a str,
+        link: &'a str,
+    },
+}
+
+/// A message of `blocks`, text and simple HTML, every value escaped.
+pub fn blocks_mail(sender: &Sender, to: &str, subject: String, blocks: &[Block<'_>]) -> Mail {
     let mut text = String::new();
     let mut html = String::from("<!doctype html><html><body style=\"font-family:system-ui,sans-serif;color:#16181d\">");
-    for (i, p) in paragraphs.iter().enumerate() {
-        text.push_str(p);
-        text.push_str("\n\n");
-        html.push_str(&format!("<p>{}</p>", esc(p)));
-        if i == 0
-            && let Some(code) = code
-        {
-            text.push_str(&format!("    {code}\n\n"));
-            html.push_str(&format!("<p style=\"font-size:28px;letter-spacing:6px;font-weight:700\">{}</p>", esc(code)));
+    for block in blocks {
+        match block {
+            Block::Text(paragraph) => {
+                text.push_str(&format!("{paragraph}\n\n"));
+                html.push_str(&format!("<p>{}</p>", esc(paragraph)));
+            }
+            Block::Code(code) => {
+                text.push_str(&format!("    {code}\n\n"));
+                html.push_str(&format!(
+                    "<p style=\"font-size:28px;letter-spacing:6px;font-weight:700\">{}</p>",
+                    esc(code)
+                ));
+            }
+            Block::Button { text: label, link } => {
+                text.push_str(&format!("{label}:\n{link}\n\n"));
+                html.push_str(&format!(
+                    "<p><a href=\"{link}\" style=\"display:inline-block;padding:12px 18px;border-radius:8px;\
+                     background:#16181d;color:#ffffff;font-weight:600;text-decoration:none\">{}</a></p>\
+                     <p style=\"color:#555;font-size:13px;word-break:break-all\">{link}</p>",
+                    esc(label),
+                    link = esc(link),
+                ));
+            }
         }
     }
     html.push_str("</body></html>");
@@ -243,5 +279,29 @@ mod tests {
         assert!(mail.text.contains("https://kopi.auth.test/signin/link?token=a&b"));
         assert!(mail.html.contains("&lt;App&gt;") && !mail.html.contains("<App>"));
         assert!(mail.html.contains("token=a&amp;b"));
+        let button = Block::Button { text: "<Open>", link: "https://kopi.auth.test/x?t=a&b" };
+        let mail = blocks_mail(&sender, "ana@example.test", "s".into(), &[Block::Text("a < b"), button]);
+        assert_eq!(mail.text, "a < b\n\n<Open>:\nhttps://kopi.auth.test/x?t=a&b\n\n");
+        assert!(mail.html.contains("<p>a &lt; b</p>") && mail.html.contains(">&lt;Open&gt;</a>"), "{}", mail.html);
+        assert_eq!(mail.html.matches("https://kopi.auth.test/x?t=a&amp;b").count(), 2, "a button and its address");
+    }
+
+    #[test]
+    fn a_code_stands_after_the_first_paragraph() {
+        let sender = Sender {
+            smtp: SmtpSettings {
+                host: "h".into(),
+                port: 25,
+                tls: SmtpTls::None,
+                username: None,
+                password: None,
+                public_only: false,
+            },
+            from: "Kopi <login@kopi.test>".into(),
+            instance: true,
+        };
+        let mail = |paragraphs| plain_mail(&sender, "ana@example.test", "s".into(), paragraphs, Some("123456")).text;
+        assert_eq!(mail(&["Your code:", "Ten minutes."]), "Your code:\n\n    123456\n\nTen minutes.\n\n");
+        assert_eq!(mail(&["Your code:"]), "Your code:\n\n    123456\n\n");
     }
 }

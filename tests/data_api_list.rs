@@ -176,6 +176,8 @@ impl Database {
         let mut conn = PgConnection::connect(&pg.url_for(&name)).await.unwrap();
         run(&mut conn, &format!("ALTER SCHEMA public OWNER TO {name}; GRANT CREATE ON DATABASE {name} TO {name}"))
             .await;
+        // What a test grants before the switch needs them already.
+        roles(&mut conn).await;
         Self { name, pg, conn }
     }
 

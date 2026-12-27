@@ -8,6 +8,7 @@ use oxarium_backend::enduser::relay::relay_workspace;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::common::authenticator::{Passkey, Says};
 use crate::common::stack::{APPS_DOMAIN, api_host};
 use crate::two_projects::{Answer, EMAIL, Site, claims_of, site};
 
@@ -20,6 +21,14 @@ pub const OF_PR_7: &str = "pr-7.shop.test";
 /// The page of Shop's app that asks for passkeys, which are bound to the name above its two domains.
 pub const PAGE: &str = "https://app.shop.test";
 pub const NAME: &str = "shop.test";
+
+/// The two halves of `registerPasskey`.
+pub const ASK: &str = "/passkeys/registration/options";
+pub const ADD: &str = "/passkeys/registration/verify";
+
+/// The two halves of `signInWithPasskey`.
+pub const ASK_ANYBODY: &str = "/passkeys/authentication/options";
+pub const SIGN_IN: &str = "/passkeys/authentication/verify";
 
 impl Site {
     /// Shop gets a web service in each of its environments, with the domains above. Its default hostname is the answer.
@@ -49,6 +58,35 @@ impl Site {
     pub async fn by_key(&self, method: Method, path: &str) -> Answer {
         let (path, key) = (format!("/auth/v1/admin/users/{path}"), [("apikey", self.a_secret.as_str())]);
         self.call(&api_host(&self.a), method, &path, &key, None).await
+    }
+
+    /// A page of Shop's app, where nobody has signed in, calls its API.
+    pub async fn page(&self, path: &str, body: Option<Value>) -> Answer {
+        let (path, key) = (format!("/auth/v1{path}"), [("apikey", self.a.as_str())]);
+        self.call(&api_host(&self.a), Method::POST, &path, &key, body).await
+    }
+
+    /// What the app gets for the browser of somebody who signs in.
+    pub async fn asked(&self) -> Value {
+        let r = self.page(ASK_ANYBODY, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    }
+
+    /// Hands in what a device has signed for it.
+    pub async fn answer(&self, asked: &Value, signed: &Value) -> Answer {
+        self.page(SIGN_IN, Some(said(asked, signed))).await
+    }
+
+    /// Both.
+    pub async fn use_passkey(&self, device: &mut Passkey, says: &Says) -> Answer {
+        let asked = self.asked().await;
+        self.answer(&asked, &device.sign(&asked["options"], says)).await
+    }
+
+    /// The session that it opens.
+    pub async fn entered(&self, device: &mut Passkey, says: &Says) -> Session<'_> {
+        Session::of(self, "", &self.use_passkey(device, says).await)
     }
 
     /// The events of all accounts whose kind is like `kind`, each with its way and who did it, sorted.
@@ -117,10 +155,15 @@ impl<'a> Session<'a> {
 
     /// A sign-in with a mailed code.
     pub async fn by_mail(site: &'a Site) -> Self {
+        Self::mailed(site, EMAIL).await
+    }
+
+    /// The same by whoever reads the mail to `email`.
+    pub async fn mailed(site: &'a Site, email: &str) -> Self {
         let (host, key) = (api_host(&site.a), [("apikey", site.a.as_str())]);
-        let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": EMAIL }))).await;
+        let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": email }))).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        let body = json!({ "email": EMAIL, "token": site.mail(EMAIL).0, "type": "email" });
+        let body = json!({ "email": email, "token": site.mail(email).0, "type": "email" });
         Self::of(site, "", &site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(body)).await)
     }
 
@@ -133,6 +176,27 @@ impl<'a> Session<'a> {
 
     pub async fn post(&self, path: &str, body: Value) -> Answer {
         self.call(Method::POST, path, Some(body)).await
+    }
+
+    /// What the app gets for the browser of somebody who adds a passkey.
+    pub async fn asked(&self) -> Value {
+        let r = self.post(ASK, json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    }
+
+    /// Hands in what a device has said to it.
+    pub async fn add(&self, asked: &Value, credential: &Value) -> Answer {
+        self.post(ADD, said(asked, credential)).await
+    }
+
+    /// Both: a new device, and the passkey that the account has of it.
+    pub async fn new_passkey(&self) -> (Passkey, Uuid) {
+        let asked = self.asked().await;
+        let (device, made) = Passkey::create(&asked["options"], &Says::at(PAGE));
+        let r = self.add(&asked, &made).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        (device, id_of(&r))
     }
 
     /// The user object, asked for now.
@@ -159,6 +223,11 @@ impl<'a> Session<'a> {
         }
         r
     }
+}
+
+/// What a page sends back of what it was `asked`.
+pub fn said(asked: &Value, credential: &Value) -> Value {
+    json!({ "challenge_id": asked["challenge_id"], "credential": credential })
 }
 
 /// What an access token says: the level, and the methods from the newest on.
