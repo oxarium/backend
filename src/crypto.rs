@@ -301,11 +301,6 @@ pub enum Aad<'a> {
         project_id: Uuid,
         host: &'a str,
     },
-    /// The private half of a workspace's token signing key (PKCS#8 DER).
-    AuthSigningKey {
-        workspace_id: Uuid,
-        kid: &'a str,
-    },
     /// The private half of a project's token signing key (PKCS#8 DER): of
     /// production, or of all its previews (`preview`).
     AuthProjectSigningKey {
@@ -481,12 +476,6 @@ impl Aad<'_> {
                 out.extend_from_slice(project_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(host.as_bytes());
-            }
-            Self::AuthSigningKey { workspace_id, kid } => {
-                out.extend_from_slice(b"auth-signing-key/v1/");
-                out.extend_from_slice(workspace_id.as_bytes());
-                out.push(b'/');
-                out.extend_from_slice(kid.as_bytes());
             }
             Self::AuthProjectSigningKey { project_id, kid, preview } => {
                 out.extend_from_slice(b"auth-project-signing-key/v1/");

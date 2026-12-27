@@ -894,7 +894,6 @@ pub async fn put_workspace(
 
     let mut effects = Effects::default();
     if row.enabled {
-        enduser::keys::ensure(&mut tx, &state.keyring, workspace_id).await?;
         let database_id = match repo::databases::lock_workspace_database(&mut tx, workspace_id).await? {
             Some(id) => id,
             None => {

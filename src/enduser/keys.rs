@@ -1,4 +1,4 @@
-//! Token signing keys of a workspace (auth.md "Tokens"): ECDSA P-256, the
+//! Token signing keys of a project (auth.md "Signing keys"): ECDSA P-256, the
 //! private half sealed with `ENCRYPTION_KEY`, `kid` = first 16 hex characters
 //! of the key's SHA-256 JWK thumbprint (RFC 7638), rotated every 90 days with
 //! the previous key kept in the JWKS for 24 h. Also the compact JWS (ES256)
@@ -11,19 +11,17 @@ use ring::signature::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::crypto::{Aad, Keyring, sha256};
+use crate::crypto::{Aad, sha256};
 use crate::error::{AppError, AppResult};
 use crate::repo;
-use crate::repo::enduser::SigningKeyRow;
 use crate::state::AppState;
 
 /// A key signs for this long, then a new one takes over.
 pub const ROTATE_AFTER: Duration = Duration::days(90);
-/// A rotated key stays in the JWKS for this long.
+/// The key before it stays in the JWKS for this long.
 pub const OVERLAP: Duration = Duration::hours(24);
 /// Upper bound of a compact JWS the runtime looks at.
 pub const MAX_JWT_LEN: usize = 8 * 1024;
@@ -117,11 +115,11 @@ impl Signer {
     }
 }
 
-/// The keys of one workspace as the runtime uses them: the signer and every
-/// key still in the JWKS.
+/// The keys of a project's production, or of its previews, as the runtime
+/// uses them: the signer and every key in the JWKS.
 pub struct KeySet {
     pub signer: Signer,
-    /// `(kid, uncompressed public key)`, the current key first.
+    /// `(kid, uncompressed public key)`, the newest first.
     pub public: Vec<(String, Vec<u8>)>,
 }
 
@@ -202,35 +200,6 @@ pub fn claims_valid(
         return false;
     }
     !check_exp || claims.get("exp").and_then(Value::as_i64).is_some_and(|exp| exp > now.unix_timestamp())
-}
-
-fn seal(keyring: &Keyring, workspace_id: Uuid, key: &NewKey) -> AppResult<crate::crypto::Sealed> {
-    keyring.seal(&key.pkcs8, Aad::AuthSigningKey { workspace_id, kid: &key.kid })
-}
-
-/// Makes sure the workspace has a current signing key (inside the caller's
-/// transaction, with the workspace row locked).
-pub async fn ensure(conn: &mut PgConnection, keyring: &Keyring, workspace_id: Uuid) -> AppResult<()> {
-    if repo::enduser::current_signing_key(&mut *conn, workspace_id).await?.is_some() {
-        return Ok(());
-    }
-    let key = generate()?;
-    let sealed = seal(keyring, workspace_id, &key)?;
-    repo::enduser::insert_signing_key(&mut *conn, Uuid::now_v7(), workspace_id, &key.kid, &key.public_key, &sealed)
-        .await?;
-    Ok(())
-}
-
-/// Loads the workspace's keys: the current one (opened) and those rotated
-/// less than 24 h ago.
-pub async fn load(state: &AppState, workspace_id: Uuid) -> AppResult<KeySet> {
-    let rows = repo::enduser::signing_keys(&state.db, workspace_id, OffsetDateTime::now_utc() - OVERLAP).await?;
-    let current = rows
-        .iter()
-        .find(|row| row.rotated_at.is_none())
-        .ok_or_else(|| AppError::internal(format_args!("workspace {workspace_id} has no signing key")))?;
-    let aad = Aad::AuthSigningKey { workspace_id, kid: &current.kid };
-    key_set(&state.keyring, current, aad, &rows)
 }
 
 /// Whose keys a token of the project is signed with (auth.md "The project's
@@ -316,46 +285,14 @@ async fn add_project_key(
     Ok(added)
 }
 
-/// The key set of `rows` whose current key is `current`, opened with `aad`.
-fn key_set(keyring: &Keyring, current: &SigningKeyRow, aad: Aad<'_>, rows: &[SigningKeyRow]) -> AppResult<KeySet> {
-    let pkcs8 = keyring.open(&current.private_key_id, &current.private_sealed, aad)?;
-    let signer = Signer::from_pkcs8(current.kid.clone(), &pkcs8)?;
-    let mut public: Vec<(String, Vec<u8>)> = vec![(current.kid.clone(), current.public_key.clone())];
-    public.extend(rows.iter().filter(|row| row.rotated_at.is_some()).map(|r| (r.kid.clone(), r.public_key.clone())));
-    Ok(KeySet { signer, public })
-}
-
-/// Rotates the keys older than 90 days (from [`crate::jobs`]; every replica
-/// may run it: the row lock and the partial unique index keep one current
-/// key) and forgets keys past their overlap.
+/// Makes the next key of every project whose newest one is 90 days old (from
+/// [`crate::jobs`]; every replica may run it: each generation is there once)
+/// and forgets keys past their overlap. A new key is public at once and signs
+/// an hour later, so nothing has to be forgotten from a cache.
 pub async fn rotate_due(state: &AppState) -> AppResult<u64> {
     let now = OffsetDateTime::now_utc();
-    let due = repo::enduser::signing_keys_due(&state.db, now - ROTATE_AFTER, 50).await?;
-    let mut rotated = 0;
-    for (workspace_id, key_id) in due {
-        let mut tx = state.db.begin().await?;
-        if !repo::enduser::retire_signing_key(&mut tx, key_id).await? {
-            continue;
-        }
-        let key = generate()?;
-        let sealed = seal(&state.keyring, workspace_id, &key)?;
-        repo::enduser::insert_signing_key(&mut *tx, Uuid::now_v7(), workspace_id, &key.kid, &key.public_key, &sealed)
-            .await?;
-        repo::audit::insert(
-            &mut *tx,
-            &crate::service::AuditCtx::system()
-                .event(Some(workspace_id), "auth.signing_key_rotated")
-                .meta(json!({ "kid": key.kid })),
-        )
-        .await?;
-        tx.commit().await?;
-        state.enduser.forget_workspace(workspace_id);
-        rotated += 1;
-    }
-    repo::enduser::delete_retired_signing_keys(&state.db, now - OVERLAP - Duration::hours(1)).await?;
-    // Projects' keys: the next generation is public at once and signs an
-    // hour later, so nothing has to be forgotten from a cache.
     let due = repo::enduser::project_signing_keys_due(&state.db, now - ROTATE_AFTER, 50).await?;
+    let mut rotated = 0;
     for (project_id, kind, generation) in due {
         let Some(kind) = KeyKind::parse(&kind) else { continue };
         if add_project_key(state, project_id, kind, generation + 1, now + PUBLIC_BEFORE_SIGNING).await? {
@@ -427,7 +364,7 @@ mod tests {
         assert!(claims_valid(&claims, |i| i == "https://x.auth.test", Some("c1"), now, true));
         assert!(!claims_valid(&claims, |i| i == "https://y.auth.test", Some("c1"), now, true));
         assert!(!claims_valid(&claims, |i| i == "https://x.auth.test", Some("c2"), now, true));
-        // Another workspace's key set does not accept it, also not under the same kid.
+        // Another project's key set does not accept it, also not under the same kid.
         assert!(set(&[&b]).verify(&token).is_none());
         let forged = KeySet {
             signer: match Signer::from_pkcs8(a.kid.clone(), &b.pkcs8) {

@@ -241,8 +241,8 @@ async fn workspace_settings_enable_and_replace() {
         assert!(!text.contains(secret) && !text.contains(smtp_password));
     }
 
-    // Enabling created the Workspace DB, a signing key and the managed
-    // variables of every environment.
+    // Enabling created the Workspace DB and the managed variables of every
+    // environment.
     let db = app.get(&format!("/v1/workspaces/{ws}/database"), &owner.auth).await;
     assert_eq!(db.status, StatusCode::OK, "{}", db.text);
     assert!(!db.text.contains("platform"), "the platform role is not a tenant role: {}", db.text);
@@ -255,12 +255,6 @@ async fn workspace_settings_enable_and_replace() {
     .await
     .unwrap();
     assert_eq!(platform, 1);
-    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_signing_keys WHERE workspace_id = $1")
-        .bind(ws)
-        .fetch_one(&app.owner_db)
-        .await
-        .unwrap();
-    assert_eq!(keys, 1);
     assert_eq!(managed_keys(&app, &owner.auth, production).await, oxarium_vars());
     let staging = app.create_environment(&owner.auth, project, "staging").await;
     assert_eq!(managed_keys(&app, &owner.auth, staging).await, oxarium_vars());

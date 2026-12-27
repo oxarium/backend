@@ -559,17 +559,6 @@ pub async fn passkeys_now(
 
 // ------------------------------------------------------------------ signing keys
 
-#[derive(Clone, Debug, FromRow)]
-pub struct SigningKeyRow {
-    pub id: Uuid,
-    pub kid: String,
-    pub public_key: Vec<u8>,
-    pub private_key_id: String,
-    pub private_sealed: Vec<u8>,
-    pub created_at: OffsetDateTime,
-    pub rotated_at: Option<OffsetDateTime>,
-}
-
 /// A key of a project (auth.md "Signing keys"): public from `created_at`,
 /// signing from `signs_from`.
 #[derive(Clone, Debug, FromRow)]
@@ -665,86 +654,6 @@ pub async fn delete_retired_project_signing_keys(
     .bind(before)
     .execute(db)
     .await?;
-    Ok(done.rows_affected())
-}
-
-pub async fn current_signing_key(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM auth_signing_keys WHERE workspace_id = $1 AND rotated_at IS NULL")
-        .bind(workspace_id)
-        .fetch_optional(db)
-        .await
-}
-
-pub async fn insert_signing_key(
-    db: impl PgExecutor<'_>,
-    id: Uuid,
-    workspace_id: Uuid,
-    kid: &str,
-    public_key: &[u8],
-    private: &Sealed,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO auth_signing_keys (id, workspace_id, kid, public_key, private_key_id, private_sealed) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(id)
-    .bind(workspace_id)
-    .bind(kid)
-    .bind(public_key)
-    .bind(&private.key_id)
-    .bind(&private.blob)
-    .execute(db)
-    .await
-    .map(|_| ())
-}
-
-/// The current key and the keys rotated after `overlap_since`, newest first.
-pub async fn signing_keys(
-    db: impl PgExecutor<'_>,
-    workspace_id: Uuid,
-    overlap_since: OffsetDateTime,
-) -> Result<Vec<SigningKeyRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id, kid, public_key, private_key_id, private_sealed, created_at, rotated_at \
-           FROM auth_signing_keys \
-          WHERE workspace_id = $1 AND (rotated_at IS NULL OR rotated_at > $2) ORDER BY created_at DESC, id DESC",
-    )
-    .bind(workspace_id)
-    .bind(overlap_since)
-    .fetch_all(db)
-    .await
-}
-
-/// Current keys created before `before`: (workspace id, key id).
-pub async fn signing_keys_due(
-    db: impl PgExecutor<'_>,
-    before: OffsetDateTime,
-    limit: i64,
-) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT workspace_id, id FROM auth_signing_keys WHERE rotated_at IS NULL AND created_at < $1 \
-          ORDER BY created_at LIMIT $2",
-    )
-    .bind(before)
-    .bind(limit)
-    .fetch_all(db)
-    .await
-}
-
-/// Marks a current key rotated; `false` when another replica did it first.
-pub async fn retire_signing_key(conn: &mut PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
-    let done = sqlx::query("UPDATE auth_signing_keys SET rotated_at = now() WHERE id = $1 AND rotated_at IS NULL")
-        .bind(id)
-        .execute(conn)
-        .await?;
-    Ok(done.rows_affected() == 1)
-}
-
-pub async fn delete_retired_signing_keys(db: impl PgExecutor<'_>, before: OffsetDateTime) -> Result<u64, sqlx::Error> {
-    let done = sqlx::query("DELETE FROM auth_signing_keys WHERE rotated_at IS NOT NULL AND rotated_at < $1")
-        .bind(before)
-        .execute(db)
-        .await?;
     Ok(done.rows_affected())
 }
 
