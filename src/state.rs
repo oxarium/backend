@@ -107,6 +107,8 @@ pub struct AppInner {
     pub mailer: crate::mailer::Mailer,
     /// Background work takes turns on `db` (`turns.rs`).
     pub turns: crate::turns::Turns,
+    /// Approvals that are done on connections of their own take turns as well (`service/approvals.rs`).
+    pub approving: tokio::sync::Semaphore,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     /// Large answers of the public API that their clients have not taken yet.
@@ -171,6 +173,7 @@ impl AppState {
         };
         Ok(Self(Arc::new(AppInner {
             db,
+            approving: tokio::sync::Semaphore::new(turns.size()),
             turns,
             csrf_origins: config.csrf_origins(),
             config,

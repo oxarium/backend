@@ -2,8 +2,11 @@
 //! approval row, re-check that it is still pending and unexpired, and apply
 //! the change in the same transaction.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
 use crate::crypto::Aad;
@@ -73,6 +76,21 @@ fn not_pending() -> AppError {
     AppError::conflict(ErrorCode::ApprovalNotPending, "This approval is no longer pending.")
 }
 
+/// How long a decision waits for its turn: as long as for a connection.
+const TURN_WAIT: Duration = Duration::from_secs(15);
+
+/// Money and bans are done on connections of their own while the approval stays locked. A few at a time, else each of
+/// them would hold one connection and wait for another: who decides one takes a turn before anything is locked.
+async fn turn(state: &AppState, action: ApprovalAction) -> AppResult<Option<SemaphorePermit<'_>>> {
+    if !action.is_money() && !matches!(action, ApprovalAction::UserBan | ApprovalAction::UserUnban) {
+        return Ok(None);
+    }
+    match tokio::time::timeout(TURN_WAIT, state.approving.acquire()).await {
+        Ok(Ok(turn)) => Ok(Some(turn)),
+        _ => Err(AppError::overloaded()),
+    }
+}
+
 /// Locks the approval and checks it can still be decided. An approval that
 /// expired but was not yet swept is expired here (with its audit event).
 async fn lock_pending(state: &AppState, approval_id: Uuid) -> AppResult<(crate::pool::Tx, repo::approvals::Locked)> {
@@ -103,6 +121,7 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
         _ => None,
     };
 
+    let _turn = turn(state, approval.action).await?;
     let (mut tx, locked) = lock_pending(state, approval_id).await?;
     let requester =
         Actor::from_columns(&locked.requested_by_type, locked.requested_by_id, locked.requested_by_name.clone());
@@ -259,6 +278,7 @@ pub async fn reject(state: &AppState, caller: &Caller, approval_id: Uuid, req: R
         return Err(AppError::field("note", "too_long"));
     }
     let audit = AuditCtx::from_caller(caller);
+    let _turn = turn(state, approval.action).await?;
     let (mut tx, locked) = lock_pending(state, approval_id).await?;
     repo::approvals::decide(&mut *tx, approval_id, ApprovalStatus::Rejected, &audit.actor, note.as_deref()).await?;
     if locked.action == ApprovalAction::MigrationCutover {

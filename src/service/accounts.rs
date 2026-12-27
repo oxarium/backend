@@ -452,7 +452,7 @@ pub async fn apply_approved(
     locked: &repo::approvals::Locked,
     requester: &crate::domain::Actor,
 ) -> AppResult<Value> {
-    let project = repo::projects::get(&state.db, locked.project()?).await?.ok_or_else(AppError::not_found)?;
+    let project = repo::projects::get(&mut *tx, locked.project()?).await?.ok_or_else(AppError::not_found)?;
     let params = locked.params.clone().unwrap_or_default();
     let id = params["account"].as_str().and_then(|s| Uuid::try_parse(s).ok());
     let id = id.ok_or_else(|| AppError::internal("ban approval without an account"))?;

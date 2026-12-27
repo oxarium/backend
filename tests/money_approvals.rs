@@ -11,6 +11,7 @@ mod common;
 use common::providers::{self, Providers};
 use common::stack::Stack;
 use common::{Auth, Resp, TestApp, build};
+use futures_util::future::join_all;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -185,5 +186,39 @@ async fn money_writes_from_a_token_wait_for_a_human_and_apply_once() {
     let has = app.get(&path, owner).await;
     assert_eq!(has.body["data"].as_array().unwrap().len(), 1, "{}", has.text);
 
+    stack.teardown().await;
+}
+
+/// More approvals at once than the console has connections. Each is done on connections of its own while it stays
+/// locked, so they take turns, and nobody is turned away.
+#[tokio::test]
+async fn many_approvals_at_once_leave_each_other_a_connection() {
+    let stack = Stack::start_with(|vars| {
+        vars.insert("DB_MAX_CONNECTIONS".to_owned(), "5".to_owned());
+    })
+    .await;
+    let (app, owner, ws) = (&stack.app, &stack.owner.auth, stack.owner.workspace_id);
+    let (_, token) = app.create_token(owner, ws, &["billing:read", "billing:write"], None).await;
+    let user = stack.user("ana@example.com").await;
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), owner, json!({ "name": "credits", "unit": "credit" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    let mut waiting = Vec::new();
+    for n in 0..9 {
+        let mv = json!({ "user_id": user, "direction": "credit", "amount": 100, "reason": "goodwill" });
+        let r = adjust(app, &token, ws, &format!("agent-key-{n:04}"), mv).await;
+        waiting.push(held(&r, "ledger.adjust"));
+    }
+    let rejected = waiting.split_off(7);
+    let approve = waiting.iter().map(|id| async move {
+        app.post_empty(&format!("/v1/approvals/{id}/approve"), owner).await.assert(StatusCode::OK, "");
+    });
+    let reject = rejected.iter().map(|id| async move {
+        app.post(&format!("/v1/approvals/{id}/reject"), owner, json!({})).await.assert(StatusCode::OK, "");
+    });
+    tokio::join!(join_all(approve), join_all(reject));
+    assert_eq!(stack.scalar("SELECT count(*) FROM ledger.entries").await, 7);
+    let balance = app.get(&format!("/v1/workspaces/{ws}/users/{user}/balances"), owner).await;
+    assert_eq!(balance.body["data"][0]["balance"], 700, "{}", balance.text);
     stack.teardown().await;
 }
