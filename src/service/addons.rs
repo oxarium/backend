@@ -525,10 +525,11 @@ async fn shown(
     let by_token = by_token && addon.environment_kind == EnvironmentKind::Production;
     let mut rows = repo::compute::services_of_project(&mut *conn, addon.id).await?;
     let mut versions = versions(&mut *conn, state, addon.inside_id, Some(&addon.name), &rows, by_token).await?;
-    let disks = match addon.removed_at {
+    let mut disks = match addon.removed_at {
         Some(at) => repo::apps::volumes_deleted(&mut *conn, addon.inside_id, at).await?,
         None => repo::apps::volumes(&mut *conn, addon.inside_id).await?,
     };
+    disks.retain(|disk| addon.removed_at.is_none() || disk.lost_at.is_none());
     let active = addon.active_deployment_id;
     let deployments = repo::compute::summary_deployments(&mut *conn, addon.inside_id, active).await?;
 
@@ -936,6 +937,7 @@ pub async fn recover(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<O
     let mut tx = state.db.begin().await?;
     if held {
         let inside = repo::compute::environment(&mut *tx, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
+        ensure_disks(&mut tx, &addon, &inside).await?;
         let detail = format!("Bring {} back, which was removed", addon.name);
         let change = Change { values: BTreeMap::new(), variables: Keys::new(), previews: None, recover: true };
         let action = ApprovalAction::AddonChange;
@@ -973,6 +975,22 @@ fn recoverable(addon: &AddonRow) -> AppResult<()> {
         }
         Some(_) => Ok(()),
     }
+}
+
+/// Nor can it without them: it would look like the one that somebody wants back, and be empty. One that never ran has
+/// kept nothing on them, and in a preview, where nobody can add another one, it begins anew.
+async fn ensure_disks(conn: &mut PgConnection, addon: &AddonRow, inside: &EnvRow) -> AppResult<()> {
+    let Some(at) = addon.removed_at else { return Ok(()) };
+    if inside.kind != EnvironmentKind::Production || inside.active_deployment_id.is_none() {
+        return Ok(());
+    }
+    if !repo::apps::volumes_deleted(conn, inside.id, at).await?.iter().any(|disk| disk.lost_at.is_some()) {
+        return Ok(());
+    }
+    Err(AppError::conflict(
+        ErrorCode::DisksLost,
+        "The server with its disks is gone, so it cannot come back. Add a new one instead.",
+    ))
 }
 
 /// Removes it. `approved`: as of [`create`].
@@ -1031,6 +1049,7 @@ async fn bring_back(
 ) -> AppResult<Effects> {
     let (addon, mut inside) = lock(&mut *conn, id).await?;
     recoverable(&addon)?;
+    ensure_disks(&mut *conn, &addon, &inside).await?;
     ensure_one_more(&mut *conn, addon.project_id, addon.environment_id).await?;
     let mut known = known(&mut *conn, state, &addon, false).await?;
     let (source, from) = serving(&mut *conn, state, &inside, &mut known).await?;

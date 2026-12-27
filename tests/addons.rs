@@ -1163,6 +1163,49 @@ async fn what_comes_back_takes_nobodys_name() {
 
 /// Somebody has changed their mind while it was starting.
 #[tokio::test]
+async fn it_never_comes_back_empty() {
+    let mut shop = Shop::start().await;
+    let removed = shop.adds(json!({ "slug": "cache" })).await;
+    let there = shop.adds(json!({ "slug": "queue" })).await;
+    // One that never ran has kept nothing.
+    let r = shop.wants(&shop.server.owner.auth, json!({ "slug": "cache", "name": "young" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let young = r.id_at("/id");
+    shop.server.settle().await;
+    for id in [removed, young] {
+        shop.removes(&shop.server.owner.auth, id).await.assert(StatusCode::NO_CONTENT, "");
+    }
+    assert_eq!(shop.seen(removed).await["volumes"].as_array().unwrap().len(), 1);
+
+    // The server is gone, and another one goes on with the backup of the platform.
+    let config = shop.server.app.state.config.clone();
+    let done = shop.server.restored(config).await;
+    assert_eq!((done.nodes.len(), done.disk_lost), (1, 1), "only one of the three waits for its disks: {done:?}");
+    shop.server.node.version = "0.8.0-sim".to_owned();
+    shop.server.run().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner);
+
+    let r = shop.recovers(&owner.auth, removed).await;
+    r.assert(StatusCode::CONFLICT, "disks_lost");
+    assert!(r.body["detail"].as_str().unwrap().contains("Add a new one"), "{}", r.text);
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    shop.recovers(&token, removed).await.assert(StatusCode::CONFLICT, "disks_lost");
+    let gone = shop.seen(removed).await;
+    assert!(gone["removed_at"].is_string() && gone["volumes"] == json!([]), "{gone}");
+    let r = shop.recovers(&owner.auth, young).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+
+    // Nor does one that was there all the time begin anew before somebody says so.
+    let update = format!("/v1/addons/{there}/update");
+    app.post(&update, &owner.auth, json!({})).await.assert(StatusCode::CONFLICT, "disks_lost");
+    let r = app.post(&update, &owner.auth, json!({ "empty_disks": true })).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/deployment_id")).await;
+    assert_eq!(shop.server.rest().await.names(), ["queue", "queue-disk", "young"]);
+}
+
+#[tokio::test]
 async fn one_that_never_ran_comes_back_too() {
     let shop = Shop::start().await;
     let (server, owner) = (&shop.server, &shop.server.owner.auth);

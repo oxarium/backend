@@ -507,18 +507,22 @@ pub async fn record_volume_reports(
     .map(|_| ())
 }
 
-/// A server is gone, and the disks on it with it. Answers with the environments that had some.
+/// A server is gone, and the disks on it with it. Answers with the environments that had some. Of those that nobody
+/// uses any more it remembers the ones that went with an add-on: whoever brings that back is told.
 pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query("DELETE FROM service_volumes WHERE node_id = $1 AND deleted_at IS NOT NULL")
-        .bind(node_id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "DELETE FROM service_volumes v WHERE v.node_id = $1 AND v.deleted_at IS NOT NULL \
+           AND NOT EXISTS (SELECT FROM addons a WHERE a.inside_id = v.environment_id AND a.removed_at = v.deleted_at)",
+    )
+    .bind(node_id)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query_scalar(
         "WITH lost AS ( \
            UPDATE service_volumes \
            SET node_id = NULL, driver = NULL, bytes_used = NULL, reported_at = NULL, lost_at = now() \
-           WHERE node_id = $1 RETURNING environment_id) \
-         SELECT DISTINCT environment_id FROM lost",
+           WHERE node_id = $1 RETURNING environment_id, deleted_at) \
+         SELECT DISTINCT environment_id FROM lost WHERE deleted_at IS NULL",
     )
     .bind(node_id)
     .fetch_all(conn)
