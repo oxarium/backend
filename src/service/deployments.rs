@@ -850,6 +850,8 @@ pub struct App {
     pub source_id: Uuid,
     pub services: Vec<AppService>,
     pub by_token: bool,
+    /// Somebody has said yes to it already.
+    pub approved: bool,
     pub lost_disks: Lost,
     pub git: Option<Value>,
 }
@@ -876,7 +878,7 @@ pub async fn release_app(
         image_bytes: Some(service.image_bytes),
         duration_ms: None,
     };
-    let by_setting = repo::settings::production_needs_approval(&mut *conn, env.project_id).await?;
+    let by_setting = repo::settings::production_needs_approval(&mut *conn, env.shown_project()).await?;
     let plan = Plan {
         env,
         source_type: "compose",
@@ -887,7 +889,7 @@ pub async fn release_app(
         git: app.git,
         config_text: None,
         release_command: None,
-        needs_approval: env.kind == EnvironmentKind::Production && (app.by_token || by_setting),
+        needs_approval: env.kind == EnvironmentKind::Production && !app.approved && (app.by_token || by_setting),
         schema_newer: false,
         failure: None,
         services: app.services.into_iter().map(planned).collect(),

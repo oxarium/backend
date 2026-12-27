@@ -201,14 +201,27 @@ pub(super) fn variables_of(
 
 /// `by_token`: an API token reads nothing of production's variables, neither here nor in what a file
 /// makes of them. Its deployments there wait for a person's yes, and until then it has seen nothing.
-pub(super) async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
+async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
+    let mut conn = state.db.acquire().await?;
+    let known = known_in(&mut conn, state, env, by_token).await?;
+    conn.done();
+    Ok(known)
+}
+
+/// [`known`] over a connection of the caller's.
+pub(super) async fn known_in(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvironmentRef,
+    by_token: bool,
+) -> AppResult<Known> {
     let withheld = by_token && env.kind == EnvironmentKind::Production;
-    let rows = repo::compute::services_of_project(&state.db, env.project_id).await?;
-    let sealed = repo::compute::sealed_variables(&state.db, env.id).await?;
+    let rows = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
+    let sealed = repo::compute::sealed_variables(&mut *conn, env.id).await?;
     let kept = variables_of(state, env.id, sealed, withheld)?;
     let mut known = Known { withheld, names: source::names_of(&rows), kept, ..Known::default() };
     // The newest one first: where it has put a database counts before what serves now.
-    for version in repo::apps::sources_of(&state.db, env.id).await? {
+    for version in repo::apps::sources_of(&mut *conn, env.id).await? {
         let row = version.source;
         if known.newest == Some(row.id) {
             continue;
@@ -247,15 +260,15 @@ pub(super) struct Examined {
 }
 
 /// What Docker Compose itself would refuse.
-fn invalid(finding: Finding) -> AppError {
+pub(super) fn invalid(finding: Finding) -> AppError {
     AppError::compose(ErrorCode::ComposeInvalid, finding.to_string(), vec![finding.into()])
 }
 
 /// Plans a file, and once more with what its images say about themselves. `person` pays for the
-/// questions to strangers' registries.
+/// questions to strangers' registries. None: nobody asks them, because a transaction is open.
 pub(super) async fn examine(
     state: &AppState,
-    person: Uuid,
+    person: Option<Uuid>,
     origin: Origin,
     mut known: Known,
     said: Said,
@@ -279,7 +292,7 @@ pub(super) async fn examine(
     let (images, not_had) = if plan.services.iter().all(|service| images.contains_key(&*service.image)) {
         (images, Vec::new())
     } else {
-        images::look_up(state, person, &plan, &tested).await?
+        images::look_up(state, person.ok_or_else(changed_meanwhile)?, &plan, &tested).await?
     };
     draft.images = images.iter().map(|(text, image)| (text.clone(), image.known())).collect();
     let plan = draft.plan().map_err(invalid)?;
@@ -327,6 +340,15 @@ fn seen_through(draft: &mut Draft, plan: &Plan) -> AppResult<Vec<AppFinding>> {
     Ok(found)
 }
 
+/// What is wrong with an answer, as the code of its field.
+pub(super) fn code_of(wrong: Wrong) -> &'static str {
+    match wrong {
+        Wrong::Missing => "required",
+        Wrong::Unfit => "invalid_format",
+        Wrong::Unknown => "unknown",
+    }
+}
+
 /// Whether a finding is about an answer that is missing or does not fit.
 fn unanswered(finding: &AppFinding) -> bool {
     finding.code == "needs_answer" && finding.key.as_deref().is_some_and(|key| key.starts_with("values."))
@@ -352,14 +374,9 @@ impl Examined {
             let detail = format!("{place}{}{more}", first.message);
             return Err(AppError::compose(ErrorCode::ComposeNotSupported, detail, errors));
         }
-        let code = |wrong: &Wrong| match wrong {
-            Wrong::Missing => "required",
-            Wrong::Unfit => "invalid_format",
-            Wrong::Unknown => "unknown",
-        };
         let wrong = self.plan.wrong.iter();
         let mut fields: Vec<_> =
-            wrong.map(|(name, wrong)| FieldError::new(format!("values.{name}"), code(wrong))).collect();
+            wrong.map(|(name, wrong)| FieldError::new(format!("values.{name}"), code_of(*wrong))).collect();
         for key in errors.into_iter().filter_map(|finding| finding.key) {
             if !fields.iter().any(|field| field.field == key) {
                 fields.push(FieldError::new(key, "required"));
@@ -433,6 +450,8 @@ pub(super) struct Wanted<'a> {
     pub audit: &'a AuditCtx,
     /// An API token wants it: production waits for a person's yes, its values too.
     pub by_token: bool,
+    /// Somebody has said yes to it before.
+    pub approved: bool,
     pub git: Option<Value>,
     pub disks: Disks,
 }
@@ -537,7 +556,8 @@ pub(super) async fn deploy(
     let new = repo::apps::NewSource { id, project_id: env.project_id, from, sealed: &sealed };
     repo::apps::insert_source(&mut *conn, &new).await?;
     let lost_disks = if wanted.disks.empty { Lost::BeginEmpty } else { Lost::Refused };
-    let app = App { source_id: id, services, by_token: wanted.by_token, lost_disks, git: wanted.git };
+    let Wanted { by_token, approved, git, .. } = wanted;
+    let app = App { source_id: id, services, by_token, approved, lost_disks, git };
     let deployment = release_app(&mut *conn, state, audit, env, app).await?;
     // An app that has never run has nothing yet that anybody could miss.
     if env.kind == EnvironmentKind::Production && env.active_deployment_id.is_some() {
@@ -673,7 +693,7 @@ pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: A
         Some(project) => known(state, &production(state, project.id).await?, caller.principal.is_token()).await?,
         None => Known::default(),
     };
-    let app = examine(state, caller.principal.person(), origin, known, said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
     let space = space(state, &app.plan, project.is_some()).await?;
     let errors = app.errors(&space);
     Ok(views::check(&app.plan, &app.images, &space, errors))
@@ -706,7 +726,7 @@ pub async fn install(
     let mut errors = Vec::new();
     let said = said(req.values, req.managed, &mut errors);
     let origin = origin(state, (req.slug, req.compose, req.settings), None, errors).await?;
-    let app = examine(state, caller.principal.person(), origin, Known::default(), said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, Known::default(), said).await?;
     app.refuse(&space(state, &app.plan, false).await?)?;
 
     let audit = AuditCtx::from_caller(caller);
@@ -714,7 +734,7 @@ pub async fn install(
     let made = projects::create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
     let env = repo::compute::lock_environment(&mut tx, made.production_id).await?.ok_or_else(AppError::not_found)?;
     let by_token = caller.principal.is_token();
-    let wanted = Wanted { audit: &audit, by_token, git: None, disks: Disks::default() };
+    let wanted = Wanted { audit: &audit, by_token, approved: false, git: None, disks: Disks::default() };
     let deployment = deploy(&mut tx, state, &env, &app, wanted).await?;
     let mut effects = made.effects;
     effects.merge(Effects { attention: vec![env.id], ..Effects::default() });
@@ -766,7 +786,7 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Ap
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
-    let app = examine(state, caller.principal.person(), origin, known, said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
     app.refuse(&space(state, &app.plan, true).await?)?;
     let disks = Disks { without_backup: req.without_backup, empty: req.empty_disks };
     start(state, caller, env.id, &app, None, disks).await
@@ -785,7 +805,7 @@ async fn start(
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
-    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), git, disks };
+    let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), approved: false, git, disks };
     let deployment = deploy(&mut tx, state, &env, app, wanted).await?;
     Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
     Ok(deployment.id)
@@ -839,7 +859,7 @@ pub async fn deploy_file(
     }
     let known = known(state, env, caller.principal.is_token()).await?;
     let update = known.newest.is_some();
-    let app = examine(state, caller.principal.person(), origin, known, said).await?;
+    let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
     app.refuse(&space(state, &app.plan, update).await?)?;
     start(state, caller, env.id, &app, git, Disks::default()).await
 }
