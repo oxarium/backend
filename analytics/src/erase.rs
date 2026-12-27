@@ -8,8 +8,12 @@
 //!   and deletes the old one. `rewrite.pending` names both while it works, so a crash keeps
 //!   exactly one of them. The bucket copy uploads the new file; the old object goes once the
 //!   uploader reconciles the day (`Writer::stale`).
-//! - A tombstone stays after its rewrite (`done_at`), for 30 days: rows still arriving for the
-//!   user are stored but never shown.
+//! - **The rollups of those days** still have the rows in their counts: `rewritten_days` names
+//!   each day before its files change, and until it was built again. Only then is the tombstone
+//!   done (`done_at`), so nothing reads a rollup with an erased user in it, a crash in between
+//!   included.
+//! - A tombstone stays after its rewrite for 30 days: rows still arriving for the user are
+//!   stored but never shown.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +31,8 @@ CREATE TABLE IF NOT EXISTS tombstones (environment_id VARCHAR NOT NULL, user_id 
     requested_at TIMESTAMPTZ NOT NULL DEFAULT now(), done_at TIMESTAMPTZ, PRIMARY KEY (environment_id, user_id));
 CREATE TABLE IF NOT EXISTS retention_days (environment_id VARCHAR PRIMARY KEY, days INTEGER NOT NULL,
     set_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS rewritten_days (environment_id VARCHAR NOT NULL, day VARCHAR NOT NULL,
+    PRIMARY KEY (environment_id, day));
 ";
 
 const MAX_USER_ID: usize = 256;
@@ -105,10 +111,13 @@ pub fn erased(conn: &Connection, env: Uuid) -> Result<Vec<String>, String> {
     rows.collect::<Result<_, _>>().map_err(e("tombstones"))
 }
 
-/// Environments with a tombstone not yet rewritten.
+/// Environments with a tombstone not yet rewritten, or with a day to build again.
 pub fn pending(conn: &Connection) -> Result<Vec<Uuid>, String> {
     let mut stmt = conn
-        .prepare("SELECT DISTINCT environment_id FROM tombstones WHERE done_at IS NULL")
+        .prepare(
+            "SELECT environment_id FROM tombstones WHERE done_at IS NULL \
+             UNION SELECT environment_id FROM rewritten_days",
+        )
         .map_err(e("tombstones"))?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(e("tombstones"))?;
     let ids: Vec<String> = rows.collect::<Result<_, _>>().map_err(e("tombstones"))?;
@@ -164,39 +173,21 @@ pub fn recover(conn: &Connection, data: &Path) -> Result<(), String> {
     std::fs::remove_file(&marker).map_err(|err| format!("{}: {err}", marker.display()))
 }
 
-/// Rewrites the files of `envs` without erased rows; marks their tombstones done. Returns the
-/// (environment, day) pairs whose files changed. Runs on the writer thread, after a flush.
+/// Rewrites the files of `envs` without erased rows, builds the rollups of those days again and marks
+/// the tombstones done. Returns the (environment, day) pairs whose files changed, those of a pass
+/// that was cut off too. Runs on the writer thread, after a flush.
 pub fn rewrite(conn: &Connection, data: &Path, shard: &str, envs: &[Uuid]) -> Result<Vec<(Uuid, String)>, String> {
     let mut touched = Vec::new();
     for env in envs {
         let id = env.to_string();
         // Tombstones written from here on wait for the next pass.
         let started: String = conn.query_row("SELECT now()::VARCHAR", [], |r| r.get(0)).map_err(e("tombstones"))?;
-        conn.execute_batch(
-            "CREATE OR REPLACE TEMP TABLE erase_users (user_id VARCHAR);
-             CREATE OR REPLACE TEMP TABLE erase_sessions (session_id UBIGINT);",
-        )
-        .map_err(e("rewrite"))?;
-        conn.execute("INSERT INTO erase_users SELECT user_id FROM tombstones WHERE environment_id = ?", [&id])
-            .map_err(e("rewrite"))?;
-        let users: i64 = conn.query_row("SELECT count(*) FROM erase_users", [], |r| r.get(0)).map_err(e("rewrite"))?;
-        if users == 0 {
-            continue;
-        }
-        let files = files_by_day(data, *env);
-        if !files.is_empty() {
-            let list: Vec<String> = files.iter().map(|(_, p)| quote(p)).collect::<Result<_, _>>()?;
-            conn.execute_batch(&format!(
-                "INSERT INTO erase_sessions SELECT DISTINCT session_id FROM read_parquet([{}], union_by_name = true, \
-                 hive_partitioning = false) WHERE session_id IS NOT NULL AND user_id IN (SELECT user_id FROM erase_users)",
-                list.join(", ")
-            ))
-            .map_err(e("rewrite"))?;
-        }
-        for (day, path) in &files {
-            if rewrite_file(conn, data, shard, path)? {
-                touched.push((*env, day.clone()));
-            }
+        rewrite_files(conn, data, shard, *env)?;
+        for day in noted_days(conn, &id)? {
+            crate::rollup::rebuild(conn, data, *env, Some(&day))?;
+            conn.execute("DELETE FROM rewritten_days WHERE environment_id = ? AND day = ?", params![id, day])
+                .map_err(e("rewritten days"))?;
+            touched.push((*env, day));
         }
         conn.execute(
             "UPDATE tombstones SET done_at = now() WHERE environment_id = ? AND done_at IS NULL AND requested_at <= ?::TIMESTAMPTZ",
@@ -205,38 +196,85 @@ pub fn rewrite(conn: &Connection, data: &Path, shard: &str, envs: &[Uuid]) -> Re
         .map_err(e("tombstones"))?;
     }
     conn.execute("DELETE FROM tombstones WHERE done_at < now() - INTERVAL 30 DAY", []).map_err(e("tombstones"))?;
-    touched.dedup();
     if !touched.is_empty() {
         tracing::info!(days = touched.len(), "rewrote event files without erased rows");
     }
     Ok(touched)
 }
 
+/// Replaces the environment's files that hold erased rows, and notes their days.
+fn rewrite_files(conn: &Connection, data: &Path, shard: &str, env: Uuid) -> Result<(), String> {
+    let id = env.to_string();
+    conn.execute_batch(
+        "CREATE OR REPLACE TEMP TABLE erase_users (user_id VARCHAR);
+         CREATE OR REPLACE TEMP TABLE erase_sessions (session_id UBIGINT);",
+    )
+    .map_err(e("rewrite"))?;
+    conn.execute("INSERT INTO erase_users SELECT user_id FROM tombstones WHERE environment_id = ?", [&id])
+        .map_err(e("rewrite"))?;
+    let users: i64 = conn.query_row("SELECT count(*) FROM erase_users", [], |r| r.get(0)).map_err(e("rewrite"))?;
+    let files = files_by_day(data, env);
+    if users == 0 || files.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = files.iter().map(|(_, p)| quote(p)).collect::<Result<_, _>>()?;
+    conn.execute_batch(&format!(
+        "INSERT INTO erase_sessions SELECT DISTINCT session_id FROM read_parquet([{}], union_by_name = true, \
+         hive_partitioning = false) WHERE session_id IS NOT NULL AND user_id IN (SELECT user_id FROM erase_users)",
+        list.join(", ")
+    ))
+    .map_err(e("rewrite"))?;
+    for (day, path) in &files {
+        if holds_erased(conn, path)? {
+            note_day(conn, &id, day)?;
+            rewrite_file(conn, data, shard, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Before the files of a day lose erased rows: its rollups still count them until they are built again.
+pub fn note_day(conn: &Connection, env: &str, day: &str) -> Result<(), String> {
+    conn.execute("INSERT OR IGNORE INTO rewritten_days (environment_id, day) VALUES (?, ?)", params![env, day])
+        .map(|_| ())
+        .map_err(e("rewritten days"))
+}
+
+fn noted_days(conn: &Connection, env: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT day FROM rewritten_days WHERE environment_id = ? ORDER BY day")
+        .map_err(e("rewritten days"))?;
+    let rows = stmt.query_map([env], |r| r.get(0)).map_err(e("rewritten days"))?;
+    rows.collect::<Result<_, _>>().map_err(e("rewritten days"))
+}
+
 const ERASED: &str =
     "user_id IN (SELECT user_id FROM erase_users) OR session_id IN (SELECT session_id FROM erase_sessions)";
 
-/// One file: `true` if it held erased rows (and was replaced, or removed when nothing stayed).
-fn rewrite_file(conn: &Connection, data: &Path, shard: &str, old: &Path) -> Result<bool, String> {
+fn holds_erased(conn: &Connection, file: &Path) -> Result<bool, String> {
+    let sql = format!("SELECT count(*) FROM read_parquet({}, hive_partitioning = false) WHERE {ERASED}", quote(file)?);
+    conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).map(|rows| rows > 0).map_err(e("rewrite"))
+}
+
+/// One file without its erased rows: another takes its place, or none when nothing stays.
+fn rewrite_file(conn: &Connection, data: &Path, shard: &str, old: &Path) -> Result<(), String> {
     let src = quote(old)?;
-    let (erased, all): (i64, i64) = conn
+    let kept: i64 = conn
         .query_row(
             &format!(
-                "SELECT count(*) FILTER (WHERE {ERASED}), count(*) FROM read_parquet({src}, hive_partitioning = false)"
+                "SELECT count(*) FROM read_parquet({src}, hive_partitioning = false) \
+                 WHERE NOT coalesce({ERASED}, false)"
             ),
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .map_err(e("rewrite"))?;
-    if erased == 0 {
-        return Ok(false);
-    }
     let id = next_flush_id(conn)?;
     let dir = old.parent().ok_or("a file without a directory")?;
     let new = dir.join(format!("part-{shard}-{id}-0.parquet"));
     let marker = data.join(MARKER);
     std::fs::write(&marker, format!("{id}\n{}\n{}\n", old.display(), new.display()))
         .map_err(|err| format!("{}: {err}", marker.display()))?;
-    let kept = all - erased;
     if kept > 0 {
         conn.execute_batch(&format!(
             "COPY (SELECT * FROM read_parquet({src}, hive_partitioning = false) WHERE NOT coalesce({ERASED}, false)) \
@@ -247,8 +285,7 @@ fn rewrite_file(conn: &Connection, data: &Path, shard: &str, old: &Path) -> Resu
     }
     conn.execute("INSERT INTO flushes (id, rows) VALUES (?, ?)", params![id, kept]).map_err(e("flushes"))?;
     std::fs::remove_file(old).map_err(|err| format!("{}: {err}", old.display()))?;
-    std::fs::remove_file(&marker).map_err(|err| format!("{}: {err}", marker.display()))?;
-    Ok(true)
+    std::fs::remove_file(&marker).map_err(|err| format!("{}: {err}", marker.display()))
 }
 
 /// `POST /internal/v1/retention`: stores each environment's days (0: back to the default).
@@ -287,7 +324,7 @@ pub fn retention_days(conn: &Connection) -> Result<HashMap<Uuid, u32>, String> {
 pub fn drop_environment(conn: &Connection, data: &Path, env: Uuid) -> Result<(), String> {
     let id = env.to_string();
     let tx = conn.unchecked_transaction().map_err(e("drop"))?;
-    for table in ["staging", "tombstones", "retention_days"] {
+    for table in ["staging", "tombstones", "rewritten_days", "retention_days"] {
         tx.execute(&format!("DELETE FROM {table} WHERE environment_id = ?"), [&id]).map_err(e("drop"))?;
     }
     tx.commit().map_err(e("drop"))?;
@@ -320,6 +357,86 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(w.send(Job::Append(events, 0, tx)).is_ok());
         rx.await.unwrap().unwrap()
+    }
+
+    fn settings(dir: &Path) -> crate::config::Config {
+        crate::extensions::register().unwrap();
+        crate::config::Config::from(|key| match key {
+            "OXA_ANALYTICS_DATA_DIR" => dir.to_str().map(str::to_owned),
+            "OXA_ANALYTICS_FLUSH_SECS" => Some("3600".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    fn view(env: Uuid, at: &str, visitor: &str, user: Option<&str>) -> (crate::event::Incoming, i64) {
+        let event: crate::event::Incoming = serde_json::from_value(json!({
+            "environment_id": env, "at": at, "name": "pageview", "visitor": visitor, "user_id": user, "path": "/"
+        }))
+        .unwrap();
+        let at = crate::event::check(&event).unwrap();
+        (event, at)
+    }
+
+    /// Visitors, sessions and page views of the two days, as the console asks for them; `exact`: from
+    /// the events themselves, which the rollups have to agree with.
+    fn numbers(conn: &Connection, data: &Path, env: Uuid, exact: bool) -> [i64; 3] {
+        let ask =
+            json!({ "environment_id": env, "range": { "from": "2026-12-14", "to": "2026-12-15" }, "exact": exact });
+        let now = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let ask = serde_json::from_value(ask).unwrap();
+        let totals = crate::query::overview(&mut conn.try_clone().unwrap(), data, ask, now).unwrap()["totals"].take();
+        ["visitors", "sessions", "pageviews"].map(|key| totals[key].as_i64().unwrap())
+    }
+
+    /// Nothing is left to be done for the environment: its answers come from the rollups again.
+    fn done(conn: &Connection, env: Uuid) -> bool {
+        crate::rollup::usable(conn, env).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_days_are_built_again_before_an_erasure_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = settings(dir.path());
+        let data = cfg.data_dir.clone();
+        let env = Uuid::now_v7();
+        let gone = |user: &str| Erase { workspace_id: None, user_id: user.into(), environment_ids: vec![env] };
+        let (w, handle, reader) = crate::store::start(cfg.clone()).unwrap();
+        let day = |hour: u8, visitor, user| view(env, &format!("2026-12-14T{hour:02}:00:00Z"), visitor, user);
+        assert_eq!(append(&w, vec![day(9, "a", Some("u1")), day(10, "b", Some("u2")), day(11, "c", None)]).await, 3);
+        assert_eq!(ask(&w, Job::Flush).await, Ok(3));
+        assert_eq!(append(&w, vec![day(12, "d", None)]).await, 1);
+        assert_eq!(ask(&w, Job::Flush).await, Ok(1));
+        assert_eq!((numbers(&reader, &data, env, false), numbers(&reader, &data, env, true)), ([4; 3], [4; 3]));
+
+        // Cut off when u1 had left the files and the day still counted them: it says so.
+        drop(w);
+        handle.join().unwrap();
+        assert_eq!(request(&reader, &gone("u1")), Ok(false));
+        rewrite_files(&reader, &data, &cfg.shard, env).unwrap();
+        assert_eq!(noted_days(&reader, &env.to_string()).unwrap(), ["2026-12-14"]);
+        assert!(!done(&reader, env));
+        assert_eq!(numbers(&reader, &data, env, false), [3; 3], "from the events until then");
+        drop(reader);
+
+        // The next pass finds nothing more in the files, and builds the day.
+        let (w, handle, reader) = crate::store::start(cfg).unwrap();
+        assert!(ask(&w, |tx| Job::Rewrite(None, tx)).await.is_ok());
+        assert!(done(&reader, env));
+        assert_eq!((numbers(&reader, &data, env, false), numbers(&reader, &data, env, true)), ([3; 3], [3; 3]));
+
+        // The same when a compaction has left the rows out before the pass came to them.
+        assert_eq!(ask(&w, |tx| Job::Erase(gone("u2"), tx)).await, Ok(false));
+        let newest: Option<String> = reader.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).unwrap();
+        let plan = crate::compact::pick(&data, "2026-12-16", newest.as_deref(), &|_| false).unwrap();
+        assert_eq!(crate::compact::compact(&reader.try_clone().unwrap(), &data, "local", &plan), Ok(2));
+        assert_eq!(noted_days(&reader, &env.to_string()).unwrap(), ["2026-12-14"]);
+        crate::compact::finish(&reader, &data, std::time::Duration::ZERO).unwrap();
+        assert_eq!(ask(&w, |tx| Job::Rewrite(None, tx)).await, Ok(1));
+        assert!(done(&reader, env));
+        assert_eq!((numbers(&reader, &data, env, false), numbers(&reader, &data, env, true)), ([2; 3], [2; 3]));
+        drop(w);
+        handle.join().unwrap();
     }
 
     #[test]

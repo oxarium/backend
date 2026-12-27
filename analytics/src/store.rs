@@ -437,9 +437,6 @@ fn rewrite(s: &mut State, only: Option<Uuid>) -> Result<usize, String> {
     }
     flush(s)?;
     let touched = crate::erase::rewrite(&s.conn, &s.cfg.data_dir, &s.cfg.shard, &envs)?;
-    for (env, day) in &touched {
-        crate::rollup::rebuild(&s.conn, &s.cfg.data_dir, *env, Some(day))?;
-    }
     if !touched.is_empty() {
         let prefixes = touched.iter().map(|(env, day)| format!("env={env}/day={day}/"));
         s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(prefixes);

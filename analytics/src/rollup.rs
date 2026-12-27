@@ -372,7 +372,8 @@ pub fn build_once(conn: &Connection, data: &Path) -> Result<(), String> {
 pub fn usable(conn: &Connection, env: Uuid) -> Result<bool, Failed> {
     let n: i64 = conn
         .query_row(
-            "SELECT count(*) FROM tombstones WHERE environment_id = ? AND done_at IS NULL",
+            "SELECT (SELECT count(*) FROM tombstones WHERE environment_id = ?1 AND done_at IS NULL)
+                  + (SELECT count(*) FROM rewritten_days WHERE environment_id = ?1)",
             [env.to_string()],
             |r| r.get(0),
         )
