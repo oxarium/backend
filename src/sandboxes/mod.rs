@@ -2,6 +2,7 @@
 //! [`crate::service::sandboxes`]; here is what a server gets of one, what its words mean, and what ends one that nobody
 //! speaks of any more.
 
+pub mod images;
 pub mod numbers;
 pub mod reports;
 pub mod servers;
@@ -140,6 +141,12 @@ async fn end_overdue(state: &AppState, only: Option<Uuid>) -> AppResult<()> {
 /// Every minute ([`crate::compute::maintenance`]).
 pub async fn maintenance(state: &AppState) {
     let swept = async {
+        if servers::allowed(&state.config).is_err() {
+            // The operator has switched them off, and those that are there go with that.
+            let mut tx = state.db.begin().await?;
+            let effects = end(&mut tx, Which::All, "switched_off", None, None).await?;
+            effects.commit(state, tx).await?;
+        }
         end_overdue(state, None).await?;
         clear_up(state).await?;
         let mut conn = state.db.acquire().await?;

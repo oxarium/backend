@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use super::numbers::{CONNECTIONS, CONNECTIONS_PER_S, IMAGE_BYTES_MAX, MIB, PIDS, WEIGHT};
-use crate::compute::ROUTER_WORKLOAD;
+use crate::compute::{ROUTER_WORKLOAD, registry};
 use crate::crypto::{Aad, Sealed};
 use crate::error::{AppError, AppResult};
 use crate::fleet::model::DesiredInstance;
@@ -111,8 +111,13 @@ pub async fn inject(state: &AppState, instances: &mut [DesiredInstance], startin
                 continue;
             }
         }
+        // Only the registry under its name of today gets a token that opens it.
         let image = spec["image"].as_str().unwrap_or_default().to_owned();
-        if let Some(pull) = crate::compute::registry::pull_secret(state, &image, &[]).await? {
+        let own = state.config.compute.registry_host.as_deref();
+        if own.is_some()
+            && registry::split_image(&image).map(|(host, _)| host) == own
+            && let Some(pull) = registry::pull_secret(state, &image, &[]).await?
+        {
             spec["image_pull"] = pull;
         }
     }

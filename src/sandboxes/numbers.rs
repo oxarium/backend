@@ -41,5 +41,5 @@ pub const ADDRESSES_MAX: i64 = 128;
 /// So many stay free of sandboxes, however many apps there are: an app's next version always finds one.
 pub const ADDRESSES_LEFT: i64 = 32;
 
-/// Without a word about it: the image that a release brings, and the folder where commands begin.
+/// Where commands and paths begin without a word about it.
 pub const FOLDER: &str = "/work";

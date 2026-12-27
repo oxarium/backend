@@ -76,6 +76,10 @@ pub enum ErrorCode {
     NoRollbackTarget,
     ServiceNotRunning,
     TooManyCommands,
+    /// No server has room for one more sandbox now (sandboxes.md "The server").
+    NoRoom,
+    SandboxEnded,
+    SandboxStarting,
     AgentOutdated,
     OtherConsole,
     PreviewLimit,
@@ -203,6 +207,9 @@ impl ErrorCode {
             Self::NoRollbackTarget => "no_rollback_target",
             Self::ServiceNotRunning => "service_not_running",
             Self::TooManyCommands => "too_many_commands",
+            Self::NoRoom => "no_room",
+            Self::SandboxEnded => "sandbox_ended",
+            Self::SandboxStarting => "sandbox_starting",
             Self::AgentOutdated => "agent_outdated",
             Self::OtherConsole => "other_console",
             Self::PreviewLimit => "preview_limit",
@@ -636,6 +643,12 @@ impl AppError {
 
     pub fn conflict(code: ErrorCode, detail: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, detail)
+    }
+
+    /// Says when it is worth trying again, in seconds.
+    pub fn after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds.max(1));
+        self
     }
 
     pub fn unprocessable(code: ErrorCode, detail: impl Into<String>) -> Self {

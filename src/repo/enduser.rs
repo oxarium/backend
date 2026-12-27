@@ -715,18 +715,26 @@ pub async fn addressed(
     .await
 }
 
-/// Every environment that has the managed variable `key`, or those of `project`.
+/// The environments of a project.
+pub async fn addressed_of(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<Addressed>, sqlx::Error> {
+    sqlx::query_as(addressed!("WHERE p.id = $1 AND p.addon_of IS NULL ORDER BY e.id"))
+        .bind(project_id)
+        .fetch_all(db)
+        .await
+}
+
+/// Every environment that has one of the managed variables `keys`, or those of `project`.
 pub async fn addressed_with(
     db: impl PgExecutor<'_>,
-    key: &str,
+    keys: &[&str],
     project: Option<Uuid>,
 ) -> Result<Vec<Addressed>, sqlx::Error> {
     sqlx::query_as(addressed!(
         "WHERE ($2::uuid IS NULL OR p.id = $2) \
-           AND EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = $1 AND o.managed) \
+           AND EXISTS (SELECT 1 FROM variables o WHERE o.environment_id = e.id AND o.key = ANY($1) AND o.managed) \
          ORDER BY e.id"
     ))
-    .bind(key)
+    .bind(keys)
     .bind(project)
     .fetch_all(db)
     .await

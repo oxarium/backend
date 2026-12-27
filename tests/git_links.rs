@@ -578,7 +578,7 @@ async fn what_is_built_here_follows_the_server_at_once() {
         let meta = app.get("/v1/meta", &Auth::None).await;
         let git = meta.body["features"].as_array().unwrap().contains(&json!("git"));
         assert_eq!(git, meta.body["cannot_build"].is_null(), "{}", meta.text);
-        assert_eq!(app.state.fleet.builds.len(), 1, "it is remembered");
+        assert_eq!(app.state.fleet.offers.len(), 1, "it is remembered");
         meta.body["cannot_build"].clone()
     };
     assert_eq!(cannot().await, "too_small");

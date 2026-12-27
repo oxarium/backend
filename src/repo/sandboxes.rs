@@ -51,8 +51,8 @@ pub struct Server {
     /// All its other containers.
     pub others: i64,
     /// In how many seconds something of this is free again, as far as anybody can say.
-    pub next_free_s: Option<f64>,
-    /// Another sandbox has had this image there.
+    pub next_free_s: Option<i64>,
+    /// Another sandbox has had this image there, or is loading it.
     pub has_image: bool,
 }
 
@@ -70,9 +70,10 @@ pub async fn servers(
                 (n.usage->>'disk_bytes_used')::bigint AS disk_used, \
                 (n.usage->>'disk_bytes_available')::bigint AS disk_free, \
                 c.taken_bytes, c.coming_bytes, c.unwritten_bytes, c.sandboxes, c.others, r.resting, \
-                LEAST(c.next_free_s, r.next_free_s)::float8 AS next_free_s, \
+                ceil(LEAST(c.next_free_s, r.next_free_s))::bigint AS next_free_s, \
                 EXISTS (SELECT 1 FROM sandboxes h \
-                        WHERE h.image_digest = $2 AND h.node_id = n.id AND h.started_at IS NOT NULL) AS has_image \
+                        WHERE h.image_digest = $2 AND h.node_id = n.id \
+                          AND (h.started_at IS NOT NULL OR h.state = 'starting')) AS has_image \
          FROM nodes n \
          CROSS JOIN LATERAL ( \
              SELECT COALESCE(sum(i.memory_bytes) FILTER (WHERE i.kind = 'sandbox'), 0)::bigint AS taken_bytes, \
@@ -171,6 +172,43 @@ impl SandboxRow {
     }
 }
 
+/// What a project says about sandboxes.
+#[derive(Clone, Debug, FromRow)]
+pub struct Rules {
+    /// `off`, `people` or `people_and_app`.
+    pub sandboxes: String,
+    /// Nothing new begins in it.
+    pub suspended: bool,
+}
+
+macro_rules! rules {
+    ($more:literal) => {
+        concat!(
+            "SELECT p.sandboxes, p.suspended_at IS NOT NULL AS suspended \
+             FROM environments e JOIN projects p ON p.id = e.project_id WHERE e.id = $1",
+            $more
+        )
+    };
+}
+
+pub async fn rules(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<Rules>, sqlx::Error> {
+    sqlx::query_as(rules!("")).bind(environment_id).fetch_optional(db).await
+}
+
+/// Whether a project's own code may make sandboxes.
+pub async fn for_apps(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND sandboxes = 'people_and_app')")
+        .bind(project_id)
+        .fetch_one(db)
+        .await
+}
+
+/// They stay as they are until the end of the transaction, and so does the environment: whoever changes the one or
+/// deletes the other waits for the sandbox that is being made, and then ends it.
+pub async fn hold_rules(conn: &mut PgConnection, environment_id: Uuid) -> Result<Option<Rules>, sqlx::Error> {
+    sqlx::query_as(rules!(" FOR SHARE OF e, p")).bind(environment_id).fetch_optional(conn).await
+}
+
 /// Writes down one that its server, which the caller has locked, has room for.
 pub async fn insert(conn: &mut PgConnection, n: &NewSandbox<'_>) -> Result<SandboxRow, sqlx::Error> {
     sqlx::query(
@@ -244,8 +282,8 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<SandboxRow>
 #[derive(Clone, Default)]
 pub struct Wanted {
     pub state: Option<&'static str>,
-    /// An object: those that have all of these labels.
-    pub labels: Option<Value>,
+    /// Objects with one label each: those that have all of them.
+    pub labels: Vec<Value>,
     /// Only what this account or token has made (`type`, `id`), `app` without an id.
     pub made_by: Option<(&'static str, Option<Uuid>)>,
 }
@@ -265,7 +303,7 @@ pub async fn list(
         overdue!(),
         " AS overdue FROM sandboxes s \
          WHERE s.environment_id = $3 AND ($4::uuid IS NULL OR s.id < $4) AND ($5::text IS NULL OR s.state = $5) \
-           AND ($6::jsonb IS NULL OR s.labels @> $6) \
+           AND s.labels @> ALL($6) \
            AND ($7::text IS NULL OR (s.created_by_type = $7 AND s.created_by_id IS NOT DISTINCT FROM $8)) \
          ORDER BY s.id DESC LIMIT $9"
     ))
@@ -434,6 +472,56 @@ pub async fn end(
     .bind(detail)
     .fetch_all(conn)
     .await
+}
+
+/// Gives one that runs `seconds` from now on, but never less than it has, nor more than `most` from its start. Its
+/// server, which the caller has locked, hears of it. `None`: it does not run any more. The second value: whether that
+/// has changed anything.
+pub async fn extend(
+    conn: &mut PgConnection,
+    id: Uuid,
+    seconds: i32,
+    most: i32,
+) -> Result<Option<(SandboxRow, bool)>, sqlx::Error> {
+    let row: Option<SandboxRow> = sqlx::query_as(concat!(
+        "UPDATE sandboxes s \
+         SET lifetime_s = GREATEST(s.lifetime_s, \
+                                   LEAST($3, ceil(EXTRACT(EPOCH FROM now() - s.started_at))::int + $2)) \
+         WHERE s.id = $1 AND s.state = 'running' \
+           AND now() < s.started_at + make_interval(secs => s.lifetime_s) RETURNING ",
+        sandbox_columns!(),
+        ", false AS overdue"
+    ))
+    .bind(id)
+    .bind(seconds)
+    .bind(most)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let done = sqlx::query(
+        "UPDATE instances i SET generation = i.generation + 1, generation_since = now(), \
+                spec = jsonb_set(i.spec, '{lifetime_s}', to_jsonb(s.lifetime_s)) \
+         FROM sandboxes s \
+         WHERE i.id = $1 AND s.id = $1 AND i.desired_state = 'running' \
+           AND i.spec->'lifetime_s' <> to_jsonb(s.lifetime_s)",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(Some((row, done.rows_affected() > 0)))
+}
+
+/// Notes that somebody goes into one that they have not made. Whether that is new.
+pub async fn entered(db: impl PgExecutor<'_>, id: Uuid, account_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE sandboxes SET entered_by = array_append(entered_by, $2) \
+         WHERE id = $1 AND NOT entered_by @> ARRAY[$2::uuid]",
+    )
+    .bind(id)
+    .bind(account_id)
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected() > 0)
 }
 
 /// The servers of these containers end them.

@@ -1754,12 +1754,13 @@ pub async fn insert_run_operation(
     Ok(done.rows_affected() == 1)
 }
 
-/// Nodes that hold app instances and have had no prune for `every_h` hours.
+/// Nodes that hold app instances or have had sandboxes, and have had no prune for `every_h` hours.
 pub async fn nodes_due_for_prune(db: impl PgExecutor<'_>, every_h: i32, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT n.id FROM nodes n \
          WHERE n.status <> 'removed' AND n.health = 'healthy' \
-           AND EXISTS (SELECT 1 FROM instances i WHERE i.node_id = n.id AND i.service_id IS NOT NULL) \
+           AND (EXISTS (SELECT 1 FROM instances i WHERE i.node_id = n.id AND i.service_id IS NOT NULL) \
+                OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.node_id = n.id)) \
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.node_id = n.id AND o.kind = 'image.prune' \
                            AND o.created_at > now() - make_interval(hours => $1)) \
          ORDER BY n.id LIMIT $2",
@@ -1771,14 +1772,18 @@ pub async fn nodes_due_for_prune(db: impl PgExecutor<'_>, every_h: i32, limit: i
 }
 
 /// Queues `image.prune` on a node (locked by the caller) keeping the
-/// digests its app instances still use.
+/// digests its instances still use, and those that its sandboxes have used
+/// for as long as these are remembered: 7 days.
 pub async fn insert_prune_operation(conn: &mut PgConnection, node_id: Uuid) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "INSERT INTO operations (id, node_id, kind, params, deadline, created_by_type, created_by_name) \
          SELECT $1, $2, 'image.prune', \
                 jsonb_build_object('keep', COALESCE( \
-                    (SELECT jsonb_agg(DISTINCT substring(i.spec->>'image' from '@(sha256:[0-9a-f]{64})$')) \
-                     FROM instances i WHERE i.node_id = $2 AND i.spec->>'image' ~ '@sha256:[0-9a-f]{64}$'), \
+                    (SELECT jsonb_agg(k.digest) FROM ( \
+                       SELECT substring(i.spec->>'image' from '@(sha256:[0-9a-f]{64})$') AS digest \
+                       FROM instances i WHERE i.node_id = $2 AND i.spec->>'image' ~ '@sha256:[0-9a-f]{64}$' \
+                       UNION SELECT s.image_digest FROM sandboxes s \
+                       WHERE s.node_id = $2 AND s.started_at IS NOT NULL) k), \
                     '[]'::jsonb)), \
                 now() + interval '1 hour', 'system', 'system' \
          ON CONFLICT DO NOTHING",

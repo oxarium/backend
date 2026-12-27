@@ -12,7 +12,7 @@ use crate::repo;
 use crate::repo::sandboxes::Said;
 
 /// The words of a server for an end. What else it may say is none that anybody knows.
-const ENDS: [&str; 5] = ["ended", "time_over", "out_of_memory", "failed", "server_restarted"];
+const ENDS: [&str; 6] = ["ended", "time_over", "out_of_memory", "too_many_processes", "failed", "server_restarted"];
 /// So much of a server's own words is shown.
 const WHY_MAX: usize = 300;
 
@@ -105,6 +105,8 @@ mod tests {
         assert_eq!(heard("stopped", started), Said { gone: true, ..leaves });
         let hungry = heard("stopped", json!({ "sandbox": { "end": "out_of_memory" } }));
         assert_eq!((hungry.ended_as, hungry.detail, hungry.ran), (Some("out_of_memory"), None, false));
+        let many = heard("stopping", json!({ "sandbox": { "end": "too_many_processes" } }));
+        assert_eq!((many.ended_as, many.detail, many.gone), (Some("too_many_processes"), None, false));
     }
 
     #[test]
@@ -114,7 +116,7 @@ mod tests {
             ("stopped", json!("gone")),
             ("stopping", json!({ "end": 7, "disk_bytes": -1 })),
             ("failed", json!({ "end": null })),
-            ("running", json!({ "end": "too_many_processes" })),
+            ("running", json!({ "end": "melted" })),
         ] {
             let said = heard(state, json!({ "sandbox": block }));
             assert_eq!((said.ended_as, said.runs), (Some("failed"), false), "{state} {block}");

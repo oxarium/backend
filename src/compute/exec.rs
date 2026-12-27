@@ -260,18 +260,36 @@ pub async fn look(state: &AppState, id: Uuid) -> AppResult<Option<CommandRow>> {
 /// Waits until `command` has ended, or until `until`, and answers with the newest that is known of it. A call that
 /// waits has no connection of the database and no slot. Nor does it hold up a restart, of the console or of its
 /// database.
-pub async fn ended(state: &AppState, mut command: CommandRow, until: Instant, slot: Option<&Slot>) -> CommandRow {
-    let Some(mut news) = state.compute.exec.follow(command.id) else { return command };
+pub async fn ended(state: &AppState, command: CommandRow, until: Instant, slot: Option<&Slot>) -> CommandRow {
+    let id = command.id;
+    news_of(state, id, command, |command| command.ended_at.is_some(), || look(state, id), until, slot).await
+}
+
+/// Waits like that for anything that the servers' reports tell something new of: until it is `done`, or gone.
+pub async fn news_of<T, F, Fut>(
+    state: &AppState,
+    id: Uuid,
+    mut of: T,
+    done: fn(&T) -> bool,
+    look: F,
+    until: Instant,
+    slot: Option<&Slot>,
+) -> T
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = AppResult<Option<T>>>,
+{
+    let Some(mut news) = state.compute.exec.follow(id) else { return of };
     let mut shutdown = state.fleet.shutdown.subscribe();
     loop {
-        match look(state, command.id).await {
-            Ok(Some(newest)) => command = newest,
-            Ok(None) => return command,
-            Err(err) => tracing::warn!(command = %command.id, error = ?err, "looking at a command failed"),
+        match look().await {
+            Ok(Some(newest)) => of = newest,
+            Ok(None) => return of,
+            Err(err) => tracing::warn!(%id, error = ?err, "looking for news of a command or a sandbox failed"),
         }
         let now = Instant::now();
-        if command.ended_at.is_some() || now >= until || *shutdown.borrow() || state.hold.held() {
-            return command;
+        if done(&of) || now >= until || *shutdown.borrow() || state.hold.held() {
+            return of;
         }
         if let Some(slot) = slot {
             slot.release();
@@ -284,7 +302,7 @@ pub async fn ended(state: &AppState, mut command: CommandRow, until: Instant, sl
         if let Some(slot) = slot
             && slot.reacquire().await.is_err()
         {
-            return command;
+            return of;
         }
     }
 }

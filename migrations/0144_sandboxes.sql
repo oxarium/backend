@@ -27,8 +27,8 @@ CREATE TABLE sandboxes (
     secret_key_id   text,
     secret_sealed   bytea,
     state           text        NOT NULL DEFAULT 'starting' CHECK (state IN ('starting', 'running', 'ended')),
-    ended_as        text        CHECK (ended_as IN ('ended', 'time_over', 'out_of_memory', 'failed', 'server_restarted',
-                                                    'switched_off')),
+    ended_as        text        CHECK (ended_as IN ('ended', 'time_over', 'out_of_memory', 'too_many_processes',
+                                                    'failed', 'server_restarted', 'switched_off')),
     detail          text        CHECK (char_length(detail) <= 1024),
     -- What it has written to its disk, as its server has said last.
     written_bytes   bigint      NOT NULL DEFAULT 0,
@@ -46,8 +46,9 @@ CREATE TABLE sandboxes (
 CREATE INDEX sandboxes_environment_idx ON sandboxes (environment_id, id);
 CREATE INDEX sandboxes_open_idx ON sandboxes (node_id) WHERE state <> 'ended';
 CREATE INDEX sandboxes_ended_idx ON sandboxes (ended_at) WHERE ended_at IS NOT NULL;
--- Which servers have had an image.
-CREATE INDEX sandboxes_image_idx ON sandboxes (image_digest, node_id) WHERE started_at IS NOT NULL;
+-- Which servers have had an image, or are loading it.
+CREATE INDEX sandboxes_image_idx ON sandboxes (image_digest, node_id)
+    WHERE started_at IS NOT NULL OR state = 'starting';
 
 -- An address that a sandbox has had rests for a moment before anything else gets it: a router may know it for a little
 -- longer.

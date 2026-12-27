@@ -8,7 +8,10 @@ use http::StatusCode;
 use crate::compute::builders::CannotBuild;
 use crate::compute::builds;
 use crate::config::Edition;
+use crate::error::AppError;
+use crate::fleet::Offers;
 use crate::models::Meta;
+use crate::sandboxes::servers::{self, CannotSandbox};
 use crate::state::AppState;
 
 pub const FEATURES: &[&str] =
@@ -80,13 +83,20 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
 
 pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
     let mut features = features(&state.config);
-    let look = || async { builds::offer(&state).await.map(|offer| (offer.upload.is_ok(), offer.git)) };
-    let (uploads, git) = state.fleet.builds.get_or_load((), look).await.ok().unzip();
-    if uploads == Some(true) {
+    let look = || async {
+        let builds = builds::offer(&state).await?;
+        let sandboxes = servers::offered(&state).await?;
+        Ok::<_, AppError>(Offers { uploads: builds.upload.is_ok(), git: builds.git, sandboxes })
+    };
+    let offers = state.fleet.offers.get_or_load((), look).await.ok();
+    if offers.is_some_and(|offers| offers.uploads) {
         features.push("builds");
     }
-    if git == Some(Ok(())) {
+    if offers.is_some_and(|offers| offers.git.is_ok()) {
         features.push("git");
+    }
+    if offers.is_some_and(|offers| offers.sandboxes.is_ok()) {
+        features.push("sandboxes");
     }
     features
         .extend(crate::compute::Part::ALL.into_iter().filter(|part| part.on(&state)).map(crate::compute::Part::name));
@@ -103,6 +113,7 @@ pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
         registry_host,
         console_url: state.config.public_dashboard_url.clone(),
         features,
-        cannot_build: git.and_then(Result::err).map(CannotBuild::as_str),
+        cannot_build: offers.and_then(|offers| offers.git.err()).map(CannotBuild::as_str),
+        cannot_sandbox: offers.and_then(|offers| offers.sandboxes.err()).map(CannotSandbox::as_str),
     })
 }

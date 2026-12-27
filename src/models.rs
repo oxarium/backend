@@ -23,6 +23,8 @@ pub struct Meta {
     pub features: Vec<&'static str>,
     /// Why `git` is not among them: nothing is built from a repository here.
     pub cannot_build: Option<&'static str>,
+    /// The same of `sandboxes`.
+    pub cannot_sandbox: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]

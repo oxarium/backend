@@ -1,11 +1,15 @@
 //! Whether a server has sandboxes, and room for one more.
 
+use std::cmp::Reverse;
+
 use super::numbers::{ADDRESSES, ADDRESSES_LEFT, ADDRESSES_MAX, CEILING_PART, MEMORY_MB, MEMORY_USUAL_MB, MIB};
 use crate::config::{Config, Sandbox};
 use crate::domain::Pool;
 use crate::fleet::{SANDBOX_SINCE, agent_knows};
+use crate::repo;
 use crate::repo::fleet::DISK_FULL;
 use crate::repo::sandboxes::Server;
+use crate::state::AppState;
 
 /// Why there are none here. The first of them is the nearest to a server that has some.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,6 +67,17 @@ fn ceiling(config: &Config, pool: Pool, memory_bytes: i64) -> i64 {
     said.map_or(containers / CEILING_PART, |mb| (i64::from(mb) * MIB).min(containers))
 }
 
+/// What this installation says of all of its servers.
+pub fn allowed(config: &Config) -> Result<(), CannotSandbox> {
+    if !config.compute.enabled() || config.cloud() {
+        return Err(CannotSandbox::NotSetUp);
+    }
+    if config.compute.sandbox != Sandbox::Gvisor {
+        return Err(CannotSandbox::NoSandbox);
+    }
+    if config.compute.sandboxes_memory_mb == Some(0) { Err(CannotSandbox::SwitchedOff) } else { Ok(()) }
+}
+
 /// What a server is told that all of its sandboxes may have together, when it can have any.
 pub fn for_all(
     config: &Config,
@@ -71,15 +86,7 @@ pub fn for_all(
     cannot: Option<&str>,
     memory_bytes: i64,
 ) -> Result<i64, CannotSandbox> {
-    if !config.compute.enabled() || config.cloud() {
-        return Err(CannotSandbox::NotSetUp);
-    }
-    if config.compute.sandbox != Sandbox::Gvisor {
-        return Err(CannotSandbox::NoSandbox);
-    }
-    if config.compute.sandboxes_memory_mb == Some(0) {
-        return Err(CannotSandbox::SwitchedOff);
-    }
+    allowed(config)?;
     if !agent_knows(agent_version, SANDBOX_SINCE) {
         return Err(CannotSandbox::AgentTooOld);
     }
@@ -97,12 +104,16 @@ pub fn has(config: &Config, of: &Server) -> Result<i64, CannotSandbox> {
 
 /// Whether one of the servers has sandboxes, or why none does.
 pub fn offer(config: &Config, servers: &[Server]) -> Result<(), CannotSandbox> {
-    if servers.is_empty() {
-        // What is true of every server goes before that there is none.
-        let any = for_all(config, Pool::System, Some("999.0.0"), None, i64::MAX);
-        return Err(any.err().unwrap_or(CannotSandbox::NoServer));
-    }
+    allowed(config)?;
     servers.iter().map(|server| has(config, server).map(drop)).min().unwrap_or(Err(CannotSandbox::NoServer))
+}
+
+/// [`offer`] of the servers as they are now. Where the installation itself has none, no server is asked for.
+pub async fn offered(state: &AppState) -> Result<Result<(), CannotSandbox>, sqlx::Error> {
+    if let Err(why) = allowed(&state.config) {
+        return Ok(Err(why));
+    }
+    Ok(offer(&state.config, &repo::sandboxes::servers(&state.db, None, None).await?))
 }
 
 /// The most memory that a sandbox can have here, in MB, and what one gets without a word about it: half of what all of
@@ -168,6 +179,28 @@ pub fn room(config: &Config, of: &Server, memory: i64, disk: i64) -> Result<i64,
         return Err(Full::Addresses);
     }
     Ok(of_all.min(of_its_own))
+}
+
+/// Those that have room for it, the best first: one that has its image already, then the one with the most memory left.
+/// Without one: what the first of them has too little of.
+pub fn best<'a>(config: &Config, servers: &'a [Server], memory: i64, disk: i64) -> Result<Vec<&'a Server>, Full> {
+    let (mut can, mut full) = (Vec::new(), None);
+    for of in servers.iter().filter(|of| has(config, of).is_ok()) {
+        match room(config, of, memory, disk) {
+            Ok(left) => can.push((left, of)),
+            Err(why) => full = full.or(Some(why)),
+        }
+    }
+    if can.is_empty() {
+        return Err(full.unwrap_or(Full::Silent));
+    }
+    can.sort_by_key(|(left, of)| (!of.has_image, Reverse(*left), of.id));
+    Ok(can.into_iter().map(|(_, of)| of).collect())
+}
+
+/// In how many seconds it is worth asking again: something is free on one of them then, or one has spoken.
+pub fn again_in(servers: &[Server]) -> u64 {
+    servers.iter().filter_map(|of| of.next_free_s).min().unwrap_or(60).clamp(1, 3600).unsigned_abs()
 }
 
 #[cfg(test)]
@@ -264,7 +297,7 @@ mod tests {
     #[test]
     fn room_for_one_more() {
         let config = told(&[]);
-        let of = server(7941);
+        let of = server(7940);
         let one = |of: &Server| room(&config, of, 512 * MIB, 1 << 30);
         assert_eq!(one(&of), Ok(1409 * MIB));
         assert_eq!(one(&Server { healthy: false, ..of.clone() }), Err(Full::Silent));
@@ -287,5 +320,28 @@ mod tests {
         };
         assert!(addresses(1, 126, 5) && !addresses(1, 127, 5) && !addresses(128, 0, 0));
         assert!(addresses(0, 0, 220) && !addresses(0, 0, 221) && !addresses(1, 0, 220));
+    }
+
+    #[test]
+    fn the_best_of_several_servers() {
+        let config = told(&[]);
+        let named = |n: u128, of: Server| Server { id: Uuid::from_u128(n), ..of };
+        let of = |servers: &[Server]| {
+            best(&config, servers, 512 * MIB, 1 << 30)
+                .map(|best| best.iter().map(|of| of.id.as_u128()).collect::<Vec<_>>())
+        };
+        let has_image = |n, memory| Server { has_image: true, ..named(n, server(memory)) };
+        let full = |n| Server { taken_bytes: 1500 * MIB, ..named(n, server(7940)) };
+        let servers = [named(1, server(3914)), named(2, server(15_900)), full(3), has_image(4, 7940)];
+        assert_eq!(of(&servers), Ok(vec![4, 2, 1]));
+        // One that has none at all is not the reason when another one is only full now.
+        assert_eq!(of(&[Server { agent_version: None, ..server(7940) }, full(3)]), Err(Full::Ceiling));
+        assert_eq!(of(&[Server { healthy: false, ..server(7940) }, full(3)]), Err(Full::Silent));
+        assert_eq!(of(&[]), Err(Full::Silent));
+
+        let free_in = |next_free_s| Server { next_free_s, ..server(7940) };
+        assert_eq!(again_in(&[free_in(Some(840)), free_in(None), free_in(Some(25))]), 25);
+        assert_eq!([again_in(&[free_in(Some(-3))]), again_in(&[free_in(Some(86_400))])], [1, 3600]);
+        assert_eq!([again_in(&[free_in(None)]), again_in(&[])], [60, 60]);
     }
 }

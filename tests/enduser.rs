@@ -522,6 +522,75 @@ async fn an_environment_is_told_its_addresses() {
     assert!(one != two, "{one} {two}");
 }
 
+/// sandboxes.md "From an app": a project whose own code may make sandboxes has its address and a secret key in each
+/// environment, in a workspace without sign-in too. What else sign-in brings comes with that, and the key stays.
+#[tokio::test]
+async fn an_app_that_makes_sandboxes_is_told_its_address_without_sign_in() {
+    let app = spawn(true).await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let (project, production) = app.create_project(&owner.auth, ws, "Shop").await;
+    let staging = app.create_environment(&owner.auth, project, "staging").await;
+    let (_, elsewhere) = app.create_project(&owner.auth, ws, "Bakery").await;
+    let project_ref = app.get(&format!("/v1/projects/{project}"), &owner.auth).await.body["ref"].clone();
+    let host = format!("https://{}.apps.example.test", project_ref.as_str().unwrap());
+    let switch = async |to: &str| {
+        let path = format!("/v1/projects/{project}/deploy-settings");
+        app.patch(&path, &owner.auth, json!({ "sandboxes": to })).await.assert(StatusCode::OK, "");
+    };
+    let two = ["OXARIUM_API_URL", "OXARIUM_SECRET_KEY"];
+    let rotate = format!("/v1/environments/{production}/auth/secret-key/rotate");
+
+    switch("off").await;
+    switch("people").await;
+    assert_eq!(told(&app, production).await.0.len(), 0);
+    app.post_empty(&rotate, &owner.auth).await.assert(StatusCode::CONFLICT, "auth_disabled");
+    switch("people_and_app").await;
+    let (at_first, count) = told(&app, production).await;
+    assert_eq!(at_first.keys().collect::<Vec<_>>(), two);
+    assert_eq!(at_first["OXARIUM_API_URL"], host);
+    assert!(at_first["OXARIUM_SECRET_KEY"].starts_with("oxs_"));
+    let (other, _) = told(&app, staging).await;
+    assert_eq!(other.keys().collect::<Vec<_>>(), two);
+    assert_ne!(other["OXARIUM_SECRET_KEY"], at_first["OXARIUM_SECRET_KEY"]);
+    assert_eq!(told(&app, elsewhere).await.0.len(), 0, "another project's is a switch of its own");
+    // One that is made later has them too, and the switch gives nothing twice.
+    let later = app.create_environment(&owner.auth, project, "later").await;
+    assert_eq!(told(&app, later).await.0.keys().collect::<Vec<_>>(), two);
+    switch("people").await;
+    switch("people_and_app").await;
+    assert_eq!(told(&app, production).await, (at_first.clone(), count));
+
+    // The key can be changed, as every one.
+    let r = app.post_empty(&rotate, &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    let (now, _) = told(&app, production).await;
+    assert_eq!(now["OXARIUM_SECRET_KEY"], r.body["secret_key"].as_str().unwrap());
+    assert_ne!(now["OXARIUM_SECRET_KEY"], at_first["OXARIUM_SECRET_KEY"]);
+
+    // Its address follows a name that the project had elsewhere, and nothing of sign-in comes with that.
+    let label = "abcdefghijklmnopqrst";
+    let state = &app.state;
+    assert!(oxarium_backend::service::enduser_auth::take_api_label(state, project, label).await.unwrap());
+    let (moved, _) = told(&app, production).await;
+    assert_eq!(moved.keys().collect::<Vec<_>>(), two);
+    assert_eq!(moved["OXARIUM_API_URL"], format!("https://{label}.apps.example.test"));
+
+    // Sign-in brings the others.
+    enable(&app, &owner).await;
+    assert_eq!(managed_keys(&app, &owner.auth, production).await, oxarium_vars());
+    let (all, _) = told(&app, production).await;
+    assert_eq!(
+        (&all["OXARIUM_API_URL"], &all["OXARIUM_SECRET_KEY"]),
+        (&moved["OXARIUM_API_URL"], &now["OXARIUM_SECRET_KEY"])
+    );
+    assert_eq!(all["OXARIUM_AUTH_ISSUER"], format!("https://{label}.apps.example.test/auth/v1"));
+    assert_eq!(
+        current_key_hash(&app, production).await,
+        oxarium_backend::crypto::sha256(now["OXARIUM_SECRET_KEY"].as_bytes())
+    );
+}
+
 /// auth.md "Sign-in providers", "Settings": `providers` is a list the PUT replaces; Google's entry is the old
 /// fields, secrets are write-only and kept when left out, a list left out keeps the stored one.
 #[tokio::test]
