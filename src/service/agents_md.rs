@@ -211,6 +211,10 @@ pub async fn render(
                 let _ = writeln!(md, "  - {label}: {}", code(v));
             }
         }
+        for (disk, folder) in cfg.get("disks").and_then(Value::as_object).into_iter().flatten() {
+            let folder = code(folder.as_str().unwrap_or(""));
+            let _ = writeln!(md, "  - disk {}: what lies below {folder} stays over deployments", code(disk));
+        }
     }
     if !services.is_empty() {
         let _ = writeln!(md);

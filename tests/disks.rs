@@ -320,6 +320,11 @@ async fn a_service_keeps_its_folders_over_its_deployments() {
     };
     let expected = [of(0, "data", "/data", json!(5_000_000)), of(1, "files", "/app/files", Value::Null)];
     assert_eq!(listed, expected);
+    let guide = app.get(&format!("/v1/projects/{}/agents.md", shop.project), owner).await.text;
+    for (disk, folder) in [("data", "/data"), ("files", "/app/files")] {
+        let line = format!("\n  - disk `{disk}`: what lies below `{folder}` stays over deployments\n");
+        assert!(guide.contains(&line), "{guide}");
+    }
 }
 
 #[tokio::test]
