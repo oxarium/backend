@@ -34,6 +34,7 @@ pub mod models;
 pub mod names;
 pub mod netutil;
 pub mod objects;
+pub mod one_each;
 pub mod outbound;
 pub mod password;
 pub mod platform;

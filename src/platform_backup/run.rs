@@ -172,8 +172,9 @@ pub fn owner_verdict(ours: &Owner, found: Option<&[u8]>) -> Result<bool, Stopped
 /// One run. Errors after the attempt was recorded are recorded with it.
 pub async fn run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome, String> {
     let mut lock = db.acquire().await.map_err(|e| format!("database: {e}"))?;
-    // The session lock goes with the connection, whatever happens.
+    // The session lock goes with the connection, whatever happens. One run at a time keeps it while it asks for others.
     lock.close_on_drop();
+    lock.apart();
     let asked = Instant::now();
     loop {
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")

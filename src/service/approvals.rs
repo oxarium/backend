@@ -121,8 +121,11 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
         _ => None,
     };
 
-    let _turn = turn(state, approval.action).await?;
+    let own = turn(state, approval.action).await?;
     let (mut tx, locked) = lock_pending(state, approval_id).await?;
+    if own.is_some() {
+        tx.apart();
+    }
     let requester =
         Actor::from_columns(&locked.requested_by_type, locked.requested_by_id, locked.requested_by_name.clone());
     let mut effects = crate::db::controller::Effects::default();

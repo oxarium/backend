@@ -223,6 +223,15 @@ pub fn cloud(env: &mut HashMap<String, String>) {
     env.insert("OXARIUM_EDITION".to_owned(), "cloud".to_owned());
 }
 
+/// A request that goes with whoever waits for its answer.
+struct Asked(tokio::task::JoinHandle<Result<http::Response<Body>, std::convert::Infallible>>);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl TestApp {
     pub async fn spawn() -> Self {
         Self::spawn_with(|_| {}).await
@@ -347,7 +356,9 @@ impl TestApp {
 
     pub async fn send_from(&self, peer: SocketAddr, mut req: Request<Body>) -> Resp {
         req.extensions_mut().insert(PeerAddr(peer));
-        let response = self.router.clone().oneshot(req).await.unwrap();
+        // In a task, as on a server: what a task holds is looked at there (`one_each.rs`).
+        let mut asked = Asked(tokio::spawn(self.router.clone().oneshot(req)));
+        let response = (&mut asked.0).await.expect("the handler").unwrap();
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();

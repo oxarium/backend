@@ -48,6 +48,8 @@ use sqlx_core::ext::async_stream::TryAsyncStream;
 use sqlx_core::transaction::TransactionManager;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
+use crate::one_each::{self, Held};
+
 type QueryResult = <Postgres as Database>::QueryResult;
 type Row = <Postgres as Database>::Row;
 type Statement = <Postgres as Database>::Statement;
@@ -266,6 +268,7 @@ impl Db {
         if self.is_closed() {
             return Err(sqlx::Error::PoolClosed);
         }
+        one_each::asks(self.as_one_each());
         let settings = self.settings();
         let deadline = tokio::time::Instant::now() + settings.acquire_timeout;
         let permit = match tokio::time::timeout_at(deadline, self.0.permits.clone().acquire_owned()).await {
@@ -326,7 +329,11 @@ impl Db {
         self.stack().lend(seat);
         let mut slot = slot.take();
         slot.lent = Some(seat);
-        Conn { conn: Some(conn), seat, slot: Some(slot), closes: false }
+        Conn { conn: Some(conn), seat, slot: Some(slot), closes: false, held: Held::new(self.as_one_each()) }
+    }
+
+    fn as_one_each(&self) -> one_each::Pool {
+        one_each::Pool::ControlPlane(Arc::as_ptr(&self.0).addr())
     }
 
     /// The fast way back: on the stack at once.
@@ -672,6 +679,7 @@ pub struct Conn {
     slot: Option<Slot>,
     /// Holds session state (a session lock): closes instead of going back.
     closes: bool,
+    held: Held,
 }
 
 impl Conn {
@@ -680,6 +688,11 @@ impl Conn {
     /// a session lock. [`Conn::reuse`] lifts it once that state is gone.
     pub fn close_on_drop(&mut self) {
         self.closes = true;
+    }
+
+    /// Its task asks for others while it keeps this one ([`crate::one_each`]).
+    pub fn apart(&mut self) {
+        self.held.apart();
     }
 
     /// The session state is gone: the connection may go back again.
@@ -790,6 +803,11 @@ pub struct Tx {
 }
 
 impl Tx {
+    /// [`Conn::apart`]
+    pub fn apart(&mut self) {
+        self.conn.apart();
+    }
+
     pub async fn commit(self) -> Result<(), sqlx::Error> {
         let Tx { mut conn } = self;
         PgTransactionManager::commit(&mut *conn).await?;

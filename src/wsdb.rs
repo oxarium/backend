@@ -47,6 +47,7 @@ use uuid::Uuid;
 use crate::db::control;
 use crate::db::pgwire::{PgConn, PgError, ServerError, Statement, StatementResult, TakeRow, TxStatus};
 use crate::error::{AppError, ErrorCode};
+use crate::one_each::{self, Held};
 use crate::reach::{self, Noted, Reason};
 use crate::state::AppState;
 
@@ -444,6 +445,8 @@ impl WsDb {
         // A Workspace DB is another server: a background pass gives its turn back first.
         crate::turns::outside();
         let pool = self.pool(db_ref);
+        let one = one_each::Pool::Workspace(Arc::as_ptr(&pool).addr());
+        one_each::asks(one);
         let waited = |what: &str| DbError::Unavailable(format!("no {what} within {ACQUIRE_TIMEOUT:?}"));
         let permit = tokio::time::timeout(ACQUIRE_TIMEOUT, pool.permits.clone().acquire_owned())
             .await
@@ -452,7 +455,16 @@ impl WsDb {
         if let Some(idle) = pool.reuse() {
             let Idle { wire, via, slot, .. } = idle;
             reach::answers(state, db_ref, &pool.noted, false);
-            return Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit), settles: true });
+            let held = Held::new(one);
+            return Ok(Conn {
+                wire: Some(wire),
+                via,
+                slot: Some(slot),
+                pool,
+                permit: Some(permit),
+                settles: true,
+                _held: held,
+            });
         }
         let slot = match self.total.clone().try_acquire_owned() {
             Ok(slot) => slot,
@@ -468,7 +480,16 @@ impl WsDb {
         match self.open(state, db_ref).await {
             Ok((wire, via)) => {
                 reach::answers(state, db_ref, &pool.noted, false);
-                Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit), settles: true })
+                let held = Held::new(one);
+                Ok(Conn {
+                    wire: Some(wire),
+                    via,
+                    slot: Some(slot),
+                    pool,
+                    permit: Some(permit),
+                    settles: true,
+                    _held: held,
+                })
             }
             Err((err, reason)) => {
                 if let Some(reason) = reason {
@@ -532,6 +553,7 @@ pub struct Conn {
     permit: Option<OwnedSemaphorePermit>,
     /// The rest of a cut request's answer is read away.
     settles: bool,
+    _held: Held,
 }
 
 /// How long the rest of a cut request's answer may take to read away.
@@ -768,7 +790,7 @@ impl Conn {
     /// puts another one in its place.
     pub fn give_back(&mut self) {
         let (via, pool) = (self.via.clone(), self.pool.clone());
-        let gone = Self { wire: None, via, slot: None, pool, permit: None, settles: true };
+        let gone = Self { wire: None, via, slot: None, pool, permit: None, settles: true, _held: Held::default() };
         drop(std::mem::replace(self, gone));
     }
 
