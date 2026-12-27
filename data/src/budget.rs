@@ -24,7 +24,7 @@
 //!   caps them.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,7 +34,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use http_body_util::BodyExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// The process's budget by default. The process has 64 MiB; a thousand connections with a request
@@ -367,8 +367,6 @@ pub struct Ledger {
     place: Mutex<Option<OwnedSemaphorePermit>>,
     /// Whether something of the answers so far has not left yet. Only the connection's own task looks at this, too.
     waits: AtomicBool,
-    /// Told when all of it has.
-    left: Notify,
 }
 
 impl Ledger {
@@ -396,19 +394,15 @@ impl Ledger {
         self.at.store(ANSWERED, Ordering::Relaxed);
     }
 
-    /// Resolves when all answers so far have left. For the connection's own task, which writes them: nothing is
-    /// written between its look and its wait.
+    /// Resolves when all answers so far have left. For what is a part of the connection's own task, which is woken
+    /// then ([`Timed`]).
     pub async fn left(&self) {
-        while self.waits.load(Ordering::Relaxed) {
-            self.left.notified().await;
-        }
+        poll_fn(|_| if self.waits.load(Ordering::Relaxed) { Poll::Pending } else { Poll::Ready(()) }).await;
     }
 
-    /// The socket has taken all that there was.
-    fn flushed(&self) {
-        if self.waits.swap(false, Ordering::Relaxed) {
-            self.left.notify_waiters();
-        }
+    /// The socket has taken all that there was. `true`: something had to wait for that.
+    fn flushed(&self) -> bool {
+        self.waits.swap(false, Ordering::Relaxed)
     }
 
     /// Whether the connection has brought a request.
@@ -745,7 +739,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Timed<S> {
             Poll::Pending => self.pending(cx),
             done => {
                 self.stuck = None;
-                self.ledger.flushed();
+                if self.ledger.flushed() {
+                    // A request that was sent ahead may wait for this, and nothing else wakes its connection.
+                    cx.waker().wake_by_ref();
+                }
                 done
             }
         }

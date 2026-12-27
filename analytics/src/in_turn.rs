@@ -1,6 +1,7 @@
 //! The requests of a connection over HTTP/1.1 are served in turn: each when the answers before it have left.
 
 use std::fmt::Debug;
+use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +15,6 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::serve::{IncomingStream, Listener};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Notify;
 
 /// Serves `router` on `listener` until `stop`.
 pub async fn serve<L>(listener: L, router: Router, stop: impl Future<Output = ()> + Send + 'static) -> io::Result<()>
@@ -35,15 +35,13 @@ async fn in_turn(ConnectInfo(turn): ConnectInfo<Turn>, request: Request, next: N
 #[derive(Default)]
 struct Unsent {
     waits: AtomicBool,
-    left: Notify,
 }
 
 impl Unsent {
-    /// Resolves when all of it has left. For the task that writes: nothing is written between its look and its wait.
+    /// Resolves when all of it has left. For what is a part of the connection's own task, which is woken then
+    /// ([`Noting`]).
     async fn left(&self) {
-        while self.waits.load(Ordering::Relaxed) {
-            self.left.notified().await;
-        }
+        poll_fn(|_| if self.waits.load(Ordering::Relaxed) { Poll::Pending } else { Poll::Ready(()) }).await;
     }
 
     /// `written` of `given` bytes were taken.
@@ -53,10 +51,9 @@ impl Unsent {
         }
     }
 
-    fn flushed(&self, all: bool) {
-        if self.waits.swap(!all, Ordering::Relaxed) && all {
-            self.left.notify_waiters();
-        }
+    /// `true`: something has waited, and now all of it has left.
+    fn flushed(&self, all: bool) -> bool {
+        self.waits.swap(!all, Ordering::Relaxed) && all
     }
 }
 
@@ -121,7 +118,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Noting<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let flushed = Pin::new(&mut self.stream).poll_flush(cx);
-        self.unsent.flushed(flushed.is_ready());
+        if self.unsent.flushed(flushed.is_ready()) {
+            // A request that was sent ahead may wait for this, and nothing else wakes its connection.
+            cx.waker().wake_by_ref();
+        }
         flushed
     }
 
@@ -133,12 +133,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Noting<S> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderValue};
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -197,7 +199,8 @@ mod tests {
                     }
                     assert_eq!(served.load(Ordering::Relaxed), 1, "nobody took the first answer yet: {case}");
                     let mut answers = String::new();
-                    client.read_to_string(&mut answers).await.unwrap();
+                    let read = timeout(Duration::from_secs(10), client.read_to_string(&mut answers)).await;
+                    assert!(matches!(read, Ok(Ok(_))), "{case}: {read:?}, {answers}");
                     let paths: Vec<&str> = answers.lines().filter_map(|line| line.strip_prefix("path: ")).collect();
                     assert_eq!(paths, ["/1", "/2"], "{case}: {answers}");
                     serving.abort();

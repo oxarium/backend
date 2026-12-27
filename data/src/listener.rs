@@ -130,14 +130,12 @@ where
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::future::poll_fn;
-    use std::pin::pin;
     use std::sync::atomic::AtomicUsize;
-    use std::task::Poll;
 
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
 
     use super::*;
     use crate::budget::{Timed, UNREAD};
@@ -153,15 +151,19 @@ mod tests {
             for (method, text) in [("POST", ""), ("POST", "text"), ("HEAD", "text")] {
                 for reads in [false, true] {
                     let case = format!("{method}, {body:?}, the answer's text: {text:?}, the body is read: {reads}");
-                    let served = &AtomicUsize::new(0);
-                    let answer = |request: Request<Incoming>| async move {
-                        served.fetch_add(1, Ordering::Relaxed);
-                        let path = request.uri().path().to_owned();
-                        if reads {
-                            request.into_body().collect().await.unwrap();
+                    let served = Arc::new(AtomicUsize::new(0));
+                    let count = served.clone();
+                    let answer = move |request: Request<Incoming>| {
+                        let count = count.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            let path = request.uri().path().to_owned();
+                            if reads {
+                                request.into_body().collect().await.unwrap();
+                            }
+                            let answer = Response::builder().header("path", path).header("long", "x".repeat(ROOM));
+                            Ok::<_, Infallible>(answer.body(Full::new(Bytes::from(text))).unwrap())
                         }
-                        let answer = Response::builder().header("path", path).header("long", "x".repeat(ROOM));
-                        Ok::<_, Infallible>(answer.body(Full::new(Bytes::from(text))).unwrap())
                     };
                     let (mut client, server) = tokio::io::duplex(ROOM);
                     let requests = format!(
@@ -171,18 +173,19 @@ mod tests {
                     client.write_all(requests.as_bytes()).await.unwrap();
                     let stream = Timed::new(server, UNREAD, Arc::new(Semaphore::new(1)));
                     let service = in_turn(stream.ledger(), answer);
-                    let mut connection = pin!(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
-                    // As far as it goes while nobody reads.
-                    for _ in 0..10 {
-                        let pending = poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx).is_pending())).await;
-                        assert!(pending, "{case}");
+                    // A task of its own, as above: only what wakes it brings it further.
+                    let connection =
+                        tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+                    // As far as it goes while nobody reads: everything here runs on one thread, in turns.
+                    for _ in 0..100 {
                         tokio::task::yield_now().await;
                     }
+                    assert!(!connection.is_finished(), "{case}");
                     assert_eq!(served.load(Ordering::Relaxed), 1, "nobody took the first answer yet: {case}");
                     let mut answers = String::new();
-                    let (ended, read) = tokio::join!(connection, client.read_to_string(&mut answers));
-                    ended.unwrap();
-                    read.unwrap();
+                    let read = timeout(Duration::from_secs(10), client.read_to_string(&mut answers)).await;
+                    assert!(matches!(read, Ok(Ok(_))), "{case}: {read:?}, {answers}");
+                    connection.await.unwrap().unwrap();
                     let paths: Vec<&str> = answers.lines().filter_map(|line| line.strip_prefix("path: ")).collect();
                     assert_eq!(paths, ["/1", "/2"], "{case}: {answers}");
                 }
