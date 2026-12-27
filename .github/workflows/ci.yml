@@ -70,6 +70,11 @@ jobs:
     if: github.ref != 'refs/heads/ci/data'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every second file of tests/: a new one runs without being named here.
+        half: [1, 2]
     services:
       postgres:
         image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
@@ -126,13 +131,18 @@ jobs:
           (cd "$RUNNER_TEMP/apps" && sha256sum --check --strict --ignore-missing SHA256SUMS)
           echo "TEST_APPS_CATALOG=$RUNNER_TEMP/apps/catalog.tar.gz" >> "$GITHUB_ENV"
       - name: Build
-        run: cargo test --locked --all-targets --no-run
+        run: |
+          targets=$(ls tests/*.rs | awk -v half=${{ matrix.half }} 'NR % 2 == half - 1 { gsub(/^tests\/|\.rs$/, ""); printf "--test %s ", $0 }')
+          [ ${{ matrix.half }} = 2 ] || targets="--lib --bins --examples $targets"
+          echo "TARGETS=$targets" >> "$GITHUB_ENV"
+          cargo test --locked $targets --no-run
       # The cloud journey has its own workflow (journey.yml).
       - name: Tests
-        run: cargo test --locked --all-targets --no-fail-fast -- --skip cloud_journey
+        run: cargo test --locked $TARGETS --no-fail-fast -- --skip cloud_journey
       # The storage's tests that fill a disk (objects/server.rs), on an ext4 of their own: 8 GiB,
       # sparse, since the lines they test start at 1 GiB.
       - name: The storage on a full disk
+        if: matrix.half == 1
         run: |
           set -euo pipefail
           truncate -s 8G "$RUNNER_TEMP/disk.img"
@@ -146,6 +156,7 @@ jobs:
           sudo umount /mnt/small
       # WAL-G itself, from the platform's Postgres image: archive, base backups, retention, restore.
       - name: The storage under WAL-G
+        if: matrix.half == 1
         run: tests/storage/walg.sh target/debug/oxarium-backend
       - name: What Pebble said
         if: failure()
