@@ -341,7 +341,7 @@ pub async fn run(
     slot: Option<&Slot>,
 ) -> AppResult<Outcome<ServiceCommand>> {
     let begun = Instant::now();
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     admit(caller, &env, &access)?;
     ensure_enabled(state)?;
     let (asked, wait) = Asked::of(request)?;
@@ -409,7 +409,7 @@ pub async fn get(
     slot: Option<&Slot>,
 ) -> AppResult<ServiceCommand> {
     let until = Instant::now() + wait;
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     admit(caller, &env, &access)?;
     ensure_enabled(state)?;
     let command = exec::look(state, command_id).await?;

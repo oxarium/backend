@@ -36,6 +36,7 @@ use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeR
 use crate::repo::{self};
 use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
+use crate::service::projects::access_within;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest, parse_uuid};
 
@@ -107,7 +108,7 @@ async fn load_view(state: &AppState, id: Uuid) -> AppResult<Deployment> {
 async fn deployment_access(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(DeploymentRow, Access)> {
     let row = repo::compute::deployment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
     let access = workspace_access(&state.db, &caller.principal, row.workspace_id).await?;
-    access.ensure_project_visible(row.project_id)?;
+    let access = access_within(state, access, row.project_id).await?;
     Ok((row, access))
 }
 
@@ -118,17 +119,26 @@ pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deplo
     load_view(state, id).await
 }
 
+/// Those of the environment itself, or those of one of its add-ons.
 pub async fn list(
     state: &AppState,
     caller: &Caller,
     environment_id: Uuid,
+    addon_id: Option<Uuid>,
     status: Option<DeploymentStatus>,
     page: PageRequest,
 ) -> AppResult<Page<Deployment>> {
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
-    let rows = repo::compute::deployments_page(&state.db, env.id, status, page.before, page.fetch_limit()).await?;
+    let of = match addon_id {
+        None => env.id,
+        Some(id) => {
+            let addon = repo::addons::get(&state.db, id).await?.filter(|addon| addon.environment_id == env.id);
+            addon.ok_or_else(AppError::not_found)?.inside_id
+        }
+    };
+    let rows = repo::compute::deployments_page(&state.db, of, status, page.before, page.fetch_limit()).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.row.id).collect();
     let services = repo::compute::deployment_services(&state.db, &ids).await?;
     let page = Page::from_rows(rows, page, |r| r.row.id);

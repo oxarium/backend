@@ -72,14 +72,6 @@ macro_rules! env_select {
     };
 }
 
-/// The environment where the service `$2` of the environment `$1` runs: `$1` itself, or that of an add-on.
-macro_rules! where_it_runs {
-    () => {
-        "WHERE e.id = COALESCE((SELECT a.inside_id FROM addons a JOIN services s ON s.project_id = a.id \
-                                WHERE a.environment_id = $1 AND s.id = $2), $1)"
-    };
-}
-
 pub async fn environment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
     sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1")).bind(id).fetch_optional(db).await
 }
@@ -88,9 +80,17 @@ pub async fn environment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Env
 pub async fn environment_of(
     db: impl PgExecutor<'_>,
     id: Uuid,
-    service_id: Uuid,
+    service_id: Option<Uuid>,
 ) -> Result<Option<EnvRow>, sqlx::Error> {
-    sqlx::query_as(concat!(env_select!(), where_it_runs!())).bind(id).bind(service_id).fetch_optional(db).await
+    sqlx::query_as(concat!(
+        env_select!(),
+        "WHERE e.id = COALESCE((SELECT a.inside_id FROM addons a JOIN services s ON s.project_id = a.id \
+                                WHERE a.environment_id = $1 AND s.id = $2), $1)"
+    ))
+    .bind(id)
+    .bind(service_id)
+    .fetch_optional(db)
+    .await
 }
 
 /// The environment first, and then those of its add-ons by their names.
@@ -105,22 +105,26 @@ pub async fn environment_with_addons(db: impl PgExecutor<'_>, id: Uuid) -> Resul
     .await
 }
 
+/// Where these services run, of what is reached through the environment: there, or in the environments of its add-ons.
+pub async fn environments_of(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    service_ids: &[Uuid],
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT COALESCE(a.inside_id, $1) FROM unnest($2::uuid[]) AS asked(id) \
+         LEFT JOIN services s ON s.id = asked.id \
+         LEFT JOIN addons a ON a.id = s.project_id AND a.environment_id = $1",
+    )
+    .bind(id)
+    .bind(service_ids)
+    .fetch_all(db)
+    .await
+}
+
 /// Locks the environment row: the first lock of every compute change.
 pub async fn lock_environment(conn: &mut PgConnection, id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
     sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1 FOR NO KEY UPDATE OF e")).bind(id).fetch_optional(conn).await
-}
-
-/// [`environment_of`], locked.
-pub async fn lock_environment_of(
-    conn: &mut PgConnection,
-    id: Uuid,
-    service_id: Uuid,
-) -> Result<Option<EnvRow>, sqlx::Error> {
-    sqlx::query_as(concat!(env_select!(), where_it_runs!(), " FOR NO KEY UPDATE OF e"))
-        .bind(id)
-        .bind(service_id)
-        .fetch_optional(conn)
-        .await
 }
 
 /// Locks the environments of an owner that is about to be deleted, those of their add-ons among them, in id order (the
@@ -196,11 +200,25 @@ pub async fn services_of_project(db: impl PgExecutor<'_>, project_id: Uuid) -> R
         .await
 }
 
-pub async fn service(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ServiceRow>, sqlx::Error> {
-    sqlx::query_as(concat!("SELECT ", service_columns!(), " FROM services WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(db)
-        .await
+/// A service, and the project that it is seen in: one of an add-on is seen in the project that this was added to.
+#[derive(FromRow)]
+pub struct ShownService {
+    #[sqlx(flatten)]
+    pub row: ServiceRow,
+    pub shown_project_id: Uuid,
+}
+
+pub async fn shown_service(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ShownService>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        service_columns!(),
+        ", COALESCE((SELECT o.project_id FROM projects p JOIN environments o ON o.id = p.addon_of \
+                     WHERE p.id = services.project_id), project_id) AS shown_project_id \
+         FROM services WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn lock_service(conn: &mut PgConnection, id: Uuid) -> Result<Option<ServiceRow>, sqlx::Error> {
@@ -347,6 +365,13 @@ pub async fn runtimes_of_environment(
 ) -> Result<Vec<RuntimeRow>, sqlx::Error> {
     sqlx::query_as(concat!(runtime_select!(), "WHERE r.environment_id = $1 ORDER BY s.name"))
         .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn runtimes_of_environments(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<RuntimeRow>, sqlx::Error> {
+    sqlx::query_as(concat!(runtime_select!(), "WHERE r.environment_id = ANY($1) ORDER BY s.name"))
+        .bind(ids)
         .fetch_all(db)
         .await
 }
@@ -643,6 +668,20 @@ pub async fn instances_of_environment(
         " FROM instances WHERE environment_id = $1 AND NOT one_off ORDER BY id"
     ))
     .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn instances_of_environments(
+    db: impl PgExecutor<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<AppInstanceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        app_instance_columns!(),
+        " FROM instances WHERE environment_id = ANY($1) AND NOT one_off ORDER BY id"
+    ))
+    .bind(ids)
     .fetch_all(db)
     .await
 }

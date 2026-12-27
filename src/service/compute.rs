@@ -74,11 +74,13 @@ fn config_errors(errors: Vec<config::KeyError>) -> AppResult<()> {
     Err(AppError::validation(errors.into_iter().map(|e| FieldError::new(e.key, e.code)).collect()))
 }
 
-async fn service_access(state: &AppState, caller: &Caller, service_id: Uuid) -> AppResult<(ServiceRow, Access)> {
-    let row = repo::compute::service(&state.db, service_id).await?.ok_or_else(AppError::not_found)?;
-    let access = workspace_access(&state.db, &caller.principal, row.workspace_id).await?;
-    access.ensure_project_visible(row.project_id)?;
-    Ok((row, access))
+/// The service, the project that it is seen in, and what the caller may do in the one that it is a part of.
+async fn service_access(state: &AppState, caller: &Caller, service_id: Uuid) -> AppResult<(ServiceRow, Uuid, Access)> {
+    let shown = repo::compute::shown_service(&state.db, service_id).await?.ok_or_else(AppError::not_found)?;
+    let access = workspace_access(&state.db, &caller.principal, shown.row.workspace_id).await?;
+    access.ensure_project_visible(shown.shown_project_id)?;
+    let access = access.within(shown.row.project_id);
+    Ok((shown.row, shown.shown_project_id, access))
 }
 
 pub async fn list_services(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Vec<Service>> {
@@ -176,10 +178,10 @@ pub async fn create_service(
 }
 
 pub async fn get_service(state: &AppState, caller: &Caller, service_id: Uuid) -> AppResult<Service> {
-    let (row, access) = service_access(state, caller, service_id).await?;
+    let (row, project_id, access) = service_access(state, caller, service_id).await?;
     access.require_in_project(Action::ComputeRead, row.project_id)?;
     ensure_enabled(state)?;
-    Ok(service_view(row))
+    Ok(Service { project_id, ..service_view(row) })
 }
 
 pub async fn update_service(
@@ -188,7 +190,7 @@ pub async fn update_service(
     service_id: Uuid,
     req: UpdateServiceRequest,
 ) -> AppResult<Service> {
-    let (row, access) = service_access(state, caller, service_id).await?;
+    let (row, project_id, access) = service_access(state, caller, service_id).await?;
     access.require_in_project(Action::ServiceWrite, row.project_id)?;
     ensure_enabled(state)?;
     if req.root.as_deref().is_some_and(|root| !config::is_root(root)) {
@@ -230,7 +232,7 @@ pub async fn update_service(
     )
     .await?;
     tx.commit().await?;
-    Ok(service_view(updated))
+    Ok(Service { project_id, ..service_view(updated) })
 }
 
 pub async fn delete_service(
@@ -239,7 +241,7 @@ pub async fn delete_service(
     service_id: Uuid,
     req: ConfirmNameRequest,
 ) -> AppResult<()> {
-    let (row, access) = service_access(state, caller, service_id).await?;
+    let (row, _, access) = service_access(state, caller, service_id).await?;
     access.require_in_project(Action::ServiceDelete, row.project_id)?;
     ensure_enabled(state)?;
     if req.confirm_name.as_deref() != Some(row.name.as_str()) {
@@ -309,10 +311,12 @@ fn instance_view(inst: &AppInstanceRow) -> ServiceInstance {
 }
 
 /// The most instances a service can have, whatever its tier allows.
-fn max_replicas(kind: ServiceKind, config: &ServiceConfig) -> i32 {
+fn max_replicas(env: &EnvRow, kind: ServiceKind, config: &ServiceConfig) -> i32 {
     // Two containers of a compose file would write to one disk at once.
     let writes = config.compose.is_some() && config.recreate();
-    if kind == ServiceKind::Cron || config.job() || writes { 1 } else { crate::limits::SELF_HOST_MAX_REPLICAS }
+    // What is added to a project is one thing, which others know by one name.
+    let one = kind == ServiceKind::Cron || config.job() || writes || env.parent_id.is_some();
+    if one { 1 } else { crate::limits::SELF_HOST_MAX_REPLICAS }
 }
 
 /// `ServiceStatus` and `status_message` from the runtime's own instances. `ended`: it has done its work.
@@ -408,7 +412,7 @@ fn runtime_view(
         memory_max_bytes: of_the_file.map(|c| c.memory_max_bytes),
     };
     let cron = rt.kind == ServiceKind::Cron;
-    let max_replicas = max_replicas(rt.kind, &config);
+    let max_replicas = max_replicas(env, rt.kind, &config);
     let schedule = config.schedule;
     ServiceRuntime {
         service_id: rt.service_id,
@@ -454,32 +458,26 @@ fn runtime_view(
     }
 }
 
-/// The runtimes of an environment as the API shows them: four queries
-/// whatever the number of services.
-async fn runtime_views(state: &AppState, env: &EnvRow) -> AppResult<Vec<ServiceRuntime>> {
-    let runtimes = repo::compute::runtimes_of_environment(&state.db, env.id).await?;
-    let instances = repo::compute::instances_of_environment(&state.db, env.id).await?;
+/// The runtimes of these environments as the API shows them, one environment after the other: four
+/// queries whatever the number of services.
+async fn runtime_views(state: &AppState, envs: &[EnvRow]) -> AppResult<Vec<ServiceRuntime>> {
+    let ids: Vec<Uuid> = envs.iter().map(|env| env.id).collect();
+    let runtimes = repo::compute::runtimes_of_environments(&state.db, &ids).await?;
+    let instances = repo::compute::instances_of_environments(&state.db, &ids).await?;
     let cron: Vec<Uuid> = runtimes.iter().filter(|r| r.kind == ServiceKind::Cron).map(|r| r.id).collect();
     let runs: HashMap<Uuid, CronRunRow> = if cron.is_empty() {
         HashMap::new()
     } else {
         repo::compute::last_cron_runs(&state.db, &cron).await?.into_iter().map(|r| (r.runtime_id, r)).collect()
     };
-    let now = OffsetDateTime::now_utc();
-    Ok(runtimes
-        .iter()
-        .map(|rt| {
-            runtime_view(
-                &state.config.compute,
-                state.config.public_edge_port,
-                env,
-                rt,
-                &instances,
-                runs.get(&rt.id),
-                now,
-            )
-        })
-        .collect())
+    let (compute, edge_port, now) = (&state.config.compute, state.config.public_edge_port, OffsetDateTime::now_utc());
+    let mut views = Vec::with_capacity(runtimes.len());
+    for env in envs {
+        for rt in runtimes.iter().filter(|rt| rt.environment_id == env.id) {
+            views.push(runtime_view(compute, edge_port, env, rt, &instances, runs.get(&rt.id), now));
+        }
+    }
+    Ok(views)
 }
 
 async fn compute_env(state: &AppState, environment_id: Uuid) -> AppResult<EnvRow> {
@@ -488,27 +486,45 @@ async fn compute_env(state: &AppState, environment_id: Uuid) -> AppResult<EnvRow
 
 /// [`environment_access`] for compute: the environment as compute needs it
 /// and the caller's access, from one read of the row (404 if invisible).
+///
+/// `service_id`: what the call is about. One of an add-on runs in an environment of its own, and it is
+/// reached through the one that the add-on is in. That other id is nobody's to know.
 pub(super) async fn compute_access(
     state: &AppState,
     caller: &Caller,
     environment_id: Uuid,
+    service_id: Option<Uuid>,
 ) -> AppResult<(EnvRow, Access)> {
-    let env = compute_env(state, environment_id).await?;
-    let access = workspace_access(&state.db, &caller.principal, env.workspace_id).await?;
-    access.ensure_project_visible(env.project_id)?;
+    let env = repo::compute::environment_of(&state.db, environment_id, service_id).await?;
+    let env = env.filter(|env| env.shown_id() == environment_id).ok_or_else(AppError::not_found)?;
+    let access = access_in(state, caller, &env).await?;
     Ok((env, access))
 }
 
+async fn access_in(state: &AppState, caller: &Caller, env: &EnvRow) -> AppResult<Access> {
+    let access = workspace_access(&state.db, &caller.principal, env.workspace_id).await?;
+    access.ensure_project_visible(env.shown_project())?;
+    Ok(access.within(env.project_id))
+}
+
+/// The project's own first, and then those of its add-ons.
 pub async fn list_runtimes(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<Vec<ServiceRuntime>> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let envs = repo::compute::environment_with_addons(&state.db, environment_id).await?;
+    let env = envs.first().filter(|env| env.shown_id() == environment_id).ok_or_else(AppError::not_found)?;
+    let access = access_in(state, caller, env).await?;
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
-    runtime_views(state, &env).await
+    runtime_views(state, &envs).await
+}
+
+async fn runtime_view_of(state: &AppState, env: &EnvRow, service_id: Uuid) -> AppResult<ServiceRuntime> {
+    let views = runtime_views(state, std::slice::from_ref(env)).await?;
+    views.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
 }
 
 async fn one_runtime(state: &AppState, environment_id: Uuid, service_id: Uuid) -> AppResult<ServiceRuntime> {
     let env = compute_env(state, environment_id).await?;
-    runtime_views(state, &env).await?.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
+    runtime_view_of(state, &env, service_id).await
 }
 
 pub async fn get_runtime(
@@ -517,10 +533,10 @@ pub async fn get_runtime(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<ServiceRuntime> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
-    runtime_views(state, &env).await?.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
+    runtime_view_of(state, &env, service_id).await
 }
 
 pub async fn list_runs(
@@ -529,7 +545,7 @@ pub async fn list_runs(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<Vec<CronRun>> {
-    let (env, access) = environment_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
@@ -600,11 +616,16 @@ impl RuntimeChange {
 }
 
 /// Shape and absolute ranges (`422 validation_failed`).
-fn parse_change(req: &UpdateRuntimeRequest, kind: ServiceKind, config: &ServiceConfig) -> AppResult<RuntimeChange> {
+fn parse_change(
+    env: &EnvRow,
+    req: &UpdateRuntimeRequest,
+    kind: ServiceKind,
+    config: &ServiceConfig,
+) -> AppResult<RuntimeChange> {
     let mut errors = Vec::new();
     let mut change = RuntimeChange::default();
     if let Some(replicas) = req.replicas {
-        if (0..=i64::from(max_replicas(kind, config))).contains(&replicas) {
+        if (0..=i64::from(max_replicas(env, kind, config))).contains(&replicas) {
             change.replicas = i32::try_from(replicas).ok();
         } else {
             errors.push(FieldError::new("replicas", "out_of_range"));
@@ -1027,7 +1048,7 @@ pub async fn update_runtime(
     service_id: Uuid,
     req: UpdateRuntimeRequest,
 ) -> AppResult<Outcome<ServiceRuntime>> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     access.require_in_project(Action::RuntimeWrite, env.project_id)?;
     ensure_enabled(state)?;
     // Humans need admin on production; tokens are held for approval there.
@@ -1035,7 +1056,7 @@ pub async fn update_runtime(
         access.require_in_project(Action::RuntimeWriteProduction, env.project_id)?;
     }
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
-    let mut change = parse_change(&req, rt.kind, &ServiceConfig::from_stored(&rt.config))?;
+    let mut change = parse_change(&env, &req, rt.kind, &ServiceConfig::from_stored(&rt.config))?;
     size_change(state, &env, &rt, &req, &mut change).await?;
     check_tier(crate::limits::app(&state.config, rt.tier), &change)?;
     let audit = AuditCtx::from_caller(caller);
@@ -1097,7 +1118,7 @@ pub async fn remove_runtime(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<Outcome<()>> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     access.require_in_project(Action::RuntimeRemove, env.project_id)?;
     ensure_enabled(state)?;
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
@@ -1165,7 +1186,7 @@ pub async fn run_now(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<Outcome<()>> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     access.require_in_project(Action::DeploymentWrite, env.project_id)?;
     ensure_enabled(state)?;
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
@@ -1196,7 +1217,7 @@ pub async fn pause(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<ServiceRuntime> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     access.require_in_project(Action::DeploymentWrite, env.project_id)?;
     ensure_enabled(state)?;
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
@@ -1230,7 +1251,7 @@ pub async fn pause(
         Effects::default()
     };
     effects.commit(state, tx).await?;
-    runtime_views(state, &env).await?.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
+    runtime_view_of(state, &env, service_id).await
 }
 
 /// `POST /v1/environments/{id}/services/{service_id}/resume`: the owner's click that brings
@@ -1242,7 +1263,7 @@ pub async fn resume(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<ServiceRuntime> {
-    let (env, access) = compute_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
     access.require_in_project(Action::DeploymentWrite, env.project_id)?;
     ensure_enabled(state)?;
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
@@ -1269,11 +1290,12 @@ pub async fn resume(
         Effects::default()
     };
     effects.commit(state, tx).await?;
-    runtime_views(state, &env).await?.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
+    runtime_view_of(state, &env, service_id).await
 }
 
 /// `POST /v1/environments/{id}/restart`: a rolling restart with the same
-/// images and the current variables. Never needs approval.
+/// images and the current variables. Never needs approval. Without names it is
+/// the project's own code, and an add-on goes on.
 pub async fn restart(state: &AppState, caller: &Caller, environment_id: Uuid, req: RestartRequest) -> AppResult<()> {
     let (env_ref, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::DeploymentWrite, env_ref.project_id)?;
@@ -1291,7 +1313,16 @@ pub async fn restart(state: &AppState, caller: &Caller, environment_id: Uuid, re
     };
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
-    let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
+    let environment_id = match only.as_deref() {
+        None | Some([]) => env_ref.id,
+        Some(ids) => {
+            // An add-on has deployments of its own: nothing else restarts with it.
+            let run_in = repo::compute::environments_of(&mut *tx, env_ref.id, ids).await?;
+            let &[id] = &run_in[..] else { return Err(AppError::field("service_ids", "conflict")) };
+            id
+        }
+    };
+    let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
     let deployment =
         deployments::restart_locked(&mut tx, state, &env, only.as_deref(), &audit.actor, true, Lost::Refused)
             .await?
@@ -1366,7 +1397,9 @@ pub async fn admin_update_runtime(
 
     let audit = AuditCtx::from_caller(operator);
     let mut tx = state.db.begin().await?;
-    let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
+    let env = repo::compute::environment_of(&mut *tx, environment_id, Some(service_id)).await?;
+    let env = env.filter(|env| env.shown_id() == environment_id).ok_or_else(AppError::not_found)?;
+    let env = repo::compute::lock_environment(&mut tx, env.id).await?.ok_or_else(AppError::not_found)?;
     let rt = repo::compute::runtime(&mut *tx, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     let new_tier = tier.unwrap_or(rt.tier);
     let limits = state.config.compute.tier(new_tier);
@@ -1400,7 +1433,8 @@ pub async fn admin_update_runtime(
     .await?;
     // Resources and the sandbox come with new instances: the controller
     // replaces the running ones (make-before-break).
-    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    let environment_id = env.id;
+    Effects { attention: vec![environment_id], ..Effects::default() }.commit(state, tx).await?;
     one_runtime(state, environment_id, service_id).await
 }
 
@@ -1510,7 +1544,7 @@ pub async fn project_summary(
     let database = databases.iter().find(|d| d.environment_id == Some(env.id)).cloned();
 
     let compute = if state.config.compute.enabled() && access.allows_in_project(Action::ComputeRead, project.id) {
-        let views = runtime_views(state, &env).await?;
+        let views = runtime_views(state, std::slice::from_ref(&env)).await?;
         let rows = repo::compute::summary_deployments(&state.db, env.id, env.active_deployment_id).await?;
         let deployment = |row: &repo::compute::SummaryDeploymentRow| SummaryDeployment {
             id: row.id,

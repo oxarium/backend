@@ -391,6 +391,15 @@ impl Access {
         }
     }
 
+    /// The same access, for a project that is a part of the one that the caller has been let into: an add-on's.
+    #[must_use]
+    pub fn within(mut self, id: Uuid) -> Self {
+        if let Grant::Token { project_id: Some(pinned), .. } = &mut self.grant {
+            *pinned = id;
+        }
+        self
+    }
+
     /// Checks a workspace-level action (`403 forbidden` when not allowed).
     pub fn require(&self, action: Action) -> AppResult<()> {
         let rule = rule(action);
@@ -687,5 +696,10 @@ mod tests {
             Some(ErrorCode::NotFound)
         );
         assert!(pinned.allows_in_project(ComputeRead, project) && !pinned.allows_in_project(ComputeRead, ws));
+        // Within an add-on of that project it has the same rights, and it is a token of no more than one project still.
+        let addon = Uuid::now_v7();
+        let within = pinned.clone().within(addon);
+        assert!(within.allows_in_project(DeploymentWrite, addon) && !within.allows_in_project(ComputeRead, project));
+        assert!(!within.allows(PlanRead) && read.clone().within(addon).allows_in_project(ComputeRead, project));
     }
 }

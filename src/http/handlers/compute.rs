@@ -22,7 +22,7 @@ use crate::service::variables::Outcome;
 use crate::service::workspaces::ConfirmNameRequest;
 use crate::service::{compute, deployments, domains, logs, registry, settings};
 use crate::state::AppState;
-use crate::validation::Validator;
+use crate::validation::{Validator, parse_uuid};
 
 fn held<T: serde::Serialize>(outcome: Outcome<T>) -> Response {
     match outcome {
@@ -202,6 +202,7 @@ pub async fn admin_update_runtime(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct DeploymentsQuery {
+    addon_id: Option<String>,
     status: Option<String>,
     limit: Option<String>,
     cursor: Option<String>,
@@ -223,8 +224,15 @@ pub async fn list_deployments(
         }
         parsed
     });
+    let addon_id = query.addon_id.as_deref().filter(|id| !id.is_empty()).and_then(|id| {
+        let parsed = parse_uuid(id);
+        if parsed.is_none() {
+            v.error("addon_id", "invalid_format");
+        }
+        parsed
+    });
     v.finish()?;
-    Ok(Json(deployments::list(&state, &caller, environment_id, status, page).await?))
+    Ok(Json(deployments::list(&state, &caller, environment_id, addon_id, status, page).await?))
 }
 
 pub async fn create_deployment(
