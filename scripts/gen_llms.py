@@ -37,6 +37,13 @@ CONCEPTS = """\
 - **Database**: managed Postgres, one per environment, reached through the DB router (no public
   endpoint). Roles: `migration` (DDL, migrations), `app` (DML), `readonly`. Migrations run as
   part of a release.
+- **Repository**: the Git repository that a project may be linked to; an admin links it in the dashboard. The
+  server fetches and builds it: with every push once its host tells the server of them, and with
+  `oxa deploy --from-git`.
+- **Add-on**: Redis, MySQL and others of the app store beside a project's own services, with backups of its
+  own. Its address and its password are variables of the environment.
+- **Disk**: a folder of a service that is there again after a deployment. Those of production are backed up
+  each night.
 - **Workspace DB**: the workspace's own database for end users (`auth.*`), balances (`ledger.*`)
   and payments (`billing.*`). Projects read it through views (`auth.users_view`,
   `ledger.balances_view`, …), never the tables.
@@ -64,8 +71,9 @@ RUNS = """\
   `OXARIUM_ENVIRONMENT`, `OXARIUM_ENVIRONMENT_KIND`, `OXARIUM_PROJECT_ID`, `OXARIUM_SERVICE`,
   `OXARIUM_DEPLOYMENT_ID` and, when known, `OXARIUM_GIT_SHA`. A changed variable is taken with the next
   deployment or restart. A service whose build leaves only files gets none.
-- **What it writes to its disk** can be gone at the next start: what has to stay goes into the
-  database or an object storage.
+- **What it writes beside its code** is gone with the next deployment, and after it has slept. What has to
+  stay goes into the database, into an object storage, or onto a disk (`disks` below; such a service runs as
+  one instance).
 - **It may sleep** when nobody uses it, and wakes with the next request, which waits meanwhile.
   `worker` never sleeps.
 - **It is asked to end with `SIGTERM`**, and ended 10 seconds later.
@@ -79,14 +87,30 @@ the build is found out as below. These are its keys; an unknown one fails the de
 {config}
 ```
 
-What is built when nothing names a `builder`, the first line that fits (a build variable has to be named
-in `build_env`):
+What is built when nothing names a `builder`, the first line that fits:
 
 {detection}
 
+Of a project that it builds the server reads the code, its example of a `.env` and its framework, and sees to
+what nobody has to be asked for. Neither do it by hand nor ask the user for it:
+
+- **a database**, when the code works with PostgreSQL and the environment has none. The project's own names
+  for the parts of its address (`DB_HOST`, `DB_PASSWORD` …) become variables like `DATABASE_URL`;
+- **its tables**: what the framework has for that (`prisma migrate deploy`, `php artisan migrate`,
+  `manage.py migrate` …) is the release command, unless `[release]` names another;
+- **random keys** (`SECRET_KEY`, `JWT_SECRET`, `AUTH_SECRET` …), made once. A key of somebody else, such as
+  `STRIPE_SECRET_KEY`, never;
+- **its own address** under the names that the code has for it (`APP_URL`, `NEXTAUTH_URL`,
+  `ALLOWED_HOSTS` …), while it is built and while it runs;
+- **a disk** for a file of SQLite, with the first deployment of the service.
+
+A variable that is set already is never touched. What a person has to decide stands in `needs` of the
+deployment (`oxa deployments show`, `deploy_status`): values that nobody has set, an add-on that the code
+works with, a disk to give, a variable that the build does not see.
+
 A server whose `GET /v1/meta` does not list `builds` builds nothing itself: `oxa deploy` then builds on
-your machine, with Docker. There it knows lines 2, 3 and 5, each with npm's `package-lock.json`;
-everything else needs a `Dockerfile`.
+your machine, with Docker. There it knows Next.js, Vite and Node.js, each with npm's `package-lock.json`;
+everything else needs a `Dockerfile`, and none of the above is seen to.
 """
 
 
@@ -206,6 +230,8 @@ def mcp_tools():
             continue
         with open(os.path.join(CLI, "src", "mcp", name), encoding="utf-8") as f:
             for tool, desc in pattern.findall(f.read()):
+                # A backslash at the end of a line: Rust leaves it out, with the space before the next word.
+                desc = re.sub(r"\\\n\s*", "", desc)
                 tools.append((tool, re.sub(r"\s+", " ", desc.replace('\\"', '"'))))
     return sorted(set(tools))
 

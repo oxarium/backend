@@ -17,6 +17,13 @@ The platform documentation for agents in one file: concepts, how an app runs, ap
 - **Database**: managed Postgres, one per environment, reached through the DB router (no public
   endpoint). Roles: `migration` (DDL, migrations), `app` (DML), `readonly`. Migrations run as
   part of a release.
+- **Repository**: the Git repository that a project may be linked to; an admin links it in the dashboard. The
+  server fetches and builds it: with every push once its host tells the server of them, and with
+  `oxa deploy --from-git`.
+- **Add-on**: Redis, MySQL and others of the app store beside a project's own services, with backups of its
+  own. Its address and its password are variables of the environment.
+- **Disk**: a folder of a service that is there again after a deployment. Those of production are backed up
+  each night.
 - **Workspace DB**: the workspace's own database for end users (`auth.*`), balances (`ledger.*`)
   and payments (`billing.*`). Projects read it through views (`auth.users_view`,
   `ledger.balances_view`, …), never the tables.
@@ -42,8 +49,9 @@ The platform documentation for agents in one file: concepts, how an app runs, ap
   `OXARIUM_ENVIRONMENT`, `OXARIUM_ENVIRONMENT_KIND`, `OXARIUM_PROJECT_ID`, `OXARIUM_SERVICE`,
   `OXARIUM_DEPLOYMENT_ID` and, when known, `OXARIUM_GIT_SHA`. A changed variable is taken with the next
   deployment or restart. A service whose build leaves only files gets none.
-- **What it writes to its disk** can be gone at the next start: what has to stay goes into the
-  database or an object storage.
+- **What it writes beside its code** is gone with the next deployment, and after it has slept. What has to
+  stay goes into the database, into an object storage, or onto a disk (`disks` below; such a service runs as
+  one instance).
 - **It may sleep** when nobody uses it, and wakes with the next request, which waits meanwhile.
   `worker` never sleeps.
 - **It is asked to end with `SIGTERM`**, and ended 10 seconds later.
@@ -58,14 +66,15 @@ the build is found out as below. These are its keys; an unknown one fails the de
 kind = "web"
 root = "apps/web"                 # default "."
 # All optional; detection fills what is missing.
-builder = "auto"                  # auto | dockerfile | nextjs | vite | static | node | bun | go | rust | python
+builder = "auto"                  # auto | dockerfile | php | nextjs | vite | static | node | bun | go | rust | python
 dockerfile = "Dockerfile"         # builder = dockerfile
 build = "pnpm build"
 start = "node server.js"
 output = "dist"                   # static output directory
 port = 8080                       # the app must listen on $PORT; this is its value
-build_env = ["NEXT_PUBLIC_API_URL"]   # variables visible to the build (never managed ones)
+build_env = ["SENTRY_AUTH_TOKEN"] # variables that the build sees too (never managed ones); public names always are
 health = { path = "/healthz", interval_s = 10, timeout_s = 2, start_timeout_s = 60 }
+disks = { data = "/data" }        # what stays over deployments: name → folder (0.2.0, "Disks")
 
 [services.api]
 kind = "api"
@@ -94,24 +103,42 @@ command = "npx prisma migrate deploy"   # optional, runs once per deployment bef
 service = "api"                         # image it runs in
 ```
 
-What is built when nothing names a `builder`, the first line that fits (a build variable has to be named
-in `build_env`):
+What is built when nothing names a `builder`, the first line that fits:
 
-| Order | Signal | Builder | Build | Start | Runtime |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `Dockerfile` | `dockerfile` | the Dockerfile | its `CMD` | container |
-| 2 | `package.json` depends on `next` | `nextjs` | `next build` (standalone output) | `node server.js` (fixed: `start` in `oxarium.toml` is `config_invalid` for this builder) | container |
-| 3 | `package.json` depends on `vite`, no `start` script | `vite` | `vite build` | — | static (`dist`) |
-| 4 | `package.json` with `bun.lock*` | `bun` | `build` script if present | `start` script | container |
-| 5 | `package.json` | `node` | `build` script if present | `start` script | container |
-| 6 | `go.mod` | `go` | `go build` of the main package | the binary | container |
-| 7 | `Cargo.toml` | `rust` | `cargo build --release` | the binary | container |
-| 8 | `pyproject.toml` or `requirements.txt` | `python` | install dependencies | `start` from `oxarium.toml` (required) | container |
-| 9 | `index.html` | `static` | — | — | static (`.`) |
+| Order | Signal | Builder | What answers, without a `start` | Runtime |
+| --- | --- | --- | --- | --- |
+| 1 | `Dockerfile` | `dockerfile` | its `CMD` | container |
+| 2 | `index.php` in `public`, `web`, `webroot`, `public_html`, `htdocs` or at the top | `php` | Apache with PHP, on that folder | container |
+| 3 | `manage.py` | `python` | gunicorn on the project's `wsgi`, daphne with Channels | container |
+| 4 | `package.json` depends on `next` | `nextjs` | `node server.js` (fixed: `start` in `oxarium.toml` is `config_invalid` for this builder) | container |
+| 5 | `package.json` whose build leaves pages: Vite, Astro, SvelteKit with `adapter-static`, Angular, Docusaurus, VitePress, Gatsby, Eleventy, Hexo, Create React App, Vue CLI, Expo, React Router without its server | `vite` | — | static (the framework's folder) |
+| 6 | any other `package.json` | `bun` with `bun.lock*`, else `node` | the `start` script, else the framework's server (Nuxt, SvelteKit, Astro, Angular, TanStack Start, SolidStart, NestJS, AdonisJS, Remix …) | container |
+| 7 | `go.mod` | `go` | its one program, at the top or below `cmd` | container |
+| 8 | `Cargo.toml` | `rust` | the binary that `cargo run` takes | container |
+| 9 | `requirements.txt`, `pyproject.toml`, `Pipfile`, `setup.py` or `uv.lock` | `python` | `web:` of the `Procfile`, else the server for the app that FastAPI, Flask, Streamlit, Gradio … make, else `main.py` and its like | container |
+| 10 | `composer.json` or `*.php` | `php` | Apache with PHP | container |
+| 11 | `index.html` | `static` | — | static (`.`) |
+
+Of a project that it builds the server reads the code, its example of a `.env` and its framework, and sees to
+what nobody has to be asked for. Neither do it by hand nor ask the user for it:
+
+- **a database**, when the code works with PostgreSQL and the environment has none. The project's own names
+  for the parts of its address (`DB_HOST`, `DB_PASSWORD` …) become variables like `DATABASE_URL`;
+- **its tables**: what the framework has for that (`prisma migrate deploy`, `php artisan migrate`,
+  `manage.py migrate` …) is the release command, unless `[release]` names another;
+- **random keys** (`SECRET_KEY`, `JWT_SECRET`, `AUTH_SECRET` …), made once. A key of somebody else, such as
+  `STRIPE_SECRET_KEY`, never;
+- **its own address** under the names that the code has for it (`APP_URL`, `NEXTAUTH_URL`,
+  `ALLOWED_HOSTS` …), while it is built and while it runs;
+- **a disk** for a file of SQLite, with the first deployment of the service.
+
+A variable that is set already is never touched. What a person has to decide stands in `needs` of the
+deployment (`oxa deployments show`, `deploy_status`): values that nobody has set, an add-on that the code
+works with, a disk to give, a variable that the build does not see.
 
 A server whose `GET /v1/meta` does not list `builds` builds nothing itself: `oxa deploy` then builds on
-your machine, with Docker. There it knows lines 2, 3 and 5, each with npm's `package-lock.json`;
-everything else needs a `Dockerfile`.
+your machine, with Docker. There it knows Next.js, Vite and Node.js, each with npm's `package-lock.json`;
+everything else needs a `Dockerfile`, and none of the above is seen to.
 
 ## Approvals
 
@@ -136,6 +163,9 @@ Requests from API tokens for these actions are held for a human decision (`202` 
 - `app.backup`
 - `app.backup_settings`
 - `app.restore`
+- `addon.add`
+- `addon.change`
+- `addon.remove`
 - `user.ban`
 - `user.unban`
 - `billing.connection`
@@ -236,7 +266,8 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `oxa db sessions`: Temporary logins: list (default), create or revoke
 - `oxa db tunnel`: Forward 127.0.0.1:<port> to the database through the API, for psql and GUI tools
 - `oxa db workspace`: The workspace's shared Workspace DB (read-only; admins manage it in the dashboard)
-- `oxa deploy`: Deploy the linked directory: upload the source, or images built elsewhere or here
+- `oxa deploy`: Deploy the linked directory (its source, or images built elsewhere or here), or the linked Git repository
+- `oxa repository`: The Git repository that the project is linked to, and the last push that arrived
 - `oxa apps`: Apps: search the app store, install one, or a compose file of your own
 - `oxa apps show`: One app and what it asks for; without a name, the app of the selected project
 - `oxa apps install`: Install an app as a project of its own: one of the store, or a compose file (-f)
@@ -244,6 +275,23 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `oxa apps backups`: The backups of the app: one each night, one before each update
 - `oxa apps backup`: Back up the app now
 - `oxa apps restore`: Bring a backup of the app back, with the version of it that ran at that time
+- `oxa addons`: Add-ons: Redis, MySQL and others of the app store, beside a project's own services
+- `oxa addons list`: What was added to the environment, and what it gives to the project's services [the default]
+- `oxa addons add`: Add one: its services, its disks and its variables. Nothing of the project restarts
+- `oxa addons show`: One add-on: its variables, its settings, its disks and how it is
+- `oxa addons set`: Change its settings (that restarts it, and nothing else), or whether previews get one
+- `oxa addons rename`: Give its variables other names in the project, or parts of its address the names that the code has for them
+- `oxa addons backups`: Its backups: each night, before every update, and by hand
+- `oxa addons backup`: Back it up now
+- `oxa addons restore`: Bring a backup of it back, with the version that ran at that time
+- `oxa addons update`: Take the newest version of the app store, never another main version of a database
+- `oxa addons remove`: Remove it: its variables go at once, its disks a day later
+- `oxa addons recover`: Bring a removed one back with its data, for a day
+- `oxa disks`: The disks of a project's own services: what is there again after a deployment, and its backups
+- `oxa disks list`: The disks of the environment, how much is on each, and whether a service still uses it [the default]
+- `oxa disks backups`: The backups of the disks in production: one each night, and by hand
+- `oxa disks backup`: Back up the disks now
+- `oxa disks restore`: Bring a backup of the disks back, with the deployment that ran at that time. A database stays as it is
 - `oxa deployments`: Deployments of an environment
 - `oxa deployments list`: List deployments, newest first
 - `oxa deployments show`: Status, builds and the plan (images, pending migrations) of one deployment
@@ -300,6 +348,9 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 
 ## MCP tools (`oxa mcp`)
 
+- `addons_add`: Add Redis, MySQL or the like from the app store to a project. Production waits for approval.
+- `addons_list`: List what was added to a project, such as Redis: its variables, settings, state and updates.
+- `addons_update`: Take an add-on's newest version, or change its settings, variable names or what previews get.
 - `alerts_list`: List alerts, firing first: failed deploys and databases, crash loops, cron jobs, a full disk.
 - `analytics_attribution`: Analytics v2 attribution: purchases (or a goal) and revenue by source, campaign or landing page.
 - `analytics_funnel`: Analytics v2 funnel: conversion and time between ordered steps, per visitor or user.
@@ -312,11 +363,11 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `analytics_sql`: Analytics v2 read-only SQL: one SELECT over this environment's events view.
 - `analytics_user`: Analytics v2 users: identified users seen in a range, or with user_id one user's timeline.
 - `approvals_list`: List approval requests, newest first. Only a human can approve or reject, in the dashboard.
-- `apps_backup`: Back up an app now, while it goes on. Waits for approval.
-- `apps_backups`: List the backups of an app, why none are made, the last restore and how long it can be undone.
+- `apps_backup`: Back up an app, or a project's own disks, now, while it goes on. Waits for approval.
+- `apps_backups`: List the backups of an app or a project's own disks, why none are made, and the last restore.
 - `apps_check`: What installing an app or a compose file, or updating a project's app, would create and still needs.
 - `apps_install`: Install an app of the store, or a compose file, as a new project. Usually waits for approval.
-- `apps_restore`: Restart an app from one of its backups, or undo the last restore (24 hours). Waits for approval.
+- `apps_restore`: Bring back a backup of an app or of a project's own disks, or undo that. Waits for approval.
 - `apps_search`: Search the app store: apps that install as a project of their own. With `app`: one app and its questions.
 - `apps_update`: Update a project's app to the newest version, or to a changed compose file. Usually waits for approval.
 - `attribute_define`: Define a user attribute for the project or the whole workspace.
@@ -338,18 +389,19 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `db_restore`: Restore a database in place to a time or backup; later changes are lost. Needs confirm_ref.
 - `db_schema`: List schemas, tables and columns of an environment's database.
 - `deploy_cancel`: Cancel a deployment that has not started releasing.
-- `deploy_create`: Deploy to an environment: images by digest, or upload the directory's source. Production may wait for approval.
+- `deploy_create`: Deploy images by digest, the directory's source or the linked repository. Production may wait for approval.
 - `deploy_list`: List deployments of an environment, newest first.
 - `deploy_promote`: Release a ready deployment to another environment (default production) without rebuilding.
 - `deploy_rollback`: Return an environment to an earlier ready deployment (same images). Never undoes a migration.
 - `deploy_status`: Status of a deployment: builds, the plan (images, pending migrations), failure reason, approval.
+- `disks_list`: List the disks of a project's own services: folder, size, whether they are used and backed up.
 - `domains_list`: List hostnames of an environment with their state and the DNS records they need.
 - `env_create_preview`: Create a preview environment in a project.
 - `env_delete`: Delete a preview environment and all its variables. Production cannot be deleted.
 - `env_list`: List environments of a project (production first) with variable counts.
 - `envvar_delete`: Delete a variable. On production the change is held for human approval.
 - `envvar_list`: List variable keys of an environment. Values are write-only and never returned.
-- `envvar_set`: Create or replace a variable. On production the change is held for human approval and \ not applied until approved.
+- `envvar_set`: Create or replace a variable. On production the change is held for human approval and not applied until approved.
 - `ledger_adjust`: Credit or debit a user's balance by hand, with a reason. Held for approval for tokens.
 - `ledger_balance`: Balances of a ledger, largest first, or one user's balance in every ledger.
 - `logs_query`: Read recent runtime log lines of an environment, filtered by service, deployment, time or text.
@@ -358,6 +410,7 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `migration_status`: An import's state, report and next step; waits up to wait_seconds for it to settle.
 - `project_create`: Create a project. A production environment is created with it.
 - `project_list`: List projects in the workspace.
+- `repository_get`: The Git repository a project is linked to: address, branch, deploy key, the last push that arrived.
 - `services_exec`: Run one command in a running service and get what it prints. On production it waits for approval.
 - `services_list`: List what an environment runs: services with status, URL, replicas, resources, instances.
 - `services_update`: Change replicas, CPU, memory, sleep or public access of a service in an environment.
@@ -366,6 +419,23 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 ## API operations
 
 Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limit`.
+
+### addons
+
+- `DELETE /v1/addons/{addon_id}`: Remove it (admin+). Requires typing its name
+- `GET /v1/addons/{addon_id}`: One of them
+- `PATCH /v1/addons/{addon_id}`: Its settings, the names of its variables, and whether previews get one (developer+, in production admin+)
+- `GET /v1/addons/{addon_id}/backups`: The backups of its disks, as `GET /v1/projects/{project_id}/app/backups`
+- `PATCH /v1/addons/{addon_id}/backups`: Which disks are backed up, and how, as for an app (admin+)
+- `POST /v1/addons/{addon_id}/backups`: Back up its disks now, as for an app (developer+, in production admin+)
+- `POST /v1/addons/{addon_id}/recover`: Bring a removed one back with its data, until `purge_at` (admin+)
+- `DELETE /v1/addons/{addon_id}/restore`: Take the last restore back, until `undo_until` (developer+, in production admin+)
+- `POST /v1/addons/{addon_id}/restore`: Back to one of its backups, as for an app (developer+, in production admin+)
+- `POST /v1/addons/{addon_id}/update`: Deploy the catalogue's newest revision (developer+, in production admin+)
+- `POST /v1/addons/{addon_id}/variables/reveal`: The variables that it gives, with their passwords (admin+, people only)
+- `GET /v1/environments/{environment_id}/addons`: What was added to the environment from the catalogue, such as Redis or MySQL, by name
+- `POST /v1/environments/{environment_id}/addons`: Add one (developer+, in production admin+)
+- `POST /v1/environments/{environment_id}/addons/check`: What adding it would create, and what it would be called (who may add it)
 
 ### alerts
 
@@ -599,11 +669,14 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `POST /v1/admin/github/app/manifest`: Hand-off page that submits the app manifest to GitHub (operators, a browser form post)
 - `POST /v1/github/installations`: Link an installation after GitHub redirected back (humans only)
 - `DELETE /v1/projects/{project_id}/repository`: Unlink (deployments and environments stay)
-- `GET /v1/projects/{project_id}/repository`: The linked GitHub repository (404 if none)
-- `PUT /v1/projects/{project_id}/repository`: Link a repository of one of the workspace's GitHub installations (admin+, humans only)
+- `GET /v1/projects/{project_id}/repository`: The linked repository (404 if none)
+- `PUT /v1/projects/{project_id}/repository`: Link a repository (admin+, humans only)
+- `DELETE /v1/projects/{project_id}/repository/host-key`: Forget the Git server's key, the next build learns it again (admin+, humans only)
+- `POST /v1/projects/{project_id}/repository/webhook-secret`: Make a new secret for the webhook of a repository linked by its address (admin+, humans only; ends the old one)
 - `GET /v1/workspaces/{workspace_id}/github/installations`: GitHub App installations linked to the workspace, and the URL to add one
 - `DELETE /v1/workspaces/{workspace_id}/github/installations/{installation_id}`: Unlink the installation (repository links that use it are removed)
 - `GET /v1/workspaces/{workspace_id}/github/installations/{installation_id}/repositories`: Repositories the installation can access
+- `POST /webhooks/git/{link_id}`: A push to a repository that is linked by its address (0.2.0)
 - `POST /webhooks/github`: GitHub App webhook receiver
 
 ### imports
@@ -693,6 +766,8 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 ### services
 
 - `GET /v1/compute/sizes`: The compute size catalog (compute.md "Compute sizes"), with availability on a workspace's plan
+- `GET /v1/environments/{environment_id}/disks`: The disks of the project's own services in this environment, also those that none uses any more
+- `DELETE /v1/environments/{environment_id}/disks/{disk_id}`: Delete a disk that no service uses any more (admin+, people only). Requires typing its name; gone after 24 hours
 - `POST /v1/environments/{environment_id}/restart`: Rolling restart with the same images and the current variables
 - `GET /v1/environments/{environment_id}/services`: What this environment runs of each service (image, instances, URL, settings)
 - `DELETE /v1/environments/{environment_id}/services/{service_id}`: Stop running the service in this environment (admin+; the definition stays)
@@ -807,6 +882,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### unauthenticated
 
 - 401: `POST /webhooks/github` with a bad signature, or while no app is registered (compute)
+- 401: `POST /webhooks/git/{link_id}` without a proof or with a wrong one / for no link (compute)
 
 ### invalid_credentials
 
@@ -837,6 +913,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 - 404: user of another workspace, or unknown (auth)
 - 404: product inactive or unknown (billing)
 - 404: ledger unknown or out of the project's scope (billing)
+- 404: `POST /webhooks/git/{link_id}` without a proof or with a wrong one / for no link (compute)
 
 ### conflict
 
@@ -930,6 +1007,8 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### volume_in_use
 
 - 409: `DELETE /v1/projects/{id}/app/volumes/{id}` (apps)
+- 409: `DELETE /v1/environments/{id}/disks/{disk_id}` (compute)
+- 409: delete a disk that a service uses (compute)
 
 ### backup_running
 
@@ -937,7 +1016,11 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 ### disks_lost
 
-- See the operation's own description in the API reference.
+- 409: `DELETE /v1/addons/{id}` (addons)
+
+### addon_limit_reached
+
+- 409: `POST /v1/environments/{id}/addons` (addons)
 
 ### service_not_running
 
@@ -1008,6 +1091,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### builds_unavailable
 
 - 409: source needs a build and no builder exists (compute)
+- 409: linking a repository by its address on a server that cannot build one (compute)
 
 ### source_too_large
 
@@ -1181,6 +1265,10 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### payload_too_large
 
 - See the operation's own description in the API reference.
+
+### request_timeout
+
+- 408: requests whose body is still arriving (auth)
 
 ### disk_full
 
