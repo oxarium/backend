@@ -1,8 +1,9 @@
 //! Where builds run, and what one may use there (compute.md "Where builds run" and "Limits of a `build` instance").
 //!
 //! A server of the pool `builder` is there for builds. On the one that has the console and the apps a build is a guest:
-//! it gets a part of the memory, and never more than is free when it begins.
+//! it gets a part of the memory, and never more memory or disk than is free when it begins.
 
+use crate::apps::restores::reserve;
 use crate::config::{ComputeConfig, Sandbox};
 use crate::fleet::{GIT_SINCE, agent_knows};
 use crate::repo::builds::Place;
@@ -17,6 +18,12 @@ const MEMORY_MAX: i64 = 8192 * MIB;
 const MEMORY_MIN: i64 = 512 * MIB;
 /// What it leaves of the free memory.
 const LEFT_FREE: i64 = 128 * MIB;
+/// The most that a build fills of a server's disk. Linkwarden, the largest that was tried, fills 8.1 GiB, Umami 5.3.
+const DISK_MAX: i64 = 16 << 30;
+/// Without this much none begins: a new Next.js project fills 1.7 GiB while it is built.
+const DISK_MIN: i64 = 2 << 30;
+/// The same where the server has not said how full its disk is.
+const DISK_UNKNOWN: i64 = 4 << 30;
 
 /// Why nothing is built here. The first of them is the nearest to a server that builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,8 +128,7 @@ fn limits(c: &ComputeConfig, node: &Place) -> Result<Limits, CannotBuild> {
             // Two fifths of the server, in steps of 16 MiB.
             memory_bytes: (node.memory_bytes / 5 * 2).clamp(384 * MIB, MEMORY_MAX) / (16 * MIB) * (16 * MIB),
             cpu_millis: node.cpu_millis.clamp(1000, 4000),
-            // A new Next.js project fills 1.7 GiB while it is built.
-            disk_bytes: 4 << 30,
+            disk_bytes: DISK_MAX,
             pids: 512,
             weight: 10,
             concurrent: 1,
@@ -141,51 +147,82 @@ fn begins_with(limits: &Limits) -> i64 {
     limits.memory_bytes.min(MEMORY_MIN) + LEFT_FREE
 }
 
+/// What is free on a node's disk, and what of it no build gets: with less the databases there take no more writes, and
+/// the image that comes out of the build needs its place too.
+fn disk(node: &Place, limits: &Limits) -> Option<(i64, i64)> {
+    let (used, free) = (node.disk_used?, node.disk_free?);
+    (used + free > 0).then(|| (free, reserve(used + free) + limits.max_image_bytes))
+}
+
 /// The first of these nodes that has room for a build, and what it may use there now. In the pool `builder` builds
 /// have only each other; elsewhere they get what is free.
 pub fn room<'a>(c: &ComputeConfig, nodes: &'a [Place]) -> Option<(&'a Place, Limits)> {
     nodes.iter().filter(|node| node.healthy).find_map(|node| {
         let mut limits = limits(c, node).ok().filter(|limits| node.running < limits.concurrent)?;
-        if let Some(free) = node.available_bytes.filter(|_| !is_builder(node)) {
+        if is_builder(node) {
+            return Some((node, limits));
+        }
+        if let Some(free) = node.available_bytes {
             if free < begins_with(&limits) {
                 return None;
             }
             limits.memory_bytes = limits.memory_bytes.min((free - LEFT_FREE) / MIB * MIB);
         }
-        Some((node, limits))
+        let spare = disk(node, &limits).map_or(DISK_UNKNOWN, |(free, kept)| (free - kept) / MIB * MIB);
+        limits.disk_bytes = limits.disk_bytes.min(spare);
+        (spare >= DISK_MIN).then_some((node, limits))
     })
 }
 
 /// What a deployment says whose build has waited for room in vain.
 pub fn no_room(c: &ComputeConfig, nodes: &[Place]) -> String {
-    let short = |node: &Place| Some((node.available_bytes?, begins_with(&limits(c, node).ok()?)));
-    match nodes.iter().filter(|node| node.healthy && !is_builder(node)).filter_map(short).max() {
-        Some((free, wanted)) => format!(
-            "a build begins with {} MiB of free memory, and the server had {} MiB for 10 minutes: stop an app, or give \
-             one a smaller limit",
-            wanted / MIB,
-            free / MIB
-        ),
-        None => "no server was there for this build for 10 minutes".to_owned(),
+    let of = |node: &Place| {
+        let limits = limits(c, node).ok()?;
+        Some((node.available_bytes?, begins_with(&limits), disk(node, &limits)))
+    };
+    let begins = |what: &str, wanted: i64, free: i64, helps: &str| {
+        let (wanted, free) = (wanted / MIB, free / MIB);
+        format!(
+            "a build begins with {wanted} MiB of free {what}, and the server had {free} MiB for 10 minutes: {helps}"
+        )
+    };
+    match nodes.iter().filter(|node| node.healthy && !is_builder(node)).filter_map(of).max_by_key(|(free, ..)| *free) {
+        Some((free, wanted, _)) if free < wanted => {
+            begins("memory", wanted, free, "stop an app, or give one a smaller limit")
+        }
+        Some((.., Some((free, kept)))) => {
+            begins("disk", kept + DISK_MIN, free, "delete what nobody needs there, or give the server a larger disk")
+        }
+        _ => "no server was there for this build for 10 minutes".to_owned(),
     }
 }
+
+const ELSEWHERE: &str = "build it in GitHub Actions or with `oxa deploy`, which bring the finished image";
 
 /// What a deployment says whose build needed more memory than it `had` on `node`.
 pub fn needed_more(c: &ComputeConfig, node: Option<&Place>, had: i64) -> String {
     let most = node.and_then(|node| limits(c, node).ok()).map_or(had, |limits| limits.memory_bytes);
-    let elsewhere = "build it in GitHub Actions or with `oxa deploy`, which bring the finished image";
     if most > had {
         let (had, most) = (had / MIB, most / MIB);
         format!(
             "the build had {had} MiB of memory, all that was free, and needed more: stop an app and it gets up to \
-             {most} MiB, or {elsewhere}"
+             {most} MiB, or {ELSEWHERE}"
         )
     } else if c.build_memory_mb.is_none() && most < MEMORY_MAX && node.is_some_and(|node| !is_builder(node)) {
         let had = had / MIB;
-        format!("the build had {had} MiB of memory and needed more: a larger server gives it more, or {elsewhere}")
+        format!("the build had {had} MiB of memory and needed more: a larger server gives it more, or {ELSEWHERE}")
     } else {
-        format!("the build had {} MiB of memory and needed more: {elsewhere}", had / MIB)
+        format!("the build had {} MiB of memory and needed more: {ELSEWHERE}", had / MIB)
     }
+}
+
+/// The same of the disk.
+pub fn needed_more_disk(node: Option<&Place>, had: i64) -> String {
+    let helps = match node {
+        Some(node) if !is_builder(node) && had < DISK_MAX => "free some on the server and it gets more, or ",
+        _ => "",
+    };
+    format!("the build had {} MiB of disk and needed more: {helps}{ELSEWHERE}", had / MIB)
 }
 
 /// Whether one of the nodes runs builds, of those that are `able` to run this kind; or why none does.
@@ -213,6 +250,8 @@ mod tests {
             cpu_millis: 2000,
             memory_bytes: memory_mib * MIB,
             available_bytes: None,
+            disk_used: None,
+            disk_free: None,
             running: 0,
         }
     }
@@ -232,7 +271,7 @@ mod tests {
     fn a_build_without_memory_says_how_much_it_had() {
         let c = told(&[]);
         let says = |c: &ComputeConfig, memory, had| needed_more(c, Some(&server(memory)), had * MIB);
-        let elsewhere = "build it in GitHub Actions or with `oxa deploy`, which bring the finished image";
+        let elsewhere = ELSEWHERE;
         let small = "the build had 784 MiB of memory and needed more: a larger server gives it more, or ";
         assert_eq!(says(&c, 1966, 784), format!("{small}{elsewhere}"));
         let full = "the build had 510 MiB of memory, all that was free, and needed more: stop an app and it gets up to \
@@ -299,5 +338,38 @@ mod tests {
         assert_eq!(gets(&[Place { healthy: false, ..with(1300) }, with(800)]), Some(672));
         assert!(no_room(&c, &[Place { healthy: false, ..with(400) }]).starts_with("no server was there"));
         assert_eq!(gets(&[Place { pool: "builder".into(), running: 1, ..with(700) }]), Some(4096));
+    }
+
+    /// The databases on a server write as long as a twentieth of its disk is free, and at least 1 GiB.
+    #[test]
+    fn a_build_never_fills_the_disk_of_the_databases() {
+        let c = told(&[]);
+        let with = |size: i64, free: i64| Place {
+            available_bytes: Some(1300 * MIB),
+            disk_used: Some((size - free) << 30),
+            disk_free: Some(free << 30),
+            ..server(1974)
+        };
+        let gets = |node: Place| room(&c, &[node]).map(|(_, limits)| limits.disk_bytes >> 30);
+        let small = [20, 10, 6, 4, 3].map(|free| gets(with(20, free)));
+        assert_eq!(small, [Some(16), Some(8), Some(4), Some(2), None]);
+        assert_eq!([30, 8, 7].map(|free| gets(with(100, free))), [Some(16), Some(2), None]);
+        assert_eq!(gets(server(1974)), Some(4), "a server that has said nothing yet");
+        let says = no_room(&c, &[with(100, 7)]);
+        assert!(
+            says.starts_with("a build begins with 8192 MiB of free disk, and the server had 7168 MiB for"),
+            "{says}"
+        );
+        let both = Place { available_bytes: Some(400 * MIB), ..with(100, 7) };
+        assert!(no_room(&c, &[both]).contains("MiB of free memory"));
+        let builder = Place { pool: "builder".into(), ..with(100, 1) };
+        assert_eq!(gets(builder.clone()), Some(8));
+
+        let had = |node: &Place, had: i64| needed_more_disk(Some(node), had << 30);
+        let more = "the build had 4096 MiB of disk and needed more: free some on the server and it gets more, or ";
+        assert_eq!(had(&server(1974), 4), format!("{more}{ELSEWHERE}"));
+        let most = "the build had 16384 MiB of disk and needed more: ";
+        assert_eq!(had(&server(1974), 16), format!("{most}{ELSEWHERE}"));
+        assert!(had(&builder, 8).ends_with(&format!("needed more: {ELSEWHERE}")));
     }
 }

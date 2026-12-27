@@ -64,6 +64,8 @@ const FAILURES: [&str; 7] = [
 
 /// The project's file lists variables for its builds that this one was not given.
 const MISSED: &str = "build_env_missed";
+/// So the detail of a build begins that has filled its disk.
+const NO_SPACE: &str = "no space left";
 /// As many of them are said.
 const MAX_MISSED: usize = 40;
 
@@ -458,13 +460,14 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                     return Ok(());
                 }
                 let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
-                let detail = match b.memory_bytes.filter(|_| message == "build_out_of_memory") {
-                    Some(had) => {
-                        let nodes = repo::builds::nodes(&mut *tx).await?;
-                        let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
+                let nodes = repo::builds::nodes(&mut *tx).await?;
+                let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
+                let detail = match (b.memory_bytes, b.disk_bytes) {
+                    (Some(had), _) if message == "build_out_of_memory" => {
                         builders::needed_more(&state.config.compute, node, had)
                     }
-                    None => detail,
+                    (_, Some(had)) if detail.starts_with(NO_SPACE) => builders::needed_more_disk(node, had),
+                    _ => detail,
                 };
                 fail(&mut tx, &b, message, &detail).await?;
                 let all = repo::variables::for_a_build(&mut *tx, b.environment_id).await?;

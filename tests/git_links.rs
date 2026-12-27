@@ -37,6 +37,7 @@ struct Server {
     node: SimAgent,
     /// The memory that its agent finds free.
     free_mib: AtomicI64,
+    free_disk_gib: AtomicI64,
     project: Uuid,
     production: Uuid,
 }
@@ -81,7 +82,8 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (project, production) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
-        Self { app, owner, node, free_mib: AtomicI64::new(memory_mib / 2), project, production }
+        let (free_mib, free_disk_gib) = (AtomicI64::new(memory_mib / 2), AtomicI64::new(95));
+        Self { app, owner, node, free_mib, free_disk_gib, project, production }
     }
 
     fn at(&self, rest: &str) -> String {
@@ -169,10 +171,19 @@ impl Server {
         self.reports(0, json!([])).await;
     }
 
+    /// Of its 100 GiB of disk.
+    async fn has_disk(&self, gib: i64) {
+        self.free_disk_gib.store(gib, Ordering::Relaxed);
+        self.reports(0, json!([])).await;
+    }
+
     async fn reports(&self, generation: i64, instances: Value) {
         let mut report = SimAgent::report_body(generation, instances, json!([]));
         report["agent_version"] = json!(self.node.version);
         report["usage"]["memory_bytes_available"] = json!(self.free_mib.load(Ordering::Relaxed) << 20);
+        let free = self.free_disk_gib.load(Ordering::Relaxed);
+        report["usage"]["disk_bytes_available"] = json!(free << 30);
+        report["usage"]["disk_bytes_used"] = json!((100 - free) << 30);
         self.node.call("POST", "/agent/v1/report", Some(&report)).await.assert(200, "");
     }
 
@@ -605,7 +616,7 @@ async fn a_build_takes_what_the_apps_leave() {
     s.has_free(1300).await;
     s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
     let build = s.build().await.expect("a build");
-    let resources = json!({ "cpu_millis": 4000, "memory_bytes": 784 << 20, "disk_bytes": 4_i64 << 30, "pids": 512 });
+    let resources = json!({ "cpu_millis": 4000, "memory_bytes": 784 << 20, "disk_bytes": 16_i64 << 30, "pids": 512 });
     assert_eq!(build["spec"]["resources"], resources);
 
     // A second one waits for the first, however long that takes.
@@ -618,8 +629,14 @@ async fn a_build_takes_what_the_apps_leave() {
     s.has_free(639).await;
     assert_eq!(s.build().await.unwrap()["id"], build["id"]);
     let failed = json!({ "phase": "building", "services": [], "failure": "build_failed" });
-    s.says(&build, "stopped", failed.clone()).await;
+    let full = json!({
+        "phase": "building", "services": [], "failure": "build_failed",
+        "failure_detail": "no space left: the workspace holds more than 17179869184 bytes",
+    });
+    s.says(&build, "stopped", full).await;
     assert_eq!(s.build().await, None, "too little is free");
+    let detail = s.deployments(s.production).await[0]["status_detail"].clone();
+    assert!(detail.as_str().unwrap().starts_with("the build had 16384 MiB of disk and needed more: "), "{detail}");
     assert_eq!(s.deployment(second).await["status"], "queued", "its ten minutes begin when the first is over");
     s.has_free(800).await;
     let build = s.build().await.expect("the second");
@@ -637,6 +654,20 @@ async fn a_build_takes_what_the_apps_leave() {
     let d = s.deployment(third).await;
     assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("insufficient_capacity")), "{d}");
     assert!(d["status_detail"].as_str().unwrap().contains("the server had 400 MiB"), "{d}");
+
+    // Nor does one begin that would leave the databases without a disk to write on.
+    s.has_free(1300).await;
+    s.has_disk(7).await;
+    let fourth = s.deploy(json!({ "type": "git" })).await.id_at("/id");
+    ago(11).await;
+    assert_eq!(s.build().await, None);
+    let d = s.deployment(fourth).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("insufficient_capacity")), "{d}");
+    assert!(d["status_detail"].as_str().unwrap().contains("8192 MiB of free disk, and the server had 7168"), "{d}");
+    s.has_disk(12).await;
+    s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    assert_eq!(build["spec"]["resources"]["disk_bytes"], json!(6_i64 << 30));
 }
 
 #[tokio::test]
