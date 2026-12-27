@@ -45,6 +45,13 @@ pub async fn list(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<V
     Ok(rows.into_iter().map(Variable::from).collect())
 }
 
+pub async fn count(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM variables WHERE environment_id = $1")
+        .bind(environment_id)
+        .fetch_one(db)
+        .await
+}
+
 pub async fn exists(db: impl PgExecutor<'_>, environment_id: Uuid, key: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM variables WHERE environment_id = $1 AND key = $2)")
         .bind(environment_id)

@@ -35,6 +35,7 @@ use crate::effects::Effects;
 use crate::error::AppResult;
 use crate::fleet::scheduler::{Placed, SchedNode, Share, most_room, place_app, place_apps, place_as, pool_of};
 use crate::fleet::{DISKS_SINCE, agent_knows};
+use crate::models::AddonRef;
 use crate::repo;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
@@ -61,6 +62,8 @@ const PULL_WAIT: time::Duration = time::Duration::hours(1);
 const PULL_RECHECK_S: f64 = 30.0;
 /// An update whose backup is made is looked at again this often. Whoever ends the backup queues it as well.
 const BACKUP_RECHECK_S: f64 = 60.0;
+/// How long the first deployment of a preview waits until what was added to the preview runs.
+const ADDON_WAIT: time::Duration = time::Duration::minutes(5);
 
 /// What one pass left behind.
 #[derive(Debug, Default)]
@@ -430,6 +433,11 @@ impl World {
         self.runtimes.iter().find(|r| r.service_id == service_id)
     }
 
+    /// The preview that this was added to: a deployment there may wait for it ([`wait_for_addons`]).
+    fn waiting(&self) -> Option<Uuid> {
+        self.env.parent_id.filter(|_| self.env.kind == EnvironmentKind::Preview)
+    }
+
     /// The server of the add-ons, once one of them has begun.
     fn beside(&self, cap: &Capacity) -> Option<Uuid> {
         self.added?.node_id.filter(|node| !cap.is_down(*node) && !cap.is_draining(*node))
@@ -671,6 +679,9 @@ async fn advance(
                 && let Some(acted) = back_up_first(conn, cx, cap, world, d).await?
             {
                 return Ok(acted);
+            }
+            if wait_for_addons(conn, cx, world, d).await? {
+                return Ok(false);
             }
             transition(conn, d, S::Migrating).await
         }
@@ -1398,6 +1409,34 @@ async fn release_step(
     }
 }
 
+/// What was added to a preview was made with it, and the first code that is deployed there expects to find it
+/// (addons.md "Previews"). `true`: it waits. One that needs too long, or cannot start, holds nobody up: the deployment
+/// says what it went on without.
+async fn wait_for_addons(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    world: &World,
+    d: &DeploymentRow,
+) -> AppResult<bool> {
+    let env = &world.env;
+    let first = env.kind == EnvironmentKind::Preview && env.active_deployment_id.is_none();
+    if !first || env.parent_id.is_some() || world.added.is_none() {
+        return Ok(false);
+    }
+    let mut missing = repo::addons::not_yet(&mut *conn, env.id).await?;
+    let waits = cx.now < d.created_at + ADDON_WAIT && missing.iter().any(|addon| addon.starting);
+    if waits {
+        missing.retain(|addon| addon.starting);
+        cx.again(JOB_RECHECK_S);
+    }
+    let missing: Vec<_> = missing.into_iter().map(|addon| AddonRef { id: addon.id, name: addon.name }).collect();
+    let said = d.awaited_addons.as_ref().map(|said| said.0.as_slice()).unwrap_or_default();
+    if said != missing {
+        repo::compute::set_awaited_addons(&mut *conn, d.id, &missing).await?;
+    }
+    Ok(waits)
+}
+
 /// An update of an app has its disks backed up before it begins, as late as possible: after a person's yes, which
 /// may take days, and when all of its images are there. What the app writes until then is in the backup. None: the
 /// update goes on.
@@ -1719,6 +1758,7 @@ async fn switch(
     )
     .await?;
     repo::compute::set_active_deployment(&mut *conn, world.env.id, d.id).await?;
+    cx.effects.attention.extend(world.waiting());
     audit(conn, d, &world.env, "deployment.ready", json!({ "source": d.source_type })).await?;
     if let Some(of) = restored {
         let action = if of.undoes.is_some() { "app.restore_undone" } else { "app.restored" };
@@ -1808,6 +1848,7 @@ async fn fail(
     )
     .await?;
     if changed {
+        cx.effects.attention.extend(world.waiting());
         audit(conn, d, &world.env, "deployment.failed", json!({ "status_message": message })).await?;
         if missed_a_rotation(conn, cx.state, &world.env, d).await? {
             cx.restarts.push(world.env.id);

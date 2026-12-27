@@ -1,6 +1,6 @@
 //! Response bodies, field-for-field as in `contract/openapi.yaml`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -202,7 +202,7 @@ pub struct Environment {
 }
 
 /// An add-on of a project (addons.md), where something says that it is a part of one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AddonRef {
     pub id: Uuid,
     pub name: String,

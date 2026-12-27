@@ -405,16 +405,25 @@ pub async fn delete_volume(db: impl PgExecutor<'_>, environment_id: Uuid, id: Uu
     Ok(done.rows_affected() == 1)
 }
 
-/// The same of every disk of the environments, which are deleted. The caller's transaction may lock nodes after this:
-/// those of the disks are locked first, as a report has its node locked when it writes here.
+/// The same of every disk of the environments, which are deleted. What was added to a preview goes with it at once,
+/// also what somebody has removed there before: nobody could bring it back any more. Its containers may take two
+/// minutes to stop, and until then a server deletes no disk. The caller's transaction may lock nodes after this: those
+/// of the disks are locked first, as a report has its node locked when it writes here.
 pub async fn delete_volumes_of(db: impl PgExecutor<'_>, environments: &[Uuid]) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "WITH ended AS MATERIALIZED \
-           (SELECT id, node_id FROM service_volumes WHERE deleted_at IS NULL AND environment_id = ANY($1)), \
+        "WITH added AS MATERIALIZED \
+           (SELECT a.inside_id FROM addons a JOIN environments e ON e.id = a.environment_id \
+             WHERE e.id = ANY($1) AND e.kind = 'preview'), \
+         ended AS MATERIALIZED \
+           (SELECT id, node_id, environment_id IN (SELECT inside_id FROM added) AS at_once FROM service_volumes \
+             WHERE environment_id = ANY($1) \
+               AND (deleted_at IS NULL OR environment_id IN (SELECT inside_id FROM added))), \
          held AS MATERIALIZED \
            (SELECT id FROM nodes WHERE id IN (SELECT node_id FROM ended) ORDER BY id FOR NO KEY UPDATE) \
-         UPDATE service_volumes SET deleted_at = now(), delete_after = now() + interval '24 hours' \
-         WHERE id IN (SELECT id FROM ended) AND (SELECT count(*) FROM held) >= 0",
+         UPDATE service_volumes v SET deleted_at = COALESCE(v.deleted_at, now()), \
+                delete_after = LEAST(v.delete_after, \
+                  now() + CASE WHEN n.at_once THEN interval '3 minutes' ELSE interval '24 hours' END) \
+         FROM ended n WHERE n.id = v.id AND (SELECT count(*) FROM held) >= 0",
     )
     .bind(environments)
     .execute(db)

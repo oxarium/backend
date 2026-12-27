@@ -168,6 +168,8 @@ struct New {
     /// What somebody wants it to be called, and its variables.
     name: Option<String>,
     wished: Keys,
+    /// Of a preview's: what its variables are called in production.
+    had: Keys,
     previews: AddonPreviews,
 }
 
@@ -249,7 +251,7 @@ async fn look(state: &AppState, caller: &Caller, env: &EnvRow, req: AddRequest) 
     let Some(entry) = entry.filter(|_| errors.is_empty()) else { return Err(AppError::validation(errors)) };
     let known = named(req.name.as_deref(), &entry.slug);
     let app = examine(state, Some(caller.principal.person()), Origin::of_catalogue(&entry), known, said).await?;
-    Ok(New { app, name: req.name, wished, previews })
+    Ok(New { app, name: req.name, wished, had: Keys::new(), previews })
 }
 
 /// What is known of one that is not there yet: a name to begin with.
@@ -274,7 +276,7 @@ async fn call(conn: &mut PgConnection, env: &EnvRow, new: &mut New) -> AppResult
         }
     };
     let gives: Vec<&str> = new.app.plan.gives.iter().map(|gift| gift.name.as_str()).collect();
-    let keys = addon_variables::choose(&gives, &name, &Keys::new(), &new.wished, &taken);
+    let keys = addon_variables::choose(&gives, &name, &new.had, &new.wished, &taken);
     Ok(Called { name, keys: keys.map_err(AppError::validation)?, clash })
 }
 
@@ -349,24 +351,36 @@ pub async fn add(
     Ok(Outcome::Applied(one(state, id, caller.principal.is_token()).await?))
 }
 
-/// Adds it: its project, its services, its disks and its variables, and the deployment that starts it. `approved`:
-/// what the audit log says of the approval that it waited for.
+/// Adds it to production. `approved`: what the audit log says of the approval that it waited for.
 async fn create(
     conn: &mut PgConnection,
     state: &AppState,
     audit: &AuditCtx,
     environment_id: Uuid,
-    mut new: New,
+    new: New,
     approved: Option<Value>,
 ) -> AppResult<(Uuid, Effects)> {
     let env = repo::compute::lock_environment(&mut *conn, environment_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut *conn, env.project_id).await?.ok_or_else(AppError::not_found)?;
     ensure_room(&mut *conn, &env).await?;
-    let Called { name, keys, clash } = call(&mut *conn, &env, &mut new).await?;
+    make(conn, state, audit, &env, new, approved).await
+}
+
+/// Makes it: its project, its services, its disks and its variables, and the deployment that starts it. The caller
+/// holds the environment and its project. `approved`: as of [`create`].
+async fn make(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    mut new: New,
+    approved: Option<Value>,
+) -> AppResult<(Uuid, Effects)> {
+    let Called { name, keys, clash } = call(&mut *conn, env, &mut new).await?;
     if let Some(clash) = clash {
         return Err(name_taken(&clash));
     }
-    let (id, inside_id) = repo::projects::insert_addon(&mut *conn, &env, &name, &new_project_ref()?).await?;
+    let (id, inside_id) = repo::projects::insert_addon(&mut *conn, env, &name, &new_project_ref()?).await?;
     let row = NewAddon { id, inside_id, environment_id: env.id, name: &name, variables: &keys, previews: new.previews };
     // Before anything is written about it: the audit log finds its environment here.
     repo::addons::insert(&mut *conn, &row).await?;
@@ -482,15 +496,19 @@ pub struct Addon {
     purge_at: Option<OffsetDateTime>,
 }
 
-/// What can be answered again, each with what it has now. What a secret has is nobody's to read.
+/// Whether an answer is nobody's to read.
+fn is_secret(question: &Question, answer: &str) -> bool {
+    question.kind == Kind::Secret || (question.kind == Kind::Url && answer.contains('@'))
+}
+
+/// What can be answered again, each with what it has now, but for secrets.
 fn questions(version: &mut Version, withheld: bool) -> Vec<AppQuestion> {
     let kept = std::mem::take(&mut version.draft.kept);
     let Ok(plan) = version.draft.plan() else { return Vec::new() };
     let now = |question: &Question| {
         let own = kept.get(&question.name).filter(|_| !withheld).map(|text| text.to_string());
         let text = own.or_else(|| question.default.clone())?;
-        let secret = question.kind == Kind::Secret || (question.kind == Kind::Url && text.contains('@'));
-        (!secret).then_some(text)
+        (!is_secret(question, &text)).then_some(text)
     };
     plan.questions.iter().map(|question| views::question(question, now(question))).collect()
 }
@@ -809,6 +827,23 @@ pub struct UpdateRequest {
     empty_disks: bool,
 }
 
+/// The version that serves, with the entry of the catalogue that it is. Of one that never has: the newest.
+async fn serving(
+    conn: &mut PgConnection,
+    state: &AppState,
+    inside: &EnvRow,
+    known: &mut Known,
+) -> AppResult<(Source, Option<(String, String)>)> {
+    let served = match inside.active_deployment_id {
+        Some(deployment) => repo::apps::source_of(&mut *conn, deployment).await?,
+        None => None,
+    };
+    match served {
+        Some(row) => Ok((Source::open(&state.keyring, &row)?, row.slug.zip(row.revision))),
+        None => Ok((known.source.take().ok_or_else(AppError::not_found)?, known.from.clone())),
+    }
+}
+
 /// Holds everything that its names are about: where it was added, so that nobody takes one there meanwhile, and then
 /// what it is inside. It is read once more after that: somebody may have changed it a moment ago.
 async fn lock(conn: &mut PgConnection, id: Uuid) -> AppResult<(AddonRow, EnvRow)> {
@@ -998,17 +1033,8 @@ async fn bring_back(
     recoverable(&addon)?;
     ensure_one_more(&mut *conn, addon.project_id, addon.environment_id).await?;
     let mut known = known(&mut *conn, state, &addon, false).await?;
-    let served = match inside.active_deployment_id {
-        Some(deployment) => repo::apps::source_of(&mut *conn, deployment).await?,
-        None => None,
-    };
-    let origin = match (served, known.source.take()) {
-        (Some(row), _) => as_it_is(&Source::open(&state.keyring, &row)?, row.slug.zip(row.revision)),
-        // It never served.
-        (None, Some(source)) => as_it_is(&source, known.from.clone()),
-        (None, None) => return Err(AppError::not_found()),
-    };
-    let mut app = examine(state, None, origin, known, Said::default()).await?;
+    let (source, from) = serving(&mut *conn, state, &inside, &mut known).await?;
+    let mut app = examine(state, None, as_it_is(&source, from), known, Said::default()).await?;
     app.refuse(&Space::default())?;
 
     let in_use = in_use(&mut *conn, addon.project_id, addon.environment_id, Some(id)).await?;
@@ -1065,6 +1091,81 @@ pub async fn purge(conn: &mut PgConnection, effects: &mut Effects) -> AppResult<
     Ok(())
 }
 
+// ------------------------------------------------------------------ previews
+
+/// A new preview gets what production has, unless somebody has said that previews get none of it: the same version
+/// with the same names and answers, but empty, and with passwords of its own (addons.md "Previews"). The caller holds
+/// the project, and has made the environment in this transaction and written the variables that it begins with: a name
+/// that one of these has stays theirs.
+pub async fn for_preview(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    project_id: Uuid,
+    environment_id: Uuid,
+) -> AppResult<Effects> {
+    let mut effects = Effects::default();
+    if !crate::apps::on(&state.config) {
+        return Ok(effects);
+    }
+    let Some(production) = repo::compute::production_environment(&mut *conn, project_id).await? else {
+        return Ok(effects);
+    };
+    let env = repo::compute::environment(&mut *conn, environment_id).await?.ok_or_else(AppError::not_found)?;
+    for addon in repo::addons::of_environment(&mut *conn, production.id).await? {
+        if addon.removed_at.is_some() || addon.previews != AddonPreviews::Own {
+            continue;
+        }
+        let id = addon.id;
+        // A savepoint: a preview is made without one that cannot be made for it.
+        let mut attempt = conn.begin().await?;
+        match copy(&mut attempt, state, audit, &env, addon).await {
+            Ok(made) => {
+                attempt.commit().await?;
+                effects.merge(made);
+            }
+            Err(err) if err.status().is_server_error() => return Err(err),
+            // Such as one that needs a secret: production's is not for a preview.
+            Err(err) => {
+                attempt.rollback().await?;
+                tracing::warn!(addon_id = %id, error = ?err, "a preview is made without what production has");
+            }
+        }
+    }
+    Ok(effects)
+}
+
+/// Adds to a preview what is like this one of production.
+async fn copy(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    addon: AddonRow,
+) -> AppResult<Effects> {
+    let new = like(&mut *conn, state, addon).await?;
+    Ok(make(conn, state, audit, env, new, None).await?.1)
+}
+
+async fn like(conn: &mut PgConnection, state: &AppState, addon: AddonRow) -> AppResult<New> {
+    let inside = repo::compute::environment(&mut *conn, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
+    let mut known = known(&mut *conn, state, &addon, false).await?;
+    let (source, from) = serving(&mut *conn, state, &inside, &mut known).await?;
+    let (name, databases) = (Some(addon.name.clone()), app_databases::available(state));
+    let draft = Draft { addon: name.clone(), databases, ..source.draft(from.is_some()).0 };
+    let plan = draft.plan().map_err(invalid)?;
+    let answer = |question: &Question| {
+        let text = known.kept.get(&question.name)?;
+        let own = question.generated || is_secret(question, text);
+        (!own).then(|| (question.name.clone(), text.clone()))
+    };
+    let said = Said { values: plan.questions.iter().filter_map(answer).collect(), ..Said::default() };
+    let fresh = Known { addon: name.clone(), ..Known::default() };
+    let app = examine(state, None, as_it_is(&source, from), fresh, said).await?;
+    app.refuse(&Space::default())?;
+    Ok(New { app, name, wished: Keys::new(), had: addon.variables, previews: AddonPreviews::Own })
+}
+
 // ------------------------------------------------------------------ what waits for a yes
 
 /// What an API token wants to add, with everything that is needed to do it later. Answers can be passwords: it is
@@ -1084,7 +1185,7 @@ struct Wish {
 
 impl Wish {
     fn of(new: New) -> Self {
-        let New { app, name, wished, previews } = new;
+        let New { app, name, wished, previews, .. } = new;
         let (slug, revision) = app.from.unwrap_or_default();
         Self {
             slug,
@@ -1107,7 +1208,7 @@ impl Wish {
         let said = Said { values: values_of(values), ..Said::default() };
         let app = examine(state, None, origin, known, said).await?;
         app.refuse(&Space::default())?;
-        Ok(New { app, name, wished: variables, previews })
+        Ok(New { app, name, wished: variables, had: Keys::new(), previews })
     }
 }
 

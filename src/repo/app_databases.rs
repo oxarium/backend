@@ -296,7 +296,8 @@ pub async fn release(
 }
 
 /// Their project, their environment or their workspace goes: nobody gets in any more, and `after`
-/// hours later they are dropped. Those of its add-ons go with it. Returns whether there was one.
+/// hours later they are dropped. Those of its add-ons go with it, and those of a preview's at once.
+/// Returns whether there was one.
 pub async fn end(
     db: impl PgExecutor<'_>,
     project_id: Option<Uuid>,
@@ -304,13 +305,18 @@ pub async fn end(
     after: i32,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
-        "UPDATE app_databases \
-         SET locked_at = COALESCE(locked_at, now()), delete_after = now() + make_interval(hours => $3), \
+        "WITH added AS (SELECT a.inside_id, e.kind = 'preview' AS at_once \
+                        FROM addons a JOIN environments e ON e.id = a.environment_id \
+                        WHERE e.project_id = $1 OR e.id = $2) \
+         UPDATE app_databases \
+         SET locked_at = COALESCE(locked_at, now()), \
+             delete_after = CASE WHEN environment_id IN (SELECT inside_id FROM added WHERE at_once) THEN now() \
+                                 ELSE now() + make_interval(hours => $3) END, \
              revision = revision + CASE WHEN locked_at IS NULL THEN 1 ELSE 0 END, \
              previous_user = NULL, previous_database = NULL, previous_stored_key = NULL, previous_server_key = NULL \
-         WHERE deleted_at IS NULL AND delete_after IS NULL AND (project_id = $1 OR environment_id = $2 \
-               OR environment_id IN (SELECT a.inside_id FROM addons a JOIN environments e ON e.id = a.environment_id \
-                                     WHERE e.project_id = $1 OR e.id = $2))",
+         WHERE deleted_at IS NULL \
+           AND (project_id = $1 OR environment_id = $2 OR environment_id IN (SELECT inside_id FROM added)) \
+           AND (delete_after IS NULL OR environment_id IN (SELECT inside_id FROM added WHERE at_once))",
     )
     .bind(project_id)
     .bind(environment_id)

@@ -1617,6 +1617,7 @@ async fn restore_new_locked(
     .await?;
     let created = on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
     crate::service::enduser_auth::on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
+    let added = crate::service::addons::for_preview(conn, state, audit, project_id, env.id).await?;
     let env = repo::environments::get_ref(&mut *conn, env.id).await?.ok_or_else(AppError::not_found)?;
 
     // The source's key: the new database reads the source's backups.
@@ -1625,6 +1626,7 @@ async fn restore_new_locked(
     let mut effects =
         insert_project_database(conn, state, audit, &env, id, &db_ref, requester, approval_id, tier, &key).await?;
     effects.merge(created);
+    effects.merge(added);
     let effective = effective_of(&src, target)?;
     let params = restore_params(
         json!({ "target": target, "from": src.id }),
