@@ -9,10 +9,11 @@
 /// scheduler, both controllers, `does_not_fit`, the fleet summary, the free tier's check and the
 /// autoscaler (fleet-protocol.md "Fit on a `system` node"). On a `system` node an instance counts
 /// by what it is ([`crate::fleet::scheduler::Share`]): the built-in routers nothing (the reserve
-/// holds them), what may sleep a quarter, an app that does not half, everything else whole; on
-/// every other node whole. Whether it sleeps or is an app is in its own `spec`. Integer division,
-/// as `Share::count`; a test holds the two together over every kind. Columns: `id`, `node_id`,
-/// `workload_id`, `kind`, `cpu_millis`, `memory_bytes`. Defined before the modules, which see it.
+/// holds them), a build nothing (it gets what is free), what may sleep a quarter, an app that does
+/// not half, everything else whole; on every other node whole. Whether it sleeps or is an app is in
+/// its own `spec`. Integer division, as `Share::count`; a test holds the two together over every
+/// kind. Columns: `id`, `node_id`, `workload_id`, `kind`, `cpu_millis`, `memory_bytes`. Defined
+/// before the modules, which see it.
 macro_rules! placed_instances {
     () => {
         "(SELECT pi.id, pi.node_id, pi.workload_id, pi.kind, \
@@ -22,8 +23,8 @@ macro_rules! placed_instances {
           LEFT JOIN system_workloads pw ON pw.id = pi.workload_id \
           CROSS JOIN LATERAL (SELECT CASE \
               WHEN pn.pool <> 'system' THEN 1 \
-              WHEN pw.name IN ('db-router', 'http-router') THEN 0 \
-              WHEN pi.kind <> 'build' AND jsonb_typeof(pi.spec -> 'sleep_after_s') = 'number' THEN 4 \
+              WHEN pw.name IN ('db-router', 'http-router') OR pi.kind = 'build' THEN 0 \
+              WHEN jsonb_typeof(pi.spec -> 'sleep_after_s') = 'number' THEN 4 \
               WHEN pi.kind = 'container' AND jsonb_typeof(pi.spec -> 'service') = 'object' THEN 2 \
               ELSE 1 END AS d) pd)"
     };

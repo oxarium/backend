@@ -9,7 +9,8 @@
 //!   an agent that knows the field, and leaves a node whose agent went back;
 //! - fit: placed memory ≤ (capacity − reserve) × the node pool's overcommit
 //!   factor, CPU ≤ capacity × its CPU factor (retiring instances still count);
-//!   on a `system` node the built-in routers cost nothing: the reserve holds them;
+//!   on a `system` node the built-in routers cost nothing, the reserve holds them, and builds
+//!   neither: they get what is free;
 //! - spread: fewest replicas of the workload first, then most free memory,
 //!   then node id;
 //! - instances on `down` or removed nodes are deleted and re-placed;
@@ -56,11 +57,13 @@ pub fn is_builtin_router(workload_name: &str) -> bool {
 pub enum Placed {
     /// A built-in router: the reserve holds it.
     BuiltinRouter,
+    /// It begins with what the others leave free, and is the first to end when memory gets short.
+    Build,
     /// May sleep (`sleep_after_s` set): an app or a database.
     Sleeps,
     /// An app, a static service, a cron run or a release command that does not sleep.
     App,
-    /// Everything else: a database that never sleeps, a build, a verification, a dump, a system workload.
+    /// Everything else: a database that never sleeps, a verification, a dump, a system workload.
     Other,
 }
 
@@ -73,7 +76,9 @@ impl Placed {
     pub fn of_instance(kind: &str, workload_name: Option<&str>, spec: &serde_json::Value) -> Self {
         if workload_name.is_some_and(is_builtin_router) {
             Placed::BuiltinRouter
-        } else if kind != "build" && spec.get("sleep_after_s").is_some_and(serde_json::Value::is_number) {
+        } else if kind == "build" {
+            Placed::Build
+        } else if spec.get("sleep_after_s").is_some_and(serde_json::Value::is_number) {
             Placed::Sleeps
         } else if kind == "container" && spec.get("service").is_some_and(serde_json::Value::is_object) {
             Placed::App
@@ -97,7 +102,7 @@ impl Share {
             return Share::Whole;
         }
         match placed {
-            Placed::BuiltinRouter => Share::Nothing,
+            Placed::BuiltinRouter | Placed::Build => Share::Nothing,
             Placed::Sleeps => Share::Quarter,
             Placed::App => Share::Half,
             Placed::Other => Share::Whole,
@@ -1180,7 +1185,7 @@ mod tests {
             ("container", None, &app, Share::Half),
             ("postgres", None, &db, Share::Quarter),
             ("postgres", None, &never, Share::Whole),
-            ("build", None, &sleeping_app, Share::Whole),
+            ("build", None, &sleeping_app, Share::Nothing),
             ("container", Some("http-router"), &app, Share::Nothing),
             ("container", Some("db-router"), &never, Share::Nothing),
             ("container", Some("analytics"), &never, Share::Whole),
