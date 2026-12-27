@@ -445,7 +445,11 @@ fn merge(base: &ServiceConfig, old_file_keys: &[String], file: &ServiceConfig) -
 fn resolve(file: Option<File>, existing: &[ServiceRow]) -> Result<Resolved, String> {
     let mut out = Resolved { create: Vec::new(), update: Vec::new() };
     let Some(mut file) = file else { return Ok(out) };
+    let is_an_app = existing.iter().any(|service| config::of_a_compose_file(&service.config));
     for (name, service) in file.services.iter_mut() {
+        if is_an_app && service.config.disks.is_some() {
+            return Err(format!("oxarium.toml: `services.{name}.disks` cannot stand beside a compose file"));
+        }
         match existing.iter().find(|s| s.name == *name) {
             Some(row) if config::of_a_compose_file(&row.config) => {
                 return Err(format!("oxarium.toml: `services.{name}` is a service of the project's compose file"));
@@ -546,6 +550,11 @@ pub async fn create(
             errors.push(FieldError::new(format!("source.images.{name}"), "invalid_format"));
         }
     }
+    // An app is updated with them (`UpdateAppRequest`), which asks for more.
+    let empty_disks = req.empty_disks.unwrap_or_default();
+    if empty_disks && of_a_file {
+        errors.push(FieldError::new("empty_disks", "not_allowed"));
+    }
     if source.config.as_ref().is_some_and(|c| c.len() > config::FILE_MAX_BYTES) {
         errors.push(FieldError::new("source.config", "too_long"));
     }
@@ -574,7 +583,8 @@ pub async fn create(
         crate::service::databases::before_preview_deploy(state, env_ref.workspace_id, env_ref.project_id).await?;
     }
     if let Some(build) = upload {
-        return create_build(state, caller.principal.is_token(), &audit, &env_ref, build, git).await;
+        let by_token = caller.principal.is_token();
+        return create_build(state, by_token, &audit, &env_ref, build, git, empty_disks).await;
     }
     if let Some(file) = file {
         let id = crate::service::apps::deploy_file(state, caller, &access, &env_ref, file, git).await?;
@@ -587,6 +597,7 @@ pub async fn create(
         seed: source.seed,
         git,
         by_token: caller.principal.is_token(),
+        empty_disks,
         fill: None,
     };
     let id = apply(state, &audit, env_ref.id, input).await?.ok_or_else(AppError::not_found)?;
@@ -602,6 +613,8 @@ struct Images {
     seed: Option<String>,
     git: Option<Value>,
     by_token: bool,
+    /// Of a new one: see [`begin_empty`].
+    empty_disks: bool,
     /// The deployment whose build produced them (`None`: a new one).
     fill: Option<Fill>,
 }
@@ -649,6 +662,24 @@ fn with_port(config: &Value, of_its_image: Option<u16>) -> Value {
         keys.entry("port").or_insert_with(|| json!(port));
     }
     config
+}
+
+/// Somebody said that this deployment begins with empty disks in the place of those that went with a lost server.
+/// Without that it takes them from the newest backup first (compute.md "Disks").
+async fn begin_empty(conn: &mut PgConnection, env: &EnvRow, deployment_id: Uuid) -> AppResult<()> {
+    if env.kind == EnvironmentKind::Production {
+        repo::app_backups::insert_update(conn, deployment_id, true, true).await?;
+    }
+    Ok(())
+}
+
+/// Files alone keep nothing: what a build made a static site of has no place for a disk.
+fn site_with_disks(built: &[BuiltService], services: &[ServiceRow]) -> Option<String> {
+    let site = built.iter().filter(|built| built.runtime == spec::STATIC_RUNTIME).find(|site| {
+        let of_it = services.iter().find(|service| service.name == site.name);
+        of_it.is_some_and(|service| ServiceConfig::from_stored(&service.config).disks.is_some())
+    })?;
+    Some(format!("`{}` is a static site, which has no disks: take `disks` out of its settings", site.name))
 }
 
 /// Records the images (services from the file, runtimes, migration files)
@@ -779,6 +810,9 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
             }
         }
     }
+    if let (None, Some(fill)) = (&failure, &input.fill) {
+        failure = site_with_disks(&fill.services, &existing).map(|detail| ("config_invalid", detail));
+    }
 
     let services: Vec<Planned> = if failure.is_some() {
         Vec::new()
@@ -830,6 +864,9 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
         },
     )
     .await?;
+    if input.empty_disks {
+        begin_empty(&mut tx, &env, row.id).await?;
+    }
     // In name order: the order they are applied in.
     for (i, file) in migrations.iter().enumerate() {
         repo::compute::insert_deployment_file(
@@ -1002,6 +1039,8 @@ pub async fn fill_built(state: &AppState, deployment_id: Uuid, built: Built) -> 
         seed: built.seed,
         git: row.git.clone(),
         by_token: row.created_by_type == "token",
+        // Said when it was created.
+        empty_disks: false,
         fill: Some(Fill {
             deployment_id,
             wants: Some(built.wants).filter(|wants| !wants.is_empty()),
@@ -1089,6 +1128,7 @@ async fn create_build(
     env_ref: &crate::repo::environments::EnvironmentRef,
     mut build: BuildSource,
     git: Option<Value>,
+    empty_disks: bool,
 ) -> AppResult<DeploymentCreated> {
     let source_type = if build.size.is_some() { "upload" } else { "git" };
     let mut tx = state.db.begin().await?;
@@ -1116,6 +1156,9 @@ async fn create_build(
         fill: None,
     };
     let row = insert_new(&mut tx, &plan, status, None, None).await?;
+    if empty_disks {
+        begin_empty(&mut tx, &env, row.id).await?;
+    }
     repo::compute::close_superseded_approvals(&mut *tx, env.id, row.id).await?;
     repo::compute::supersede_open(&mut *tx, env.id, row.id).await?;
     let key = builds::source_key(row.id);
@@ -1325,7 +1368,22 @@ pub async fn roll_back_to(
     if target.status != DeploymentStatus::Ready || repo::settings::is_pruned(&mut *conn, target.id).await? {
         return Ok(None);
     }
-    let services = reuse(&repo::compute::deployment_services(&mut *conn, &[target.id]).await?);
+    let services = repo::compute::deployment_services(&mut *conn, &[target.id]).await?;
+    roll_back_services(conn, state, env, target, &services, by, lost_disks).await
+}
+
+/// The same with these services: each may be as another deployment before `target` has left it. The caller has seen to
+/// it that their images are there.
+pub(super) async fn roll_back_services(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    target: &DeploymentRow,
+    services: &[DeploymentServiceRow],
+    by: &Actor,
+    lost_disks: Lost,
+) -> AppResult<Option<DeploymentRow>> {
+    let services = reuse(services);
     if services.is_empty() {
         return Ok(None);
     }
@@ -1420,12 +1478,16 @@ pub async fn restart_locked(
     {
         return Ok(None);
     }
-    // An app whose disks are gone waits for them, or for a person's word: a password is no reason to begin.
-    if !explicit
-        && lost_disks != Lost::ComeBack
-        && repo::apps::volumes(&mut *conn, env.id).await?.iter().any(|disk| disk.lost_at.is_some())
-    {
-        return Ok(None);
+    // What has lost its disks waits for them, or for a person's word: a password is no reason to begin.
+    if !explicit && lost_disks != Lost::ComeBack {
+        let settings = || services.iter().map(|s| (s, ServiceConfig::from_stored(&s.config)));
+        let an_app = settings().any(|(_, config)| config.compose.is_some());
+        let used: Vec<String> =
+            settings().flat_map(|(s, config)| config.disks_of(&s.name)).map(|(disk, _)| disk).collect();
+        let disks = repo::apps::volumes(&mut *conn, env.id).await?;
+        if disks.iter().any(|disk| disk.lost_at.is_some() && (an_app || used.contains(&disk.key))) {
+            return Ok(None);
+        }
     }
     let source = runtimes.iter().find_map(|r| r.deployment_id).or(env.active_deployment_id);
     // Services of a compose file get their containers from the file that runs now.
@@ -1460,6 +1522,9 @@ pub async fn restart_locked(
         },
     )
     .await?;
+    if lost_disks == Lost::BeginEmpty {
+        begin_empty(conn, env, row.id).await?;
+    }
     Ok(Some(row.id))
 }
 
@@ -1587,18 +1652,12 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
     let Some(deployment_id) = locked.deployment_id else {
         return Err(AppError::internal("deployment approval without a deployment"));
     };
-    // The disks of an app are backed up first.
-    let of_an_app =
-        repo::compute::deployment(&mut *conn, deployment_id).await?.is_some_and(|d| d.app_source_id.is_some());
-    let applied = repo::compute::set_deployment_status(
-        &mut *conn,
-        deployment_id,
-        &[DeploymentStatus::AwaitingApproval],
-        if of_an_app { DeploymentStatus::Planned } else { DeploymentStatus::Migrating },
-        None,
-        None,
-    )
-    .await?;
+    let next = match repo::compute::deployment(&mut *conn, deployment_id).await? {
+        Some(deployment) => crate::compute::controller::approved(conn, &deployment).await?,
+        None => DeploymentStatus::Migrating,
+    };
+    let waits = [DeploymentStatus::AwaitingApproval];
+    let applied = repo::compute::set_deployment_status(&mut *conn, deployment_id, &waits, next, None, None).await?;
     let effects = Effects { attention: vec![locked.environment()?], ..Effects::default() };
     Ok((json!({ "applied": applied, "deployment_id": deployment_id }), effects))
 }
@@ -1615,7 +1674,7 @@ pub async fn deploy_git(
 ) -> AppResult<Uuid> {
     let env_ref = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
     let build = BuildSource { stored, size: None, shown: None };
-    let created = create_build(state, false, &AuditCtx::system(), &env_ref, build, Some(git)).await?;
+    let created = create_build(state, false, &AuditCtx::system(), &env_ref, build, Some(git), false).await?;
     repo::github::set_trigger(&state.db, created.deployment.id, trigger).await?;
     Ok(created.deployment.id)
 }

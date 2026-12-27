@@ -351,6 +351,29 @@ pub async fn volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Ve
     .await
 }
 
+/// A disk as its environment shows it, when it is one of a project's own services.
+#[derive(Clone, Debug, FromRow)]
+pub struct ShownVolumeRow {
+    pub id: Uuid,
+    pub key: String,
+    pub bytes_used: Option<i64>,
+    pub backed_up: bool,
+    pub lost_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+}
+
+/// The disks of an environment that a container has had, by name.
+pub async fn shown_volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<ShownVolumeRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, key, bytes_used, backed_up, lost_at, created_at FROM service_volumes \
+         WHERE environment_id = $1 AND deleted_at IS NULL AND (node_id IS NOT NULL OR lost_at IS NOT NULL) \
+         ORDER BY key",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
 /// Those that were deleted all at once, at this time.
 pub async fn volumes_deleted(
     db: impl PgExecutor<'_>,
@@ -387,6 +410,19 @@ pub async fn place_volumes(
     .bind(environment_id)
     .bind(node_id)
     .bind(deployment_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Those of these disks that have no server yet are on this one from now on. A lost one begins empty there.
+pub async fn place(db: impl PgExecutor<'_>, ids: &[Uuid], node_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_volumes SET node_id = $2, lost_at = NULL, backed_up_since = now() \
+         WHERE id = ANY($1) AND node_id IS NULL",
+    )
+    .bind(ids)
+    .bind(node_id)
     .execute(db)
     .await
     .map(|_| ())

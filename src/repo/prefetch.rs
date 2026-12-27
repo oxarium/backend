@@ -89,11 +89,12 @@ pub async fn awaited_by(
     .await
 }
 
-/// At most `limit` of the images that releases have still to start on a node: first those that it does not
-/// hold yet. An update asks for its images before its disks are backed up, and that is before it is released.
-pub async fn awaited_on(db: impl PgExecutor<'_>, node: Uuid, limit: usize) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT a.image FROM awaited_images a \
+/// At most `limit` of the images that releases have still to start on a node, each with the newest deployment that
+/// does: first those that it does not hold yet. An update asks for its images before its disks are backed up, and that
+/// is before it is released.
+pub async fn awaited_on(db: impl PgExecutor<'_>, node: Uuid, limit: usize) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.image, (array_agg(a.deployment_id ORDER BY a.deployment_id DESC))[1] FROM awaited_images a \
            JOIN deployments d ON d.id = a.deployment_id AND d.status IN ('planned', 'migrating', 'releasing') \
          WHERE a.node_id = $1 \
            AND EXISTS (SELECT 1 FROM deployment_services s \

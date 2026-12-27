@@ -72,6 +72,22 @@ pub fn too_many_services(most: i64) -> AppError {
     AppError::conflict(ErrorCode::Conflict, format!("A project has at most {most} services."))
 }
 
+/// What stands in the way of disks beside a compose file: a restore brings all of an environment back at once.
+pub(super) fn disks_of_the_file() -> AppError {
+    AppError::conflict(
+        ErrorCode::Conflict,
+        "A service of this project has disks of its own. Install the app into another project.",
+    )
+}
+
+/// The project of a service that keeps `disks`: an app has those of its compose file and no others.
+async fn ensure_no_app(conn: &mut PgConnection, project_id: Uuid, config: &ServiceConfig) -> AppResult<()> {
+    if config.disks.is_some() && repo::apps::app(&mut *conn, project_id).await?.is_some() {
+        return Err(AppError::field("config.disks", "not_allowed"));
+    }
+    Ok(())
+}
+
 fn config_errors(errors: Vec<config::KeyError>) -> AppResult<()> {
     if errors.is_empty() {
         return Ok(());
@@ -151,6 +167,7 @@ pub async fn create_service(
     if let Some(name) = repo::addons::have_name(&mut *tx, project.id, &[name]).await? {
         return Err(an_addon_has(&name));
     }
+    ensure_no_app(&mut tx, project.id, &cfg).await?;
     let stored = cfg.to_stored();
     let row = match repo::compute::insert_service(
         &mut *tx,
@@ -206,6 +223,10 @@ pub async fn update_service(
     }
 
     let mut tx = state.db.begin().await?;
+    // No compose file comes into the project meanwhile.
+    if req.config.as_ref().is_some_and(|patch| patch.contains_key("disks")) {
+        repo::projects::lock(&mut tx, row.project_id).await?.ok_or_else(AppError::not_found)?;
+    }
     let row = repo::compute::lock_service(&mut tx, service_id).await?.ok_or_else(AppError::not_found)?;
     // A compose file says all of it itself.
     if config::of_a_compose_file(&row.config) {
@@ -224,6 +245,9 @@ pub async fn update_service(
             .collect();
         changed = cfg.apply(patch, row.kind, "config", &mut errors);
         config_errors(errors)?;
+        if patch.contains_key("disks") {
+            ensure_no_app(&mut tx, row.project_id, &cfg).await?;
+        }
     }
     let root = req.root.as_deref().unwrap_or(&row.root);
     let updated = repo::compute::update_service(&mut *tx, row.id, root, &cfg.to_stored(), &row.config_keys_from_file)
@@ -320,10 +344,8 @@ fn instance_view(inst: &AppInstanceRow) -> ServiceInstance {
 
 /// The most instances a service can have, whatever its tier allows.
 fn max_replicas(env: &EnvRow, kind: ServiceKind, config: &ServiceConfig) -> i32 {
-    // Two containers of a compose file would write to one disk at once.
-    let writes = config.compose.is_some() && config.recreate();
     // What is added to a project is one thing, which others know by one name.
-    let one = kind == ServiceKind::Cron || config.job() || writes || env.parent_id.is_some();
+    let one = kind == ServiceKind::Cron || config.job() || config.keeps() || env.parent_id.is_some();
     if one { 1 } else { crate::limits::SELF_HOST_MAX_REPLICAS }
 }
 
@@ -1331,10 +1353,10 @@ pub async fn restart(state: &AppState, caller: &Caller, environment_id: Uuid, re
         }
     };
     let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
-    let deployment =
-        deployments::restart_locked(&mut tx, state, &env, only.as_deref(), &audit.actor, true, Lost::Refused)
-            .await?
-            .ok_or_else(|| not_runnable("Nothing is deployed in this environment."))?;
+    let lost_disks = if req.empty_disks == Some(true) { Lost::BeginEmpty } else { Lost::Refused };
+    let deployment = deployments::restart_locked(&mut tx, state, &env, only.as_deref(), &audit.actor, true, lost_disks)
+        .await?
+        .ok_or_else(|| not_runnable("Nothing is deployed in this environment."))?;
     repo::audit::insert(
         &mut *tx,
         &audit

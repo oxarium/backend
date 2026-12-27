@@ -32,14 +32,15 @@ use crate::config::Config;
 use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
 use crate::effects::Effects;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::fleet::scheduler::{Placed, SchedNode, Share, most_room, place_app, place_apps, place_as, pool_of};
 use crate::fleet::{DISKS_SINCE, agent_knows};
 use crate::models::AddonRef;
 use crate::repo;
+use crate::repo::app_backups::DiskRow;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
-use crate::service::AuditCtx;
+use crate::service::{AuditCtx, disk_restores};
 use crate::state::AppState;
 
 /// Environments per round, rounds per pass.
@@ -110,10 +111,10 @@ impl Capacity {
     }
 
     /// Places `count` instances of `spec` (what they count: [`Placed::of_instance`]) or none, on `home` only when they
-    /// have one ([`World::home`]). Those of a compose file have to.
+    /// have one ([`World::home`]). Those of a compose file have to, and those with a disk.
     fn place(&mut self, count: usize, cpu: i64, memory: i64, spec: &Value, home: Option<Uuid>) -> Option<Vec<Uuid>> {
         let what = Placed::of_instance("container", None, spec);
-        let home = if spec::of_a_stack(spec) { Some(home?) } else { home };
+        let home = if goes_home(spec) { Some(home?) } else { home };
         let mut used = self.used.clone();
         let mut placed = Vec::with_capacity(count);
         for _ in 0..count {
@@ -146,6 +147,11 @@ impl Capacity {
     }
 }
 
+/// Whether a container runs only where the disks of its environment are ([`home`]).
+fn goes_home(spec: &Value) -> bool {
+    spec::of_a_stack(spec) || spec::keeps(spec)
+}
+
 /// The servers that apps can go to whose own is lost, one app after the other.
 pub struct Homes {
     capacity: Capacity,
@@ -166,7 +172,7 @@ impl Homes {
             }
         }
         for of in repo::app_restores::awaited(&mut *conn).await? {
-            let each = all_of_the_app(&repo::compute::runtimes_of_environment(&mut *conn, of.environment_id).await?);
+            let each = all_at_home(&repo::compute::runtimes_of_environment(&mut *conn, of.environment_id).await?);
             // What has come is in what the server says.
             let bytes = match of.set_id {
                 Some(set_id) if of.state != "filled" => {
@@ -198,16 +204,19 @@ impl Homes {
         environment_id: Uuid,
         disk_bytes: i64,
     ) -> AppResult<Result<Uuid, &'static str>> {
-        let each = all_of_the_app(&repo::compute::runtimes_of_environment(&mut *conn, environment_id).await?);
+        let each = all_at_home(&repo::compute::runtimes_of_environment(&mut *conn, environment_id).await?);
+        Ok(self.find_for(&each, disk_bytes))
+    }
+
+    /// The same for containers of `each`, `(cpu, memory)`.
+    pub fn find_for(&mut self, each: &[(i64, i64)], disk_bytes: i64) -> Result<Uuid, &'static str> {
         let fits = |node: &&SchedNode| self.free.get(&node.id).is_none_or(|free| disk_bytes <= (*free).max(0));
         let nodes: Vec<SchedNode> = self.capacity.nodes.iter().filter(fits).cloned().collect();
         if nodes.is_empty() && !self.capacity.nodes.is_empty() {
-            return Ok(Err("no server has enough room on its disk"));
+            return Err("no server has enough room on its disk");
         }
-        let node = place_apps(&nodes, &self.capacity.used, &each).map_err(no_home);
-        if let Ok(node) = node {
-            self.take(node, &each, disk_bytes);
-        }
+        let node = place_apps(&nodes, &self.capacity.used, each).map_err(no_home)?;
+        self.take(node, each, disk_bytes);
         Ok(node)
     }
 }
@@ -445,10 +454,10 @@ impl World {
         self.added?.node_id.filter(|node| !cap.is_down(*node) && !cap.is_draining(*node))
     }
 
-    /// Where what `spec` says has to go to be found by its names, or to find others by theirs: with its app ([`home`]),
-    /// or to the add-ons of the project.
+    /// Where what `spec` says has to go to be found by its names, or to find others by theirs: with its app or to its
+    /// disks ([`home`]), or to the add-ons of the project.
     fn home(&self, cx: &Cx<'_>, cap: &Capacity, spec: &Value) -> Option<Uuid> {
-        if spec::of_a_stack(spec) {
+        if goes_home(spec) {
             cx.home
         } else if spec::joins(spec) {
             self.beside(cap)
@@ -658,12 +667,10 @@ async fn advance(
         }
         S::Planned => {
             // Its disks come back from a backup before it begins. What serves goes on meanwhile.
-            if d.app_source_id.is_some() {
-                match restores::gate(conn, d.id).await? {
-                    Gate::Open => {}
-                    Gate::Closed => return Ok(false),
-                    Gate::Failed(why) => return fail(conn, cx, cap, world, d, "restore_failed", &why).await,
-                }
+            match restores::gate(conn, d.id).await? {
+                Gate::Open => {}
+                Gate::Closed => return Ok(false),
+                Gate::Failed(why) => return fail(conn, cx, cap, world, d, "restore_failed", &why).await,
             }
             // Destructive migrations on production wait for an admin,
             // whoever deploys (compute.md "Permissions and approvals").
@@ -677,9 +684,12 @@ async fn advance(
                 request_approval(conn, cx.state, world, d).await?;
                 return transition(conn, d, S::AwaitingApproval).await;
             }
-            if d.app_source_id.is_some()
-                && let Some(acted) = back_up_first(conn, cx, cap, world, d).await?
-            {
+            let first = match d.app_source_id {
+                Some(_) => back_up_first(conn, cx, cap, world, d).await?,
+                // After a person's yes: what serves may come back by itself until then.
+                None => bring_back(conn, cx, cap, world, d).await?,
+            };
+            if let Some(acted) = first {
                 return Ok(acted);
             }
             if wait_for_addons(conn, cx, world, d).await? {
@@ -693,8 +703,7 @@ async fn advance(
             };
             match repo::compute::approval_state(&mut *conn, approval_id).await? {
                 Some((status, _)) if status == "approved" => {
-                    // The disks of an app are backed up first.
-                    let next = if d.app_source_id.is_some() { S::Planned } else { S::Migrating };
+                    let next = approved(conn, d).await?;
                     transition(conn, d, next).await
                 }
                 Some((status, _)) if status == "rejected" => {
@@ -785,6 +794,59 @@ async fn advance(
         S::Releasing => release_step(conn, cx, cap, world, d).await,
         _ => Ok(false),
     }
+}
+
+/// Where a deployment goes on when somebody has said yes. The disks of an app are backed up first, and a server with
+/// those of a service may have been lost since it was asked.
+pub async fn approved(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<DeploymentStatus> {
+    let disks = d.app_source_id.is_some() || repo::compute::has_disks(&mut *conn, d.id).await?;
+    Ok(if disks { DeploymentStatus::Planned } else { DeploymentStatus::Migrating })
+}
+
+/// What went with a lost server and the services of a deployment write to comes back from the newest backup first,
+/// unless somebody has said that they begin with empty disks. None: nothing has to. An app does not begin without its
+/// own ([`restores::may_begin`]), and a preview has no backups.
+async fn bring_back(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+) -> AppResult<Option<bool>> {
+    if world.env.kind != EnvironmentKind::Production {
+        return Ok(None);
+    }
+    let mut lost = repo::app_backups::disks(&mut *conn, world.env.id).await?;
+    lost.retain(|disk| disk.lost_at.is_some());
+    if lost.is_empty() {
+        return Ok(None);
+    }
+    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+    let configs: Vec<ServiceConfig> = services.iter().map(|s| ServiceConfig::from_stored(&s.config)).collect();
+    let used = used_disks(world, &services, &configs);
+    let lost: Vec<DiskRow> = lost.into_iter().filter(|disk| used.contains(&disk.key)).collect();
+    if lost.is_empty()
+        || backups::begins_empty(conn, d).await?
+        || repo::app_restores::of_deployment(&mut *conn, d.id).await?.is_some()
+    {
+        return Ok(None);
+    }
+    match disk_restores::bring_back(conn, cx.state, &world.env, d, &lost).await? {
+        Ok(effects) => {
+            cx.effects.merge(effects);
+            Ok(Some(true))
+        }
+        Err(why) => fail(conn, cx, cap, world, d, "restore_failed", &why).await.map(Some),
+    }
+}
+
+/// The disks that the services of a deployment start with, as their environment knows them.
+fn used_disks(world: &World, services: &[DeploymentServiceRow], configs: &[ServiceConfig]) -> Vec<String> {
+    let of = |(s, config): (&DeploymentServiceRow, &ServiceConfig)| {
+        let rt = world.runtime(s.service_id).filter(|rt| wanted(rt, config, true) > 0)?;
+        Some(config.disks_of(&rt.service_name))
+    };
+    services.iter().zip(configs).filter_map(of).flatten().map(|(key, _)| key).collect()
 }
 
 /// Makes what the project's code needs beside it ([`needs`]), once, and waits for its database. `None`: it is there.
@@ -1031,8 +1093,11 @@ async fn request_approval(
             "; without a backup of its {what} first: there is no way back to what is in {them} now"
         ));
     }
-    if d.app_source_id.is_some() && backups::begins_empty(conn, d).await? {
-        detail.push_str("; with empty disks, because its own went with a lost server: whoever opens it first owns it");
+    if backups::begins_empty(conn, d).await? {
+        detail.push_str("; with empty disks, because its own went with a lost server");
+        if d.app_source_id.is_some() {
+            detail.push_str(": whoever opens it first owns it");
+        }
     }
     let requested_by = d.created_by();
     let approval = repo::approvals::insert(
@@ -1149,16 +1214,22 @@ async fn place_instances(
     if count == 0 {
         return Ok(true);
     }
-    let (probe, cpu, memory) = build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, config, git_sha);
+    let (mut probe, cpu, memory) =
+        build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, config, git_sha);
+    let mounts = config.disks_of(&rt.service_name);
+    spec::mount(&mut probe, &mounts.iter().map(|(_, folder)| (Uuid::nil(), &**folder)).collect::<Vec<_>>());
     let home = world.home(cx, cap, &probe);
     let Some(placed) = cap.place(count, cpu, memory, &probe, home) else { return Ok(false) };
     let mut sorted = placed.clone();
     sorted.sort();
     sorted.dedup();
     repo::fleet::lock_nodes(conn, &sorted).await?;
+    // After the server: a report of it holds it, and then writes how much its disks take.
+    let disks = disks_of(conn, world, deployment_id, &mounts).await?;
     for node_id in placed {
         let id = Uuid::now_v7();
-        let (value, cpu, memory) = build_spec(cx, world, rt, id, deployment_id, image, runtime, config, git_sha);
+        let (mut value, cpu, memory) = build_spec(cx, world, rt, id, deployment_id, image, runtime, config, git_sha);
+        spec::mount(&mut value, &disks);
         repo::compute::insert_instance(
             conn,
             &repo::compute::NewAppInstance {
@@ -1177,17 +1248,42 @@ async fn place_instances(
     }
     if let (Some(_), Some(home)) = (&config.compose, cx.home) {
         repo::apps::place_volumes(&mut *conn, world.env.id, home, deployment_id).await?;
+    } else if let (false, Some(home)) = (disks.is_empty(), cx.home) {
+        let ids: Vec<Uuid> = disks.iter().map(|(id, _)| *id).collect();
+        repo::apps::place(&mut *conn, &ids, home).await?;
     }
     Ok(true)
 }
 
-/// The server of an app: that of its disks, else the one where its containers are, for an add-on else that of the
-/// others in its project, else one with room for all of them, `(cpu, memory)` of `each`. They find each other by
-/// their names only there. Else the scheduler's word for what is missing.
+/// The disks that a deployment starts a service with, `(id, folder)`: those that came back for it, else the ones that
+/// the environment has, made where they are missing. `mounts`: `(key, folder)`.
+async fn disks_of<'a>(
+    conn: &mut PgConnection,
+    world: &World,
+    deployment_id: Uuid,
+    mounts: &'a [(String, String)],
+) -> AppResult<Vec<(Uuid, &'a str)>> {
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let named: Vec<(&str, &str)> = mounts.iter().map(|(key, _)| (&**key, &**key)).collect();
+    let env = &world.env;
+    let disks = restores::disks_for(conn, env.project_id, env.id, deployment_id, &named).await?;
+    // A release has looked at them before it stopped anything ([`restores::missing`]).
+    let disks = disks.map_err(AppError::internal)?;
+    let of = |(key, folder): &'a (String, String)| Some((disks.iter().find(|disk| disk.key == *key)?.id, &**folder));
+    Ok(mounts.iter().filter_map(of).collect())
+}
+
+/// The server of an app or of a project's disks: that of the disks, else the one where the containers are, for an
+/// add-on or beside one else that of the others in its project, else one with room for all of them, `(cpu, memory)` of
+/// `each`. The containers of an app find each other by their names only there. Else the scheduler's word for what is
+/// missing.
 ///
 /// `asked_at`: when somebody asked for the deployment that starts them. What runs already begins on no
 /// other server after the one with its disks is gone: with empty disks it would be a new app, and
-/// whoever opened it first could set it up as its owner.
+/// whoever opened it first could set it up as its owner. `used`: the disks that they write to, by their keys. None: all
+/// that there are.
 async fn home(
     conn: &mut PgConnection,
     cx: &mut Cx<'_>,
@@ -1195,14 +1291,19 @@ async fn home(
     world: &World,
     each: &[(i64, i64)],
     asked_at: Option<OffsetDateTime>,
+    used: Option<&[String]>,
 ) -> AppResult<Result<Uuid, &'static str>> {
-    if cx.home.is_none() {
+    // What a release starts with is known by then. Of what serves, each service has disks of its own.
+    if cx.home.is_none() || asked_at.is_none() {
         let disks = repo::apps::volumes(&mut *conn, world.env.id).await?;
-        if disks.iter().filter_map(|disk| disk.lost_at).any(|lost_at| asked_at.is_none_or(|at| at < lost_at)) {
+        let lost = disks.iter().filter(|disk| used.is_none_or(|used| used.contains(&disk.key)));
+        if lost.filter_map(|disk| disk.lost_at).any(|lost_at| asked_at.is_none_or(|at| at < lost_at)) {
             return Ok(Err(DISK_LOST));
         }
-        let there =
-            |i: &&AppInstanceRow| spec::of_a_stack(&i.spec) && !cap.is_down(i.node_id) && !cap.is_draining(i.node_id);
+        if cx.home.is_some() {
+            return Ok(cx.home.ok_or("no_ready_nodes"));
+        }
+        let there = |i: &&AppInstanceRow| goes_home(&i.spec) && !cap.is_down(i.node_id) && !cap.is_draining(i.node_id);
         let known = disks.iter().find_map(|disk| disk.node_id);
         let known = known.or_else(|| world.instances.iter().find(there).map(|i| i.node_id));
         let known = known.or_else(|| world.beside(cap));
@@ -1220,10 +1321,10 @@ pub const DISK_LOST: &str = "disk_lost";
 /// The scheduler's word for what an app has not found, in words for a person.
 fn no_home(code: &str) -> &'static str {
     match code {
-        DISK_LOST => "the server with the app's disks is gone, and this deployment began before that",
-        "insufficient_memory" => "the server has not enough free memory for all containers of the app",
-        "insufficient_cpu" => "the server has not enough free CPU for all containers of the app",
-        "agent_too_old" => "the server's agent is too old for apps from compose files: upgrade the server first",
+        DISK_LOST => "the server with the disks is gone, and this deployment began before that",
+        "insufficient_memory" => "the server with the disks has not enough free memory for all of its containers",
+        "insufficient_cpu" => "the server with the disks has not enough free CPU for all of its containers",
+        "agent_too_old" => "the server's agent is too old for disks: upgrade the server first",
         _ => "no server is ready",
     }
 }
@@ -1279,7 +1380,7 @@ fn wanted(rt: &RuntimeRow, config: &ServiceConfig, in_release: bool) -> usize {
         _ if config.job() => usize::from(in_release),
         _ if !in_release && has_ended(rt, config, &[]) => 0,
         // Two at once would write to one disk.
-        _ if config.compose.is_some() && config.recreate() => replicas.min(1),
+        _ if config.keeps() => replicas.min(1),
         _ => replicas,
     }
 }
@@ -1345,10 +1446,10 @@ fn service_state(
             timeout_s = timeout_s.max(release::PATIENCE_S);
             late = if s.kind.routed() { "did not open its port" } else { "did not start" };
         }
-        if config.recreate() {
-            // The one before has to end first.
-            timeout_s = timeout_s.saturating_add(config.stop_grace_s());
-        }
+    }
+    if config.keeps() {
+        // The one before has to end first.
+        timeout_s = timeout_s.saturating_add(config.stop_grace_s());
     }
     let mut last = None;
     for i in mine {
@@ -1405,19 +1506,20 @@ async fn release_step(
 
     match release::next(&states, cx.now) {
         Step::Start(ids) => {
-            if ids.iter().any(|id| named.values().any(|named| named == id)) {
-                let each: Vec<(i64, i64)> = services
-                    .iter()
-                    .zip(&configs)
+            let of = services.iter().zip(&configs);
+            if of.clone().any(|(s, config)| config.at_home() && ids.contains(&s.service_id)) {
+                let each: Vec<(i64, i64)> = of
+                    .filter(|(_, config)| config.at_home())
                     .filter_map(|(s, config)| {
-                        let (compose, rt) = (config.compose.as_ref()?, world.runtime(s.service_id)?);
-                        (wanted(rt, config, true) > 0).then_some((i64::from(compose.cpu_millis), compose.memory_bytes))
+                        let rt = as_released(world.runtime(s.service_id)?, s, config);
+                        (wanted(&rt, config, true) > 0).then_some((i64::from(rt.cpu_millis), rt.memory_bytes))
                     })
                     .collect();
                 if cx.home.is_none() {
                     cx.home = restores::home(conn, d.id).await?;
                 }
-                match home(conn, cx, cap, world, &each, Some(d.created_at)).await? {
+                let used = d.app_source_id.is_none().then(|| used_disks(world, &services, &configs));
+                match home(conn, cx, cap, world, &each, Some(d.created_at), used.as_deref()).await? {
                     Ok(node) if cap.is_silent(node) => {
                         cx.again(CAPACITY_RETRY_S);
                         return Ok(false);
@@ -1439,6 +1541,11 @@ async fn release_step(
                     Back::Acted => return Ok(true),
                     Back::OnTheWay => return Ok(false),
                     Back::Failed(why) => return fail(conn, cx, cap, world, d, "config_invalid", &why).await,
+                }
+                if let Some(used) = &used
+                    && let Some(why) = restores::missing(conn, d.id, used).await?
+                {
+                    return fail(conn, cx, cap, world, d, "restore_failed", &why).await;
                 }
             }
             for service_id in ids {
@@ -1532,7 +1639,7 @@ async fn back_up_first(
     Ok(Some(false))
 }
 
-/// Whether a release of an app may start its first containers.
+/// Whether a release may end the containers whose disks its own need.
 enum Images {
     Here,
     OnTheWay,
@@ -1540,10 +1647,10 @@ enum Images {
     Missing(String),
 }
 
-/// An update stops nothing before its server `node` holds every image that it has still to start: what serves
+/// An update stops nothing before its server `node` holds every image that it has still to start there: what serves
 /// would be away for as long as a registry needs (fleet-protocol.md "An image that a release waits for"). The
 /// server is asked for all of them when a release begins. The first one of an app waits for none, and its later
-/// waves find theirs there.
+/// waves find theirs there. What has no disk of its own goes on beside its successor, and nobody waits for that.
 async fn images(
     conn: &mut PgConnection,
     cx: &mut Cx<'_>,
@@ -1561,19 +1668,21 @@ async fn images(
         .iter()
         .zip(configs)
         .filter_map(|(s, config)| {
-            let (compose, image) = (config.compose.as_ref()?, s.image.as_deref()?);
+            let image = s.image.as_deref().filter(|_| config.at_home())?;
+            let waits_for = config.compose.as_ref().map_or(0, |compose| compose.waits_for.len());
             let starts = wanted(world.runtime(s.service_id)?, config, true) > 0;
-            starts.then_some((compose.waits_for.len(), image, &*s.service_name))
+            starts.then_some((waits_for, image, &*s.service_name))
         })
         .collect();
     needed.sort_unstable();
     if needed.is_empty() {
         return Ok(Images::Here);
     }
-    let replaced = |i: &&AppInstanceRow| {
-        i.draining_since.is_none()
-            && (spec::of_a_stack(&i.spec) || services.iter().any(|s| s.service_id == i.service_id))
+    let ends = |service_id: Uuid| {
+        services.iter().zip(configs).any(|(s, config)| s.service_id == service_id && config.at_home())
     };
+    let replaced =
+        |i: &&AppInstanceRow| i.draining_since.is_none() && (spec::of_a_stack(&i.spec) || ends(i.service_id));
     let before: Vec<&AppInstanceRow> = world.instances.iter().filter(replaced).collect();
     let mut asked = repo::prefetch::awaited_by(&mut *conn, d.id, node).await?;
     if asked.is_empty() {
@@ -1681,9 +1790,6 @@ async fn databases_back(conn: &mut PgConnection, cx: &mut Cx<'_>, world: &World,
 /// The release is over, and with it what its server was asked for: answers with the servers that hear of it. Locks
 /// them: before any instance.
 async fn forget_images(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<Vec<Uuid>> {
-    if d.app_source_id.is_none() {
-        return Ok(Vec::new());
-    }
     let nodes = repo::prefetch::asked_by(&mut *conn, d.id).await?;
     if !nodes.is_empty() {
         repo::fleet::lock_nodes(conn, &nodes).await?;
@@ -1770,16 +1876,20 @@ async fn switch(
         containers::give(conn, cx.state, &world.env, d.id).await?;
     }
     cx.nodes.extend(forget_images(conn, d).await?);
-    // What it has waited for is the app's now. This locks the server of it: before any instance.
-    let restored = if d.app_source_id.is_some() { restores::take_place(conn, d.id).await? } else { None };
+    // What it has waited for is the environment's now. This locks the server of it: before any instance.
+    let restored = restores::take_place(conn, d.id).await?;
     let version = d.variables_version.unwrap_or(world.env.variables_version);
     let mut draining = Vec::new();
     let mut gone = Vec::new();
     for s in services {
         let Some(rt) = world.runtime(s.service_id) else { continue };
-        if let Some(compose) = ServiceConfig::from_stored(&s.config).compose {
+        let config = ServiceConfig::from_stored(&s.config);
+        if let Some(compose) = &config.compose {
             let (cpu, memory) = (compose.cpu_millis, compose.memory_bytes);
             repo::compute::set_runtime_of_file(&mut *conn, rt, s.kind, cpu, memory).await?;
+        }
+        if config.disks.is_some() && rt.replicas > 1 {
+            repo::compute::run_once(&mut *conn, rt.id).await?;
         }
         repo::compute::set_runtime_release(
             &mut *conn,
@@ -2056,8 +2166,8 @@ async fn steady(
             alive.into_iter().partition(|i| cap.is_draining(i.node_id) || stale(i));
         let want = wanted(rt, &config, false);
         let mut disk_lost = false;
-        if config.compose.is_some() {
-            if config.recreate() {
+        if config.at_home() {
+            if config.keeps() {
                 // A second one beside it would wait for its end, because of the disk.
                 let (gone, rest): (Vec<_>, Vec<_>) = leaving.into_iter().partition(|i| !cap.is_draining(i.node_id));
                 remove_instances(conn, cx, cap, &gone).await?;
@@ -2065,7 +2175,10 @@ async fn steady(
             }
             if staying.len() < want {
                 // Without one nothing is placed, and the runtime says so below.
-                let home = home(conn, cx, cap, world, &all_of_the_app(&world.runtimes), None).await?;
+                let mounts = config.disks_of(&rt.service_name);
+                let used: Vec<String> = mounts.into_iter().map(|(key, _)| key).collect();
+                let used = config.compose.is_none().then_some(&*used);
+                let home = home(conn, cx, cap, world, &all_at_home(&world.runtimes), None, used).await?;
                 disk_lost = home == Err(DISK_LOST);
             }
         }
@@ -2073,20 +2186,21 @@ async fn steady(
         if staying.len() < want {
             let git_sha = staying.first().or(leaving.first()).and_then(|i| git_sha_of(&i.spec));
             let missing = want - staying.len();
-            let placed = place_instances(
-                conn,
-                cx,
-                cap,
-                world,
-                rt,
-                missing,
-                deployment_id,
-                image,
-                runtime,
-                &config,
-                git_sha.as_deref(),
-            )
-            .await?;
+            let placed = !disk_lost
+                && place_instances(
+                    conn,
+                    cx,
+                    cap,
+                    world,
+                    rt,
+                    missing,
+                    deployment_id,
+                    image,
+                    runtime,
+                    &config,
+                    git_sha.as_deref(),
+                )
+                .await?;
             let message = (!placed).then_some(if disk_lost { DISK_LOST } else { "unschedulable" });
             repo::compute::set_runtime_message(&mut *conn, rt.id, message).await?;
             // For a disk that is gone it waits until another one is there.
@@ -2140,11 +2254,11 @@ async fn steady(
     remove_instances(conn, cx, cap, &remove).await
 }
 
-/// What the containers of the app that serves count, `(cpu, memory)` each.
-fn all_of_the_app(runtimes: &[RuntimeRow]) -> Vec<(i64, i64)> {
+/// What the containers count that serve now and run where the disks are, `(cpu, memory)` each: all of an app.
+fn all_at_home(runtimes: &[RuntimeRow]) -> Vec<(i64, i64)> {
     let of = |rt: &RuntimeRow| {
         let config = ServiceConfig::from_stored(&rt.config);
-        let runs = config.compose.is_some() && rt.deployment_id.is_some() && wanted(rt, &config, false) > 0;
+        let runs = config.at_home() && rt.deployment_id.is_some() && wanted(rt, &config, false) > 0;
         runs.then_some((i64::from(rt.cpu_millis), rt.memory_bytes))
     };
     runtimes.iter().filter_map(of).collect()

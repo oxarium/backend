@@ -117,10 +117,10 @@ pub async fn for_node(state: &AppState, node: Uuid, pool: Pool) -> AppResult<Vec
     let mut conn = state.db.acquire().await?;
     let mut list: Vec<Prefetch> = Vec::new();
     if runs_apps(pool) {
-        // From public registries: a compose file knows no other ones.
-        let awaited = repo::prefetch::awaited_on(&mut *conn, node, MAX_ENTRIES).await?.into_iter();
-        let entry = |image| Prefetch { image, kind: "app", awaited: true, image_pull: None, deployment_id: None };
-        list.extend(awaited.map(entry));
+        for (image, deployment_id) in repo::prefetch::awaited_on(&mut *conn, node, MAX_ENTRIES).await? {
+            let deployment_id = Some(deployment_id);
+            list.push(Prefetch { image, kind: "app", awaited: true, image_pull: None, deployment_id });
+        }
     }
     if prefetch_pools(pool) {
         let images = repo::prefetch::pool_images(&mut conn, pool.as_str()).await?;

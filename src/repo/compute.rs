@@ -434,6 +434,15 @@ pub struct RuntimeSettings<'a> {
     pub sandbox: Option<&'a str>,
 }
 
+/// One container at a time, whatever was set before: two would write to one disk.
+pub async fn run_once(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_runtimes SET replicas = 1, updated_at = now() WHERE id = $1 AND replicas > 1")
+        .bind(id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 pub async fn set_runtime_settings(
     db: impl PgExecutor<'_>,
     id: Uuid,
@@ -1383,6 +1392,38 @@ pub async fn deployment_services(
     ))
     .bind(deployment_ids)
     .fetch_all(db)
+    .await
+}
+
+/// Each of these services as the newest deployment up to `target` left it that became ready with it. Not here: it had
+/// none yet.
+pub async fn services_as_of(
+    db: impl PgExecutor<'_>,
+    target: &DeploymentRow,
+    services: &[Uuid],
+) -> Result<Vec<DeploymentServiceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT DISTINCT ON (service_id) ",
+        deployment_service_columns!(),
+        " FROM deployment_services WHERE service_id = ANY($1) AND image IS NOT NULL \
+            AND deployment_id IN (SELECT id FROM deployments \
+                                  WHERE environment_id = $2 AND status = 'ready' AND number <= $3) \
+          ORDER BY service_id, deployment_id DESC"
+    ))
+    .bind(services)
+    .bind(target.environment_id)
+    .bind(target.number)
+    .fetch_all(db)
+    .await
+}
+
+/// Whether a service of a deployment has disks of its own.
+pub async fn has_disks(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM deployment_services WHERE deployment_id = $1 AND config ? 'disks')",
+    )
+    .bind(deployment_id)
+    .fetch_one(db)
     .await
 }
 

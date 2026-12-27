@@ -118,7 +118,8 @@ pub async fn count(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<i64,
 /// The add-ons of an environment, for who has to be where they are.
 #[derive(Clone, Copy, Debug, FromRow)]
 pub struct Beside {
-    /// The server where one of them has a disk, else a container. `None`: none of them has begun yet.
+    /// The server where a service of the project itself has a disk, else one of them, else a container of them. `None`:
+    /// nothing keeps them anywhere yet.
     pub node_id: Option<Uuid>,
 }
 
@@ -127,6 +128,8 @@ pub async fn beside(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Opt
     sqlx::query_as(
         "WITH added AS (SELECT inside_id FROM addons WHERE environment_id = $1 AND removed_at IS NULL) \
          SELECT COALESCE( \
+           (SELECT node_id FROM service_volumes \
+             WHERE environment_id = $1 AND node_id IS NOT NULL AND deleted_at IS NULL ORDER BY id LIMIT 1), \
            (SELECT node_id FROM service_volumes \
              WHERE environment_id IN (SELECT inside_id FROM added) AND node_id IS NOT NULL AND deleted_at IS NULL \
              ORDER BY id LIMIT 1), \
