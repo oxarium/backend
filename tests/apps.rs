@@ -513,6 +513,11 @@ async fn a_pasted_file_becomes_a_running_app() {
     let routes = server.router.snapshot().await;
     let service = routes.service_for(url.host_str().unwrap()).unwrap_or_else(|| panic!("{url}: {routes:?}"));
     assert_eq!(Routes::upstreams(service).len(), 1, "{service}");
+    assert_eq!(
+        service["limits"]["max_body_bytes"],
+        json!(10_u64 << 30),
+        "people put films and archives into their apps"
+    );
 
     // The same file again is another app with passwords of its own.
     let (_, _, deployment) = server.install(json!({ "compose": file, "name": "Notes too" })).await;

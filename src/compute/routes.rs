@@ -37,6 +37,9 @@ use crate::state::AppState;
 const MAX_WAITERS: usize = 256;
 /// compute.md "The HTTP router", limits.
 const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+/// The same of an app from the store or a compose file: it is made for people's films, photos and archives, and sets
+/// its own limit where it wants one. A body is passed on as it comes, never kept.
+const APP_MAX_BODY_BYTES: u64 = 10 << 30;
 const RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
 /// Concurrent requests of a free service; paid services have no limit and
 /// the field is left out.
@@ -499,7 +502,7 @@ fn start(row: &RouteRow, config: &Config) -> Current {
             port,
             limits: Limits {
                 max_requests: crate::limits::app(config, tier).max_requests,
-                max_body_bytes: MAX_BODY_BYTES,
+                max_body_bytes: if row.installed { APP_MAX_BODY_BYTES } else { MAX_BODY_BYTES },
                 response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
             },
             analytics: row.analytics.then(|| ServiceAnalytics {

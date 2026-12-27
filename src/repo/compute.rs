@@ -1858,6 +1858,8 @@ pub struct RouteRow {
     /// `config.mount` (compute.md "Path routes").
     pub mount_service: Option<String>,
     pub mount_path: Option<String>,
+    /// Its project was made for an app from the store or a compose file.
+    pub installed: bool,
 }
 
 /// Routed runtimes (web and api) ordered by runtime, each with its
@@ -1875,10 +1877,12 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                 i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \
                 i.draining_since IS NOT NULL AS draining, i.deployment_id AS instance_deployment_id, \
                 n.overlay_address, n.health AS node_health, \
-                r.config->'mount'->>'service' AS mount_service, r.config->'mount'->>'path' AS mount_path \
+                r.config->'mount'->>'service' AS mount_service, r.config->'mount'->>'path' AS mount_path, \
+                o.project_id IS NOT NULL AS installed \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \
          JOIN environments e ON e.id = r.environment_id JOIN projects p ON p.id = r.project_id \
          LEFT JOIN analytics_settings a ON a.project_id = r.project_id \
+         LEFT JOIN project_apps o ON o.project_id = r.project_id \
          LEFT JOIN instances i ON i.environment_id = r.environment_id AND i.service_id = r.service_id \
               AND i.address IS NOT NULL AND NOT i.one_off \
          LEFT JOIN nodes n ON n.id = i.node_id \
