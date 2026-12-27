@@ -22,6 +22,7 @@ use crate::apps::source::{Draft, Values};
 use crate::apps::views::{self, AppCheck, AppQuestion, NewerRevision, Space};
 use crate::compute::config::{ServiceConfig, is_service_name};
 use crate::compute::model::{MAX_KEYS, SummaryDeployment, keys, values};
+use crate::compute::spec;
 use crate::crypto::{Aad, Sealed, new_project_ref};
 use crate::domain::{Actor, AddonPreviews, ApprovalAction, EnvironmentKind};
 use crate::effects::Effects;
@@ -459,6 +460,16 @@ async fn shown(
     // What serves; one that never has as it will be.
     let at = versions.iter().position(|version| version.row.serves).unwrap_or_default();
     let mut version = (at < versions.len()).then(|| versions.swap_remove(at));
+    let latest = deployments.iter().find(|row| Some(row.id) != active).map(summary_of);
+    if let (Some(version), Some(active), Some(_)) = (&mut version, active, &latest)
+        && (!by_token || version.row.wanted)
+        && let Some(sealed) = repo::compute::deployment_envs(&mut *conn, &[active]).await?.first()
+    {
+        // What the project has is from the values that this one began with. Others can have been given since.
+        let now = std::mem::replace(&mut version.draft.kept, values_of(spec::open_env(&state.keyring, sealed)?));
+        version.plan = version.draft.plan().ok();
+        version.draft.kept = now;
+    }
     let plan = version.as_ref().and_then(|version| version.plan.as_ref());
     let variables = plan.filter(|_| there).map(|plan| given(plan, &addon.variables)).unwrap_or_default();
     let memory_mb = plan.and_then(views::memory_mb);
@@ -489,7 +500,7 @@ async fn shown(
         volumes,
         memory_mb,
         deployment_id: active,
-        latest_deployment: deployments.iter().find(|row| Some(row.id) != active).map(summary_of),
+        latest_deployment: latest,
         added_at: addon.added_at,
         added_by,
         removed_at: addon.removed_at,

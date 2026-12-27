@@ -1729,12 +1729,10 @@ async fn managed_changed(
         return Ok(false);
     }
     let current = spec::open_variables(state, environment_id, managed)?;
-    let Some((_, key_id, blob)) = repo::compute::deployment_envs(&mut *conn, &[d.id]).await?.into_iter().next() else {
+    let Some(sealed) = repo::compute::deployment_envs(&mut *conn, &[d.id]).await?.into_iter().next() else {
         return Ok(true);
     };
-    let plain = state.keyring.open(&key_id, &blob, crate::crypto::Aad::DeploymentEnv { deployment_id: d.id })?;
-    let taken: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&plain).map_err(crate::error::AppError::internal)?;
+    let taken = spec::open_env(&state.keyring, &sealed)?;
     Ok(current.iter().any(|(key, value)| taken.get(key).is_some_and(|taken| taken != value)))
 }
 

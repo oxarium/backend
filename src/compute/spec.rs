@@ -241,6 +241,15 @@ pub fn seal_env(
     sealed
 }
 
+/// Opens the variables that a release took.
+pub fn open_env(keyring: &Keyring, (deployment_id, key_id, blob): &SealedRow) -> AppResult<BTreeMap<String, String>> {
+    let mut plain = keyring.open(key_id, blob, Aad::DeploymentEnv { deployment_id: *deployment_id })?;
+    // What serde says can have a value in it.
+    let env = serde_json::from_slice(&plain).map_err(|_| AppError::internal("the variables of a release"));
+    plain.fill(0);
+    env
+}
+
 /// Opens every variable of an environment (for a release's snapshot).
 pub fn open_variables(
     state: &AppState,
