@@ -105,6 +105,8 @@ pub struct ServiceRuntime {
     /// Of a compose file: it has done its work, and has no container before the next deployment.
     pub ended: bool,
     pub deployment_id: Option<Uuid>,
+    /// It is a part of this add-on, and not of the project's own code.
+    pub addon: Option<AddonRef>,
     pub image: Option<String>,
     pub url: Option<String>,
     pub internal_host: Option<String>,
