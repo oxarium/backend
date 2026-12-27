@@ -201,19 +201,20 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         x: None,
         a: false,
     };
-    let signup_mail = |challenge| mail(state, ctx, &client, &email, flow(Some(challenge)), Purpose::SignUp);
-    if look.person && pkce.is_none() {
+    let mut id = Uuid::now_v7();
+    // The challenge that the mail confirms; none: the mail holds a sign-in.
+    let challenge = if look.person && pkce.is_none() {
         // Without PKCE nothing could tell the person from a stranger as the
         // mail comes back: the mail holds a sign-in for the person instead.
         // The password waits without an account, so that trying it answers
         // as for a new address (auth.md "Sign-up").
         store::park_signup(&mut conn, project, &email, &hash).await?;
-        mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
+        None
     } else if let Some(waiting) = &look.waiting {
         if same {
             // The same party: its newest browser is the one that counts.
             store::set_signup_pkce(&mut conn, waiting.id, pkce.as_deref()).await?;
-            signup_mail(waiting.id).await?;
+            Some(waiting.id)
         } else {
             // Another password: two parties may be signing up. Each waits in
             // its own challenge; a confirmation outside starts neither.
@@ -228,13 +229,13 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
                 metadata: &metadata,
             };
             store::create_signup(&mut conn, &signup, true).await?;
-            signup_mail(challenge).await?;
+            Some(challenge)
         }
     } else if look.account {
         // An account here: nothing changes; the mail offers a sign-in. The
         // password waits without an account, as above.
         store::park_signup(&mut conn, project, &email, &hash).await?;
-        mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
+        None
     } else if let Some(made) = store::create_account(&mut conn, &ctx.macs, &account).await? {
         let challenge = Uuid::now_v7();
         let signup = NewSignup {
@@ -247,14 +248,19 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
             metadata: &metadata,
         };
         store::create_signup(&mut conn, &signup, false).await?;
-        signup_mail(challenge).await?;
-        return Ok(user_answer(made.id, &email, &metadata));
+        id = made.id;
+        Some(challenge)
     } else {
         // Made in the meantime by another call: as for a known address.
         store::park_signup(&mut conn, project, &email, &hash).await?;
-        mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
-    }
-    Ok(user_answer(Uuid::now_v7(), &email, &metadata))
+        None
+    };
+    // The mail writes its code over a connection of its own. With this one still held, as many sign-ups at once as
+    // there are for the workspace would all wait for one more, and all be refused.
+    drop(conn);
+    let purpose = if challenge.is_some() { Purpose::SignUp } else { Purpose::SignIn };
+    mail(state, ctx, &client, &email, flow(challenge), purpose).await?;
+    Ok(user_answer(id, &email, &metadata))
 }
 
 #[derive(Deserialize)]
