@@ -105,6 +105,13 @@ impl Server {
         );
     }
 
+    /// The project's guide for agents.
+    async fn guide(&self) -> String {
+        let r = self.app.get(&format!("/v1/projects/{}/agents.md", self.project), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.text
+    }
+
     async fn deploy(&self, source: Value) -> Resp {
         let path = format!("/v1/environments/{}/deployments", self.production);
         self.app.post(&path, &self.owner.auth, json!({ "source": source })).await
@@ -495,6 +502,12 @@ async fn pushes_are_deployed() {
     s.tells(link, &[("authorization", &bearer)], "not JSON").await.assert(StatusCode::BAD_REQUEST, "");
     assert_eq!(s.deployed().await, 0);
     assert!(s.link().await["git"]["webhook"]["last_at"].is_null(), "nothing has come yet");
+    let guide = s.guide().await;
+    assert!(
+        guide.contains(&format!("## Deploying\n\nThe project is built from `{ADDRESS}`, its default branch.")),
+        "{guide}"
+    );
+    assert!(guide.contains("Its host does not tell the server of a push yet"), "{guide}");
 
     // A push to production's branch, which its host names.
     let r = s.pushed(link, &secret, "main", SHA).await;
@@ -511,6 +524,7 @@ async fn pushes_are_deployed() {
     assert_eq!(source, expected, "the code comes from the repository, not from the message");
     let webhook = s.link().await["git"]["webhook"].clone();
     assert!(webhook["last_at"].is_string() && webhook["last_result"] == "deployed", "{webhook}");
+    assert!(s.guide().await.contains("A push to it is deployed by itself"), "the guide for agents knows of it");
     // The same again, by the same host or another one, is nothing new.
     s.pushed(link, &secret, "main", SHA).await.assert(StatusCode::NO_CONTENT, "");
     let gitea = [("x-gitea-event", "push"), ("x-gitea-signature", signed.as_str())];
