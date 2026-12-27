@@ -6,12 +6,9 @@
 
 mod common;
 
-use std::time::Duration;
-
-use common::agent::SimAgent;
 use common::http_router::Routes;
 use common::s3::{BUCKET, FakeS3};
-use common::server::{Containers, DATABASES, Server, digest, disks_of, image};
+use common::server::{Containers, DATABASES, Server, digest, disks_of, image, storage};
 use common::{Auth, Resp};
 use http::StatusCode;
 use oxarium_backend::apps::backups;
@@ -1172,13 +1169,7 @@ impl BackedUp {
     /// `file` on a server with `more`.
     async fn of(file: &str, more: &[(&str, &str)]) -> Self {
         let bucket = FakeS3::start().await;
-        let to = [
-            ("BACKUP_S3_ENDPOINT", &*bucket.endpoint),
-            ("BACKUP_S3_BUCKET", BUCKET),
-            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key"),
-            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789"),
-        ];
-        let mut server = Server::with(&[&to[..], more].concat()).await;
+        let mut server = Server::with(&[&storage(&bucket)[..], more].concat()).await;
         server.node.version = "0.7.0-sim".to_owned();
         let (project, _, deployment) = server.install(json!({ "compose": server.file(file), "name": "Notes" })).await;
         assert_eq!(server.finish(deployment).await["status"], "ready");
@@ -1198,41 +1189,21 @@ impl BackedUp {
 
     /// What the server is to do now of this kind.
     async fn orders(&self, kind: &str) -> Vec<Value> {
-        let r = self.server.node.desired(0, 0).await;
-        r.assert(200, "");
-        let operations = r.body["operations"].as_array().unwrap().iter();
-        operations.filter(|order| order["kind"] == kind).cloned().collect()
+        self.server.orders(kind).await
     }
 
     async fn order(&self, kind: &str) -> Value {
-        let mut orders = self.orders(kind).await;
-        assert_eq!(orders.len(), 1, "{kind}: {orders:?}");
-        orders.remove(0)
+        self.server.order(kind).await
     }
 
     /// The server says what came of an order.
-    async fn says(&self, order: &Value, mut said: Value) {
-        said["id"] = order["id"].clone();
-        let mut body = SimAgent::report_body(0, json!([]), json!([said]));
-        body["agent_version"] = json!(self.server.node.version);
-        loop {
-            let r = self.server.node.call("POST", "/agent/v1/report", Some(&body)).await;
-            if r.status != 429 {
-                return r.assert(200, "");
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+    async fn says(&self, order: &Value, said: Value) {
+        self.server.says(order, said).await;
     }
 
     /// The server has filled the disks and the databases of a restore.
     async fn fills(&self, order: &Value) {
-        let of = &order["params"];
-        let named = |what: &str| -> Value {
-            of[what].as_array().into_iter().flatten().map(|one| one["name"].clone()).collect()
-        };
-        let result = json!({ "backup_id": of["backup_id"], "disks": named("disks"), "databases": named("databases"),
-                             "files": 6, "bytes": 3000, "left_out": 0 });
-        self.says(order, json!({ "state": "succeeded", "result": result })).await;
+        self.server.fills(order).await;
     }
 
     /// A backup of the app as it is now, whose disks take so much on a server. Answers with its id.
@@ -1246,17 +1217,7 @@ impl BackedUp {
 
     /// The server has made the backup that it was told to make.
     async fn saves(&self, order: &Value, disk_bytes: i64) {
-        let trees = |what: &str, kind: &str, disk_bytes: i64| -> Vec<Value> {
-            let tree = |of: &Value| {
-                let name = &of["name"];
-                json!({ "kind": kind, "name": name, "files": 3, "bytes": 1500, "disk_bytes": disk_bytes })
-            };
-            order["params"][what].as_array().into_iter().flatten().map(tree).collect()
-        };
-        let mut trees = [trees("disks", "disk", disk_bytes), trees("databases", "postgres", 8_000_000)].concat();
-        trees.sort_by_key(|tree| tree["name"].to_string());
-        let result = json!({ "moment": "2026-12-26T02:14:00Z", "whole": true, "trees": trees, "bytes": 3000 });
-        self.says(order, json!({ "state": "succeeded", "result": result })).await;
+        self.server.saves(order, disk_bytes).await;
     }
 
     async fn asks(&self, auth: &Auth, body: Value) -> Resp {

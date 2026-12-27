@@ -7,10 +7,13 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::server::{Server, digest, disks_of, image};
+use common::s3::FakeS3;
+use common::server::{DATABASES, Server, digest, disks_of, image, storage};
 use common::{Auth, Resp, routes};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 /// One service with a password that is made for it, a question, and a disk.
@@ -82,6 +85,14 @@ fn cache(server: &Server) -> Value {
         "gives": { "CACHE_LIMIT": "${MEMORY}", "CACHE_URL": "cache://:${CACHE_PASSWORD}@${name}:6379" },
     });
     entry(server, "cache", "Cache", CACHE, more)
+}
+
+/// A newer version of it: another image, one variable more, and what `more` has after its service.
+fn newer_cache(server: &Server, more: &str) -> Value {
+    let mut settings = cache(server)["settings"].clone();
+    settings["gives"]["CACHE_HOST"] = json!("${name}");
+    let file = CACHE.replace("cache:8", "cache:9").replace("\nvolumes:\n", &format!("\n{more}volumes:\n"));
+    server.entry("cache", "000000000002", &server.file(&file), settings)
 }
 
 fn queue(server: &Server) -> Value {
@@ -159,6 +170,24 @@ impl Shop {
         let r = self.server.app.get(&format!("/v1/addons/{id}"), &self.server.owner.auth).await;
         r.assert(StatusCode::OK, "");
         r.body
+    }
+
+    /// Somebody removes it who knows what it is called.
+    async fn removes(&self, auth: &Auth, id: Uuid) -> Resp {
+        let name = self.seen(id).await["name"].clone();
+        self.server.app.delete_json(&format!("/v1/addons/{id}"), auth, json!({ "confirm_name": name })).await
+    }
+
+    async fn recovers(&self, auth: &Auth, id: Uuid) -> Resp {
+        self.server.app.post_empty(&format!("/v1/addons/{id}/recover"), auth).await
+    }
+
+    /// Somebody says yes to what waits for it. That is possible once.
+    async fn approves(&self, approval: &Value) {
+        let path = format!("/v1/approvals/{}/approve", approval.as_str().unwrap());
+        let owner = &self.server.owner.auth;
+        self.server.app.post_empty(&path, owner).await.assert(StatusCode::OK, "");
+        self.server.app.post_empty(&path, owner).await.assert(StatusCode::CONFLICT, "approval_not_pending");
     }
 
     async fn changes(&self, id: Uuid, body: Value) -> Resp {
@@ -590,6 +619,11 @@ async fn who_may_do_what_with_an_add_on() {
     let (ok, no, gone, nobody) = ((200, ""), (403, "forbidden"), (404, "not_found"), (401, "unauthenticated"));
     // What a token wants in production waits for a person.
     let waits = (202, "");
+    // These get as far as to hear that its name is another, that it was not removed, and that there is no storage.
+    let (mismatch, there, nowhere) = ((422, "confirmation_mismatch"), (409, "conflict"), (501, "not_supported"));
+    let further = |writing: (u16, &'static str)| {
+        if writing == waits { [(201, ""), mismatch, there, nowhere] } else { [writing; 4] }
+    };
     for (who, auth, reading, asking, writing, passwords) in [
         ("a viewer", person(ws, "viewer").await, ok, no, no, no),
         ("a developer", person(ws, "developer").await, ok, no, no, no),
@@ -603,9 +637,20 @@ async fn who_may_do_what_with_an_add_on() {
         ("nobody", Auth::None, nobody, nobody, nobody, nobody),
     ] {
         let cache = || json!({ "slug": "cache" });
+        let [updating, removing, recovering, saving] = further(writing);
         for (what, r, expected) in [
             ("one", app.get(&one, &auth).await, reading),
             ("all", app.get(&list, &auth).await, reading),
+            ("backups", app.get(&format!("{one}/backups"), &auth).await, reading),
+            ("update", app.post_empty(&format!("{one}/update"), &auth).await, updating),
+            ("remove", app.delete_json(&one, &auth, json!({ "confirm_name": "it" })).await, removing),
+            ("recover", app.post_empty(&format!("{one}/recover"), &auth).await, recovering),
+            ("back up", app.post_empty(&format!("{one}/backups"), &auth).await, saving),
+            (
+                "restore",
+                app.delete(&format!("{one}/restore"), &auth).await,
+                if writing == waits { (409, "no_rollback_target") } else { writing },
+            ),
             ("check", app.post(&format!("{list}/check"), &auth, cache()).await, asking),
             ("add", app.post(&list, &auth, cache()).await, writing),
             ("change", app.patch(&one, &auth, json!({ "variables": { "CACHE_LIMIT": "LIMIT" } })).await, writing),
@@ -660,11 +705,6 @@ async fn one_yes_is_enough() {
     let settings = format!("/v1/projects/{}/deploy-settings", shop.project);
     let r = app.patch(&settings, &owner.auth, json!({ "production_deploys": "approval" })).await;
     r.assert(StatusCode::OK, "");
-    let approves = async |id: &Value| {
-        let path = format!("/v1/approvals/{}/approve", id.as_str().unwrap());
-        app.post_empty(&path, &owner.auth).await.assert(StatusCode::OK, "");
-        app.post_empty(&path, &owner.auth).await.assert(StatusCode::CONFLICT, "approval_not_pending");
-    };
     let about = |approval: &Value| {
         let of = &approval["resource"];
         assert_eq!((&of["project_id"], &of["project_name"]), (&json!(shop.project), &json!("Shop")), "{approval}");
@@ -678,7 +718,7 @@ async fn one_yes_is_enough() {
     let detail = "Add Cache as cache. It gives CACHE_LIMIT, CACHE_URL. Answered: MEMORY";
     assert_eq!(about(&r.body), ("addon.add".to_owned(), Value::Null, json!(detail)));
     assert_eq!(app.get(&shop.path(), &token).await.body, json!({ "data": [] }), "nothing is made before");
-    approves(&r.body["id"]).await;
+    shop.approves(&r.body["id"]).await;
     let list = app.get(&shop.path(), &token).await;
     let addon = &list.body["data"][0];
     let id: Uuid = addon["id"].as_str().unwrap().parse().unwrap();
@@ -698,7 +738,7 @@ async fn one_yes_is_enough() {
         (each(&seen["variables"], "key"), &seen["latest_deployment"]),
         (vec!["CACHE_LIMIT", "CACHE_URL"], &Value::Null)
     );
-    approves(&r.body["id"]).await;
+    shop.approves(&r.body["id"]).await;
     let seen = shop.seen(id).await;
     assert_eq!(each(&seen["variables"], "key"), ["CACHE_LIMIT", "STORE"]);
     shop.ready(seen["latest_deployment"]["id"].as_str().unwrap().parse().unwrap()).await;
@@ -714,9 +754,417 @@ async fn one_yes_is_enough() {
     let (action, addon, _) = about(&approval.body);
     assert_eq!((action.as_str(), addon), ("deployment.release", json!(id)));
     assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "512");
-    approves(&d["approval_id"]).await;
+    shop.approves(&d["approval_id"]).await;
     shop.ready(deployment).await;
     assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "128");
+}
+
+/// So it is with a token that wants one to go, or to come back.
+#[tokio::test]
+async fn a_token_removes_one_when_somebody_says_yes() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    let of = |r: &Resp| {
+        r.assert(StatusCode::ACCEPTED, "");
+        let of = &r.body["resource"];
+        assert_eq!((&of["project_id"], &of["environment_id"]), (&json!(shop.project), &json!(shop.production)));
+        assert_eq!(of["addon_id"], json!(id));
+        (r.body["action"].clone(), of["detail"].clone())
+    };
+
+    let r = shop.removes(&token, id).await;
+    let detail = "Remove cache. What it gives goes at once (CACHE_LIMIT, CACHE_URL), and its disks a day later";
+    assert_eq!(of(&r), (json!("addon.remove"), json!(detail)));
+    let changes = app.patch(&format!("/v1/addons/{id}"), &token, json!({ "previews": "none" })).await;
+    changes.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(shop.seen(id).await["removed_at"], Value::Null, "it goes on until somebody has said yes");
+    shop.approves(&r.body["id"]).await;
+    assert!(shop.seen(id).await["removed_at"].is_string());
+    assert!(shop.server.asked().await.names().is_empty());
+    // What else waited is about something that is not there now.
+    let path = format!("/v1/approvals/{}/approve", changes.id_at("/id"));
+    app.post_empty(&path, &owner.auth).await.assert(StatusCode::CONFLICT, "conflict");
+
+    let r = shop.recovers(&token, id).await;
+    assert_eq!(of(&r), (json!("addon.change"), json!("Bring cache back, which was removed")));
+    assert!(shop.seen(id).await["removed_at"].is_string());
+    shop.approves(&r.body["id"]).await;
+    let seen = shop.seen(id).await;
+    shop.ready(seen["latest_deployment"]["id"].as_str().unwrap().parse().unwrap()).await;
+    assert_eq!(shop.server.asked().await.names(), ["cache"]);
+}
+
+// ------------------------------------------------------------------ newer versions, and backups
+
+/// The project's own services go on meanwhile, and take a new variable at their next start.
+#[tokio::test]
+async fn it_is_updated_as_an_app_is() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    shop.deploys(shop.production).await;
+    let before = server.rest().await;
+    let (own, given) = (shop.own().await, shop.gives(id).await);
+    let update = format!("/v1/addons/{id}/update");
+    let updates = async |auth: &Auth| {
+        let r = app.post_empty(&update, auth).await;
+        r.assert(StatusCode::CREATED, "");
+        r.id_at("/deployment_id")
+    };
+    assert_eq!(shop.seen(id).await["update"], Value::Null);
+
+    server.offers(&[newer_cache(server, ""), queue(server)]).await;
+    let newer = json!({ "revision": "000000000002", "updated_at": "2026-12-20T08:00:00Z" });
+    assert_eq!(shop.seen(id).await["update"], newer);
+    let second = updates(&owner.auth).await;
+    shop.ready(second).await;
+    let seen = shop.seen(id).await;
+    assert_eq!((&seen["revision"], &seen["update"]), (&json!("000000000002"), &Value::Null), "{seen}");
+    assert_eq!((&seen["deployment_id"], &seen["latest_deployment"]), (&json!(second), &Value::Null));
+    assert_eq!(each(&seen["variables"], "key"), ["CACHE_HOST", "CACHE_LIMIT", "CACHE_URL"]);
+    let after = server.rest().await;
+    let image = after.spec("cache")["image"].as_str().unwrap();
+    assert!(image.contains("/acme/cache:9@"), "{image}");
+    assert_eq!(disks_of(after.spec("cache")), disks_of(before.spec("cache")));
+    let mut now = shop.gives(id).await;
+    assert_eq!(now.remove("CACHE_HOST").as_deref(), Some("cache"));
+    assert_eq!(now, given, "its password is the one of before");
+    assert_eq!(shop.own().await, own);
+
+    // With nothing newer it is the same again: so somebody tries a start once more that has failed.
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1" });
+    server.goes.lock().unwrap().insert("cache", fails);
+    let third = updates(&owner.auth).await;
+    assert_eq!(server.finish(third).await["status"], "failed");
+    server.goes.lock().unwrap().clear();
+    shop.ready(updates(&owner.auth).await).await;
+
+    // What a token wants waits as every deployment of one does.
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    let waits = updates(&token).await;
+    let d = server.finish(waits).await;
+    assert_eq!((&d["status"], &d["addon"]["id"]), (&json!("awaiting_approval"), &json!(id)), "{d}");
+    shop.approves(&d["approval_id"]).await;
+    shop.ready(waits).await;
+
+    // A version with a service more: the project has one of its name, and nothing is made.
+    let services = format!("/v1/projects/{}/services", shop.project);
+    app.post(&services, &owner.auth, json!({ "name": "cache-warmer", "kind": "worker" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    server.offers(&[newer_cache(server, "  warmer:\n    image: REGISTRY/acme/warmer:1\n")]).await;
+    app.post_empty(&update, &owner.auth).await.assert(StatusCode::CONFLICT, "name_taken");
+    assert_eq!(shop.seen(id).await["deployment_id"], json!(waits));
+
+    // One that the catalogue has no more is what it was.
+    server.offers(&[queue(server)]).await;
+    shop.ready(updates(&owner.auth).await).await;
+    assert_eq!(shop.seen(id).await["revision"], "000000000002");
+
+    let audit = format!("/v1/workspaces/{}/audit?limit=100", owner.workspace_id);
+    let audit = app.get(&audit, &owner.auth).await;
+    let updated = audit.body["data"].as_array().unwrap().iter().filter(|event| event["action"] == "addon.updated");
+    let revisions: Vec<_> = updated.map(|event| event["metadata"]["revision"].as_str().unwrap()).collect();
+    assert_eq!(revisions, ["000000000002"; 4], "those of a person; the token's is an event of its deployment");
+}
+
+#[tokio::test]
+async fn its_disks_come_back_from_a_backup_as_an_apps_do() {
+    let bucket = FakeS3::start().await;
+    let shop = Shop::on(Server::with(&storage(&bucket)).await).await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    // The night of an add-on is the project's.
+    let zone = "INSERT INTO analytics_settings (project_id, time_zone) VALUES ($1, 'Pacific/Kiritimati') \
+                ON CONFLICT (project_id) DO UPDATE SET time_zone = EXCLUDED.time_zone";
+    sqlx::query(zone).bind(shop.project).execute(&app.owner_db).await.unwrap();
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let first = server.rest().await;
+    let (backups, restore) = (format!("/v1/addons/{id}/backups"), format!("/v1/addons/{id}/restore"));
+    let page = async || {
+        let r = app.get(&backups, &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    };
+    let seen = page().await;
+    assert_eq!(
+        (&seen["data"], &seen["reason"], each(&seen["disks"], "name")),
+        (&json!([]), &Value::Null, vec!["data"])
+    );
+    let next = OffsetDateTime::parse(seen["next_at"].as_str().unwrap(), &Rfc3339).unwrap();
+    // Fourteen hours before the clocks there.
+    assert!((11..15).contains(&next.hour()), "{next}");
+
+    // An agent wants one, and somebody says yes.
+    let scopes = ["deployments:read", "deployments:write"];
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &scopes, None).await;
+    let r = app.post_empty(&backups, &token).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let of = &r.body["resource"];
+    assert_eq!((&r.body["action"], &of["detail"]), (&json!("app.backup"), &json!("Back up the disks of cache")));
+    assert_eq!((&of["project_id"], &of["addon_id"]), (&json!(shop.project), &json!(id)));
+    assert!(server.orders("disks.backup").await.is_empty());
+    shop.approves(&r.body["id"]).await;
+    let order = server.order("disks.backup").await;
+    server.saves(&order, 50_000_000).await;
+    let backup = order["params"]["backup_id"].clone();
+    let seen = app.get(&backups, &token).await;
+    assert_eq!((&seen.body["data"][0]["id"], &seen.body["data"][0]["state"]), (&backup, &json!("done")));
+
+    // Before it is made anew with another answer it is backed up by itself.
+    let r = shop.changes(id, json!({ "values": { "MEMORY": "128" } })).await;
+    r.assert(StatusCode::OK, "");
+    let second = r.id_at("/latest_deployment/id");
+    server.settle().await;
+    server.run().await;
+    server.settle().await;
+    let order = server.order("disks.backup").await;
+    assert_eq!(order["params"]["why"], "update");
+    server.saves(&order, 50_000_000).await;
+    shop.ready(second).await;
+    server.rest().await;
+
+    // Back to the first one, on a disk of its own, and within a day to what was there until then.
+    let r = app.post(&restore, &owner.auth, json!({ "backup_id": backup })).await;
+    r.assert(StatusCode::CREATED, "");
+    let order = server.order("disks.restore").await;
+    server.fills(&order).await;
+    shop.ready(r.id_at("/deployment_id")).await;
+    let filled = order["params"]["disks"][0]["volume_id"].as_str().unwrap();
+    assert_eq!(disks_of(server.rest().await.spec("cache")), [(filled, "/data")]);
+    assert_eq!(shop.seen(id).await["volumes"][0]["id"], filled);
+    let r = app.delete(&restore, &owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/deployment_id")).await;
+    assert_eq!(disks_of(server.rest().await.spec("cache")), disks_of(first.spec("cache")));
+    assert_eq!(page().await["restore"]["undo"], true);
+
+    // How they are made can be changed as an app's.
+    let r = app.patch(&backups, &owner.auth, json!({ "stop_app": true })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["stop_app"], true);
+
+    // One that was removed shows them. It has to come back before another one is made.
+    shop.removes(&owner.auth, id).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(page().await["data"].as_array().unwrap().len(), 2);
+    app.post_empty(&backups, &owner.auth).await.assert(StatusCode::CONFLICT, "conflict");
+    app.post(&restore, &owner.auth, json!({ "backup_id": backup })).await.assert(StatusCode::CONFLICT, "conflict");
+}
+
+// ------------------------------------------------------------------ gone, for a day
+
+#[tokio::test]
+async fn it_can_come_back_for_a_day() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let id = shop.adds(json!({ "slug": "cache", "variables": { "CACHE_URL": "STORE" } })).await;
+    let web = shop.deploys(shop.production).await;
+    let before = server.rest().await;
+    let (seen, given, own) = (shop.seen(id).await, shop.gives(id).await, shop.own().await);
+    let one = format!("/v1/addons/{id}");
+
+    let r = app.delete_json(&one, owner, json!({ "confirm_name": "Cache" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    shop.recovers(owner, id).await.assert(StatusCode::CONFLICT, "conflict");
+    assert_eq!(shop.seen(id).await, seen);
+    let r = shop.removes(owner, id).await;
+    r.assert(StatusCode::NO_CONTENT, "");
+
+    // It ends, and what it gave is gone. The project's own services go on with what they started with.
+    assert!(server.asked().await.names().is_empty());
+    assert_eq!(shop.own().await, own);
+    assert_eq!(server.services(shop.production).await.len(), 1);
+    let variables = app.get(&format!("/v1/environments/{}/variables", shop.production), owner).await;
+    assert!(!each(&variables.body["data"], "key").contains(&"STORE"), "{}", variables.text);
+    let gone = shop.seen(id).await;
+    for name in ["name", "title", "revision", "volumes", "added_at", "previews"] {
+        assert_eq!(gone[name], seen[name], "{name}");
+    }
+    for name in ["services", "variables", "questions"] {
+        assert_eq!(gone[name], json!([]), "{name}");
+    }
+    for name in ["deployment_id", "latest_deployment", "update"] {
+        assert_eq!(gone[name], Value::Null, "{name}");
+    }
+    let at = |name: &str| OffsetDateTime::parse(gone[name].as_str().unwrap(), &Rfc3339).unwrap();
+    assert_eq!(at("purge_at") - at("removed_at"), time::Duration::hours(24));
+    assert_eq!(app.get(&shop.path(), owner).await.body, json!({ "data": [gone] }));
+
+    // Nothing else can be done with it. What it did can still be read.
+    let service = seen["services"][0]["service_id"].as_str().unwrap();
+    let restart = format!("/v1/environments/{}/restart", shop.production);
+    for r in [
+        app.patch(&one, owner, json!({ "previews": "none" })).await,
+        app.post_empty(&format!("{one}/update"), owner).await,
+        app.delete_json(&one, owner, json!({ "confirm_name": "cache" })).await,
+    ] {
+        r.assert(StatusCode::CONFLICT, "conflict");
+    }
+    let r = app.post(&restart, owner, json!({ "service_ids": [service] })).await;
+    assert_eq!(wrong(&r), [("service_ids", "not_found")]);
+    let deployments = format!("/v1/environments/{}/deployments?addon_id={id}", shop.production);
+    assert_eq!(app.get(&deployments, owner).await.body["data"][0]["id"], seen["deployment_id"]);
+
+    // It comes back as it was, passwords and disks and all, and its services with their ids.
+    let r = shop.recovers(owner, id).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["removed_at"], &r.body["purge_at"]), (&Value::Null, &Value::Null), "{}", r.text);
+    assert_eq!(r.body["deployment_id"], Value::Null, "nothing serves before it has started");
+    assert_eq!(shop.gives(id).await, given);
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    let back = server.rest().await;
+    for part in ["secret_env", "volumes", "stack", "isolation"] {
+        assert_eq!(back.spec("cache")[part], before.spec("cache")[part], "{part}");
+    }
+    let now = shop.seen(id).await;
+    for (name, was) in seen.as_object().unwrap() {
+        if name != "deployment_id" {
+            assert_eq!(now[name], *was, "{name}");
+        }
+    }
+    assert_eq!(server.deployment(web).await["status"], "ready", "nothing of the project was started for it");
+    assert_eq!(shop.own().await, own);
+
+    let audit = app.get(&format!("/v1/workspaces/{}/audit?limit=100", shop.server.owner.workspace_id), owner).await;
+    let told = |action: &str| {
+        let events = audit.body["data"].as_array().unwrap().iter();
+        let about: Vec<_> = events.filter(|event| event["action"] == action).collect();
+        let [one] = about[..] else { panic!("{action}: {about:?}") };
+        assert_eq!(one["resource"], json!({ "type": "addon", "id": id, "name": "cache" }));
+        one["metadata"]["variables"].clone()
+    };
+    let names = json!(["CACHE_LIMIT", "STORE"]);
+    assert_eq!([told("addon.removed"), told("addon.recovered")], [names.clone(), names]);
+}
+
+/// What others have got meanwhile stays theirs.
+#[tokio::test]
+async fn what_comes_back_takes_nobodys_name() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let first = shop.adds(json!({ "slug": "cache" })).await;
+    let service = shop.seen(first).await["services"][0]["service_id"].clone();
+    shop.removes(owner, first).await.assert(StatusCode::NO_CONTENT, "");
+    let second = shop.adds(json!({ "slug": "cache" })).await;
+    let theirs = shop.seen(second).await;
+    assert_eq!(
+        (&theirs["name"], each(&theirs["variables"], "key")),
+        (&json!("cache"), vec!["CACHE_LIMIT", "CACHE_URL"])
+    );
+
+    let r = shop.recovers(owner, first).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    let seen = shop.seen(first).await;
+    assert_eq!((&seen["name"], &seen["services"][0]["service_name"]), (&json!("cache-2"), &json!("cache-2")), "{seen}");
+    assert_eq!(seen["services"][0]["service_id"], service, "what it has logged is still its own");
+    assert_eq!(each(&seen["variables"], "key"), ["CACHE_2_CACHE_LIMIT", "CACHE_2_CACHE_URL"]);
+    assert!(shop.gives(first).await["CACHE_2_CACHE_URL"].ends_with("@cache-2:6379"));
+    assert_eq!(shop.seen(second).await, theirs);
+    assert_eq!(server.rest().await.names(), ["cache", "cache-2"]);
+
+    // Removed once more it finds its last name again, and not the one that is free by now.
+    shop.removes(owner, second).await.assert(StatusCode::NO_CONTENT, "");
+    shop.removes(owner, first).await.assert(StatusCode::NO_CONTENT, "");
+    let r = shop.recovers(owner, first).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["name"], "cache-2");
+
+    // A name of its file is the same whatever it is called itself.
+    let queue = shop.adds(json!({ "slug": "queue" })).await;
+    shop.removes(owner, queue).await.assert(StatusCode::NO_CONTENT, "");
+    let services = format!("/v1/projects/{}/services", shop.project);
+    let r = app.post(&services, owner, json!({ "name": "disk", "kind": "worker" })).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.recovers(owner, queue).await.assert(StatusCode::CONFLICT, "name_taken");
+    assert!(shop.seen(queue).await["removed_at"].is_string());
+
+    // Ten are the most, also when one comes back.
+    for _ in 2..=10 {
+        shop.wants(owner, json!({ "slug": "cache" })).await.assert(StatusCode::CREATED, "");
+    }
+    shop.recovers(owner, second).await.assert(StatusCode::CONFLICT, "addon_limit_reached");
+}
+
+/// Somebody has changed their mind while it was starting.
+#[tokio::test]
+async fn one_that_never_ran_comes_back_too() {
+    let shop = Shop::start().await;
+    let (server, owner) = (&shop.server, &shop.server.owner.auth);
+    let r = shop.wants(owner, json!({ "slug": "queue" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let (id, deployment) = (r.id_at("/id"), r.id_at("/latest_deployment/id"));
+    server.settle().await;
+    server.run().await;
+    server.settle().await;
+    assert_eq!(server.asked().await.names(), ["queue-disk"], "the first of its containers starts");
+    shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");
+    server.settle().await;
+    assert_eq!(server.deployment(deployment).await["status"], "canceled");
+    assert!(server.rest().await.names().is_empty());
+    assert_eq!(shop.seen(id).await["revision"], "000000000001");
+
+    let r = shop.recovers(owner, id).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    assert_eq!(server.rest().await.names(), ["queue", "queue-disk"]);
+}
+
+/// The database that the server has for it has the same day as its disks.
+#[tokio::test]
+async fn nobody_gets_into_its_database_meanwhile() {
+    let shop = Shop::on(Server::with(&DATABASES).await).await;
+    let owner = &shop.server.owner.auth;
+    let id = shop.adds(json!({ "slug": "tracker" })).await;
+    let databases = async || -> Vec<(String, bool, Option<i64>)> {
+        let all = "SELECT name, locked_at IS NULL, ceil(extract(epoch FROM delete_after - now()) / 3600)::bigint \
+                   FROM app_databases WHERE deleted_at IS NULL ORDER BY id";
+        sqlx::query_as(all).fetch_all(&shop.server.app.owner_db).await.unwrap()
+    };
+    let before = databases().await;
+    let [(name, true, None)] = &before[..] else { panic!("{before:?}") };
+    shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(databases().await, [(name.clone(), false, Some(24))]);
+    let r = shop.recovers(owner, id).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    assert_eq!(databases().await, before);
+}
+
+#[tokio::test]
+async fn after_its_day_nothing_of_it_is_left() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let count = async || -> (i64, i64, i64) {
+        let of = "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM environments), \
+                         (SELECT count(*) FROM services)";
+        sqlx::query_as(of).fetch_one(&app.owner_db).await.unwrap()
+    };
+    let before = count().await;
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let disk = shop.seen(id).await["volumes"][0]["id"].clone();
+    shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");
+    server.settle().await;
+    assert!(shop.seen(id).await["removed_at"].is_string(), "its day has only begun");
+    assert!(server.orders("volume.delete").await.is_empty());
+
+    // In the last minute it is too late: the server may be deleting them.
+    let soon = "UPDATE addons SET purge_at = now() + interval '30 seconds'";
+    sqlx::query(soon).execute(&app.owner_db).await.unwrap();
+    shop.recovers(owner, id).await.assert(StatusCode::CONFLICT, "conflict");
+    for over in [
+        "UPDATE addons SET purge_at = now()",
+        "UPDATE service_volumes SET delete_after = now() WHERE deleted_at < now()",
+    ] {
+        sqlx::query(over).execute(&app.owner_db).await.unwrap();
+    }
+    server.settle().await;
+    app.get(&format!("/v1/addons/{id}"), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(app.get(&shop.path(), owner).await.body, json!({ "data": [] }));
+    assert_eq!(count().await, before);
+    let order = server.order("volume.delete").await;
+    assert_eq!(order["params"]["volume_id"], disk);
 }
 
 // ------------------------------------------------------------------ the network

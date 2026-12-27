@@ -24,6 +24,7 @@ use uuid::Uuid;
 use super::agent::SimAgent;
 use super::catalogue::{archive, made};
 use super::http_router::HttpRouterSim;
+use super::s3::{BUCKET, FakeS3};
 use super::web::{Answer, FakeWeb, Seen};
 use super::{Auth, PASSWORD, TestApp, User};
 
@@ -103,6 +104,16 @@ pub const DATABASES: [(&str, &str); 2] = [
     ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.7-2"),
     ("ROUTER_IMAGE", "registry.example/oxarium-router:0.6.0"),
 ];
+
+/// What it needs to have backups: the way into a bucket.
+pub fn storage(bucket: &FakeS3) -> [(&str, &str); 4] {
+    [
+        ("BACKUP_S3_ENDPOINT", &bucket.endpoint),
+        ("BACKUP_S3_BUCKET", BUCKET),
+        ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key"),
+        ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789"),
+    ]
+}
 
 impl Server {
     /// One that has no databases to give.
@@ -302,6 +313,60 @@ impl Server {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// What it is to do now of this kind.
+    pub async fn orders(&self, kind: &str) -> Vec<Value> {
+        let r = self.node.desired(0, 0).await;
+        r.assert(200, "");
+        let operations = r.body["operations"].as_array().unwrap().iter();
+        operations.filter(|order| order["kind"] == kind).cloned().collect()
+    }
+
+    pub async fn order(&self, kind: &str) -> Value {
+        let mut orders = self.orders(kind).await;
+        assert_eq!(orders.len(), 1, "{kind}: {orders:?}");
+        orders.remove(0)
+    }
+
+    /// It says what came of an order.
+    pub async fn says(&self, order: &Value, mut said: Value) {
+        said["id"] = order["id"].clone();
+        let mut body = SimAgent::report_body(0, json!([]), json!([said]));
+        body["agent_version"] = json!(self.node.version);
+        loop {
+            let r = self.node.call("POST", "/agent/v1/report", Some(&body)).await;
+            if r.status != 429 {
+                return r.assert(200, "");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// It has filled the disks and the databases of a restore.
+    pub async fn fills(&self, order: &Value) {
+        let of = &order["params"];
+        let named = |what: &str| -> Value {
+            of[what].as_array().into_iter().flatten().map(|one| one["name"].clone()).collect()
+        };
+        let result = json!({ "backup_id": of["backup_id"], "disks": named("disks"), "databases": named("databases"),
+                             "files": 6, "bytes": 3000, "left_out": 0 });
+        self.says(order, json!({ "state": "succeeded", "result": result })).await;
+    }
+
+    /// It has made the backup that it was told to make. The disks take so much on it.
+    pub async fn saves(&self, order: &Value, disk_bytes: i64) {
+        let trees = |what: &str, kind: &str, disk_bytes: i64| -> Vec<Value> {
+            let tree = |of: &Value| {
+                let name = &of["name"];
+                json!({ "kind": kind, "name": name, "files": 3, "bytes": 1500, "disk_bytes": disk_bytes })
+            };
+            order["params"][what].as_array().into_iter().flatten().map(tree).collect()
+        };
+        let mut trees = [trees("disks", "disk", disk_bytes), trees("databases", "postgres", 8_000_000)].concat();
+        trees.sort_by_key(|tree| tree["name"].to_string());
+        let result = json!({ "moment": "2026-12-26T02:14:00Z", "whole": true, "trees": trees, "bytes": 3000 });
+        self.says(order, json!({ "state": "succeeded", "result": result })).await;
     }
 
     pub async fn deployment(&self, id: Uuid) -> Value {
