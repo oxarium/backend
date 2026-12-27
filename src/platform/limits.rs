@@ -195,7 +195,7 @@ pub async fn workspace_currency(_db: &crate::pool::Db, _workspace_id: Uuid) -> A
 /// caller holds the workspace's lock.
 pub async fn ensure_project_room(conn: &mut PgConnection, state: &AppState, workspace_id: Uuid) -> AppResult<()> {
     let Some(limit) = of(state, &mut *conn, workspace_id).await?.and_then(|l| l.projects) else { return Ok(()) };
-    let used: i64 = sqlx::query_scalar("SELECT count(*) FROM projects WHERE workspace_id = $1")
+    let used: i64 = sqlx::query_scalar("SELECT count(*) FROM projects WHERE workspace_id = $1 AND addon_of IS NULL")
         .bind(workspace_id)
         .fetch_one(&mut *conn)
         .await?;
@@ -361,7 +361,8 @@ async fn over_limit(state: &AppState, workspace_id: Uuid, limits: &Limits) -> Ap
     let mut out = Vec::new();
     if let Some(limit) = limits.projects {
         let (name, used): (String, i64) = sqlx::query_as(
-            "SELECT w.name, (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id) FROM workspaces w WHERE w.id = $1",
+            "SELECT w.name, (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id AND p.addon_of IS NULL) \
+               FROM workspaces w WHERE w.id = $1",
         )
         .bind(workspace_id)
         .fetch_one(&state.db)
@@ -398,7 +399,8 @@ async fn over_limit(state: &AppState, workspace_id: Uuid, limits: &Limits) -> Ap
     }
     let previews: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT p.id, p.name, count(*) FROM environments e JOIN projects p ON p.id = e.project_id \
-          WHERE p.workspace_id = $1 AND e.kind = 'preview' GROUP BY p.id, p.name HAVING count(*) > $2 ORDER BY p.name",
+          WHERE p.workspace_id = $1 AND p.addon_of IS NULL AND e.kind = 'preview' \
+          GROUP BY p.id, p.name HAVING count(*) > $2 ORDER BY p.name",
     )
     .bind(workspace_id)
     .bind(i64::from(limits.previews))

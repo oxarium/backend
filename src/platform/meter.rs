@@ -86,7 +86,7 @@ pub async fn sample(db: &crate::pool::Db, now: OffsetDateTime) -> Result<Option<
         // Projects that exist, for per-project plan prices.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO platform_usage (workspace_id, project_id, day, meter, quantity) \
-             SELECT p.workspace_id, p.id, $1, 'projects', $2 / 24 FROM projects p {UPSERT}"
+             SELECT p.workspace_id, p.id, $1, 'projects', $2 / 24 FROM projects p WHERE p.addon_of IS NULL {UPSERT}"
         )))
         .bind(day)
         .bind(hours)

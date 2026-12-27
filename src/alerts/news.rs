@@ -77,7 +77,7 @@ SELECT w.id AS workspace_id, w.slug AS workspace_slug, w.name AS workspace_name,
        a.label, a.domain
   FROM told t
   JOIN environments e ON e.id = t.environment_id AND e.kind = 'production'
-  JOIN projects p ON p.id = e.project_id
+  JOIN projects p ON p.id = e.project_id AND p.addon_of IS NULL
   JOIN workspaces w ON w.id = p.workspace_id
   LEFT JOIN deployments s ON s.id = t.source_deployment_id
   LEFT JOIN environments n ON n.id = s.environment_id

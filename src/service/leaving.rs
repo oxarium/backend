@@ -585,13 +585,16 @@ async fn metadata(db: &crate::pool::Db, workspace_id: Uuid) -> AppResult<Value> 
                         WHERE m.workspace_id = $1").await?,
         "projects": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'slug', slug, \
                          'ref', ref, 'created_at', created_at) ORDER BY created_at), '[]') FROM projects \
-                         WHERE workspace_id = $1").await?,
-        "environments": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'project_id', project_id, \
-                             'name', name, 'kind', kind) ORDER BY created_at), '[]') FROM environments \
-                             WHERE workspace_id = $1").await?,
-        "services": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'project_id', project_id, \
-                         'name', name, 'kind', kind, 'root', root) ORDER BY created_at), '[]') FROM services \
-                         WHERE workspace_id = $1").await?,
+                         WHERE workspace_id = $1 AND addon_of IS NULL").await?,
+        "environments": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('id', e.id, 'project_id', e.project_id, \
+                             'name', e.name, 'kind', e.kind) ORDER BY e.created_at), '[]') FROM environments e \
+                             JOIN projects p ON p.id = e.project_id \
+                             WHERE e.workspace_id = $1 AND p.addon_of IS NULL").await?,
+        "services": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('id', s.id, \
+                         'project_id', COALESCE(o.project_id, s.project_id), 'name', s.name, 'kind', s.kind, \
+                         'root', s.root) ORDER BY s.created_at), '[]') FROM services s \
+                         JOIN projects p ON p.id = s.project_id LEFT JOIN environments o ON o.id = p.addon_of \
+                         WHERE s.workspace_id = $1").await?,
         "databases": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('id', d.id, 'ref', d.ref, 'kind', d.kind, \
                           'tier', d.tier, 'latest_backup', (SELECT max(finished_at) FROM database_backups b \
                           WHERE b.database_id = d.id)) ORDER BY d.ref), '[]') FROM databases d \
@@ -601,7 +604,8 @@ async fn metadata(db: &crate::pool::Db, workspace_id: Uuid) -> AppResult<Value> 
                         FROM domains WHERE workspace_id = $1").await?,
         "variable_names": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('environment_id', v.environment_id, \
                                'key', v.key) ORDER BY v.environment_id, v.key), '[]') FROM variables v \
-                               JOIN environments e ON e.id = v.environment_id WHERE e.workspace_id = $1").await?,
+                               JOIN environments e ON e.id = v.environment_id JOIN projects p ON p.id = e.project_id \
+                               WHERE e.workspace_id = $1 AND p.addon_of IS NULL").await?,
         "invoices": one("SELECT COALESCE(jsonb_agg(jsonb_build_object('number', number, 'status', status, \
                          'currency', currency, 'total', total, 'issued_at', issued_at) ORDER BY issued_at), '[]') \
                          FROM platform_invoices WHERE workspace_id = $1").await?,

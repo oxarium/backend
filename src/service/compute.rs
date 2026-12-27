@@ -970,7 +970,7 @@ async fn apply_change(
         && rt.deployment_id.is_some()
         && rt.paused_at.is_none()
     {
-        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.project_id).await?;
+        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.shown_project()).await?;
     }
     let cpu = change.cpu_millis.unwrap_or(rt.cpu_millis);
     let memory = change.memory_bytes.unwrap_or(rt.memory_bytes);
@@ -1250,7 +1250,7 @@ pub async fn resume(
     let env = repo::compute::lock_environment(&mut tx, env.id).await?.ok_or_else(AppError::not_found)?;
     // A Free project runs again: the account's active Free projects (prd.md "Cloud plans").
     if rt.paused_at.is_some() && rt.replicas > 0 {
-        crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.project_id).await?;
+        crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.shown_project()).await?;
     }
     let was_paused = repo::compute::touch_activity(&mut tx, env.id, service_id).await?;
     let effects = if was_paused {

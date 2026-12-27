@@ -190,7 +190,7 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
     }
     // A deploy starts the project: the account's active Free projects (prd.md "Cloud plans").
     if plan.failure.is_none() {
-        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.project_id).await?;
+        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.shown_project()).await?;
     }
     let (status, message, detail) = match &plan.failure {
         Some((message, detail)) => (DeploymentStatus::Failed, Some(*message), Some(detail.as_str())),
@@ -1020,7 +1020,7 @@ async fn create_build(
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
     // Refused before building, not after (the fill checks again, in `insert_plan`).
-    crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.project_id).await?;
+    crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.shown_project()).await?;
     let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
     let status = if build.size.is_some() { DeploymentStatus::AwaitingUpload } else { DeploymentStatus::Queued };
     let plan = Plan {

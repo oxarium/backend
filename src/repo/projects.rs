@@ -124,14 +124,20 @@ pub async fn lock(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid
 }
 
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ProjectRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects WHERE id = $1")
-        .bind(id)
-        .fetch_optional(db)
-        .await
+    sqlx::query_as(
+        "SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects \
+         WHERE id = $1 AND addon_of IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn get_shown(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ShownRow>, sqlx::Error> {
-    sqlx::query_as(concat!(shown_select!("projects"), "WHERE p.id = $1")).bind(id).fetch_optional(db).await
+    sqlx::query_as(concat!(shown_select!("projects"), "WHERE p.id = $1 AND p.addon_of IS NULL"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
 }
 
 /// Keyset page, newest first. `only` restricts to one project (pinned tokens).
@@ -144,7 +150,8 @@ pub async fn list(
 ) -> Result<Vec<ShownRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         shown_select!("projects"),
-        "WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR p.id = $2) AND ($3::uuid IS NULL OR p.id < $3) \
+        "WHERE p.workspace_id = $1 AND p.addon_of IS NULL AND ($2::uuid IS NULL OR p.id = $2) \
+           AND ($3::uuid IS NULL OR p.id < $3) \
          ORDER BY p.id DESC LIMIT $4"
     ))
     .bind(workspace_id)
@@ -205,7 +212,7 @@ pub async fn ids_in_workspace(
     workspace_id: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND id = ANY($2)")
+    sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND id = ANY($2) AND addon_of IS NULL")
         .bind(workspace_id)
         .bind(ids)
         .fetch_all(db)

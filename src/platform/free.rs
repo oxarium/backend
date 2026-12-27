@@ -142,7 +142,7 @@ pub async fn ensure_workspace_room(
 /// project database not archived), oldest first; the platform's workspace (`$2`) aside.
 /// A workspace is Free by the plan in force.
 const ACTIVE_FREE: &str = "SELECT p.id, p.name, w.name FROM memberships m JOIN workspaces w ON w.id = m.workspace_id \
-     JOIN projects p ON p.workspace_id = w.id \
+     JOIN projects p ON p.workspace_id = w.id AND p.addon_of IS NULL \
      WHERE m.account_id = $1 AND m.role = 'owner' AND w.status NOT IN ('pending_payment', 'pending_deletion') \
        AND w.id IS DISTINCT FROM $2 \
        AND COALESCE((SELECT pl.tier FROM workspace_plans wp JOIN platform_plans pl USING (plan) \

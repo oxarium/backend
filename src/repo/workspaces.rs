@@ -156,7 +156,7 @@ struct SummaryRow {
 pub async fn summary(db: impl PgExecutor<'_>, id: Uuid) -> Result<WorkspaceSummary, sqlx::Error> {
     let row: SummaryRow = sqlx::query_as(
         "SELECT \
-           (SELECT count(*) FROM projects WHERE workspace_id = $1) AS projects, \
+           (SELECT count(*) FROM projects WHERE workspace_id = $1 AND addon_of IS NULL) AS projects, \
            (SELECT count(*) FROM memberships WHERE workspace_id = $1) AS members, \
            (SELECT count(*) FROM approvals WHERE workspace_id = $1 AND status = 'pending' AND expires_at > now()) \
              AS pending_approvals, \

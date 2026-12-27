@@ -616,7 +616,8 @@ impl Write for Sender {
 /// `meta.json`.
 async fn meta(config: &Config, db: &Db, owner: &Owner, opts: &Options, at: OffsetDateTime) -> Result<Vec<u8>, String> {
     let (workspaces, projects, databases): (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM workspaces), (SELECT count(*) FROM projects), (SELECT count(*) FROM databases)",
+        "SELECT (SELECT count(*) FROM workspaces), (SELECT count(*) FROM projects WHERE addon_of IS NULL), \
+                (SELECT count(*) FROM databases)",
     )
     .fetch_one(db)
     .await

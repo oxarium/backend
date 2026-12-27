@@ -63,7 +63,7 @@ pub async fn put_projects(
            FROM projects p CROSS JOIN unnest($2::int[]) AS w(h) \
            LEFT JOIN unnest($3::uuid[], $4::int[], $5::bigint[], $6::bigint[], $7::bigint[]) \
                   AS t(project_id, h, new, previous, active) ON t.project_id = p.id AND t.h = w.h \
-          WHERE p.workspace_id = $1 \
+          WHERE p.workspace_id = $1 AND p.addon_of IS NULL \
          ON CONFLICT (project_id, window_h) DO UPDATE SET new_users = EXCLUDED.new_users, \
            new_users_previous = EXCLUDED.new_users_previous, active_users = EXCLUDED.active_users, \
            counted_at = EXCLUDED.counted_at",
@@ -84,7 +84,7 @@ pub async fn put_projects(
            FROM projects p \
            LEFT JOIN unnest($2::uuid[], $3::int[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[]) \
                   AS t(project_id, h, total, banned, new, active) ON t.project_id = p.id AND t.h = 168 \
-          WHERE p.workspace_id = $1 \
+          WHERE p.workspace_id = $1 AND p.addon_of IS NULL \
          ON CONFLICT (project_id) DO UPDATE SET users_total = EXCLUDED.users_total, \
            users_new_7d = EXCLUDED.users_new_7d, users_active_7d = EXCLUDED.users_active_7d, \
            users_banned = EXCLUDED.users_banned",
@@ -128,7 +128,7 @@ pub async fn put_payers(
            FROM environments e JOIN projects p ON p.id = e.project_id CROSS JOIN unnest($2::int[]) AS w(h) \
            LEFT JOIN unnest($3::uuid[], $4::int[], $5::bigint[], $6::bigint[]) AS t(environment_id, h, payers, previous) \
                   ON t.environment_id = e.id AND t.h = w.h \
-          WHERE p.workspace_id = $1 \
+          WHERE p.workspace_id = $1 AND p.addon_of IS NULL \
          ON CONFLICT (environment_id, window_h) DO UPDATE SET payers = EXCLUDED.payers, \
            payers_previous = EXCLUDED.payers_previous, counted_at = EXCLUDED.counted_at",
     )
@@ -332,7 +332,8 @@ pub async fn project_lines(
         "WITH t AS (SELECT (now() AT TIME ZONE 'UTC')::date AS today), \
          prod AS (SELECT DISTINCT ON (e.project_id) e.project_id, e.id FROM environments e \
                     JOIN projects p ON p.id = e.project_id \
-                   WHERE p.workspace_id = $1 AND e.kind = 'production' ORDER BY e.project_id, e.id), \
+                   WHERE p.workspace_id = $1 AND p.addon_of IS NULL AND e.kind = 'production' \
+                   ORDER BY e.project_id, e.id), \
          traffic AS (SELECT prod.project_id, sum(a.visitors)::bigint AS visitors, sum(a.pageviews)::bigint AS pageviews \
                        FROM prod JOIN analytics_daily a ON a.environment_id = prod.id AND a.dimension = 0 AND a.key = '' \
                        CROSS JOIN t WHERE a.day > t.today - $2 GROUP BY prod.project_id), \
@@ -351,7 +352,7 @@ pub async fn project_lines(
            LEFT JOIN rev ON rev.project_id = p.id \
            LEFT JOIN traffic ON traffic.project_id = p.id \
            LEFT JOIN firing ON firing.project_id = p.id \
-          WHERE p.workspace_id = $1 ORDER BY p.name, p.id",
+          WHERE p.workspace_id = $1 AND p.addon_of IS NULL ORDER BY p.name, p.id",
     )
     .bind(workspace_id)
     .bind(days)
@@ -390,7 +391,7 @@ pub async fn put_billing(
            LEFT JOIN unnest($2::uuid[], $3::text[], $4::bigint[], $5::bigint[], $6::bigint[]) \
                      AS t(environment_id, mode, pending, review, subs) \
                   ON t.environment_id = e.id AND t.mode = m.mode \
-          WHERE p.workspace_id = $1 \
+          WHERE p.workspace_id = $1 AND p.addon_of IS NULL \
          ON CONFLICT (environment_id, mode) DO UPDATE SET pending_payments = EXCLUDED.pending_payments, \
            awaiting_review = EXCLUDED.awaiting_review, active_subscriptions = EXCLUDED.active_subscriptions, \
            counted_at = EXCLUDED.counted_at",

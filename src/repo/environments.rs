@@ -87,14 +87,21 @@ pub async fn list(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<Envir
     Ok(rows.into_iter().map(Environment::from).collect())
 }
 
-pub async fn get_ref(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<EnvironmentRef>, sqlx::Error> {
-    sqlx::query_as(
+macro_rules! ref_select {
+    () => {
         "SELECT e.id, e.project_id, e.workspace_id, p.name AS project_name, e.name, e.kind \
-         FROM environments e JOIN projects p ON p.id = e.project_id WHERE e.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await
+         FROM environments e JOIN projects p ON p.id = e.project_id "
+    };
+}
+
+/// An environment that somebody has made. That of an add-on is found with [`inside`] only.
+pub async fn get_ref(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<EnvironmentRef>, sqlx::Error> {
+    sqlx::query_as(concat!(ref_select!(), "WHERE e.id = $1 AND p.addon_of IS NULL")).bind(id).fetch_optional(db).await
+}
+
+/// Any environment, for what is the same with an add-on's.
+pub async fn inside(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<EnvironmentRef>, sqlx::Error> {
+    sqlx::query_as(concat!(ref_select!(), "WHERE e.id = $1")).bind(id).fetch_optional(db).await
 }
 
 pub async fn delete(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {

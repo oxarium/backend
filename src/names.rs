@@ -190,9 +190,10 @@ async fn carry(config: &Config, db: &Db, now: &Names) -> AppResult<Vec<Former>> 
     let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
     let variables = enduser_auth::rename_issuers(&mut tx, config, &keyring, enduser_auth::Running::StartsAgain).await?;
     let addresses = readdress(&mut tx, &was, now).await?;
+    // An add-on has no address, and none is in its values: it keeps running.
     let restarts: i32 = sqlx::query_scalar(
         "UPDATE platform_installation SET names_restart = ARRAY(\
-           SELECT e.id FROM environments e WHERE EXISTS (\
+           SELECT e.id FROM environments e JOIN projects p ON p.id = e.project_id WHERE p.addon_of IS NULL AND EXISTS (\
              SELECT 1 FROM service_runtimes r WHERE r.environment_id = e.id AND r.deployment_id IS NOT NULL \
                 AND r.runtime IS DISTINCT FROM 'static' AND r.status_message IS DISTINCT FROM $1) \
            ORDER BY (e.kind = 'production') DESC, e.id) \
@@ -274,8 +275,9 @@ pub async fn recovered(conn: &mut PgConnection, config: &Config, keyring: &Keyri
     store(&mut *conn, now.as_ref(), &[]).await?;
     sqlx::query(
         "UPDATE platform_installation SET names_restart = ARRAY( \
-           SELECT DISTINCT r.environment_id FROM service_runtimes r \
-           WHERE $1 AND r.deployment_id IS NOT NULL AND jsonb_typeof(r.config->'compose') = 'object')",
+           SELECT DISTINCT r.environment_id FROM service_runtimes r JOIN projects p ON p.id = r.project_id \
+           WHERE $1 AND r.deployment_id IS NOT NULL AND jsonb_typeof(r.config->'compose') = 'object' \
+             AND p.addon_of IS NULL)",
     )
     .bind(others)
     .execute(&mut *conn)

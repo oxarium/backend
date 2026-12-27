@@ -187,7 +187,7 @@ pub async fn list_projects(db: impl PgExecutor<'_>, f: &ProjectFilter<'_>) -> Re
         "SELECT ",
         project_columns!(),
         " FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
-          WHERE ($1::uuid IS NULL OR p.id < $1) \
+          WHERE p.addon_of IS NULL AND ($1::uuid IS NULL OR p.id < $1) \
             AND ($2::text IS NULL OR p.name ILIKE $2 ESCAPE '\\' OR p.ref ILIKE $2 ESCAPE '\\') \
             AND ($3::uuid IS NULL OR p.workspace_id = $3) \
             AND ($4::boolean IS NULL OR (p.suspended_at IS NOT NULL) = $4) \
@@ -206,7 +206,7 @@ pub async fn get_project(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Pro
     sqlx::query_as(concat!(
         "SELECT ",
         project_columns!(),
-        " FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1"
+        " FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1 AND p.addon_of IS NULL"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -228,12 +228,16 @@ pub async fn project_environments(db: impl PgExecutor<'_>, id: Uuid) -> Result<V
         .await
 }
 
-/// Whether new deployments of the project are refused (an operator suspended it).
+/// Whether new deployments of the project are refused: an operator suspended it, or the one that this add-on is a part
+/// of.
 pub async fn project_suspended(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND suspended_at IS NOT NULL)")
-        .bind(id)
-        .fetch_one(db)
-        .await
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM projects WHERE suspended_at IS NOT NULL AND (id = $1 OR id = ( \
+           SELECT o.project_id FROM projects p JOIN environments o ON o.id = p.addon_of WHERE p.id = $1)))",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
 }
 
 // ------------------------------------------------------------------ compute
@@ -383,7 +387,7 @@ macro_rules! workspace_columns {
     () => {
         "w.id, w.name, w.slug, cp.plan, w.status, o.id AS owner_id, o.email AS owner_email, o.name AS owner_name, \
          (SELECT count(*) FROM memberships m WHERE m.workspace_id = w.id) AS members, \
-         (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id) AS projects, \
+         (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id AND p.addon_of IS NULL) AS projects, \
          w.period_end, w.pending_plan, w.purge_at, w.currency, w.credit_idr, w.created_at"
     };
 }
