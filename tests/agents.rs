@@ -26,6 +26,9 @@ async fn agent_documents_are_served_and_name_no_secret() {
     let r = app.get("/llms-full.txt", &Auth::None).await;
     r.assert(StatusCode::OK, "");
     assert!(r.text.contains("### insufficient_balance") && r.text.contains("`oxa deploy`"));
+    // What an agent needs to get an app up: the file by its real name, and what waits for a person.
+    assert!(r.text.contains("[services.web]") && r.text.contains("`oxarium.toml`") && !r.text.contains("oxa.toml"));
+    assert!(r.text.contains("- `deployment.release`"));
     let req = Request::get("/llms-full.txt").header("accept-encoding", "gzip, br").body(Body::empty()).unwrap();
     let gz = app.send(req).await;
     assert_eq!(gz.headers["content-encoding"], "gzip");
@@ -56,6 +59,7 @@ async fn agent_documents_are_served_and_name_no_secret() {
     assert!(md.contains("## Sign-in for end users") && md.contains("`theme` (string)"), "{md}");
     assert!(md.contains("`deployment.release`") && md.contains("`migration.cutover`"), "{md}");
     assert!(md.contains("None in this environment"), "no database yet: {md}");
+    assert!(md.contains("from `oxarium.toml`"), "no service yet: {md}");
 
     // A token with only projects:read: the document, without the variables.
     let (_, token) = app.create_token(auth, ws, &["projects:read"], None).await;

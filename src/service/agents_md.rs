@@ -125,7 +125,10 @@ pub async fn render(
 
     let _ = writeln!(md, "## Services\n");
     if services.is_empty() {
-        let _ = writeln!(md, "None yet: `oxa deploy` creates them from `oxa.toml`.\n");
+        let _ = writeln!(
+            md,
+            "None yet: `oxa deploy` creates them from `oxarium.toml`, or from what it finds in the directory.\n"
+        );
     }
     for svc in &services {
         let sname = s(svc, "name").unwrap_or("");

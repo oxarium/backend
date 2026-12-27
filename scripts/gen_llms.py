@@ -31,9 +31,9 @@ CONCEPTS = """\
   `Project.ref` is its public id (also its OIDC client id for end-user sign-in).
 - **Environment**: variables (values are write-only: nobody reads them back), services,
   domains, an optional managed Postgres database, deployments.
-- **Service**: what runs: `web` (HTTP, gets a hostname), `worker`, `cron`, `static`. Defined
-  in `oxa.toml` or through the API; a deployment builds and releases all services of an
-  environment at once.
+- **Service**: what runs: `web` and `api` (HTTP, each with an address of its own), `worker` (runs
+  on, without an address), `cron` (on a schedule, UTC). Defined in `oxarium.toml` or through the
+  API; a deployment builds and releases all services of an environment at once.
 - **Database**: managed Postgres, one per environment, reached through the DB router (no public
   endpoint). Roles: `migration` (DDL, migrations), `app` (DML), `readonly`. Migrations run as
   part of a release.
@@ -50,6 +50,43 @@ CONCEPTS = """\
 - **Errors** are `application/problem+json` with a stable `code` and a `doc_url` pointing to
   the section of this file about that code. Field errors are in `errors[]`
   (`{field, code}`). Every response carries `X-Request-Id`; the problem carries `request_id`.
+"""
+
+RUNS = """\
+## An app that runs here
+
+- **It listens on `$PORT`**, on every address (`0.0.0.0`), not on `127.0.0.1` alone. A deployment goes
+  live once `health.path` answers 2xx or 3xx, or without one once the port takes a connection. Until
+  then, and when it never does, the version before keeps serving.
+- **What it finds in its environment**: the environment's variables; `DATABASE_URL` (the role `app`)
+  and `DATABASE_MIGRATION_URL` (the role `migration`) when there is a database; `PORT`; `OXARIUM_URL`,
+  the public address to build links and callbacks from, and `OXARIUM_SERVICE_URL`, the service's own;
+  `OXARIUM_ENVIRONMENT`, `OXARIUM_ENVIRONMENT_KIND`, `OXARIUM_PROJECT_ID`, `OXARIUM_SERVICE`,
+  `OXARIUM_DEPLOYMENT_ID` and, when known, `OXARIUM_GIT_SHA`. A changed variable is taken with the next
+  deployment or restart. A service whose build leaves only files gets none.
+- **What it writes to its disk** can be gone at the next start: what has to stay goes into the
+  database or an object storage.
+- **It may sleep** when nobody uses it, and wakes with the next request, which waits meanwhile.
+  `worker` never sleeps.
+- **It is asked to end with `SIGTERM`**, and ended 10 seconds later.
+- **Services of one environment** reach each other at `http://<service>.internal`, without a port.
+
+`oxarium.toml` in the root of the repository is optional: without it there is one service, `web`, and
+the build is found out as below. These are its keys; an unknown one fails the deployment
+(`config_invalid`):
+
+```toml
+{config}
+```
+
+What is built when nothing names a `builder`, the first line that fits (a build variable has to be named
+in `build_env`):
+
+{detection}
+
+A server whose `GET /v1/meta` does not list `builds` builds nothing itself: `oxa deploy` then builds on
+your machine, with Docker. There it knows lines 2, 3 and 5, each with npm's `package-lock.json`;
+everything else needs a `Dockerfile`.
 """
 
 
@@ -76,11 +113,20 @@ def operations(spec):
 
 
 def approval_actions(spec):
-    schemas = spec.get("components", {}).get("schemas", {})
-    for name in ("ApprovalAction",):
-        if name in schemas:
-            return schemas[name].get("enum", []), schemas[name].get("description", "")
-    return [], ""
+    return spec["components"]["schemas"]["Approval"]["properties"]["action"]["enum"]
+
+
+def runs():
+    """RUNS with the configuration file and the table of builds as compute.md has them."""
+    with open(os.path.join(CONTRACT, "compute.md"), encoding="utf-8") as f:
+        text = f.read()
+    config = re.search(r"^## Configuration in the repository.*?^```toml\n(.*?)^```", text, re.S | re.M)
+    detection = re.search(r"^### Detection.*?(^\| Order .*?)\n\n", text, re.S | re.M)
+    if not config or not detection:
+        sys.exit("compute.md: the configuration file or the table of builds is not where it was")
+    # The numbers of requirements are of no use here.
+    lines = re.sub(r" \([A-Z]{2}-\d{2}\)", "", config.group(1)).rstrip()
+    return RUNS.replace("{config}", lines).replace("{detection}", detection.group(1))
 
 
 def problem_codes(spec):
@@ -170,21 +216,20 @@ def main():
     situations = failure_situations()
     codes = problem_codes(spec)
     ops = operations(spec)
-    actions, actions_doc = approval_actions(spec)
+    actions = approval_actions(spec)
     commands = cli_commands()
     tools = mcp_tools()
 
     full = [f"# Oxarium for agents (API {version})\n",
-            "The platform documentation for agents in one file: concepts, approvals, the `oxa` CLI, "
+            "The platform documentation for agents in one file: concepts, how an app runs, approvals, the `oxa` CLI, "
             "the MCP tools, the API operations and every problem code. Index: /llms.txt.\n",
-            CONCEPTS]
+            CONCEPTS, runs()]
     full.append("## Approvals\n")
-    full.append("Requests from API tokens for these actions are held for a human decision "
-                "(`202 Approval`); humans with the role act directly:\n")
+    full.append("Requests from API tokens for these actions are held for a human decision (`202` with the `Approval`), "
+                "those about an environment only in production; humans with the role act directly. A deployment "
+                "is created and built first, and then stops at `awaiting_approval`:\n")
     for a in actions:
         full.append(f"- `{a}`")
-    if actions_doc:
-        full.append(f"\n{actions_doc.strip()}")
     full.append("")
     full.append("## CLI (`oxa`)\n")
     full.append("Secrets are never arguments: they come from the environment, a hidden prompt or stdin. "
@@ -225,12 +270,12 @@ def main():
              "> An open-source platform for apps: deploy, managed Postgres, end-user sign-in, "
              "balances and payments, approvals for agents.\n",
              "## Docs\n",
-             "- [Full documentation for agents](/llms-full.txt): concepts, approvals, CLI, MCP tools, "
+             "- [Full documentation for agents](/llms-full.txt): concepts, how an app runs, approvals, CLI, MCP tools, "
              "API operations, problem codes",
              "- [OpenAPI](/openapi.yaml)",
              "- Per project: `GET /v1/projects/{id}/agents.md` (or `oxa agents-md`) describes one project\n",
              "## Sections of llms-full.txt\n",
-             "- Concepts", "- Approvals", "- CLI (`oxa`)", "- MCP tools (`oxa mcp`)",
+             "- Concepts", "- An app that runs here", "- Approvals", "- CLI (`oxa`)", "- MCP tools (`oxa mcp`)",
              "- API operations: " + ", ".join(sorted(ops)), "- Problem codes"]
     index_text = "\n".join(index) + "\n"
 

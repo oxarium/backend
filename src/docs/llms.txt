@@ -4,13 +4,14 @@
 
 ## Docs
 
-- [Full documentation for agents](/llms-full.txt): concepts, approvals, CLI, MCP tools, API operations, problem codes
+- [Full documentation for agents](/llms-full.txt): concepts, how an app runs, approvals, CLI, MCP tools, API operations, problem codes
 - [OpenAPI](/openapi.yaml)
 - Per project: `GET /v1/projects/{id}/agents.md` (or `oxa agents-md`) describes one project
 
 ## Sections of llms-full.txt
 
 - Concepts
+- An app that runs here
 - Approvals
 - CLI (`oxa`)
 - MCP tools (`oxa mcp`)

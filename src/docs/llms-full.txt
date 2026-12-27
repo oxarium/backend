@@ -1,6 +1,6 @@
 # Oxarium for agents (API 0.4.0-draft)
 
-The platform documentation for agents in one file: concepts, approvals, the `oxa` CLI, the MCP tools, the API operations and every problem code. Index: /llms.txt.
+The platform documentation for agents in one file: concepts, how an app runs, approvals, the `oxa` CLI, the MCP tools, the API operations and every problem code. Index: /llms.txt.
 
 ## Concepts
 
@@ -11,9 +11,9 @@ The platform documentation for agents in one file: concepts, approvals, the `oxa
   `Project.ref` is its public id (also its OIDC client id for end-user sign-in).
 - **Environment**: variables (values are write-only: nobody reads them back), services,
   domains, an optional managed Postgres database, deployments.
-- **Service**: what runs: `web` (HTTP, gets a hostname), `worker`, `cron`, `static`. Defined
-  in `oxa.toml` or through the API; a deployment builds and releases all services of an
-  environment at once.
+- **Service**: what runs: `web` and `api` (HTTP, each with an address of its own), `worker` (runs
+  on, without an address), `cron` (on a schedule, UTC). Defined in `oxarium.toml` or through the
+  API; a deployment builds and releases all services of an environment at once.
 - **Database**: managed Postgres, one per environment, reached through the DB router (no public
   endpoint). Roles: `migration` (DDL, migrations), `app` (DML), `readonly`. Migrations run as
   part of a release.
@@ -31,10 +31,120 @@ The platform documentation for agents in one file: concepts, approvals, the `oxa
   the section of this file about that code. Field errors are in `errors[]`
   (`{field, code}`). Every response carries `X-Request-Id`; the problem carries `request_id`.
 
+## An app that runs here
+
+- **It listens on `$PORT`**, on every address (`0.0.0.0`), not on `127.0.0.1` alone. A deployment goes
+  live once `health.path` answers 2xx or 3xx, or without one once the port takes a connection. Until
+  then, and when it never does, the version before keeps serving.
+- **What it finds in its environment**: the environment's variables; `DATABASE_URL` (the role `app`)
+  and `DATABASE_MIGRATION_URL` (the role `migration`) when there is a database; `PORT`; `OXARIUM_URL`,
+  the public address to build links and callbacks from, and `OXARIUM_SERVICE_URL`, the service's own;
+  `OXARIUM_ENVIRONMENT`, `OXARIUM_ENVIRONMENT_KIND`, `OXARIUM_PROJECT_ID`, `OXARIUM_SERVICE`,
+  `OXARIUM_DEPLOYMENT_ID` and, when known, `OXARIUM_GIT_SHA`. A changed variable is taken with the next
+  deployment or restart. A service whose build leaves only files gets none.
+- **What it writes to its disk** can be gone at the next start: what has to stay goes into the
+  database or an object storage.
+- **It may sleep** when nobody uses it, and wakes with the next request, which waits meanwhile.
+  `worker` never sleeps.
+- **It is asked to end with `SIGTERM`**, and ended 10 seconds later.
+- **Services of one environment** reach each other at `http://<service>.internal`, without a port.
+
+`oxarium.toml` in the root of the repository is optional: without it there is one service, `web`, and
+the build is found out as below. These are its keys; an unknown one fails the deployment
+(`config_invalid`):
+
+```toml
+[services.web]
+kind = "web"
+root = "apps/web"                 # default "."
+# All optional; detection fills what is missing.
+builder = "auto"                  # auto | dockerfile | nextjs | vite | static | node | bun | go | rust | python
+dockerfile = "Dockerfile"         # builder = dockerfile
+build = "pnpm build"
+start = "node server.js"
+output = "dist"                   # static output directory
+port = 8080                       # the app must listen on $PORT; this is its value
+build_env = ["NEXT_PUBLIC_API_URL"]   # variables visible to the build (never managed ones)
+health = { path = "/healthz", interval_s = 10, timeout_s = 2, start_timeout_s = 60 }
+
+[services.api]
+kind = "api"
+root = "apps/api"
+public = true
+mount = { service = "web", path = "/api" }   # also served under the web service's hosts
+
+[services.jobs]
+kind = "worker"
+root = "apps/api"
+start = "node dist/worker.js"
+
+[services.nightly]
+kind = "cron"
+root = "apps/api"
+start = "node dist/nightly.js"
+schedule = "0 18 * * *"           # five fields, UTC
+timeout_s = 900
+
+[database]
+migrations = "db/migrations"      # *.sql, applied in name order
+seed = "db/seed.sql"              # preview databases only
+
+[release]
+command = "npx prisma migrate deploy"   # optional, runs once per deployment before the switch
+service = "api"                         # image it runs in
+```
+
+What is built when nothing names a `builder`, the first line that fits (a build variable has to be named
+in `build_env`):
+
+| Order | Signal | Builder | Build | Start | Runtime |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `Dockerfile` | `dockerfile` | the Dockerfile | its `CMD` | container |
+| 2 | `package.json` depends on `next` | `nextjs` | `next build` (standalone output) | `node server.js` (fixed: `start` in `oxarium.toml` is `config_invalid` for this builder) | container |
+| 3 | `package.json` depends on `vite`, no `start` script | `vite` | `vite build` | — | static (`dist`) |
+| 4 | `package.json` with `bun.lock*` | `bun` | `build` script if present | `start` script | container |
+| 5 | `package.json` | `node` | `build` script if present | `start` script | container |
+| 6 | `go.mod` | `go` | `go build` of the main package | the binary | container |
+| 7 | `Cargo.toml` | `rust` | `cargo build --release` | the binary | container |
+| 8 | `pyproject.toml` or `requirements.txt` | `python` | install dependencies | `start` from `oxarium.toml` (required) | container |
+| 9 | `index.html` | `static` | — | — | static (`.`) |
+
+A server whose `GET /v1/meta` does not list `builds` builds nothing itself: `oxa deploy` then builds on
+your machine, with Docker. There it knows lines 2, 3 and 5, each with npm's `package-lock.json`;
+everything else needs a `Dockerfile`.
+
 ## Approvals
 
-Requests from API tokens for these actions are held for a human decision (`202 Approval`); humans with the role act directly:
+Requests from API tokens for these actions are held for a human decision (`202` with the `Approval`), those about an environment only in production; humans with the role act directly. A deployment is created and built first, and then stops at `awaiting_approval`:
 
+- `variable.set`
+- `variable.delete`
+- `database.create`
+- `database.backup`
+- `database.restore`
+- `database.credentials_rotate`
+- `database.extension_add`
+- `database.extension_remove`
+- `database.session`
+- `database.query`
+- `database.migration`
+- `deployment.release`
+- `service.update`
+- `service.remove`
+- `service.run`
+- `service.exec`
+- `app.backup`
+- `app.backup_settings`
+- `app.restore`
+- `user.ban`
+- `user.unban`
+- `billing.connection`
+- `billing.product`
+- `billing.entitlement`
+- `ledger.adjust`
+- `migration.cutover`
+- `auth.passkeys`
+- `data_api.update`
 
 ## CLI (`oxa`)
 
