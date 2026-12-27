@@ -342,6 +342,8 @@ pub struct ServiceCommand {
 pub const MAX_VALUES: usize = 200;
 /// Services of an app that one request decides about.
 pub const MAX_MANAGED: usize = 30;
+/// Variables of an add-on that one request names.
+pub const MAX_KEYS: usize = 30;
 
 pub fn values<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
     first::by_name(from, MAX_VALUES)
@@ -349,6 +351,10 @@ pub fn values<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<Stri
 
 pub fn managed<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, bool>>, D::Error> {
     first::by_name(from, MAX_MANAGED)
+}
+
+pub fn keys<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    first::by_name(from, MAX_KEYS)
 }
 
 /// Deliberately no `Debug`: people paste passwords into compose files.

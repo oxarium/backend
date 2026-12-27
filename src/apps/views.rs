@@ -1,7 +1,7 @@
 //! Apps in the words of the API (contract openapi.yaml, tag `apps`). No type here has `Debug`: a default
 //! of somebody's own file can be a password.
 
-use oxa_compose::{Login, Plan, Reason, Service};
+use oxa_compose::{Login, Plan, Question, Reason, Service};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use time::OffsetDateTime;
@@ -93,6 +93,23 @@ pub struct AppDatabase {
     pub reason: Option<&'static str>,
     /// Of a shared one that is there.
     pub bytes_used: Option<i64>,
+}
+
+pub fn question(question: &Question, default: Option<String>) -> AppQuestion {
+    AppQuestion {
+        name: question.name.clone(),
+        label: question.label.clone(),
+        kind: question.kind.as_str(),
+        choices: question.choices.clone(),
+        default,
+        optional: question.optional,
+        generated: question.generated,
+    }
+}
+
+/// What the whole app takes in normal use, in MiB.
+pub fn memory_mb(plan: &Plan) -> Option<i64> {
+    plan.memory_bytes.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX) / MIB)
 }
 
 pub fn databases(plan: &Plan) -> Vec<AppDatabase> {
@@ -189,16 +206,6 @@ pub fn check(plan: &Plan, images: &Images, space: &Space, errors: Vec<AppFinding
         waits_for: service.waits_for.iter().map(|wait| wait.service.clone()).collect(),
     };
     let port = |web: &oxa_compose::Web| AppPort { service: web.service.clone(), port: web.port };
-    let question = |question: &oxa_compose::Question| AppQuestion {
-        name: question.name.clone(),
-        label: question.label.clone(),
-        kind: question.kind.as_str(),
-        choices: question.choices.clone(),
-        default: question.default.clone(),
-        optional: question.optional,
-        generated: question.generated,
-    };
-    let mib = |bytes: i64| bytes / MIB;
     AppCheck {
         services: plan.services.iter().map(service).collect(),
         volumes: plan
@@ -209,12 +216,12 @@ pub fn check(plan: &Plan, images: &Images, space: &Space, errors: Vec<AppFinding
         databases: databases(plan),
         web: plan.web.iter().map(port).collect(),
         web_choices: plan.web_choices.iter().map(port).collect(),
-        questions: plan.questions.iter().map(question).collect(),
+        questions: plan.questions.iter().map(|q| question(q, q.default.clone())).collect(),
         variables: variables(plan, true),
         notes: plan.notes.iter().cloned().map(AppFinding::from).chain(space.note.clone()).collect(),
         errors,
-        memory_mb: plan.memory_bytes.map(|bytes| mib(i64::try_from(bytes).unwrap_or(i64::MAX))),
-        memory_free_mb: space.free_bytes.map(mib),
+        memory_mb: memory_mb(plan),
+        memory_free_mb: space.free_bytes.map(|bytes| bytes / MIB),
         download_bytes: download_bytes(plan, images),
     }
 }

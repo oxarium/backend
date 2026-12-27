@@ -1505,6 +1505,18 @@ pub async fn on_owner_deleting(
 
 // ------------------------------------------------------------------ project summary
 
+pub(super) fn summary_of(row: &repo::compute::SummaryDeploymentRow) -> SummaryDeployment {
+    SummaryDeployment {
+        id: row.id,
+        number: row.number,
+        status: row.status.clone(),
+        status_message: row.status_message.clone(),
+        created_at: row.created_at,
+        git_sha: row.git_sha.clone(),
+        git_message: row.git_message.clone(),
+    }
+}
+
 /// `GET /v1/projects/{id}/summary`: the project Overview in a fixed number
 /// of queries.
 pub async fn project_summary(
@@ -1546,15 +1558,6 @@ pub async fn project_summary(
     let compute = if state.config.compute.enabled() && access.allows_in_project(Action::ComputeRead, project.id) {
         let views = runtime_views(state, std::slice::from_ref(&env)).await?;
         let rows = repo::compute::summary_deployments(&state.db, env.id, env.active_deployment_id).await?;
-        let deployment = |row: &repo::compute::SummaryDeploymentRow| SummaryDeployment {
-            id: row.id,
-            number: row.number,
-            status: row.status.clone(),
-            status_message: row.status_message.clone(),
-            created_at: row.created_at,
-            git_sha: row.git_sha.clone(),
-            git_message: row.git_message.clone(),
-        };
         let active = rows.iter().find(|r| Some(r.id) == env.active_deployment_id);
         let latest = rows.first().filter(|r| Some(r.id) != env.active_deployment_id);
         let count = |status: &[&str]| views.iter().filter(|v| status.contains(&v.status)).count() as i64;
@@ -1564,8 +1567,8 @@ pub async fn project_summary(
             running: count(&["running", "degraded", "scheduled"]),
             sleeping: count(&["sleeping"]),
             failed: count(&["failed"]),
-            active_deployment: active.map(deployment),
-            latest_deployment: latest.map(deployment),
+            active_deployment: active.map(summary_of),
+            latest_deployment: latest.map(summary_of),
             url,
         })
     } else {
