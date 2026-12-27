@@ -16,7 +16,10 @@ Using Oxarium? Start at **[oxarium/oxarium](https://github.com/oxarium/oxarium)*
 - Projects and environments with encrypted environment variables.
 - Managed Postgres: one database per environment, backups with point-in-time restore, an SQL console.
 - Deployments of services from images or source, with rollback, cron runs and approvals.
-- Auth for your apps (sign-in, sessions), billing and a ledger for your customers, web analytics, alerts.
+- An app store: apps of the public catalogue or a compose file of your own, backed up each night.
+- Commands and a terminal in a running service.
+- Auth for your apps (sign-in, sessions), billing and a ledger for your customers, web analytics.
+- Alerts by mail, Telegram, Discord, Slack or a webhook of your own.
 - The node protocol: the server's agent joins over mutual TLS and receives its desired state.
 
 ## How it fits
