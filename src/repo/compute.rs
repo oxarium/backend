@@ -9,7 +9,8 @@ use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::compute::model::AwaitedImages;
+use crate::compute::model::{AwaitedImages, DeploymentNeeds};
+use crate::compute::needs::Wants;
 use crate::crypto::Sealed;
 use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
 use crate::models::AddonRef;
@@ -879,6 +880,10 @@ pub struct DeploymentRow {
     pub migrated_at: Option<OffsetDateTime>,
     /// What was added to the preview and does not run yet: it waits for these, or went on without them.
     pub awaited_addons: Option<Json<Vec<AddonRef>>>,
+    /// What its builds say that the project needs beside its code, and what has come of it, since when.
+    pub wants: Option<Json<Wants>>,
+    pub needs: Option<Json<DeploymentNeeds>>,
+    pub needs_at: Option<OffsetDateTime>,
 }
 
 impl DeploymentRow {
@@ -897,7 +902,7 @@ macro_rules! deployment_columns {
      status_detail, source_type, source_deployment_id, source_kind, app_source_id, trigger, git, \
      migration_plan - 'pending' AS migration_plan, release_command, \
      needs_approval, approval_id, schema_newer, variables_version, created_by_type, created_by_id, created_by_name, \
-     created_at, started_at, switched_at, finished_at, migrated_at, awaited_addons"
+     created_at, started_at, switched_at, finished_at, migrated_at, awaited_addons, wants, needs, needs_at"
     };
 }
 
@@ -1104,6 +1109,7 @@ pub struct NewDeployment<'a> {
     pub git: Option<&'a Value>,
     pub config_text: Option<&'a str>,
     pub release_command: Option<&'a Value>,
+    pub wants: Option<&'a Wants>,
     pub needs_approval: bool,
     pub schema_newer: bool,
     pub created_by: &'a Actor,
@@ -1127,10 +1133,11 @@ pub async fn fill_deployment(
     failed: Option<(&str, &str)>,
     config_text: Option<&str>,
     release_command: Option<&Value>,
+    wants: Option<&Wants>,
 ) -> Result<Option<DeploymentRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         "UPDATE deployments SET status = CASE WHEN $2::text IS NULL THEN 'queued' ELSE 'failed' END, \
-                status_message = $2, status_detail = left($3, 2000), config_text = $4, release_command = $5, \
+                status_message = $2, status_detail = left($3, 2000), config_text = $4, release_command = $5, wants = $6, \
                 finished_at = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END \
          WHERE id = $1 AND status = 'building' RETURNING ",
         deployment_columns!()
@@ -1140,6 +1147,7 @@ pub async fn fill_deployment(
     .bind(failed.map(|f| f.1))
     .bind(config_text)
     .bind(release_command)
+    .bind(wants.map(Json))
     .fetch_optional(&mut *conn)
     .await
 }
@@ -1149,9 +1157,9 @@ pub async fn insert_deployment(conn: &mut PgConnection, d: &NewDeployment<'_>) -
         "INSERT INTO deployments (id, number, workspace_id, project_id, environment_id, status, status_message, \
                                   status_detail, source_type, source_deployment_id, source_kind, git, config_text, \
                                   release_command, needs_approval, schema_newer, created_by_type, created_by_id, \
-                                  created_by_name, app_source_id, finished_at) \
+                                  created_by_name, app_source_id, wants, finished_at) \
          VALUES ($1, (SELECT COALESCE(max(number), 0) + 1 FROM deployments WHERE environment_id = $4), $2, $3, $4, \
-                 $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
+                 $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
                  CASE WHEN $5 IN ('failed') THEN now() END) \
          RETURNING ",
         deployment_columns!()
@@ -1175,6 +1183,7 @@ pub async fn insert_deployment(conn: &mut PgConnection, d: &NewDeployment<'_>) -
     .bind(d.created_by.id)
     .bind(&d.created_by.name)
     .bind(d.app_source_id)
+    .bind(d.wants.map(Json))
     .fetch_one(conn)
     .await
 }
@@ -1206,6 +1215,16 @@ pub async fn set_deployment_status(
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+/// What has come of what its project needs ([`DeploymentRow::needs`]).
+pub async fn set_needs(db: impl PgExecutor<'_>, id: Uuid, needs: &DeploymentNeeds) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET needs = $2, needs_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(Json(needs))
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// What it waits for, or went on without ([`DeploymentRow::awaited_addons`]).
@@ -1313,6 +1332,8 @@ pub struct DeploymentServiceRow {
     pub state: String,
     pub location: String,
     pub builder: Option<String>,
+    /// What people call the thing it is made with: Next.js, Laravel.
+    pub framework: Option<String>,
     pub runtime: Option<String>,
     pub start: Option<String>,
     pub image: Option<String>,
@@ -1327,7 +1348,7 @@ pub struct DeploymentServiceRow {
 
 macro_rules! deployment_service_columns {
     () => {
-        "deployment_id, service_id, service_name, kind, state, location, builder, \
+        "deployment_id, service_id, service_name, kind, state, location, builder, framework, \
      runtime, start, image, image_bytes, duration_ms, reused, strategy, config, phase, phase_since"
     };
 }
@@ -1358,6 +1379,7 @@ pub struct NewDeploymentService<'a> {
     pub kind: ServiceKind,
     pub location: &'a str,
     pub builder: Option<&'a str>,
+    pub framework: Option<&'a str>,
     pub runtime: &'a str,
     pub start: Option<&'a str>,
     pub image: &'a str,
@@ -1372,8 +1394,8 @@ pub async fn insert_deployment_service(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO deployment_services (deployment_id, service_id, service_name, kind, state, location, builder, \
-                                          runtime, start, image, image_bytes, reused, config) \
-         VALUES ($1, $2, $3, $4, 'skipped', $5, $6, $7, $8, $9, $10, $11, $12)",
+                                          runtime, start, image, image_bytes, reused, config, framework) \
+         VALUES ($1, $2, $3, $4, 'skipped', $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(s.deployment_id)
     .bind(s.service_id)
@@ -1387,6 +1409,7 @@ pub async fn insert_deployment_service(
     .bind(s.image_bytes)
     .bind(s.reused)
     .bind(s.config)
+    .bind(s.framework)
     .execute(db)
     .await
     .map(|_| ())

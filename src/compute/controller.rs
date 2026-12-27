@@ -27,7 +27,7 @@ use crate::apps::restores::{self, Gate};
 use crate::compute::config::{ServiceConfig, of_a_compose_file};
 use crate::compute::release::{self, Drain, Observed, Phase, Report, ServiceState, Step, Strategy};
 use crate::compute::spec::{self, Routers, SpecInput};
-use crate::compute::{ROUTER_WORKLOAD, hostnames, jobs};
+use crate::compute::{ROUTER_WORKLOAD, hostnames, jobs, needs};
 use crate::config::Config;
 use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
@@ -55,6 +55,8 @@ const FAILED_RETRY_S: f64 = 5.0;
 const JOB_RECHECK_S: f64 = 5.0;
 /// How long a deployment waits for a database that is being created.
 const DATABASE_WAIT: time::Duration = time::Duration::minutes(15);
+/// Somebody waits for the first page of a project: its new database is looked at again this often.
+const NEW_DATABASE_RECHECK_S: f64 = 1.0;
 /// How long a server may fetch an image of an app: some are larger than a GiB, and it is somebody
 /// else's registry. The time that the service has to become healthy begins after it.
 const PULL_WAIT: time::Duration = time::Duration::hours(1);
@@ -672,7 +674,7 @@ async fn advance(
                 if !d.needs_approval {
                     repo::migrations::set_needs_approval(&mut *conn, d.id).await?;
                 }
-                request_approval(conn, world, d).await?;
+                request_approval(conn, cx.state, world, d).await?;
                 return transition(conn, d, S::AwaitingApproval).await;
             }
             if d.app_source_id.is_some()
@@ -720,6 +722,8 @@ async fn advance(
                         Prepared::Again => return Ok(true),
                         Prepared::Failed(why) => return fail(conn, cx, cap, world, d, "config_invalid", &why).await,
                     }
+                } else if let Some(acted) = what_it_needs(conn, cx, cap, world, d).await? {
+                    return Ok(acted);
                 }
                 // The release (and the release command) take the
                 // environment's variables as they are now.
@@ -743,10 +747,24 @@ async fn advance(
             }
             let has_database =
                 d.migration_plan.as_ref().and_then(|p| p.get("database_id")).is_some_and(|id| !id.is_null());
-            if has_database
-                && d.migrated_at.is_none()
-                && repo::compute::deployment_file_count(&mut *conn, d.id).await? > 0
+            let to_migrate =
+                d.migrated_at.is_none() && repo::compute::deployment_file_count(&mut *conn, d.id).await? > 0;
+            if to_migrate
+                && !has_database
+                && d.needs_at.is_some()
+                && repo::migrations::environment_database(&mut *conn, world.env.id).await?.is_some()
             {
+                // Its database came with it: the files are planned now that there is something to compare them with.
+                return match job(conn, cx, d, jobs::PLAN).await? {
+                    JobStatus::Running => Ok(false),
+                    JobStatus::Failed(message, detail) => fail(conn, cx, cap, world, d, message, &detail).await,
+                    JobStatus::Done => {
+                        repo::migrations::clear_job(&mut *conn, d.id).await?;
+                        Ok(true)
+                    }
+                };
+            }
+            if has_database && to_migrate {
                 return match job(conn, cx, d, jobs::MIGRATE).await? {
                     JobStatus::Running => Ok(false),
                     JobStatus::Failed(message, detail) => fail(conn, cx, cap, world, d, message, &detail).await,
@@ -767,6 +785,38 @@ async fn advance(
         S::Releasing => release_step(conn, cx, cap, world, d).await,
         _ => Ok(false),
     }
+}
+
+/// Makes what the project's code needs beside it ([`needs`]), once, and waits for its database. `None`: it is there.
+async fn what_it_needs(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+) -> AppResult<Option<bool>> {
+    let Some(wants) = d.wants.as_ref() else { return Ok(None) };
+    let Some(since) = d.needs_at else {
+        return match needs::settle(conn, cx.state, &mut cx.effects, &world.env, d, &wants.0).await {
+            Ok(()) => Ok(Some(true)),
+            // A limit of the plan, for one: it would be the same the next time.
+            Err(err) if err.status().is_client_error() => {
+                let detail = format!("what the project needs cannot be made: {}", err.detail().unwrap_or("no reason"));
+                fail(conn, cx, cap, world, d, "config_invalid", &detail).await.map(Some)
+            }
+            Err(err) => Err(err),
+        };
+    };
+    let database = repo::migrations::environment_database(&mut *conn, world.env.id).await?;
+    if database.is_none_or(|(_, _, status)| status != "provisioning") {
+        return Ok(None);
+    }
+    if cx.now - since > DATABASE_WAIT {
+        let detail = "the environment's database did not become ready";
+        return fail(conn, cx, cap, world, d, "migration_failed", detail).await.map(Some);
+    }
+    cx.again(NEW_DATABASE_RECHECK_S);
+    Ok(Some(false))
 }
 
 enum JobStatus {
@@ -937,7 +987,13 @@ async fn release_command(
         _ => Ok(None),
     }
 }
-async fn request_approval(conn: &mut PgConnection, world: &World, d: &DeploymentRow) -> AppResult<()> {
+
+async fn request_approval(
+    conn: &mut PgConnection,
+    state: &AppState,
+    world: &World,
+    d: &DeploymentRow,
+) -> AppResult<()> {
     let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
     let files = repo::compute::deployment_file_count(&mut *conn, d.id).await?;
     let images: Vec<String> = services
@@ -960,6 +1016,12 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
         detail.push_str(&format!("; migrations: {}", pending.join(", ")));
     } else if files > 0 {
         detail.push_str("; no pending migrations");
+    }
+    if let Some(wants) = d.wants.as_ref() {
+        let made = needs::will_make(conn, state, &world.env, &wants.0).await?;
+        if !made.is_empty() {
+            detail.push_str(&format!("; makes what the project needs: {}", made.join(", ")));
+        }
     }
     if d.app_source_id.is_some()
         && let Some(what) = backups::none_before(conn, d).await?

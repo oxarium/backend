@@ -50,13 +50,15 @@ pub async fn is_auto_created(db: impl PgExecutor<'_>, environment_id: Uuid) -> R
         .map(|v: Option<bool>| v.unwrap_or(false))
 }
 
-/// The user variables of an environment, sealed: (key, key id, blob).
+/// The user variables of an environment, sealed: (key, key id, blob). Without the keys that were made for it: whoever
+/// begins with these variables gets keys of its own.
 pub async fn user_variables(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
 ) -> Result<Vec<(String, String, Vec<u8>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT key, value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND NOT managed ORDER BY key",
+        "SELECT key, value_key_id, value_sealed FROM variables \
+         WHERE environment_id = $1 AND NOT managed AND NOT made ORDER BY key",
     )
     .bind(environment_id)
     .fetch_all(db)

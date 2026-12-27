@@ -12,7 +12,7 @@ use crate::domain::ServiceKind;
 
 pub const FILE_MAX_BYTES: usize = 64 * 1024;
 pub const BUILDERS: &[&str] =
-    &["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python"];
+    &["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python", "php"];
 pub const DEFAULT_PORT: u16 = 8080;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +172,11 @@ fn text(value: &Value, max: usize) -> Result<String, &'static str> {
         Some(s) => Ok(s.to_owned()),
         None => Err("invalid_type"),
     }
+}
+
+/// A command that runs before a release, as [`FileRelease`] takes it.
+pub fn release_command(value: &Value) -> Option<String> {
+    text(value, 1000).ok()
 }
 
 fn number(value: &Value, range: std::ops::RangeInclusive<u32>) -> Result<u32, &'static str> {
@@ -488,7 +493,8 @@ impl ServiceConfig {
         }
     }
 
-    /// The `ServiceConfig` object of the API: every key, defaults filled in.
+    /// The `ServiceConfig` object of the API: every key, defaults filled in. The port of a service that has none set is
+    /// the one that its image names, which each deployment finds out for itself.
     pub fn view(&self, kind: ServiceKind) -> Value {
         let health = self.health.clone().unwrap_or_default();
         json!({
@@ -497,7 +503,7 @@ impl ServiceConfig {
             "build": self.build,
             "start": self.start,
             "output": self.output,
-            "port": self.port(),
+            "port": self.port,
             "build_env": self.build_env.clone().unwrap_or_default(),
             "health": {
                 "path": health.path,

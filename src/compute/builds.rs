@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::compute::logs;
+use crate::compute::needs::Wants;
+use crate::compute::{config, logs};
 use crate::db::s3::S3Client;
 use crate::error::{AppError, AppResult};
 use crate::fleet::model::DesiredInstance;
@@ -465,13 +466,25 @@ fn built_services(report: &Value) -> Result<Vec<BuiltService>, String> {
             name,
             digest,
             builder: text("builder").map(|b| b.chars().take(40).collect()),
+            framework: clipped(s, &["/framework"], 40).map(|name| name.replace('\n', " ")),
             runtime: runtime.to_owned(),
             start: text("start").filter(|s| s.len() <= 2000),
+            port: s.get("port").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0),
             image_bytes: s.get("image_bytes").and_then(Value::as_i64).filter(|n| *n >= 0),
             duration_ms: s.get("duration_ms").and_then(Value::as_i64).filter(|n| *n >= 0),
+            release: s.pointer("/needs/release").and_then(config::release_command),
         });
     }
     Ok(out)
+}
+
+/// What the built services need beside their code.
+fn wants(report: &Value) -> Wants {
+    let mut all = Wants::default();
+    for service in report["services"].as_array().into_iter().flatten() {
+        all.take(&service["needs"]);
+    }
+    all
 }
 
 /// Files of the builder's artifacts archive that the deployment takes.
@@ -565,6 +578,7 @@ async fn finish(state: &AppState, b: BuildRow) -> AppResult<()> {
         };
         Ok(Built {
             services,
+            wants: wants(&report),
             config: artifacts.config,
             migrations: artifacts.migrations,
             seed: artifacts.seed,

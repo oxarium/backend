@@ -188,6 +188,8 @@ pub struct DeploymentBuild {
     pub state: String,
     pub location: String,
     pub builder: Option<String>,
+    /// What people call the thing it is made with: Next.js, Laravel.
+    pub framework: Option<String>,
     pub runtime: Option<String>,
     pub start: Option<String>,
     pub image: Option<String>,
@@ -218,6 +220,8 @@ pub struct Deployment {
     pub awaited_images: Option<AwaitedImages>,
     /// Of the first deployment of a preview: what it waits for in `planned`, and afterwards what it went on without.
     pub awaited_addons: Option<Vec<AddonRef>>,
+    /// Of a build: what the project needs beside its code. `None` until it has begun.
+    pub needs: Option<DeploymentNeeds>,
     pub approval_id: Option<Uuid>,
     pub schema_newer: bool,
     /// It starts this add-on.
@@ -229,6 +233,32 @@ pub struct Deployment {
     pub started_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub finished_at: Option<OffsetDateTime>,
+}
+
+/// What a project needs beside its code, and what has come of it ([`crate::compute::needs`]).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct DeploymentNeeds {
+    /// Variables that the deployment made: keys, and the names that the project has for its database.
+    pub made: Vec<String>,
+    /// It works with PostgreSQL: `made` with the deployment, or `there` before it.
+    pub database: Option<String>,
+    /// It keeps its data in a file beside its code.
+    pub disk: bool,
+    pub addons: Vec<NeededAddon>,
+    /// What its example of a `.env` lists and the environment does not have.
+    pub variables: Vec<NeededVariable>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NeededAddon {
+    pub slug: String,
+    pub variables: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NeededVariable {
+    pub key: String,
+    pub example: String,
 }
 
 /// How many of the different images that an update has to start are on its server.

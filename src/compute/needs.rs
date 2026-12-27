@@ -1,0 +1,272 @@
+//! What a project needs beside its code (compute.md "What a project needs beside its code"). The builder finds it in
+//! the source and reports it. The first deployment that says so gets what nobody has to be asked for: random keys, the
+//! environment's database, and the names that the project has for its address. The rest is said on the deployment.
+//!
+//! The report is somebody else's text, so it is checked here. What a person has set is never touched.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data_encoding::{BASE64, HEXLOWER};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::PgConnection;
+
+use crate::compute::model::{DeploymentNeeds, NeededAddon, NeededVariable};
+use crate::crypto::fill_random;
+use crate::effects::Effects;
+use crate::error::{AppError, AppResult};
+use crate::repo;
+use crate::repo::compute::{DeploymentRow, EnvRow};
+use crate::service::addon_variables::is_ours;
+use crate::service::{AuditCtx, databases, variables};
+use crate::state::AppState;
+use crate::validation::is_variable_key;
+
+/// The names that a project has, and what each takes: a part of an address, or `type:` and a word.
+pub type Names = BTreeMap<String, String>;
+
+/// Names of one deployment, of all kinds together.
+const MAX_NAMES: usize = 60;
+const MAX_EXAMPLE_CHARS: usize = 200;
+const ADDONS: [&str; 3] = ["redis", "mysql", "mongodb"];
+const PARTS: [&str; 7] = ["host", "port", "user", "password", "name", "url", "direct_url"];
+
+/// The variables of an environment, and whether the platform has written them itself.
+type Has = BTreeMap<String, bool>;
+
+/// What the services of a deployment need together, as far as their builds say so.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Wants {
+    /// Keys, and how each is made: `hex:32`, `base64:32`.
+    pub secrets: Names,
+    /// It works with PostgreSQL, and has these names beside `DATABASE_URL`.
+    pub database: Option<Names>,
+    pub disk: bool,
+    pub addons: BTreeMap<String, Names>,
+    pub variables: Vec<NeededVariable>,
+}
+
+/// How a key is written, and of how many random bytes.
+fn form(text: &str) -> Option<(&str, usize)> {
+    let (kind, length) = text.split_once(':')?;
+    let length = length.parse().ok().filter(|length| (16..=64).contains(length))?;
+    matches!(kind, "hex" | "base64").then_some((kind, length))
+}
+
+fn new_key(text: &str) -> AppResult<String> {
+    let (kind, length) = form(text).ok_or_else(|| AppError::internal("a key of an unknown form"))?;
+    let mut bytes = vec![0; length];
+    fill_random(&mut bytes)?;
+    Ok(if kind == "hex" { HEXLOWER.encode(&bytes) } else { format!("base64:{}", BASE64.encode(&bytes)) })
+}
+
+fn is_part(part: &str) -> bool {
+    match part.strip_prefix("type:") {
+        Some(word) => {
+            (1..=40).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        }
+        None => PARTS.contains(&part),
+    }
+}
+
+/// Where something is: whoever has set this one has an address of their own.
+fn is_address(part: &str) -> bool {
+    matches!(part, "host" | "url" | "direct_url")
+}
+
+/// `DATABASE_URL` is the platform's as soon as the environment has a database, and somebody else's until then.
+fn is_name(name: &str) -> bool {
+    is_variable_key(name) && (name == "DATABASE_URL" || !is_ours(name))
+}
+
+impl Wants {
+    fn len(&self) -> usize {
+        let addons: usize = self.addons.values().map(Names::len).sum();
+        self.secrets.len() + self.database.as_ref().map_or(0, Names::len) + addons + self.variables.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Takes what a build says of one service. What makes no sense is passed over.
+    pub fn take(&mut self, said: &Value) {
+        let mut room = MAX_NAMES.saturating_sub(self.len());
+        let mut add = |names: &mut Names, from: &Value, right: fn(&str) -> bool, own: bool| {
+            for (name, value) in from.as_object().into_iter().flatten() {
+                let Some(value) = value.as_str().filter(|value| right(value)) else { continue };
+                if room > 0 && is_name(name) && !(own && is_ours(name)) && !names.contains_key(name) {
+                    names.insert(name.clone(), value.to_owned());
+                    room -= 1;
+                }
+            }
+        };
+        add(&mut self.secrets, &said["secrets"], |text| form(text).is_some(), true);
+        if said["database"].is_object() {
+            add(self.database.get_or_insert_default(), &said["database"], is_part, true);
+        }
+        for slug in ADDONS.into_iter().filter(|slug| said["addons"][slug].is_object()) {
+            add(self.addons.entry(slug.to_owned()).or_default(), &said["addons"][slug], is_part, false);
+        }
+        self.disk |= said["disk"] == true;
+        for asked in said["variables"].as_array().into_iter().flatten() {
+            let Some(key) = asked["name"].as_str().filter(|name| is_name(name)) else { continue };
+            if room == 0 || self.variables.iter().any(|known| known.key == key) {
+                continue;
+            }
+            let example = asked["example"].as_str().filter(|text| !text.chars().any(char::is_control));
+            let example = example.unwrap_or_default().chars().take(MAX_EXAMPLE_CHARS).collect();
+            self.variables.push(NeededVariable { key: key.to_owned(), example });
+            room -= 1;
+        }
+    }
+
+    /// Whether somebody has said where its database is: a person, or an add-on.
+    fn has_address(&self, has: &Has) -> bool {
+        let theirs = |name: &str| has.get(name) == Some(&false);
+        theirs("DATABASE_URL") || self.database.iter().flatten().any(|(name, part)| is_address(part) && theirs(name))
+    }
+}
+
+/// What the deployment will make once it begins, for whoever has to say yes to it.
+pub async fn will_make(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    wants: &Wants,
+) -> AppResult<Vec<String>> {
+    let has = repo::variables::keys(&mut *conn, env.id).await?;
+    let mut all = Vec::new();
+    if wants.database.is_some()
+        && state.config.databases.enabled()
+        && !wants.has_address(&has)
+        && repo::migrations::environment_database(&mut *conn, env.id).await?.is_none()
+    {
+        all.push("a PostgreSQL database".to_owned());
+    }
+    all.extend(wants.secrets.keys().filter(|name| !has.contains_key(*name)).cloned());
+    Ok(all)
+}
+
+/// Makes what can be made without a question, and writes down what came of it.
+pub async fn settle(
+    conn: &mut PgConnection,
+    state: &AppState,
+    effects: &mut Effects,
+    env: &EnvRow,
+    d: &DeploymentRow,
+    wants: &Wants,
+) -> AppResult<()> {
+    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+    let made_with: Vec<&str> = services.iter().filter_map(|s| s.framework.as_deref()).collect();
+    let reason = match made_with.as_slice() {
+        [] => format!("Deployment #{} needs it.", d.number),
+        all => format!("Deployment #{} needs it ({}).", d.number, all.join(", ")),
+    };
+    let audit = AuditCtx { actor: d.created_by(), ip: None, reason: Some(reason.into()) };
+    let has = repo::variables::keys(&mut *conn, env.id).await?;
+    let mut needs = DeploymentNeeds { disk: wants.disk, ..DeploymentNeeds::default() };
+    let mut asked = wants.variables.clone();
+
+    // The database goes first: whoever gives it another password locks it before the variables too.
+    if let Some(names) = &wants.database {
+        let ask = |name: &String| NeededVariable { key: name.clone(), example: String::new() };
+        if wants.has_address(&has) {
+            needs.database = Some("there".to_owned());
+            asked.extend(names.keys().map(ask));
+        } else if let Some((id, ..)) = repo::migrations::environment_database(&mut *conn, env.id).await? {
+            needs.database = Some("there".to_owned());
+            needs.made = databases::add_names(conn, state, env.id, id, names).await?;
+        } else if state.config.databases.enabled() {
+            let to = repo::environments::get_ref(&mut *conn, env.id).await?.ok_or_else(AppError::not_found)?;
+            let (id, made) = databases::create_for_code(conn, state, &audit, &to).await?;
+            effects.merge(made);
+            needs.database = Some("made".to_owned());
+            needs.made = databases::add_names(conn, state, env.id, id, names).await?;
+        } else {
+            asked.push(ask(&"DATABASE_URL".to_owned()));
+            asked.extend(names.keys().map(ask));
+        }
+    }
+    for (name, form) in wants.secrets.iter().filter(|(name, _)| !has.contains_key(*name)) {
+        if variables::make(conn, state, &audit, env, name, &new_key(form)?).await? {
+            needs.made.push(name.clone());
+        }
+    }
+    for (slug, names) in &wants.addons {
+        if !names.iter().any(|(name, part)| is_address(part) && has.contains_key(name)) {
+            needs.addons.push(NeededAddon { slug: slug.clone(), variables: names.clone() });
+        }
+    }
+    let known = |key: &String| has.contains_key(key) || needs.made.contains(key) || wants.secrets.contains_key(key);
+    let mut said = BTreeSet::new();
+    needs.variables = asked.into_iter().filter(|asked| !known(&asked.key) && said.insert(asked.key.clone())).collect();
+    repo::compute::set_needs(&mut *conn, d.id, &needs).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn names(of: &[(&str, &str)]) -> Names {
+        of.iter().map(|(name, part)| ((*name).to_owned(), (*part).to_owned())).collect()
+    }
+
+    #[test]
+    fn a_report_is_checked() {
+        let mut wants = Wants::default();
+        wants.take(&Value::Null);
+        wants.take(&json!({ "secrets": [], "database": "yes", "addons": 1, "disk": "true", "variables": {} }));
+        assert!(wants.is_empty(), "{wants:?}");
+        wants.take(&json!({
+            "secrets": {
+                "APP_KEY": "base64:32", "JWT_SECRET": "hex:32", "SHORT": "hex:8", "LONG": "hex:4096", "ODD": "rot13:32",
+                "PORT": "hex:32", "OXARIUM_URL": "hex:32", "DATABASE_URL": "hex:32", "not a name": "hex:32", "N": 32,
+            },
+            "database": {
+                "DB_HOST": "host", "DB_TYPE": "type:postgres", "DB_SHELL": "type:$(id)", "DB_X": "secret",
+                "DATABASE_MIGRATION_URL": "direct_url",
+            },
+            "addons": { "redis": { "REDIS_URL": "url" }, "mysql": { "DATABASE_URL": "url" }, "oracle": { "O": "url" } },
+            "disk": true,
+            "variables": [
+                { "name": "MAIL_HOST", "example": "smtp.example.com" }, { "name": "MAIL_HOST", "example": "again" },
+                { "name": "TWO", "example": "a\nb" }, { "name": "OXARIUM_X" }, { "name": 5 }, "LOG",
+                { "name": "LOG", "example": "x".repeat(300) },
+            ],
+        }));
+        assert_eq!(wants.secrets, names(&[("APP_KEY", "base64:32"), ("JWT_SECRET", "hex:32")]));
+        assert_eq!(wants.database, Some(names(&[("DB_HOST", "host"), ("DB_TYPE", "type:postgres")])));
+        assert_eq!(wants.addons["redis"], names(&[("REDIS_URL", "url")]));
+        assert_eq!(wants.addons["mysql"], names(&[("DATABASE_URL", "url")]));
+        assert_eq!((wants.addons.len(), wants.disk), (2, true));
+        let said: Vec<(&str, usize)> =
+            wants.variables.iter().map(|asked| (asked.key.as_str(), asked.example.chars().count())).collect();
+        assert_eq!(said, [("MAIL_HOST", 16), ("TWO", 0), ("LOG", 200)]);
+    }
+
+    #[test]
+    fn several_services_and_too_many_names() {
+        let mut wants = Wants::default();
+        wants.take(&json!({ "secrets": { "JWT_SECRET": "hex:32" }, "database": { "DB_HOST": "host" } }));
+        wants.take(&json!({ "secrets": { "JWT_SECRET": "base64:16", "API_SALT": "hex:16" }, "database": {} }));
+        assert_eq!(wants.secrets, names(&[("API_SALT", "hex:16"), ("JWT_SECRET", "hex:32")]));
+        assert_eq!(wants.database, Some(names(&[("DB_HOST", "host")])));
+        let many: serde_json::Map<String, Value> = (0..100).map(|n| (format!("KEY_{n}"), json!("hex:32"))).collect();
+        wants.take(&json!({ "secrets": many, "variables": [{ "name": "ONE_MORE" }] }));
+        assert_eq!((wants.len(), wants.variables.len()), (MAX_NAMES, 0));
+    }
+
+    #[test]
+    fn keys_are_random_and_of_their_form() {
+        let hex = new_key("hex:32").unwrap();
+        assert!(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "{hex}");
+        assert_ne!(hex, new_key("hex:32").unwrap());
+        let laravel = new_key("base64:32").unwrap();
+        assert_eq!(BASE64.decode(laravel.strip_prefix("base64:").unwrap().as_bytes()).unwrap().len(), 32);
+    }
+}

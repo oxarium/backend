@@ -23,6 +23,7 @@ use crate::compute::model::{
     CreateDeploymentRequest, Deployment, DeploymentBuild, DeploymentCreated, DeploymentSource, GitInput, MAX_IMAGES,
     PromoteRequest, RollbackRequest,
 };
+use crate::compute::needs::Wants;
 use crate::compute::{builds, ensure_enabled, spec};
 use crate::db::user_migrations;
 use crate::domain::{Actor, ActorType, ApprovalStatus, DeploymentStatus, EnvironmentKind, ServiceKind};
@@ -53,6 +54,7 @@ fn build_view(row: &DeploymentServiceRow) -> DeploymentBuild {
         // Which servers built it is the operators' business (README "Operators and fleet").
         location: if row.location == "external" { "external" } else { "platform" }.to_owned(),
         builder: row.builder.clone(),
+        framework: row.framework.clone(),
         runtime: row.runtime.clone(),
         start: row.start.clone(),
         image: row.image.clone(),
@@ -90,6 +92,7 @@ fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment
         release_command: row.release_command,
         awaited_images: shown.awaited_images.map(|awaited| awaited.0),
         awaited_addons: row.awaited_addons.map(|awaited| awaited.0),
+        needs: row.needs.map(|needs| needs.0),
         approval_id: row.approval_id,
         schema_newer: row.schema_newer,
         addon: added.map(|added| AddonRef { id: added.id, name: added.name }),
@@ -159,6 +162,7 @@ struct Planned {
     reused: bool,
     /// What a build decided (`None` for images built elsewhere).
     builder: Option<String>,
+    framework: Option<String>,
     start: Option<String>,
     image_bytes: Option<i64>,
     duration_ms: Option<i64>,
@@ -176,6 +180,8 @@ struct Plan<'a> {
     git: Option<Value>,
     config_text: Option<&'a str>,
     release_command: Option<Value>,
+    /// What its builds say that the project needs beside its code.
+    wants: Option<Wants>,
     needs_approval: bool,
     /// Rollback: a later deployment applied migrations that stay applied.
     schema_newer: bool,
@@ -216,7 +222,8 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
     let row = match plan.fill {
         Some((id, _)) => {
             let failed = message.zip(detail);
-            repo::compute::fill_deployment(conn, id, failed, plan.config_text, plan.release_command.as_ref())
+            let (command, wants) = (plan.release_command.as_ref(), plan.wants.as_ref());
+            repo::compute::fill_deployment(conn, id, failed, plan.config_text, command, wants)
                 .await?
                 .ok_or_else(AppError::not_found)?
         }
@@ -261,6 +268,7 @@ async fn insert_new(
             git: plan.git.as_ref(),
             config_text: plan.config_text,
             release_command: plan.release_command.as_ref(),
+            wants: plan.wants.as_ref(),
             needs_approval: plan.needs_approval,
             schema_newer: plan.schema_newer,
             created_by: plan.by,
@@ -308,6 +316,7 @@ async fn attach(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>, row:
                 // unless this deployment's own build made it.
                 location: plan.fill.map_or("external", |(_, location)| location),
                 builder: s.builder.as_deref(),
+                framework: s.framework.as_deref(),
                 runtime: &s.runtime,
                 start: cfg.start.as_deref().or(s.start.as_deref()),
                 image: &s.image,
@@ -596,6 +605,7 @@ struct Images {
 
 struct Fill {
     deployment_id: Uuid,
+    wants: Option<Wants>,
     location: String,
     services: Vec<BuiltService>,
 }
@@ -607,19 +617,35 @@ pub struct BuiltService {
     /// `sha256:…`
     pub digest: String,
     pub builder: Option<String>,
+    pub framework: Option<String>,
     pub runtime: String,
     pub start: Option<String>,
+    /// The one that its image names.
+    pub port: Option<u16>,
     pub image_bytes: Option<i64>,
     pub duration_ms: Option<i64>,
+    /// What brings its tables up to date, before each release.
+    pub release: Option<String>,
 }
 
 /// What a finished build hands to its deployment.
 pub struct Built {
     pub services: Vec<BuiltService>,
+    /// What these need beside their code.
+    pub wants: Wants,
     pub config: Option<String>,
     pub migrations: Vec<(String, String)>,
     pub seed: Option<String>,
     pub location: String,
+}
+
+/// The settings of a service as one deployment of it keeps them: the port of its image counts where nobody has set one.
+fn with_port(config: &Value, of_its_image: Option<u16>) -> Value {
+    let mut config = config.clone();
+    if let (Some(port), Some(keys)) = (of_its_image, config.as_object_mut()) {
+        keys.entry("port").or_insert_with(|| json!(port));
+    }
+    config
 }
 
 /// Records the images (services from the file, runtimes, migration files)
@@ -656,6 +682,10 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                 ));
             }
             release_command = Some(json!({ "command": release.command, "service_name": service, "state": "pending" }));
+        } else if let Some((built, command)) =
+            input.fill.iter().flat_map(|fill| &fill.services).find_map(|built| Some((built, built.release.as_ref()?)))
+        {
+            release_command = Some(json!({ "command": command, "service_name": built.name, "state": "pending" }));
         }
         resolve(file, &existing)
     });
@@ -761,9 +791,10 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                     kind: row.kind,
                     image: image.clone(),
                     runtime: built.map_or_else(|| spec::CONTAINER_RUNTIME.to_owned(), |b| b.runtime.clone()),
-                    config: row.config.clone(),
+                    config: with_port(&row.config, built.and_then(|b| b.port)),
                     reused: false,
                     builder: built.and_then(|b| b.builder.clone()),
+                    framework: built.and_then(|b| b.framework.clone()),
                     start: built.and_then(|b| b.start.clone()),
                     image_bytes: built.and_then(|b| b.image_bytes),
                     duration_ms: built.and_then(|b| b.duration_ms),
@@ -785,6 +816,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
             git: input.git.clone(),
             config_text: input.config.as_deref(),
             release_command,
+            wants: input.fill.as_ref().and_then(|fill| fill.wants.clone()),
             needs_approval: filled_approval
                 .unwrap_or(env.kind == EnvironmentKind::Production && (input.by_token || by_setting)),
             schema_newer: false,
@@ -884,6 +916,7 @@ pub async fn release_app(
         config: service.config,
         reused: false,
         builder: None,
+        framework: None,
         start: None,
         image_bytes: Some(service.image_bytes),
         duration_ms: None,
@@ -899,6 +932,7 @@ pub async fn release_app(
         git: app.git,
         config_text: None,
         release_command: None,
+        wants: None,
         needs_approval: env.kind == EnvironmentKind::Production && !app.approved && (app.by_token || by_setting),
         schema_newer: false,
         failure: None,
@@ -943,7 +977,7 @@ pub async fn fill_built(state: &AppState, deployment_id: Uuid, built: Built) -> 
         let mut tx = state.db.begin().await?;
         repo::compute::lock_environment(&mut tx, env.id).await?;
         if repo::compute::lock_building(&mut tx, deployment_id).await?.is_some() {
-            repo::compute::fill_deployment(&mut tx, deployment_id, Some(("config_invalid", &detail)), None, None)
+            repo::compute::fill_deployment(&mut tx, deployment_id, Some(("config_invalid", &detail)), None, None, None)
                 .await?;
             audit_created(
                 &mut tx,
@@ -965,7 +999,12 @@ pub async fn fill_built(state: &AppState, deployment_id: Uuid, built: Built) -> 
         seed: built.seed,
         git: row.git.clone(),
         by_token: row.created_by_type == "token",
-        fill: Some(Fill { deployment_id, location: built.location, services: built.services }),
+        fill: Some(Fill {
+            deployment_id,
+            wants: Some(built.wants).filter(|wants| !wants.is_empty()),
+            location: built.location,
+            services: built.services,
+        }),
     };
     apply(state, &AuditCtx::system(), env.id, input).await?;
     Ok(())
@@ -1066,6 +1105,7 @@ async fn create_build(
         git: git.or(build.shown.take()),
         config_text: None,
         release_command: None,
+        wants: None,
         needs_approval: env.kind == EnvironmentKind::Production && (by_token || by_setting),
         schema_newer: false,
         failure: None,
@@ -1127,6 +1167,7 @@ fn reuse(services: &[DeploymentServiceRow]) -> Vec<Planned> {
                 config: s.config.clone(),
                 reused: true,
                 builder: None,
+                framework: s.framework.clone(),
                 start: None,
                 image_bytes: None,
                 duration_ms: None,
@@ -1184,6 +1225,8 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
                 command["state"] = json!("pending");
                 command
             }),
+            // Another environment, which may have none of it yet.
+            wants: source.wants.map(|wants| wants.0),
             needs_approval: env.kind == EnvironmentKind::Production && (caller.principal.is_token() || by_setting),
             schema_newer: false,
             failure: None,
@@ -1300,6 +1343,7 @@ pub async fn roll_back_to(
             // No migrations and no release command: a rollback never
             // undoes or repeats either.
             release_command: None,
+            wants: None,
             needs_approval: false,
             schema_newer,
             failure: None,
@@ -1345,6 +1389,7 @@ pub async fn restart_locked(
                 config: r.config.clone(),
                 reused: true,
                 builder: None,
+                framework: None,
                 start: None,
                 image_bytes: None,
                 duration_ms: None,
@@ -1403,6 +1448,7 @@ pub async fn restart_locked(
             git: None,
             config_text: None,
             release_command: None,
+            wants: None,
             needs_approval: false,
             schema_newer: false,
             failure: None,

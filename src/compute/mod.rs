@@ -14,6 +14,7 @@ pub mod image_lookup;
 pub mod jobs;
 pub mod logs;
 pub mod model;
+pub mod needs;
 pub mod platform_hosts;
 pub mod registry;
 pub mod release;
