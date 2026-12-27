@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
-use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio::time::{Instant, timeout};
 use tokio_rustls::server::TlsStream;
 use uuid::Uuid;
 
@@ -55,6 +55,11 @@ pub const LAST_WORD: Duration = Duration::from_secs(10);
 /// So long a server has to hear that a stream is over.
 const FAREWELL: Duration = Duration::from_secs(1);
 
+/// How much of what is typed the kernel takes ahead of what it can send, as at the other end. For a program that reads
+/// nothing it would hold up to 4 MiB of each terminal, and nobody counts that.
+#[cfg(target_os = "linux")]
+const UNSENT: u32 = 128 * 1024;
+
 /// How often things are done, and how long a terminal may be quiet.
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
@@ -62,6 +67,9 @@ pub struct Pace {
     pub begin: Duration,
     /// A ping for whatever stands in between: it would close a quiet connection.
     pub ping: Duration,
+    /// So often there is one while what the client sends is stuck. Nobody reads its connection then, and only what is
+    /// written there tells that it has gone.
+    pub stuck: Duration,
     /// Nothing has gone either way for so long: it ends.
     pub idle: Duration,
     /// A look at whether whoever has opened it may still have it.
@@ -73,6 +81,7 @@ impl Default for Pace {
         Self {
             begin: Duration::from_secs(START_S as u64 + 2),
             ping: Duration::from_secs(25),
+            stuck: Duration::from_secs(5),
             idle: Duration::from_secs(30 * 60),
             look: Duration::from_secs(30),
         }
@@ -372,14 +381,14 @@ impl Between {
         from: impl AsyncRead + Unpin,
         to: &mut SplitSink<WebSocket, Message>,
         instance_id: Uuid,
-        ping: Duration,
+        pace: Pace,
     ) -> End {
         let mut pieces = Pieces::new(from);
         let mut hold = self.hold.subscribe();
-        let mut pings = tokio::time::interval_at(Instant::now() + ping, ping);
-        pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut pinged = Instant::now();
         loop {
             let Hold { paused, stuck } = *hold.borrow_and_update();
+            let next = pinged + if stuck { pace.stuck } else { pace.ping };
             let message = tokio::select! {
                 piece = pieces.next(), if !paused || stuck => {
                     self.moves();
@@ -402,7 +411,10 @@ impl Between {
                     }
                 }
                 _ = hold.changed() => continue,
-                _ = pings.tick() => Message::Ping(Bytes::new()),
+                () = tokio::time::sleep_until(next) => {
+                    pinged = Instant::now();
+                    Message::Ping(Bytes::new())
+                }
             };
             if to.send(message).await.is_err() {
                 return End::Client;
@@ -490,6 +502,10 @@ pub async fn join(
     pace: Pace,
     other: impl Future<Output = End>,
 ) -> (End, bool) {
+    #[cfg(target_os = "linux")]
+    if let Err(err) = socket2::SockRef::from(server.get_ref().0).set_tcp_notsent_lowat(UNSENT) {
+        tracing::debug!(error = %err, "cannot limit how much of a terminal's input the kernel holds");
+    }
     let (from_server, mut to_server) = tokio::io::split(server);
     let from_server = Cursor::new(early).chain(from_server);
     let between = Between {
@@ -498,7 +514,7 @@ pub async fn join(
         started: AtomicBool::new(false),
     };
     let end = tokio::select! {
-        end = between.down(from_server, &mut client.to, instance_id, pace.ping) => end,
+        end = between.down(from_server, &mut client.to, instance_id, pace) => end,
         end = between.up(&mut client.from, &mut client.early, &mut to_server) => end,
         end = between.idle(pace.idle) => end,
         end = other => end,

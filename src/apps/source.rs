@@ -238,6 +238,7 @@ pub fn config_of(service: &Service) -> ServiceConfig {
         names: service.names.clone(),
         databases: Vec::new(),
         job: service.job,
+        on_failure: service.on_failure,
         retries: None,
         waits_for: waits.collect(),
         cpu_millis: millis(service.cpu_millis),
@@ -268,7 +269,7 @@ services:
     ports: ['80:80']
     depends_on: { db: { condition: service_healthy }, cache: { condition: service_started } }
     mem_limit: 512m
-  cache: { image: redis:8 }
+  cache: { image: redis:8, restart: on-failure }
   db: { image: postgres:18, environment: { POSTGRES_PASSWORD: secret } }
 ";
 
@@ -305,13 +306,14 @@ services:
         let config = config_of(web);
         assert_eq!(config.port, Some(80));
         let compose = config.compose.unwrap();
-        assert_eq!((compose.name.as_str(), compose.job), ("My_Web", false));
+        assert_eq!((compose.name.as_str(), compose.job, compose.on_failure), ("My_Web", false, false));
         assert_eq!((compose.memory_bytes, compose.memory_max_bytes), (256 << 20, Some(512 << 20)));
         assert_eq!((compose.cpu_millis, compose.cpu_max_millis), (250, None));
         let waits: Vec<_> = compose.waits_for.iter().map(|wait| (wait.service.as_str(), wait.until)).collect();
         assert_eq!(waits, [("db", Until::Healthy), ("cache", Until::Started)]);
         // The database has no container, so it is no service of the project.
-        assert_eq!(plan.services.len(), 2);
+        let [_, cache] = plan.services.as_slice() else { panic!("{} services", plan.services.len()) };
+        assert!(config_of(cache).may_end());
     }
 
     /// An update leaves each database where it is, and one that comes back finds its data.

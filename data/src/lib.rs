@@ -43,14 +43,34 @@ pub mod wire;
 /// Connections served at once (each holds buffers; the HTTP routers keep theirs alive).
 pub const MAX_CONNECTIONS: u32 = 1024;
 
+/// What the kernel may keep of a connection until the service reads it, as it is asked for: it takes twice as much,
+/// for what it needs itself. A body that waits for room in the budget waits there ([`budget`]), and those of all
+/// connections have to fit beside the process. Left to itself the kernel usually begins with 128 KiB for each and goes
+/// on to megabytes. A larger body comes in turns of about 25 KiB, each as long as the way to the router and back.
+const RECEIVE: u32 = 16 << 10;
+/// The same for a connection to a database. There are few of them, and it is the most that Linux grants when nobody has
+/// said otherwise (`net.core.rmem_max`).
+const RECEIVE_ROWS: u32 = 208 << 10;
+/// What the kernel takes of an answer beyond what it can send. The rest stays in the budget, however many clients do
+/// not read theirs.
+const UNSENT: u32 = 16 << 10;
+
 /// Listens on `addr`, with room in the kernel for as many connections that wait to be accepted as are
 /// served at once. The default of 128 is less than an HTTP router opens when hundreds of requests
 /// come in one moment: the kernel drops the rest, and their next try is a second later.
 pub fn listen(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    let socket = socket(addr)?;
+    // Its connections begin with what it has: afterwards is too late, because so much is on its way before anybody
+    // accepts them, and what then does not fit is lost and sent again.
+    socket.set_recv_buffer_size(RECEIVE)?;
+    socket2::SockRef::from(&socket).set_tcp_notsent_lowat(UNSENT)?;
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     socket.listen(MAX_CONNECTIONS)
+}
+
+fn socket(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
+    if addr.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }
 }
 
 #[cfg(test)]

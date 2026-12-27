@@ -262,6 +262,7 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
     let mut deployed = Deploy::default();
     let mut linked = Vec::new();
     let mut scale = None;
+    let mut restarts = entry.place;
     for entry in map {
         let (id, place) = (entry.value, entry.place);
         let path = &Path::TOP.key(&entry.key);
@@ -295,7 +296,10 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
             "cpus" => s.cpus = r.decimal(id, path)?.filter(|n| *n != 0.0),
             "mem_limit" => s.memory = r.bytes(id, path)?.filter(|n| *n != 0),
             "mem_reservation" => s.reserved = r.bytes(id, path)?.filter(|n| *n != 0),
-            "restart" => s.restart = Some(r.text(id, path)?.to_string()),
+            "restart" => {
+                s.restart = Some(r.text(id, path)?.to_string());
+                restarts = place;
+            }
             "scale" => scale = r.integer(id, path)?.map(|n| (n, place)),
             "deploy" => deployed = deploy(r, id, path)?,
             "profiles" => {}
@@ -361,7 +365,18 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
         s.reserved = deployed.reserved;
     }
     let condition = deployed.condition.as_deref().unwrap_or_default();
-    s.restart = restart(s.restart.as_deref().unwrap_or_default(), condition, deployed.attempts);
+    let attempts = deployed.attempts.map(|(n, _)| n);
+    s.restart = restart(s.restart.as_deref().unwrap_or_default(), condition, attempts);
+    if s.restart.as_deref().and_then(|r| r.strip_prefix("on-failure:")).is_some_and(|tries| tries != "0") {
+        let in_restart = ("restart", restarts);
+        let (key, place) = deployed.attempts.map_or(in_restart, |(_, p)| ("deploy.restart_policy.max_attempts", p));
+        r.note(
+            Code::NotFollowed,
+            &Path::TOP.key(key),
+            place,
+            "It is started again until it ends well, without a limit",
+        );
+    }
     s.uses = std::mem::take(&mut r.uses);
     s.notes = std::mem::take(&mut r.notes);
     s.errors = std::mem::take(&mut r.errors);
@@ -1049,7 +1064,7 @@ struct Deploy {
     reserved: Option<i64>,
     replicas: Option<(i64, Place)>,
     condition: Option<Arc<str>>,
-    attempts: Option<i64>,
+    attempts: Option<(i64, Place)>,
 }
 
 fn deploy(r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>) -> Result<Deploy, Finding> {
@@ -1066,7 +1081,7 @@ fn deploy(r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>) -> Result<Deploy, Fin
                     let path = &path.key(&entry.key);
                     match &*entry.key {
                         "condition" => deploy.condition = Some(r.text(entry.value, path)?),
-                        "max_attempts" => deploy.attempts = r.integer(entry.value, path)?,
+                        "max_attempts" => deploy.attempts = r.integer(entry.value, path)?.map(|n| (n, entry.place)),
                         "delay" | "window" => {}
                         key if key.starts_with("x-") => {}
                         _ => return Err(r.unknown(entry, path)),
