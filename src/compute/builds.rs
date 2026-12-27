@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::compute::builders::{self, CannotBuild, Limits};
 use crate::compute::model::DeploymentNeeds;
 use crate::compute::needs::{self, Wants};
-use crate::compute::{config, hostnames, logs};
+use crate::compute::{choice, config, hostnames, logs};
 use crate::crypto::{Aad, sha256};
 use crate::db::s3::S3Client;
 use crate::domain::EnvironmentKind;
@@ -470,6 +470,9 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                     _ => detail,
                 };
                 fail(&mut tx, &b, message, &detail).await?;
+                if let Some(choice) = choice::of(&report).filter(|_| message == "detection_failed") {
+                    repo::compute::set_choice(&mut *tx, deployment_id, &choice).await?;
+                }
                 let all = repo::variables::for_a_build(&mut *tx, b.environment_id).await?;
                 let unseen = all.into_iter().filter(|v| v.value_sealed.is_none()).map(|v| v.key);
                 let build: Vec<String> = unseen.filter(|name| missed.contains(name)).collect();
@@ -606,6 +609,7 @@ fn built_services(report: &Value) -> Result<Vec<BuiltService>, String> {
         out.push(BuiltService {
             name,
             digest,
+            root: text("root").filter(|root| config::is_root(root)),
             builder: text("builder").map(|b| b.chars().take(40).collect()),
             framework: clipped(s, &["/framework"], 40).map(|name| name.replace('\n', " ")),
             runtime: runtime.to_owned(),

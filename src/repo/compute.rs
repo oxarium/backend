@@ -9,7 +9,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::compute::model::{AwaitedImages, DeploymentNeeds};
+use crate::compute::model::{AwaitedImages, DeploymentChoice, DeploymentNeeds};
 use crate::compute::needs::Wants;
 use crate::crypto::Sealed;
 use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
@@ -903,6 +903,8 @@ pub struct DeploymentRow {
     pub wants: Option<Json<Wants>>,
     pub needs: Option<Json<DeploymentNeeds>>,
     pub needs_at: Option<OffsetDateTime>,
+    /// Several apps where its build looked for one.
+    pub choice: Option<Json<DeploymentChoice>>,
 }
 
 impl DeploymentRow {
@@ -921,7 +923,7 @@ macro_rules! deployment_columns {
      status_detail, source_type, source_deployment_id, source_kind, app_source_id, trigger, git, \
      migration_plan - 'pending' AS migration_plan, release_command, \
      needs_approval, approval_id, schema_newer, variables_version, created_by_type, created_by_id, created_by_name, \
-     created_at, started_at, switched_at, finished_at, migrated_at, awaited_addons, wants, needs, needs_at"
+     created_at, started_at, switched_at, finished_at, migrated_at, awaited_addons, wants, needs, needs_at, choice"
     };
 }
 
@@ -1248,6 +1250,23 @@ pub async fn set_deployment_status(
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+/// What a build found where it looked for one app ([`DeploymentRow::choice`]).
+pub async fn set_choice(db: impl PgExecutor<'_>, id: Uuid, choice: &DeploymentChoice) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET choice = $2 WHERE id = $1").bind(id).bind(Json(choice)).execute(db).await?;
+    Ok(())
+}
+
+/// The choice of the project's newest deployment that has one.
+pub async fn newest_choice(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<DeploymentChoice>, sqlx::Error> {
+    let choice: Option<Json<DeploymentChoice>> = sqlx::query_scalar(
+        "SELECT choice FROM deployments WHERE project_id = $1 AND choice IS NOT NULL ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(choice.map(|choice| choice.0))
 }
 
 /// What has come of what its project needs ([`DeploymentRow::needs`]).

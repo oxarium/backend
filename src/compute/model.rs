@@ -223,6 +223,8 @@ pub struct Deployment {
     pub awaited_addons: Option<Vec<AddonRef>>,
     /// Of a build: what the project needs beside its code. `None` until it has begun.
     pub needs: Option<DeploymentNeeds>,
+    /// Of a build that looked for one app and found several.
+    pub choice: Option<DeploymentChoice>,
     pub approval_id: Option<Uuid>,
     pub schema_newer: bool,
     /// It starts this add-on.
@@ -234,6 +236,26 @@ pub struct Deployment {
     pub started_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub finished_at: Option<OffsetDateTime>,
+}
+
+/// Several apps where a build looked for the one of a service: a person says which of them run
+/// ([`crate::compute::choice`]).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeploymentChoice {
+    pub service_name: String,
+    pub apps: Vec<FoundApp>,
+}
+
+/// One of them, as a service of its own would be set up.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FoundApp {
+    pub name: String,
+    pub kind: ServiceKind,
+    pub root: String,
+    /// What it is made with, as people call it, or its builder.
+    pub framework: Option<String>,
+    /// How this one is built, where one folder holds several.
+    pub build: Option<String>,
 }
 
 /// What a project needs beside its code, and what has come of it ([`crate::compute::needs`]).
@@ -476,6 +498,8 @@ pub struct PreviewInput {
 #[derive(Default, Deserialize)]
 pub struct CreateDeploymentRequest {
     pub empty_disks: Option<bool>,
+    /// Names of the apps that a build has found: each becomes a service first.
+    pub apps: Option<Vec<String>>,
     pub source: Option<SourceInput>,
     pub git: Option<GitInput>,
     pub preview: Option<PreviewInput>,
