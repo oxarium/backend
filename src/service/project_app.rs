@@ -25,13 +25,13 @@ use crate::service::{AuditCtx, app_databases};
 use crate::state::AppState;
 
 /// A version of an app, planned with the variables that its project has now.
-struct Version {
-    row: VersionRow,
-    settings: Option<Settings>,
+pub(super) struct Version {
+    pub row: VersionRow,
+    pub settings: Option<Settings>,
     /// None: with these variables there is none.
-    plan: Option<Plan>,
+    pub plan: Option<Plan>,
     /// Why it could not be deployed again as it is.
-    wrong: Vec<AppFinding>,
+    pub wrong: Vec<AppFinding>,
 }
 
 impl Version {
@@ -42,12 +42,14 @@ impl Version {
 }
 
 /// The newest version of an environment's app and the one that serves, which are often the same.
+/// `addon`: what it is called in the project that it was added to.
 /// `by_token`: an API token asks. It learns nothing of production's variables from a file that may be
 /// its own, as long as no person has said yes to it.
-async fn versions(
+pub(super) async fn versions(
     conn: &mut PgConnection,
     state: &AppState,
     environment_id: Uuid,
+    addon: Option<&str>,
     services: &[ServiceRow],
     by_token: bool,
 ) -> AppResult<Vec<Version>> {
@@ -69,7 +71,8 @@ async fn versions(
         }
         let (draft, unread) = source.draft(row.source.slug.is_some());
         let databases = app_databases::available(state);
-        let draft = Draft { kept, databases, names: source::names_of(services), ..draft };
+        let (addon, names) = (addon.map(str::to_owned), source::names_of(services));
+        let draft = Draft { addon, kept, databases, names, ..draft };
         let mut wrong: Vec<_> = unread.into_iter().map(AppFinding::from).collect();
         let plan = match draft.plan() {
             Ok(plan) => {
@@ -107,7 +110,7 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
 
     let mut conn = state.db.acquire().await?;
     let services = repo::compute::services_of_project(&mut *conn, project.id).await?;
-    let versions = versions(&mut conn, state, environment_id, &services, caller.principal.is_token()).await?;
+    let versions = versions(&mut conn, state, environment_id, None, &services, caller.principal.is_token()).await?;
     let runtimes = repo::compute::runtimes_of_environment(&mut *conn, environment_id).await?;
     let primary = repo::domains::primary_domains(&mut *conn, environment_id).await?;
     let disks = repo::apps::volumes(&mut *conn, environment_id).await?;
@@ -216,7 +219,7 @@ pub async fn delete_volume(
         ));
     }
     let services = repo::compute::services_of_project(&mut *tx, project.id).await?;
-    let versions = versions(&mut tx, state, environment_id, &services, false).await?;
+    let versions = versions(&mut tx, state, environment_id, None, &services, false).await?;
     if versions.iter().any(|version| version.mounts(&disk.key)) {
         return Err(AppError::conflict(
             ErrorCode::VolumeInUse,

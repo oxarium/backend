@@ -158,6 +158,7 @@ pub async fn prepare(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_
         draft.placed.extend(Source::open(&state.keyring, &serving.source)?.placed());
     }
     let draft = Draft {
+        addon: env.addon().map(|addon| addon.name),
         kept,
         databases: app_databases::available(state),
         names: source::names_of(&rows),

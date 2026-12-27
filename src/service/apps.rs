@@ -72,12 +72,12 @@ pub struct AppRequest {
 
 /// What somebody says about an app beside its file.
 #[derive(Default)]
-struct Said {
-    values: Values,
-    managed: BTreeMap<String, bool>,
+pub(super) struct Said {
+    pub values: Values,
+    pub managed: BTreeMap<String, bool>,
 }
 
-fn said(
+pub(super) fn said(
     values: Option<BTreeMap<String, String>>,
     managed: Option<BTreeMap<String, bool>>,
     errors: &mut Vec<FieldError>,
@@ -104,22 +104,25 @@ fn said(
 }
 
 /// The file of an app, and where it is from.
-struct Origin {
-    compose: String,
-    settings: Option<String>,
+pub(super) struct Origin {
+    pub compose: String,
+    pub settings: Option<String>,
     /// The app of the catalogue and its revision. None: a file of somebody's own.
-    from: Option<(String, String)>,
+    pub from: Option<(String, String)>,
     /// The digests that it was tried with, by the images' texts in the file.
-    tested: BTreeMap<String, String>,
+    pub tested: BTreeMap<String, String>,
+    /// Its images when somebody has looked them up before. They are not asked for again if these are all of them.
+    pub images: Images,
 }
 
 impl Origin {
-    fn of_catalogue(entry: &Entry) -> Self {
+    pub(super) fn of_catalogue(entry: &Entry) -> Self {
         Self {
             compose: entry.compose.clone(),
             settings: Some(entry.settings.get().to_owned()),
             from: Some((entry.slug.clone(), entry.revision.clone())),
             tested: entry.images.iter().map(|(text, image)| (text.clone(), image.digest.clone())).collect(),
+            images: Images::new(),
         }
     }
 
@@ -138,18 +141,19 @@ impl Origin {
             }
             _ => {}
         }
-        Self { compose, settings, from: None, tested: BTreeMap::new() }
+        Self { compose, settings, from: None, tested: BTreeMap::new(), images: Images::new() }
     }
 
     /// The same file again. An app of the catalogue takes the same images too; the tags of an own
     /// file may mean newer ones by now.
-    fn again(source: &Source, from: Option<(String, String)>) -> Self {
+    pub(super) fn again(source: &Source, from: Option<(String, String)>) -> Self {
         let digest = |image: &source::SourceImage| {
             let (_, digest) = image.image.split_once('@')?;
             Some((image.text.clone(), digest.to_owned()))
         };
         let tested = if from.is_some() { source.images.values().filter_map(digest).collect() } else { BTreeMap::new() };
-        Self { compose: source.compose.clone(), settings: source.settings.clone(), from, tested }
+        let (compose, settings) = (source.compose.clone(), source.settings.clone());
+        Self { compose, settings, from, tested, images: Images::new() }
     }
 }
 
@@ -164,19 +168,21 @@ const SEEN_THROUGH: &str = "The file uses this variable of production outside of
 
 /// What a project has of an app already. A new one has nothing.
 #[derive(Default)]
-struct Known {
+pub(super) struct Known {
+    /// It is added to a project, and called so there ([`crate::service::addons`]).
+    pub addon: Option<String>,
     /// The values of its variables are not among them.
-    withheld: bool,
+    pub withheld: bool,
     /// The source that the next change begins with: another one has come meanwhile if it is not the same.
-    newest: Option<Uuid>,
-    source: Option<Source>,
-    from: Option<(String, String)>,
+    pub newest: Option<Uuid>,
+    pub source: Option<Source>,
+    pub from: Option<(String, String)>,
     /// The names of its services by those in the file.
-    names: BTreeMap<String, String>,
+    pub names: BTreeMap<String, String>,
     /// Its variables, and what an API token gave that is no variable yet.
-    kept: Values,
-    pending: Values,
-    placed: BTreeMap<String, Option<Reason>>,
+    pub kept: Values,
+    pub pending: Values,
+    pub placed: BTreeMap<String, Option<Reason>>,
 }
 
 /// The variables of an environment. `withheld`: only that they are there.
@@ -195,7 +201,7 @@ pub(super) fn variables_of(
 
 /// `by_token`: an API token reads nothing of production's variables, neither here nor in what a file
 /// makes of them. Its deployments there wait for a person's yes, and until then it has seen nothing.
-async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
+pub(super) async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
     let withheld = by_token && env.kind == EnvironmentKind::Production;
     let rows = repo::compute::services_of_project(&state.db, env.project_id).await?;
     let sealed = repo::compute::sealed_variables(&state.db, env.id).await?;
@@ -229,15 +235,15 @@ async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppRes
 // ------------------------------------------------------------------ examining
 
 /// An app with everything that can be said of it before something is made.
-struct Examined {
-    draft: Draft,
-    settings: Option<String>,
-    from: Option<(String, String)>,
-    known: Known,
-    plan: Plan,
-    images: Images,
+pub(super) struct Examined {
+    pub draft: Draft,
+    pub settings: Option<String>,
+    pub from: Option<(String, String)>,
+    pub known: Known,
+    pub plan: Plan,
+    pub images: Images,
     /// What stands in its way beside what the plan says: its settings, and its images.
-    wrong: Vec<AppFinding>,
+    pub wrong: Vec<AppFinding>,
 }
 
 /// What Docker Compose itself would refuse.
@@ -247,13 +253,20 @@ fn invalid(finding: Finding) -> AppError {
 
 /// Plans a file, and once more with what its images say about themselves. `person` pays for the
 /// questions to strangers' registries.
-async fn examine(state: &AppState, person: Uuid, origin: Origin, mut known: Known, said: Said) -> AppResult<Examined> {
-    let Origin { compose, settings: text, from, tested } = origin;
+pub(super) async fn examine(
+    state: &AppState,
+    person: Uuid,
+    origin: Origin,
+    mut known: Known,
+    said: Said,
+) -> AppResult<Examined> {
+    let Origin { compose, settings: text, from, tested, images } = origin;
     let (settings, unread) = source::settings(text.as_deref(), from.is_some());
     let mut draft = Draft {
         compose,
         settings,
         catalogue: from.is_some(),
+        addon: known.addon.take(),
         kept: std::mem::take(&mut known.kept),
         answers: said.values,
         managed: said.managed,
@@ -263,7 +276,11 @@ async fn examine(state: &AppState, person: Uuid, origin: Origin, mut known: Know
         ..Draft::default()
     };
     let plan = draft.plan().map_err(invalid)?;
-    let (images, not_had) = images::look_up(state, person, &plan, &tested).await?;
+    let (images, not_had) = if plan.services.iter().all(|service| images.contains_key(&*service.image)) {
+        (images, Vec::new())
+    } else {
+        images::look_up(state, person, &plan, &tested).await?
+    };
     draft.images = images.iter().map(|(text, image)| (text.clone(), image.known())).collect();
     let plan = draft.plan().map_err(invalid)?;
     let mut wrong: Vec<_> = unread.into_iter().map(AppFinding::from).chain(not_had).collect();
@@ -317,14 +334,14 @@ fn unanswered(finding: &AppFinding) -> bool {
 
 impl Examined {
     /// Everything that stands in the way. `space`: what the server has left.
-    fn errors(&self, space: &Space) -> Vec<AppFinding> {
+    pub(super) fn errors(&self, space: &Space) -> Vec<AppFinding> {
         let own = self.plan.errors.iter().cloned().map(AppFinding::from);
         self.wrong.iter().cloned().chain(own).chain(space.error.clone()).collect()
     }
 
     /// Refuses what cannot run: with the same list as the check has, or with the answers that are
     /// missing when there is nothing else.
-    fn refuse(&self, space: &Space) -> AppResult<()> {
+    pub(super) fn refuse(&self, space: &Space) -> AppResult<()> {
         let errors = self.errors(space);
         if let Some(first) = errors.iter().find(|finding| !unanswered(finding)) {
             let place = first.line.map(|line| format!("Line {line}: ")).unwrap_or_default();
@@ -354,7 +371,7 @@ impl Examined {
 
 /// What the servers have left for an app. Refused is one that no server could start, because its agent
 /// is older than the containers of a compose file.
-async fn space(state: &AppState, plan: &Plan, update: bool) -> AppResult<Space> {
+pub(super) async fn space(state: &AppState, plan: &Plan, update: bool) -> AppResult<Space> {
     let mut conn = state.db.acquire().await?;
     let room = crate::db::controller::free_room(&mut conn, Pool::Compute).await?;
     conn.done();
@@ -412,30 +429,30 @@ fn space_in(room: &Room, plan: &Plan, update: bool) -> Space {
 // ------------------------------------------------------------------ writing
 
 /// What a deployment of an app is made with, beside the app.
-struct Wanted<'a> {
-    audit: &'a AuditCtx,
+pub(super) struct Wanted<'a> {
+    pub audit: &'a AuditCtx,
     /// An API token wants it: production waits for a person's yes, its values too.
-    by_token: bool,
-    git: Option<Value>,
-    disks: Disks,
+    pub by_token: bool,
+    pub git: Option<Value>,
+    pub disks: Disks,
 }
 
 /// What an update does about the disks of the app.
 #[derive(Clone, Copy, Default)]
-struct Disks {
+pub(super) struct Disks {
     /// They are not backed up first.
-    without_backup: bool,
+    pub without_backup: bool,
     /// They went with a lost server, and the app begins with empty ones.
-    empty: bool,
+    pub empty: bool,
 }
 
-fn changed_meanwhile() -> AppError {
+pub(super) fn changed_meanwhile() -> AppError {
     AppError::conflict(ErrorCode::Conflict, "The app was changed by somebody else a moment ago. Try again.")
 }
 
 /// Writes a deployment of an app: its values, its services, its source. The caller holds the locks of
 /// the environment and of the project, and sets the deployment going once this is committed.
-async fn deploy(
+pub(super) async fn deploy(
     conn: &mut PgConnection,
     state: &AppState,
     env: &EnvRow,
@@ -580,7 +597,7 @@ async fn store(
 // ------------------------------------------------------------------ the calls
 
 /// Apps are for servers of one's own; the cloud does not know them yet.
-fn ensure_on(state: &AppState) -> AppResult<()> {
+pub(super) fn ensure_on(state: &AppState) -> AppResult<()> {
     if state.config.cloud() { Err(AppError::not_found()) } else { ensure_enabled(state) }
 }
 
