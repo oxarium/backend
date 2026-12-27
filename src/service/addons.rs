@@ -27,6 +27,7 @@ use crate::crypto::{Aad, Sealed, new_project_ref};
 use crate::domain::{Actor, AddonPreviews, ApprovalAction, EnvironmentKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppFinding, AppResult, ErrorCode, FieldError};
+use crate::fleet::{JOINS_SINCE, agent_knows};
 use crate::models::Approval;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::{Caller, Principal};
@@ -105,6 +106,21 @@ fn may_write(caller: &Caller, access: &Access, kind: EnvironmentKind, project_id
     let action = if production && !held { Action::AddonWriteProduction } else { Action::AddonWrite };
     access.require_in_project(action, project_id)?;
     Ok(held)
+}
+
+/// Whether the project's services would find it by its name: only a newer agent lets them into its network.
+async fn ensure_found(state: &AppState) -> AppResult<()> {
+    let agents = repo::app_databases::agents(&state.db).await?;
+    // Without a server a deployment waits for one and says so.
+    if agents.is_empty() || agents.iter().any(|(_, version)| agent_knows(version.as_deref(), JOINS_SINCE)) {
+        return Ok(());
+    }
+    let (major, minor, _) = JOINS_SINCE;
+    let detail = format!(
+        "The agent on this server is older than {major}.{minor}.0, and the services of the project would not find what \
+         is added. Upgrade Oxarium, then try again."
+    );
+    Err(AppError::conflict(ErrorCode::AgentOutdated, detail))
 }
 
 /// Whether an environment can have one more. Only who holds its lock knows for sure.
@@ -234,6 +250,7 @@ pub async fn check(state: &AppState, caller: &Caller, environment_id: Uuid, req:
     let (env, access) = compute_access(state, caller, environment_id, None).await?;
     may_write(caller, &access, env.kind, env.project_id)?;
     ensure_on(state)?;
+    ensure_found(state).await?;
     let mut new = look(state, caller, &env, req).await?;
     let space = space(state, env.workspace_id, &new.app.plan, false).await?;
     let mut conn = state.db.acquire().await?;
@@ -266,6 +283,7 @@ pub async fn add(
     let (env, access) = compute_access(state, caller, environment_id, None).await?;
     let held = may_write(caller, &access, env.kind, env.project_id)?;
     ensure_on(state)?;
+    ensure_found(state).await?;
     let mut new = look(state, caller, &env, req).await?;
     let space = space(state, env.workspace_id, &new.app.plan, false).await?;
     new.app.refuse(&Space::default())?;

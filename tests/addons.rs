@@ -117,7 +117,10 @@ impl Shop {
         Self::on(Server::start().await).await
     }
 
-    async fn on(server: Server) -> Self {
+    async fn on(mut server: Server) -> Self {
+        // The first agent that lets the project's own services into the network of what is added.
+        server.node.version = "0.8.0-sim".to_owned();
+        server.run().await;
         server.offers(&[cache(&server), queue(&server), tracker(&server), page(&server)]).await;
         let owner = &server.owner;
         let (project, production) = server.app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
