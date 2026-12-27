@@ -2776,6 +2776,41 @@ async fn nodes_come_and_go_and_environments_are_deleted() {
     assert_eq!(left, 0);
 }
 
+/// What runs on it may well go on running, and there is no other server for it.
+#[tokio::test]
+async fn the_only_server_keeps_its_apps_and_their_routes_while_it_is_silent() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let had = instances(&c.desired(&c.node).await);
+    assert_eq!(had.len(), 1);
+    let server = c.node.node_id.unwrap();
+    let routed_as = async || -> Option<String> {
+        use futures_util::TryStreamExt;
+        let mut conn = app.owner_db.acquire().await.unwrap();
+        let first = oxarium_backend::repo::compute::route_rows(&mut conn).try_next().await.unwrap();
+        first.unwrap().node_health
+    };
+
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(server)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::fleet::health::run_once(&app.state).await.unwrap();
+    assert_eq!(routed_as().await.as_deref(), Some("down"), "there is another server");
+    sqlx::query("UPDATE nodes SET status = 'removed' WHERE id <> $1")
+        .bind(server)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(routed_as().await.as_deref(), Some("suspect"), "its routes stay");
+    c.settle().await;
+    let has = instances(&c.desired(&c.node).await);
+    assert_eq!(has.iter().map(|i| &i["id"]).collect::<Vec<_>>(), [&had[0]["id"]]);
+}
+
 /// Managed variables reach the instances, and rotating a database password
 /// restarts the services that use it.
 #[tokio::test]

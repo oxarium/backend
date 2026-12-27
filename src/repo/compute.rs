@@ -2012,7 +2012,8 @@ pub struct RouteRow {
 }
 
 /// Routed runtimes (web and api) ordered by runtime, each with its
-/// addressable instances.
+/// addressable instances. The only server counts as `suspect` at most
+/// ([`super::workloads::load_sched_nodes`]).
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
         "SELECT r.id AS runtime_id, r.environment_id, r.project_id, COALESCE(a.enabled, false) AS analytics, \
@@ -2025,7 +2026,10 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                 i.address, i.state, \
                 i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \
                 i.draining_since IS NOT NULL AS draining, i.deployment_id AS instance_deployment_id, \
-                n.overlay_address, n.health AS node_health, \
+                n.overlay_address, \
+                CASE WHEN n.health = 'down' AND NOT EXISTS (SELECT 1 FROM nodes x WHERE x.id <> n.id \
+                                                            AND x.status <> 'removed') \
+                     THEN 'suspect' ELSE n.health END AS node_health, \
                 r.config->'mount'->>'service' AS mount_service, r.config->'mount'->>'path' AS mount_path, \
                 o.project_id IS NOT NULL AS installed \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \

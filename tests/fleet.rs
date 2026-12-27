@@ -585,6 +585,34 @@ async fn a_node_that_was_not_heard_in_a_standstill_is_not_down() {
 }
 
 #[tokio::test]
+async fn the_only_node_keeps_its_instances_while_it_is_silent() {
+    let app = TestApp::spawn_cloud().await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let first = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
+    let first_id = first.node_id.unwrap();
+    create_workload(&app, &owner, "proxy", "edge", 1, 1 << 30).await;
+    schedule(&app).await;
+    let had = instance_ids(&first.desired(0, 0).await.body);
+    assert_eq!(had.len(), 1);
+
+    // It is said to be down, and nothing changes on it. Not when it is back either.
+    age_reports(&app, first_id, 180).await;
+    assert_eq!(node(&app, &owner, first_id).await["health"], "down");
+    schedule(&app).await;
+    assert_eq!(instance_ids(&first.desired(0, 0).await.body), had);
+    first.report(0, json!([]), json!([])).await.assert(200, "");
+    schedule(&app).await;
+    assert_eq!(instance_ids(&first.desired(0, 0).await.body), had);
+
+    // With another one they go there.
+    let second = app.ready_node(&fleet, &owner.auth, "edge", "edge-2").await;
+    age_reports(&app, first_id, 180).await;
+    schedule(&app).await;
+    assert_eq!(instance_ids(&second.desired(0, 0).await.body).len(), 1);
+}
+
+#[tokio::test]
 async fn drain_is_make_before_break_and_removal_fences_the_node() {
     let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;

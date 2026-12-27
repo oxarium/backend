@@ -276,6 +276,8 @@ struct SchedNodeRow {
     agent_version: Option<String>,
 }
 
+/// The servers, for whoever places something on them. The only one counts as `suspect` at most: what it has stays there
+/// while nothing is heard of it, for it may well go on running, and there is no other server for it.
 pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>, sqlx::Error> {
     let rows: Vec<SchedNodeRow> = sqlx::query_as(
         "SELECT id, pool, status, health, cpu_millis, memory_bytes, agent_version FROM nodes \
@@ -283,7 +285,7 @@ pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>,
     )
     .fetch_all(conn)
     .await?;
-    Ok(rows
+    let mut nodes: Vec<SchedNode> = rows
         .into_iter()
         .filter_map(|r| {
             Some(SchedNode {
@@ -297,7 +299,13 @@ pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>,
                 knows_apps: crate::fleet::agent_knows(r.agent_version.as_deref(), crate::fleet::APPS_SINCE),
             })
         })
-        .collect())
+        .collect();
+    if let [only] = &mut nodes[..]
+        && only.health == NodeHealth::Down
+    {
+        only.health = NodeHealth::Suspect;
+    }
+    Ok(nodes)
 }
 
 #[derive(FromRow)]
