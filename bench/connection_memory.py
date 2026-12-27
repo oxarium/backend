@@ -34,7 +34,7 @@ def statements(logs):
 
 
 def main(words):
-    planned = {}
+    planned, kept = {}, {}
     for word in words:
         name, port, logs = word.split("=")
         with psycopg.connect(f"postgres://oxarium:ci@127.0.0.1:{port}/oxarium", autocommit=True) as db:
@@ -59,12 +59,24 @@ def main(words):
             held = db.execute("SELECT sum(total_bytes)::bigint / 1024 FROM pg_backend_memory_contexts").fetchone()[0]
             print(f"{len(seen)} statements; a fresh connection had {before} KiB, and {last} after planning each once; its contexts hold {held}\n")
             planned[name] = out
+        with psycopg.connect(f"postgres://oxarium:ci@127.0.0.1:{port}/oxarium", autocommit=True) as db:
+            size = "SELECT sum(total_bytes)::bigint / 1024 FROM pg_backend_memory_contexts"
+            db.execute(size)
+            last = db.execute(size).fetchone()[0]
+            for n, sql in enumerate(seen):
+                try:
+                    db.execute(f"PREPARE s{n} AS " + sql)
+                except psycopg.Error:
+                    continue
+                now = db.execute(size).fetchone()[0]
+                kept[name, sql], last = now - last, now
     newest = list(planned)[-1]
     others = {sql for name in list(planned)[:-1] for sql in planned[name]}
-    print("| planning, KiB (allocated) | grew by | calls | connections | | statement |\n| ---: | ---: | ---: | ---: | --- | --- |")
+    print("| planning, KiB (allocated) | grew by | kept when prepared | calls | connections | | statement |\n"
+          "| ---: | ---: | ---: | ---: | ---: | --- | --- |")
     for sql, (used, allocated, calls, pids, grew, error) in sorted(planned[newest].items(), key=lambda x: -x[1][1])[:45]:
         short = re.sub(r"\s+", " ", sql)
-        print(f"| {used} ({allocated}) | {grew} | {calls} | {pids} | {'' if sql in others else 'new'} {error[:60]} | `{short[:170]}` {len(short)} |")
+        print(f"| {used} ({allocated}) | {grew} | {kept.get((newest, sql), '')} | {calls} | {pids} | {'' if sql in others else 'new'} {error[:60]} | `{short[:170]}` {len(short)} |")
     for name, out in planned.items():
         total = sum(v[1] for v in out.values())
         print(f"\n{name}: planning all takes {total} KiB; the ten largest: " + ", ".join(str(v[1]) for v in sorted(out.values(), key=lambda v: -v[1])[:10]))

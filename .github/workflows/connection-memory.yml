@@ -49,12 +49,12 @@ jobs:
           start now-mmap 52022784498 5483 MALLOC_MMAP_THRESHOLD_=131072
           sleep 15
           tail -n 4 backend-*.log | cut -c1-300
-          sleep 150
+          sleep 110
       - name: What each connection holds, and what planning each statement takes
         run: |
           set -euo pipefail
           sudo chmod -R a+rX log-*
-          python3 -I -B bench/connection_memory.py now-mmap=5483="$PWD/log-now-mmap" before=5481="$PWD/log-before" now=5482="$PWD/log-now" | tee result.md
+          python3 -B bench/connection_memory.py now-mmap=5483="$PWD/log-now-mmap" before=5481="$PWD/log-before" now=5482="$PWD/log-now" | tee result.md
           cat result.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
