@@ -175,15 +175,20 @@ struct Condition {
 // Environment-scoped rules look at production only: preview environments
 // alert nobody by default.
 
+// What an add-on does happened in the project and the environment that it was added to.
+
 /// The latest finished deployment of a production environment failed (in
 /// the last 7 days); the next `ready` one resolves it.
 const DEPLOY_FAILED: &str = "\
 SELECT p.workspace_id, e.id::text AS key, 'deployment' AS target_type, d.id::text AS target_id,
-       p.name || ' #' || d.number AS target_name, p.id AS project_id, e.id AS environment_id,
-       format('Deployment #%s of %s failed', d.number, p.name) AS summary,
+       p.name || ' #' || d.number AS target_name, coalesce(q.id, p.id) AS project_id,
+       coalesce(o.id, e.id) AS environment_id,
+       format('Deployment #%s of %s failed', d.number, concat(p.name, ' in ' || q.name)) AS summary,
        jsonb_build_object('deployment_id', d.id, 'number', d.number, 'reason', d.status_message) AS details
   FROM environments e
   JOIN projects p ON p.id = e.project_id
+  LEFT JOIN environments o ON o.id = p.addon_of
+  LEFT JOIN projects q ON q.id = o.project_id
   CROSS JOIN LATERAL (
        SELECT id, number, status, status_message, finished_at FROM deployments
         WHERE environment_id = e.id AND status IN ('ready', 'failed')
@@ -210,15 +215,18 @@ HAVING sum(m.errors_5xx) > 0";
 /// Restarts of a production service's instances in the last 10 minutes.
 const CRASH_LOOP: &str = "\
 SELECT s.workspace_id, r.id::text AS key, 'service' AS target_type, s.id::text AS target_id,
-       s.name AS target_name, s.project_id, r.environment_id,
+       s.name AS target_name, coalesce(o.project_id, s.project_id) AS project_id,
+       coalesce(o.id, r.environment_id) AS environment_id,
        format('%s restarted %s times in 10 minutes', s.name, sum(m.restarts)) AS summary,
        jsonb_build_object('restarts', sum(m.restarts), 'minutes', 10) AS details
   FROM service_metrics m
   JOIN service_runtimes r ON r.id = m.runtime_id
   JOIN environments e ON e.id = r.environment_id AND e.kind = 'production'
   JOIN services s ON s.id = r.service_id
+  JOIN projects p ON p.id = s.project_id
+  LEFT JOIN environments o ON o.id = p.addon_of
  WHERE m.step_s = 60 AND m.bucket > now() - interval '10 minutes'
- GROUP BY s.workspace_id, r.id, s.id, s.name, s.project_id, r.environment_id
+ GROUP BY s.workspace_id, r.id, s.id, s.name, s.project_id, r.environment_id, o.id, o.project_id
 HAVING sum(m.restarts) >= 5";
 
 /// Turned off for failing, or its last 10 deliveries failed. Named by its
@@ -373,6 +381,10 @@ macro_rules! backed_up_apps {
   FROM project_apps a
   JOIN projects p ON p.id = a.project_id
   JOIN environments e ON e.project_id = p.id AND e.kind = 'production'
+  LEFT JOIN environments oe ON oe.id = p.addon_of
+  LEFT JOIN projects op ON op.id = oe.project_id
+ CROSS JOIN LATERAL (SELECT coalesce(op.id, p.id) AS project_id, coalesce(oe.id, e.id) AS environment_id,
+                            concat(p.name, ' in ' || op.name) AS name) at
   JOIN platform_installation i ON i.bucket_since IS NOT NULL AND i.superseded_at IS NULL
  CROSS JOIN LATERAL (
        SELECT min(h.since) AS since, bool_or(h.away) AS away
@@ -396,9 +408,9 @@ macro_rules! backed_up_apps {
 /// one; where the platform was never backed up at all, those who run it hear of that.
 const APP_BACKUP_LATE: &str = concat!(
     "\
-SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, p.id::text AS target_id, p.name AS target_name,
-       p.id AS project_id, e.id AS environment_id,
-       concat(p.name, ' has had no good backup for two days.',
+SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, at.project_id::text AS target_id,
+       at.name AS target_name, at.project_id, at.environment_id,
+       concat(at.name, ' has had no good backup for two days.',
               CASE WHEN g.last IS NOT NULL
                    THEN to_char(g.last AT TIME ZONE 'UTC', '\" The last one is from\" YYYY-MM-DD HH24:MI \"UTC.\"')
                    WHEN l.state IS DISTINCT FROM 'done' THEN ' It has none yet.' END,
@@ -430,10 +442,10 @@ SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, p.id::text AS ta
 /// set yet. That one is made at once.
 const APP_BACKUP_DAMAGED: &str = concat!(
     "\
-SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, p.id::text AS target_id, p.name AS target_name,
-       p.id AS project_id, e.id AS environment_id,
+SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, at.project_id::text AS target_id,
+       at.name AS target_name, at.project_id, at.environment_id,
        format('The backups of %s are damaged: the storage has lost or changed a part of them. Everything is backed '
-              'up once more.', p.name) AS summary,
+              'up once more.', at.name) AS summary,
        jsonb_build_object('checked_at', c.checked_at, 'places', jsonb_array_length(c.damaged)) AS details,
        c.checked_at AS since",
     backed_up_apps!(),

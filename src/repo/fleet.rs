@@ -953,13 +953,15 @@ impl From<InstanceRow> for Instance {
 
 macro_rules! instance_select {
     () => {
-        "SELECT i.id, i.kind, i.workload_id, COALESCE(w.name, d.ref, sp.ref || '/' || sv.name, '') AS workload_name, \
+        "SELECT i.id, i.kind, i.workload_id, \
+                COALESCE(w.name, d.ref, COALESCE(op.ref, sp.ref) || '/' || sv.name, '') AS workload_name, \
                 i.database_id, i.node_id, \
                 n.hostname AS node_hostname, i.generation, i.state, n.health AS node_health, i.healthy, i.address, \
                 i.restarts, i.started_at, i.message, i.service_id, i.deployment_id \
          FROM instances i LEFT JOIN system_workloads w ON w.id = i.workload_id \
          LEFT JOIN databases d ON d.id = i.database_id \
          LEFT JOIN services sv ON sv.id = i.service_id LEFT JOIN projects sp ON sp.id = sv.project_id \
+         LEFT JOIN environments oe ON oe.id = sp.addon_of LEFT JOIN projects op ON op.id = oe.project_id \
          JOIN nodes n ON n.id = i.node_id "
     };
 }

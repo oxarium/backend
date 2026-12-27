@@ -41,13 +41,15 @@ pub async fn sample(db: &crate::pool::Db, now: OffsetDateTime) -> Result<Option<
 
     if hours > 0.0 {
         // Memory limit of running service instances (builds and system workloads are not a
-        // workspace's).
+        // workspace's). An add-on's are of the project that it was added to.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO platform_usage (workspace_id, project_id, day, meter, quantity) \
-             SELECT p.workspace_id, p.id, $1, 'compute', sum(i.memory_bytes)::float8 / {GIB} * $2 \
+             SELECT p.workspace_id, COALESCE(o.project_id, p.id), $1, 'compute', \
+                    sum(i.memory_bytes)::float8 / {GIB} * $2 \
              FROM instances i JOIN environments e ON e.id = i.environment_id JOIN projects p ON p.id = e.project_id \
+             LEFT JOIN environments o ON o.id = p.addon_of \
              WHERE i.kind = 'container' AND i.service_id IS NOT NULL AND i.state = 'running' \
-             GROUP BY p.workspace_id, p.id {UPSERT}"
+             GROUP BY p.workspace_id, COALESCE(o.project_id, p.id) {UPSERT}"
         )))
         .bind(day)
         .bind(hours)
