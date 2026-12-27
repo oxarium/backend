@@ -153,6 +153,11 @@ pub fn looks_like_api_token(value: &str) -> bool {
         && value[API_TOKEN_PREFIX.len()..].bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// What proves a push to a repository that is linked by its address: `oxw_` + 43 base62 characters.
+pub fn new_git_webhook_secret() -> AppResult<String> {
+    Ok(format!("oxw_{}", random_string(API_TOKEN_RANDOM_LEN, BASE62)?))
+}
+
 /// Invitation link token: 43 base62 characters (URL safe, 256 bits).
 pub fn new_invitation_token() -> AppResult<String> {
     random_string(API_TOKEN_RANDOM_LEN, BASE62)
@@ -388,6 +393,12 @@ pub enum Aad<'a> {
         channel_id: Uuid,
         name: &'a str,
     },
+    /// What a repository linked by its address has that nobody may read: what opens it (`key`, `token`) and what
+    /// proves a push to it (`webhook`).
+    GitLink {
+        link_id: Uuid,
+        name: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -563,6 +574,12 @@ impl Aad<'_> {
             Self::AlertChannel { channel_id, name } => {
                 out.extend_from_slice(b"alert-channel/v1/");
                 out.extend_from_slice(channel_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(name.as_bytes());
+            }
+            Self::GitLink { link_id, name } => {
+                out.extend_from_slice(b"git-link/v1/");
+                out.extend_from_slice(link_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(name.as_bytes());
             }
