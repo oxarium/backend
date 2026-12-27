@@ -16,7 +16,7 @@ use common::{Auth, Resp};
 use http::StatusCode;
 use oxarium_backend::apps::backups;
 use oxarium_backend::compute::spec::DB_HOST;
-use oxarium_backend::crypto::{Aad, sha256};
+use oxarium_backend::crypto::Aad;
 use oxarium_backend::{alerts, platform_backup, repo};
 use serde_json::{Value, json};
 use time::OffsetDateTime;

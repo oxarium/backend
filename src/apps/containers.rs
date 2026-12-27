@@ -594,7 +594,7 @@ volumes:
             database: "notes".to_owned(),
             extensions: Vec::new(),
         };
-        let all = Containers { databases: vec![login], services: [(id, Map::new())].into() };
+        let all = Containers { databases: vec![login], services: [(id, Map::new())].into(), ..Containers::default() };
         let Sealed { key_id, blob } = all.seal(&ring, id).unwrap();
         assert!(!blob.windows(6).any(|part| part == b"S3CRET"));
         let opened = Containers::open(&ring, id, &key_id, &blob).unwrap();
