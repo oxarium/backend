@@ -1128,12 +1128,18 @@ impl Site {
     }
 }
 
+/// One connection to the workspace's database at a time: whoever holds it and asks for another is refused. On a server
+/// that happens once as many of them do so as there are connections.
+fn one_connection(vars: &mut std::collections::HashMap<String, String>) {
+    vars.insert("WORKSPACE_DB_POOL_SIZE".into(), "1".into());
+}
+
 /// auth.md "Sign-up" and docs/auth-parity.md "Case / Result": every address gets the same answer; a typed code confirms
 /// outside, so the password works and the account does not join; after two sign-ups with different passwords a typed code
 /// starts neither.
 #[tokio::test]
 async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
-    let site = site().await;
+    let site = site_with(one_connection).await;
     const NEW: &str = "new@example.test";
     const OTHER: &str = "other@example.test";
     const SECOND: &str = "violet lantern orbit seven";
@@ -1604,7 +1610,7 @@ async fn a_previews_data_stays_with_the_previews() {
 /// `resend`, all answer the same.
 #[tokio::test]
 async fn after_a_sign_up_every_address_answers_alike() {
-    let site = site().await;
+    let site = site_with(one_connection).await;
     let host = api_host(&site.a);
     let older = site.stack.app.state.passwords.hash("an older password here".to_owned()).await.unwrap();
     // An account of project A without a person: `password` its own, `banned` a ban here.
