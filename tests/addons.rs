@@ -131,6 +131,10 @@ impl Shop {
         r.body
     }
 
+    async fn changes(&self, id: Uuid, body: Value) -> Resp {
+        self.server.app.patch(&format!("/v1/addons/{id}"), &self.server.owner.auth, body).await
+    }
+
     /// What it gives with the passwords, by the names in the project. One account can ask ten times in a row.
     async fn gives(&self, id: Uuid) -> BTreeMap<String, String> {
         let path = format!("/v1/addons/{id}/variables/reveal");
@@ -405,4 +409,130 @@ async fn where_nothing_can_be_added() {
     let source = json!({ "source": { "type": "compose", "compose": file } });
     let r = app.post(&format!("/v1/environments/{}/deployments", shop.production), owner, source).await;
     r.assert(StatusCode::CONFLICT, "conflict");
+}
+
+// ------------------------------------------------------------------ changes
+
+#[tokio::test]
+async fn a_new_answer_starts_it_anew_and_a_new_name_does_not() {
+    let shop = Shop::start().await;
+    let (server, production) = (&shop.server, shop.production);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let before = shop.gives(id).await;
+    let password = server.asked().await.spec("cache")["secret_env"]["PASSWORD"].clone();
+    let limit = |addon: &Value| addon["variables"][0]["text"].clone();
+
+    // A variable has another name, and nothing starts for it.
+    let r = shop.changes(id, json!({ "variables": { "CACHE_URL": "STORE" } })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["latest_deployment"], Value::Null, "{}", r.text);
+    assert_eq!(each(&r.body["variables"], "key"), ["CACHE_LIMIT", "STORE"]);
+    let given = shop.gives(id).await;
+    assert_eq!(given.keys().collect::<Vec<_>>(), ["CACHE_LIMIT", "STORE"]);
+    assert_eq!(given["STORE"], before["CACHE_URL"]);
+
+    // Another answer: its containers are made anew, with the password of before. What it gives is what the ones that
+    // serve have, until the others do.
+    let r = shop.changes(id, json!({ "values": { "MEMORY": "128" } })).await;
+    r.assert(StatusCode::OK, "");
+    let second = r.id_at("/latest_deployment/id");
+    assert_eq!((&r.body["questions"][0]["default"], limit(&r.body)), (&json!("128"), json!("64")), "{}", r.text);
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "64");
+    shop.ready(second).await;
+    let seen = shop.seen(id).await;
+    assert_eq!((&seen["deployment_id"], limit(&seen)), (&json!(second), json!("128")));
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "128");
+    let asked = server.rest().await;
+    assert_eq!(asked.spec("cache")["secret_env"], json!({ "PASSWORD": password, "MEMORY": "128" }));
+
+    // The same once more changes nothing, and neither does nothing.
+    for same in [json!({ "values": { "MEMORY": "128" }, "variables": { "CACHE_URL": "STORE" } }), json!({})] {
+        let r = shop.changes(id, same).await;
+        r.assert(StatusCode::OK, "");
+        assert_eq!(r.body, seen);
+    }
+
+    // One that does not start leaves the project what it has.
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1: out of memory" });
+    server.goes.lock().unwrap().insert("cache", fails);
+    let r = shop.changes(id, json!({ "values": { "MEMORY": "1" } })).await;
+    let third = r.id_at("/latest_deployment/id");
+    assert_eq!(server.finish(third).await["status"], "failed");
+    server.goes.lock().unwrap().clear();
+    let seen = shop.seen(id).await;
+    assert_eq!((&seen["deployment_id"], &seen["latest_deployment"]["id"]), (&json!(second), &json!(third)));
+    assert_eq!((&seen["latest_deployment"]["status"], limit(&seen)), (&json!("failed"), json!("128")));
+    assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "128");
+
+    // What is written about it names what has changed, and never a value.
+    let path = format!("/v1/workspaces/{}/audit", server.owner.workspace_id);
+    let audit = server.app.get(&path, &server.owner.auth).await;
+    let events = audit.body["data"].as_array().unwrap().iter();
+    let about: Vec<_> = events.filter(|event| event["resource"]["type"] == "addon").collect();
+    let changed: Vec<_> = about.iter().filter(|event| event["action"] == "addon.changed").collect();
+    assert_eq!(changed.len(), 3, "{about:?}");
+    let resource = json!({ "type": "addon", "id": id, "name": "cache" });
+    assert!(about.iter().all(|event| event["resource"] == resource), "{about:?}");
+    assert!(about.iter().all(|event| event["metadata"]["environment_id"] == json!(production)), "{about:?}");
+    assert!(!audit.text.contains(password.as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn what_nobody_can_change() {
+    let shop = Shop::start().await;
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    shop.server.sets(shop.production, "OWN", Some("of the project")).await;
+    let seen = shop.seen(id).await;
+    for (body, field, code) in [
+        // The disk was made with this password.
+        (json!({ "values": { "CACHE_PASSWORD": "my-own-password" } }), "values.CACHE_PASSWORD", "not_allowed"),
+        (json!({ "values": { "MEMORY": "much" } }), "values.MEMORY", "invalid_format"),
+        (json!({ "values": { "OTHER": "1" } }), "values.OTHER", "unknown"),
+        (json!({ "variables": { "OTHER": "A" } }), "variables.OTHER", "unknown"),
+        (json!({ "variables": { "CACHE_URL": "OWN" } }), "variables.CACHE_URL", "taken"),
+        (json!({ "variables": { "CACHE_URL": "CACHE_LIMIT" } }), "variables.CACHE_URL", "taken"),
+        (json!({ "variables": { "CACHE_URL": "1A" } }), "variables.CACHE_URL", "invalid_format"),
+        (json!({ "previews": "some" }), "previews", "invalid_value"),
+    ] {
+        assert_eq!(wrong(&shop.changes(id, body.clone()).await), [(field, code)], "{body}");
+    }
+    assert_eq!(shop.seen(id).await, seen);
+    let r = shop.changes(id, json!({ "previews": "none" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["previews"], "none");
+    shop.server
+        .app
+        .patch(&format!("/v1/addons/{}", Uuid::now_v7()), &shop.server.owner.auth, json!({}))
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+}
+
+/// Each release takes the variables as they are when it begins, whatever version of the code it brings.
+#[tokio::test]
+async fn a_version_of_before_has_the_variables_of_now() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, &shop.server.owner.auth);
+    let first = shop.deploys(shop.production).await;
+    assert_eq!(shop.has(first).await["CACHE_URL"], Value::Null);
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    let url = json!(shop.gives(id).await["CACHE_URL"]);
+    let second = shop.deploys(shop.production).await;
+    assert_eq!(shop.has(second).await["CACHE_URL"], url);
+
+    // Back to the code that knows nothing of it.
+    let r = app.post_empty(&format!("/v1/environments/{}/rollback", shop.production), owner).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["source"]["deployment_id"], json!(first));
+    shop.ready(r.id_at("/id")).await;
+    assert_eq!(shop.has(r.id_at("/id")).await["CACHE_URL"], url);
+
+    // Code that comes from a preview, once the variable has another name.
+    shop.changes(id, json!({ "variables": { "CACHE_URL": "STORE" } })).await.assert(StatusCode::OK, "");
+    let preview = app.create_environment(owner, shop.project, "try").await;
+    let tried = shop.deploys(preview).await;
+    let r = app.post_empty(&format!("/v1/deployments/{tried}/promote"), owner).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/id")).await;
+    let has = shop.has(r.id_at("/id")).await;
+    assert_eq!((&has["STORE"], &has["CACHE_URL"]), (&url, &Value::Null));
 }
