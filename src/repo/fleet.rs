@@ -545,6 +545,8 @@ pub struct ReportOutcome {
     /// What the server had before, and what it has now.
     pub cpu_millis: (i64, i64),
     pub memory_bytes: (i64, i64),
+    /// Of its memory, what it has for instances.
+    pub placeable_memory_bytes: (i64, i64),
 }
 
 #[derive(FromRow)]
@@ -558,6 +560,8 @@ struct ReportedRow {
     new_cpu: i64,
     old_memory: i64,
     new_memory: i64,
+    old_placeable: i64,
+    new_placeable: i64,
 }
 
 /// A node's disk use from its `usage` (blog #10): at it, no new database.
@@ -599,7 +603,8 @@ pub async fn record_report(
          WHERE id = $1 AND status <> 'removed' \
          RETURNING old.status AS old_status, old.health AS old_health, hostname, old.disk_high AS was_high, \
                    new.disk_high AS is_high, old.cpu_millis AS old_cpu, new.cpu_millis AS new_cpu, \
-                   old.memory_bytes AS old_memory, new.memory_bytes AS new_memory",
+                   old.memory_bytes AS old_memory, new.memory_bytes AS new_memory, \
+                   old.placeable_memory_bytes AS old_placeable, new.placeable_memory_bytes AS new_placeable",
     )
     .bind(node_id)
     .bind(r.observed_generation)
@@ -623,6 +628,7 @@ pub async fn record_report(
             disk_high: (row.was_high, row.is_high),
             cpu_millis: (row.old_cpu, row.new_cpu),
             memory_bytes: (row.old_memory, row.new_memory),
+            placeable_memory_bytes: (row.old_placeable, row.new_placeable),
         })
     }))
 }
@@ -702,14 +708,15 @@ pub struct SnapshotNode {
     pub wg_listen_port: i32,
     pub peers_version: i64,
     pub agent_version: Option<String>,
-    /// What the node has.
+    /// What the node has, and what it has for instances.
     pub memory_bytes: i64,
+    pub placeable_memory_bytes: i64,
 }
 
 pub async fn snapshot_node(conn: &mut PgConnection, id: Uuid) -> Result<Option<SnapshotNode>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n.hostname, n.generation, n.pool, n.status, n.labels, n.overlay_address, n.instance_subnet, \
-                n.wg_listen_port, s.peers_version, n.agent_version, n.memory_bytes \
+                n.wg_listen_port, s.peers_version, n.agent_version, n.memory_bytes, n.placeable_memory_bytes \
          FROM nodes n CROSS JOIN fleet_state s WHERE n.id = $1",
     )
     .bind(id)

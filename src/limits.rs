@@ -5,7 +5,7 @@
 
 use crate::compute::routes::FREE_MAX_REQUESTS;
 use crate::config::{Config, Edition};
-use crate::domain::{DatabaseTier, Pool, ServiceTier};
+use crate::domain::{DatabaseTier, ServiceTier};
 use serde_json::{Value, json};
 
 /// Instances of one app on a self-hosted server.
@@ -107,12 +107,12 @@ pub fn database_memory_max(
 }
 
 /// `resources.memory_max_bytes` of a container from a compose file (apps.md "Memory and CPU"): the
-/// limit of the file, and never more than the server has beside what it keeps for itself; without one
-/// in the file exactly that. `memory_bytes`, which the scheduler counts, is the least.
-pub fn app_memory_max(memory_bytes: i64, of_the_file: Option<i64>, pool: Pool, node_memory_bytes: i64) -> i64 {
+/// limit of the file, and never more than the server has for instances (`nodes.placeable_memory_bytes`);
+/// without one in the file exactly that. `memory_bytes`, which the scheduler counts, is the least.
+pub fn app_memory_max(memory_bytes: i64, of_the_file: Option<i64>, placeable_memory_bytes: i64) -> i64 {
     /// The largest that an agent takes.
     const MOST: i64 = 1 << 40;
-    let server = (node_memory_bytes - pool.reserve_bytes()).min(MOST);
+    let server = placeable_memory_bytes.min(MOST);
     of_the_file.map_or(server, |max| max.min(server)).max(memory_bytes)
 }
 
@@ -236,15 +236,15 @@ mod tests {
     #[test]
     fn a_container_of_a_file_may_take_what_the_server_has() {
         const GIB: i64 = 1 << 30;
-        let server = 2 * GIB - Pool::System.reserve_bytes();
-        let max = |of_the_file| app_memory_max(256 << 20, of_the_file, Pool::System, 2 * GIB);
+        let server = 1530 << 20;
+        let max = |of_the_file| app_memory_max(256 << 20, of_the_file, server);
         assert_eq!(max(None), server);
         assert_eq!(max(Some(GIB)), GIB);
         assert_eq!(max(Some(64 * GIB)), server);
         // Never less than what it counts, on whatever server, and never more than an agent takes.
-        assert_eq!(app_memory_max(512 << 20, Some(256 << 20), Pool::System, 2 * GIB), 512 << 20);
-        assert_eq!(app_memory_max(256 << 20, None, Pool::System, 0), 256 << 20);
-        assert_eq!(app_memory_max(256 << 20, None, Pool::Compute, i64::MAX), 1024 * GIB);
+        assert_eq!(app_memory_max(512 << 20, Some(256 << 20), server), 512 << 20);
+        assert_eq!(app_memory_max(256 << 20, None, 0), 256 << 20);
+        assert_eq!(app_memory_max(256 << 20, None, i64::MAX), 1024 * GIB);
     }
 
     #[test]

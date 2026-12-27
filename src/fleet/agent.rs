@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::crypto::{Aad, ct_eq_secret, parse_join_token, sha256};
 use crate::db::spec;
-use crate::domain::{Actor, NodeHealth, NodeStatus, Pool};
+use crate::domain::{Actor, NodeHealth, NodeStatus};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::model::{
@@ -539,7 +539,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         crate::apps::backups::inject(state, &mut operations, &sets);
         inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
         inject_database_memory(state, &mut instances, node.agent_version.as_deref(), node.memory_bytes);
-        inject_app_memory(&mut instances, node.pool, node.memory_bytes);
+        inject_app_memory(&mut instances, node.placeable_memory_bytes);
         if !crate::fleet::agent_knows(node.agent_version.as_deref(), crate::fleet::JOINS_SINCE) {
             instances.iter_mut().for_each(|inst| crate::compute::spec::alone(&mut inst.spec));
         }
@@ -653,13 +653,13 @@ fn inject_database_memory(
 
 /// `resources.memory_max_bytes` of the containers from compose files ([`crate::limits::app_memory_max`]):
 /// added when the state is sent, so that a larger server needs no new release.
-fn inject_app_memory(instances: &mut [DesiredInstance], pool: Pool, node_memory_bytes: i64) {
+fn inject_app_memory(instances: &mut [DesiredInstance], placeable_memory_bytes: i64) {
     let apps = instances.iter_mut().filter(|i| i.kind == "container" && crate::compute::spec::of_a_stack(&i.spec));
     for inst in apps {
         let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut) else { continue };
         let number = |key: &str| resources.get(key).and_then(Value::as_i64);
         let Some(memory_bytes) = number("memory_bytes") else { continue };
-        let max = crate::limits::app_memory_max(memory_bytes, number("memory_max_bytes"), pool, node_memory_bytes);
+        let max = crate::limits::app_memory_max(memory_bytes, number("memory_max_bytes"), placeable_memory_bytes);
         resources.insert("memory_max_bytes".to_owned(), json!(max));
     }
 }
@@ -961,13 +961,14 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     }
     // Another size: the most memory that its databases and apps may have follows it, and so does the number of
     // connections in a database's pool. What has found no room there is looked at again.
-    let (cpus, memory) = (outcome.cpu_millis, outcome.memory_bytes);
+    let (cpus, memory, placeable) = (outcome.cpu_millis, outcome.memory_bytes, outcome.placeable_memory_bytes);
     let more_or_less_cpus = cpus.0 != cpus.1;
-    let another_size = more_or_less_cpus || memory.0 != memory.1;
+    let another_size = more_or_less_cpus || memory.0 != memory.1 || placeable.0 != placeable.1;
     if another_size {
         tracing::info!(
             hostname = %outcome.hostname, %node_id, cpu_millis = cpus.1, cpu_millis_before = cpus.0,
             memory_bytes = memory.1, memory_bytes_before = memory.0,
+            placeable_memory_bytes = placeable.1, placeable_memory_bytes_before = placeable.0,
             "this server has another size than before"
         );
         bump = true;

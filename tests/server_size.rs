@@ -102,6 +102,15 @@ async fn starts_again(server: &Server, cpu_millis: i64, memory_mib: i64, togethe
     server.run().await;
 }
 
+/// The most memory that the app beside the project may take there, in MiB, and the generation of the server's orders.
+async fn notes_may_take(server: &Server) -> (i64, i64) {
+    let r = server.node.desired(0, 0).await;
+    let of_notes = |i: &&Value| i["spec"]["image"].as_str().is_some_and(|image| image.contains("notes"));
+    let notes = r.body["instances"].as_array().unwrap().iter().find(of_notes).unwrap();
+    let most = notes["spec"]["resources"]["memory_max_bytes"].as_i64().unwrap();
+    (most / MIB, r.body["generation"].as_i64().unwrap())
+}
+
 /// The server as the console sees it.
 async fn seen(server: &Server) -> Value {
     server.app.get(&format!("/v1/admin/nodes/{}", server.node.node_id.unwrap()), &server.owner.auth).await.body
@@ -228,11 +237,18 @@ async fn what_fills_a_server_goes_on_when_its_agent_keeps_more_of_it() {
     let before = containers(&server).await;
     assert_eq!(before.len(), 3, "{before:?}");
 
+    // Its file has no limit, so it may take what is there.
+    let (most, orders) = notes_may_take(&server).await;
+    assert_eq!(most, 712);
+
     starts_again(&server, 1000, 968, Some(588)).await;
     server.rest().await;
     let node = seen(&server).await;
     assert_eq!(node["allocated"]["memory_bytes"], 592 * MIB, "{node}");
     assert_eq!(containers(&server).await, before, "nothing stops, and nothing begins again");
+    let (most, orders_now) = notes_may_take(&server).await;
+    assert_eq!(most, 588);
+    assert!(orders_now > orders, "the agent hears of it");
     let now = goes_on(&server, shop, notes).await;
 
     // It has more than a new one could have there. More than that nobody gets, and less makes room.
