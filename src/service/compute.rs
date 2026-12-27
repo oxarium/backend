@@ -1600,6 +1600,7 @@ pub async fn project_summary(
             active_deployment: active.map(summary_of),
             latest_deployment: latest.map(summary_of),
             url,
+            disks: repo::apps::count_volumes(&state.db, env.id).await?,
         })
     } else {
         None

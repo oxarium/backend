@@ -2447,7 +2447,7 @@ async fn project_summary_and_approvals_filter() {
     assert_eq!(
         empty.body["compute"],
         json!({ "services": 0, "running": 0, "sleeping": 0, "failed": 0, "active_deployment": null,
-                "latest_deployment": null, "url": null })
+                "latest_deployment": null, "url": null, "disks": 0 })
     );
     assert_eq!(
         (&empty.body["auth"], &empty.body["billing"], &empty.body["analytics"]),

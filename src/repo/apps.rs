@@ -374,6 +374,17 @@ pub async fn shown_volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Res
     .await
 }
 
+/// How many there are of them.
+pub async fn count_volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM service_volumes \
+         WHERE environment_id = $1 AND deleted_at IS NULL AND (node_id IS NOT NULL OR lost_at IS NOT NULL)",
+    )
+    .bind(environment_id)
+    .fetch_one(db)
+    .await
+}
+
 /// Those that were deleted all at once, at this time.
 pub async fn volumes_deleted(
     db: impl PgExecutor<'_>,

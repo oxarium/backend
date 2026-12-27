@@ -515,6 +515,7 @@ pub struct SummaryCompute {
     pub active_deployment: Option<SummaryDeployment>,
     pub latest_deployment: Option<SummaryDeployment>,
     pub url: Option<String>,
+    pub disks: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
