@@ -19,7 +19,7 @@ use crate::apps::images::{self, Images};
 use crate::apps::restores::Lost;
 use crate::apps::source::{self, Draft, Source, Values};
 use crate::apps::views::{self, AppCheck, Space};
-use crate::compute::config::of_a_compose_file;
+use crate::compute::config::{ServiceConfig, of_a_compose_file};
 use crate::compute::model::{MAX_MANAGED, MAX_VALUES, SourceInput, managed, values};
 use crate::compute::{ensure_enabled, spec};
 use crate::config::Edition;
@@ -507,6 +507,9 @@ pub(super) async fn deploy(
     let newest = repo::apps::newest_source(&mut *conn, env.id).await?;
     if newest != app.known.newest || source::names_of(&rows) != app.draft.names {
         return Err(changed_meanwhile());
+    }
+    if rows.iter().any(|row| ServiceConfig::from_stored(&row.config).disks.is_some()) {
+        return Err(crate::service::compute::disks_of_the_file());
     }
     // The others are those that somebody made beside the file.
     let in_it = |name: &str| app.plan.services.iter().any(|service| service.name == name);

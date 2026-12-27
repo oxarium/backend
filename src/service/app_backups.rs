@@ -208,7 +208,7 @@ pub async fn list(state: &AppState, caller: &Caller, whose: Whose) -> AppResult<
 }
 
 async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResult<AppBackups> {
-    let has = Data::of(conn, app.environment_id).await?;
+    let has = Data::of(conn, app).await?;
     let set = repo::app_backups::open_set(&mut *conn, app.environment_id).await?;
     let data = repo::app_backups::backups(&mut *conn, app.environment_id, SHOWN).await?;
     let home = has.home();
@@ -279,19 +279,24 @@ pub async fn back_up(state: &AppState, caller: &Caller, whose: Whose) -> AppResu
 /// The server that can back up an app, and what it has there ([`backups::in_words`]). An error: none can.
 async fn can(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResult<(Uuid, &'static str)> {
     storage::require(state)?;
-    let no = |detail| AppError::conflict(ErrorCode::Conflict, detail);
-    let has = Data::of(conn, app.environment_id).await?;
+    let no = |detail: String| AppError::conflict(ErrorCode::Conflict, detail);
+    let has = Data::of(conn, app).await?;
+    let it = app.word();
     let Some(node) = has.home() else {
         return Err(no(if has.is_lost() {
-            "The disks of this app went with a lost server."
+            format!("The disks of this {it} went with a lost server.")
+        } else if app.own {
+            "No disk of this project is backed up now.".to_owned()
         } else if has.databases.is_empty() {
-            "This app has no disk and no database to back up."
+            "This app has no disk and no database to back up.".to_owned()
         } else {
-            "The Postgres that this app uses does not run now. Try again in a minute."
+            "The Postgres that this app uses does not run now. Try again in a minute.".to_owned()
         }));
     };
     if !knows(&mut *conn, node).await? {
-        return Err(no("The server of this app runs an agent that cannot back up apps yet. Update it first."));
+        return Err(no(format!(
+            "The server of this {it} runs an agent that cannot back up its disks yet. Update it first."
+        )));
     }
     let has = has.on(node);
     Ok((node, backups::in_words(!has.disks.is_empty(), has.databases.len()).unwrap_or("disks")))
@@ -302,7 +307,8 @@ async fn not_running(conn: &mut PgConnection, app: &AppRow, node: Uuid) -> AppRe
     if let Some(set) = set.filter(|set| set.node_id == node)
         && repo::app_backups::is_running(&mut *conn, set.id).await?
     {
-        return Err(AppError::conflict(ErrorCode::BackupRunning, "A backup of this app is being made."));
+        let detail = format!("A backup of this {} is being made.", app.word());
+        return Err(AppError::conflict(ErrorCode::BackupRunning, detail));
     }
     Ok(())
 }

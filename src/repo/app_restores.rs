@@ -141,8 +141,8 @@ pub async fn backup(db: impl PgExecutor<'_>, environment_id: Uuid, id: Uuid) -> 
 pub async fn insert(db: impl PgExecutor<'_>, of: &RestoreRow) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO app_restores (id, environment_id, node_id, deployment_id, deployment_before, set_id, backup_id, \
-                                   undoes, state, disks, databases) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                                   undoes, state, disks, databases, newest) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(of.id)
     .bind(of.environment_id)
@@ -155,6 +155,7 @@ pub async fn insert(db: impl PgExecutor<'_>, of: &RestoreRow) -> Result<(), sqlx
     .bind(&of.state)
     .bind(&of.disks)
     .bind(&of.databases)
+    .bind(of.backup_id.is_none() && of.undoes.is_none())
     .execute(db)
     .await
     .map(|_| ())
@@ -308,13 +309,21 @@ pub async fn shown(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Opti
 
 // ------------------------------------------------------------------ after a lost server
 
-/// The apps whose disks went with a server and are in backups, and that wait for no restore: the smallest first.
+/// The apps whose disks went with a server and are in backups, and that wait for no restore: the smallest first. And
+/// the projects of which a service that would start with its disk is without it. One whose image is gone too waits for a
+/// deployment.
 pub async fn without_disks(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(concat!(
-        "SELECT e.id FROM environments e JOIN project_apps a ON a.project_id = e.project_id \
+        "SELECT e.id FROM environments e \
          WHERE e.kind = 'production' AND e.active_deployment_id IS NOT NULL \
-           AND e.id IN (SELECT environment_id FROM service_volumes \
-                        WHERE lost_at IS NOT NULL AND deleted_at IS NULL AND backed_up) \
+           AND e.id IN (SELECT v.environment_id FROM service_volumes v \
+                        WHERE v.lost_at IS NOT NULL AND v.deleted_at IS NULL AND v.backed_up \
+                          AND (EXISTS (SELECT 1 FROM project_apps a WHERE a.project_id = v.project_id) \
+                            OR EXISTS (SELECT 1 FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+                                       WHERE r.environment_id = v.environment_id AND r.deployment_id IS NOT NULL \
+                                         AND r.paused_at IS NULL AND r.status_message IS DISTINCT FROM 'image_lost' \
+                                         AND s.name = split_part(v.key, '/', 1) \
+                                         AND r.config->'disks' ? split_part(v.key, '/', 2)))) \
            AND EXISTS (SELECT 1 FROM app_backup_sets s WHERE s.environment_id = e.id) \
            AND NOT EXISTS (SELECT 1 FROM app_restores r WHERE r.environment_id = e.id AND r.state IN ",
         open!(),
@@ -329,11 +338,27 @@ pub async fn without_disks(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::E
 #[derive(Clone, Debug, FromRow)]
 pub struct Tried {
     pub set_id: Option<Uuid>,
+    /// The disks, by their keys.
+    pub keys: Vec<String>,
     /// Nobody has asked for it: a server was lost.
     pub by_itself: bool,
+    /// A deployment needed them, and took the newest backup. Otherwise somebody has chosen one.
+    pub by_deployment: bool,
     /// The word of its failure. None: it has not failed.
     pub why: Option<String>,
     pub finished_at: Option<OffsetDateTime>,
+}
+
+impl Tried {
+    /// Whether its set is of no use for these disks: it did not have all of those that were asked for, and these are
+    /// among them, or nobody has the way to it any more.
+    pub fn in_vain_for(&self, wanted: &[String]) -> bool {
+        match self.why.as_deref() {
+            Some("moved") => true,
+            Some("no_backup") => self.keys.iter().all(|key| wanted.contains(key)),
+            _ => false,
+        }
+    }
 }
 
 pub async fn tried(
@@ -343,8 +368,11 @@ pub async fn tried(
 ) -> Result<Vec<Tried>, sqlx::Error> {
     sqlx::query_as(
         "SELECT r.set_id, r.finished_at, CASE WHEN r.state = 'failed' THEN split_part(r.error, ':', 1) END AS why, \
-                coalesce(d.created_by_type = 'system', true) AS by_itself \
+                ARRAY(SELECT x.disk->>'key' FROM jsonb_array_elements(r.disks) AS x(disk)) AS keys, \
+                b.by_itself, r.newest AND NOT b.by_itself AS by_deployment \
          FROM app_restores r LEFT JOIN deployments d ON d.id = r.deployment_id \
+         CROSS JOIN LATERAL (SELECT coalesce(d.created_by_type = 'system' AND d.source_kind = 'restart', true)) \
+             AS b(by_itself) \
          WHERE r.environment_id = $1 AND r.created_at >= $2 ORDER BY r.id",
     )
     .bind(environment_id)
@@ -353,8 +381,20 @@ pub async fn tried(
     .await
 }
 
+/// The disks in the newest good backup of each of these sets, by their keys, as far as anybody knows here.
+pub async fn saved_in(db: impl PgExecutor<'_>, sets: &[Uuid]) -> Result<Vec<(Uuid, Vec<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (b.set_id) b.set_id, \
+                ARRAY(SELECT x.disk->>'key' FROM jsonb_array_elements(b.disks) AS x(disk)) \
+         FROM app_backups b WHERE b.set_id = ANY($1) AND b.state = 'done' ORDER BY b.set_id, b.id DESC",
+    )
+    .bind(sets)
+    .fetch_all(db)
+    .await
+}
+
 /// The restores of apps that have no container now: each is to run on the server that fills its disks. One without
-/// disks runs anywhere.
+/// disks runs anywhere, and so does a service of a project that has none.
 pub async fn awaited(db: impl PgExecutor<'_>) -> Result<Vec<RestoreRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         restore_select!(),
@@ -362,7 +402,10 @@ pub async fn awaited(db: impl PgExecutor<'_>) -> Result<Vec<RestoreRow>, sqlx::E
         open!(),
         " AND d.status NOT IN ",
         gone!(),
-        " AND r.disks <> '[]' AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.environment_id = r.environment_id)"
+        " AND r.disks <> '[]' \
+          AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.environment_id = r.environment_id \
+                            AND (i.spec ? 'volumes' \
+                              OR (i.spec ? 'stack' AND NOT coalesce((i.spec->'stack'->>'joins')::boolean, false))))"
     ))
     .fetch_all(db)
     .await

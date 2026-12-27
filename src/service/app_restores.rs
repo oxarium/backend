@@ -1,6 +1,7 @@
 //! Disks and databases of an app that come back from a backup, because somebody asks for it (app-backups.md "A
 //! restore"): which of them, with which version of the app, and whether its server has the room. The same backwards
-//! within a day. And by itself, when the disks went with a lost server.
+//! within a day. And by itself, when the disks went with a lost server. What is different for the disks of a project's
+//! own services is in [`super::disk_restores`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use crate::apps::source::{self, Draft, Source};
 use crate::apps::{backups, restores};
 use crate::compute::config::of_a_compose_file;
 use crate::compute::controller::Homes;
-use crate::compute::ensure_enabled;
+use crate::compute::{ensure_enabled, spec};
 use crate::db::storage;
 use crate::domain::{Actor, ApprovalAction, DeploymentStatus};
 use crate::effects::Effects;
@@ -27,9 +28,10 @@ use crate::repo::app_backups::{AppRow, DiskRow, SavedDatabase};
 use crate::repo::app_databases::{InUse, MAX_IN_ONE};
 use crate::repo::app_restores::{Backup, Comes, ComesDatabase, RestoreRow, Tried};
 use crate::repo::audit::Resource;
-use crate::repo::compute::{DeploymentRow, EnvRow};
+use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow};
 use crate::service::app_backups::{Whose, app_of, hold, knows};
 use crate::service::apps::variables_of;
+use crate::service::disk_restores::{self, Then, Writes};
 use crate::service::variables::Outcome;
 use crate::service::{AuditCtx, app_databases, deployments};
 use crate::state::AppState;
@@ -102,7 +104,7 @@ fn conflict(detail: impl Into<String>) -> AppError {
     AppError::conflict(ErrorCode::Conflict, detail)
 }
 
-fn no_version(detail: &'static str) -> AppError {
+fn no_version(detail: impl Into<String>) -> AppError {
     AppError::conflict(ErrorCode::NoRollbackTarget, detail)
 }
 
@@ -190,11 +192,20 @@ struct Plan {
     /// The server that has the app's disks. When none comes back, the one with its databases.
     node: Uuid,
     /// None: the one that runs.
-    version: Option<DeploymentRow>,
+    version: Option<Earlier>,
+    /// Of a project's own services that run now: those that start again with what comes.
+    only: Vec<Uuid>,
     disks: Disks,
     databases: Databases,
     /// The Postgres that these come back to.
     postgres: Option<Uuid>,
+}
+
+/// A version that ran before the one of now.
+struct Earlier {
+    deployment: DeploymentRow,
+    /// A project's own services, each as it was then. None: of an app, where the file of the deployment says it.
+    services: Option<Vec<DeploymentServiceRow>>,
 }
 
 /// What a restore does with the disks.
@@ -254,29 +265,41 @@ async fn plan(conn: &mut PgConnection, state: &AppState, app: &AppRow, ask: &Ask
         return Err(conflict("The storage with this backup is not connected to this installation any more."));
     }
     let version = match ask.version {
-        Version::Then => version(conn, app, from.deployment_id).await?,
-        Version::Now if app.deployment_id.is_none() => return Err(no_version("No version of this app runs now.")),
+        Version::Then => {
+            let services =
+                if app.own { disk_restores::of_a_backup(conn, app.project_id, &from).await? } else { Vec::new() };
+            version(conn, app, from.deployment_id, &services).await?
+        }
+        Version::Now if app.deployment_id.is_none() => {
+            return Err(no_version(format!("No version of this {} runs now.", app.word())));
+        }
         Version::Now => None,
     };
     let needs = needs(conn, state, app, version.as_ref()).await?;
-    let has = Data::of(conn, app.environment_id).await?;
-    let disks = disks_of(&from, &has.disks, needs.as_ref().map(|needs| &*needs.disks));
+    let has = Data::of(conn, app).await?;
+    let mut disks = disks_of(&from, &has.disks, needs.as_ref().map(|needs| &*needs.disks));
+    let nothing_comes = || conflict(format!("The {} has nothing any more of what is in this backup.", app.word()));
+    if app.own && disks.come.is_empty() {
+        return Err(nothing_comes());
+    }
+    let only = if app.own { starts(conn, app, version.as_ref(), &has.disks, &mut disks).await? } else { Vec::new() };
     let postgres = repo::app_databases::server_of(&mut *conn, app.workspace_id).await?;
     let node = match postgres {
         Some((_, node)) if disks.come.is_empty() => node,
-        None if disks.come.is_empty() => return Err(conflict(NOTHING_COMES)),
+        None if disks.come.is_empty() => return Err(nothing_comes()),
         _ => home(conn, app, &has.disks, &from).await?,
     };
     let postgres = postgres.filter(|(_, there)| *there == node).map(|(id, _)| id);
     let used = needs.as_ref().map(|needs| &*needs.databases);
     let databases = databases_of(&from.databases, &has.databases, used, postgres.is_some())?;
     if disks.come.is_empty() && databases.come.is_empty() {
-        return Err(conflict(NOTHING_COMES));
+        return Err(nothing_comes());
     }
     if !knows(conn, node).await? {
-        return Err(conflict(
-            "The server of this app runs an agent that cannot bring anything back from a backup yet. Update it first.",
-        ));
+        return Err(conflict(format!(
+            "The server of this {} runs an agent that cannot bring anything back from a backup yet. Update it first.",
+            app.word()
+        )));
     }
     if let Some(id) = postgres.filter(|_| !databases.come.is_empty()) {
         let more = i64::try_from(databases.come.len()).unwrap_or(MAX_IN_ONE);
@@ -284,30 +307,66 @@ async fn plan(conn: &mut PgConnection, state: &AppState, app: &AppRow, ask: &Ask
             return Err(conflict("The Postgres of the apps has as many databases as one can have."));
         }
     }
-    let plan = Plan { from, node, version, disks, databases, postgres };
-    has_room(conn, &plan).await?;
+    let plan = Plan { from, node, version, only, disks, databases, postgres };
+    has_room(conn, app, &plan).await?;
     Ok(plan)
 }
 
-const NOTHING_COMES: &str = "The app has nothing any more of what is in this backup.";
+/// Which of a project's own services that run now start again with the disks that come. None when it is an earlier
+/// version, which has its own. An error: one of them cannot start with them.
+async fn starts(
+    conn: &mut PgConnection,
+    app: &AppRow,
+    version: Option<&Earlier>,
+    has: &[DiskRow],
+    disks: &mut Disks,
+) -> AppResult<Vec<Uuid>> {
+    let comes: Vec<String> = disks.come.iter().map(|disk| disk.key.clone()).collect();
+    let runtimes = repo::compute::runtimes_of_environment(&mut *conn, app.environment_id).await?;
+    let earlier = version.and_then(|version| version.services.as_ref());
+    let services: Vec<Writes> = match earlier {
+        Some(services) => match disk_restores::without_image(&runtimes, services.iter().map(|s| s.service_id)) {
+            Some(why) => return Err(conflict(why)),
+            None => services.iter().map(Writes::of).collect(),
+        },
+        None => disk_restores::to_start(&runtimes, &comes).map_err(conflict)?,
+    };
+    let written = |key: &String| services.iter().any(|of| of.keys.contains(key));
+    // Nothing but `empty_disks` has a service begin with an empty one in the place of what was lost.
+    let is_left =
+        |disk: &&DiskRow| disk.lost_at.is_some() && disk.backed_up && written(&disk.key) && !comes.contains(&disk.key);
+    if let Some(left) = has.iter().find(is_left) {
+        return Err(conflict(format!(
+            "The disk `{}` went with a lost server too, and this backup does not have it. Choose another backup, or \
+             deploy with `empty_disks`.",
+            left.name
+        )));
+    }
+    // The others go on with what they have.
+    disks.empty.retain(written);
+    Ok(if earlier.is_some() { Vec::new() } else { services.iter().map(|of| of.id).collect() })
+}
 
 async fn nothing_open(conn: &mut PgConnection, app: &AppRow) -> AppResult<()> {
     if repo::compute::open_deployments(&mut *conn, app.environment_id).await?.is_empty() {
         return Ok(());
     }
-    Err(AppError::conflict(ErrorCode::DeploymentInProgress, "A deployment of this app is in progress."))
+    let detail = format!("A deployment of this {} is in progress.", app.word());
+    Err(AppError::conflict(ErrorCode::DeploymentInProgress, detail))
 }
 
-/// The server that has the app's disks, or its containers when it has no disk. Another one when that one is lost.
+/// The server that has the app's disks, or its containers when it has no disk. Another one when that one is lost. The
+/// services of a project that have no disk run anywhere.
 async fn home(conn: &mut PgConnection, app: &AppRow, disks: &[DiskRow], from: &Backup) -> AppResult<Uuid> {
     if let Some(node) = disks.iter().find_map(|disk| disk.node_id) {
         return Ok(node);
     }
     let instances = repo::compute::instances_of_environment(&mut *conn, app.environment_id).await?;
-    if let Some(instance) = instances.first() {
+    let is_there = |instance: &&AppInstanceRow| !app.own || spec::keeps(&instance.spec);
+    if let Some(instance) = instances.iter().find(is_there) {
         return Ok(instance.node_id);
     }
-    if disks.iter().all(|disk| disk.lost_at.is_none()) {
+    if !app.own && disks.iter().all(|disk| disk.lost_at.is_none()) {
         return Err(conflict("This app is on no server now. Start it first."));
     }
     let needs: i64 = from.disks.iter().filter_map(|disk| disk.disk_bytes).sum();
@@ -317,17 +376,33 @@ async fn home(conn: &mut PgConnection, app: &AppRow, disks: &[DiskRow], from: &B
         // One without the room on its disk is named with what it has ([`has_room`]).
         found = homes.find(conn, app.environment_id, 0).await?;
     }
-    found.map_err(|why| conflict(format!("No server can take this app: {why}.")))
+    found.map_err(|why| conflict(format!("No server can take this {}: {why}.", app.word())))
 }
 
-/// An earlier version that the app is to start with. None: it is the one that runs.
-async fn version(conn: &mut PgConnection, app: &AppRow, wanted: Option<Uuid>) -> AppResult<Option<DeploymentRow>> {
-    let gone = || no_version("The version of the app that belongs to these disks cannot be started any more.");
+/// An earlier version that the app is to start with. None: it is the one that runs. `services`: which ones, when they
+/// are a project's own.
+async fn version(
+    conn: &mut PgConnection,
+    app: &AppRow,
+    wanted: Option<Uuid>,
+    services: &[Uuid],
+) -> AppResult<Option<Earlier>> {
+    let gone = || {
+        let word = app.word();
+        no_version(format!("The version of the {word} that belongs to these disks cannot be started any more."))
+    };
     let of = async |conn: &mut PgConnection, id: Option<Uuid>| match id {
         Some(id) => repo::compute::deployment(&mut *conn, id).await,
         None => Ok(None),
     };
     let wanted = of(conn, wanted).await?.filter(|d| d.environment_id == app.environment_id).ok_or_else(gone)?;
+    if app.own {
+        return match disk_restores::as_then(conn, &wanted, services).await? {
+            Then::Now => Ok(None),
+            Then::Other(services) => Ok(Some(Earlier { deployment: wanted, services: Some(services) })),
+            Then::Gone => Err(gone()),
+        };
+    }
     // A restart and a rollback have the file and the images of the version that they start.
     let same = |runs: &DeploymentRow| {
         runs.id == wanted.id || (runs.app_source_id.is_some() && runs.app_source_id == wanted.app_source_id)
@@ -338,7 +413,7 @@ async fn version(conn: &mut PgConnection, app: &AppRow, wanted: Option<Uuid>) ->
     if wanted.status != DeploymentStatus::Ready || repo::settings::is_pruned(&mut *conn, wanted.id).await? {
         return Err(gone());
     }
-    Ok(Some(wanted))
+    Ok(Some(Earlier { deployment: wanted, services: None }))
 }
 
 /// What a version has.
@@ -354,9 +429,20 @@ async fn needs(
     conn: &mut PgConnection,
     state: &AppState,
     app: &AppRow,
-    version: Option<&DeploymentRow>,
+    version: Option<&Earlier>,
 ) -> AppResult<Option<Needs>> {
-    let Some(deployment_id) = version.map(|d| d.id).or(app.deployment_id) else { return Ok(None) };
+    if app.own {
+        let services: Vec<Writes> = match version.and_then(|version| version.services.as_ref()) {
+            Some(services) => services.iter().map(Writes::of).collect(),
+            None => {
+                let runtimes = repo::compute::runtimes_of_environment(&mut *conn, app.environment_id).await?;
+                runtimes.iter().filter_map(Writes::now).collect()
+            }
+        };
+        let disks = services.into_iter().flat_map(|of| of.keys).map(|key| (key.clone(), key)).collect();
+        return Ok(Some(Needs { disks, databases: Vec::new() }));
+    }
+    let Some(deployment_id) = version.map(|of| of.deployment.id).or(app.deployment_id) else { return Ok(None) };
     let Some(row) = repo::apps::source_of(&mut *conn, deployment_id).await? else { return Ok(None) };
     let services = repo::compute::services_of_project(&mut *conn, app.project_id).await?;
     let sealed = repo::compute::sealed_variables(&mut *conn, app.environment_id).await?;
@@ -421,7 +507,7 @@ fn disks_of(from: &Backup, disks: &[DiskRow], named: Option<&[(String, String)]>
 
 /// The old disks stay for a day, so there has to be room for both. A database takes its room twice: Postgres writes
 /// down what it does before it does it. The agent looks once more, and stops before the server's disk is full.
-async fn has_room(conn: &mut PgConnection, plan: &Plan) -> AppResult<()> {
+async fn has_room(conn: &mut PgConnection, app: &AppRow, plan: &Plan) -> AppResult<()> {
     let disk = |disk: &Comes| plan.from.disks.iter().find(|saved| saved.key == disk.key)?.disk_bytes;
     let database = |service: &String| {
         let bytes = plan.from.databases.iter().find(|saved| saved.service == *service)?.disk_bytes?;
@@ -436,12 +522,14 @@ async fn has_room(conn: &mut PgConnection, plan: &Plan) -> AppResult<()> {
     if needs <= free {
         return Ok(());
     }
+    let word = app.word();
+    let beside = format!(" What the {word} has now stays for a day beside it.");
     let detail = format!(
-        "This needs {} MB for the {} of the backup, and the app's server has {} MB.{}",
+        "This needs {} MB for the {} of the backup, and the {word}'s server has {} MB.{}",
         needs.saturating_add(999_999) / 1_000_000,
         plan.what(),
         free / 1_000_000,
-        if plan.disks.beside { " What the app has now stays for a day beside it." } else { "" }
+        if plan.disks.beside { &beside } else { "" }
     );
     Err(AppError::validation(vec![FieldError::does_not_fit("backup_id", "disk", free)]).with_detail(detail))
 }
@@ -458,8 +546,8 @@ async fn begin(
     ask: &Ask,
     extra: Value,
 ) -> AppResult<(Begun, Effects)> {
-    let Plan { from, node, version, disks, databases, postgres } = plan(conn, state, app, ask).await?;
-    let deployment_id = deploy(conn, state, audit, env, version.as_ref()).await?;
+    let Plan { from, node, version, only, disks, databases, postgres } = plan(conn, state, app, ask).await?;
+    let deployment_id = deploy(conn, state, audit, env, version.as_ref(), &only).await?;
     let new = |service: &String| ComesDatabase { service: service.clone(), new: Some(Uuid::now_v7()), old: None };
     let restore = RestoreRow {
         id: Uuid::now_v7(),
@@ -489,7 +577,7 @@ async fn begin(
 }
 
 /// The disks and databases of a restore are the next thing that its server does. `postgres`: where the databases go.
-async fn fill(
+pub(super) async fn fill(
     conn: &mut PgConnection,
     state: &AppState,
     app: &AppRow,
@@ -529,10 +617,13 @@ async fn take_back(
     extra: Value,
 ) -> AppResult<(Begun, Effects)> {
     let last = last(conn, app).await?;
+    let started = repo::compute::deployment_services(&mut *conn, &[last.deployment_id]).await?;
+    let started: Vec<Uuid> = started.iter().map(|service| service.service_id).collect();
     let version = match last.deployment_before {
-        Some(before) => version(conn, app, Some(before)).await?,
+        Some(before) => version(conn, app, Some(before), &started).await?,
         None => None,
     };
+    let only = if app.own { goes_back(conn, app, version.as_ref(), &last).await? } else { Vec::new() };
     let needs = needs(conn, state, app, version.as_ref()).await?;
     let databases = databases_from_before(conn, &last).await?;
     let mut kept_databases = Vec::new();
@@ -542,7 +633,7 @@ async fn take_back(
             kept_databases.push(service);
         }
     }
-    let deployment_id = deploy(conn, state, audit, env, version.as_ref()).await?;
+    let deployment_id = deploy(conn, state, audit, env, version.as_ref(), &only).await?;
     let back = |disk: &Comes| Comes { key: disk.key.clone(), name: disk.name.clone(), new: disk.old, old: None };
     let restore = RestoreRow {
         id: Uuid::now_v7(),
@@ -575,6 +666,17 @@ async fn take_back(
     Ok((Begun { deployment_id, kept_disks: Vec::new(), empty_disks: Vec::new(), kept_databases }, effects))
 }
 
+/// [`starts`], for the disks from before the last restore.
+async fn goes_back(
+    conn: &mut PgConnection,
+    app: &AppRow,
+    version: Option<&Earlier>,
+    last: &RestoreRow,
+) -> AppResult<Vec<Uuid>> {
+    let mut disks = Disks { come: last.disks.0.clone(), ..Disks::default() };
+    starts(conn, app, version, &[], &mut disks).await
+}
+
 /// The databases that a restore has taken the places of, each for the service that it had: that one may have been
 /// renamed since the backup.
 async fn databases_from_before(conn: &mut PgConnection, last: &RestoreRow) -> AppResult<Vec<ComesDatabase>> {
@@ -586,34 +688,44 @@ async fn databases_from_before(conn: &mut PgConnection, last: &RestoreRow) -> Ap
     Ok(last.databases.iter().map(back).collect())
 }
 
-/// The deployment that waits for what comes back. `version`: another one than the one that runs.
+/// The deployment that waits for what comes back. `version`: another one than the one that runs. `only`: see
+/// [`begins_anew`].
 async fn deploy(
     conn: &mut PgConnection,
     state: &AppState,
     audit: &AuditCtx,
     env: &EnvRow,
-    version: Option<&DeploymentRow>,
+    version: Option<&Earlier>,
+    only: &[Uuid],
 ) -> AppResult<Uuid> {
-    let by = &audit.actor;
+    let (by, lost) = (&audit.actor, Lost::ComeBack);
     let made = match version {
-        Some(version) => deployments::roll_back_to(conn, state, env, version, by, Lost::ComeBack).await?.map(|d| d.id),
-        None => begins_anew(conn, state, env, by, true).await?,
+        Some(Earlier { deployment, services: None }) => {
+            deployments::roll_back_to(conn, state, env, deployment, by, lost).await?.map(|d| d.id)
+        }
+        Some(Earlier { deployment, services: Some(services) }) => {
+            deployments::roll_back_services(conn, state, env, deployment, services, by, lost).await?.map(|d| d.id)
+        }
+        None => begins_anew(conn, state, env, only, by, true).await?,
     };
-    made.ok_or_else(|| no_version("This version of the app has no images that could be started."))
+    made.ok_or_else(|| no_version("This version has no images that could be started."))
 }
 
-/// The containers of the app start with the disks that come, and no other service of the project does. `explicit`:
-/// somebody has asked for it. Otherwise it waits for what is in progress: None.
+/// The containers of the app start with the disks that come, and no other service of the project does; of a project's
+/// own services these do. `explicit`: somebody has asked for it. Otherwise it waits for what is in progress: None.
 async fn begins_anew(
     conn: &mut PgConnection,
     state: &AppState,
     env: &EnvRow,
+    only: &[Uuid],
     by: &Actor,
     explicit: bool,
 ) -> AppResult<Option<Uuid>> {
-    let runtimes = repo::compute::runtimes_of_environment(&mut *conn, env.id).await?;
-    let of_the_app = runtimes.iter().filter(|rt| of_a_compose_file(&rt.config));
-    let services: Vec<Uuid> = of_the_app.map(|rt| rt.service_id).collect();
+    let mut services = only.to_vec();
+    if services.is_empty() {
+        let runtimes = repo::compute::runtimes_of_environment(&mut *conn, env.id).await?;
+        services.extend(runtimes.iter().filter(|rt| of_a_compose_file(&rt.config)).map(|rt| rt.service_id));
+    }
     deployments::restart_locked(conn, state, env, Some(&services), by, explicit, Lost::ComeBack).await
 }
 
@@ -628,7 +740,7 @@ async fn hold_servers(conn: &mut PgConnection, of: &RestoreRow) -> AppResult<()>
     Ok(())
 }
 
-async fn say(
+pub(super) async fn say(
     conn: &mut PgConnection,
     audit: &AuditCtx,
     app: &AppRow,
@@ -683,6 +795,13 @@ pub async fn come_back(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
+/// New disks in the place of these.
+pub(super) fn new_ones<'a>(disks: impl IntoIterator<Item = &'a DiskRow>) -> Vec<Comes> {
+    let new =
+        |disk: &DiskRow| Comes { key: disk.key.clone(), name: disk.name.clone(), new: Some(Uuid::now_v7()), old: None };
+    disks.into_iter().map(new).collect()
+}
+
 /// None: nothing begins now.
 async fn comes_back(
     conn: &mut PgConnection,
@@ -691,26 +810,38 @@ async fn comes_back(
     environment_id: Uuid,
 ) -> AppResult<Option<Effects>> {
     let (env, app) = lock(conn, environment_id).await?;
-    let disks = repo::app_backups::disks(&mut *conn, env.id).await?;
-    let lost = || disks.iter().filter(|disk| disk.backed_up && disk.lost_at.is_some());
-    let Some(since) = lost().filter_map(|disk| disk.lost_at).max() else { return Ok(None) };
-    // Somebody has the app begin anew. Not when that still waits for an approval: it may be an update then.
-    let anew = |d: &DeploymentRow| {
-        d.app_source_id.is_some() && d.created_at >= since && d.status != DeploymentStatus::AwaitingApproval
-    };
-    if repo::compute::open_deployments(&mut *conn, env.id).await?.iter().any(anew) {
-        return Ok(None);
+    let mut lost = repo::app_backups::disks(&mut *conn, env.id).await?;
+    lost.retain(|disk| disk.backed_up && disk.lost_at.is_some());
+    // The services of a project that would start with them. What only a deployment starts again gets them with that.
+    let mut services = Vec::new();
+    if app.own {
+        services = disk_restores::able(&repo::compute::runtimes_of_environment(&mut *conn, env.id).await?);
+        lost.retain(|disk| services.iter().any(|of| of.keys.contains(&disk.key)));
     }
+    let Some(since) = lost.iter().filter_map(|disk| disk.lost_at).max() else { return Ok(None) };
+    for d in repo::compute::open_deployments(&mut *conn, env.id).await? {
+        // Somebody has the app begin anew. Not when that still waits for an approval: it may be an update then.
+        let anew = if app.own { backups::begins_empty(conn, &d).await? } else { d.app_source_id.is_some() };
+        if anew && d.created_at >= since && d.status != DeploymentStatus::AwaitingApproval {
+            return Ok(None);
+        }
+    }
+    let mut wanted: Vec<String> = lost.iter().map(|disk| disk.key.clone()).collect();
     let sets = repo::app_backups::sets_of(&mut *conn, env.id).await?;
     let open = sets.iter().filter(|set| backups::way_in(&state.config, &set.place).is_some()).map(|set| set.id);
     let tried = repo::app_restores::tried(&mut *conn, env.id, since).await?;
-    let Some(set_id) = next_set(open, &tried, OffsetDateTime::now_utc()) else { return Ok(None) };
+    let Some(set_id) = next_set(open, &tried, &wanted, OffsetDateTime::now_utc()) else { return Ok(None) };
+    let mut only = Vec::new();
+    if app.own {
+        let saved = repo::app_restores::saved_in(&mut *conn, &[set_id]).await?.pop();
+        (only, wanted) = disk_restores::by_themselves(&services, &wanted, &saved.unwrap_or_default().1);
+        lost.retain(|disk| wanted.contains(&disk.key));
+    }
     let needs = repo::app_restores::disk_bytes(&mut *conn, set_id, None).await?;
     let Ok(node_id) = homes.find(conn, env.id, needs).await? else { return Ok(None) };
     let audit = AuditCtx::system();
-    let Some(deployment_id) = begins_anew(conn, state, &env, &audit.actor, false).await? else { return Ok(None) };
-    let new =
-        |disk: &DiskRow| Comes { key: disk.key.clone(), name: disk.name.clone(), new: Some(Uuid::now_v7()), old: None };
+    let begun = begins_anew(conn, state, &env, &only, &audit.actor, false).await?;
+    let Some(deployment_id) = begun else { return Ok(None) };
     let restore = RestoreRow {
         id: Uuid::now_v7(),
         environment_id: env.id,
@@ -722,7 +853,7 @@ async fn comes_back(
         backup_id: None,
         undoes: None,
         state: "waiting".to_owned(),
-        disks: Json(lost().map(new).collect()),
+        disks: Json(new_ones(&lost)),
         // The Postgres of the apps comes back by itself, as it was last: newer than any backup of an app.
         databases: Json(Vec::new()),
         databases_at: None,
@@ -734,14 +865,23 @@ async fn comes_back(
     Ok(Some(effects))
 }
 
-/// The set that the disks come back from next, of `sets` with the newest first. None: not now, or a person has to
-/// say how it goes on.
-fn next_set(mut sets: impl Iterator<Item = Uuid>, tried: &[Tried], now: OffsetDateTime) -> Option<Uuid> {
+/// The set that the disks in `wanted` come back from next, of `sets` with the newest first. None: not now, or a person
+/// has to say how it goes on.
+fn next_set(
+    mut sets: impl Iterator<Item = Uuid>,
+    tried: &[Tried],
+    wanted: &[String],
+    now: OffsetDateTime,
+) -> Option<Uuid> {
     let (mut nothing_there, mut no_answer) = (Vec::new(), 0);
-    for of in tried {
+    // What came of others says nothing about these.
+    for of in tried.iter().filter(|of| of.keys.iter().any(|key| wanted.contains(key))) {
         match of.why.as_deref() {
-            _ if !of.by_itself => return None,
+            _ if !of.by_itself && !of.by_deployment => return None,
             Some("superseded") => {}
+            // It was the deployment that somebody did not want any more, or that did not start.
+            Some("canceled" | "not_started") if of.by_deployment => {}
+            Some("no_backup") if !of.in_vain_for(wanted) => {}
             Some("no_backup" | "moved") => nothing_there.extend(of.set_id),
             Some("storage_unreachable" | "interrupted" | "server_away" | "server_gone" | "too_late") => {
                 no_answer += 1;
@@ -848,13 +988,19 @@ mod tests {
     fn what_was_lost_comes_back_until_a_person_has_to_choose() {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
         let sets = [2, 1].map(Uuid::from_u128);
+        let keys = |of: &[&str]| of.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
         let tried = |set: u128, why: &str, minutes: i64| Tried {
             set_id: Some(Uuid::from_u128(set)),
+            keys: keys(&["data"]),
             by_itself: true,
+            by_deployment: false,
             why: (!why.is_empty()).then(|| why.to_owned()),
             finished_at: Some(now - time::Duration::minutes(minutes)),
         };
-        let next = |tried: &[Tried]| next_set(sets.into_iter(), tried, now).map(|set| set.as_u128());
+        let next_for = |wanted: &[&str], tried: &[Tried]| {
+            next_set(sets.into_iter(), tried, &keys(wanted), now).map(|set| set.as_u128())
+        };
+        let next = |tried: &[Tried]| next_for(&["data"], tried);
         assert_eq!(next(&[]), Some(2), "the newest set");
         assert_eq!(next(&[tried(2, "no_backup", 1)]), Some(1), "the one before has some");
         assert_eq!(next(&[tried(2, "no_backup", 2), tried(1, "moved", 1)]), None);
@@ -870,5 +1016,18 @@ mod tests {
         }
         let asked = Tried { by_itself: false, ..tried(2, "superseded", 600) };
         assert_eq!(next(&[asked]), None, "whoever chose a backup chooses again");
+
+        // A deployment of a project's own services took the newest one: that it came to nothing says nothing of the
+        // backup.
+        let deployed = |why: &str| Tried { by_itself: false, by_deployment: true, ..tried(2, why, 600) };
+        for why in ["superseded", "canceled", "not_started"] {
+            assert_eq!(next(&[deployed(why)]), Some(2), "{why}");
+        }
+        assert_eq!(next(&[deployed("no_backup")]), Some(1));
+        assert_eq!(next(&[deployed("damaged")]), None);
+        // The disks of other services are no reason to stop.
+        assert_eq!(next_for(&["other"], &[tried(2, "damaged", 600), tried(2, "", 600)]), Some(2));
+        let both = Tried { keys: keys(&["data", "other"]), ..tried(2, "no_backup", 600) };
+        assert_eq!((next(std::slice::from_ref(&both)), next_for(&["other", "data"], &[both])), (Some(2), Some(1)));
     }
 }

@@ -1,5 +1,5 @@
 //! The SQL of the backups of the apps (contract app-backups.md "Model"): the sets with their keys, what is in
-//! them, and what a server is told to do for them.
+//! them, and what a server is told to do for them. A project whose own services have disks is one of them here.
 //!
 //! Whoever writes here holds the server that makes them: one after the other.
 
@@ -26,6 +26,8 @@ macro_rules! kinds {
 /// An app that can be backed up.
 #[derive(Clone, Debug, FromRow)]
 pub struct AppRow {
+    /// It is a project with code of its own, whose services have disks.
+    pub own: bool,
     pub workspace_id: Uuid,
     pub project_id: Uuid,
     pub project_name: String,
@@ -40,15 +42,26 @@ pub struct AppRow {
     pub removed_at: Option<OffsetDateTime>,
 }
 
-/// The app that an environment runs, if it runs one.
+impl AppRow {
+    /// How a sentence calls it.
+    pub fn word(&self) -> &'static str {
+        if self.own { "project" } else { "app" }
+    }
+}
+
+/// The app that an environment runs, or the project whose own services have disks there. None: neither.
 pub async fn app(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<AppRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.workspace_id, e.project_id, p.name AS project_name, e.id AS environment_id, \
-                e.active_deployment_id AS deployment_id, a.stop_for_backup, a.check_backups, x.name AS addon, \
-                x.removed_at \
-         FROM environments e JOIN projects p ON p.id = e.project_id JOIN project_apps a ON a.project_id = e.project_id \
-         LEFT JOIN addons x ON x.id = e.project_id \
-         WHERE e.id = $1",
+        "SELECT a.project_id IS NULL AS own, e.workspace_id, e.project_id, p.name AS project_name, \
+                e.id AS environment_id, e.active_deployment_id AS deployment_id, \
+                coalesce(a.stop_for_backup, p.stop_for_backup) AS stop_for_backup, \
+                coalesce(a.check_backups, p.check_backups) AS check_backups, x.name AS addon, x.removed_at \
+         FROM environments e JOIN projects p ON p.id = e.project_id \
+         LEFT JOIN project_apps a ON a.project_id = e.project_id LEFT JOIN addons x ON x.id = e.project_id \
+         WHERE e.id = $1 \
+           AND (a.project_id IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM service_volumes v WHERE v.environment_id = e.id AND v.deleted_at IS NULL) \
+             OR EXISTS (SELECT 1 FROM app_backup_sets s WHERE s.environment_id = e.id))",
     )
     .bind(environment_id)
     .fetch_optional(db)
@@ -107,8 +120,11 @@ pub async fn configure(
     check: Option<bool>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE project_apps SET stop_for_backup = coalesce($2, stop_for_backup), \
-                check_backups = coalesce($3, check_backups) WHERE project_id = $1",
+        "WITH an_app AS (UPDATE project_apps SET stop_for_backup = coalesce($2, stop_for_backup), \
+                                check_backups = coalesce($3, check_backups) WHERE project_id = $1 RETURNING project_id) \
+         UPDATE projects SET stop_for_backup = coalesce($2, stop_for_backup), \
+                check_backups = coalesce($3, check_backups) \
+         WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM an_app)",
     )
     .bind(project_id)
     .bind(stop_app)
@@ -155,7 +171,9 @@ pub async fn night(
     tries: i64,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(concat!(
-        "SELECT e.id FROM environments e JOIN project_apps a ON a.project_id = e.project_id ",
+        "SELECT e.id FROM (SELECT environment_id FROM service_volumes WHERE node_id = $1 \
+                           UNION SELECT environment_id FROM app_databases) w \
+         JOIN environments e ON e.id = w.environment_id ",
         nights!(),
         "WHERE e.kind = 'production' \
            AND NOT EXISTS (SELECT 1 FROM app_restores r \
@@ -199,12 +217,13 @@ pub async fn to_check(
 ) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(concat!(
         "SELECT s.id FROM app_backup_sets s JOIN environments e ON e.id = s.environment_id \
-         JOIN project_apps a ON a.project_id = e.project_id ",
+         JOIN projects p ON p.id = e.project_id LEFT JOIN project_apps a ON a.project_id = e.project_id ",
         nights!(),
         "CROSS JOIN LATERAL (SELECT count(*) AS made, max(o.created_at) AS last_at FROM operations o \
                              WHERE o.kind = 'disks.check' AND o.node_id = $1 AND o.params->>'set_id' = s.id::text \
                                AND o.created_at > now() - interval '30 days') t \
-         WHERE s.node_id = $1 AND s.ended_at IS NULL AND e.kind = 'production' AND a.check_backups \
+         WHERE s.node_id = $1 AND s.ended_at IS NULL AND e.kind = 'production' \
+           AND coalesce(a.check_backups, p.check_backups) \
            AND s.place->>'endpoint' = $2 AND s.place->>'bucket' = $3 AND s.place->>'prefix' = $4 \
            AND coalesce(s.checked_at, s.created_at) < now() - interval '30 days' \
            AND t.made < $5 AND coalesce(t.last_at < now() - interval '20 hours', true) \
@@ -373,7 +392,8 @@ pub async fn end_sets_of_gone(
 }
 
 /// Sets whose time is over, and that nobody is at. The last good backup of an app that is still there does not
-/// go: its set stays until a newer one has a good one as well.
+/// go: its set stays until a newer one has a good one as well. And none goes while a disk that went with a lost server
+/// may still come back from it: that waits for a service whose image is not there.
 pub async fn sets_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<SetRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         set_select!(),
@@ -381,6 +401,9 @@ pub async fn sets_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<SetRow>
            AND NOT EXISTS (SELECT 1 FROM app_backups b WHERE b.set_id = app_backup_sets.id AND b.state = 'running') \
            AND NOT EXISTS (SELECT 1 FROM app_restores r \
                            WHERE r.set_id = app_backup_sets.id AND r.state IN ('waiting', 'running')) \
+           AND NOT EXISTS (SELECT 1 FROM service_volumes v \
+                           WHERE v.environment_id = app_backup_sets.environment_id AND v.lost_at IS NOT NULL \
+                             AND v.deleted_at IS NULL AND v.backed_up) \
            AND (NOT EXISTS (SELECT 1 FROM environments e WHERE e.id = app_backup_sets.environment_id) \
              OR NOT EXISTS (SELECT 1 FROM app_backups b WHERE b.set_id = app_backup_sets.id AND b.state = 'done') \
              OR EXISTS (SELECT 1 FROM app_backup_sets n JOIN app_backups b ON b.set_id = n.id \

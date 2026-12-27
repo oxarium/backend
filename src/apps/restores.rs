@@ -116,18 +116,31 @@ pub async fn disks_for(
         return Ok(Ok(repo::apps::ensure_volumes(conn, project_id, environment_id, named).await?));
     };
     let mut disks = repo::app_restores::disks(&mut *conn, &of.new_ids()).await?;
-    // An empty one in the place of one that is gone would be a new app.
-    if disks.len() < of.new_ids().len() {
-        return Ok(Err("the disks that came back are gone again, and their server with them".to_owned()));
-    }
-    if let Some(none) = of.disks.iter().find(|disk| disk.new.is_none() && named.iter().any(|(key, _)| *key == disk.key))
-    {
-        return Ok(Err(format!("the app had no disk `{}` before", none.name)));
+    if let Some(why) = lacks(&of, &disks, |key| named.iter().any(|(named, _)| *named == key)) {
+        return Ok(Err(why));
     }
     let others: Vec<(&str, &str)> =
         named.iter().copied().filter(|(key, _)| !disks.iter().any(|disk| disk.key == *key)).collect();
     disks.extend(repo::apps::ensure_volumes(conn, project_id, environment_id, &others).await?);
     Ok(Ok(disks))
+}
+
+/// Why a deployment cannot start with what came back for it, in words for a person, when its services write to the
+/// disks with these keys. None: it can, or nothing had to come back.
+pub async fn missing(conn: &mut PgConnection, deployment_id: Uuid, used: &[String]) -> AppResult<Option<String>> {
+    let Some(of) = filled(conn, deployment_id).await? else { return Ok(None) };
+    let there = repo::app_restores::disks(&mut *conn, &of.new_ids()).await?;
+    Ok(lacks(&of, &there, |key| used.iter().any(|used| used == key)))
+}
+
+/// `there`: those that came and are still there.
+fn lacks(of: &RestoreRow, there: &[VolumeRow], used: impl Fn(&str) -> bool) -> Option<String> {
+    // An empty one in the place of one that is gone would be a new app.
+    if there.len() < of.new_ids().len() {
+        return Some("the disks that came back are gone again, and their server with them".to_owned());
+    }
+    let none = of.disks.iter().find(|disk| disk.new.is_none() && used(&disk.key))?;
+    Some(format!("there was no disk `{}` before", none.name))
 }
 
 /// What a deployment gets back that has not ended yet, if there are databases in it.
@@ -193,14 +206,23 @@ struct Came {
 }
 
 impl Came {
-    /// Why a deployment cannot start with it.
-    fn lacks(&self, of: &RestoreRow) -> Option<String> {
+    /// Why a deployment cannot start with it. `own`: the disks are of the project's own services.
+    fn lacks(&self, of: &RestoreRow, own: bool) -> Option<String> {
         let has = |came: &Option<Vec<String>>, name: &String| came.as_ref().is_none_or(|came| came.contains(name));
         // An app that finds its database empty would begin anew beside its old files.
         if let Some(none) = of.databases.iter().find(|one| !has(&self.databases, &one.service)) {
             return Some(format!("no_backup: the backup does not have the database of `{}`", none.service));
         }
-        // Which ones the newest backup of a set has nobody knows before.
+        // Which ones the newest backup of a set has nobody knows before. Each service has disks of its own, and one that
+        // finds them empty would begin anew.
+        if own {
+            let none = of.disks.iter().find(|disk| !has(&self.disks, &disk.key))?;
+            return Some(format!(
+                "no_backup: the newest backup does not have the disk `{}`. Bring an older backup back, or deploy with \
+                 `empty_disks`",
+                none.name
+            ));
+        }
         let any = !of.databases.is_empty() || of.disks.iter().any(|disk| has(&self.disks, &disk.key));
         (!any).then(|| "no_backup: the newest backup has none of the app's disks".to_owned())
     }
@@ -212,7 +234,8 @@ pub async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<Option<
     let Some(of) = repo::app_restores::running(&mut *conn, ended.id).await? else { return Ok(None) };
     if ended.succeeded {
         let came = ended.result.as_ref().and_then(|result| Came::deserialize(result).ok()).unwrap_or_default();
-        match came.lacks(&of) {
+        let own = repo::app_backups::app(&mut *conn, of.environment_id).await?.is_some_and(|app| app.own);
+        match came.lacks(&of, own) {
             None => repo::app_restores::filled(&mut *conn, of.id, came.backup_id).await?,
             Some(why) => fail(conn, &of, &why).await?,
         }

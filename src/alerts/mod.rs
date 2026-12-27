@@ -372,15 +372,15 @@ SELECT s.workspace_id, r.id::text AS key, 'service' AS target_type, s.id::text A
         OR EXISTS (SELECT 1 FROM alerts o
                     WHERE o.rule = 'cron_failed' AND o.key = r.id::text AND o.status = 'firing'))";
 
-/// The apps that are backed up, where there is a storage for it: since when, and whether the server that does it is
-/// away. That is the one with their disks, and for an app without disks the one with its database. What went with
-/// a lost server is not late: its app says so itself.
+/// The apps that are backed up, where there is a storage for it, and the projects whose own services have disks: since
+/// when, and whether the server that does it is away. That is the one with their disks, and for an app without disks
+/// the one with its database. What went with a lost server is not late: its app says so itself.
 macro_rules! backed_up_apps {
     () => {
         "
-  FROM project_apps a
-  JOIN projects p ON p.id = a.project_id
-  JOIN environments e ON e.project_id = p.id AND e.kind = 'production'
+  FROM (SELECT environment_id FROM service_volumes UNION SELECT environment_id FROM app_databases) a
+  JOIN environments e ON e.id = a.environment_id AND e.kind = 'production'
+  JOIN projects p ON p.id = e.project_id
   LEFT JOIN environments oe ON oe.id = p.addon_of
   LEFT JOIN projects op ON op.id = oe.project_id
  CROSS JOIN LATERAL (SELECT coalesce(op.id, p.id) AS project_id, coalesce(oe.id, e.id) AS environment_id,
