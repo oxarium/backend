@@ -29,18 +29,27 @@ pub(crate) fn short<'s>(
             Some(addon) => plain(&format!("{addon}-{service}")),
             None => plain(service),
         };
-        let mut name = base.clone();
-        for number in 2_usize.. {
-            if taken.insert(name.clone()) {
-                break;
-            }
-            let end = format!("-{number}");
-            let kept = &base[..base.len().min(LONGEST - end.len())];
-            name = format!("{}{end}", kept.trim_end_matches('-'));
+        let mut number = 1;
+        while !taken.insert(numbered(&base, number)) {
+            number += 1;
         }
-        name
+        numbered(&base, number)
     };
     services.enumerate().map(&mut name).collect()
+}
+
+/// A name that a service can have, after `text`. The first one has no `number`: `redis`, `redis-2`.
+pub fn service_name(text: &str, number: usize) -> String {
+    numbered(&plain(text), number)
+}
+
+fn numbered(base: &str, number: usize) -> String {
+    if number < 2 {
+        return base.to_owned();
+    }
+    let end = format!("-{number}");
+    let kept = &base[..base.len().min(LONGEST.saturating_sub(end.len()))];
+    format!("{}{end}", kept.trim_end_matches('-'))
 }
 
 /// The names of a service that is added to a project: first the one that it has there, and after it those by which
@@ -143,6 +152,16 @@ mod tests {
         assert_eq!(
             short(services.into_iter(), &known, Some("queue")),
             ["queue", "queue-old", "queue-keeper", "queue-a-very-long-na", "queue-a-very-long-2"]
+        );
+    }
+
+    #[test]
+    fn a_name_after_a_text() {
+        let names = |text: &str| [1, 2, 10].map(|number| service_name(text, number));
+        assert_eq!(names("redis"), ["redis", "redis-2", "redis-10"]);
+        assert_eq!(
+            names("2-a-very-long-name-of-one"),
+            ["s2-a-very-long-name", "s2-a-very-long-nam-2", "s2-a-very-long-na-10"]
         );
     }
 

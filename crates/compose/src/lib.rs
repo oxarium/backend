@@ -36,6 +36,7 @@ mod yaml;
 
 pub use finding::{Code, Finding, Place};
 pub use gives::Gift;
+pub use names::service_name;
 pub use plan::{
     Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Plan, Question, Ready, Reason, Role,
     Service, ServiceFile, Tmpfs, Until, Volume, Wait, Wrong,
