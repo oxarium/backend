@@ -420,11 +420,16 @@ pub fn no_bucket() -> AppError {
     builds_unavailable(CannotBuild::NotSetUp)
 }
 
+/// What a project has that names no service (compute.md, "Configuration in the repository").
+const ONLY_SERVICE: &str = "web";
+
 /// The service definitions after `file`, and what the deployment releases.
 /// `Err(detail)`: the file does not fit the project (`config_invalid`).
 struct Resolved {
     /// New definitions to insert.
     create: Vec<(String, ServiceKind, String, ServiceConfig, Vec<String>)>,
+    /// The new one is what the first build made of a project that names none.
+    unnamed: bool,
     /// Existing definitions whose file keys changed: id, root, config, keys.
     update: Vec<(Uuid, String, ServiceConfig, Vec<String>)>,
 }
@@ -442,8 +447,16 @@ fn merge(base: &ServiceConfig, old_file_keys: &[String], file: &ServiceConfig) -
     ServiceConfig::from_stored(&Value::Object(map))
 }
 
-fn resolve(file: Option<File>, existing: &[ServiceRow]) -> Result<Resolved, String> {
-    let mut out = Resolved { create: Vec::new(), update: Vec::new() };
+fn resolve(file: Option<File>, existing: &[ServiceRow], built: &[BuiltService]) -> Result<Resolved, String> {
+    let mut out = Resolved { create: Vec::new(), unnamed: false, update: Vec::new() };
+    let named = !existing.is_empty() || file.as_ref().is_some_and(|file| !file.services.is_empty());
+    if let ([only], false) = (built, named)
+        && only.name == ONLY_SERVICE
+    {
+        let config = ServiceConfig::default();
+        out.create.push((only.name.clone(), ServiceKind::Web, ".".to_owned(), config, Vec::new()));
+        out.unnamed = true;
+    }
     let Some(mut file) = file else { return Ok(out) };
     let is_an_app = existing.iter().any(|service| config::of_a_compose_file(&service.config));
     for (name, service) in file.services.iter_mut() {
@@ -721,7 +734,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
         {
             release_command = Some(json!({ "command": command, "service_name": built.name, "state": "pending" }));
         }
-        resolve(file, &existing)
+        resolve(file, &existing, input.fill.as_ref().map_or(&[], |fill| &fill.services))
     });
 
     let mut failure = None;
@@ -771,7 +784,8 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                 if input.fill.is_none() {
                     return Err(crate::service::compute::an_addon_has(&name));
                 }
-                let detail = format!("oxarium.toml: an add-on of the project is called `{name}` already");
+                let file = if resolved.unnamed { "" } else { "oxarium.toml: " };
+                let detail = format!("{file}an add-on of the project is called `{name}` already");
                 failure = Some(("config_invalid", detail));
             }
             for (id, root, cfg, keys) in resolved.update.iter().filter(|_| failure.is_none()) {
@@ -803,7 +817,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                         .event(Some(env.workspace_id), "service.created")
                         .resource(Resource::new("service", row.id, &row.name))
                         .project(env.project_id)
-                        .meta(json!({ "kind": kind, "from": "oxarium.toml" })),
+                        .meta(json!({ "kind": kind, "from": if resolved.unnamed { "build" } else { "oxarium.toml" } })),
                 )
                 .await?;
                 existing.push(row);

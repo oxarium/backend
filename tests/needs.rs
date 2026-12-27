@@ -40,9 +40,6 @@ impl Shop {
         let (project, production) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
         let link = json!({ "provider": "git", "url": "https://git.example.com/acme/shop" });
         app.put(&format!("/v1/projects/{project}/repository"), &owner.auth, link).await.assert(StatusCode::OK, "");
-        let web = json!({ "name": "web", "kind": "web" });
-        let r = app.post(&format!("/v1/projects/{project}/services"), &owner.auth, web).await;
-        r.assert(StatusCode::CREATED, "");
         Self { server, project, production }
     }
 
@@ -132,6 +129,12 @@ impl Shop {
         let its = instances
             .find(|i| i["spec"]["service"]["deployment_id"] == deployment["id"] && i["spec"]["restart"] != "never");
         its.unwrap_or_else(|| panic!("{}", r.body))["spec"].clone()
+    }
+
+    async fn names_of_services(&self) -> Value {
+        let r = self.server.app.get(&format!("/v1/projects/{}/services", self.project), self.owner()).await;
+        r.assert(StatusCode::OK, "");
+        r.body["data"].as_array().unwrap().iter().map(|service| service["name"].clone()).collect()
     }
 
     async fn database(&self, environment: Uuid) -> Resp {
@@ -226,6 +229,7 @@ fn password(url: &Value) -> &str {
 #[tokio::test]
 async fn a_new_project_gets_its_keys_and_its_database() {
     let shop = Shop::start().await;
+    assert_eq!(shop.names_of_services().await, json!([]), "nobody has named one");
     let first = shop.deploys(shop.production, laravel()).await;
     let made = OF_THE_DATABASE.into_iter().chain(["APP_KEY"]).collect::<Vec<_>>();
     let needs = json!({
@@ -250,7 +254,9 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     assert_eq!(rest, ["pgsql", "db.oxarium.internal", "5432", "main"]);
     assert_eq!(container["env"]["PORT"], "3000", "the port that its image names");
     let services = shop.server.services(shop.production).await;
-    assert_eq!(services[0]["config"]["port"], Value::Null, "nobody has set one: {}", services[0]);
+    let web = &services[0];
+    assert_eq!((services.len(), &web["service_name"], &web["kind"]), (1, &json!("web"), &json!("web")), "{web}");
+    assert_eq!(web["config"]["port"], Value::Null, "nobody has set one: {web}");
 
     // They are shown as what they are: the database's belong to it.
     let mut listed: Vec<(String, bool)> = OF_THE_DATABASE.map(|name| (name.to_owned(), true)).to_vec();
@@ -266,6 +272,7 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     let audit = format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id);
     let audit = shop.server.app.get(&audit, shop.owner()).await.text;
     assert!(audit.contains("Deployment #1 needs it (Laravel).") && audit.contains("database.created"), "{audit}");
+    assert!(audit.contains("service.created"), "{audit}");
     assert!(!audit.contains(key) && !audit.contains(password(&has["DATABASE_URL"])));
 
     // The next one finds everything there.
@@ -285,6 +292,21 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     let gone = json!({ "confirm_name": r.body["ref"] });
     app.delete_json(&format!("/v1/databases/{database}"), shop.owner(), gone).await.assert(StatusCode::NO_CONTENT, "");
     assert_eq!(shop.variables(shop.production).await, [("APP_KEY".to_owned(), false)]);
+}
+
+/// A project that names its services gets no other one from a build that began before.
+#[tokio::test]
+async fn only_a_project_without_services_gets_one_from_its_build() {
+    let shop = Shop::start().await;
+    let (id, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+    assert_eq!(build["spec"]["services"], json!([]), "{build}");
+    let api = json!({ "name": "api", "kind": "api" });
+    let services = format!("/v1/projects/{}/services", shop.project);
+    shop.server.app.post(&services, shop.owner(), api).await.assert(StatusCode::CREATED, "");
+    shop.ends(&build, built(json!({}))).await;
+    let d = shop.server.finish(id).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("config_invalid")), "{d}");
+    assert_eq!(shop.names_of_services().await, json!(["api"]));
 }
 
 #[tokio::test]
