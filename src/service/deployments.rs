@@ -89,6 +89,7 @@ fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment
         migrations: shown.shown_plan.map(|plan| plan.0),
         release_command: row.release_command,
         awaited_images: shown.awaited_images.map(|awaited| awaited.0),
+        awaited_addons: row.awaited_addons.map(|awaited| awaited.0),
         approval_id: row.approval_id,
         schema_newer: row.schema_newer,
         addon: added.map(|added| AddonRef { id: added.id, name: added.name }),

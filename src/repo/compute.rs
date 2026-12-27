@@ -877,6 +877,8 @@ pub struct DeploymentRow {
     pub switched_at: Option<OffsetDateTime>,
     pub finished_at: Option<OffsetDateTime>,
     pub migrated_at: Option<OffsetDateTime>,
+    /// What was added to the preview and does not run yet: it waits for these, or went on without them.
+    pub awaited_addons: Option<Json<Vec<AddonRef>>>,
 }
 
 impl DeploymentRow {
@@ -895,7 +897,7 @@ macro_rules! deployment_columns {
      status_detail, source_type, source_deployment_id, source_kind, app_source_id, trigger, git, \
      migration_plan - 'pending' AS migration_plan, release_command, \
      needs_approval, approval_id, schema_newer, variables_version, created_by_type, created_by_id, created_by_name, \
-     created_at, started_at, switched_at, finished_at, migrated_at"
+     created_at, started_at, switched_at, finished_at, migrated_at, awaited_addons"
     };
 }
 
@@ -1204,6 +1206,16 @@ pub async fn set_deployment_status(
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+/// What it waits for, or went on without ([`DeploymentRow::awaited_addons`]).
+pub async fn set_awaited_addons(db: impl PgExecutor<'_>, id: Uuid, addons: &[AddonRef]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET awaited_addons = $2 WHERE id = $1")
+        .bind(id)
+        .bind((!addons.is_empty()).then_some(Json(addons)))
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 pub async fn set_deployment_approval(db: impl PgExecutor<'_>, id: Uuid, approval_id: Uuid) -> Result<(), sqlx::Error> {

@@ -123,6 +123,31 @@ pub async fn beside(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Opt
     .await
 }
 
+/// One of which nothing serves yet.
+#[derive(Debug, FromRow)]
+pub struct NotYet {
+    pub id: Uuid,
+    pub name: String,
+    /// A deployment of it is on its way. `false`: that one has failed, or somebody has canceled it.
+    pub starting: bool,
+}
+
+/// Those of an environment that do not run yet, by their names.
+pub async fn not_yet(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<NotYet>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.name, \
+                EXISTS (SELECT FROM deployments d WHERE d.environment_id = a.inside_id \
+                        AND d.status NOT IN ('ready', 'failed', 'canceled', 'superseded')) AS starting \
+         FROM addons a WHERE a.environment_id = $1 AND a.removed_at IS NULL \
+           AND NOT EXISTS (SELECT FROM service_runtimes r \
+                           WHERE r.environment_id = a.inside_id AND r.deployment_id IS NOT NULL) \
+         ORDER BY a.name",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
 pub struct NewAddon<'a> {
     /// The project that it is inside, and its environment there ([`crate::repo::projects::insert_addon`]).
     pub id: Uuid,

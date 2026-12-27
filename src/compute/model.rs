@@ -216,6 +216,8 @@ pub struct Deployment {
     pub release_command: Option<Value>,
     /// Of an app's update that waits for its images. It can be canceled for as long as this is there.
     pub awaited_images: Option<AwaitedImages>,
+    /// Of the first deployment of a preview: what it waits for in `planned`, and afterwards what it went on without.
+    pub awaited_addons: Option<Vec<AddonRef>>,
     pub approval_id: Option<Uuid>,
     pub schema_newer: bool,
     /// It starts this add-on.
