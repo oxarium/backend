@@ -34,6 +34,8 @@ const MAX_NAMES: usize = 60;
 const MAX_EXAMPLE_CHARS: usize = 200;
 /// Names that say where the files on the disk of one service are.
 const MAX_DISK_NAMES: usize = 10;
+/// Names under which one service reads its own address.
+const MAX_ADDRESS_NAMES: usize = 20;
 const ADDONS: [&str; 3] = ["redis", "mysql", "mongodb"];
 const PARTS: [&str; 7] = ["host", "port", "user", "password", "name", "url", "direct_url"];
 
@@ -52,6 +54,8 @@ pub struct Wants {
     pub disks: Vec<NeededDisk>,
     pub addons: BTreeMap<String, Names>,
     pub variables: Vec<NeededVariable>,
+    /// Names under which they read their own address. Each service gets its own one ([`own_address`]).
+    pub address: BTreeSet<String>,
 }
 
 /// How a key is written, and of how many random bytes.
@@ -87,6 +91,25 @@ pub(crate) fn is_address(part: &str) -> bool {
 /// database, and somebody else's until then.
 pub(crate) fn is_name(name: &str) -> bool {
     is_variable_key(name) && (name == "DATABASE_URL" || !is_ours(name))
+}
+
+/// Which part of its own address a name can take: all of it, with a path behind it, or the host, with its port or
+/// without.
+fn is_own_part(part: &str) -> bool {
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || b"/._~-".contains(&b);
+    match part.strip_prefix("url:") {
+        Some(path) => path.starts_with('/') && path.len() <= 100 && path.bytes().all(is_plain),
+        None => matches!(part, "url" | "host" | "hostname"),
+    }
+}
+
+/// The names under which a service reads its own address, as its build says, and which part of it each takes.
+pub fn own_address(said: &Value) -> Names {
+    let right = said["address"].as_object().into_iter().flatten().filter_map(|(name, part)| {
+        let part = part.as_str().filter(|part| is_own_part(part))?;
+        (is_variable_key(name) && !is_ours(name)).then(|| (name.clone(), part.to_owned()))
+    });
+    right.take(MAX_ADDRESS_NAMES).collect()
 }
 
 /// What a build says of a service that keeps its data in a file. `true` says only that it does.
@@ -248,6 +271,8 @@ impl Wants {
             add(self.addons.entry(slug.to_owned()).or_default(), &said["addons"][slug], is_part, false);
         }
         self.disks.extend(disk_of(service, &said["disk"]));
+        let left = MAX_NAMES.saturating_sub(self.address.len());
+        self.address.extend(own_address(said).into_keys().take(left));
         for asked in said["variables"].as_array().into_iter().flatten() {
             let Some(key) = asked["name"].as_str().filter(|name| is_name(name)) else { continue };
             if room == 0 || self.variables.iter().any(|known| known.key == key) {
@@ -367,7 +392,19 @@ pub async fn settle(
         }
     }
     needs.made.extend(addons::give_names(&mut *conn, state, &audit, there).await?);
-    let known = |key: &String| has.contains_key(key) || needs.made.contains(key) || wants.secrets.contains_key(key);
+    if !wants.address.is_empty() {
+        // Each service gets its own one when it is started, or that of the environment.
+        let runs = repo::compute::runtimes_of_environment(&mut *conn, env.id).await?;
+        if runs.iter().any(|rt| rt.kind.routed() && rt.public) {
+            needs.address = wants.address.iter().filter(|name| !has.contains_key(*name)).cloned().collect();
+        } else {
+            asked.extend(wants.address.iter().map(ask));
+        }
+    }
+    let known = |key: &String| {
+        let given = [&needs.made, &needs.address].into_iter().any(|names| names.contains(key));
+        given || has.contains_key(key) || wants.secrets.contains_key(key)
+    };
     let mut said = BTreeSet::new();
     needs.variables = asked.into_iter().filter(|asked| !known(&asked.key) && said.insert(asked.key.clone())).collect();
     repo::compute::set_needs(&mut *conn, d.id, &needs).await?;
@@ -419,6 +456,31 @@ mod tests {
         let said: Vec<(&str, usize)> =
             wants.variables.iter().map(|asked| (asked.key.as_str(), asked.example.chars().count())).collect();
         assert_eq!(said, [("MAIL_HOST", 16), ("TWO", 0), ("LOG", 200)]);
+    }
+
+    #[test]
+    fn the_names_for_its_own_address() {
+        let long = format!("url:/{}", "a".repeat(100));
+        let said = json!({ "address": {
+            "APP_URL": "url", "BACK_URL": "url:/back/", "SITE_DOMAIN": "host", "ALLOWED_HOSTS": "hostname",
+            "PORT": "url", "OXARIUM_URL": "url", "DATABASE_URL": "url", "not a name": "url", "A": "password", "B": "url:",
+            "C": "url:back", "D": "url:/$(id)", "E": "url:/a b", "F": long, "G": 1, "H": null,
+        } });
+        let expected =
+            [("ALLOWED_HOSTS", "hostname"), ("APP_URL", "url"), ("BACK_URL", "url:/back/"), ("SITE_DOMAIN", "host")];
+        assert_eq!(own_address(&said), names(&expected));
+        for nothing in [json!({}), json!({ "address": null }), json!({ "address": ["APP_URL"] }), Value::Null] {
+            assert!(own_address(&nothing).is_empty(), "{nothing}");
+        }
+
+        let many: serde_json::Map<String, Value> = (0..30).map(|n| (format!("URL_{n:02}"), json!("url"))).collect();
+        let mut wants = Wants::default();
+        wants.take("web", &json!({ "address": many }));
+        assert_eq!((wants.address.len(), wants.len(), wants.is_empty()), (MAX_ADDRESS_NAMES, 0, false));
+        // The names of several services stand together, and what an older build has left has none.
+        wants.take("api", &said);
+        assert!(wants.address.contains("APP_URL") && wants.address.contains("URL_00"));
+        assert!(serde_json::from_value::<Wants>(json!({ "secrets": {} })).unwrap().is_empty());
     }
 
     #[test]

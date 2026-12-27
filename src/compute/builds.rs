@@ -24,15 +24,16 @@ use uuid::Uuid;
 
 use crate::compute::builders::{self, CannotBuild, Limits};
 use crate::compute::model::DeploymentNeeds;
-use crate::compute::needs::Wants;
+use crate::compute::needs::{self, Wants};
 use crate::compute::{config, hostnames, logs};
 use crate::crypto::{Aad, sha256};
 use crate::db::s3::S3Client;
+use crate::domain::EnvironmentKind;
 use crate::error::{AppError, AppResult};
 use crate::fleet::model::DesiredInstance;
 use crate::git::push::{clipped, is_sha};
 use crate::objects::keys::{ARTIFACTS, ARTIFACTS_MAX};
-use crate::repo::builds::{BuildRow, InstanceBuild, Place};
+use crate::repo::builds::{BuildRow, InstanceBuild, Place, ServiceThere};
 use crate::repo::{self, audit::Resource};
 use crate::service::deployments::{Built, BuiltService, builds_unavailable, no_bucket};
 use crate::service::previews::is_branch;
@@ -151,6 +152,41 @@ async fn found_here(
     Ok((ca, hosts))
 }
 
+/// Where the environment has each service, for code that asks for its own address: what `OXARIUM_SERVICE_URL` says when
+/// it runs, else `OXARIUM_URL`. `*` is where production will have one that the project does not have yet, with a `*` in
+/// the place of its name.
+async fn addresses(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    project_ref: &str,
+) -> AppResult<BTreeMap<String, String>> {
+    let Some(apps_domain) = state.config.compute.apps_domain.as_deref() else { return Ok(BTreeMap::new()) };
+    let at = |host: &str| state.config.edge_url(host);
+    let primary = repo::domains::primary_domains(&mut *conn, environment_id).await?;
+    let services = repo::builds::services_there(&mut *conn, environment_id).await?;
+    let is_public = |s: &ServiceThere| {
+        let by_itself = || config::ServiceConfig::from_stored(&s.config).public_default(s.kind);
+        s.kind.routed() && s.public.unwrap_or_else(by_itself)
+    };
+    let of = |s: &ServiceThere| match primary.iter().find(|(id, _)| *id == s.id) {
+        Some((_, hostname)) => at(hostname),
+        None => at(&hostnames::hostname(&s.label, apps_domain)),
+    };
+    let mut all: BTreeMap<String, String> =
+        services.iter().filter(|s| is_public(s)).map(|s| (s.name.clone(), of(s))).collect();
+    if let Some(environment) = all.get("web").or_else(|| all.values().next()).cloned() {
+        for s in services {
+            all.entry(s.name).or_insert_with(|| environment.clone());
+        }
+    }
+    let environment = repo::environments::get_ref(&mut *conn, environment_id).await?;
+    if environment.is_some_and(|environment| environment.kind == EnvironmentKind::Production) {
+        all.insert("*".to_owned(), at(&hostnames::hostname(&format!("*-{project_ref}"), apps_domain)));
+    }
+    Ok(all)
+}
+
 /// The stored spec of a build instance: everything but the secrets
 /// ([`inject`] adds those when the node asks).
 async fn spec(
@@ -200,6 +236,10 @@ async fn spec(
     });
     // An older agent refuses what it does not know.
     if builders::knows_git(node) {
+        let addresses = addresses(&mut *conn, state, b.environment_id, &project.project_ref).await?;
+        if !addresses.is_empty() {
+            spec["addresses"] = json!(addresses);
+        }
         let (ca, hosts) = found_here(conn, state, node.id, &b.source).await?;
         if ca.is_some() {
             spec["ca"] = json!(ca);
@@ -571,6 +611,7 @@ fn built_services(report: &Value) -> Result<Vec<BuiltService>, String> {
             image_bytes: s.get("image_bytes").and_then(Value::as_i64).filter(|n| *n >= 0),
             duration_ms: s.get("duration_ms").and_then(Value::as_i64).filter(|n| *n >= 0),
             release: s.pointer("/needs/release").and_then(config::release_command),
+            address: needs::own_address(&s["needs"]),
         });
     }
     Ok(out)

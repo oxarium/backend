@@ -66,6 +66,10 @@ pub struct ServiceConfig {
     /// The folders that it keeps over its deployments, by their names (compute.md "Disks"). Never empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disks: Option<BTreeMap<String, String>>,
+    /// The names under which its code reads its own address, and which part of it each takes. Set by the build of a
+    /// deployment, for that one only ([`crate::compute::needs::own_address`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<BTreeMap<String, String>>,
     /// Set for the services of a compose file, by its deployments only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<Box<Compose>>,
@@ -1046,6 +1050,9 @@ service = "api"
     fn nobody_sets_what_belongs_to_a_compose_file() {
         let text = "[services.web]\nkind = \"web\"\ncompose = { name = \"web\" }\n";
         assert_eq!(rejected(text).key.as_deref(), Some("services.web.compose"));
+        // Nor what a build finds out for its own deployment.
+        let text = "[services.web]\nkind = \"web\"\naddress = { APP_URL = \"url\" }\n";
+        assert_eq!(rejected(text).key.as_deref(), Some("services.web.address"));
 
         let compose = Compose {
             name: "My_App".into(),

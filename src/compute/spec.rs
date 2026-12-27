@@ -91,6 +91,17 @@ pub struct SpecInput<'a> {
     pub routers: &'a Routers,
 }
 
+/// What a name takes that stands for a part of the service's own address, `https://shop.example.com`.
+fn own_address(url: &str, part: &str) -> Option<String> {
+    let host = url.split_once("://")?.1;
+    match part {
+        "url" => Some(url.to_owned()),
+        "host" => Some(host.to_owned()),
+        "hostname" => Some(host.split(':').next().unwrap_or(host).to_owned()),
+        part => Some(format!("{url}{}", part.strip_prefix("url:")?)),
+    }
+}
+
 /// The spec as stored in `instances.spec` (no secrets).
 pub fn build(i: &SpecInput<'_>) -> Value {
     let port = i.config.port();
@@ -110,6 +121,13 @@ pub fn build(i: &SpecInput<'_>) -> Value {
     }
     if let Some(url) = i.service_url {
         env.insert("OXARIUM_SERVICE_URL", url.to_owned());
+    }
+    // The same under the names that its code has for it. Files have read theirs while they were built.
+    let own = i.service_url.or(i.url).filter(|_| !is_static);
+    for (name, part) in i.config.address.iter().flatten() {
+        if let Some(value) = own.and_then(|url| own_address(url, part)) {
+            env.entry(name).or_insert(value);
+        }
     }
 
     let routed = i.kind.routed();
@@ -317,6 +335,15 @@ fn complete(spec: &mut Value, containers: Option<&Containers>) {
     }
 }
 
+/// Adds the variables of an environment. One that somebody has set goes before what the platform gives by itself: no
+/// agent takes the same name twice.
+fn give(spec: &mut Value, variables: &Value) {
+    if let (Some(given), Some(set)) = (spec.get_mut("env").and_then(Value::as_object_mut), variables.as_object()) {
+        given.retain(|name, _| !set.contains_key(name));
+    }
+    spec["secret_env"] = variables.clone();
+}
+
 /// Adds `secret_env` and `image_pull` to app instance specs. `envs`: the
 /// sealed snapshots of the deployments the instances belong to;
 /// `containers`: the same of those from compose files; `credentials`: the
@@ -355,7 +382,7 @@ pub async fn inject(
         if stack {
             complete(spec, stacks.get(deployment_id));
         } else if let Some(env) = opened.get(deployment_id) {
-            spec["secret_env"] = env.clone();
+            give(spec, env);
         }
         let image = spec.get("image").and_then(Value::as_str).unwrap_or_default().to_owned();
         let key = (*deployment_id, image);
@@ -419,6 +446,48 @@ mod tests {
             own_names: names,
             routers,
         }
+    }
+
+    #[test]
+    fn a_service_knows_its_own_address() {
+        let names = [
+            ("APP_URL", "url"),
+            ("BACK_URL", "url:/back"),
+            ("SITE_DOMAIN", "host"),
+            ("ALLOWED_HOSTS", "hostname"),
+            ("PORT", "url"),
+            ("ODD", "path"),
+        ];
+        let address = names.iter().map(|(name, part)| ((*name).to_owned(), (*part).to_owned())).collect();
+        let config = ServiceConfig { address: Some(address), ..ServiceConfig::default() };
+        let (routers, others) = (Routers::default(), Vec::new());
+        let of = |more: SpecInput<'_>| build(&more)["env"].clone();
+        let its = || SpecInput {
+            service_url: Some("https://shop.example.com:8443"),
+            ..input(&config, &routers, &others, ServiceKind::Web)
+        };
+        let env = of(its());
+        let has =
+            ["APP_URL", "BACK_URL", "SITE_DOMAIN", "ALLOWED_HOSTS", "PORT"].map(|name| env[name].as_str().unwrap());
+        let url = "https://shop.example.com:8443";
+        assert_eq!(
+            has,
+            [url, "https://shop.example.com:8443/back", "shop.example.com:8443", "shop.example.com", "8080"]
+        );
+        assert_eq!(env.get("ODD"), None);
+        // One that nobody reaches from outside gets the environment's, and files get nothing.
+        assert_eq!(of(SpecInput { service_url: None, ..its() })["APP_URL"], "https://web-p4k9x2m7qa.apps.example.com");
+        for nowhere in
+            [SpecInput { service_url: None, url: None, ..its() }, SpecInput { runtime: STATIC_RUNTIME, ..its() }]
+        {
+            assert_eq!(of(nowhere).get("APP_URL"), None);
+        }
+
+        // What somebody has set goes before it.
+        let mut spec = build(&its());
+        give(&mut spec, &json!({ "APP_URL": "https://www.example.com", "OTHER": "1" }));
+        assert_eq!((spec["env"].get("APP_URL"), &spec["env"]["SITE_DOMAIN"]), (None, &json!("shop.example.com:8443")));
+        assert_eq!(spec["secret_env"], json!({ "APP_URL": "https://www.example.com", "OTHER": "1" }));
     }
 
     #[test]

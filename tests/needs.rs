@@ -233,7 +233,7 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     let first = shop.deploys(shop.production, laravel()).await;
     let made = OF_THE_DATABASE.into_iter().chain(["APP_KEY"]).collect::<Vec<_>>();
     let needs = json!({
-        "made": made, "database": "made", "disks": [], "build": [],
+        "made": made, "database": "made", "disks": [], "address": [], "build": [],
         "addons": [{ "slug": "redis", "variables": { "REDIS_URL": "url" } }],
         "variables": [{ "key": "MAIL_HOST", "example": "smtp.example.com" }],
     });
@@ -294,6 +294,78 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     assert_eq!(shop.variables(shop.production).await, [("APP_KEY".to_owned(), false)]);
 }
 
+/// Code that asks for its own address gets it under the names that it has for it, while it is built and when it runs.
+#[tokio::test]
+async fn code_knows_its_own_address() {
+    let shop = Shop::start().await;
+    let (app, owner) = (&shop.server.app, shop.owner());
+    let project = app.get(&format!("/v1/projects/{}", shop.project), owner).await;
+    let its_ref = project.body["ref"].as_str().unwrap();
+    let at = |name: &str| format!("https://{name}-{its_ref}.apps.example.test");
+    let reads = json!({
+        "address": {
+            "APP_URL": "url", "BACK_URL": "url:/back", "SITE_DOMAIN": "host", "ALLOWED_HOSTS": "hostname",
+            "PORT": "url", "ODD": "path",
+        },
+        "variables": [{ "name": "MAIL_HOST", "example": "" }],
+    });
+    let names = ["ALLOWED_HOSTS", "APP_URL", "BACK_URL", "SITE_DOMAIN"];
+
+    // Before there is a service, a build is told where one of any name will be.
+    let (first, build) = shop.begins(owner, shop.production, json!({})).await;
+    assert_eq!(build["spec"]["addresses"], json!({ "*": at("*") }));
+    shop.ends(&build, built(reads.clone())).await;
+    let first = shop.ready(first).await;
+    let needs = json!({
+        "made": [], "database": null, "disks": [], "addons": [], "address": names, "build": [],
+        "variables": [{ "key": "MAIL_HOST", "example": "" }],
+    });
+    assert_eq!(first["needs"], needs);
+    let env = shop.container(&first).await["env"].clone();
+    let host = at("web").replace("https://", "");
+    assert_eq!(
+        names.map(|name| env[name].clone()),
+        [json!(host), json!(at("web")), json!(at("web") + "/back"), json!(host)]
+    );
+    assert_eq!((&env["OXARIUM_SERVICE_URL"], &env["PORT"], env.get("ODD")), (&json!(at("web")), &json!("3000"), None));
+    assert!(shop.variables(shop.production).await.is_empty(), "they are nobody's variables");
+    let web = &shop.server.services(shop.production).await[0];
+    assert_eq!(web["config"].get("address"), None, "nor settings of the service: {web}");
+
+    // A preview is somewhere else.
+    let staging = app.create_environment(owner, shop.project, "staging").await;
+    let (id, build) = shop.begins(owner, staging, json!({})).await;
+    assert_eq!(build["spec"]["addresses"], json!({ "web": at("web-staging") }));
+    shop.ends(&build, built(reads.clone())).await;
+    let preview = shop.ready(id).await;
+    assert_eq!(shop.container(&preview).await["env"]["APP_URL"], at("web-staging"));
+
+    // A domain of its own goes before the default one, and what somebody has set before both.
+    sqlx::query(
+        "INSERT INTO domains (id, workspace_id, project_id, environment_id, service_id, hostname, status, \
+                              verification_token) \
+         SELECT $1, e.workspace_id, e.project_id, e.id, s.id, 'shop.example.org', 'active', 'oxv_' \
+           FROM environments e JOIN services s ON s.project_id = e.project_id AND s.name = 'web' WHERE e.id = $2",
+    )
+    .bind(Uuid::now_v7())
+    .bind(shop.production)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    shop.server.sets(shop.production, "BACK_URL", Some("https://back.example.org")).await;
+    let (id, build) = shop.begins(owner, shop.production, json!({})).await;
+    assert_eq!(build["spec"]["addresses"], json!({ "*": at("*"), "web": "https://shop.example.org" }));
+    shop.ends(&build, built(reads)).await;
+    let last = shop.ready(id).await;
+    assert_eq!(last["needs"]["address"], json!(["ALLOWED_HOSTS", "APP_URL", "SITE_DOMAIN"]));
+    let container = shop.container(&last).await;
+    assert_eq!(
+        (&container["env"]["APP_URL"], container["env"].get("BACK_URL")),
+        (&json!("https://shop.example.org"), None)
+    );
+    assert_eq!(container["secret_env"], json!({ "BACK_URL": "https://back.example.org" }));
+}
+
 /// A project that names its services gets no other one from a build that began before.
 #[tokio::test]
 async fn only_a_project_without_services_gets_one_from_its_build() {
@@ -319,7 +391,9 @@ async fn what_somebody_has_set_stays() {
     let missing = ["DB_CONNECTION", "DB_DATABASE", "DB_PASSWORD", "DB_PORT", "DB_USERNAME"];
     let mut asked = vec![json!({ "key": "MAIL_HOST", "example": "smtp.example.com" })];
     asked.extend(missing.map(|key| json!({ "key": key, "example": "" })));
-    let needs = json!({ "made": [], "database": "there", "disks": [], "addons": [], "variables": asked, "build": [] });
+    let needs = json!({
+        "made": [], "database": "there", "disks": [], "addons": [], "variables": asked, "address": [], "build": [],
+    });
     assert_eq!(d["needs"], needs, "it has a database elsewhere");
     shop.database(shop.production).await.assert(StatusCode::NOT_FOUND, "");
     assert_eq!(shop.container(&d).await["secret_env"]["APP_KEY"], "mine");
@@ -383,7 +457,7 @@ async fn an_add_on_has_the_names_that_the_code_reads() {
     shop.offers().await;
     let first = shop.deploys(shop.production, cached()).await;
     let needs = json!({
-        "made": [], "database": null, "disks": [], "variables": [], "build": [],
+        "made": [], "database": null, "disks": [], "variables": [], "address": [], "build": [],
         "addons": [{ "slug": "redis", "variables": { "CACHE_HOST": "host", "CACHE_PASSWORD": "password" } }],
     });
     assert_eq!(first["needs"], needs);
@@ -401,7 +475,7 @@ async fn an_add_on_has_the_names_that_the_code_reads() {
 
     let second = shop.deploys(shop.production, cached()).await;
     let needs = json!({
-        "made": [], "database": null, "disks": [], "addons": [], "variables": [], "build": [],
+        "made": [], "database": null, "disks": [], "addons": [], "variables": [], "address": [], "build": [],
     });
     assert_eq!(second["needs"], needs);
     let has = shop.container(&second).await["secret_env"].clone();

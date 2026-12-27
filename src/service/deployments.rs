@@ -655,6 +655,8 @@ pub struct BuiltService {
     pub duration_ms: Option<i64>,
     /// What brings its tables up to date, before each release.
     pub release: Option<String>,
+    /// The names under which its code reads its own address, and which part of it each takes.
+    pub address: BTreeMap<String, String>,
 }
 
 /// What a finished build hands to its deployment.
@@ -668,11 +670,17 @@ pub struct Built {
     pub location: String,
 }
 
-/// The settings of a service as one deployment of it keeps them: the port of its image counts where nobody has set one.
-fn with_port(config: &Value, of_its_image: Option<u16>) -> Value {
+/// The settings of a service as one deployment of it keeps them: the port of its image counts where nobody has set one,
+/// and its names for its own address are there.
+fn as_built(config: &Value, built: Option<&BuiltService>) -> Value {
     let mut config = config.clone();
-    if let (Some(port), Some(keys)) = (of_its_image, config.as_object_mut()) {
-        keys.entry("port").or_insert_with(|| json!(port));
+    if let (Some(built), Some(keys)) = (built, config.as_object_mut()) {
+        if let Some(port) = built.port {
+            keys.entry("port").or_insert_with(|| json!(port));
+        }
+        if !built.address.is_empty() {
+            keys.insert("address".to_owned(), json!(built.address));
+        }
     }
     config
 }
@@ -842,7 +850,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                     kind: row.kind,
                     image: image.clone(),
                     runtime: built.map_or_else(|| spec::CONTAINER_RUNTIME.to_owned(), |b| b.runtime.clone()),
-                    config: with_port(&row.config, built.and_then(|b| b.port)),
+                    config: as_built(&row.config, built),
                     reused: false,
                     builder: built.and_then(|b| b.builder.clone()),
                     framework: built.and_then(|b| b.framework.clone()),

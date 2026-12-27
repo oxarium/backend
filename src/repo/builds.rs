@@ -5,6 +5,8 @@ use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::domain::ServiceKind;
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct BuildRow {
     pub deployment_id: Uuid,
@@ -104,6 +106,32 @@ pub async fn set_queued(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<
     .execute(db)
     .await
     .map(|r| r.rows_affected() == 1)
+}
+
+/// A service of a project as an environment has it, or as it would have it.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct ServiceThere {
+    pub id: Uuid,
+    pub name: String,
+    #[sqlx(try_from = "String")]
+    pub kind: ServiceKind,
+    pub config: Value,
+    /// The first label of its default hostname.
+    pub label: String,
+    /// None: it does not run there yet.
+    pub public: Option<bool>,
+}
+
+pub async fn services_there(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<ServiceThere>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.name, s.kind, s.config, coalesce(r.label, free_app_label(s.id, e.id, 0)) AS label, r.public \
+           FROM environments e JOIN services s ON s.project_id = e.project_id \
+           LEFT JOIN service_runtimes r ON r.environment_id = e.id AND r.service_id = s.id \
+          WHERE e.id = $1 ORDER BY s.name",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
 }
 
 /// A node in service that builds could run on ([`crate::compute::builders`]).
