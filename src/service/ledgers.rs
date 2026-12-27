@@ -299,6 +299,9 @@ pub async fn delete(state: &AppState, caller: &Caller, workspace_id: Uuid, name:
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::LedgerAdmin)?;
     ensure_ledger(state)?;
+    repo::ledgers::get(&state.db, workspace_id, name).await?.ok_or_else(AppError::not_found)?;
+    // First, because on its way it asks the control database itself.
+    let mut conn = connect(state, workspace_id).await?;
     let mut tx = state.db.begin().await?;
     let row = repo::ledgers::lock(&mut *tx, workspace_id, name).await?.ok_or_else(AppError::not_found)?;
     let in_use = repo::billing::product_crediting_ledger(&mut *tx, workspace_id, name).await?;
@@ -310,7 +313,6 @@ pub async fn delete(state: &AppState, caller: &Caller, workspace_id: Uuid, name:
     }
     // The Workspace DB decides: its foreign keys refuse while an entry
     // exists, and from here on no entry can be written to the name.
-    let mut conn = connect(state, workspace_id).await?;
     if !ledger::delete_definition(&mut conn, name).await? {
         return Err(AppError::conflict(
             ErrorCode::Conflict,
