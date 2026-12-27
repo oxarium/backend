@@ -76,6 +76,9 @@ pub const COMPOSE_SINCE: (u64, u64, u64) = (0, 9, 0);
 /// "Network").
 pub const DB_TLS_SINCE: (u64, u64, u64) = (0, 9, 0);
 
+/// The first agent version that has sandboxes (fleet-protocol.md "Sandboxes").
+pub const SANDBOX_SINCE: (u64, u64, u64) = (0, 10, 0);
+
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.
 pub fn agent_knows(version: Option<&str>, since: (u64, u64, u64)) -> bool {

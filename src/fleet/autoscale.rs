@@ -394,6 +394,7 @@ async fn release(state: &AppState, audit: &AuditCtx, r: &repo::autoscale::Releas
         repo::fleet::set_status(&mut tx, r.node_id, NodeStatus::Removed).await?;
         repo::fleet::evict_node(&mut tx, r.node_id).await?;
         exec::forget_node(&mut tx, r.node_id).await?;
+        crate::sandboxes::forget_node(&mut tx, r.node_id).await?;
         effects.bumped = repo::fleet::bump_generations(&mut tx, &[r.node_id], true).await?;
         effects.kick = true;
         effects.peers_changed = true;

@@ -20,7 +20,8 @@ use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::model::{
     Capacity, CapacityInput, DesiredInstance, DesiredNode, DesiredState, JoinRequest, JoinResponse, Network, Peer,
-    PostgresReport, RenewRequest, RenewResponse, Report, ReportResponse, ServiceCertResponse, VolumeReport,
+    PostgresReport, RenewRequest, RenewResponse, Report, ReportResponse, SandboxesOfNode, ServiceCertResponse,
+    VolumeReport,
 };
 use crate::fleet::pki;
 use crate::fleet::pki::{NodeCsr, NodeIdentity, PeerIdentity};
@@ -513,6 +514,11 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         let mut instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
         let mut operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
         let commands = repo::commands::open_on(&mut *tx, node_id).await?;
+        let starting = if instances.iter().any(|i| i.kind == crate::sandboxes::spec::KIND) {
+            repo::sandboxes::starting_on(&mut *tx, node_id).await?
+        } else {
+            Vec::new()
+        };
         let sets: Vec<Uuid> = operations.iter().filter_map(crate::apps::backups::set_of).collect();
         let sets = if sets.is_empty() { Vec::new() } else { repo::app_backups::sets(&mut *tx, &sets).await? };
         let db_ids: Vec<Uuid> =
@@ -548,6 +554,10 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         }
         // Leaves out a build whose source is not to be had.
         crate::compute::builds::inject(state, &mut instances).await?;
+        if !crate::fleet::agent_knows(node.agent_version.as_deref(), crate::fleet::SANDBOX_SINCE) {
+            instances.retain(|inst| inst.kind != crate::sandboxes::spec::KIND);
+        }
+        crate::sandboxes::spec::inject(state, &mut instances, starting).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances
             .iter_mut()
             .filter(|i| i.kind == "container")
@@ -568,6 +578,15 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
             operations,
             log_tails,
             prefetch,
+            sandboxes: crate::sandboxes::servers::for_all(
+                &state.config,
+                node.pool,
+                node.agent_version.as_deref(),
+                node.cannot_sandbox.as_deref(),
+                node.memory_bytes,
+            )
+            .ok()
+            .map(|memory_bytes| SandboxesOfNode { memory_bytes }),
             network: Network {
                 overlay_cidr: ipam.overlay.to_string(),
                 overlay_address: node.overlay_address,
@@ -590,14 +609,14 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
 }
 
 /// `resources.cpu_max_millis` (fleet-protocol.md "CPU is a share"): `0`, no cap, for the two
-/// built-in routers, and on a self-hosted server for every app, job and database; builds keep
-/// their cap, and a size sold in the cloud stays one. Added when the node's desired state is
-/// sent, from the agent's version: an older agent refuses the field, and one that updates gets
-/// it with its next snapshot.
+/// built-in routers, and on a self-hosted server for every app, job and database; builds and
+/// sandboxes keep their cap, and a size sold in the cloud stays one. Added when the node's
+/// desired state is sent, from the agent's version: an older agent refuses the field, and one
+/// that updates gets it with its next snapshot.
 fn inject_cpu_share(state: &AppState, instances: &mut [DesiredInstance], agent_version: Option<&str>) {
     let knows = crate::fleet::agent_knows(agent_version, crate::fleet::CPU_SHARE_SINCE);
     let capped = crate::limits::cpu_capped(&state.config);
-    for inst in instances.iter_mut().filter(|i| i.kind != "build") {
+    for inst in instances.iter_mut().filter(|i| !matches!(i.kind.as_str(), "build" | "sandbox")) {
         // The platform's own instances (the two routers and the Data API's `data`): nobody bought
         // them and they serve every project of the node, so no cap.
         let platform = inst.kind == "container"
@@ -879,6 +898,8 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         })
         .collect();
 
+    let cannot_sandbox: Option<String> = report.cannot_sandbox.as_ref().map(|word| word.chars().take(64).collect());
+
     let mut tx = state.db.begin().await?;
     let outcome = repo::fleet::record_report(
         &mut tx,
@@ -889,6 +910,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
             has,
             usage: &usage,
             wireguard: wireguard.as_ref(),
+            cannot_sandbox: cannot_sandbox.as_deref(),
         },
     )
     .await?
@@ -902,6 +924,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let app_ids: Vec<Uuid> = report.instances.iter().filter(|i| i.app.is_some()).map(|i| i.id).collect();
     let apps_before = repo::service_metrics::app_instances(&mut tx, node_id, &app_ids).await?;
     let changed = repo::fleet::record_instance_reports(&mut tx, node_id, &instances).await?;
+    let sandboxes = crate::sandboxes::reports::heard(&mut tx, node_id, &report.instances).await?;
     let apps_after: Vec<repo::service_metrics::AppAfter<'_>> = report
         .instances
         .iter()
@@ -950,7 +973,10 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     }
 
     // Backed up on its own, a restored database is given a key that reads nobody else's backups.
-    let mut bump = finished > 0 || commands.ended || (on_its_own && state.config.databases.storage_root.is_some());
+    let mut bump = finished > 0
+        || commands.ended
+        || sandboxes.gone
+        || (on_its_own && state.config.databases.storage_root.is_some());
     // Database operations and postgres state changes are the controller's.
     let mut schedule =
         changed.moved || changed.postgres_changed || changed.apps_changed || (finished > 0 && !postgres.is_empty());
@@ -1037,7 +1063,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         routes_changed: changed.routes_changed || pools_changed || more_or_less_cpus,
         http_routes_changed: changed.apps_changed,
         attention,
-        commands: commands.of,
+        commands: [commands.of, sandboxes.of].concat(),
         ..Effects::default()
     };
     effects.commit(state, tx).await?;
@@ -1334,6 +1360,7 @@ mod tests {
             operations: Vec::new(),
             log_tails: Vec::new(),
             prefetch: Vec::new(),
+            sandboxes: None,
             network: Network {
                 overlay_cidr: "10.90.0.0/16".into(),
                 overlay_address: "10.90.0.2".into(),

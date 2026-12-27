@@ -1665,8 +1665,8 @@ pub async fn apply_approved(
 
 /// Hook (before an environment, a project or a workspace is deleted, and
 /// before any other lock of that transaction): its app instances and its
-/// builds leave their nodes' desired state, and its disks are deleted a day
-/// later. The other rows go with the cascade.
+/// builds leave their nodes' desired state, its sandboxes end, and its disks
+/// are deleted a day later. The other rows go with the cascade.
 pub async fn on_owner_deleting(
     conn: &mut PgConnection,
     workspace_id: Option<Uuid>,
@@ -1678,19 +1678,21 @@ pub async fn on_owner_deleting(
     let builds = repo::builds::placed_for(&mut *conn, &environments).await?;
     let room_for_builds = !builds.is_empty();
     placed.extend(builds);
-    if placed.is_empty() {
-        repo::apps::delete_volumes_of(&mut *conn, &environments).await?;
-        return Ok(Effects::default());
-    }
-    let mut nodes: Vec<Uuid> = placed.iter().map(|(_, node)| *node).collect();
+    let sandboxes = repo::sandboxes::containers_of(&mut *conn, &environments).await?;
+    let mut nodes: Vec<Uuid> = placed.iter().chain(&sandboxes).map(|(_, node)| *node).collect();
     nodes.sort();
     nodes.dedup();
     repo::fleet::lock_nodes(conn, &nodes).await?;
     let ids: Vec<Uuid> = placed.iter().map(|(id, _)| *id).collect();
-    repo::compute::delete_instances(conn, &ids).await?;
+    if !ids.is_empty() {
+        repo::compute::delete_instances(conn, &ids).await?;
+    }
+    let commands: Vec<Uuid> = sandboxes.into_iter().map(|(id, _)| id).collect();
+    crate::sandboxes::on_owner_deleting(conn, &commands).await?;
     repo::apps::delete_volumes_of(&mut *conn, &environments).await?;
     let bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
-    Ok(Effects { bumped, http_routes_changed: true, kick: true, room_for_builds, ..Effects::default() })
+    let serves = !ids.is_empty();
+    Ok(Effects { bumped, http_routes_changed: serves, kick: serves, commands, room_for_builds, ..Effects::default() })
 }
 
 // ------------------------------------------------------------------ project summary
