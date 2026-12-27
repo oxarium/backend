@@ -291,6 +291,7 @@ impl Server {
         let generation = r.body["generation"].as_i64().unwrap();
         let mut body = SimAgent::report_body(generation, json!(reports), json!([]));
         body["agent_version"] = json!(self.node.version);
+        body["capacity"] = self.node.has.lock().unwrap().clone();
         if let Some(ahead) = r.body["prefetch"].as_array() {
             let images = self.images.lock().unwrap();
             let said = |p: &Value| {

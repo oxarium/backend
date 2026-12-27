@@ -227,7 +227,9 @@ impl Homes {
         if nodes.is_empty() && !self.capacity.nodes.is_empty() {
             return Err("no server has enough room on its disk");
         }
-        let node = place_apps(&nodes, &self.capacity.used, each).map_err(no_home)?;
+        // They had their places on the one that is lost: another of its size has to be large enough, also when its agent
+        // keeps more for the server than that one did.
+        let node = place_apps(&servers_for(&nodes, true), &self.capacity.used, each).map_err(no_home)?;
         self.take(node, each, disk_bytes);
         Ok(node)
     }

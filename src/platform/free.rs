@@ -219,7 +219,7 @@ pub async fn ensure_capacity(conn: &mut PgConnection, state: &AppState, pool: Po
     }
     let pools = repo::fleet::pool_summaries(&mut *conn).await?;
     let free = free_share(pools.iter().filter(|p| p.pool == pool || p.pool == Pool::System).map(|p| {
-        let (cpu, memory) = p.pool.placeable(p.nodes, p.capacity.cpu_millis, p.capacity.memory_bytes);
+        let (cpu, memory) = p.pool.placeable(p.capacity.cpu_millis, p.placeable_memory_bytes);
         (cpu, p.allocated.cpu_millis, memory, p.allocated.memory_bytes)
     }));
     match free {

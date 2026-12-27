@@ -272,7 +272,7 @@ struct SchedNodeRow {
     status: String,
     health: String,
     cpu_millis: i64,
-    memory_bytes: i64,
+    placeable_memory_bytes: i64,
     most_cpu_millis: i64,
     most_memory_bytes: i64,
     agent_version: Option<String>,
@@ -282,7 +282,7 @@ struct SchedNodeRow {
 /// while nothing is heard of it, for it may well go on running, and there is no other server for it.
 pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>, sqlx::Error> {
     let rows: Vec<SchedNodeRow> = sqlx::query_as(
-        "SELECT id, pool, status, health, cpu_millis, memory_bytes, agent_version, \
+        "SELECT id, pool, status, health, cpu_millis, placeable_memory_bytes, agent_version, \
                 greatest(most_cpu_millis, cpu_millis) AS most_cpu_millis, \
                 greatest(most_memory_bytes, memory_bytes) AS most_memory_bytes \
            FROM nodes WHERE status <> 'removed' ORDER BY id",
@@ -292,15 +292,16 @@ pub async fn load_sched_nodes(conn: &mut PgConnection) -> Result<Vec<SchedNode>,
     let mut nodes: Vec<SchedNode> = rows
         .into_iter()
         .filter_map(|r| {
+            let pool = Pool::parse(&r.pool)?;
             Some(SchedNode {
                 id: r.id,
-                pool: Pool::parse(&r.pool)?,
+                pool,
                 status: NodeStatus::parse(&r.status)?,
                 health: NodeHealth::parse(&r.health)?,
                 cpu_millis: r.cpu_millis,
-                memory_bytes: r.memory_bytes,
+                memory_bytes: r.placeable_memory_bytes,
                 most_cpu_millis: r.most_cpu_millis,
-                most_memory_bytes: r.most_memory_bytes,
+                most_memory_bytes: r.placeable_memory_bytes.max(r.most_memory_bytes - pool.reserve_bytes()),
                 knows_egress_to: crate::fleet::agent_knows(r.agent_version.as_deref(), crate::fleet::EGRESS_TO_SINCE),
                 knows_apps: crate::fleet::agent_knows(r.agent_version.as_deref(), crate::fleet::APPS_SINCE),
             })

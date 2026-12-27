@@ -26,7 +26,7 @@ use crate::fleet::pki;
 use crate::fleet::pki::{NodeCsr, NodeIdentity, PeerIdentity};
 use crate::fleet::prefetch;
 use crate::http::inflight::Slot;
-use crate::repo::{self, audit::Resource};
+use crate::repo::{self, audit::Resource, fleet::Has};
 use crate::service::AuditCtx;
 use crate::state::AppState;
 use crate::validation::Validator;
@@ -132,12 +132,14 @@ fn short_token(v: &mut Validator, field: &str, value: Option<&str>, max: usize) 
 }
 
 /// What a server has, as its agent says it.
-fn what_it_has(v: &mut Validator, said: CapacityInput) -> Capacity {
-    Capacity {
+fn what_it_has(v: &mut Validator, said: CapacityInput) -> Has {
+    let capacity = Capacity {
         cpu_millis: bounded(v, "capacity.cpu_millis", said.cpu_millis, 1, 10_000_000),
         memory_bytes: bounded(v, "capacity.memory_bytes", said.memory_bytes, 1 << 20, 1 << 52),
         disk_bytes: bounded(v, "capacity.disk_bytes", said.disk_bytes, 0, 1 << 60),
-    }
+    };
+    let together = |bytes| bounded(v, "capacity.workload_memory_bytes", Some(bytes), 1 << 20, capacity.memory_bytes);
+    Has { workload_memory_bytes: said.workload_memory_bytes.map(together), capacity }
 }
 
 fn bounded(v: &mut Validator, field: &str, value: Option<i64>, min: i64, max: i64) -> i64 {
@@ -188,10 +190,10 @@ pub async fn join(state: &AppState, ip: IpAddr, req: JoinRequest) -> AppResult<J
     let agent_version = short_token(&mut v, "agent_version", req.agent_version.as_deref(), 64);
     let os = short_token(&mut v, "os", req.os.as_deref(), 32);
     let arch = short_token(&mut v, "arch", req.arch.as_deref(), 32);
-    let capacity = match req.capacity {
+    let has = match req.capacity {
         None => {
             v.error("capacity", "required");
-            Capacity::default()
+            Has::default()
         }
         Some(said) => what_it_has(&mut v, said),
     };
@@ -271,7 +273,7 @@ pub async fn join(state: &AppState, ip: IpAddr, req: JoinRequest) -> AppResult<J
             hostname: &hostname,
             pool: locked.pool,
             labels: &labels_json,
-            capacity,
+            has,
             advertise_address: &advertise.to_string(),
             wg_public_key: &wg_key,
             wg_listen_port: wg_port,
@@ -793,7 +795,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         v.error("volumes", "too_many");
     }
     // An agent that could not measure it says numbers that cannot be. That is no reason to lose its report.
-    let capacity = report.capacity.and_then(|said| {
+    let has = report.capacity.and_then(|said| {
         let mut v = Validator::new();
         let has = what_it_has(&mut v, said);
         v.finish().is_ok().then_some(has)
@@ -879,7 +881,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         &repo::fleet::ReportUpdate {
             observed_generation: i64::try_from(report.observed_generation).unwrap_or(i64::MAX),
             agent_version: &report.agent_version,
-            capacity,
+            has,
             usage: &usage,
             wireguard: wireguard.as_ref(),
         },

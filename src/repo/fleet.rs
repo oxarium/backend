@@ -186,12 +186,20 @@ pub async fn allocate_ipam_index(conn: &mut PgConnection, capacity: u32) -> Resu
     .await
 }
 
+/// What a server has, as its agent says it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Has {
+    pub capacity: Capacity,
+    /// What all containers together may hold there. None: the agent holds them to nothing together.
+    pub workload_memory_bytes: Option<i64>,
+}
+
 pub struct NewNode<'a> {
     pub id: Uuid,
     pub hostname: &'a str,
     pub pool: Pool,
     pub labels: &'a Value,
-    pub capacity: Capacity,
+    pub has: Has,
     pub advertise_address: &'a str,
     pub wg_public_key: &'a str,
     pub wg_listen_port: i32,
@@ -208,16 +216,16 @@ pub async fn insert_node(conn: &mut PgConnection, n: &NewNode<'_>) -> Result<(),
     sqlx::query(
         "INSERT INTO nodes (id, hostname, pool, labels, cpu_millis, memory_bytes, disk_bytes, advertise_address, \
                             wg_public_key, wg_listen_port, ipam_index, overlay_address, instance_subnet, \
-                            agent_version, os, arch, join_token_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+                            agent_version, os, arch, join_token_id, workload_memory_bytes) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
     )
     .bind(n.id)
     .bind(n.hostname)
     .bind(n.pool.as_str())
     .bind(n.labels)
-    .bind(n.capacity.cpu_millis)
-    .bind(n.capacity.memory_bytes)
-    .bind(n.capacity.disk_bytes)
+    .bind(n.has.capacity.cpu_millis)
+    .bind(n.has.capacity.memory_bytes)
+    .bind(n.has.capacity.disk_bytes)
     .bind(n.advertise_address)
     .bind(n.wg_public_key)
     .bind(n.wg_listen_port)
@@ -228,6 +236,7 @@ pub async fn insert_node(conn: &mut PgConnection, n: &NewNode<'_>) -> Result<(),
     .bind(n.os)
     .bind(n.arch)
     .bind(n.join_token_id)
+    .bind(n.has.workload_memory_bytes)
     .execute(conn)
     .await
     .map(|_| ())
@@ -522,7 +531,7 @@ pub struct ReportUpdate<'a> {
     pub observed_generation: i64,
     pub agent_version: &'a str,
     /// None: its agent says it only when it joins.
-    pub capacity: Option<Capacity>,
+    pub has: Option<Has>,
     pub usage: &'a Value,
     pub wireguard: Option<&'a Value>,
 }
@@ -567,7 +576,8 @@ pub fn disk_ratio(usage: &Value) -> Option<f64> {
 /// becomes `ready`. `None` if the node is unknown or removed.
 ///
 /// What it has now is what it is taken for from here on. Its memory only follows when it has got more, or less by more
-/// than a sixteenth: another kernel shows some MiB less of the same.
+/// than a sixteenth: another kernel shows some MiB less of the same. What its containers may hold together is always what
+/// the agent says now, for that is what it holds them to; one that says nothing of it holds them to nothing.
 pub async fn record_report(
     conn: &mut PgConnection,
     node_id: Uuid,
@@ -584,7 +594,8 @@ pub async fn record_report(
                                     ELSE memory_bytes END, \
                 disk_bytes = COALESCE($11, disk_bytes), \
                 most_cpu_millis = greatest(most_cpu_millis, cpu_millis, $9), \
-                most_memory_bytes = greatest(most_memory_bytes, memory_bytes, $10) \
+                most_memory_bytes = greatest(most_memory_bytes, memory_bytes, $10), \
+                workload_memory_bytes = $12 \
          WHERE id = $1 AND status <> 'removed' \
          RETURNING old.status AS old_status, old.health AS old_health, hostname, old.disk_high AS was_high, \
                    new.disk_high AS is_high, old.cpu_millis AS old_cpu, new.cpu_millis AS new_cpu, \
@@ -598,9 +609,10 @@ pub async fn record_report(
     .bind(disk_ratio(r.usage))
     .bind(DISK_HIGH)
     .bind(DISK_FULL)
-    .bind(r.capacity.map(|has| has.cpu_millis))
-    .bind(r.capacity.map(|has| has.memory_bytes))
-    .bind(r.capacity.map(|has| has.disk_bytes))
+    .bind(r.has.map(|has| has.capacity.cpu_millis))
+    .bind(r.has.map(|has| has.capacity.memory_bytes))
+    .bind(r.has.map(|has| has.capacity.disk_bytes))
+    .bind(r.has.and_then(|has| has.workload_memory_bytes))
     .fetch_optional(conn)
     .await?;
     Ok(row.and_then(|row| {
@@ -1042,6 +1054,7 @@ struct PoolRow {
     nodes: i64,
     cpu: i64,
     memory: i64,
+    placeable: i64,
     disk: i64,
     allocated_cpu: i64,
     allocated_memory: i64,
@@ -1053,6 +1066,7 @@ struct PoolRow {
 pub async fn pool_summaries(db: impl PgExecutor<'_>) -> Result<Vec<PoolSummary>, sqlx::Error> {
     let rows: Vec<PoolRow> = sqlx::query_as(concat!(
         "SELECT n.pool, count(*) AS nodes, sum(n.cpu_millis)::bigint AS cpu, sum(n.memory_bytes)::bigint AS memory, \
+                sum(n.placeable_memory_bytes)::bigint AS placeable, \
                 sum(n.disk_bytes)::bigint AS disk, COALESCE(sum(a.cpu), 0)::bigint AS allocated_cpu, \
                 COALESCE(sum(a.mem), 0)::bigint AS allocated_memory, COALESCE(sum(a.count), 0)::bigint AS instances, \
                 count(*) FILTER (WHERE (usage->>'disk_bytes_used')::numeric / NULLIF((usage->>'disk_bytes_used')::numeric + (usage->>'disk_bytes_available')::numeric, 0) >= $1) AS disk_full_nodes \
@@ -1071,7 +1085,7 @@ pub async fn pool_summaries(db: impl PgExecutor<'_>) -> Result<Vec<PoolSummary>,
         .filter_map(|r| {
             let pool = Pool::parse(&r.pool)?;
             // New work may no longer fit (fleet-protocol.md "Add a node").
-            let (_, placeable) = pool.placeable(r.nodes, r.cpu, r.memory);
+            let (_, placeable) = pool.placeable(r.cpu, r.placeable);
             #[allow(clippy::cast_precision_loss)]
             let memory_full = r.memory > 0 && r.allocated_memory as f64 >= placeable as f64 * DISK_FULL;
             let reason = if r.nodes > 0 && r.disk_full_nodes >= r.nodes {
@@ -1088,6 +1102,7 @@ pub async fn pool_summaries(db: impl PgExecutor<'_>) -> Result<Vec<PoolSummary>,
                 add_node_reason: reason,
                 nodes: r.nodes,
                 capacity: Capacity { cpu_millis: r.cpu, memory_bytes: r.memory, disk_bytes: r.disk },
+                placeable_memory_bytes: r.placeable,
                 allocated: Capacity { cpu_millis: r.allocated_cpu, memory_bytes: r.allocated_memory, disk_bytes: 0 },
                 instances: r.instances,
             })

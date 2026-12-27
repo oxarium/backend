@@ -144,7 +144,7 @@ pub struct IdleNode {
     pub id: Uuid,
     pub node_id: Uuid,
     pub hostname: String,
-    pub memory_bytes: i64,
+    pub placeable_memory_bytes: i64,
 }
 
 /// The longest-idle joined machine of `pool`, idle for `minutes`, on a
@@ -155,7 +155,8 @@ pub async fn idle_candidate(
     minutes: i32,
 ) -> Result<Option<IdleNode>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT p.id, n.id AS node_id, n.hostname, n.memory_bytes FROM provider_nodes p JOIN nodes n ON n.id = p.node_id \
+        "SELECT p.id, n.id AS node_id, n.hostname, n.placeable_memory_bytes \
+           FROM provider_nodes p JOIN nodes n ON n.id = p.node_id \
          WHERE p.pool = $1 AND p.status = 'joined' AND n.status = 'ready' \
            AND p.idle_since <= now() - make_interval(mins => $2) \
          ORDER BY p.idle_since, p.id LIMIT 1",

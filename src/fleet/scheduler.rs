@@ -7,7 +7,7 @@
 //! - eligible nodes are `ready` + `healthy`, in the workload's pool; `system`
 //!   nodes accept every pool (preferred last); a workload with `egress_to` needs
 //!   an agent that knows the field, and leaves a node whose agent went back;
-//! - fit: placed memory ≤ (capacity − reserve) × the node pool's overcommit
+//! - fit: placed memory ≤ what the node has for instances × its pool's overcommit
 //!   factor, CPU ≤ capacity × its CPU factor (retiring instances still count);
 //!   on a `system` node the built-in routers cost nothing, the reserve holds them, and builds
 //!   neither: they get what is free;
@@ -44,7 +44,8 @@ const PEERS_DEBOUNCE: Duration = Duration::from_secs(1);
 /// instances: the backend, the control-plane Postgres, containerd, the agent, the
 /// routers and the OS (self-host.md "Memory budget"). Placed instances never get it,
 /// so their limits cannot add up to all of the server's memory (fleet-protocol.md
-/// "Scheduler").
+/// "Scheduler"). An agent that says what its containers may hold together keeps more
+/// (`nodes.placeable_memory_bytes`).
 pub const SYSTEM_RESERVE_BYTES: i64 = 256 << 20;
 
 /// The built-in routers: on a `system` node the reserve already holds them, so their instances
@@ -142,12 +143,6 @@ impl Share {
     }
 }
 
-/// The most memory one instance may have on `node` by itself: on a `system` node its memory less
-/// the reserve, whatever its share; elsewhere what the pool may place there.
-fn alone(node: &SchedNode) -> i64 {
-    if node.pool == Pool::System { node.memory_bytes - node.pool.reserve_bytes() } else { node.limits().1 }
-}
-
 #[derive(Clone, Debug)]
 pub struct SchedNode {
     pub id: Uuid,
@@ -155,8 +150,9 @@ pub struct SchedNode {
     pub status: NodeStatus,
     pub health: NodeHealth,
     pub cpu_millis: i64,
+    /// Its memory for instances (`nodes.placeable_memory_bytes`).
     pub memory_bytes: i64,
-    /// The most that it has had since it joined ([`servers_for`]).
+    /// The most of both that it has had since it joined ([`servers_for`]).
     pub most_cpu_millis: i64,
     pub most_memory_bytes: i64,
     /// Its agent knows `egress_to` ([`crate::fleet::EGRESS_TO_SINCE`]); an older one refuses the instance.
@@ -179,16 +175,18 @@ impl SchedNode {
         self.status == NodeStatus::Ready && self.health == NodeHealth::Healthy && self.serves(pool)
     }
 
-    /// What may be placed here: `(cpu, memory)` ([`Pool::placeable`]).
+    /// What may be placed here: `(cpu, memory)` ([`Pool::placeable`]). One instance may have no more
+    /// memory than that by itself either, whatever its share.
     fn limits(&self) -> (i64, i64) {
-        self.pool.placeable(1, self.cpu_millis, self.memory_bytes)
+        self.pool.placeable(self.cpu_millis, self.memory_bytes)
     }
 }
 
 /// The servers as somebody finds them who looks for a place. Whatever is new, or wants more than before, finds them with
 /// what they have. `had_one`: it takes no more than it had there already, or begins again after its version before has
-/// gone. That finds a server which has got smaller since then as it was: the server is overcommitted then, but nothing
-/// that ran there loses its place, and nobody the way to repair their app.
+/// gone. That finds a server which has got smaller since then as it was, and one whose agent keeps more for the server
+/// than an older one did: the server is overcommitted then, but nothing that ran there loses its place, and nobody the
+/// way to repair their app.
 pub fn servers_for(nodes: &[SchedNode], had_one: bool) -> Cow<'_, [SchedNode]> {
     let has_less = |n: &SchedNode| n.cpu_millis < n.most_cpu_millis || n.memory_bytes < n.most_memory_bytes;
     if !had_one || !nodes.iter().any(has_less) {
@@ -377,7 +375,7 @@ impl<'a> Fleet<'a> {
             let cpu_fits = cpu + want_cpu <= cpu_limit || want_cpu == 0;
             let memory_fits = want_memory == 0
                 || (memory + want_memory <= memory_limit
-                    && (node.pool != Pool::System || w.memory_bytes <= alone(node)));
+                    && (node.pool != Pool::System || w.memory_bytes <= memory_limit));
             if !cpu_fits || !memory_fits {
                 short_on_memory |= !memory_fits;
                 short_on_cpu_only |= memory_fits;
@@ -532,7 +530,7 @@ pub fn most_room(nodes: &[SchedNode], used: &HashMap<Uuid, (i64, i64)>, pool: Po
         Room {
             cpu: room.cpu.max(cpu_limit - used_cpu),
             memory: room.memory.max(memory_limit - used_memory),
-            alone_memory: room.alone_memory.max(alone(n)),
+            alone_memory: room.alone_memory.max(memory_limit),
             system: room.system || n.pool == Pool::System,
             apps: room.apps || n.knows_apps,
         }
@@ -953,7 +951,9 @@ mod tests {
         }
     }
 
+    /// A server with this much memory, whose agent does not say what containers may hold together.
     fn node(n: u128, pool: Pool, cpu: i64, memory: i64) -> SchedNode {
+        let memory = memory - pool.reserve_bytes();
         SchedNode {
             id: Uuid::from_u128(n),
             pool,
@@ -1184,7 +1184,7 @@ mod tests {
         let mut server = node(1, Pool::System, 4000, 4 * GIB);
         let same = [server.clone()];
         assert!(matches!(servers_for(&same, true), Cow::Borrowed(_)));
-        (server.cpu_millis, server.memory_bytes) = (1000, GIB);
+        (server.cpu_millis, server.memory_bytes) = (1000, GIB - SYSTEM_RESERVE_BYTES);
         let server = [server];
         let place = |had_one: bool, used: (i64, i64), cpu: i64, memory: i64| {
             let used = HashMap::from([(server[0].id, used)]);
@@ -1264,13 +1264,20 @@ mod tests {
     /// Workspace DB, eight projects with a database and an app each (128 MiB, 250 millicores, all
     /// may sleep) and the second instance of one app during a deployment. By itself an instance
     /// still needs its whole memory: a 900 MiB database stays refused, even though it may sleep.
+    /// All of it also where the agent holds the containers together to what the server can spare.
     #[test]
     fn a_one_gigabyte_server_holds_eight_projects_that_may_sleep() {
+        let server = node(1, Pool::System, 1000, 990_872 * 1024);
+        eight_projects_that_may_sleep(&server);
+        eight_projects_that_may_sleep(&SchedNode { memory_bytes: 587 << 20, ..server });
+    }
+
+    fn eight_projects_that_may_sleep(server: &SchedNode) {
         const MIB: i64 = 1 << 20;
-        let server = vec![node(1, Pool::System, 1000, 990_872 * 1024)];
+        let server = std::slice::from_ref(server);
         let mut used: HashMap<Uuid, (i64, i64)> = HashMap::new();
         let take = |used: &mut HashMap<Uuid, (i64, i64)>, pool: Pool, cpu: i64, memory: i64, what: Placed| {
-            let placed = place_as(&server, used, pool, cpu, memory, what, &[]);
+            let placed = place_as(server, used, pool, cpu, memory, what, &[]);
             if let Ok(node) = placed {
                 let (cpu, memory) = Share::on(Pool::System, what).count(cpu, memory);
                 let entry = used.entry(node).or_insert((0, 0));
@@ -1287,14 +1294,14 @@ mod tests {
         assert!(take(&mut used, Pool::Compute, 250, 128 * MIB, Placed::Sleeps), "a second instance while deployed");
         assert_eq!(used[&server[0].id], (18 * 62, 18 * 32 * MIB));
         assert_eq!(
-            place_as(&server, &HashMap::new(), Pool::DbFree, 250, 900 * MIB, Placed::Sleeps, &[]),
+            place_as(server, &HashMap::new(), Pool::DbFree, 250, 900 * MIB, Placed::Sleeps, &[]),
             Err("insufficient_memory"),
             "by itself"
         );
         // What is left, counted, and what one instance may have by itself.
-        let room = most_room(&server, &used, Pool::DbFree);
-        assert_eq!(room.memory, 990_872 * 1024 - SYSTEM_RESERVE_BYTES - 18 * 32 * MIB);
-        assert_eq!(room.alone_memory, 990_872 * 1024 - SYSTEM_RESERVE_BYTES);
+        let room = most_room(server, &used, Pool::DbFree);
+        assert_eq!(room.memory, server[0].memory_bytes - 18 * 32 * MIB);
+        assert_eq!(room.alone_memory, server[0].memory_bytes);
         assert!(room.system);
     }
 

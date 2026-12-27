@@ -2213,7 +2213,17 @@ async fn an_app_comes_back_after_a_lost_server() {
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     assert_eq!(r.body["errors"][0]["code"], "does_not_fit");
 
-    // Then one has it, and the newest backup comes back by itself.
+    // Then one has it, and the newest backup comes back by itself. Its agent keeps more of it for the server than that of
+    // the lost one did: a new app like this one finds no room there, but this one had its place.
+    let (mib, disk) = (1_i64 << 20, 100_i64 << 30);
+    *server.node.has.lock().unwrap() = json!({
+        "cpu_millis": 4000, "memory_bytes": 8192 * mib, "disk_bytes": disk, "workload_memory_bytes": 200 * mib
+    });
+    server.run().await;
+    let check = format!("/v1/workspaces/{}/apps/check", owner.workspace_id);
+    let r = server.app.post(&check, &owner.auth, json!({ "compose": server.file(NOTES) })).await;
+    let errors = r.body["errors"].as_array().unwrap();
+    assert!(errors.iter().any(|error| error["code"] == "too_much_memory"), "{}", r.text);
     free(95 << 30).await;
     notes.tick().await;
     let order = notes.order("disks.restore").await;

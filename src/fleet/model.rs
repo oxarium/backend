@@ -97,6 +97,9 @@ pub struct PoolSummary {
     pub pool: Pool,
     pub nodes: i64,
     pub capacity: Capacity,
+    /// Of `capacity`, the memory for instances (`nodes.placeable_memory_bytes`).
+    #[serde(skip)]
+    pub placeable_memory_bytes: i64,
     pub allocated: Capacity,
     pub instances: i64,
     /// Nodes at 80 % disk or more: no new database (blog #10).
@@ -537,6 +540,8 @@ pub struct CapacityInput {
     pub cpu_millis: Option<i64>,
     pub memory_bytes: Option<i64>,
     pub disk_bytes: Option<i64>,
+    /// What all containers together may hold. None: the agent holds them to nothing together.
+    pub workload_memory_bytes: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

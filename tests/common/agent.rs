@@ -5,7 +5,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
@@ -154,14 +154,16 @@ pub struct SimAgent {
     pub join: Value,
     /// What it says it is, when it joins and in each report.
     pub version: String,
+    /// What it says in each report that its server has. Null: nothing, as older ones.
+    pub has: Mutex<Value>,
     connector: TlsConnector,
 }
 
 impl SimAgent {
     pub fn new(addr: SocketAddr, ca: CertificateDer<'static>) -> Self {
         let connector = connector(&ca, None);
-        let version = VERSION.to_owned();
-        Self { addr, ca, key: new_key(), node_id: None, cert_pem: None, join: Value::Null, version, connector }
+        let (version, has) = (VERSION.to_owned(), Mutex::new(Value::Null));
+        Self { addr, ca, key: new_key(), node_id: None, cert_pem: None, join: Value::Null, version, has, connector }
     }
 
     /// Presents `cert_pem` (signed for this agent's key) from now on.
@@ -277,6 +279,7 @@ impl SimAgent {
     pub async fn report(&self, observed: i64, instances: Value, operations: Value) -> AgentResp {
         let mut body = Self::report_body(observed, instances, operations);
         body["agent_version"] = json!(self.version);
+        body["capacity"] = self.has.lock().unwrap().clone();
         self.call("POST", "/agent/v1/report", Some(&body)).await
     }
 

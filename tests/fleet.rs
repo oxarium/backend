@@ -499,6 +499,48 @@ async fn a_server_is_taken_for_what_it_has_now() {
     assert_eq!(most, (8000, 16 * gib));
 }
 
+/// What the agent of a server that runs everything says that its containers may hold together is what the console may give
+/// there, from the join on. Without its word the scheduler's reserve stays with the server, and in the other pools a
+/// server has all of its memory for them.
+#[tokio::test]
+async fn a_server_has_for_instances_what_its_agent_says() {
+    let app = TestApp::spawn_cloud().await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let mib = 1_i64 << 20;
+    let has = |together: Option<i64>| {
+        let mut has = json!({ "cpu_millis": 1000, "memory_bytes": 968 * mib, "disk_bytes": 20_i64 << 30 });
+        if let Some(together) = together {
+            has["workload_memory_bytes"] = json!(together * mib);
+        }
+        has
+    };
+    let for_instances = async |agent: &SimAgent| -> i64 {
+        let what = sqlx::query_scalar("SELECT placeable_memory_bytes / 1048576 FROM nodes WHERE id = $1");
+        what.bind(agent.node_id).fetch_one(&app.owner_db).await.unwrap()
+    };
+    for (pool, without, with) in [("system", 968 - 256, 588), ("compute", 968, 968)] {
+        let token = app.join_token(&owner.auth, pool).await.body["token"].as_str().unwrap().to_owned();
+        let mut agent = app.agent(&fleet);
+        let mut joins = agent.join_body(&token, pool);
+        joins["capacity"] = has(Some(588));
+        agent.join_with(&joins).await.assert(201, "");
+        assert_eq!(for_instances(&agent).await, with, "{pool}, when it joins");
+        // An agent that goes back to an older one says nothing of it any more. More than there is cannot be.
+        for (together, left) in [(None, without), (Some(588), with), (Some(969), without)] {
+            let (now, _) = has_now(&app, &owner, &agent, has(together)).await;
+            assert_eq!((now[1], for_instances(&agent).await), (968 * mib, left), "{pool}: {together:?}");
+        }
+    }
+    // One that is so small that the reserve is all of it has nothing for them.
+    sqlx::query("UPDATE nodes SET memory_bytes = 1048576").execute(&app.owner_db).await.unwrap();
+    let left: Vec<i64> = sqlx::query_scalar("SELECT placeable_memory_bytes FROM nodes ORDER BY pool")
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(left, [mib, 0]);
+}
+
 #[tokio::test]
 async fn scheduler_spreads_fits_memory_and_explains_what_it_cannot_place() {
     let app = TestApp::spawn_cloud().await;
