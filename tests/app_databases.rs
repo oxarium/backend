@@ -536,12 +536,17 @@ async fn it_waits_for_a_server_that_knows_apps_and_has_room() {
     (server.agent, server.full) = (AGENT, true);
     server.report(0, Vec::new(), json!([])).await;
     server.pass().await;
-    assert_eq!(
-        server.ask(env, "db", &app).await,
-        Outcome::Failed("db: No server has room for the Postgres of the apps.".to_owned())
-    );
+    let failed = |why: &str| Outcome::Failed(format!("db: {why}"));
+    let full =
+        "The server's disk is 95 % full. From 80 % on it takes no new database: free some space, then try again.";
+    assert_eq!(server.ask(env, "db", &app).await, failed(full));
+    // Its disk has room by now, and its memory has none.
     server.full = false;
     server.report(0, Vec::new(), json!([])).await;
+    server.sql("UPDATE nodes SET memory_bytes = 1048576").await;
+    server.pass().await;
+    assert_eq!(server.ask(env, "db", &app).await, failed("No server has room for the Postgres of the apps."));
+    server.sql("UPDATE nodes SET memory_bytes = 8589934592").await;
     server.pass().await;
     server.get(env, "db", &app).await;
 }

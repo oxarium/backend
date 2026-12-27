@@ -1461,6 +1461,48 @@ async fn two_apps_have_one_postgres() {
     assert_eq!(in_it().await, [of("Two")]);
 }
 
+#[tokio::test]
+async fn a_disk_without_room_for_a_database_is_said_before_the_install() {
+    let server = Server::with_databases().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let used = async |thousandths: i64| {
+        let said = "UPDATE nodes SET usage = usage || jsonb_build_object('disk_bytes_used', $1, \
+                                                                         'disk_bytes_available', 1000 - $1)";
+        sqlx::query(said).bind(thousandths).execute(&app.owner_db).await.unwrap();
+    };
+    let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
+    let file = server.file(&on_postgres());
+    let errors = async |request: Value| {
+        let r = app.post(&format!("{path}/check"), &owner.auth, request).await;
+        r.assert(StatusCode::OK, "");
+        r.body["errors"].clone()
+    };
+
+    // In percent as `df` says it.
+    used(912).await;
+    let why = "The server's disk is 92 % full. From 80 % on it takes no new database: free some space, then try again.";
+    let mut found = json!([{ "code": "disk_full", "message": why }]);
+    for of in ["service", "key", "line", "column"] {
+        found[0][of] = Value::Null;
+    }
+    assert_eq!(errors(json!({ "compose": file })).await, found);
+    let r = app.post(&path, &owner.auth, json!({ "compose": file, "name": "One" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "compose_not_supported");
+    assert_eq!((&r.body["detail"], &r.body["findings"]), (&json!(why), &found), "{}", r.text);
+    let projects: i64 = sqlx::query_scalar("SELECT count(*) FROM projects").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(projects, 0, "nothing is made for it");
+    // The disks of an app have no such limit: this one brings its database along.
+    assert_eq!(errors(json!({ "compose": server.file(NOTES) })).await, json!([]));
+
+    // The first one finds room, and after it a Postgres is there for the others.
+    used(799).await;
+    let (_, _, deployment) = server.install(json!({ "compose": file, "name": "One" })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    used(950).await;
+    assert_eq!(errors(json!({ "compose": file })).await, json!([]));
+}
+
 // ------------------------------------------------------------------ what comes back from a backup
 
 /// A server that backs its apps up into a bucket, with one on it.

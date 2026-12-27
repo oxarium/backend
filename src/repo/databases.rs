@@ -1274,12 +1274,14 @@ pub async fn node_arches(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, String)>,
 }
 
 /// Nodes whose reported disk is at [`crate::repo::fleet::DISK_FULL`] or
-/// more: no new database there (blog #10).
-pub async fn disk_full_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM nodes WHERE status <> 'removed' \
-            AND (usage->>'disk_bytes_used')::numeric \
-                >= $1 * NULLIF((usage->>'disk_bytes_used')::numeric + (usage->>'disk_bytes_available')::numeric, 0)",
+/// more: no new database there (blog #10). With how full it is in percent,
+/// rounded up as `df` does.
+pub async fn disk_full_nodes(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, i32)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, ceil(100 * used / size)::int FROM (SELECT id, (usage->>'disk_bytes_used')::numeric AS used, \
+                NULLIF((usage->>'disk_bytes_used')::numeric + (usage->>'disk_bytes_available')::numeric, 0) AS size \
+             FROM nodes WHERE status <> 'removed') disks \
+          WHERE used >= $1 * size",
     )
     .bind(crate::repo::fleet::DISK_FULL)
     .fetch_all(db)

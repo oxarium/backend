@@ -331,8 +331,8 @@ pub(super) struct Capacity {
     nodes: Vec<SchedNode>,
     used: HashMap<Uuid, (i64, i64)>,
     arch: HashMap<Uuid, String>,
-    /// Disk at 80 % or more: no new database (blog #10).
-    disk_full: Vec<Uuid>,
+    /// Disk at 80 % or more, and how full it is in percent: no new database (blog #10).
+    disk_full: Vec<(Uuid, i32)>,
     /// Their agent does not know the databases of apps ([`crate::fleet::APPS_SINCE`]).
     without_apps: Vec<Uuid>,
 }
@@ -355,7 +355,14 @@ impl Capacity {
     /// Nodes that take no new instance of `row`, besides those the caller excludes.
     fn closed_to(&self, row: &DatabaseRow) -> impl Iterator<Item = Uuid> {
         let without_apps = if row.kind == DatabaseKind::Apps { &self.without_apps[..] } else { &[] };
-        self.disk_full.iter().chain(without_apps).copied()
+        self.disk_full.iter().map(|(node, _)| node).chain(without_apps).copied()
+    }
+
+    /// Why no server takes the first Postgres of a workspace's apps, when that is their disks. On servers of one's own
+    /// every new database is a free one.
+    fn full_disks(&self) -> Option<String> {
+        let able = self.nodes.iter().filter(|n| n.accepts(DatabaseTier::Free.pool()) && n.knows_apps);
+        no_room_on(able.map(|n| self.disk_full.iter().find(|(id, _)| *id == n.id).map(|(_, percent)| *percent)))
     }
 
     /// Nodes a database whose data files were written on `source` must not
@@ -502,6 +509,31 @@ pub async fn room_for(
 ) -> AppResult<Result<(), &'static str>> {
     let cap = Capacity::load(conn).await?;
     Ok(place_as(&cap.nodes, &cap.used, pool, cpu_millis, memory_bytes, what, &[]).map(|_| ()))
+}
+
+/// `disks`: how full those are that take no new database, in percent (None: that one takes it). In words for a person,
+/// when all of them are; none at all is another matter.
+fn no_room_on(disks: impl Iterator<Item = Option<i32>>) -> Option<String> {
+    let full = disks.collect::<Option<Vec<i32>>>()?;
+    let least = full.iter().min()?;
+    let limit = repo::fleet::DISK_FULL * 100.0;
+    let (are, it) = if full.len() == 1 {
+        (format!("The server's disk is {least} % full"), "it")
+    } else {
+        (format!("The disks of all servers are at least {least} % full"), "a server")
+    };
+    Some(format!("{are}. From {limit:.0} % on {it} takes no new database: free some space, then try again."))
+}
+
+/// Why no server takes the first Postgres of a workspace's apps now, when that is their disks, in words for a person.
+pub async fn full_disks(conn: &mut PgConnection) -> AppResult<Option<String>> {
+    Ok(Capacity::load(conn).await?.full_disks())
+}
+
+/// What an app finds: [`free_room`] for its containers, and [`full_disks`] for its database.
+pub async fn room_for_an_app(conn: &mut PgConnection) -> AppResult<(Room, Option<String>)> {
+    let cap = Capacity::load(conn).await?;
+    Ok((crate::fleet::scheduler::most_room(&cap.nodes, &cap.used, Pool::Compute), cap.full_disks()))
 }
 
 /// What a node of `pool` has free now, counted, and the most one instance may have by itself
@@ -1660,6 +1692,17 @@ mod tests {
         assert_eq!(sql.matches("$oxarium_sql$").count(), 2 * all.len());
         assert_eq!(sql.matches("$oxarium_once$").count(), 2 * all.len());
         assert!(sql.len() < 512 * 1024);
+    }
+
+    #[test]
+    fn full_disks_are_named_when_all_of_them_are() {
+        let of = |disks: &[Option<i32>]| no_room_on(disks.iter().copied());
+        let rest = "no new database: free some space, then try again.";
+        let one = format!("The server's disk is 92 % full. From 80 % on it takes {rest}");
+        assert_eq!(of(&[Some(92)]), Some(one));
+        let all = format!("The disks of all servers are at least 83 % full. From 80 % on a server takes {rest}");
+        assert_eq!(of(&[Some(92), Some(83)]), Some(all));
+        assert_eq!((of(&[Some(92), None]), of(&[None]), of(&[])), (None, None, None));
     }
 
     #[test]
