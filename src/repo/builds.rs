@@ -103,43 +103,38 @@ pub async fn set_queued(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<
     .map(|r| r.rows_affected() == 1)
 }
 
-/// A node that a build may run on.
-#[derive(Debug, sqlx::FromRow)]
+/// A node in service that builds could run on ([`crate::compute::builders`]).
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Place {
     pub id: Uuid,
     pub pool: String,
     pub agent_version: Option<String>,
+    pub healthy: bool,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    /// What it had free at its last report.
+    pub available_bytes: Option<i64>,
     /// The builds it runs now.
     pub running: i64,
 }
 
-/// Nodes a build may run on: `builder` nodes, and `system` nodes when allowed.
-pub async fn nodes(db: impl PgExecutor<'_>, system: bool) -> Result<Vec<Place>, sqlx::Error> {
+/// The nodes for builds first, then those that run the console and the apps.
+pub async fn nodes(db: impl PgExecutor<'_>) -> Result<Vec<Place>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT n.id, n.pool, n.agent_version, \
+        "SELECT n.id, n.pool, n.agent_version, n.health = 'healthy' AS healthy, n.cpu_millis, n.memory_bytes, \
+                NULLIF((n.usage->>'memory_bytes_available')::bigint, 0) AS available_bytes, \
                 (SELECT count(*) FROM instances i WHERE i.node_id = n.id AND i.kind = 'build') AS running \
-         FROM nodes n WHERE n.status = 'ready' AND n.health = 'healthy' \
-           AND (n.pool = 'builder' OR ($1 AND n.pool = 'system')) \
+         FROM nodes n WHERE n.status = 'ready' AND n.pool IN ('builder', 'system') \
          ORDER BY (n.pool = 'builder') DESC, running, n.id",
     )
-    .bind(system)
     .fetch_all(db)
     .await
 }
 
-/// The versions of the agents on such nodes, also of those that are not healthy at the moment.
-pub async fn agent_versions(db: impl PgExecutor<'_>, system: bool) -> Result<Vec<Option<String>>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT agent_version FROM nodes \
-         WHERE status = 'ready' AND (pool = 'builder' OR ($1 AND pool = 'system'))",
-    )
-    .bind(system)
-    .fetch_all(db)
-    .await
-}
-
-pub async fn builder_exists(db: impl PgExecutor<'_>) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE pool = 'builder' AND status = 'ready')")
+/// Whether a build has ended since then that had begun.
+pub async fn one_ended_since(db: impl PgExecutor<'_>, at: OffsetDateTime) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM builds WHERE finished_at > $1 AND started_at IS NOT NULL)")
+        .bind(at)
         .fetch_one(db)
         .await
 }

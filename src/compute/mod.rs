@@ -4,6 +4,7 @@
 //! and the routes snapshot for HTTP routers.
 
 pub mod acme;
+pub mod builders;
 pub mod builds;
 pub mod config;
 pub mod controller;

@@ -195,9 +195,7 @@ pub async fn link(
     req: LinkRepositoryRequest,
 ) -> AppResult<RepositoryLinked> {
     let wanted = Wanted::read(req).map_err(AppError::validation)?;
-    if !builds::from_git(state).await? {
-        return Err(deployments::builds_unavailable());
-    }
+    builds::ensure_from_git(state).await?;
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
     let before = repo::git::of_project(&mut *tx, project.id).await?.and_then(|row| {
@@ -464,7 +462,7 @@ async fn moved(state: &AppState, link: &LinkRow, change: Change) -> AppResult<St
         }
         return Ok(Started::Nothing);
     }
-    if !(of_production || link.previews == "all_branches") || !builds::from_git(state).await? {
+    if !(of_production || link.previews == "all_branches") || builds::offer(state).await?.git.is_err() {
         return Ok(Started::Nothing);
     }
     let Some(production) = repo::compute::production_environment(&state.db, link.project_id).await? else {

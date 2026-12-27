@@ -777,7 +777,7 @@ async fn deploy(
     trigger: &str,
     preview_allowed: bool,
 ) -> AppResult<()> {
-    if !crate::compute::builds::from_github(state).await? {
+    if crate::compute::builds::offer(state).await?.github().is_err() {
         return Ok(());
     }
     let Some(production) = repo::compute::production_environment(&state.db, link.project_id).await? else {

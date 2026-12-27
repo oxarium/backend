@@ -271,8 +271,9 @@ pub struct ComputeConfig {
     /// Size of a static service on any tier.
     pub static_cpu_millis: i32,
     pub static_memory_bytes: i64,
-    /// Builds may run on a `system` node.
-    pub build_on_system_node: bool,
+    /// Whether builds run on a `system` node (`BUILD_ON_SYSTEM_NODE`). `None`: where it is large enough for them
+    /// ([`crate::compute::builders`]).
+    pub build_on_system_node: Option<bool>,
     /// GitHub (`GITHUB_URL`, `GITHUB_API_URL`: GitHub Enterprise or tests).
     pub github_url: String,
     pub github_api_url: String,
@@ -282,7 +283,7 @@ pub struct ComputeConfig {
     pub builder_image: Option<String>,
     /// The image static services are built on (`STATIC_BASE_IMAGE`).
     pub static_base_image: Option<String>,
-    /// Overrides of a build's memory and CPU limits (else by location).
+    /// Overrides of a build's memory and CPU limits (else by where it runs).
     pub build_memory_mb: Option<u32>,
     pub build_cpu_millis: Option<u32>,
     pub build_timeout: Duration,
@@ -1404,7 +1405,8 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     if paid_max_cpu < paid_cpu || paid_max_memory < paid_memory {
         errors.push("APP_PAID_MAX_CPU_MILLIS / APP_PAID_MAX_MEMORY_MB must not be below the paid defaults".into());
     }
-    let build_on_system_node = parse_bool(get("BUILD_ON_SYSTEM_NODE"), false, "BUILD_ON_SYSTEM_NODE", errors);
+    let build_on_system_node =
+        text("BUILD_ON_SYSTEM_NODE").map(|v| parse_bool(Some(v), false, "BUILD_ON_SYSTEM_NODE", errors));
     let small = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
     let drain_s: u64 = parse_num(get("COMPUTE_DRAIN_S"), 30, 0..=300, "COMPUTE_DRAIN_S", errors);
     let release_timeout_s: u64 =
@@ -2456,7 +2458,7 @@ mod tests {
         assert_eq!(cfg.compute.http_router_replicas, 1);
         assert_eq!((cfg.compute.http_router_memory_mb, cfg.databases.router_memory_mb), (256, 256));
         assert_eq!(cfg.compute.drain, Duration::from_secs(30));
-        assert!(!cfg.compute.build_on_system_node);
+        assert_eq!(cfg.compute.build_on_system_node, None);
         let free = &cfg.compute.free;
         assert_eq!((free.cpu_millis, free.memory_bytes, free.sleep_after_s), (250, 256 << 20, Some(1800)));
         assert_eq!((free.max_cpu_millis, free.max_memory_bytes, free.max_replicas), (250, 256 << 20, 1));
@@ -2473,6 +2475,7 @@ mod tests {
                 "REGISTRY_HOST",
                 "BUILDER_IMAGE",
                 "STATIC_BASE_IMAGE",
+                "BUILD_ON_SYSTEM_NODE",
                 "BUILD_MEMORY_MB",
                 "BUILD_CPU_MILLIS",
                 "BUILD_TIMEOUT_S",
@@ -2483,7 +2486,7 @@ mod tests {
         let cfg = config(&empty).unwrap_or_else(|e| panic!("{e}"));
         let c = &cfg.compute;
         assert!(c.registry_host.is_none() && c.builder_image.is_none() && c.static_base_image.is_none());
-        assert!(c.build_memory_mb.is_none() && c.build_cpu_millis.is_none());
+        assert!(c.build_memory_mb.is_none() && c.build_cpu_millis.is_none() && c.build_on_system_node.is_none());
         assert_eq!((c.build_timeout, c.build_rate_per_hour), (Duration::from_secs(900), 10));
 
         // One of the two is not enough.
@@ -2511,7 +2514,7 @@ mod tests {
         assert_eq!(cfg.compute.free.sleep_after_s, None);
         assert_eq!(cfg.compute.paid.max_replicas, 4);
         assert_eq!(cfg.compute.drain, Duration::ZERO);
-        assert!(cfg.compute.build_on_system_node);
+        assert_eq!(cfg.compute.build_on_system_node, Some(true));
         assert_eq!(cfg.trusted_proxies.len(), 2);
 
         let mut bad = base.to_vec();

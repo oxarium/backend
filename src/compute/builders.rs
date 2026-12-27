@@ -1,0 +1,263 @@
+//! Where builds run, and what one may use there (compute.md "Where builds run" and "Limits of a `build` instance").
+//!
+//! A server of the pool `builder` is there for builds. On the one that has the console and the apps a build is a guest:
+//! it gets a part of the memory, and never more than is free when it begins.
+
+use crate::config::{ComputeConfig, Sandbox};
+use crate::fleet::{GIT_SINCE, agent_knows};
+use crate::repo::builds::Place;
+
+const MIB: i64 = 1 << 20;
+/// From here on a server builds without being told to: one with 2 GB, of which its kernel shows a little less.
+const SERVER_MIN: i64 = 1800 * MIB;
+/// The most that a build gets beside apps, on the largest server too.
+const MEMORY_MAX: i64 = 3072 * MIB;
+/// A build whose limit is higher begins with this much.
+const MEMORY_MIN: i64 = 512 * MIB;
+/// What it leaves of the free memory.
+const LEFT_FREE: i64 = 128 * MIB;
+
+/// Why nothing is built here. The first of them is the nearest to a server that builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CannotBuild {
+    AgentTooOld,
+    TooSmall,
+    /// Apps run without gVisor here, and nobody has said that builds may.
+    NoSandbox,
+    /// `BUILD_ON_SYSTEM_NODE=false`.
+    SwitchedOff,
+    /// None has joined yet, or none is in service.
+    NoServer,
+    /// No apps at all, no image of the builder, no registry, or no bucket for what is uploaded.
+    NotSetUp,
+}
+
+impl CannotBuild {
+    /// As `GET /v1/meta` says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentTooOld => "agent_too_old",
+            Self::TooSmall => "too_small",
+            Self::NoSandbox => "no_sandbox",
+            Self::SwitchedOff => "switched_off",
+            Self::NoServer => "no_server",
+            Self::NotSetUp => "not_set_up",
+        }
+    }
+
+    /// For whoever wanted a build.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::AgentTooOld => "The server agent is too old to build from source: update the server first.",
+            Self::TooSmall => {
+                "This server is too small to build from source, which takes 2 GB of memory: push the images and deploy \
+                 with source.type = images."
+            }
+            Self::NoSandbox => {
+                "This server builds nothing, because apps run without the gVisor sandbox here: push the images and \
+                 deploy with source.type = images."
+            }
+            Self::SwitchedOff => {
+                "Builds are switched off on this server: push the images and deploy with source.type = images."
+            }
+            Self::NoServer => "No server is there to build from source: join one, or put one back into service.",
+            Self::NotSetUp => {
+                "This installation cannot build from source yet: push the images and deploy with source.type = images."
+            }
+        }
+    }
+}
+
+/// What a build may use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_bytes: i64,
+    pub cpu_millis: i64,
+    pub disk_bytes: i64,
+    pub pids: i64,
+    pub weight: i64,
+    /// Builds at once.
+    pub concurrent: i64,
+    pub max_image_bytes: i64,
+}
+
+fn is_builder(node: &Place) -> bool {
+    node.pool == "builder"
+}
+
+/// How the deployment calls the place.
+pub fn location(node: &Place) -> &'static str {
+    if is_builder(node) { "builder" } else { "system" }
+}
+
+/// Its agent builds from any Git, and brings what a build leaves behind.
+pub fn knows_git(node: &Place) -> bool {
+    agent_knows(node.agent_version.as_deref(), GIT_SINCE)
+}
+
+/// What a build may use on a node, or why none runs there.
+fn limits(c: &ComputeConfig, node: &Place) -> Result<Limits, CannotBuild> {
+    let limits = if is_builder(node) {
+        Limits {
+            memory_bytes: 4096 * MIB,
+            cpu_millis: 2000,
+            disk_bytes: 8 << 30,
+            pids: 2048,
+            weight: 100,
+            concurrent: 2,
+            max_image_bytes: 2 << 30,
+        }
+    } else {
+        match c.build_on_system_node {
+            Some(true) => {}
+            Some(false) => return Err(CannotBuild::SwitchedOff),
+            None if c.sandbox != Sandbox::Gvisor => return Err(CannotBuild::NoSandbox),
+            None if node.memory_bytes < SERVER_MIN => return Err(CannotBuild::TooSmall),
+            None if !knows_git(node) => return Err(CannotBuild::AgentTooOld),
+            None => {}
+        }
+        Limits {
+            // Two fifths of the server, in steps of 16 MiB.
+            memory_bytes: (node.memory_bytes / 5 * 2).clamp(384 * MIB, MEMORY_MAX) / (16 * MIB) * (16 * MIB),
+            cpu_millis: node.cpu_millis.clamp(1000, 4000),
+            // A new Next.js project fills 1.7 GiB while it is built.
+            disk_bytes: 4 << 30,
+            pids: 512,
+            weight: 10,
+            concurrent: 1,
+            max_image_bytes: 1 << 30,
+        }
+    };
+    Ok(Limits {
+        memory_bytes: c.build_memory_mb.map_or(limits.memory_bytes, |mb| i64::from(mb) * MIB),
+        cpu_millis: c.build_cpu_millis.map_or(limits.cpu_millis, i64::from),
+        ..limits
+    })
+}
+
+/// What has to be free beside the apps before a build begins.
+fn begins_with(limits: &Limits) -> i64 {
+    limits.memory_bytes.min(MEMORY_MIN) + LEFT_FREE
+}
+
+/// The first of these nodes that has room for a build, and what it may use there now. In the pool `builder` builds
+/// have only each other; elsewhere they get what is free.
+pub fn room<'a>(c: &ComputeConfig, nodes: &'a [Place]) -> Option<(&'a Place, Limits)> {
+    nodes.iter().filter(|node| node.healthy).find_map(|node| {
+        let mut limits = limits(c, node).ok().filter(|limits| node.running < limits.concurrent)?;
+        if let Some(free) = node.available_bytes.filter(|_| !is_builder(node)) {
+            if free < begins_with(&limits) {
+                return None;
+            }
+            limits.memory_bytes = limits.memory_bytes.min((free - LEFT_FREE) / MIB * MIB);
+        }
+        Some((node, limits))
+    })
+}
+
+/// What a deployment says whose build has waited for room in vain.
+pub fn no_room(c: &ComputeConfig, nodes: &[Place]) -> String {
+    let short = |node: &Place| Some((node.available_bytes?, begins_with(&limits(c, node).ok()?)));
+    match nodes.iter().filter(|node| node.healthy && !is_builder(node)).filter_map(short).max() {
+        Some((free, wanted)) => format!(
+            "a build begins with {} MiB of free memory, and the server had {} MiB for 10 minutes: stop an app, or give \
+             one a smaller limit",
+            wanted / MIB,
+            free / MIB
+        ),
+        None => "no server was there for this build for 10 minutes".to_owned(),
+    }
+}
+
+/// Whether one of the nodes runs builds, of those that are `able` to run this kind; or why none does.
+pub fn offer(c: &ComputeConfig, nodes: &[Place], able: impl Fn(&Place) -> bool) -> Result<(), CannotBuild> {
+    let one = |node: &Place| match limits(c, node) {
+        Ok(_) if !able(node) => Err(CannotBuild::AgentTooOld),
+        other => other.map(drop),
+    };
+    nodes.iter().map(one).min().unwrap_or(Err(CannotBuild::NoServer))
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::config::Config;
+
+    fn server(memory_mib: i64) -> Place {
+        Place {
+            id: Uuid::nil(),
+            pool: "system".into(),
+            agent_version: Some("0.8.0".into()),
+            healthy: true,
+            cpu_millis: 2000,
+            memory_bytes: memory_mib * MIB,
+            available_bytes: None,
+            running: 0,
+        }
+    }
+
+    fn told(vars: &[(&str, &str)]) -> ComputeConfig {
+        let key = "A".repeat(43) + "=";
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", key.as_str()),
+            ("ALLOWED_ORIGINS", "https://c.example"),
+        ];
+        let of = |name: &str| base.iter().chain(vars).find(|(k, _)| *k == name).map(|(_, value)| (*value).to_owned());
+        Config::from_lookup(of).unwrap_or_else(|e| panic!("{e}")).compute
+    }
+
+    /// The servers with 1, 2, 4, 8 and 32 GB, as their kernels show them.
+    #[test]
+    fn a_build_gets_two_fifths_of_a_server() {
+        let mib = |c: &ComputeConfig, memory| limits(c, &server(memory)).map(|limits| limits.memory_bytes / MIB);
+        let c = told(&[]);
+        let sizes = [968, 1974, 3914, 7941, 32_000].map(|memory| mib(&c, memory));
+        assert_eq!(sizes, [Err(CannotBuild::TooSmall), Ok(784), Ok(1552), Ok(3072), Ok(3072)]);
+        // Whoever says so gets builds on a small one too, and of any size.
+        assert_eq!(mib(&told(&[("BUILD_ON_SYSTEM_NODE", "true")]), 968), Ok(384));
+        let c = told(&[("BUILD_MEMORY_MB", "2048"), ("BUILD_CPU_MILLIS", "500")]);
+        assert_eq!(mib(&c, 1974), Ok(2048));
+        assert_eq!(limits(&c, &server(1974)).map(|limits| limits.cpu_millis), Ok(500));
+    }
+
+    #[test]
+    fn a_server_that_builds_nothing_says_why() {
+        let git = |c: &ComputeConfig, nodes: &[Place]| offer(c, nodes, knows_git);
+        let old = |memory| Place { agent_version: Some("0.7.2".into()), ..server(memory) };
+        let c = told(&[]);
+        assert_eq!(git(&c, &[]), Err(CannotBuild::NoServer));
+        assert_eq!(git(&c, &[server(1974)]), Ok(()));
+        assert_eq!(git(&c, &[old(968)]), Err(CannotBuild::TooSmall));
+        // Of several the nearest to it: this one needs an update and nothing else.
+        assert_eq!(git(&c, &[old(968), old(1974)]), Err(CannotBuild::AgentTooOld));
+        assert_eq!(git(&c, &[old(1974), server(3914)]), Ok(()));
+        for (vars, why) in [
+            (("BUILD_ON_SYSTEM_NODE", "false"), CannotBuild::SwitchedOff),
+            (("COMPUTE_SANDBOX", "runc"), CannotBuild::NoSandbox),
+        ] {
+            assert_eq!(git(&told(&[vars]), &[server(3914)]), Err(why));
+        }
+        // Where builds were switched on, an older agent goes on with what it knows.
+        let c = told(&[("BUILD_ON_SYSTEM_NODE", "true")]);
+        assert_eq!(offer(&c, &[old(1974)], |_| true), Ok(()));
+        assert_eq!(git(&c, &[old(1974)]), Err(CannotBuild::AgentTooOld));
+        assert_eq!(offer(&told(&[]), &[Place { pool: "builder".into(), ..old(1974) }], |_| true), Ok(()));
+    }
+
+    #[test]
+    fn a_build_gets_what_is_free() {
+        let c = told(&[]);
+        let with = |free: i64| Place { available_bytes: Some(free * MIB), ..server(1974) };
+        let gets = |nodes: &[Place]| room(&c, nodes).map(|(_, limits)| limits.memory_bytes / MIB);
+        let each = [1300, 912, 800, 640, 639].map(|free| gets(&[with(free)]));
+        assert_eq!(each, [Some(784), Some(784), Some(672), Some(512), None]);
+        assert!(no_room(&c, &[with(639)]).contains("640 MiB of free memory, and the server had 639 MiB"));
+        assert_eq!(gets(&[Place { running: 1, ..with(1300) }]), None);
+        assert_eq!(gets(&[Place { healthy: false, ..with(1300) }, with(800)]), Some(672));
+        assert!(no_room(&c, &[Place { healthy: false, ..with(400) }]).starts_with("no server was there"));
+        assert_eq!(gets(&[Place { pool: "builder".into(), running: 1, ..with(700) }]), Some(4096));
+    }
+}

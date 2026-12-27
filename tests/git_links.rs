@@ -7,6 +7,7 @@
 mod commands;
 mod common;
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -34,23 +35,25 @@ struct Server {
     app: TestApp,
     owner: User,
     node: SimAgent,
+    /// The memory that its agent finds free.
+    free_mib: AtomicI64,
     project: Uuid,
     production: Uuid,
 }
 
 impl Server {
     async fn start() -> Self {
-        Self::with_agent("0.8.0-sim").await
+        Self::of("0.8.0-sim", 8192).await
     }
 
-    async fn with_agent(version: &str) -> Self {
+    /// With this agent and so much memory. Nobody has said whether it builds.
+    async fn of(version: &str, memory_mib: i64) -> Self {
         let app = TestApp::spawn_with(|env| {
             for (name, value) in [
                 ("APPS_DOMAIN", "apps.example.test"),
                 ("HTTP_ROUTER_IMAGE", "registry.example/http-router:0.4.0"),
                 ("REGISTRY_HOST", "registry.example.test"),
                 ("BUILDER_IMAGE", "registry.example/oxarium-builder:1"),
-                ("BUILD_ON_SYSTEM_NODE", "true"),
                 ("BUILD_RATE_PER_HOUR", "100"),
             ] {
                 env.insert(name.to_owned(), value.to_owned());
@@ -63,13 +66,15 @@ impl Server {
         let token = app.join_token(&owner.auth, "system").await.body["token"].as_str().unwrap().to_owned();
         let mut node = app.agent(&fleet);
         node.version = version.to_owned();
-        node.join(&token, "server-1").await.assert(201, "");
+        let mut body = node.join_body(&token, "server-1");
+        body["capacity"]["memory_bytes"] = json!(memory_mib << 20);
+        node.join_with(&body).await.assert(201, "");
         node.report(0, json!([]), json!([])).await.assert(200, "");
         while scheduler::run_pass(&app.state, true).await.unwrap().skipped {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (project, production) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
-        Self { app, owner, node, project, production }
+        Self { app, owner, node, free_mib: AtomicI64::new(memory_mib / 2), project, production }
     }
 
     fn at(&self, rest: &str) -> String {
@@ -149,7 +154,19 @@ impl Server {
         let said = json!({
             "id": build["id"], "generation": build["generation"], "state": state, "restarts": 0, "build": block,
         });
-        self.node.report(generation, json!([said]), json!([])).await.assert(200, "");
+        self.reports(generation, json!([said])).await;
+    }
+
+    async fn has_free(&self, mib: i64) {
+        self.free_mib.store(mib, Ordering::Relaxed);
+        self.reports(0, json!([])).await;
+    }
+
+    async fn reports(&self, generation: i64, instances: Value) {
+        let mut report = SimAgent::report_body(generation, instances, json!([]));
+        report["agent_version"] = json!(self.node.version);
+        report["usage"]["memory_bytes_available"] = json!(self.free_mib.load(Ordering::Relaxed) << 20);
+        self.node.call("POST", "/agent/v1/report", Some(&report)).await.assert(200, "");
     }
 
     /// A message to the address of a link, as a Git host sends one: no session, no `Origin`.
@@ -459,13 +476,74 @@ async fn a_build_without_its_link_fails_alone() {
     assert_eq!(source, json!({ "type": "git", "clone_url": ADDRESS }));
 }
 
+/// A server that builds nothing says why, before anybody tries.
 #[tokio::test]
-async fn an_older_agent_builds_from_no_other_git() {
-    let s = &Server::with_agent("0.7.0-sim").await;
+async fn an_old_agent_and_a_small_server_build_nothing() {
+    for (version, memory_mib, why, told) in [
+        ("0.7.0-sim", 1974, "agent_too_old", "update the server first"),
+        ("0.8.0-sim", 968, "too_small", "takes 2 GB of memory"),
+    ] {
+        let s = &Server::of(version, memory_mib).await;
+        let meta = s.app.get("/v1/meta", &Auth::None).await;
+        assert!(!meta.body["features"].as_array().unwrap().contains(&json!("git")), "{}", meta.text);
+        assert_eq!(meta.body["cannot_build"], why);
+        let r = s.put(json!({ "provider": "git", "url": ADDRESS })).await;
+        r.assert(StatusCode::CONFLICT, "builds_unavailable");
+        assert!(r.body["detail"].as_str().unwrap().contains(told), "{}", r.text);
+    }
+}
+
+/// One server with 2 GB: a build gets a part of its memory, and never more than is free. It waits for that, and as
+/// long as others are built before it.
+#[tokio::test]
+async fn a_build_takes_what_the_apps_leave() {
+    let s = &Server::of("0.8.0-sim", 1974).await;
     let meta = s.app.get("/v1/meta", &Auth::None).await;
-    assert!(!meta.body["features"].as_array().unwrap().contains(&json!("git")), "{}", meta.text);
-    let link = json!({ "provider": "git", "url": ADDRESS });
-    s.put(link).await.assert(StatusCode::CONFLICT, "builds_unavailable");
+    assert!(meta.body["features"].as_array().unwrap().contains(&json!("git")), "{}", meta.text);
+    assert!(meta.body["cannot_build"].is_null(), "{}", meta.text);
+    s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    let ago = async |minutes: i32| {
+        let sql = "UPDATE builds SET queued_at = now() - make_interval(mins => $1), \
+                   finished_at = finished_at - interval '20 minutes'";
+        sqlx::query(sql).bind(minutes).execute(&s.app.owner_db).await.unwrap();
+    };
+    let mib = |build: &Value| build["spec"]["resources"]["memory_bytes"].as_i64().unwrap() >> 20;
+
+    s.has_free(1300).await;
+    s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    let resources = json!({ "cpu_millis": 4000, "memory_bytes": 784 << 20, "disk_bytes": 4_i64 << 30, "pids": 512 });
+    assert_eq!(build["spec"]["resources"], resources);
+
+    // A second one waits for the first, however long that takes.
+    let staging = s.app.create_environment(&s.owner.auth, s.project, "staging").await;
+    let path = format!("/v1/environments/{staging}/deployments");
+    let r = s.app.post(&path, &s.owner.auth, json!({ "source": { "type": "git" } })).await;
+    r.assert(StatusCode::CREATED, "");
+    let second = r.id_at("/id");
+    ago(30).await;
+    s.has_free(639).await;
+    assert_eq!(s.build().await.unwrap()["id"], build["id"]);
+    let failed = json!({ "phase": "building", "services": [], "failure": "build_failed" });
+    s.says(&build, "stopped", failed.clone()).await;
+    assert_eq!(s.build().await, None, "too little is free");
+    assert_eq!(s.deployment(second).await["status"], "queued", "its ten minutes begin when the first is over");
+    s.has_free(800).await;
+    let build = s.build().await.expect("the second");
+    assert_eq!(mib(&build), 672);
+
+    // Nobody else is there, and ten minutes are over.
+    s.has_free(400).await;
+    s.says(&build, "stopped", failed).await;
+    let third = s.deploy(json!({ "type": "git" })).await.id_at("/id");
+    ago(9).await;
+    assert_eq!(s.build().await, None);
+    assert_eq!(s.deployment(third).await["status"], "queued");
+    ago(11).await;
+    assert_eq!(s.build().await, None);
+    let d = s.deployment(third).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("insufficient_capacity")), "{d}");
+    assert!(d["status_detail"].as_str().unwrap().contains("the server had 400 MiB"), "{d}");
 }
 
 #[tokio::test]

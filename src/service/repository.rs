@@ -15,7 +15,6 @@ use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo::projects::ProjectRow;
 use crate::repo::{self, audit::Resource};
-use crate::service::deployments::builds_unavailable;
 use crate::service::projects::project_access;
 use crate::service::{AuditCtx, git, github};
 use crate::state::AppState;
@@ -144,9 +143,7 @@ pub async fn source(
         return Ok(Asked { stored: github::source(state, &link, source, errors).await?, shown: None });
     }
     let link = repo::git::of_project(&state.db, project_id).await?.ok_or_else(not_linked)?;
-    if !builds::from_git(state).await? {
-        return Err(builds_unavailable());
-    }
+    builds::ensure_from_git(state).await?;
     Ok(git::source(&link, source, errors))
 }
 

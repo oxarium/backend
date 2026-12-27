@@ -21,6 +21,8 @@ pub struct Meta {
     /// Where the console is (`PUBLIC_DASHBOARD_URL`), for a program that sends a person to one of its pages.
     pub console_url: String,
     pub features: Vec<&'static str>,
+    /// Why `git` is not among them: nothing is built from a repository here.
+    pub cannot_build: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]

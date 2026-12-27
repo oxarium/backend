@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::apps::restores::{self, Lost};
+use crate::compute::builders::CannotBuild;
 use crate::compute::config::{self, File, ServiceConfig};
 use crate::compute::model::{
     CreateDeploymentRequest, Deployment, DeploymentBuild, DeploymentCreated, DeploymentSource, GitInput, MAX_IMAGES,
@@ -410,11 +411,13 @@ fn git_value(git: Option<&GitInput>, errors: &mut Vec<FieldError>) -> Option<Val
     }))
 }
 
-pub fn builds_unavailable() -> AppError {
-    AppError::conflict(
-        ErrorCode::BuildsUnavailable,
-        "This installation cannot build from source yet: push the images and deploy with source.type = images.",
-    )
+pub fn builds_unavailable(why: CannotBuild) -> AppError {
+    AppError::conflict(ErrorCode::BuildsUnavailable, why.detail())
+}
+
+/// There is none for what is uploaded and for what a build leaves behind.
+pub fn no_bucket() -> AppError {
+    builds_unavailable(CannotBuild::NotSetUp)
 }
 
 /// The service definitions after `file`, and what the deployment releases.
@@ -1031,10 +1034,9 @@ async fn build_source(
     errors: &mut Vec<FieldError>,
 ) -> AppResult<BuildSource> {
     let git = source.kind.as_deref() == Some("git");
-    let possible = if git { builds::from_github(state).await? } else { builds::available(state).await? };
-    if !possible {
-        return Err(builds_unavailable());
-    }
+    let offer = builds::offer(state).await?;
+    let possible = if git { offer.github() } else { offer.upload };
+    possible.map_err(builds_unavailable)?;
     // Builds by tokens use builder time before any approval.
     if caller.principal.is_token() {
         let (count, wait) = repo::builds::by_tokens_last_hour(&state.db, env.workspace_id).await?;
@@ -1137,7 +1139,7 @@ async fn create_build(
     tx.commit().await?;
     let upload = match build.size {
         Some(size) => {
-            let storage = crate::compute::logs::storage(state).ok_or_else(builds_unavailable)?;
+            let storage = crate::compute::logs::storage(state).ok_or_else(no_bucket)?;
             let url = storage.presign_put(&key, Some(size), builds::UPLOAD_VALID);
             let expires = OffsetDateTime::now_utc() + builds::UPLOAD_VALID;
             Some(json!({
@@ -1508,7 +1510,7 @@ pub async fn start(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Dep
     if row.status != DeploymentStatus::AwaitingUpload {
         return Err(AppError::conflict(ErrorCode::Conflict, "The deployment is not waiting for an upload."));
     }
-    let storage = crate::compute::logs::storage(state).ok_or_else(builds_unavailable)?;
+    let storage = crate::compute::logs::storage(state).ok_or_else(no_bucket)?;
     let key = builds::source_key(id);
     let expected = repo::builds::source_size(&state.db, id).await?;
     // The signed length makes any other size impossible; a missing object
