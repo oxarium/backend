@@ -53,7 +53,7 @@ pub async fn create(
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
     crate::service::previews::ensure_room(&mut tx, state, project.id).await?;
-    let env =
+    let mut env =
         match repo::environments::insert(&mut *tx, project.workspace_id, project.id, &name, EnvironmentKind::Preview)
             .await
         {
@@ -73,11 +73,13 @@ pub async fn create(
             .meta(json!({ "kind": env.kind })),
     )
     .await?;
-    let effects =
+    let mut effects =
         crate::service::databases::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id)
             .await?;
     crate::service::enduser_auth::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id)
         .await?;
+    effects.merge(crate::service::addons::for_preview(&mut tx, state, &audit, project.id, env.id).await?);
+    env.variables_count = repo::variables::count(&mut *tx, env.id).await?;
     effects.commit(state, tx).await?;
     Ok(env)
 }

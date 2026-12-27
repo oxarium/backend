@@ -1,8 +1,8 @@
 //! Preview environments per branch (compute.md "Preview environments"):
 //! created by the first deployment for a branch, with the variables of the
-//! environment the project names and a database when production has one;
-//! removed when their branch goes away or nothing happened for the
-//! project's `preview_ttl_days`.
+//! environment the project names, a database when production has one, and
+//! what was added to production (addons.md "Previews"); removed when their
+//! branch goes away or nothing happened for the project's `preview_ttl_days`.
 
 use serde_json::json;
 use sqlx::PgConnection;
@@ -150,6 +150,7 @@ pub async fn find_or_create(
     if with_database {
         effects.merge(crate::service::databases::create_for_preview(&mut tx, state, audit, &env).await?);
     }
+    effects.merge(crate::service::addons::for_preview(&mut tx, state, audit, env.project_id, env.id).await?);
     repo::audit::insert(
         &mut *tx,
         &audit
