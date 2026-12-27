@@ -31,13 +31,19 @@ command = \"migrate\"
 service = \"web\"
 ";
 
-/// An app whose container has a disk.
+/// An app whose container has a disk. Before it another one runs once, in each version anew.
 const NOTES: &str = "
 services:
   notes:
     image: REGISTRY/acme/notes:1
     ports: ['8080:3000']
     volumes: [files:/files]
+    depends_on:
+      tables: { condition: service_completed_successfully }
+  tables:
+    image: REGISTRY/acme/notes:1
+    command: [migrate]
+    mem_limit: 64m
 volumes:
   files:
 ";

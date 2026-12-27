@@ -1853,15 +1853,18 @@ async fn start_service(
         .iter()
         .filter(|i| i.service_id == s.service_id && i.deployment_id != d.id && i.draining_since.is_none())
         .collect();
+    let ran_with = rt.deployment_id.map(|_| size_of(cx, rt, rt.runtime.as_deref().unwrap_or(spec::CONTAINER_RUNTIME)));
     let rt = &as_released(rt, s, &config);
-    let count = wanted(rt, &config, true);
+    let (count, size) = (wanted(rt, &config, true), size_of(cx, rt, runtime));
     let asks_recreate = config.recreate() && !old.is_empty();
     let mut strategy = Strategy::Rolling;
     let mut placed = false;
     if !asks_recreate {
-        // Beside what serves, only where there is room for both now.
-        placed =
-            place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha(), false).await?;
+        // Beside what serves, only where there is room for both now. A service that has run before and has nothing there
+        // any more has its place all the same: it runs once and has ended, or went with a server that was lost.
+        let had_one = old.is_empty() && ran_with.is_some_and(|had| size.0 <= had.0 && size.1 <= had.1);
+        placed = place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha(), had_one)
+            .await?;
     }
     if !placed {
         let Some(chosen) = release::strategy(asks_recreate, !old.is_empty(), false) else { return Ok(false) };
@@ -1872,7 +1875,7 @@ async fn start_service(
         // Of a service without a route it only says that nobody starts the old set again ([`steady`]).
         repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
         cx.routes |= rt.kind.routed();
-        let had_one = no_more_than(&old, count, size_of(cx, rt, runtime));
+        let had_one = no_more_than(&old, count, size);
         if !place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha(), had_one)
             .await?
         {
