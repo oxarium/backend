@@ -126,7 +126,7 @@ def cli_commands():
                 continue
             if depth == 0 and line.startswith("#["):
                 continue
-            vm = re.match(r"([A-Z]\w*)\s*(\((\w+)\))?\s*([{,]|$)", line) if depth == 0 else None
+            vm = re.match(r"([A-Z]\w*)\s*(\((?:Box<)?(\w+)>?\))?\s*([{,]|$)", line) if depth == 0 else None
             if vm:
                 variants.append((vm.group(1), vm.group(3), " ".join(doc)))
                 doc = []
