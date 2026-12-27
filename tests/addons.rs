@@ -59,6 +59,17 @@ volumes:
   db:
 ";
 
+/// One that asks for a secret, and for an address that may have a password in it.
+const RELAY: &str = "
+services:
+  relay:
+    image: REGISTRY/acme/relay:4
+    environment:
+      LICENSE: ${LICENSE}
+      UPSTREAM: ${UPSTREAM:-https://relay.example.com}
+      REGION: ${REGION:-eu}
+";
+
 /// An app of its own, which has nothing for a project.
 const PAGE: &str = "
 services:
@@ -110,6 +121,19 @@ fn tracker(server: &Server) -> Value {
         "gives": { "TRACKER_URL": "http://${name}:9000" },
     });
     entry(server, "tracker", "Tracker", TRACKER, more)
+}
+
+/// `needs`: it does not run without the secret.
+fn relay(server: &Server, slug: &str, needs: bool) -> Value {
+    let more = json!({
+        "values": {
+            "LICENSE": { "ask": "The key of your license", "type": "secret", "optional": !needs },
+            "UPSTREAM": { "ask": "Where it sends everything", "type": "url" },
+            "REGION": { "ask": "Where it is", "type": "text" },
+        },
+        "gives": { "RELAY_URL": "http://${name}:8000" },
+    });
+    entry(server, slug, "Relay", RELAY, more)
 }
 
 fn page(server: &Server) -> Value {
@@ -217,6 +241,26 @@ impl Shop {
         r.assert(StatusCode::CREATED, "");
         self.ready(r.id_at("/id")).await;
         r.id_at("/id")
+    }
+
+    /// Deploys it for a branch, which has a preview from then on: (that one, the deployment).
+    async fn branch(&self, name: &str) -> (Uuid, Uuid) {
+        let mut code = self.code("web");
+        code["preview"] = json!({ "branch": name });
+        let path = format!("/v1/environments/{}/deployments", self.production);
+        let r = self.server.app.post(&path, &self.server.owner.auth, code).await;
+        r.assert(StatusCode::CREATED, "");
+        (r.id_at("/environment_id"), r.id_at("/id"))
+    }
+
+    /// What was added to an environment, by its names there.
+    async fn all(&self, environment: Uuid) -> BTreeMap<String, Uuid> {
+        let r = self.server.app.get(&format!("/v1/environments/{environment}/addons"), &self.server.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        let named = |addon: &Value| {
+            (addon["name"].as_str().unwrap().to_owned(), addon["id"].as_str().unwrap().parse().unwrap())
+        };
+        r.body["data"].as_array().unwrap().iter().map(named).collect()
     }
 
     /// The containers of the project's own code, by the names of their services.
@@ -1258,6 +1302,244 @@ async fn the_projects_services_go_to_its_server() {
     let (id, on) = deploys(shop.production, "api").await;
     let d = server.finish(id).await;
     assert_eq!((on, &d["status_message"]), (vec![], &json!("insufficient_capacity")), "{d}");
+}
+
+// ------------------------------------------------------------------ previews
+
+/// What production has, a new preview has too: the same version with the same names and answers, but empty, and with
+/// passwords of its own.
+#[tokio::test]
+async fn a_new_preview_has_its_own() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    let older = app.create_environment(owner, shop.project, "older").await;
+    let id = shop
+        .adds(json!({
+            "slug": "cache", "name": "store", "values": { "MEMORY": "128" }, "variables": { "CACHE_URL": "STORE" },
+        }))
+        .await;
+    shop.adds(json!({ "slug": "queue", "previews": "none" })).await;
+    let removed = shop.adds(json!({ "slug": "cache", "name": "gone" })).await;
+    shop.removes(owner, removed).await.assert(StatusCode::NO_CONTENT, "");
+    // The catalogue has a newer one by now. Production does not.
+    server.offers(&[newer_cache(server, ""), queue(server)]).await;
+
+    // One that somebody makes, and one that a branch gets.
+    let r = app.post(&format!("/v1/projects/{}/environments", shop.project), owner, json!({ "name": "by-hand" })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["variables_count"], 2);
+    let by_hand = r.id_at("/id");
+    let (of_a_branch, first) = shop.branch("feature/login").await;
+    shop.ready(first).await;
+    let asked = server.rest().await;
+    assert_eq!(asked.names(), ["queue", "queue-disk", "store", "store", "store"]);
+
+    let before = shop.seen(id).await;
+    let mut disks = BTreeSet::from([before["volumes"][0]["id"].to_string()]);
+    let mut urls = BTreeSet::from([shop.gives(id).await["STORE"].clone()]);
+    for preview in [by_hand, of_a_branch] {
+        let all = shop.all(preview).await;
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["store"]);
+        let its = shop.seen(all["store"]).await;
+        for same in ["slug", "revision", "title", "previews", "questions", "variables", "update", "memory_mb"] {
+            assert_eq!(its[same], before[same], "{same}");
+        }
+        assert_eq!((&its["revision"], &its["update"]["revision"]), (&json!("000000000001"), &json!("000000000002")));
+        assert_eq!((&its["project_id"], &its["environment_id"]), (&json!(shop.project), &json!(preview)));
+        assert!(its["deployment_id"].is_string() && its["latest_deployment"].is_null(), "{its}");
+        assert!(disks.insert(its["volumes"][0]["id"].to_string()), "it has a disk of its own");
+        let gives = shop.gives(all["store"]).await;
+        assert_eq!(gives["CACHE_LIMIT"], "128");
+        assert!(gives["STORE"].starts_with("cache://:") && gives["STORE"].ends_with("@store:6379"));
+        assert!(urls.insert(gives["STORE"].clone()), "it has a password of its own");
+        let of_it = |i: &&(String, Value)| i.1["spec"]["stack"]["id"] == json!(preview);
+        assert_eq!(asked.0.iter().filter(of_it).count(), 1, "it is in the network of its preview");
+    }
+
+    // The code there has what belongs to the preview, and production keeps what it had.
+    let its = shop.all(of_a_branch).await["store"];
+    let has = shop.has(first).await;
+    assert_eq!((&has["STORE"], &has["CACHE_LIMIT"]), (&json!(shop.gives(its).await["STORE"]), &json!("128")));
+    assert_eq!(has["QUEUE_URL"], Value::Null, "nobody wants a queue in previews");
+    assert_eq!(shop.seen(id).await, before);
+    assert!(shop.all(older).await.is_empty(), "one that was there before gets nothing");
+}
+
+/// The first code that is deployed to a preview finds there what was made with it.
+#[tokio::test]
+async fn the_first_deployment_of_a_preview_waits() {
+    let shop = Shop::start().await;
+    let (server, app) = (&shop.server, &shop.server.app);
+    shop.adds(json!({ "slug": "cache" })).await;
+    let awaited = async |preview: Uuid| json!([{ "id": shop.all(preview).await["cache"], "name": "cache" }]);
+    let says = async |deployment: Uuid| {
+        let mut d = server.deployment(deployment).await;
+        (d["status"].take(), d["awaited_addons"].take())
+    };
+
+    // Its server has not said yet that the cache runs.
+    let (preview, first) = shop.branch("one").await;
+    server.settle().await;
+    assert_eq!(says(first).await, (json!("planned"), awaited(preview).await));
+    assert!(shop.own().await.is_empty());
+    // As soon as it does, the deployment goes on.
+    server.run().await;
+    server.settle().await;
+    server.settle().await;
+    let (status, awaits) = says(first).await;
+    assert!(status != "planned" && awaits.is_null(), "{status}: {awaits}");
+    assert_eq!(shop.own().await.len(), 1);
+    assert_eq!(shop.ready(first).await["awaited_addons"], Value::Null);
+
+    // One that takes its time holds nobody up for longer than five minutes. What the code began without stays there.
+    let (preview, second) = shop.branch("two").await;
+    server.settle().await;
+    assert_eq!(says(second).await, (json!("planned"), awaited(preview).await));
+    for later in [
+        "UPDATE deployments SET created_at = created_at - interval '5 minutes'",
+        "UPDATE compute_attention SET due_at = now()",
+    ] {
+        sqlx::query(later).execute(&app.owner_db).await.unwrap();
+    }
+    server.settle().await;
+    let (status, awaits) = says(second).await;
+    assert!(status != "planned" && awaits == awaited(preview).await, "{status}: {awaits}");
+    assert_eq!(shop.ready(second).await["awaited_addons"], awaited(preview).await);
+    // There is nothing to wait for afterwards.
+    let (same, again) = shop.branch("two").await;
+    assert_eq!(same, preview);
+    assert_eq!(shop.ready(again).await["awaited_addons"], Value::Null);
+
+    // One that cannot start holds nobody up at all.
+    let fails = json!({ "state": "failed", "healthy": null, "message": "exit 1" });
+    server.goes.lock().unwrap().insert("cache", fails);
+    let (preview, third) = shop.branch("three").await;
+    assert_eq!(shop.ready(third).await["awaited_addons"], awaited(preview).await);
+    let cache = shop.seen(shop.all(preview).await["cache"]).await;
+    assert_eq!(cache["latest_deployment"]["status"], "failed", "{cache}");
+}
+
+/// A preview has no secret of production's, and a name that somebody has given to a variable stays theirs.
+#[tokio::test]
+async fn a_preview_learns_no_secret_of_production() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    server.offers(&[relay(server, "relay", false), relay(server, "strict", true)]).await;
+    let staging = app.create_environment(owner, shop.project, "staging").await;
+    server.sets(staging, "RELAY_URL", Some("http://elsewhere")).await;
+    let settings = format!("/v1/projects/{}/deploy-settings", shop.project);
+    app.patch(&settings, owner, json!({ "preview_variables_from": staging })).await.assert(StatusCode::OK, "");
+    let values = json!({
+        "LICENSE": "the-license-of-production", "UPSTREAM": "https://us:the-word-of-production@relay.example.com",
+        "REGION": "us",
+    });
+    for slug in ["relay", "strict"] {
+        shop.adds(json!({ "slug": slug, "values": values })).await;
+    }
+
+    let (preview, first) = shop.branch("try").await;
+    let all = shop.all(preview).await;
+    assert_eq!(all.keys().collect::<Vec<_>>(), ["relay"], "the other one cannot run without its license");
+    shop.ready(first).await;
+    let asked = server.rest().await;
+    let its = asked.0.iter().find(|(_, i)| i["spec"]["stack"]["id"] == json!(preview)).unwrap();
+    let has =
+        |name: &str| ["env", "secret_env"].map(|of| its.1["spec"][of][name].as_str().unwrap_or_default()).concat();
+    assert_eq!(["LICENSE", "UPSTREAM", "REGION"].map(has), ["", "https://relay.example.com", "us"]);
+    assert!(!its.1.to_string().contains("of-production"));
+    let seen = shop.seen(all["relay"]).await;
+    assert!(!seen.to_string().contains("of-production"));
+
+    assert_eq!(each(&seen["variables"], "key"), ["RELAY_RELAY_URL"]);
+    let code = shop.has(first).await;
+    assert_eq!(code["RELAY_URL"], "http://elsewhere");
+    assert_eq!(code["RELAY_RELAY_URL"], "http://relay:8000");
+}
+
+/// Whoever deploys to a preview may change what it has, without a yes of somebody else. There are no backups of it.
+#[tokio::test]
+async fn one_of_a_preview_is_changed_as_that_of_production() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    let of_production = shop.adds(json!({ "slug": "cache" })).await;
+    let preview = app.create_environment(&owner.auth, shop.project, "try").await;
+    let id = shop.all(preview).await["cache"];
+    shop.ready(shop.seen(id).await["latest_deployment"]["id"].as_str().unwrap().parse().unwrap()).await;
+    let before = shop.seen(of_production).await;
+
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    let one = format!("/v1/addons/{id}");
+    let r =
+        app.patch(&one, &token, json!({ "values": { "MEMORY": "32" }, "variables": { "CACHE_URL": "STORE" } })).await;
+    r.assert(StatusCode::OK, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+    app.patch(&one, &token, json!({ "previews": "none" })).await.assert(StatusCode::CONFLICT, "not_in_preview");
+    server.offers(&[newer_cache(server, "")]).await;
+    let r = app.post_empty(&format!("{one}/update"), &token).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/deployment_id")).await;
+    assert_eq!(each(&shop.seen(id).await["variables"], "key"), ["CACHE_HOST", "CACHE_LIMIT", "STORE"]);
+    for r in [
+        app.get(&format!("{one}/backups"), &owner.auth).await,
+        app.post_empty(&format!("{one}/backups"), &owner.auth).await,
+        app.delete(&format!("{one}/restore"), &owner.auth).await,
+    ] {
+        r.assert(StatusCode::NOT_FOUND, "not_found");
+    }
+    shop.removes(&token, id).await.assert(StatusCode::NO_CONTENT, "");
+    let r = shop.recovers(&token, id).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/latest_deployment/id")).await;
+
+    // Production's knows nothing of all that, but that there is a newer version.
+    let mut after = shop.seen(of_production).await;
+    assert_eq!(after["update"]["revision"], "000000000002");
+    after["update"] = Value::Null;
+    assert_eq!(after, before);
+}
+
+/// It ends with its preview, disks and all, and at once: nobody could bring it back any more.
+#[tokio::test]
+async fn what_a_preview_has_ends_with_it() {
+    let shop = Shop::on(Server::with_databases().await).await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner.auth);
+    for slug in ["cache", "tracker"] {
+        shop.adds(json!({ "slug": slug })).await;
+    }
+    let by_hand = app.create_environment(owner, shop.project, "by-hand").await;
+    let (of_a_branch, first) = shop.branch("feature/login").await;
+    shop.ready(first).await;
+    assert_eq!(server.rest().await.names(), ["cache", "cache", "cache", "tracker", "tracker", "tracker"]);
+    // Somebody has removed these before.
+    for id in shop.all(of_a_branch).await.into_values() {
+        shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");
+    }
+
+    // How many go now, how many in a day, and how many stay.
+    let disks = "SELECT count(*) FILTER (WHERE delete_after <= now() + interval '3 minutes'), \
+                        count(*) FILTER (WHERE delete_after > now() + interval '23 hours'), \
+                        count(*) FILTER (WHERE delete_after IS NULL) FROM service_volumes";
+    let databases = "SELECT count(*) FILTER (WHERE delete_after <= now()), \
+                            count(*) FILTER (WHERE delete_after > now() + interval '23 hours'), \
+                            count(*) FILTER (WHERE delete_after IS NULL) FROM app_databases";
+    let count =
+        async |sql: &'static str| -> (i64, i64, i64) { sqlx::query_as(sql).fetch_one(&app.owner_db).await.unwrap() };
+    assert_eq!((count(disks).await, count(databases).await), ((0, 1, 2), (0, 1, 2)));
+    for preview in [by_hand, of_a_branch] {
+        let r = app.delete(&format!("/v1/environments/{preview}"), owner).await;
+        r.assert(StatusCode::NO_CONTENT, "");
+    }
+    assert_eq!((count(disks).await, count(databases).await), ((2, 0, 1), (2, 0, 1)));
+    assert_eq!(server.asked().await.names(), ["cache", "tracker"]);
+    let left = "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM environments), \
+                       (SELECT count(*) FROM addons)";
+    assert_eq!(count(left).await, (3, 3, 2), "the project, and what production has");
+
+    // The disks as soon as their containers have had the time to stop.
+    let later = "UPDATE service_volumes SET delete_after = now() WHERE deleted_at IS NOT NULL";
+    sqlx::query(later).execute(&app.owner_db).await.unwrap();
+    server.settle().await;
+    assert_eq!(server.orders("volume.delete").await.len(), 2);
 }
 
 // ------------------------------------------------------------------ what it is made of
