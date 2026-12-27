@@ -10,8 +10,9 @@ use crate::repo::builds::Place;
 const MIB: i64 = 1 << 20;
 /// From here on a server builds without being told to: one with 2 GB, of which its kernel shows a little less.
 const SERVER_MIN: i64 = 1800 * MIB;
-/// The most that a build gets beside apps, on the largest server too.
-const MEMORY_MAX: i64 = 3072 * MIB;
+/// The most that a build gets beside apps, on the largest server too. Excalidraw, Umami and other large ones need more
+/// than 3 GiB, and none that was tried more than 6.
+const MEMORY_MAX: i64 = 8192 * MIB;
 /// A build whose limit is higher begins with this much.
 const MEMORY_MIN: i64 = 512 * MIB;
 /// What it leaves of the free memory.
@@ -179,7 +180,7 @@ pub fn needed_more(c: &ComputeConfig, node: Option<&Place>, had: i64) -> String 
             "the build had {had} MiB of memory, all that was free, and needed more: stop an app and it gets up to \
              {most} MiB, or {elsewhere}"
         )
-    } else if c.build_memory_mb.is_none() && most < MEMORY_MAX {
+    } else if c.build_memory_mb.is_none() && most < MEMORY_MAX && node.is_some_and(|node| !is_builder(node)) {
         let had = had / MIB;
         format!("the build had {had} MiB of memory and needed more: a larger server gives it more, or {elsewhere}")
     } else {
@@ -238,20 +239,23 @@ mod tests {
                     784 MiB, or ";
         assert_eq!(says(&c, 1966, 510), format!("{full}{elsewhere}"));
         // No server gives one more than that.
-        let most = "the build had 3072 MiB of memory and needed more: ";
-        assert_eq!(says(&c, 15_990, 3072), format!("{most}{elsewhere}"));
-        assert_eq!(needed_more(&c, None, 3072 * MIB), format!("{most}{elsewhere}"));
+        let most = "the build had 8192 MiB of memory and needed more: ";
+        assert_eq!(says(&c, 32_000, 8192), format!("{most}{elsewhere}"));
+        assert_eq!(needed_more(&c, None, 8192 * MIB), format!("{most}{elsewhere}"));
         let set = told(&[("BUILD_MEMORY_MB", "1024")]);
         assert!(says(&set, 1966, 1024).ends_with(&format!("needed more: {elsewhere}")));
+        // Those that are there for builds have one size for all of them.
+        let builder = Place { pool: "builder".into(), ..server(32_000) };
+        assert!(needed_more(&c, Some(&builder), 4096 * MIB).ends_with(&format!("needed more: {elsewhere}")));
     }
 
-    /// The servers with 1, 2, 4, 8 and 32 GB, as their kernels show them.
+    /// The servers with 1, 2, 4, 8, 16 and 32 GB, as their kernels show them.
     #[test]
     fn a_build_gets_two_fifths_of_a_server() {
         let mib = |c: &ComputeConfig, memory| limits(c, &server(memory)).map(|limits| limits.memory_bytes / MIB);
         let c = told(&[]);
-        let sizes = [968, 1974, 3914, 7941, 32_000].map(|memory| mib(&c, memory));
-        assert_eq!(sizes, [Err(CannotBuild::TooSmall), Ok(784), Ok(1552), Ok(3072), Ok(3072)]);
+        let sizes = [968, 1974, 3914, 7941, 15_990, 32_000].map(|memory| mib(&c, memory));
+        assert_eq!(sizes, [Err(CannotBuild::TooSmall), Ok(784), Ok(1552), Ok(3168), Ok(6384), Ok(8192)]);
         // Whoever says so gets builds on a small one too, and of any size.
         assert_eq!(mib(&told(&[("BUILD_ON_SYSTEM_NODE", "true")]), 968), Ok(384));
         let c = told(&[("BUILD_MEMORY_MB", "2048"), ("BUILD_CPU_MILLIS", "500")]);
