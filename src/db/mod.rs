@@ -328,12 +328,10 @@ async fn count_backup_storage(state: &AppState) -> AppResult<()> {
 }
 
 async fn expire_sessions(state: &AppState) -> AppResult<()> {
-    let mut tx = state.db.begin().await?;
-    let expired = repo::databases::delete_expired_sessions(&mut *tx).await?;
+    let expired = repo::databases::delete_expired_sessions(&state.db).await?;
     if expired == 0 {
         return Ok(());
     }
-    tx.commit().await?;
     routes::changed(state).await;
     tracing::info!(count = expired, "expired temporary database logins");
     Ok(())
