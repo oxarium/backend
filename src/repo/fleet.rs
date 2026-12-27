@@ -589,20 +589,25 @@ pub struct HealthChange {
 }
 
 /// Re-derives every node's health from its last report (healthy < 20 s,
-/// suspect < 60 s, down after; unknown if it never reported). With
-/// `allow_down` false a silent node stays `suspect` (one already `down`
-/// stays down): the guards of [`crate::fleet::health`]. Rows are only
+/// suspect < 60 s, down after; unknown if it never reported). `None`: a
+/// silent node stays `suspect` (one already `down` stays down): the guards
+/// of [`crate::fleet::health`]. `Some`: when they allowed it, by this
+/// database's clock ([`silence`]). Ten seconds later that is worth nothing:
+/// everything may have stood still in between. Rows are only
 /// touched when the value changes, so concurrent runs on several replicas
 /// each see a transition once. The rows to change are locked in id order
 /// first (the fleet lock order), so the sweep cannot deadlock with a
 /// scheduler pass or another replica's sweep.
-pub async fn refresh_health(db: impl PgExecutor<'_>, allow_down: bool) -> Result<Vec<HealthChange>, sqlx::Error> {
+pub async fn refresh_health(
+    db: impl PgExecutor<'_>,
+    down_allowed: Option<OffsetDateTime>,
+) -> Result<Vec<HealthChange>, sqlx::Error> {
     let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "WITH derived AS ( \
              SELECT id, CASE WHEN last_report_at IS NULL THEN 'unknown' \
                              WHEN last_report_at > now() - interval '20 seconds' THEN 'healthy' \
                              WHEN last_report_at > now() - interval '60 seconds' THEN 'suspect' \
-                             WHEN $1 OR health = 'down' THEN 'down' \
+                             WHEN now() < $1::timestamptz + interval '10 seconds' OR health = 'down' THEN 'down' \
                              ELSE 'suspect' END AS health \
              FROM nodes WHERE status <> 'removed'), \
          locked AS ( \
@@ -612,7 +617,7 @@ pub async fn refresh_health(db: impl PgExecutor<'_>, allow_down: bool) -> Result
          FROM locked l WHERE n.id = l.id AND n.health <> l.health \
          RETURNING n.id, n.hostname, old.health, new.health",
     )
-    .bind(allow_down)
+    .bind(down_allowed)
     .fetch_all(db)
     .await?;
     Ok(rows
@@ -623,12 +628,12 @@ pub async fn refresh_health(db: impl PgExecutor<'_>, allow_down: bool) -> Result
         .collect())
 }
 
-/// Nodes that are not removed and have reported, and how many of them
-/// have been silent for 60 s or more without being `down` yet.
-pub async fn silence(db: impl PgExecutor<'_>) -> Result<(i64, i64), sqlx::Error> {
+/// Nodes that are not removed and have reported, how many of them have been
+/// silent for 60 s or more without being `down` yet, and the time of that.
+pub async fn silence(db: impl PgExecutor<'_>) -> Result<(i64, i64, OffsetDateTime), sqlx::Error> {
     sqlx::query_as(
         "SELECT count(*) FILTER (WHERE last_report_at IS NOT NULL), \
-                count(*) FILTER (WHERE health <> 'down' AND last_report_at <= now() - interval '60 seconds') \
+                count(*) FILTER (WHERE health <> 'down' AND last_report_at <= now() - interval '60 seconds'), now() \
          FROM nodes WHERE status <> 'removed'",
     )
     .fetch_one(db)

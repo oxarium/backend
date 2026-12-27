@@ -17,6 +17,7 @@ use oxarium_backend::fleet::{health, scheduler};
 use oxarium_backend::password::PasswordService;
 use oxarium_backend::state::AppState;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Runs scheduler passes until one is not skipped (another pass may hold the lock).
@@ -556,6 +557,31 @@ async fn down_nodes_lose_their_instances_to_healthy_ones() {
         .await
         .assert(StatusCode::NO_CONTENT, "");
     on.desired(0, 0).await.assert(403, "node_revoked");
+}
+
+#[tokio::test]
+async fn a_node_that_was_not_heard_in_a_standstill_is_not_down() {
+    let app = TestApp::spawn_cloud().await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let silent = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await.node_id.unwrap();
+    app.ready_node(&fleet, &owner.auth, "edge", "edge-2").await;
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '3 minutes' WHERE id = $1")
+        .bind(silent)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+    // The first sweep after it, and one that stood still itself before it wrote.
+    health::sweep(&app.state, Some(&mut health::Sweeps::default())).await.unwrap();
+    assert_eq!(node(&app, &owner, silent).await["health"], "suspect");
+    let long_ago = OffsetDateTime::now_utc() - Duration::from_secs(60);
+    assert!(oxarium_backend::repo::fleet::refresh_health(&app.db, Some(long_ago)).await.unwrap().is_empty());
+    assert_eq!(node(&app, &owner, silent).await["health"], "suspect");
+
+    // As silent while the sweeps come in time.
+    health::run_once(&app.state).await.unwrap();
+    assert_eq!(node(&app, &owner, silent).await["health"], "down");
 }
 
 #[tokio::test]
