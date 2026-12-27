@@ -97,6 +97,11 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
         caller.recent(state).await?;
     }
     let audit = AuditCtx::from_caller(caller);
+    // Those are in another database: looked at before anything is locked.
+    let passkeys = match approval.action {
+        ApprovalAction::AuthPasskeys => Some(crate::service::project_passkeys::look(state, &approval).await?),
+        _ => None,
+    };
 
     let (mut tx, locked) = lock_pending(state, approval_id).await?;
     let requester =
@@ -174,7 +179,8 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
                 crate::service::accounts::apply_approved(&mut tx, state, &audit, &locked, &requester).await?
             }
             ApprovalAction::AuthPasskeys => {
-                crate::service::project_passkeys::apply_approved(&mut tx, state, &audit, &locked, &requester).await?
+                let looked = passkeys.ok_or_else(|| AppError::internal("passkeys approval that nobody looked at"))?;
+                crate::service::project_passkeys::apply_approved(&mut tx, &audit, &locked, &requester, looked).await?
             }
             ApprovalAction::DataApiUpdate => {
                 let (turned_on, done) =

@@ -254,6 +254,11 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, 
     Ok(row.map(Approval::from))
 }
 
+/// What was asked for, as its action has it.
+pub async fn params(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Value>, sqlx::Error> {
+    sqlx::query_scalar("SELECT params FROM approvals WHERE id = $1").bind(id).fetch_one(db).await
+}
+
 /// `project`: those about its add-ons are among them.
 pub async fn list(
     db: impl PgExecutor<'_>,

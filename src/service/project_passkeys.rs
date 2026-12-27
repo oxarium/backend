@@ -115,23 +115,38 @@ async fn bound_to(state: &AppState, project: &ProjectRow, name: &str) -> AppResu
     Ok(conn.query_opt(count, params![project.id, name]).await?.unwrap_or_default())
 }
 
+/// What somebody approves, looked at before the approval is locked.
+pub struct Looked {
+    project: ProjectRow,
+    renaming: Option<Renaming>,
+    errors: Vec<FieldError>,
+}
+
+/// Looks at what the approval of `auth.passkeys` asks for.
+pub async fn look(state: &AppState, approval: &Approval) -> AppResult<Looked> {
+    let project = approval.resource.project_id.ok_or_else(|| AppError::internal("approval without a project"))?;
+    let project = repo::projects::get(&state.db, project).await?.ok_or_else(AppError::not_found)?;
+    let asked = repo::approvals::params(&state.db, approval.id).await?.unwrap_or_default();
+    let name = asked["rp_id"].as_str().ok_or_else(|| AppError::internal("passkeys approval without a name"))?;
+    let mut errors = Vec::new();
+    let renaming = Renaming::of(state, &project, name, &mut errors).await?;
+    Ok(Looked { project, renaming, errors })
+}
+
 /// Gives the passkeys the name that somebody has approved, in the transaction that holds the approval. What was asked
 /// for is another name in place of a certain one: with a third one meanwhile it waits on or is rejected.
 pub async fn apply_approved(
     tx: &mut PgConnection,
-    state: &AppState,
     audit: &AuditCtx,
     locked: &Locked,
     requester: &Actor,
+    looked: Looked,
 ) -> AppResult<Value> {
-    let project = repo::projects::get(&state.db, locked.project()?).await?.ok_or_else(AppError::not_found)?;
-    let asked = locked.params.clone().unwrap_or_default();
-    let name = asked["rp_id"].as_str().ok_or_else(|| AppError::internal("passkeys approval without a name"))?;
-    let mut errors = Vec::new();
-    let renaming = Renaming::of(state, &project, name, &mut errors).await?;
+    let Looked { project, renaming, errors } = looked;
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
+    let asked = locked.params.clone().unwrap_or_default();
     let renaming = renaming.filter(|renaming| renaming.from.as_deref() == asked["from"].as_str());
     let renaming = renaming.ok_or_else(changed_meanwhile)?;
     repo::projects::lock(&mut *tx, project.id).await?.ok_or_else(AppError::not_found)?;
