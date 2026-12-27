@@ -49,28 +49,30 @@ impl Shop {
         &self.server.owner.auth
     }
 
-    /// Somebody deploys the code, and its build says that `web` needs `needs`.
-    async fn builds(&self, auth: &Auth, environment: Uuid, more: Value, needs: Value) -> Uuid {
-        let (app, node) = (&self.server.app, &self.server.node);
+    /// Somebody deploys the code: the deployment, and the build that the server is told to run.
+    async fn begins(&self, auth: &Auth, environment: Uuid, more: Value) -> (Uuid, Value) {
+        let app = &self.server.app;
         let mut body = json!({ "source": { "type": "git", "sha": "ab".repeat(20) } });
         body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let r = app.post(&format!("/v1/environments/{environment}/deployments"), auth, body).await;
         r.assert(StatusCode::CREATED, "");
         builds::run(&app.state).await;
-        let desired = node.desired(0, 0).await;
-        desired.assert(200, "");
-        let instances = desired.body["instances"].as_array().unwrap();
-        let build = instances.iter().find(|i| i["kind"] == "build").expect("a build");
-        let web = json!({
-            "name": "web", "state": "succeeded", "builder": "php", "framework": "Laravel", "runtime": "container",
-            "digest": format!("sha256:{}", "5e".repeat(32)), "image_bytes": 81_234_567, "port": 3000, "start": "serve",
-            "duration_ms": 84_211, "needs": needs,
-        });
+        (r.id_at("/id"), self.build().await.expect("a build"))
+    }
+
+    async fn build(&self) -> Option<Value> {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        r.body["instances"].as_array().unwrap().iter().find(|i| i["kind"] == "build").cloned()
+    }
+
+    /// The builder is at its end, and the server says what it left.
+    async fn ends(&self, build: &Value, said: Value) {
+        let (app, node) = (&self.server.app, &self.server.node);
         let said = json!({
-            "id": build["id"], "generation": build["generation"], "state": "stopped", "restarts": 0,
-            "build": { "phase": "done", "failure": null, "services": [web] },
+            "id": build["id"], "generation": build["generation"], "state": "stopped", "restarts": 0, "build": said,
         });
-        let mut report = SimAgent::report_body(desired.body["generation"].as_i64().unwrap(), json!([said]), json!([]));
+        let mut report = SimAgent::report_body(0, json!([said]), json!([]));
         report["agent_version"] = json!(node.version);
         loop {
             let answer = node.call("POST", "/agent/v1/report", Some(&report)).await;
@@ -81,7 +83,18 @@ impl Shop {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         builds::run(&app.state).await;
-        r.id_at("/id")
+    }
+
+    /// Somebody deploys the code, and its build says that `web` needs `needs`.
+    async fn builds(&self, auth: &Auth, environment: Uuid, more: Value, needs: Value) -> Uuid {
+        let (id, build) = self.begins(auth, environment, more).await;
+        let web = json!({
+            "name": "web", "state": "succeeded", "builder": "php", "framework": "Laravel", "runtime": "container",
+            "digest": format!("sha256:{}", "5e".repeat(32)), "image_bytes": 81_234_567, "port": 3000, "start": "serve",
+            "duration_ms": 84_211, "needs": needs,
+        });
+        self.ends(&build, json!({ "phase": "done", "failure": null, "services": [web] })).await;
+        id
     }
 
     async fn deploys(&self, environment: Uuid, needs: Value) -> Value {
@@ -101,6 +114,18 @@ impl Shop {
         r.assert(StatusCode::OK, "");
         let of = |v: &Value| (v["key"].as_str().unwrap().to_owned(), v["managed"] == true);
         r.body["data"].as_array().unwrap().iter().map(of).collect()
+    }
+
+    /// Those that builds see.
+    async fn seen(&self, environment: Uuid) -> Vec<String> {
+        let r = self.server.app.get(&format!("/v1/environments/{environment}/variables"), self.owner()).await;
+        r.assert(StatusCode::OK, "");
+        let all = r.body["data"].as_array().unwrap().iter().filter(|v| v["build"] == true);
+        all.map(|v| v["key"].as_str().unwrap().to_owned()).collect()
+    }
+
+    async fn sets(&self, auth: &Auth, environment: Uuid, name: &str, body: Value) -> Resp {
+        self.server.app.put(&format!("/v1/environments/{environment}/variables/{name}"), auth, body).await
     }
 
     /// What the container of a deployment that serves was started with.
@@ -146,7 +171,7 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     let first = shop.deploys(shop.production, laravel()).await;
     let made = OF_THE_DATABASE.into_iter().chain(["APP_KEY"]).collect::<Vec<_>>();
     let needs = json!({
-        "made": made, "database": "made", "disk": false,
+        "made": made, "database": "made", "disk": false, "build": [],
         "addons": [{ "slug": "redis", "variables": { "REDIS_URL": "url" } }],
         "variables": [{ "key": "MAIL_HOST", "example": "smtp.example.com" }],
     });
@@ -214,7 +239,8 @@ async fn what_somebody_has_set_stays() {
     let missing = ["DB_CONNECTION", "DB_DATABASE", "DB_PASSWORD", "DB_PORT", "DB_USERNAME"];
     let mut asked = vec![json!({ "key": "MAIL_HOST", "example": "smtp.example.com" })];
     asked.extend(missing.map(|key| json!({ "key": key, "example": "" })));
-    let needs = json!({ "made": [], "database": "there", "disk": false, "addons": [], "variables": asked });
+    let needs =
+        json!({ "made": [], "database": "there", "disk": false, "addons": [], "variables": asked, "build": [] });
     assert_eq!(d["needs"], needs, "it has a database elsewhere");
     shop.database(shop.production).await.assert(StatusCode::NOT_FOUND, "");
     assert_eq!(shop.container(&d).await["secret_env"]["APP_KEY"], "mine");
@@ -254,7 +280,7 @@ async fn a_preview_has_keys_of_its_own() {
     let shop = Shop::start().await;
     let app = &shop.server.app;
     let staging = app.create_environment(shop.owner(), shop.project, "staging").await;
-    shop.server.sets(staging, "GREETING", Some("hi")).await;
+    shop.sets(shop.owner(), staging, "GREETING", json!({ "value": "hi", "build": true })).await.ok();
     let before = shop.deploys(staging, laravel()).await;
     let settings = format!("/v1/projects/{}/deploy-settings", shop.project);
     app.patch(&settings, shop.owner(), json!({ "preview_variables_from": staging })).await.assert(StatusCode::OK, "");
@@ -263,9 +289,96 @@ async fn a_preview_has_keys_of_its_own() {
     let id = shop.builds(shop.owner(), shop.production, branch, laravel()).await;
     let preview = shop.ready(id).await;
     assert!(preview["needs"]["made"].as_array().unwrap().contains(&json!("APP_KEY")), "{preview}");
+    assert_eq!(shop.seen(preview["environment_id"].as_str().unwrap().parse().unwrap()).await, ["GREETING"]);
     let keys = [&before, &preview].map(async |d| shop.container(d).await["secret_env"].clone());
     let [of_staging, of_preview] = futures_util::future::join_all(keys).await.try_into().unwrap();
     assert_eq!(of_preview["GREETING"], "hi");
     assert_ne!(of_preview["APP_KEY"], of_staging["APP_KEY"]);
     assert_ne!(of_preview["DATABASE_URL"], of_staging["DATABASE_URL"]);
+}
+
+/// A build sees what a framework writes into its pages, what somebody has chosen, and what the project's file lists.
+#[tokio::test]
+async fn what_a_build_sees() {
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    for (name, value) in [("NEXT_PUBLIC_API", "https://api.example.com"), ("SENTRY", "s3cret"), ("STRIPE", "sk_1")] {
+        let r = shop.sets(owner, production, name, json!({ "value": value })).await;
+        assert_eq!((r.status, &r.body["build"]), (StatusCode::OK, &json!(name == "NEXT_PUBLIC_API")));
+    }
+    let versions = async || -> i64 {
+        let version = "SELECT variables FROM environment_versions WHERE environment_id = $1";
+        sqlx::query_scalar(version).bind(production).fetch_one(&app.owner_db).await.unwrap()
+    };
+    let version = versions().await;
+
+    let (id, first) = shop.begins(owner, production, json!({})).await;
+    let spec = &first["spec"];
+    assert_eq!(spec["build_env"], json!({ "NEXT_PUBLIC_API": "https://api.example.com" }));
+    assert_eq!(spec["build_env_unseen"], json!(["SENTRY", "STRIPE"]));
+    let stored: Value = sqlx::query_scalar("SELECT spec FROM instances WHERE id = $1::uuid")
+        .bind(first["id"].as_str().unwrap())
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(stored["build_env"], json!({}), "nothing of them is written down");
+
+    // Its file lists one of them: it begins again with that one, and nobody has to do anything.
+    let missed = |failure: &str, names: Value| {
+        let web = json!({ "name": "web", "state": "failed", "build_env": names });
+        json!({ "phase": "building", "failure": failure, "failure_detail": "exit code 1", "services": [web] })
+    };
+    shop.ends(&first, missed("build_env_missed", json!(["SENTRY", "DATABASE_URL", "NOWHERE", "a b", 7]))).await;
+    assert_eq!(shop.server.deployment(id).await["status"], "building");
+    let mut second = shop.build().await;
+    for _ in 0..100 {
+        if second.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        second = shop.build().await;
+    }
+    let second = second.expect("it begins again");
+    assert_ne!(second["id"], first["id"]);
+    let both = json!({ "NEXT_PUBLIC_API": "https://api.example.com", "SENTRY": "s3cret" });
+    assert_eq!((&second["spec"]["build_env"], &second["spec"]["build_env_unseen"]), (&both, &json!(["STRIPE"])));
+    assert_eq!(shop.seen(production).await, ["NEXT_PUBLIC_API", "SENTRY"]);
+    let audit = app.get(&format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id), owner).await.text;
+    assert!(audit.contains("oxarium.toml lists it for builds."), "{audit}");
+
+    // Of whoever has to wait for a yes nothing is given out before it: a build comes first.
+    let (_, token) = app.create_token(owner, shop.server.owner.workspace_id, &["deployments:write"], None).await;
+    shop.ends(&second, missed("build_failed", json!([]))).await;
+    let (id, asks) = shop.begins(&token, production, json!({})).await;
+    shop.ends(&asks, missed("build_env_missed", json!(["STRIPE"]))).await;
+    let refused = shop.server.deployment(id).await;
+    assert_eq!((&refused["status"], &refused["needs"]["build"]), (&json!("failed"), &json!(["STRIPE"])));
+    assert_eq!(shop.seen(production).await, ["NEXT_PUBLIC_API", "SENTRY"]);
+
+    // It fails, and its code reads one that builds do not see.
+    let (id, second) = shop.begins(owner, production, json!({})).await;
+    shop.ends(&second, missed("build_failed", json!(["STRIPE", "NOWHERE"]))).await;
+    let failed = shop.server.deployment(id).await;
+    assert_eq!((&failed["status"], &failed["status_message"]), (&json!("failed"), &json!("build_failed")));
+    assert_eq!(failed["needs"]["build"], json!(["STRIPE"]));
+    let r = shop.sets(owner, production, "STRIPE", json!({ "build": true })).await;
+    assert_eq!((r.status, &r.body["build"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(versions().await, version, "what runs has the same variables as before");
+    let (_, third) = shop.begins(owner, production, json!({})).await;
+    assert_eq!(third["spec"]["build_env"]["STRIPE"], "sk_1");
+    let marks = [&second, &third].map(|build| build["spec"]["build_env_mark"].as_str().unwrap().to_owned());
+    assert!(marks[0] != marks[1] && marks.iter().all(|mark| mark.len() == 16), "{marks:?}");
+
+    shop.sets(owner, production, "STRIPE", json!({})).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    shop.sets(owner, production, "NOWHERE", json!({ "build": true })).await.assert(StatusCode::NOT_FOUND, "");
+    // A token asks before it changes that in production.
+    let (_, token) = app.create_token(owner, shop.server.owner.workspace_id, &["variables:write"], None).await;
+    let asked = shop.sets(&token, production, "STRIPE", json!({ "build": false })).await;
+    asked.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(asked.body["resource"]["detail"], "builds do not see it");
+    assert_eq!(shop.seen(production).await, ["NEXT_PUBLIC_API", "SENTRY", "STRIPE"]);
+    app.post_empty(&format!("/v1/approvals/{}/approve", asked.id_at("/id")), owner).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.seen(production).await, ["NEXT_PUBLIC_API", "SENTRY"]);
+    let value = shop.sets(owner, production, "SENTRY", json!({ "value": "another" })).await;
+    assert_eq!(value.body["build"], true, "another value changes nothing about who sees it");
 }

@@ -8,6 +8,7 @@
 //! are computed here, digests and names are validated, the configuration
 //! file and the migrations go through the same checks as an API request.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,8 +19,10 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::compute::model::DeploymentNeeds;
 use crate::compute::needs::Wants;
 use crate::compute::{config, logs};
+use crate::crypto::{Aad, sha256};
 use crate::db::s3::S3Client;
 use crate::error::{AppError, AppResult};
 use crate::fleet::model::DesiredInstance;
@@ -32,6 +35,7 @@ use crate::service::deployments::{Built, BuiltService, builds_unavailable};
 use crate::service::previews::is_branch;
 use crate::service::{AuditCtx, git, repository};
 use crate::state::AppState;
+use crate::validation::is_variable_key;
 
 /// Compressed source archives above this are refused (`413`).
 pub const SOURCE_MAX_BYTES: u64 = 100 << 20;
@@ -53,6 +57,11 @@ const FAILURES: [&str; 7] = [
     "build_out_of_memory",
     "build_timeout",
 ];
+
+/// The project's file lists variables for its builds that this one was not given.
+const MISSED: &str = "build_env_missed";
+/// As many of them are said.
+const MAX_MISSED: usize = 40;
 
 /// Limits of a `build` instance by where it runs.
 struct Limits {
@@ -202,10 +211,31 @@ async fn complete(state: &AppState, b: &InstanceBuild, spec: &mut Value) -> AppR
         spec["source"]["url"] = json!(url.as_str());
     }
     spec["push"]["token"] = json!(crate::compute::registry::signer(state).await?.build_password(b.project_id)?);
+    add_variables(state, b.environment_id, spec).await?;
     if let Some(key) = b.artifacts_key.as_deref() {
         let url = bucket.as_ref().ok_or_else(builds_unavailable)?.presign_put(key, None, SPEC_VALID);
         spec["artifacts_url"] = json!(url.as_str());
     }
+    Ok(())
+}
+
+/// The variables of the environment that builds see, a mark that changes with them (a layer of the cache knows nothing
+/// of the secrets that it was built with), and the names of the others, so that a build can say which it misses.
+async fn add_variables(state: &AppState, environment_id: Uuid, spec: &mut Value) -> AppResult<()> {
+    let (mut seen, mut others, mut mark) = (serde_json::Map::new(), Vec::new(), String::new());
+    for v in repo::variables::for_a_build(&state.db, environment_id).await? {
+        let (Some(key_id), Some(blob)) = (v.value_key_id, v.value_sealed) else {
+            others.push(v.key);
+            continue;
+        };
+        let value = state.keyring.open(&key_id, &blob, Aad::Variable { environment_id, key: &v.key })?;
+        mark.push_str(&format!("{} {}\n", v.key, v.updated_at.unix_timestamp_nanos()));
+        seen.insert(v.key, json!(String::from_utf8_lossy(&value)));
+    }
+    let mark = data_encoding::HEXLOWER.encode(&sha256(format!("{environment_id}\n{mark}").as_bytes())[..8]);
+    spec["build_env_mark"] = if seen.is_empty() { Value::Null } else { json!(mark) };
+    spec["build_env"] = Value::Object(seen);
+    spec["build_env_unseen"] = json!(others);
     Ok(())
 }
 
@@ -359,9 +389,25 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
             let detail: String =
                 report.get("failure_detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect();
             if let Some(failure) = failure {
-                let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
                 bumped = remove_instance(&mut tx, &b).await?;
+                let missed = missed(&report);
+                // Who has to wait for a yes gets nothing more into a build before it: that yes comes after the build.
+                if failure == MISSED && !b.needs_approval && show(&mut tx, &b, &missed).await? {
+                    repo::builds::begin_again(&mut *tx, deployment_id).await?;
+                    tx.commit().await?;
+                    state.fleet.hub.publish_all(&bumped);
+                    kick(state);
+                    return Ok(());
+                }
+                let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
                 fail(&mut tx, &b, message, &detail).await?;
+                let all = repo::variables::for_a_build(&mut *tx, b.environment_id).await?;
+                let unseen = all.into_iter().filter(|v| v.value_sealed.is_none()).map(|v| v.key);
+                let build: Vec<String> = unseen.filter(|name| missed.contains(name)).collect();
+                if !build.is_empty() {
+                    let needs = DeploymentNeeds { build, ..DeploymentNeeds::default() };
+                    repo::compute::set_needs(&mut *tx, deployment_id, &needs).await?;
+                }
             } else if reported_done(Some(&report)) {
                 // The images exist: the deployment takes them (in its own
                 // transaction; object storage is read without locks held),
@@ -383,6 +429,32 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     tx.commit().await?;
     state.fleet.hub.publish_all(&bumped);
     Ok(())
+}
+
+/// The names that a build has missed: variables of its environment that builds do not see.
+fn missed(report: &Value) -> Vec<String> {
+    let services = report["services"].as_array().into_iter().flatten();
+    let names = services.flat_map(|service| service["build_env"].as_array().into_iter().flatten());
+    let names = names.filter_map(Value::as_str).filter(|name| is_variable_key(name)).map(str::to_owned);
+    names.collect::<BTreeSet<_>>().into_iter().take(MAX_MISSED).collect()
+}
+
+/// Lets builds see what the project's file lists for them. `false`: they saw all of it before.
+async fn show(conn: &mut sqlx::PgConnection, b: &BuildRow, names: &[String]) -> AppResult<bool> {
+    let shown = repo::variables::show_to_builds(&mut *conn, b.environment_id, names).await?;
+    let ctx = AuditCtx { reason: Some("oxarium.toml lists it for builds.".into()), ..AuditCtx::system() };
+    for name in &shown {
+        let event = ctx
+            .event(Some(b.workspace_id), "variable.set")
+            .resource(Resource { kind: "variable", id: None, name })
+            .project(b.project_id)
+            .meta(json!({
+                "environment_id": b.environment_id, "deployment_id": b.deployment_id, "key": name, "created": false,
+                "build": true,
+            }));
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
+    Ok(!shown.is_empty())
 }
 
 /// What the builder says it took: the deployment shows it, and a linked repository learns from it what its link has

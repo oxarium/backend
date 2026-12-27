@@ -247,6 +247,9 @@ pub struct DeploymentNeeds {
     pub addons: Vec<NeededAddon>,
     /// What its example of a `.env` lists and the environment does not have.
     pub variables: Vec<NeededVariable>,
+    /// Of a build that failed: what its code reads and the environment has, but builds do not see.
+    #[serde(default)]
+    pub build: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

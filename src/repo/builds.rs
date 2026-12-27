@@ -21,9 +21,10 @@ pub struct BuildRow {
     pub instance_state: Option<String>,
     pub queued_at: Option<OffsetDateTime>,
     pub started_at: Option<OffsetDateTime>,
-    /// The deployment's status, and the commit it shows.
+    /// The deployment's status, the commit it shows, and whether somebody has to say yes before it is released.
     pub status: String,
     pub git: Option<Value>,
+    pub needs_approval: bool,
 }
 
 pub struct NewBuild<'a> {
@@ -73,7 +74,7 @@ pub async fn lock(conn: &mut PgConnection, deployment_id: Uuid) -> Result<Option
     sqlx::query_as(
         "SELECT b.deployment_id, b.workspace_id, b.project_id, b.environment_id, b.source, b.state, \
                 b.location, b.instance_id, b.node_id, b.artifacts_key, b.report, b.instance_state, \
-                b.queued_at, b.started_at, d.status, d.git \
+                b.queued_at, b.started_at, d.status, d.git, d.needs_approval \
          FROM builds b JOIN deployments d ON d.id = b.deployment_id \
          WHERE b.deployment_id = $1 FOR UPDATE OF b",
     )
@@ -230,6 +231,19 @@ pub async fn set_git(db: impl PgExecutor<'_>, deployment_id: Uuid, git: &Value) 
         .map(|_| ())
 }
 
+/// Puts a build that runs back to its beginning: something that it needs is there now.
+pub async fn begin_again(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE builds SET state = 'queued', queued_at = now(), location = NULL, instance_id = NULL, node_id = NULL, \
+                           artifacts_key = NULL, artifacts = NULL, report = NULL, instance_state = NULL, \
+                           started_at = NULL WHERE deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 pub async fn finish(db: impl PgExecutor<'_>, deployment_id: Uuid, state: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE builds SET state = $2, finished_at = now(), artifacts = NULL WHERE deployment_id = $1")
         .bind(deployment_id)
@@ -277,6 +291,7 @@ pub async fn report_failure(db: impl PgExecutor<'_>, instance_id: Uuid, report: 
 pub struct InstanceBuild {
     pub instance_id: Uuid,
     pub project_id: Uuid,
+    pub environment_id: Uuid,
     pub source: Value,
     pub artifacts_key: Option<String>,
     pub report: Option<Value>,
@@ -284,7 +299,7 @@ pub struct InstanceBuild {
 
 pub async fn of_instances(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<InstanceBuild>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT instance_id, project_id, source, artifacts_key, report FROM builds \
+        "SELECT instance_id, project_id, environment_id, source, artifacts_key, report FROM builds \
          WHERE instance_id = ANY($1) AND state = 'building'",
     )
     .bind(ids)
