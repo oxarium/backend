@@ -1062,6 +1062,42 @@ async fn tokens_on_production_wait_for_approval() {
 /// When the new instances do not fit next to the old ones, or the service
 /// asks for it, the release recreates: the router holds the requests while
 /// the old set goes and the new one starts.
+/// One that listens on a port of its own is told at once. One that may only be slow has its time.
+#[tokio::test]
+async fn why_an_app_never_got_ready() {
+    let c = Cluster::start().await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "Shop").await;
+    let tried = async |version: u8, message: &'static str| {
+        let r = c.deploy(&c.owner.auth, prod, json!({ "web": image("web", version) }), Some(WEB_ONLY)).await;
+        r.assert(StatusCode::CREATED, "");
+        c.settle().await;
+        let desired = c.desired(&c.node).await;
+        c.fault(&instances(&desired)[0]["id"], "starting", None, message);
+        c.run(&c.node).await;
+        c.settle().await;
+        uuid_at(&r.body, "/id")
+    };
+    let ended = async |id: Uuid, why: &str| {
+        let d = c.deployment(id).await;
+        assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+        assert_eq!(d["status_detail"], why);
+    };
+    let elsewhere = "start_timeout: not ready within 60s: nothing listens on port 8080, but on 3000; restarting in 1s";
+    let d1 = tried(1, elsewhere).await;
+    ended(d1, "service `web`: not ready within 60s: nothing listens on port 8080, but on 3000").await;
+
+    let d2 = tried(2, "start_timeout: not ready within 60s: nothing listens on port 8080").await;
+    assert_eq!(c.deployment(d2).await["status"], "releasing");
+    for later in [
+        "UPDATE deployment_services SET phase_since = phase_since - interval '181 seconds' WHERE phase = 'starting'",
+        "UPDATE compute_attention SET due_at = now()",
+    ] {
+        sqlx::query(later).execute(&c.app.owner_db).await.unwrap();
+    }
+    c.settle().await;
+    ended(d2, "service `web` was not ready within 60s: nothing listens on port 8080").await;
+}
+
 #[tokio::test]
 async fn recreate_when_the_new_set_does_not_fit() {
     // Room for one free instance (250 m), not for two.

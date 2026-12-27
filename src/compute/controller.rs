@@ -1455,17 +1455,17 @@ fn service_state(
     let mine: Vec<&AppInstanceRow> = world.instances.iter().filter(mine).collect();
     let since = s.phase_since.unwrap_or(cx.now);
     let mut timeout_s = config.start_timeout_s();
-    let mut late = "did not pass its health check";
+    let mut has_not = "did not pass its health check";
     let patience = since + time::Duration::seconds(i64::from(release::PATIENCE_S));
     if let Some(compose) = config.compose.as_deref() {
         let after = compose.waits_for.iter().filter_map(|wait| Some((*named.get(&*wait.service)?, wait.until)));
         state.after = Some(after.collect());
         if compose.job {
             timeout_s = u32::try_from(cx.state.config.compute.release_command_timeout.as_secs()).unwrap_or(timeout_s);
-            late = "did not come to its end";
+            has_not = "did not come to its end";
         } else if compose.retries.is_none() {
             timeout_s = timeout_s.max(release::PATIENCE_S);
-            late = if s.kind.routed() { "did not open its port" } else { "did not start" };
+            has_not = if s.kind.routed() { "did not open its port" } else { "did not start" };
         }
     }
     if config.keeps() {
@@ -1490,11 +1490,7 @@ fn service_state(
     }
     state.deadline =
         s.phase_since.map(|t| t + time::Duration::seconds(i64::from(timeout_s)) + release::PLACEMENT_GRACE);
-    state.late = format!("{late} within {timeout_s} s");
-    if let (Some(_), Some(last)) = (&config.compose, last) {
-        state.late.push_str(": ");
-        state.late.extend(last.chars().take(1500));
-    }
+    state.late = release::late(has_not, timeout_s, last);
     state
 }
 

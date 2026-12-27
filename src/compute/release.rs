@@ -60,6 +60,27 @@ pub enum Observed {
     },
 }
 
+/// How an agent begins to say that an app was not ready in time.
+const NOT_READY: &str = "start_timeout: ";
+
+/// What an agent says of an instance that did not start well, without what is only for itself.
+fn said(message: &str) -> &str {
+    // Its agent starts it again. With the deployment it goes.
+    let message = message.rsplit_once("; restarting in ").map_or(message, |(why, _)| why);
+    ["crash_loop: ", NOT_READY].iter().find_map(|code| message.strip_prefix(code)).unwrap_or(message)
+}
+
+/// How a service has failed that was not ready in its time. `last`: what its agent has said last.
+pub fn late(what: &str, seconds: u32, last: Option<&str>) -> String {
+    let text = match last {
+        // With the time that it was given.
+        Some(last) if last.starts_with(NOT_READY) => format!("was {}", said(last)),
+        Some(last) => format!("{what} within {seconds} s: {}", said(last)),
+        None => format!("{what} within {seconds} s"),
+    };
+    text.chars().take(1600).collect()
+}
+
 /// Reads an instance report for the health gate. `current`: the report is
 /// about the instance's current generation.
 pub fn observe(
@@ -74,6 +95,10 @@ pub fn observe(
     }
     match (state, kind) {
         ("failed", _) => Observed::Failed { message: message.map(str::to_owned) },
+        // It runs and listens where nobody asks. The next try would end like this one.
+        ("starting", _) if message.is_some_and(|m| m.starts_with(NOT_READY) && m.contains(", but on ")) => {
+            Observed::Failed { message: message.map(str::to_owned) }
+        }
         // A cron service keeps no container: accepted once the agent has it.
         ("running" | "stopped" | "sleeping", ServiceKind::Cron) => Observed::Ready,
         // It slept, so it had started and passed its check.
@@ -175,9 +200,7 @@ pub enum Step {
 }
 
 fn failure(service: &ServiceState, message: Option<&str>) -> Step {
-    let text = message.unwrap_or("the instance failed to start");
-    // Its agent would start it again. With the deployment it goes.
-    let text = text.rsplit_once("; restarting in ").map_or(text, |(why, _)| why);
+    let text = said(message.unwrap_or("the instance failed to start"));
     let pull = text.to_ascii_lowercase().contains("pull");
     Step::Fail {
         message: if pull { "image_pull_failed" } else { "unhealthy" },
@@ -386,9 +409,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        web.new = vec![failed("start_timeout: nothing listens on port 8080; restarting in 1s")];
-        let Step::Fail { detail, .. } = next(std::slice::from_ref(&web), now()) else { panic!("it goes on") };
-        assert_eq!(detail, "service `s2`: start_timeout: nothing listens on port 8080");
+        for (message, text) in [
+            ("crash_loop: exited with code 1 (5 failures); restarting in 60s", "exited with code 1 (5 failures)"),
+            (ELSEWHERE, "not ready within 60s: nothing listens on port 8080, but on 3000"),
+        ] {
+            web.new = vec![failed(message)];
+            let Step::Fail { detail, .. } = next(std::slice::from_ref(&web), now()) else { panic!("it goes on") };
+            assert_eq!(detail, format!("service `s2`: {text}"));
+        }
         web.new = vec![failed("image pull failed: manifest unknown")];
         assert!(matches!(next(std::slice::from_ref(&web), now()), Step::Fail { message: "image_pull_failed", .. }));
 
@@ -404,6 +432,24 @@ mod tests {
         // Ready at the deadline still passes.
         web.new = vec![Observed::Ready];
         assert_eq!(next(std::slice::from_ref(&web), now()), Step::Healthy(vec![web.service_id]));
+    }
+
+    /// Of an app with a port of its own.
+    const ELSEWHERE: &str =
+        "start_timeout: not ready within 60s: nothing listens on port 8080, but on 3000; restarting in 1s";
+
+    #[test]
+    fn one_that_starts_again_and_again() {
+        let sees = |message: &str| observe(ServiceKind::Web, true, "starting", None, Some(message));
+        assert_eq!(sees(ELSEWHERE), failed(ELSEWHERE));
+        // It may only be slow.
+        let slow = "start_timeout: not ready within 60s: nothing listens on port 8080";
+        assert_eq!(sees(slow), Observed::Waiting);
+        let what = "did not pass its health check";
+        assert_eq!(late(what, 70, None), "did not pass its health check within 70 s");
+        assert_eq!(late(what, 70, Some(slow)), "was not ready within 60s: nothing listens on port 8080");
+        let ends = "exited with code 1; restarting in 4s";
+        assert_eq!(late(what, 70, Some(ends)), "did not pass its health check within 70 s: exited with code 1");
     }
 
     #[test]

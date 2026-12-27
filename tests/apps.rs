@@ -333,8 +333,8 @@ async fn a_version_that_does_not_start_leaves_the_one_before() {
 #[tokio::test]
 async fn an_app_that_crashes_at_its_start_is_given_time() {
     let server = Server::start().await;
-    let why = "crash_loop: exited with code 1 (5 failures in 10 minutes)";
-    let crashes = json!({ "state": "failed", "healthy": null, "message": why });
+    let why = "exited with code 1 (5 failures in 10 minutes)";
+    let crashes = json!({ "state": "failed", "healthy": null, "message": format!("crash_loop: {why}") });
     let crashing = async |deployment: Uuid| {
         for _ in 0..12 {
             server.settle().await;
@@ -400,8 +400,9 @@ services:
 #[tokio::test]
 async fn what_has_done_its_work_is_not_started_again() {
     let server = Server::start().await;
-    let why = "crash_loop: exited with code 1 (5 failures in 10 minutes); restarting in 60s";
-    let fails = json!({ "state": "failed", "healthy": null, "message": why });
+    let why = "exited with code 1 (5 failures in 10 minutes)";
+    let message = format!("crash_loop: {why}; restarting in 60s");
+    let fails = json!({ "state": "failed", "healthy": null, "message": message });
     let ends = json!({ "state": "stopped", "healthy": null, "app": { "exit_code": 0 } });
     let says = |name, how: &Value| server.goes.lock().unwrap().insert(name, how.clone());
     let failing = async || {
