@@ -161,7 +161,8 @@ async fn app_record(state: &AppState) -> AppResult<Option<AppRecord>> {
 
 /// `true` when the instance has a GitHub App (`Meta.features: github`).
 pub async fn registered(state: &AppState) -> bool {
-    matches!(repo::registry::secret(&state.db, APP_SECRET).await, Ok(Some(_)))
+    let look = || async { repo::registry::secret(&state.db, APP_SECRET).await.map(|app| app.is_some()) };
+    state.github_app.get_or_load((), look).await.unwrap_or(false)
 }
 
 fn public(app: &AppRecord) -> GithubApp {
@@ -262,6 +263,7 @@ pub async fn register_app(
     let plain = serde_json::to_vec(&record).map_err(AppError::internal)?;
     let sealed = state.keyring.seal(&plain, Aad::InstanceSecret { name: APP_SECRET })?;
     repo::github::put_secret(&state.db, APP_SECRET, &sealed).await?;
+    state.github_app.remove(&());
     repo::audit::insert(
         &state.db,
         &AuditCtx::from_caller(caller)
@@ -278,6 +280,7 @@ pub async fn delete_app(state: &AppState, caller: &Caller, confirm_name: Option<
         return Err(AppError::field("confirm_name", "mismatch"));
     }
     repo::github::delete_secret(&state.db, APP_SECRET).await?;
+    state.github_app.remove(&());
     repo::audit::insert(
         &state.db,
         &AuditCtx::from_caller(caller).event(None, "github.app_removed").meta(json!({ "slug": app.slug })),

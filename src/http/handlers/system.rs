@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 
 use crate::compute::builders::CannotBuild;
+use crate::compute::builds;
 use crate::config::Edition;
 use crate::models::Meta;
 use crate::state::AppState;
@@ -79,11 +80,12 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
 
 pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
     let mut features = features(&state.config);
-    let builds = crate::compute::builds::offer(&state).await.ok();
-    if builds.as_ref().is_some_and(|offer| offer.upload.is_ok()) {
+    let look = || async { builds::offer(&state).await.map(|offer| (offer.upload.is_ok(), offer.git)) };
+    let (uploads, git) = state.fleet.builds.get_or_load((), look).await.ok().unzip();
+    if uploads == Some(true) {
         features.push("builds");
     }
-    if builds.as_ref().is_some_and(|offer| offer.git.is_ok()) {
+    if git == Some(Ok(())) {
         features.push("git");
     }
     features
@@ -101,6 +103,6 @@ pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
         registry_host,
         console_url: state.config.public_dashboard_url.clone(),
         features,
-        cannot_build: builds.and_then(|offer| offer.git.err()).map(CannotBuild::as_str),
+        cannot_build: git.and_then(Result::err).map(CannotBuild::as_str),
     })
 }

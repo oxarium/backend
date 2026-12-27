@@ -83,6 +83,8 @@ pub struct AppInner {
     pub fleet: Fleet,
     pub databases: crate::db::Databases,
     pub compute: crate::compute::Compute,
+    /// Whether there is a GitHub App, cached: every page of the console asks (`GET /v1/meta`).
+    pub github_app: TtlCache<(), bool>,
     /// End-user sign-in: caches of sign-in hosts, signing keys and clients.
     pub enduser: crate::enduser::EndUser,
     /// The webhook delivery worker's wake-up and attempt slots.
@@ -193,6 +195,7 @@ impl AppState {
             fleet,
             databases,
             compute: crate::compute::Compute::default(),
+            github_app: TtlCache::new(AUTH_CACHE_TTL, 1),
             enduser,
             webhooks: crate::webhooks::Webhooks::default(),
             alerts: Default::default(),

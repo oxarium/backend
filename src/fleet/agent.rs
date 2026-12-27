@@ -961,7 +961,8 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     // connections in a database's pool. What has found no room there is looked at again.
     let (cpus, memory) = (outcome.cpu_millis, outcome.memory_bytes);
     let more_or_less_cpus = cpus.0 != cpus.1;
-    if more_or_less_cpus || memory.0 != memory.1 {
+    let another_size = more_or_less_cpus || memory.0 != memory.1;
+    if another_size {
         tracing::info!(
             hostname = %outcome.hostname, %node_id, cpu_millis = cpus.1, cpu_millis_before = cpus.0,
             memory_bytes = memory.1, memory_bytes_before = memory.0,
@@ -1035,7 +1036,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     if builds_changed {
         crate::compute::builds::kick(state);
     }
-    if outcome.old_status == NodeStatus::Joining {
+    if another_size || outcome.old_status == NodeStatus::Joining {
         state.fleet.forget_node(node_id);
     }
     Ok(ReportResponse { server_time: OffsetDateTime::now_utc(), report_interval_seconds: REPORT_INTERVAL_SECONDS })

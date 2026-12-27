@@ -557,6 +557,35 @@ async fn an_old_agent_and_a_small_server_build_nothing() {
     }
 }
 
+/// Every page of the console asks what is built here, so that is remembered for a moment. When a server is another
+/// one, the next answer says so.
+#[tokio::test]
+async fn what_is_built_here_follows_the_server_at_once() {
+    let s = &Server::with("0.8.0-sim", 968, &[("OXARIUM_EDITION", "cloud")]).await;
+    let (app, node) = (&s.app, format!("/v1/admin/nodes/{}", s.node.node_id.unwrap()));
+    let cannot = async || {
+        let meta = app.get("/v1/meta", &Auth::None).await;
+        let git = meta.body["features"].as_array().unwrap().contains(&json!("git"));
+        assert_eq!(git, meta.body["cannot_build"].is_null(), "{}", meta.text);
+        assert_eq!(app.state.fleet.builds.len(), 1, "it is remembered");
+        meta.body["cannot_build"].clone()
+    };
+    assert_eq!(cannot().await, "too_small");
+
+    // It is started again with more memory.
+    let mut said = SimAgent::report_body(0, json!([]), json!([]));
+    said["agent_version"] = json!(s.node.version);
+    said["capacity"] = json!({ "cpu_millis": 4000, "memory_bytes": 4_i64 << 30, "disk_bytes": 100_i64 << 30 });
+    s.node.call("POST", "/agent/v1/report", Some(&said)).await.assert(200, "");
+    assert_eq!(cannot().await, Value::Null);
+
+    // Somebody takes it out of service, which there is in the cloud only, and puts it back.
+    for (action, why) in [("cordon", json!("no_server")), ("uncordon", Value::Null)] {
+        app.post_empty(&format!("{node}/{action}"), &s.owner.auth).await.assert(StatusCode::OK, "");
+        assert_eq!(cannot().await, why, "{action}");
+    }
+}
+
 /// One server with 2 GB: a build gets a part of its memory, and never more than is free. It waits for that, and as
 /// long as others are built before it.
 #[tokio::test]
