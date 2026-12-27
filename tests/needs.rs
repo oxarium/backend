@@ -642,6 +642,12 @@ async fn several_apps_are_a_choice() {
     let apps = json!([shown("docs", "Astro"), shown("web", "Next.js"), worker]);
     assert_eq!(d["choice"], json!({ "service_name": "web", "apps": apps }));
     assert!(set_up(&shop).await.is_empty());
+    let left = async || {
+        let services = app.get(&format!("/v1/projects/{}/services", shop.project), owner).await;
+        let found = services.body["found"].as_array().unwrap().iter();
+        found.map(|app| app["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(left().await, ["docs", "web", "mailer"]);
 
     // Only what was found can be chosen, and only for something that is built.
     let path = format!("/v1/environments/{production}/deployments");
@@ -671,7 +677,9 @@ async fn several_apps_are_a_choice() {
     assert_eq!(audit.matches("service.created").count(), 2, "{audit}");
 
     // Another one can follow, and nothing happens to those that are there.
+    assert_eq!(left().await, ["docs"]);
     shop.begins(owner, production, json!({ "apps": ["docs", "web"] })).await;
+    assert!(left().await.is_empty());
     assert_eq!(set_up(&shop).await, [service("docs", "web", "apps/docs", None), mailer, web]);
 }
 
@@ -683,6 +691,7 @@ async fn a_service_that_is_there_becomes_one_of_the_apps() {
     let services = format!("/v1/projects/{}/services", shop.project);
     let web = json!({ "name": "web", "kind": "web", "config": { "port": 4000 } });
     app.post(&services, owner, web).await.assert(StatusCode::CREATED, "");
+    assert_eq!(app.get(&services, owner).await.body["found"], json!([]));
     let (_, build) = shop.begins(owner, production, json!({})).await;
     shop.ends(&build, several(&[found("docs", "Astro"), found("shop", "Next.js")])).await;
     shop.begins(owner, production, json!({ "apps": ["shop", "docs"] })).await;

@@ -62,7 +62,7 @@ pub async fn list_services(
     Auth(caller): Auth,
     Path(project_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(DataList { data: compute::list_services(&state, &caller, path_id(&project_id)?).await? }))
+    Ok(Json(compute::list_services(&state, &caller, path_id(&project_id)?).await?))
 }
 
 pub async fn create_service(
