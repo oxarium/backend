@@ -9,6 +9,7 @@ mod common;
 use common::http_router::Routes;
 use common::s3::{BUCKET, FakeS3};
 use common::server::{Containers, DATABASES, Server, digest, disks_of, image, storage};
+use common::web::Answer;
 use common::{Auth, Resp};
 use http::StatusCode;
 use oxarium_backend::apps::backups;
@@ -627,6 +628,23 @@ async fn an_update_can_be_canceled_while_it_waits() {
     cancel(update).await.assert(StatusCode::CONFLICT, "deployment_in_progress");
     let d = server.finish(update).await;
     assert_eq!(d["status"], "ready", "{d}");
+}
+
+#[tokio::test]
+async fn a_registry_that_takes_no_more_costs_nobody_their_turns() {
+    let server = Server::start().await;
+    let one = |n: usize| format!("  s{n}:\n    image: REGISTRY/acme/s{n}:1\n    mem_limit: 32m\n");
+    let file = server.file(&format!("services:\n{}", (1..=30).map(one).collect::<String>()));
+    server.registry.on(|_| Answer::empty(429));
+    // A person may have 90 looked up at once.
+    let path = format!("/v1/workspaces/{}/apps/check", server.owner.workspace_id);
+    for _ in 0..4 {
+        let r = server.app.post(&path, &server.owner.auth, json!({ "compose": file })).await;
+        r.assert(StatusCode::OK, "");
+        let said = r.body["errors"].as_array().unwrap();
+        let too_many = |e: &&Value| e["message"].as_str().unwrap().contains("takes no more requests");
+        assert_eq!(said.iter().filter(too_many).count(), 30, "{}", r.text);
+    }
 }
 
 #[tokio::test]

@@ -146,7 +146,10 @@ async fn a_tag_leads_to_its_version_for_this_platform() {
 
 #[tokio::test]
 async fn an_image_that_cannot_be_had_says_why() {
-    let web = FakeWeb::start().await;
+    // Each of the two that take no more requests is left alone then.
+    let (web, busy, mirror) = (FakeWeb::start().await, FakeWeb::start().await, FakeWeb::start().await);
+    busy.on(|_| Answer::empty(429));
+    mirror.on(|_| Answer::empty(429).header("docker-ratelimit-source", "203.0.113.7"));
     let mut files = Files::default();
     let arm = files.image("arm/x", &json!({ "os": "linux", "architecture": "arm64", "variant": "v8" }));
     files.tag("arm/x/manifests", "latest", &arm);
@@ -160,8 +163,6 @@ async fn an_image_that_cannot_be_had_says_why() {
             .header("www-authenticate", format!("Bearer realm=\"http://{own}/token/none/\",service=\"x\"")),
         "none" => Answer::json(403, json!({ "errors": [{ "code": "DENIED" }] })),
         "basic" => Answer::empty(401).header("www-authenticate", "Basic realm=\"x\""),
-        "busy" => Answer::empty(429),
-        "mirror" => Answer::empty(429).header("docker-ratelimit-source", "203.0.113.7"),
         "changed" => Answer::json(200, json!({ "manifests": [] })),
         "page" => Answer { status: 200, headers: Vec::new(), body: b"<html></html>".to_vec() },
         "around" => Answer::empty(307).header("location", seen.path.clone()),
@@ -169,7 +170,7 @@ async fn an_image_that_cannot_be_had_says_why() {
         "long" => Answer { status: 200, headers: Vec::new(), body: vec![b' '; (1 << 20) + 1] },
         _ => files.answer(seen),
     });
-    let app = app(&[&web]).await;
+    let app = app(&[&web, &busy, &mirror]).await;
     let changed = format!("changed/x@{}", digest(b"what was there"));
     let cases = [
         ("private/x", LookupError::NotFound),
@@ -186,8 +187,13 @@ async fn an_image_that_cannot_be_had_says_why() {
         ("broken/x", LookupError::Unreachable("it has a problem of its own")),
         ("long/x", LookupError::Unreachable("its answer is too long")),
     ];
+    let host_of = |text: &str| match text {
+        "busy/x" => &busy.host,
+        "mirror/x" => &mirror.host,
+        _ => &web.host,
+    };
     let mut images: Vec<ImageRef> =
-        cases.iter().map(|(text, _)| ImageRef::parse(&format!("{}/{text}", web.host)).unwrap()).collect();
+        cases.iter().map(|(text, _)| ImageRef::parse(&format!("{}/{text}", host_of(text))).unwrap()).collect();
     // Nobody may send this server into its own network.
     images.push(ImageRef::parse("10.1.2.3/acme/x").unwrap());
     let mut why: Vec<LookupError> = cases.into_iter().map(|(_, why)| why).collect();
@@ -203,6 +209,34 @@ async fn an_image_that_cannot_be_had_says_why() {
         let sentence = error.to_string();
         assert!(!sentence.contains("127.0.0.1") && !sentence.contains("/x"), "no word of the file: {sentence}");
     }
+}
+
+#[tokio::test]
+async fn a_registry_that_takes_no_more_is_left_alone() {
+    let (web, other) = (FakeWeb::start().await, FakeWeb::start().await);
+    let mut files = Files::default();
+    let digest = files.image("acme/x", &json!({ "os": "linux", "architecture": "amd64" }));
+    files.tag("acme/x/manifests", "latest", &digest);
+    for web in [&web, &other] {
+        let files = files.clone();
+        web.on(move |seen| files.answer(seen));
+    }
+    let app = app(&[&web, &other]).await;
+    let image = |web: &FakeWeb, rest: &str| ImageRef::parse(&format!("{}/acme/x{rest}", web.host)).unwrap();
+    let (tagged, known) = (image(&web, ":latest"), image(&web, &format!("@{digest}")));
+    assert!(resolve(&app.state, std::slice::from_ref(&known)).await[0].is_ok());
+
+    web.on(|_| Answer::empty(429));
+    let before = asked(&web).len();
+    let too_many = LookupError::TooMany { docker_hub: false };
+    for _ in 0..3 {
+        let found = resolve(&app.state, &[tagged.clone(), known.clone(), image(&other, ":latest")]).await;
+        assert_eq!(found[0], Err(too_many.clone()));
+        assert!(found[1].is_ok() && found[2].is_ok(), "one that needs no request, and one of another registry");
+    }
+    assert_eq!(asked(&web).len(), before + 1, "it is asked once, and then no more");
+    let refused = |image: &ImageRef| app.state.compute.images.refused(image);
+    assert_eq!((refused(&tagged), refused(&known)), (Some(too_many), None));
 }
 
 /// Asks the public registries themselves.

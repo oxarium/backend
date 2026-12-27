@@ -59,14 +59,14 @@ pub async fn look_up(
             found.insert(text, Err(("image_not_found", "This is no name of an image".to_owned())));
             continue;
         };
-        match known.get(&image) {
-            Some(resolved) => {
-                found.insert(text, Ok(of(text, &image, resolved)));
-            }
-            None => {
-                asked.push(text);
-                images.push(image);
-            }
+        if let Some(resolved) = known.get(&image) {
+            found.insert(text, Ok(of(text, &image, resolved)));
+        } else if let Some(why) = state.compute.images.refused(&image) {
+            // Nobody asks for it now, so it does not count.
+            found.insert(text, Err((why.code(), why.to_string())));
+        } else {
+            asked.push(text);
+            images.push(image);
         }
     }
     let count = u32::try_from(images.len()).unwrap_or(u32::MAX);

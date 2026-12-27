@@ -44,6 +44,10 @@ const KNOWN_FOR: Duration = Duration::from_secs(24 * 3600);
 const KNOWN_MAX: usize = 512;
 /// An image with more words than a usual one is asked for each time.
 const KNOWN_WORDS_MAX: usize = 4 * 1024;
+/// A registry that takes no more requests is left alone for so long: a page that shows an app asks for its images again
+/// and again.
+const BUSY_FOR: Duration = Duration::from_secs(60);
+const BUSY_MAX: usize = 64;
 /// All words of an image that are kept, and what else of it is.
 const WORDS_MAX: usize = 32 * 1024;
 const VOLUMES_MAX: usize = 32;
@@ -92,10 +96,15 @@ impl ImageRef {
         valid.then(|| Self { host, repository, tag: tag.map(str::to_owned), digest: digest.map(str::to_owned) })
     }
 
+    /// Without its tag and its digest.
+    fn name(&self) -> String {
+        format!("{}/{}", self.host, self.repository)
+    }
+
     /// The image with the digest that was found for it, as a deployment keeps it.
     pub fn at(&self, digest: &str) -> String {
         let tag = self.tag.as_deref().map(|tag| format!(":{tag}")).unwrap_or_default();
-        format!("{}/{}{tag}@{digest}", self.host, self.repository)
+        format!("{}{tag}@{digest}", self.name())
     }
 }
 
@@ -219,12 +228,28 @@ impl std::error::Error for LookupError {}
 pub struct Images {
     /// Images by their names and the digests that their registries gave for them.
     known: TtlCache<(String, String), Resolved>,
+    /// The registries that take no more requests for now, by their hosts, and whether that is Docker Hub's word.
+    busy: TtlCache<String, bool>,
     turns: Semaphore,
 }
 
 impl Default for Images {
     fn default() -> Self {
-        Self { known: TtlCache::new(KNOWN_FOR, KNOWN_MAX), turns: Semaphore::new(AT_A_TIME_ALL) }
+        Self {
+            known: TtlCache::new(KNOWN_FOR, KNOWN_MAX),
+            busy: TtlCache::new(BUSY_FOR, BUSY_MAX),
+            turns: Semaphore::new(AT_A_TIME_ALL),
+        }
+    }
+}
+
+impl Images {
+    /// What the image's registry has just said when it takes no more requests, unless this one needs none: then nobody
+    /// has to ask it.
+    pub fn refused(&self, image: &ImageRef) -> Option<LookupError> {
+        let docker_hub = self.busy.get(&image.host)?;
+        let is_known = |digest: &String| self.known.get(&(image.name(), digest.clone())).is_some();
+        (!image.digest.as_ref().is_some_and(is_known)).then_some(LookupError::TooMany { docker_hub })
     }
 }
 
@@ -261,6 +286,9 @@ struct Lookup<'a> {
 
 impl Lookup<'_> {
     async fn run(mut self) -> Result<Resolved, LookupError> {
+        if let Some(why) = self.state.compute.images.refused(self.image) {
+            return Err(why);
+        }
         let tag = self.image.tag.as_deref().unwrap_or("latest");
         let mut digest = self.image.digest.clone();
         if digest.is_none() {
@@ -269,7 +297,7 @@ impl Lookup<'_> {
             digest = head.header("docker-content-digest").filter(|digest| is_digest(digest)).map(str::to_owned);
         }
         let known = &self.state.compute.images.known;
-        let mut key = (format!("{}/{}", self.image.host, self.image.repository), digest.unwrap_or_default());
+        let mut key = (self.image.name(), digest.unwrap_or_default());
         if let Some(found) = known.get(&key) {
             return Ok(found);
         }
@@ -373,6 +401,8 @@ impl Lookup<'_> {
             429 => {
                 // Others have their images there under a name of their own.
                 let docker_hub = self.image.host == DOCKER_HUB || answer.header("docker-ratelimit-source").is_some();
+                let busy = &self.state.compute.images.busy;
+                busy.insert_if_epoch(busy.epoch(), self.image.host.clone(), docker_hub);
                 LookupError::TooMany { docker_hub }
             }
             400..=499 => LookupError::NotFound,
