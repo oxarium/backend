@@ -1,18 +1,22 @@
 //! The HTTP listener: the process's connections, their limits, and how they end when it stops.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use hyper::body::{Body, Incoming};
 use hyper::header::{CONNECTION, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
 use crate::MAX_CONNECTIONS;
+use crate::budget::Ledger;
 use crate::server::{Connect, Service};
 
 /// A request's head must arrive within this.
@@ -63,17 +67,15 @@ pub async fn serve<C: Connect>(listener: TcpListener, service: Arc<Service<C>>, 
         tokio::spawn(async move {
             let _permit = permit;
             let tcp = service.stream(tcp);
-            let ledger = tcp.ledger();
-            let known = ledger.clone();
-            let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                ledger.begins(&mut req);
+            let known = tcp.ledger();
+            let svc = in_turn(tcp.ledger(), move |req| {
                 let (service, leaving) = (service.clone(), leaving.clone());
                 async move {
                     let mut answer = service.handle(req).await?;
                     if leaving.load(Ordering::Relaxed) {
                         answer.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
                     }
-                    Ok::<_, std::convert::Infallible>(answer)
+                    Ok::<_, Infallible>(answer)
                 }
             });
             let conn = http1::Builder::new()
@@ -101,4 +103,90 @@ pub async fn serve<C: Connect>(listener: TcpListener, service: Arc<Service<C>>, 
     drop(listener);
     let _ = stopped.send(true);
     let _ = tokio::time::timeout(STOP_GRACE, open.acquire_many(MAX_CONNECTIONS)).await;
+}
+
+/// What the requests of a connection are served with: each begins in the connection's ledger as soon as its head is
+/// there, and `answer` looks at it when the answers before it have left.
+fn in_turn<A, B>(
+    ledger: Arc<Ledger>,
+    answer: impl Fn(Request<Incoming>) -> A,
+) -> impl hyper::service::Service<Request<Incoming>, Response = Response<B>, Error = Infallible, Future: Send>
+where
+    A: Future<Output = Result<Response<B>, Infallible>> + Send,
+    B: Body,
+{
+    service_fn(move |mut request: Request<Incoming>| {
+        ledger.begins(&mut request);
+        // It does nothing before it is waited for.
+        let (ledger, answer) = (ledger.clone(), answer(request));
+        async move {
+            ledger.left().await;
+            answer.await
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Poll;
+
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::budget::{Timed, UNREAD};
+
+    /// Whatever the two requests and the answer are like, and whether the body of a request is read.
+    #[tokio::test]
+    async fn a_request_sent_ahead_is_served_when_the_answer_before_it_has_left() {
+        // What is on its way in one direction at most: both requests, and not the whole of an answer.
+        const ROOM: usize = 256;
+        let bodies =
+            ["\r\n", "content-length: 4\r\n\r\nbody", "transfer-encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"];
+        for body in bodies {
+            for (method, text) in [("POST", ""), ("POST", "text"), ("HEAD", "text")] {
+                for reads in [false, true] {
+                    let case = format!("{method}, {body:?}, the answer's text: {text:?}, the body is read: {reads}");
+                    let served = &AtomicUsize::new(0);
+                    let answer = |request: Request<Incoming>| async move {
+                        served.fetch_add(1, Ordering::Relaxed);
+                        let path = request.uri().path().to_owned();
+                        if reads {
+                            request.into_body().collect().await.unwrap();
+                        }
+                        let answer = Response::builder().header("path", path).header("long", "x".repeat(ROOM));
+                        Ok::<_, Infallible>(answer.body(Full::new(Bytes::from(text))).unwrap())
+                    };
+                    let (mut client, server) = tokio::io::duplex(ROOM);
+                    let requests = format!(
+                        "{method} /1 HTTP/1.1\r\nhost: a\r\n{body}\
+                         {method} /2 HTTP/1.1\r\nhost: a\r\nconnection: close\r\n{body}"
+                    );
+                    client.write_all(requests.as_bytes()).await.unwrap();
+                    let stream = Timed::new(server, UNREAD, Arc::new(Semaphore::new(1)));
+                    let service = in_turn(stream.ledger(), answer);
+                    let mut connection = pin!(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+                    // As far as it goes while nobody reads.
+                    for _ in 0..10 {
+                        let pending = poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx).is_pending())).await;
+                        assert!(pending, "{case}");
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(served.load(Ordering::Relaxed), 1, "nobody took the first answer yet: {case}");
+                    let mut answers = String::new();
+                    let (ended, read) = tokio::join!(connection, client.read_to_string(&mut answers));
+                    ended.unwrap();
+                    read.unwrap();
+                    let paths: Vec<&str> = answers.lines().filter_map(|line| line.strip_prefix("path: ")).collect();
+                    assert_eq!(paths, ["/1", "/2"], "{case}: {answers}");
+                }
+            }
+        }
+    }
 }

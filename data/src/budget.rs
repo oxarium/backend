@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -34,7 +34,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use http_body_util::BodyExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// The process's budget by default. The process has 64 MiB; a thousand connections with a request
@@ -354,7 +354,7 @@ const NEXT: u8 = 3;
 
 /// What a connection's stream and its requests know of each other: how much was read of a head, and what the
 /// connection has taken of its answers and not yet written to its socket, charged until [`Timed`] has written
-/// it. One per connection.
+/// it, and whether anything still waits there. One per connection.
 #[derive(Default)]
 pub struct Ledger {
     /// Parts in the order they are written, with what each holds; the last one also has its request's place.
@@ -365,6 +365,10 @@ pub struct Ledger {
     read: AtomicUsize,
     /// The place of such a head ([`HEADS`]), until it is charged to its project or the connection ends.
     place: Mutex<Option<OwnedSemaphorePermit>>,
+    /// Whether something of the answers so far has not left yet. Only the connection's own task looks at this, too.
+    waits: AtomicBool,
+    /// Told when all of it has.
+    left: Notify,
 }
 
 impl Ledger {
@@ -390,6 +394,21 @@ impl Ledger {
     /// The request's answer is there.
     pub fn answered(&self) {
         self.at.store(ANSWERED, Ordering::Relaxed);
+    }
+
+    /// Resolves when all answers so far have left. For the connection's own task, which writes them: nothing is
+    /// written between its look and its wait.
+    pub async fn left(&self) {
+        while self.waits.load(Ordering::Relaxed) {
+            self.left.notified().await;
+        }
+    }
+
+    /// The socket has taken all that there was.
+    fn flushed(&self) {
+        if self.waits.swap(false, Ordering::Relaxed) {
+            self.left.notify_waiters();
+        }
     }
 
     /// Whether the connection has brought a request.
@@ -651,13 +670,19 @@ impl<S: AsyncRead> Timed<S> {
         Poll::Ready(())
     }
 
-    fn wrote(&mut self, r: &Poll<std::io::Result<usize>>) {
+    /// What came of a write of `given` bytes.
+    fn wrote(&mut self, given: usize, r: &Poll<std::io::Result<usize>>) {
         if let Poll::Ready(Ok(n)) = r {
             self.ledger.written(*n);
+            if *n < given {
+                self.ledger.waits.store(true, Ordering::Relaxed);
+            }
         }
     }
 
+    /// The socket takes nothing now.
     fn pending(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.ledger.waits.store(true, Ordering::Relaxed);
         let after = self.after;
         let sleep = self.stuck.get_or_insert_with(|| Box::pin(tokio::time::sleep(after)));
         match sleep.as_mut().poll(cx) {
@@ -690,7 +715,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Timed<S> {
             Poll::Pending => self.pending(cx).map(|r| r.map(|()| 0)),
             done => {
                 self.stuck = None;
-                self.wrote(&done);
+                self.wrote(buf.len(), &done);
                 done
             }
         }
@@ -705,7 +730,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Timed<S> {
             Poll::Pending => self.pending(cx).map(|r| r.map(|()| 0)),
             done => {
                 self.stuck = None;
-                self.wrote(&done);
+                self.wrote(bufs.iter().map(|buf| buf.len()).sum(), &done);
                 done
             }
         }
@@ -720,6 +745,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Timed<S> {
             Poll::Pending => self.pending(cx),
             done => {
                 self.stuck = None;
+                self.ledger.flushed();
                 done
             }
         }
