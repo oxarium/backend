@@ -56,6 +56,16 @@ fn runs(service: &ServiceRow, app: &FoundApp) -> bool {
     service.root == app.root && (app.build.is_none() || app.build == build)
 }
 
+/// The apps that no service runs, and whose names are free: they can follow later.
+pub fn not_running(choice: DeploymentChoice, services: &[ServiceRow]) -> Vec<FoundApp> {
+    // The service that the build was about gives its place to one of them.
+    let gives_way = |service: &ServiceRow| service.name == choice.service_name && service.root == ".";
+    let is_free = |app: &FoundApp| {
+        !services.iter().any(|service| runs(service, app) || (service.name == app.name && !gives_way(service)))
+    };
+    choice.apps.iter().filter(|app| is_free(app)).cloned().collect()
+}
+
 /// Makes a service of each of these apps, before the deployment that begins with them. The one that the build was about
 /// becomes the first of them where the project has it already.
 pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, names: &[String]) -> AppResult<()> {

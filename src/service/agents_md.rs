@@ -130,7 +130,7 @@ pub async fn render(
     let production = s(env, "kind") == Some("production");
 
     let services: Vec<Value> = optional(compute::list_services(state, caller, project_id).await)?
-        .map(|v| v.iter().map(json).collect())
+        .map(|list| list.data.iter().map(json).collect())
         .unwrap_or_default();
     let runtimes: Vec<Value> = optional(compute::list_runtimes(state, caller, env_id).await)?
         .map(|v| v.iter().map(json).collect())

@@ -32,6 +32,14 @@ pub struct Service {
     pub updated_at: OffsetDateTime,
 }
 
+/// The services of a project, and beside them the apps of its repository that none of them runs
+/// ([`crate::compute::choice`]).
+#[derive(Clone, Debug, Serialize)]
+pub struct ServiceList {
+    pub data: Vec<Service>,
+    pub found: Vec<FoundApp>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct CreateServiceRequest {
     pub name: Option<String>,
