@@ -20,7 +20,7 @@ use crate::http::handlers::{PageQuery, path_id};
 use crate::models::DataList;
 use crate::service::variables::Outcome;
 use crate::service::workspaces::ConfirmNameRequest;
-use crate::service::{compute, deployments, domains, logs, registry, settings};
+use crate::service::{compute, deployments, disks, domains, logs, registry, settings};
 use crate::state::AppState;
 use crate::validation::{Validator, parse_uuid};
 
@@ -111,6 +111,24 @@ pub async fn list_runtimes(
     Path(environment_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(DataList { data: compute::list_runtimes(&state, &caller, path_id(&environment_id)?).await? }))
+}
+
+pub async fn list_disks(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(environment_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: disks::list(&state, &caller, path_id(&environment_id)?).await? }))
+}
+
+pub async fn delete_disk(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((environment_id, disk_id)): Path<(String, String)>,
+    ApiJson(req): ApiJson<ConfirmNameRequest>,
+) -> AppResult<StatusCode> {
+    disks::delete(&state, &caller, path_id(&environment_id)?, path_id(&disk_id)?, req).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn get_runtime(

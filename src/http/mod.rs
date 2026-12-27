@@ -416,6 +416,8 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/environments/{environment_id}/services/{service_id}/pause", post(compute::pause))
         .route("/v1/environments/{environment_id}/services/{service_id}/resume", post(compute::resume))
         .route("/v1/environments/{environment_id}/restart", post(compute::restart))
+        .route("/v1/environments/{environment_id}/disks", get(compute::list_disks))
+        .route("/v1/environments/{environment_id}/disks/{disk_id}", delete(compute::delete_disk))
         .route("/v1/deployments/{deployment_id}", get(compute::get_deployment))
         .route("/v1/deployments/{deployment_id}/start", post(compute::start_deployment))
         .route("/v1/projects/{project_id}/registry-credentials", get(compute::list_registry_credentials))

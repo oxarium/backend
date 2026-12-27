@@ -35,6 +35,8 @@ pub mod data_snapshot;
 pub mod data_workload;
 pub mod databases;
 pub mod deployments;
+pub mod disk_restores;
+pub mod disks;
 pub mod domains;
 pub mod enduser_auth;
 pub mod enduser_providers;
