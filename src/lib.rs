@@ -22,6 +22,7 @@ pub mod enduser;
 pub mod error;
 pub mod files;
 pub mod fleet;
+pub mod git;
 pub mod http;
 pub mod imports;
 pub mod in_turn;
