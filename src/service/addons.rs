@@ -173,6 +173,47 @@ fn name_taken(clash: &str) -> AppError {
     AppError::conflict(ErrorCode::NameTaken, format!("Another service here is called `{clash}` already."))
 }
 
+/// What the services of others are called there, in lower case. `but`: an add-on that asks for itself.
+async fn in_use(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    environment_id: Uuid,
+    but: Option<Uuid>,
+) -> AppResult<HashSet<String>> {
+    let names = repo::addons::names_in_use(&mut *conn, project_id, environment_id, but).await?;
+    Ok(names.iter().map(|name| name.to_ascii_lowercase()).collect())
+}
+
+/// The first of its names that somebody else has.
+fn clash_of(plan: &Plan, in_use: &HashSet<String>) -> Option<String> {
+    let mut names = plan.services.iter().flat_map(|service| &service.names);
+    names.find(|name| in_use.contains(&name.to_ascii_lowercase())).cloned()
+}
+
+/// Plans it as one that is called `name`, and looks for a clash.
+fn plan_as(app: &mut Examined, name: &str, in_use: &HashSet<String>) -> AppResult<Option<String>> {
+    app.draft.addon = Some(name.to_owned());
+    app.plan = app.draft.plan().map_err(invalid)?;
+    Ok(clash_of(&app.plan, in_use))
+}
+
+/// Plans it with the first name after `base` that is free, `redis` or `redis-2`. What it says besides: a name of its
+/// file has somebody else, and that one stays the same whatever it is called.
+fn first_free(app: &mut Examined, base: &str, in_use: &HashSet<String>) -> AppResult<(String, Option<String>)> {
+    let mut number = 1;
+    loop {
+        let name = service_name(base, number);
+        number += 1;
+        if in_use.contains(&name) {
+            continue;
+        }
+        let clash = plan_as(app, &name, in_use)?;
+        if clash.as_ref().is_none_or(|clash| !clash.starts_with(&name)) {
+            return Ok((name, clash));
+        }
+    }
+}
+
 /// Reads what somebody wants, and looks at the app as an install does.
 async fn look(state: &AppState, caller: &Caller, env: &EnvRow, req: AddRequest) -> AppResult<New> {
     let mut conn = state.db.acquire().await?;
@@ -207,29 +248,20 @@ fn named(name: Option<&str>, slug: &str) -> Known {
     Known { addon: Some(addon), ..Known::default() }
 }
 
-/// Looks for a name: the one that somebody wants, else the first one that is free, `redis` or `redis-2`. Afterwards
-/// the app is planned with it.
+/// Looks for a name: the one that somebody wants, else the first one that is free. Afterwards the app is planned with
+/// it.
 async fn call(conn: &mut PgConnection, env: &EnvRow, new: &mut New) -> AppResult<Called> {
-    let in_use = repo::addons::names_in_use(&mut *conn, env.project_id, env.id, None).await?;
-    let in_use: HashSet<String> = in_use.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let in_use = in_use(&mut *conn, env.project_id, env.id, None).await?;
     let taken = addon_variables::taken(&mut *conn, env.id, None).await?;
-    let slug = new.app.from.as_ref().map(|(slug, _)| slug.clone()).unwrap_or_default();
-    let mut number = 1;
-    let (name, clash) = loop {
-        let name = new.name.clone().unwrap_or_else(|| service_name(&slug, number));
-        number += 1;
-        if new.name.is_none() && in_use.contains(&name) {
-            continue;
+    let (name, clash) = match new.name.clone() {
+        Some(name) => {
+            let clash = plan_as(&mut new.app, &name, &in_use)?;
+            (name, clash)
         }
-        new.app.draft.addon = Some(name.clone());
-        new.app.plan = new.app.draft.plan().map_err(invalid)?;
-        let mut names = new.app.plan.services.iter().flat_map(|service| &service.names);
-        let clash = names.find(|name| in_use.contains(&name.to_ascii_lowercase())).cloned();
-        // The names of its own file are the same whatever it is called.
-        if new.name.is_none() && clash.as_ref().is_some_and(|clash| clash.starts_with(&name)) {
-            continue;
+        None => {
+            let slug = new.app.from.as_ref().map(|(slug, _)| slug.clone()).unwrap_or_default();
+            first_free(&mut new.app, &slug, &in_use)?
         }
-        break (name, clash);
     };
     let gives: Vec<&str> = new.app.plan.gives.iter().map(|gift| gift.name.as_str()).collect();
     let keys = addon_variables::choose(&gives, &name, &Keys::new(), &new.wished, &taken);
@@ -467,7 +499,9 @@ async fn shown(
     let slug = addon.slug.clone().unwrap_or_default();
     let entry = catalogue.get(&slug);
     let there = addon.removed_at.is_none();
-    let update = newer(entry.map(|entry| &**entry), &versions).filter(|_| there);
+    // One that gives nothing any more is no version of this.
+    let newest = entry.filter(|entry| !entry.gives.is_empty()).map(|entry| &**entry);
+    let update = newer(newest, &versions).filter(|_| there);
     let volumes = volumes(disks, &versions).into_iter().map(|disk| AddonVolume {
         id: disk.id,
         name: disk.name,
@@ -734,6 +768,73 @@ async fn apply(
         say(&mut *conn, audit, &inside, "addon.changed", facts, approved.as_ref()).await?;
     }
     Ok(effects)
+}
+
+// ------------------------------------------------------------------ newer versions
+
+/// What an update does with the disks, as an app's.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UpdateRequest {
+    without_backup: bool,
+    empty_disks: bool,
+}
+
+/// Holds everything that its names are about: where it was added, so that nobody takes one there meanwhile, and then
+/// what it is inside. It is read once more after that: somebody may have changed it a moment ago.
+async fn lock(conn: &mut PgConnection, id: Uuid) -> AppResult<(AddonRow, EnvRow)> {
+    let addon = repo::addons::get(&mut *conn, id).await?.ok_or_else(AppError::not_found)?;
+    let around = repo::compute::lock_environment(&mut *conn, addon.environment_id).await?;
+    around.ok_or_else(AppError::not_found)?;
+    repo::projects::lock(&mut *conn, addon.project_id).await?.ok_or_else(AppError::not_found)?;
+    let inside = repo::compute::lock_environment(&mut *conn, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
+    repo::projects::lock(&mut *conn, addon.id).await?.ok_or_else(AppError::not_found)?;
+    let addon = repo::addons::get(&mut *conn, id).await?.ok_or_else(AppError::not_found)?;
+    Ok((addon, inside))
+}
+
+/// `POST /v1/addons/{id}/update`: the newest revision of the catalogue, or the same again. What an API token wants in
+/// production waits as every deployment of a token does.
+pub async fn update(state: &AppState, caller: &Caller, id: Uuid, req: UpdateRequest) -> AppResult<Uuid> {
+    let (addon, access) = addon_access(state, caller, id).await?;
+    let held = may_write(caller, &access, addon.environment_kind, addon.project_id)?;
+    ensure_on(state)?;
+    ensure_there(addon.removed_at)?;
+    let by_token = caller.principal.is_token();
+    let mut conn = state.db.acquire().await?;
+    let known = known(&mut conn, state, &addon, by_token).await?;
+    conn.done();
+    let entry = match addon.slug.as_deref() {
+        Some(slug) => catalogue::get(state, slug).await?,
+        None => None,
+    };
+    let origin = match (entry.filter(|entry| !entry.gives.is_empty()), &known.source) {
+        (Some(entry), _) => Origin::of_catalogue(&entry),
+        (None, Some(source)) => Origin::again(source, known.from.clone()),
+        (None, None) => return Err(AppError::not_found()),
+    };
+    let app = examine(state, Some(caller.principal.person()), origin, known, Said::default()).await?;
+    app.refuse(&space(state, addon.workspace_id, &app.plan, true).await?)?;
+
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let (addon, inside) = lock(&mut tx, id).await?;
+    ensure_there(addon.removed_at)?;
+    // It may have more services than the one before.
+    let in_use = in_use(&mut tx, addon.project_id, addon.environment_id, Some(addon.id)).await?;
+    if let Some(clash) = clash_of(&app.plan, &in_use) {
+        return Err(name_taken(&clash));
+    }
+    let disks = Disks { without_backup: req.without_backup, empty: req.empty_disks };
+    let wanted = Wanted { audit: &audit, by_token, approved: false, git: None, disks };
+    let deployment = deploy(&mut tx, state, &inside, &app, wanted).await?.id;
+    if !held {
+        let revision = app.from.as_ref().map(|(_, revision)| revision);
+        let facts = json!({ "revision": revision, "deployment_id": deployment });
+        say(&mut tx, &audit, &inside, "addon.updated", facts, None).await?;
+    }
+    Effects { attention: vec![inside.id], ..Effects::default() }.commit(state, tx).await?;
+    Ok(deployment)
 }
 
 // ------------------------------------------------------------------ what waits for a yes

@@ -5,12 +5,13 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, PRAGMA};
+use serde_json::{Value, json};
 
 use crate::error::AppResult;
-use crate::http::extract::{ApiJson, Auth};
+use crate::http::extract::{ApiJson, Auth, OptionalJson};
 use crate::http::handlers::path_id;
 use crate::models::DataList;
-use crate::service::addons::{self, AddRequest, Addon, AddonCheck, ChangeRequest};
+use crate::service::addons::{self, AddRequest, Addon, AddonCheck, ChangeRequest, UpdateRequest};
 use crate::service::variables::Outcome;
 use crate::state::AppState;
 
@@ -63,6 +64,16 @@ pub async fn change(
     ApiJson(req): ApiJson<ChangeRequest>,
 ) -> AppResult<Response> {
     Ok(done(addons::change(&state, &caller, path_id(&addon_id)?, req).await?, StatusCode::OK))
+}
+
+pub async fn update(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(addon_id): Path<String>,
+    OptionalJson(req): OptionalJson<UpdateRequest>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let id = addons::update(&state, &caller, path_id(&addon_id)?, req).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "deployment_id": id }))))
 }
 
 pub async fn reveal(

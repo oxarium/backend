@@ -537,6 +537,7 @@ fn long_routes() -> Router<AppState> {
             "/v1/addons/{addon_id}",
             get(addons::get).patch(addons::change).layer(DefaultBodyLimit::max(APP_BODY_LIMIT)),
         )
+        .route("/v1/addons/{addon_id}/update", post(addons::update))
         .route(
             "/v1/environments/{environment_id}/deployments",
             get(compute::list_deployments)
