@@ -287,7 +287,7 @@ async fn create(
     if !available(state) {
         return Ok(Outcome::Off);
     }
-    let env = repo::environments::get_ref(&mut *conn, environment_id).await?.ok_or_else(AppError::not_found)?;
+    let env = repo::environments::inside(&mut *conn, environment_id).await?.ok_or_else(AppError::not_found)?;
     let database_id = match postgres_of(conn, state, env.workspace_id).await {
         Ok(Some(id)) => id,
         Ok(None) => return Ok(Outcome::Pending),

@@ -109,8 +109,8 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
         // connections, idempotently per approval, while this row stays locked.
         crate::service::billing::approvals::apply_approved(state, caller, &locked).await?
     } else {
-        let env =
-            repo::environments::get_ref(&mut *tx, locked.environment()?).await?.ok_or_else(AppError::not_found)?;
+        // It can be the one that an add-on runs in.
+        let env = repo::environments::inside(&mut *tx, locked.environment()?).await?.ok_or_else(AppError::not_found)?;
         match locked.action {
             ApprovalAction::VariableSet => {
                 let key = locked.key.as_deref().ok_or_else(|| AppError::internal("variable approval without key"))?;

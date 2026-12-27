@@ -659,7 +659,7 @@ pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: A
 
 async fn production(state: &AppState, project_id: Uuid) -> AppResult<EnvironmentRef> {
     let env = repo::compute::production_environment(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
-    repo::environments::get_ref(&state.db, env.id).await?.ok_or_else(AppError::not_found)
+    repo::environments::inside(&state.db, env.id).await?.ok_or_else(AppError::not_found)
 }
 
 /// A project that was made for an app.

@@ -2104,9 +2104,13 @@ pub async fn summary_deployments(
     .await
 }
 
+/// Those about its add-ons are among them.
 pub async fn pending_approvals(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT count(*) FROM approvals WHERE project_id = $1 AND status = 'pending' AND expires_at > now()",
+        "SELECT count(*) FROM approvals \
+         WHERE project_id = ANY (ARRAY(SELECT $1 UNION ALL SELECT p.id FROM environments e \
+                                       JOIN projects p ON p.addon_of = e.id WHERE e.project_id = $1)) \
+           AND status = 'pending' AND expires_at > now()",
     )
     .bind(project_id)
     .fetch_one(db)

@@ -262,6 +262,8 @@ pub struct ApprovalResource {
     pub deployment_id: Option<Uuid>,
     /// `service.*` only.
     pub service_id: Option<Uuid>,
+    /// The add-on that it is about, whatever the action is. None of an `addon.add`: there is none yet.
+    pub addon_id: Option<Uuid>,
     /// `data_api.update` only: the whole setting as it was asked for.
     pub data_api: Option<serde_json::Value>,
     /// One line that says what will happen. A long one is only the beginning, and says so.

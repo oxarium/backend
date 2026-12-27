@@ -324,6 +324,9 @@ text_enum!(
         AppBackupSettings => "app.backup_settings",
         AuthPasskeys => "auth.passkeys",
         DataApiUpdate => "data_api.update",
+        AddonAdd => "addon.add",
+        AddonChange => "addon.change",
+        AddonRemove => "addon.remove",
     }
 );
 
