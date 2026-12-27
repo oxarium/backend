@@ -71,6 +71,9 @@ pub fn available(state: &AppState) -> bool {
     state.config.databases.enabled()
 }
 
+/// Why no Postgres could be made for the apps of a workspace.
+pub(super) const NO_ROOM: &str = "No server has room for the Postgres of the apps.";
+
 /// How long a database is kept after its project or its environment, in hours. As a volume.
 const KEPT_H: i32 = 24;
 
@@ -265,7 +268,7 @@ async fn standing(conn: &mut PgConnection, state: &AppState, row: &AppDatabaseRo
             let knows = |v: &Option<String>| crate::fleet::agent_knows(v.as_deref(), crate::fleet::APPS_SINCE);
             if agents.iter().any(|(_, version)| knows(version)) {
                 let full = crate::db::controller::full_disks(conn).await?;
-                failed(full.as_deref().unwrap_or("No server has room for the Postgres of the apps."))
+                failed(full.as_deref().unwrap_or(NO_ROOM))
             } else {
                 Ok(Outcome::Pending)
             }

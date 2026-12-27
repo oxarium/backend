@@ -23,10 +23,11 @@ use crate::compute::config::of_a_compose_file;
 use crate::compute::model::{MAX_MANAGED, MAX_VALUES, SourceInput, managed, values};
 use crate::compute::{ensure_enabled, spec};
 use crate::config::Edition;
+use crate::db::controller::{ForAnApp, room_for_an_app};
 use crate::domain::{EnvironmentKind, Pool};
 use crate::effects::Effects;
 use crate::error::{AppError, AppFinding, AppResult, ErrorCode, FieldError};
-use crate::fleet::scheduler::{Placed, Room, Share};
+use crate::fleet::scheduler::{Placed, Share};
 use crate::models::Project;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
@@ -357,26 +358,26 @@ impl Examined {
 /// because its agent is older than the containers of a compose file.
 async fn space(state: &AppState, workspace_id: Uuid, plan: &Plan, update: bool) -> AppResult<Space> {
     let mut conn = state.db.acquire().await?;
-    let (room, full) = crate::db::controller::room_for_an_app(&mut conn).await?;
     // Only the first app with a database needs a new Postgres: the others get theirs in the one that is there. In the
     // cloud another server comes.
-    let needs_one = full.is_some()
-        && state.config.console.edition == Edition::SelfHost
+    let needs_one = state.config.console.edition == Edition::SelfHost
         && plan.databases.iter().any(|database| database.reason.is_none())
         && repo::app_databases::server_of(&mut *conn, workspace_id).await?.is_none();
+    let postgres = needs_one.then_some(&state.config.databases.free);
+    let there = room_for_an_app(&mut conn, postgres).await?;
     conn.done();
     // No server is there, or none is ready: a deployment waits for one and says so.
-    if room.alone_memory <= 0 {
+    if there.room.alone_memory <= 0 {
         return Ok(Space::default());
     }
-    if !room.apps {
+    if !there.room.apps {
         return Err(AppError::conflict(
             ErrorCode::ComputeNotReady,
             "The agent on this server is older than 0.6.0 and cannot start apps. Upgrade Oxarium, then try again.",
         ));
     }
-    let mut space = space_in(&room, plan, update);
-    space.error = space.error.or(full.filter(|_| needs_one).map(|why| of_the_server("disk_full", why)));
+    let mut space = space_in(&there, plan, update);
+    space.error = space.error.or(there.full.map(|why| of_the_server("disk_full", why)));
     Ok(space)
 }
 
@@ -385,8 +386,9 @@ fn of_the_server(code: &'static str, message: String) -> AppFinding {
     AppFinding { service: None, key: None, line: None, column: None, code, message }
 }
 
-/// `update`: the containers that the app has now make room for the new ones.
-fn space_in(room: &Room, plan: &Plan, update: bool) -> Space {
+/// `update`: the containers that the app has now make room for the new ones. A Postgres that it needs comes on top.
+fn space_in(there: &ForAnApp, plan: &Plan, update: bool) -> Space {
+    let ForAnApp { room, postgres, beside, full } = there;
     let share = Share::on(room.pool(Pool::Compute), Placed::App);
     let (mut cpu, mut memory) = (0, 0);
     for service in &plan.services {
@@ -397,21 +399,36 @@ fn space_in(room: &Room, plan: &Plan, update: bool) -> Space {
     }
     let free = room.memory.max(0);
     let about = |message: String| of_the_server("too_much_memory", message);
-    let error = if update {
+    let then = beside.unwrap_or(*room);
+    // So much less the containers have once the Postgres is there. Nothing when it comes to another server.
+    let with = if beside.is_some() { room.memory - then.memory } else { *postgres };
+    let no_place = beside.is_none() && full.is_none();
+    let error = if no_place && (update || memory + with <= room.memory) {
+        // That of the server that takes databases, when there are several.
+        Some(app_databases::NO_ROOM.to_owned())
+    } else if update {
         None
-    } else if memory > room.memory {
-        let (needs, free) = (memory / MIB, free / MIB);
-        Some(format!("The server has no room for this app: it counts {needs} MiB there, and {free} MiB are left"))
-    } else if cpu > room.cpu {
-        let services = plan.services.len();
-        Some(format!("The server's CPUs are taken: they have no room for {services} more containers"))
+    } else if no_place || memory > then.memory {
+        let (needs, free) = ((memory + with + MIB - 1) / MIB, free / MIB);
+        Some(if with == 0 {
+            format!("The server has no room for this app: it counts {needs} MiB there, and {free} MiB are left")
+        } else {
+            format!(
+                "The server has no room for this app and the Postgres for its database: they count {needs} MiB there, \
+                 and {free} MiB are left"
+            )
+        })
+    } else if cpu > then.cpu {
+        let containers = plan.services.len() + usize::from(then.cpu < room.cpu);
+        Some(format!("The server's CPUs are taken: they have no room for {containers} more containers"))
     } else {
         None
     };
     let needs = plan.memory_bytes.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX));
-    let note = needs.filter(|needs| error.is_none() && *needs > free).map(|needs| {
-        let (needs, free) = (needs / MIB, free / MIB);
-        format!("The app takes about {needs} MiB, and the server has {free} MiB left: it may become slow")
+    let note = needs.filter(|needs| error.is_none() && *needs > then.memory.max(0)).map(|needs| {
+        let (needs, free) = (needs.saturating_add(with) / MIB, free / MIB);
+        let it_takes = if with == 0 { "The app takes" } else { "The app and the Postgres for its database take" };
+        format!("{it_takes} about {needs} MiB, and the server has {free} MiB left: it may become slow")
     });
     Space { free_bytes: Some(free), error: error.map(about), note: note.map(about) }
 }

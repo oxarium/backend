@@ -18,6 +18,7 @@ use sqlx::{Acquire, PgConnection};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::config::TierDefaults;
 use crate::db::{migrations, spec, window};
 use crate::domain::{Actor, DatabaseKind, DatabaseTier, NodeHealth, NodeStatus, Pool};
 use crate::error::{AppError, AppResult};
@@ -352,9 +353,9 @@ impl Capacity {
         Ok(Self { nodes, used, arch, disk_full, without_apps })
     }
 
-    /// Nodes that take no new instance of `row`, besides those the caller excludes.
-    fn closed_to(&self, row: &DatabaseRow) -> impl Iterator<Item = Uuid> {
-        let without_apps = if row.kind == DatabaseKind::Apps { &self.without_apps[..] } else { &[] };
+    /// Nodes that take no new instance of such a database, besides those the caller excludes.
+    fn closed_to(&self, kind: DatabaseKind) -> impl Iterator<Item = Uuid> {
+        let without_apps = if kind == DatabaseKind::Apps { &self.without_apps[..] } else { &[] };
         self.disk_full.iter().map(|(node, _)| node).chain(without_apps).copied()
     }
 
@@ -390,7 +391,7 @@ impl Capacity {
         let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
         let pool = row.tier.pool();
         let mut exclude = exclude.to_vec();
-        exclude.extend(self.closed_to(row));
+        exclude.extend(self.closed_to(row.kind));
         let node = match preferred {
             Some(id) => {
                 let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == id).cloned().collect();
@@ -420,7 +421,7 @@ impl Capacity {
     fn fits(&self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid]) -> bool {
         let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
         let mut exclude = exclude.to_vec();
-        exclude.extend(self.closed_to(row));
+        exclude.extend(self.closed_to(row.kind));
         let nodes: Vec<SchedNode> =
             self.nodes.iter().filter(|n| preferred.is_none_or(|id| n.id == id)).cloned().collect();
         place_as(&nodes, &self.used, row.tier.pool(), cpu, memory, placed(row), &exclude).is_ok()
@@ -530,10 +531,38 @@ pub async fn full_disks(conn: &mut PgConnection) -> AppResult<Option<String>> {
     Ok(Capacity::load(conn).await?.full_disks())
 }
 
-/// What an app finds: [`free_room`] for its containers, and [`full_disks`] for its database.
-pub async fn room_for_an_app(conn: &mut PgConnection) -> AppResult<(Room, Option<String>)> {
-    let cap = Capacity::load(conn).await?;
-    Ok((crate::fleet::scheduler::most_room(&cap.nodes, &cap.used, Pool::Compute), cap.full_disks()))
+/// What an app finds on the servers.
+#[derive(Clone, Debug)]
+pub struct ForAnApp {
+    /// The most that one of them has left for its containers ([`free_room`]).
+    pub room: Room,
+    /// The memory that the Postgres counts which has to be made for it first. 0: none has to be.
+    pub postgres: i64,
+    /// What `room` is once that one is there. None: no server has a place for it.
+    pub beside: Option<Room>,
+    /// Why not, when that is their disks ([`full_disks`]).
+    pub full: Option<String>,
+}
+
+/// `postgres`: the size of the one that the app needs, when it is the first of its workspace with a database. It gets
+/// its place before the containers do.
+pub async fn room_for_an_app(conn: &mut PgConnection, postgres: Option<&TierDefaults>) -> AppResult<ForAnApp> {
+    let mut cap = Capacity::load(conn).await?;
+    let most = |cap: &Capacity| crate::fleet::scheduler::most_room(&cap.nodes, &cap.used, Pool::Compute);
+    let room = most(&cap);
+    let Some(new) = postgres else { return Ok(ForAnApp { room, postgres: 0, beside: Some(room), full: None }) };
+    let what = if new.sleep_after_s.is_some() { Placed::Sleeps } else { Placed::Other };
+    let (cpu, memory) = accounted(DatabaseTier::Free, new.cpu_millis, new.memory_bytes);
+    let (pool, closed) = (DatabaseTier::Free.pool(), cap.closed_to(DatabaseKind::Apps).collect::<Vec<_>>());
+    let node = place_as(&cap.nodes, &cap.used, pool, cpu, memory, what, &closed).ok();
+    let there = node.and_then(|node| pool_of(&cap.nodes, node)).unwrap_or(room.pool(pool));
+    let (cpu, memory) = Share::on(there, what).count(cpu, memory);
+    let beside = node.map(|node| {
+        let used = cap.used.entry(node).or_default();
+        *used = (used.0 + cpu, used.1 + memory);
+        most(&cap)
+    });
+    Ok(ForAnApp { room, postgres: memory, beside, full: cap.full_disks() })
 }
 
 /// What a node of `pool` has free now, counted, and the most one instance may have by itself

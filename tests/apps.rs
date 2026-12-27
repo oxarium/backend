@@ -1503,6 +1503,77 @@ async fn a_disk_without_room_for_a_database_is_said_before_the_install() {
     assert_eq!(errors(json!({ "compose": file })).await, json!([]));
 }
 
+#[tokio::test]
+async fn the_first_database_is_counted_before_the_install() {
+    let server = Server::with_databases().await;
+    let (app, owner) = (&server.app, &server.owner);
+    // One that brings its own database runs there already.
+    let (_, _, deployment) = server.install(json!({ "compose": server.file(NOTES), "name": "Other" })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    server.rest().await;
+
+    let path = format!("/v1/workspaces/{}/apps", owner.workspace_id);
+    let file = server.file(&on_postgres());
+    let check = async |request: Value| {
+        let r = app.post(&format!("{path}/check"), &owner.auth, request).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    };
+    // The server becomes so small that so many MiB are left.
+    let leave = async |mib: i64| {
+        let left = check(json!({ "compose": file })).await["memory_free_mb"].as_i64().unwrap();
+        let smaller = "UPDATE nodes SET memory_bytes = memory_bytes - $1 * 1048576";
+        sqlx::query(smaller).bind(left - mib).execute(&app.owner_db).await.unwrap();
+    };
+    let said = |body: &Value, list: &str| -> Vec<String> {
+        let all = body[list].as_array().unwrap().iter().filter(|of| of["code"] == "too_much_memory");
+        all.map(|of| of["message"].as_str().unwrap().to_owned()).collect()
+    };
+
+    // On a server with nothing left it says what they count: the app, and a Postgres of 256 MiB that may sleep.
+    leave(0).await;
+    let why = said(&check(json!({ "compose": file })).await, "errors").remove(0);
+    let both: i64 = why.split_once("they count ").unwrap().1.split_once(' ').unwrap().0.parse().unwrap();
+    let error = |left: i64| {
+        format!(
+            "The server has no room for this app and the Postgres for its database: they count {both} MiB there, and \
+             {left} MiB are left"
+        )
+    };
+    assert_eq!(why, error(0));
+    leave(both - 1).await;
+    assert_eq!(said(&check(json!({ "compose": file })).await, "errors"), [error(both - 1)]);
+    let r = app.post(&path, &owner.auth, json!({ "compose": file, "name": "One" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "compose_not_supported");
+
+    // With room for both it is installed. What it says of itself is compared with what is left beside the Postgres.
+    leave(both).await;
+    let alone = both - 64;
+    let about = |mib: i64| json!({ "compose": file, "settings": { "name": "Notes", "memory": mib } });
+    assert_eq!(said(&check(about(alone)).await, "notes"), Vec::<String>::new());
+    let body = check(about(alone + 1)).await;
+    assert_eq!(said(&body, "errors"), Vec::<String>::new());
+    let note = format!(
+        "The app and the Postgres for its database take about {} MiB, and the server has {both} MiB left: it may \
+         become slow",
+        both + 1
+    );
+    assert_eq!(said(&body, "notes"), [note]);
+    let (_, _, deployment) = server.install(json!({ "compose": file, "name": "One" })).await;
+    let d = server.finish(deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    server.rest().await;
+
+    // The next one has its database in the Postgres that is there.
+    leave(alone).await;
+    assert_eq!(said(&check(json!({ "compose": file })).await, "errors"), Vec::<String>::new());
+    leave(alone - 1).await;
+    let error =
+        format!("The server has no room for this app: it counts {alone} MiB there, and {} MiB are left", alone - 1);
+    assert_eq!(said(&check(json!({ "compose": file })).await, "errors"), [error]);
+}
+
 // ------------------------------------------------------------------ what comes back from a backup
 
 /// A server that backs its apps up into a bucket, with one on it.
