@@ -28,11 +28,12 @@ jobs:
           gh run download 52022784498 -R "$GITHUB_REPOSITORY" -n oxarium-backend-linux-amd64 -D bin-now
           chmod +x bin-*/oxarium-backend-*
           some="$(printf '1%.0s' $(seq 64))"
-          start() { # name build port kept [malloc setting]
+          start() { # name build port kept [settings of Postgres…]
+            local more=("${@:5}")
             docker run -d --name "pg-$1" --pid=host -p "$3:5432" -e POSTGRES_USER=oxarium -e POSTGRES_PASSWORD=ci \
-              -e POSTGRES_DB=oxarium ${5:+-e "$5"} postgres:18-trixie postgres -c max_connections=30 -c shared_buffers=8MB -c huge_pages=off \
+              -e POSTGRES_DB=oxarium postgres:18-trixie postgres -c max_connections=30 -c shared_buffers=8MB -c huge_pages=off \
               -c work_mem=2MB -c maintenance_work_mem=16MB -c effective_cache_size=256MB -c wal_buffers=256kB -c max_worker_processes=2 \
-              -c max_parallel_workers=0 -c max_parallel_workers_per_gather=0 -c max_parallel_maintenance_workers=0 -c jit=off -c io_method=sync >/dev/null
+              -c max_parallel_workers=0 -c max_parallel_workers_per_gather=0 -c max_parallel_maintenance_workers=0 -c jit=off -c io_method=sync "${more[@]}" >/dev/null
             for _ in $(seq 60); do docker exec "pg-$1" pg_isready -q -h 127.0.0.1 -U oxarium && break; sleep 0.5; done
             local url="postgres://oxarium:ci@127.0.0.1:$3/oxarium"
             env -i PATH="$PATH" DATABASE_URL="$url?statement-cache-capacity=$4" MIGRATION_DATABASE_URL="$url" ENCRYPTION_KEY="$(openssl rand -base64 32)" \
@@ -44,21 +45,21 @@ jobs:
               SETUP_TOKEN="$(openssl rand -hex 24)" COMPUTE_SANDBOX=gvisor bin-"$2"/oxarium-backend-*-linux-amd64 serve > "backend-$1.log" 2>&1 &
           }
           start before-100 before 5481 100
-          start before-250 before 5482 250
-          start now-50 now 5483 50
-          start now-100 now 5484 100
-          start now-150 now 5485 150
-          start now-250 now 5486 250
-          start now-100-trim now 5487 100 MALLOC_TRIM_THRESHOLD_=131072
-          start now-250-trim now 5488 250 MALLOC_TRIM_THRESHOLD_=131072
+          start now-100 now 5482 100
+          start before-0 before 5483 0
+          start now-0 now 5484 0
+          start now-work-mem now 5485 100 -c work_mem=256kB
+          start now-join-order now 5486 100 -c join_collapse_limit=1 -c from_collapse_limit=1
+          start now-custom-plan now 5487 100 -c plan_cache_mode=force_custom_plan
+          start now-simple-plan now 5488 100 -c enable_hashagg=off -c enable_hashjoin=off -c enable_memoize=off
           sleep 5
           tail -qn 1 backend-*.log | cut -c1-200
-      - name: Five minutes
+      - name: Four minutes
         run: |
           set -euo pipefail
-          python3 -B bench/idle_connections.py 5 before-100=5481 before-250=5482 now-50=5483 now-100=5484 now-150=5485 now-250=5486 \
-            now-100-trim=5487 now-250-trim=5488 | tee result.md
-          sed -n '/^| console/,$p' result.md >> "$GITHUB_STEP_SUMMARY"
+          python3 -B bench/idle_connections.py 4 before-100=5481 now-100=5482 before-0=5483 now-0=5484 now-work-mem=5485 now-join-order=5486 \
+            now-custom-plan=5487 now-simple-plan=5488 | tee result.md
+          cat result.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
