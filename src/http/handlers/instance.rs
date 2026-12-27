@@ -52,6 +52,21 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /v1/instance/release`: the release that runs, and whether a newer one is out (self-host.md).
+pub async fn release(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::releases::view(&state).await?))
+}
+
+/// `POST /v1/instance/release/upgrade`: after a recent sign-in.
+pub async fn upgrade(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    ApiJson(body): ApiJson<Value>,
+) -> AppResult<impl IntoResponse> {
+    op.caller.recent(&state).await?;
+    Ok((StatusCode::ACCEPTED, Json(crate::releases::upgrade(&state, &op.caller, &body).await?)))
+}
+
 /// `GET /v1/instance/sign-in`: where end users cannot sign in, and since when (insights.md).
 pub async fn sign_in(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
     Ok(Json(crate::reach::sign_ins(&state).await?))
