@@ -17,6 +17,8 @@ Using Oxarium? Start at **[oxarium/oxarium](https://github.com/oxarium/oxarium)*
 - Managed Postgres: one database per environment, backups with point-in-time restore, an SQL console.
 - Deployments of services from images or source, with rollback, cron runs and approvals.
 - An app store: apps of the public catalogue or a compose file of your own, backed up each night.
+- Redis, MySQL, MongoDB and more from the same catalogue beside a project's own services, and a set
+  of its own for each preview.
 - Commands and a terminal in a running service.
 - Auth for your apps (sign-in, sessions), billing and a ledger for your customers, web analytics.
 - Alerts by mail, Telegram, Discord, Slack or a webhook of your own.
