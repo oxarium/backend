@@ -162,20 +162,34 @@ pub async fn names_in_use(
     .await
 }
 
-/// Which of the names a service of an add-on has, in any environment of the project.
+/// Which of the names, each in lower case, something of an add-on has in any environment of the project. The caller
+/// holds the project's lock, as with [`names_in_use`].
 pub async fn have_name(
     db: impl PgExecutor<'_>,
     project_id: Uuid,
     names: &[&str],
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT s.name FROM environments e JOIN addons a ON a.environment_id = e.id \
+        "SELECT lower(n.name) FROM environments e JOIN addons a ON a.environment_id = e.id \
          JOIN services s ON s.project_id = a.id \
-         WHERE e.project_id = $1 AND a.removed_at IS NULL AND s.name = ANY($2) ORDER BY s.name LIMIT 1",
+         CROSS JOIN LATERAL (SELECT s.name UNION ALL \
+                             SELECT jsonb_array_elements_text(s.config #> '{compose,names}')) AS n (name) \
+         WHERE e.project_id = $1 AND a.removed_at IS NULL AND lower(n.name) = ANY($2) ORDER BY 1 LIMIT 1",
     )
     .bind(project_id)
     .bind(names)
     .fetch_optional(db)
+    .await
+}
+
+/// Whether anything was added to the project. The caller holds its lock when that has to stay so.
+pub async fn any(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM environments e JOIN addons a ON a.environment_id = e.id \
+                        WHERE e.project_id = $1 AND a.removed_at IS NULL)",
+    )
+    .bind(project_id)
+    .fetch_one(db)
     .await
 }
 

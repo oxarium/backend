@@ -680,6 +680,9 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
             let (there, most) = repo::compute::service_room(&mut *tx, env.project_id).await?;
             let too_many = !resolved.create.is_empty()
                 && there.saturating_add(i64::try_from(resolved.create.len()).unwrap_or(i64::MAX)) > most;
+            let new: Vec<&str> = resolved.create.iter().map(|(name, ..)| name.as_str()).collect();
+            let taken =
+                if new.is_empty() { None } else { repo::addons::have_name(&mut *tx, env.project_id, &new).await? };
             if input.fill.is_some() && (!unknown.is_empty() || too_many) {
                 // Nobody waits for an answer: the built deployment fails.
                 let detail = match unknown.first() {
@@ -699,6 +702,12 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                 return Err(AppError::validation(unknown));
             } else if too_many {
                 return Err(crate::service::compute::too_many_services(most));
+            } else if let Some(name) = taken {
+                if input.fill.is_none() {
+                    return Err(crate::service::compute::an_addon_has(&name));
+                }
+                let detail = format!("oxarium.toml: an add-on of the project is called `{name}` already");
+                failure = Some(("config_invalid", detail));
             }
             for (id, root, cfg, keys) in resolved.update.iter().filter(|_| failure.is_none()) {
                 if let Some(updated) =

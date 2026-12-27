@@ -11,7 +11,7 @@ use oxa_compose::{Finding, Plan, Reason, Wrong};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use crate::apps::catalogue::{self, Entry};
@@ -805,10 +805,23 @@ async fn start(
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
+    ensure_alone(&mut *tx, env.project_id).await?;
     let wanted = Wanted { audit: &audit, by_token: caller.principal.is_token(), approved: false, git, disks };
     let deployment = deploy(&mut tx, state, &env, app, wanted).await?;
     Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
     Ok(deployment.id)
+}
+
+/// A project that is an app has everything in its file, and nothing beside it: one with add-ons does not become one.
+async fn ensure_alone(db: impl PgExecutor<'_>, project_id: Uuid) -> AppResult<()> {
+    if !repo::addons::any(db, project_id).await? {
+        return Ok(());
+    }
+    Err(AppError::conflict(
+        ErrorCode::Conflict,
+        "This project has add-ons. A compose file needs a project of its own, or put what they do into the file and \
+         remove them first.",
+    ))
 }
 
 /// A compose file in the words of a deployment (`source.type` is `compose`).
@@ -857,6 +870,7 @@ pub async fn deploy_file(
             "This project is an app of the catalogue and is updated as one. Your own file needs a project of its own.",
         ));
     }
+    ensure_alone(&state.db, env.project_id).await?;
     let known = known(state, env, caller.principal.is_token()).await?;
     let update = known.newest.is_some();
     let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;

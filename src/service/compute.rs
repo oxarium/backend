@@ -63,6 +63,11 @@ fn name_taken() -> AppError {
     AppError::conflict(ErrorCode::NameTaken, "A service with this name already exists in the project.")
 }
 
+/// A service of the project cannot be called like something of its add-ons: they share a network.
+pub(super) fn an_addon_has(name: &str) -> AppError {
+    AppError::conflict(ErrorCode::NameTaken, format!("An add-on of this project is called `{name}`."))
+}
+
 pub fn too_many_services(most: i64) -> AppError {
     AppError::conflict(ErrorCode::Conflict, format!("A project has at most {most} services."))
 }
@@ -142,6 +147,9 @@ pub async fn create_service(
     let (services, most) = repo::compute::service_room(&mut *tx, project.id).await?;
     if services >= most {
         return Err(too_many_services(most));
+    }
+    if let Some(name) = repo::addons::have_name(&mut *tx, project.id, &[name]).await? {
+        return Err(an_addon_has(&name));
     }
     let stored = cfg.to_stored();
     let row = match repo::compute::insert_service(
