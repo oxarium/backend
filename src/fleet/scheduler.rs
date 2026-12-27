@@ -61,6 +61,8 @@ pub enum Placed {
     BuiltinRouter,
     /// It begins with what the others leave free, and is the first to end when memory gets short.
     Build,
+    /// So does a sandbox. What all of them have together has a limit of its own ([`crate::sandboxes`]).
+    Sandbox,
     /// May sleep (`sleep_after_s` set): an app or a database.
     Sleeps,
     /// An app, a static service, a cron run or a release command that does not sleep.
@@ -70,13 +72,16 @@ pub enum Placed {
 }
 
 /// What an instance counts of its CPU and memory limits on a node: on a `system` node by what it
-/// is, on every other node whole. The one table behind `placed_instances!` (whose SQL a test
-/// holds to [`Share::of_instance`]) and every placement in Rust.
+/// is, on every other node whole, but for a sandbox, which counts nothing anywhere. The one table
+/// behind `placed_instances!` (whose SQL a test holds to [`Share::of_instance`]) and every
+/// placement in Rust.
 impl Placed {
     /// What a stored instance is, read as `placed_instances!` reads it: its `kind`, its system
     /// workload's name, and whether its own `spec` lets it sleep or makes it an app.
     pub fn of_instance(kind: &str, workload_name: Option<&str>, spec: &serde_json::Value) -> Self {
-        if workload_name.is_some_and(is_builtin_router) {
+        if kind == "sandbox" {
+            Placed::Sandbox
+        } else if workload_name.is_some_and(is_builtin_router) {
             Placed::BuiltinRouter
         } else if kind == "build" {
             Placed::Build
@@ -100,11 +105,11 @@ pub enum Share {
 
 impl Share {
     pub fn on(pool: Pool, placed: Placed) -> Self {
-        if pool != Pool::System {
+        if pool != Pool::System && placed != Placed::Sandbox {
             return Share::Whole;
         }
         match placed {
-            Placed::BuiltinRouter | Placed::Build => Share::Nothing,
+            Placed::BuiltinRouter | Placed::Build | Placed::Sandbox => Share::Nothing,
             Placed::Sleeps => Share::Quarter,
             Placed::App => Share::Half,
             Placed::Other => Share::Whole,
@@ -1249,6 +1254,10 @@ mod tests {
             for pool in [Pool::Compute, Pool::DbFree, Pool::DbPaid, Pool::Edge, Pool::Builder] {
                 assert_eq!(Share::of_instance(pool, kind, workload, spec), Share::Whole, "{pool:?}");
             }
+        }
+        // No app is refused because of a sandbox, wherever it runs.
+        for pool in [Pool::System, Pool::Compute] {
+            assert_eq!(Share::of_instance(pool, "sandbox", None, &json!({})), Share::Nothing, "{pool:?}");
         }
         assert_eq!(Share::Quarter.count(250, 128 << 20), (62, 32 << 20));
         assert_eq!(Share::Half.count(251, 3), (125, 1));

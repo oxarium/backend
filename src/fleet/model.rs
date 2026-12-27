@@ -638,6 +638,11 @@ pub struct DesiredOperation {
     pub deadline: OffsetDateTime,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SandboxesOfNode {
+    pub memory_bytes: i64,
+}
+
 /// The desired state minus `network.peers`. `network` must stay the last
 /// field: the serialized form ends in `}}`, where the peers are inserted.
 #[derive(Debug, Serialize)]
@@ -652,6 +657,9 @@ pub struct DesiredState {
     /// Images to hold before they are needed (iteration 8).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prefetch: Vec<crate::fleet::prefetch::Prefetch>,
+    /// What all sandboxes of the node may have together. Only for an agent that knows them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandboxes: Option<SandboxesOfNode>,
     /// Last: the peer set is appended to it when serializing.
     pub network: Network,
 }
@@ -742,6 +750,9 @@ pub struct InstanceReport {
     /// A `build` instance's progress and result (fleet-protocol.md "Build instances").
     #[serde(default)]
     pub build: Option<Value>,
+    /// A `sandbox` instance's (fleet-protocol.md "Sandboxes").
+    #[serde(default)]
+    pub sandbox: Option<Value>,
 }
 
 /// An app instance's report block.
@@ -1096,6 +1107,8 @@ pub struct Report {
     pub disks: Vec<DisksReport>,
     #[serde(default)]
     pub prefetch: Vec<PrefetchReport>,
+    /// One word for why it can have no sandbox though the agent knows them.
+    pub cannot_sandbox: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

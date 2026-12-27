@@ -287,6 +287,9 @@ pub struct ComputeConfig {
     pub build_memory_mb: Option<u32>,
     pub build_cpu_millis: Option<u32>,
     pub build_timeout: Duration,
+    /// What all sandboxes of a server may have together (`SANDBOXES_MEMORY_MB`). `None`: a part of what its containers
+    /// have ([`crate::sandboxes::servers::for_all`]). `0`: there are none.
+    pub sandboxes_memory_mb: Option<u32>,
     /// Builds tokens may start per workspace and hour.
     pub build_rate_per_hour: u32,
     /// Old instances keep their in-flight requests this long after a route
@@ -1468,6 +1471,13 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
             errors,
         )),
         build_rate_per_hour: parse_num(get("BUILD_RATE_PER_HOUR"), 10, 1..=10000, "BUILD_RATE_PER_HOUR", errors),
+        sandboxes_memory_mb: get("SANDBOXES_MEMORY_MB").filter(|v| !v.trim().is_empty()).map(|v| {
+            let mb = parse_num(Some(v), 0, 0..=1_048_576, "SANDBOXES_MEMORY_MB", errors);
+            if (1..128).contains(&mb) {
+                errors.push("SANDBOXES_MEMORY_MB must be 0, for no sandboxes, or at least 128".into());
+            }
+            mb
+        }),
         drain: Duration::from_secs(drain_s),
         release_command_timeout: Duration::from_secs(release_timeout_s),
     }
@@ -2480,6 +2490,7 @@ mod tests {
                 "BUILD_CPU_MILLIS",
                 "BUILD_TIMEOUT_S",
                 "BUILD_RATE_PER_HOUR",
+                "SANDBOXES_MEMORY_MB",
             ]
             .map(|name| (name, "")),
         );
@@ -2488,6 +2499,14 @@ mod tests {
         assert!(c.registry_host.is_none() && c.builder_image.is_none() && c.static_base_image.is_none());
         assert!(c.build_memory_mb.is_none() && c.build_cpu_millis.is_none() && c.build_on_system_node.is_none());
         assert_eq!((c.build_timeout, c.build_rate_per_hour), (Duration::from_secs(900), 10));
+        assert!(c.sandboxes_memory_mb.is_none());
+        let sandboxes = |mb| {
+            let mut told = base.to_vec();
+            told.push(("SANDBOXES_MEMORY_MB", mb));
+            config(&told).ok().map(|c| c.compute.sandboxes_memory_mb)
+        };
+        assert_eq!((sandboxes("0"), sandboxes("128")), (Some(Some(0)), Some(Some(128))));
+        assert_eq!((sandboxes("127"), sandboxes("-1"), sandboxes("2000000")), (None, None, None));
 
         // One of the two is not enough.
         let mut half = base.to_vec();
