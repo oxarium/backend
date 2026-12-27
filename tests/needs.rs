@@ -433,6 +433,115 @@ async fn code_knows_its_own_address() {
     assert_eq!(container["secret_env"], json!({ "BACK_URL": "https://back.example.org" }));
 }
 
+/// The services of a project: name, kind, folder and build command.
+async fn set_up(shop: &Shop) -> Vec<(String, String, String, Option<String>)> {
+    let r = shop.server.app.get(&format!("/v1/projects/{}/services", shop.project), shop.owner()).await;
+    r.assert(StatusCode::OK, "");
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let one = |s: &Value| {
+        let named = |key: &str| text(&s[key]).unwrap();
+        (named("name"), named("kind"), named("root"), text(&s["config"]["build"]))
+    };
+    r.body["data"].as_array().unwrap().iter().map(one).collect()
+}
+
+/// A build that looked for one app and found these.
+fn several(apps: &[Value]) -> Value {
+    json!({
+        "phase": "detecting", "failure": "detection_failed", "services": [],
+        "failure_detail": "service web: this repository holds more than one app",
+        "choice": { "service": "web", "apps": apps },
+    })
+}
+
+fn found(name: &str, framework: &str) -> Value {
+    json!({ "name": name, "kind": "web", "root": format!("apps/{name}"), "builder": "node", "framework": framework })
+}
+
+/// Of several apps in one repository a person says which ones run. Nothing has to be written into the repository.
+#[tokio::test]
+async fn several_apps_are_a_choice() {
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let command = "go build -o server ./cmd/mailer";
+    let mailer = json!({ "name": "mailer", "kind": "worker", "root": "server", "builder": "go", "build": command });
+    let outside = json!({ "name": "outside", "kind": "web", "root": "../outside", "builder": "node" });
+    let all = [found("docs", "Astro"), found("web", "Next.js"), mailer, outside];
+    let (id, build) = shop.begins(owner, production, json!({})).await;
+    shop.ends(&build, several(&all)).await;
+    let d = shop.server.deployment(id).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("detection_failed")), "{d}");
+    let shown = |name: &str, framework: &str| json!({ "name": name, "kind": "web", "root": format!("apps/{name}"), "framework": framework, "build": null });
+    let worker = json!({ "name": "mailer", "kind": "worker", "root": "server", "framework": "go", "build": command });
+    let apps = json!([shown("docs", "Astro"), shown("web", "Next.js"), worker]);
+    assert_eq!(d["choice"], json!({ "service_name": "web", "apps": apps }));
+    assert!(set_up(&shop).await.is_empty());
+
+    // Only what was found can be chosen, and only for something that is built.
+    let path = format!("/v1/environments/{production}/deployments");
+    let images = json!({ "web": format!("registry.example.com/web@sha256:{}", "5e".repeat(32)) });
+    for (source, apps) in [
+        (json!({ "type": "git" }), json!(["web", "outside"])),
+        (json!({ "type": "git" }), json!(vec!["web"; 21])),
+        (json!({ "type": "images", "images": images }), json!(["web"])),
+    ] {
+        let r = app.post(&path, owner, json!({ "source": source, "apps": apps })).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert_eq!(r.body["errors"][0]["field"], "apps", "{}", r.text);
+    }
+    assert!(set_up(&shop).await.is_empty());
+
+    let service = |name: &str, kind: &str, root: &str, build: Option<&str>| {
+        (name.to_owned(), kind.to_owned(), root.to_owned(), build.map(str::to_owned))
+    };
+    let (_, build) = shop.begins(owner, production, json!({ "apps": ["web", "mailer", "web"] })).await;
+    let (mailer, web) = (service("mailer", "worker", "server", Some(command)), service("web", "web", "apps/web", None));
+    assert_eq!(set_up(&shop).await, [mailer.clone(), web.clone()]);
+    let spec = build["spec"]["services"].as_array().unwrap();
+    let asked: Vec<_> = spec.iter().map(|s| (s["name"].clone(), s["root"].clone(), s["build"].clone())).collect();
+    assert_eq!(asked[0], (json!("mailer"), json!("server"), json!(command)));
+    assert_eq!(asked[1], (json!("web"), json!("apps/web"), json!(null)));
+    let audit = app.get(&format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id), owner).await.text;
+    assert_eq!(audit.matches("service.created").count(), 2, "{audit}");
+
+    // Another one can follow, and nothing happens to those that are there.
+    shop.begins(owner, production, json!({ "apps": ["docs", "web"] })).await;
+    assert_eq!(set_up(&shop).await, [service("docs", "web", "apps/docs", None), mailer, web]);
+}
+
+/// The service that the build was about is one of the apps from then on, whatever it is called.
+#[tokio::test]
+async fn a_service_that_is_there_becomes_one_of_the_apps() {
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let services = format!("/v1/projects/{}/services", shop.project);
+    let web = json!({ "name": "web", "kind": "web", "config": { "port": 4000 } });
+    app.post(&services, owner, web).await.assert(StatusCode::CREATED, "");
+    let (_, build) = shop.begins(owner, production, json!({})).await;
+    shop.ends(&build, several(&[found("docs", "Astro"), found("shop", "Next.js")])).await;
+    shop.begins(owner, production, json!({ "apps": ["shop", "docs"] })).await;
+    let roots: Vec<_> = set_up(&shop).await.into_iter().map(|(name, _, root, _)| (name, root)).collect();
+    let expected = [("docs", "apps/docs"), ("web", "apps/shop")];
+    assert_eq!(roots, expected.map(|(name, root)| (name.to_owned(), root.to_owned())));
+    let r = app.get(&services, owner).await;
+    let ports: Vec<&Value> = r.body["data"].as_array().unwrap().iter().map(|s| &s["config"]["port"]).collect();
+    assert_eq!(ports[1], &json!(4000), "what somebody has set stays: {}", r.text);
+}
+
+/// An app that was found in a folder stays there when the repository gets another one.
+#[tokio::test]
+async fn an_app_stays_where_it_was_found() {
+    let shop = Shop::start().await;
+    let (owner, production) = (shop.owner(), shop.production);
+    let mut said = built(json!({}));
+    said["services"][0]["root"] = json!("apps/web");
+    let (id, build) = shop.begins(owner, production, json!({})).await;
+    shop.ends(&build, said).await;
+    shop.ready(id).await;
+    let (_, build) = shop.begins(owner, production, json!({})).await;
+    assert_eq!(build["spec"]["services"][0]["root"], "apps/web");
+}
+
 /// A project that names its services gets no other one from a build that began before.
 #[tokio::test]
 async fn only_a_project_without_services_gets_one_from_its_build() {
