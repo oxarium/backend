@@ -357,12 +357,9 @@ async fn one_of_several_services_brings_the_names_of_its_file() {
         r.text
     );
     shop.wants(owner, json!({ "slug": "queue" })).await.assert(StatusCode::CONFLICT, "name_taken");
-    let r = app.post(
-        &format!("/v1/projects/{}/services", shop.project),
-        owner,
-        json!({ "name": "disk", "kind": "worker" }),
-    );
-    r.await.assert(StatusCode::CONFLICT, "name_taken");
+    let services = format!("/v1/projects/{}/services", shop.project);
+    let r = app.post(&services, owner, json!({ "name": "disk", "kind": "worker" })).await;
+    r.assert(StatusCode::CONFLICT, "name_taken");
 }
 
 #[tokio::test]
