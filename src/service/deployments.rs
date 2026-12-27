@@ -25,7 +25,7 @@ use crate::compute::model::{
     PromoteRequest, RollbackRequest,
 };
 use crate::compute::needs::Wants;
-use crate::compute::{builds, ensure_enabled, spec};
+use crate::compute::{builds, choice, ensure_enabled, spec};
 use crate::db::user_migrations;
 use crate::domain::{Actor, ActorType, ApprovalStatus, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceMaker};
 use crate::effects::Effects;
@@ -94,6 +94,7 @@ fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment
         awaited_images: shown.awaited_images.map(|awaited| awaited.0),
         awaited_addons: row.awaited_addons.map(|awaited| awaited.0),
         needs: row.needs.map(|needs| needs.0),
+        choice: row.choice.map(|choice| choice.0),
         approval_id: row.approval_id,
         schema_newer: row.schema_newer,
         addon: added.map(|added| AddonRef { id: added.id, name: added.name }),
@@ -458,8 +459,9 @@ fn resolve(file: Option<File>, existing: &[ServiceRow], built: &[BuiltService]) 
     if let ([only], false) = (built, named)
         && only.name == ONLY_SERVICE
     {
-        let config = ServiceConfig::default();
-        out.create.push((only.name.clone(), ServiceKind::Web, ".".to_owned(), config, Vec::new()));
+        // It stays where it was found when the repository gets another app.
+        let root = only.root.clone().unwrap_or_else(|| ".".to_owned());
+        out.create.push((only.name.clone(), ServiceKind::Web, root, ServiceConfig::default(), Vec::new()));
         out.unnamed = true;
     }
     let Some(mut file) = file else { return Ok(out) };
@@ -622,6 +624,15 @@ pub async fn create(
     if empty_disks && of_a_file {
         errors.push(FieldError::new("empty_disks", "not_allowed"));
     }
+    let apps = req.apps.unwrap_or_default();
+    if !apps.is_empty() {
+        access.require_in_project(Action::ServiceWrite, env_ref.project_id)?;
+        if !needs_build {
+            errors.push(FieldError::new("apps", "not_allowed"));
+        } else if apps.len() > choice::MAX_APPS {
+            errors.push(FieldError::new("apps", "too_many"));
+        }
+    }
     if source.config.as_ref().is_some_and(|c| c.len() > config::FILE_MAX_BYTES) {
         errors.push(FieldError::new("source.config", "too_long"));
     }
@@ -651,7 +662,7 @@ pub async fn create(
     }
     if let Some(build) = upload {
         let by_token = caller.principal.is_token();
-        return create_build(state, by_token, &audit, &env_ref, build, git, empty_disks).await;
+        return create_build(state, by_token, &audit, &env_ref, build, Begin { git, empty_disks, apps }).await;
     }
     if let Some(file) = file {
         let id = crate::service::apps::deploy_file(state, caller, &access, &env_ref, file, git).await?;
@@ -697,6 +708,8 @@ struct Fill {
 #[derive(Debug)]
 pub struct BuiltService {
     pub name: String,
+    /// The folder of the repository that it was found in, when nobody has said one.
+    pub root: Option<String>,
     /// `sha256:…`
     pub digest: String,
     pub builder: Option<String>,
@@ -1196,6 +1209,15 @@ async fn build_source(
     })
 }
 
+/// How a deployment begins that is built first.
+struct Begin {
+    /// The commit that its caller names.
+    git: Option<Value>,
+    empty_disks: bool,
+    /// Apps of the repository that become services before it.
+    apps: Vec<String>,
+}
+
 /// Creates a deployment that waits for its upload (`awaiting_upload`) or,
 /// for a git source, for a builder (`queued`).
 async fn create_build(
@@ -1204,14 +1226,16 @@ async fn create_build(
     audit: &AuditCtx,
     env_ref: &crate::repo::environments::EnvironmentRef,
     mut build: BuildSource,
-    git: Option<Value>,
-    empty_disks: bool,
+    begin: Begin,
 ) -> AppResult<DeploymentCreated> {
     let source_type = if build.size.is_some() { "upload" } else { "git" };
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
     // Refused before building, not after (the fill checks again, in `insert_plan`).
     crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.shown_project()).await?;
+    if !begin.apps.is_empty() {
+        choice::settle(&mut tx, audit, &env, &begin.apps).await?;
+    }
     let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
     let status = if build.size.is_some() { DeploymentStatus::AwaitingUpload } else { DeploymentStatus::Queued };
     let plan = Plan {
@@ -1221,7 +1245,7 @@ async fn create_build(
         source_kind: None,
         app_source_id: None,
         lost_disks: Lost::Refused,
-        git: git.or(build.shown.take()),
+        git: begin.git.or(build.shown.take()),
         config_text: None,
         release_command: None,
         wants: None,
@@ -1233,7 +1257,7 @@ async fn create_build(
         fill: None,
     };
     let row = insert_new(&mut tx, &plan, status, None, None).await?;
-    if empty_disks {
+    if begin.empty_disks {
         begin_empty(&mut tx, &env, row.id).await?;
     }
     repo::compute::close_superseded_approvals(&mut *tx, env.id, row.id).await?;
@@ -1751,7 +1775,8 @@ pub async fn deploy_git(
 ) -> AppResult<Uuid> {
     let env_ref = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
     let build = BuildSource { stored, size: None, shown: None };
-    let created = create_build(state, false, &AuditCtx::system(), &env_ref, build, Some(git), false).await?;
+    let begin = Begin { git: Some(git), empty_disks: false, apps: Vec::new() };
+    let created = create_build(state, false, &AuditCtx::system(), &env_ref, build, begin).await?;
     repo::github::set_trigger(&state.db, created.deployment.id, trigger).await?;
     Ok(created.deployment.id)
 }

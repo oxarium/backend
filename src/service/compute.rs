@@ -59,12 +59,12 @@ fn service_view(row: ServiceRow) -> Service {
     }
 }
 
-fn name_taken() -> AppError {
+pub fn name_taken() -> AppError {
     AppError::conflict(ErrorCode::NameTaken, "A service with this name already exists in the project.")
 }
 
 /// A service of the project cannot be called like something of its add-ons: they share a network.
-pub(super) fn an_addon_has(name: &str) -> AppError {
+pub fn an_addon_has(name: &str) -> AppError {
     AppError::conflict(ErrorCode::NameTaken, format!("An add-on of this project is called `{name}`."))
 }
 
