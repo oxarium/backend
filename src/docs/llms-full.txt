@@ -509,6 +509,8 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 - `GET /v1/instance/backups`: The backups of the platform itself (operators only; self-host.md "The platform's own backup, and a lost server")
 - `POST /v1/instance/backups/recovery-key/confirm`: Say that the recovery key is kept in a safe place (operators only, a signed-in person with MFA; never a token)
+- `GET /v1/instance/release`: The release that runs, and whether a newer one is out (operators only; self-host.md "A new version")
+- `POST /v1/instance/release/upgrade`: Install the newer release (operators only, a signed-in person with MFA; never a token)
 - `GET /v1/instance/settings`: Every settings group of this installation (operators only; secrets never returned)
 - `DELETE /v1/instance/settings/{group}`: Forget the stored group (operators only, MFA); the backend restarts without it
 - `GET /v1/instance/settings/{group}`: One settings group (operators only; secrets shown as set or not)

@@ -348,6 +348,11 @@ pub struct Config {
     pub vercel_api_url: String,
     /// Where the newest catalogue of apps is (`APPS_CATALOG_URL`, apps.md); `None`: nobody asks for one.
     pub apps_catalog_url: Option<String>,
+    /// The release that runs: the installer's word (`OXARIUM_RELEASE`), or this program's version.
+    pub release: String,
+    /// Where the releases are (`RELEASES_URL`, self-host.md "A new version"); `None`: nobody asks for a newer one.
+    pub releases_url: Option<String>,
+    pub upgrades: crate::releases::Upgrades,
     pub request_timeout: Duration,
     /// API requests in flight (`API_MAX_IN_FLIGHT`, default 1 024); more are answered
     /// `503 overloaded`. Without CPU caps a refused client comes back faster than the server
@@ -412,6 +417,9 @@ impl fmt::Debug for Config {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("vercel_api_url", &self.vercel_api_url)
             .field("apps_catalog_url", &self.apps_catalog_url)
+            .field("release", &self.release)
+            .field("releases_url", &self.releases_url)
+            .field("upgrades", &self.upgrades)
             .field("request_timeout", &self.request_timeout)
             .field("max_in_flight", &self.max_in_flight)
             .field("password_hash_concurrency", &self.password_hash_concurrency)
@@ -688,6 +696,14 @@ impl Config {
             errors.push("APPS_CATALOG_URL must be an https URL, or off".into());
         }
 
+        let release = get("OXARIUM_RELEASE").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+        let releases_url = get("RELEASES_URL").unwrap_or_else(|| crate::releases::RELEASES.into());
+        let releases_url = (releases_url != "off").then(|| releases_url.trim_end_matches('/').to_owned());
+        if releases_url.as_ref().is_some_and(|url| !crate::outbound::accepts(&outbound_allow, url)) {
+            errors.push("RELEASES_URL must be an https URL, or off".into());
+        }
+        let upgrades = crate::releases::Upgrades::read(&get);
+
         let totp_issuer = get("TOTP_ISSUER").unwrap_or_else(|| "Oxarium".into());
         if totp_issuer.len() > 64 || totp_issuer.contains(':') {
             errors.push("TOTP_ISSUER must be at most 64 characters and must not contain ':'".into());
@@ -754,6 +770,10 @@ impl Config {
             outbound_allow,
             vercel_api_url,
             apps_catalog_url,
+            release,
+            // The hosted cloud is upgraded by whoever runs it, not by a click.
+            releases_url: releases_url.filter(|_| console.edition == Edition::SelfHost),
+            upgrades,
             request_timeout: Duration::from_secs(request_timeout_secs),
             max_in_flight,
             password_hash_concurrency,
@@ -2002,6 +2022,25 @@ mod tests {
         let own = [("APPS_CATALOG_URL", "http://apps.test:8000/catalog.tar.gz")];
         assert!(read(&own).unwrap_err().iter().any(|e| e.contains("APPS_CATALOG_URL")));
         assert!(read(&[own[0], ("OUTBOUND_ALLOW_HOSTS", "apps.test:8000")]).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_releases_have_an_address_or_are_off() {
+        let read = |vars: &[(&str, &str)]| {
+            let mut all = vec![
+                ("DATABASE_URL", "postgres://u:p@localhost/db"),
+                ("ENCRYPTION_KEY", KEY),
+                ("ALLOWED_ORIGINS", "https://c.example"),
+            ];
+            all.extend_from_slice(vars);
+            config(&all).map(|config| config.releases_url).map_err(|e| e.0)
+        };
+        assert_eq!(read(&[]).unwrap().as_deref(), Some(crate::releases::RELEASES));
+        assert_eq!(read(&[("RELEASES_URL", "off")]).unwrap(), None);
+        let own = ("RELEASES_URL", "http://fake.test:8000/releases/");
+        assert!(read(&[own]).unwrap_err().iter().any(|e| e.contains("RELEASES_URL")));
+        let allowed = read(&[own, ("OUTBOUND_ALLOW_HOSTS", "fake.test:8000")]).unwrap();
+        assert_eq!(allowed.as_deref(), Some("http://fake.test:8000/releases"));
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub fn spawn(state: &AppState) -> Background {
     // after its lease and run again (migration.md).
     tasks.push(crate::imports::spawn_worker(state));
     tasks.extend(crate::apps::catalogue::spawn(state));
+    tasks.extend(crate::releases::spawn(state));
     let analytics = crate::analytics::spawn_worker(state);
     tasks.extend(crate::mailer::spawn_worker(state));
     tasks.extend(crate::http::hold::spawn_signals(state.hold.clone()));
