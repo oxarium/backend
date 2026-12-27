@@ -11,7 +11,7 @@ use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
 use crate::http::handlers::path_id;
 use crate::service::accounts;
-use crate::service::users::{self as service, BanRequest, DetailQuery, EraseRequest, ListQuery, ResetRequest};
+use crate::service::users::{self as service, AttributesQuery, BanRequest, EraseRequest, ListQuery, ResetRequest};
 use crate::state::AppState;
 
 pub async fn list_workspace(
@@ -75,9 +75,8 @@ pub async fn detail(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path((workspace_id, user_id)): Path<(String, String)>,
-    Query(q): Query<DetailQuery>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::detail(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, q).await?))
+    Ok(Json(service::detail(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?).await?))
 }
 
 pub async fn erase(
@@ -139,7 +138,7 @@ pub async fn write_attributes(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path((workspace_id, user_id)): Path<(String, String)>,
-    Query(q): Query<DetailQuery>,
+    Query(q): Query<AttributesQuery>,
     ApiJson(body): ApiJson<Value>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::write_attributes(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, q, body).await?))

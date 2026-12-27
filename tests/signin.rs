@@ -1504,10 +1504,11 @@ async fn admins_list_ban_revoke_export_and_erase_users() {
     let r = app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}"), owner).await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["used_projects"][0]["name"], "ReIntrview");
-    assert_eq!(r.body["attributes"], json!({ "plan": "pro" }), "workspace scope without project_id");
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro" }), "the shared ones");
     assert_eq!(r.body["sessions"], 1);
-    let r = app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}?project_id={}", site.project), owner).await;
-    assert_eq!(r.body["attributes"], json!({ "plan": "pro", "score": 3 }));
+    let r = app.get(&format!("/v1/projects/{}/users/{lia_id}", site.project), owner).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro", "score": 3 }), "with the project's own");
     app.get(&format!("/v1/workspaces/{ws}/users/{}", uuid::Uuid::now_v7()), owner)
         .await
         .assert(StatusCode::NOT_FOUND, "not_found");

@@ -117,7 +117,7 @@ async fn the_page_of_one_user_stays_text() {
         get(By::Server, format!("/v1/users/{account}")),
         get(By::Console, of_account.clone()),
         get(By::Console, format!("{of_account}/export")),
-        get(By::Console, format!("{of_person}?project_id={project}")),
+        get(By::Console, of_person.clone()),
         get(By::Console, format!("{of_person}/export")),
         write(user(), "/v1/me/attributes".to_owned(), json!({ "attributes": { "a51": [1] } })),
         write(By::Server, format!("/v1/users/{account}/attributes"), json!({ "attributes": { "a52": [1] } })),

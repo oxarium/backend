@@ -40,7 +40,7 @@ pub struct ListQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub struct DetailQuery {
+pub struct AttributesQuery {
     pub project_id: Option<String>,
 }
 
@@ -146,19 +146,13 @@ async fn with_project_names(state: &AppState, workspace_id: Uuid, mut detail: Fi
     Ok(detail)
 }
 
-/// `GET /v1/workspaces/{id}/users/{user_id}?project_id=`.
-pub async fn detail(
-    state: &AppState,
-    caller: &Caller,
-    workspace_id: Uuid,
-    user_id: Uuid,
-    q: DetailQuery,
-) -> AppResult<Fields> {
+/// `GET /v1/workspaces/{id}/users/{user_id}`: with the attributes that the
+/// projects share. A project's own are on the account's page of the project.
+pub async fn detail(state: &AppState, caller: &Caller, workspace_id: Uuid, user_id: Uuid) -> AppResult<Fields> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceEndUserRead)?;
-    let project = project_of(state, &access, q.project_id.as_deref()).await?;
     let mut conn = open(state, workspace_id).await?;
-    let detail = users::admin_detail(&mut conn, user_id, project).await?.ok_or_else(AppError::not_found)?;
+    let detail = users::admin_detail(&mut conn, user_id, None).await?.ok_or_else(AppError::not_found)?;
     with_project_names(state, workspace_id, detail).await
 }
 
@@ -370,7 +364,7 @@ pub async fn write_attributes(
     caller: &Caller,
     workspace_id: Uuid,
     user_id: Uuid,
-    q: DetailQuery,
+    q: AttributesQuery,
     body: Value,
 ) -> AppResult<Fields> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
