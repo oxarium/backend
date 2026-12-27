@@ -80,6 +80,8 @@ async fn at_once(site: &Site, round: &str, data: &str) -> Round {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_sign_ups_with_much_data_stay_within_their_room() {
+    // Shown when the test is red: why nobody was let in.
+    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
     let site = site().await;
     let bodies = &site.stack.app.state.enduser.bodies;
     // Objects in objects, as many as 16 KiB of `data` hold: that is as much as an account may have.
@@ -87,6 +89,11 @@ async fn many_sign_ups_with_much_data_stay_within_their_room() {
     let worst = format!(r#"{{"a":[{}0]}}"#, within.repeat(32));
     let much = weight::parsed(worst.as_bytes(), |takes| takes.values > 2 << 20);
     assert!(worst.len() <= 16 * 1024 && much.is_some(), "{} bytes: {much:?}", worst.len());
+
+    // A project that is in use: the first connection to its database is there. This build takes long to open one, and
+    // on a slow machine none of so many at once got it in time.
+    let first = sign_up(&site, 101, body("first", "{}")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
 
     // What so many take in any case: their hashes, connections, mails.
     let few = at_once(&site, "few", r#"{"name":"Ana"}"#).await;
