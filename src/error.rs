@@ -728,7 +728,7 @@ impl AppError {
     pub fn issuer_in_use() -> Self {
         Self::conflict(
             ErrorCode::IssuerInUse,
-            "The sign-in host cannot change while the workspace has users: their sessions and tokens name it.",
+            "The sign-in host cannot change while the workspace has users: their sessions and passkeys belong to it.",
         )
     }
 
