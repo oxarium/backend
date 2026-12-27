@@ -1013,6 +1013,7 @@ fn build_spec(
         service_name: &rt.service_name,
         kind: rt.kind,
         environment_id: world.env.id,
+        network: world.env.shown_id(),
         environment_name: &world.env.name,
         environment_kind: world.env.kind,
         project_id: world.env.project_id,

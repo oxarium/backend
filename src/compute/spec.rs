@@ -63,6 +63,8 @@ pub struct SpecInput<'a> {
     pub service_name: &'a str,
     pub kind: ServiceKind,
     pub environment_id: Uuid,
+    /// The environment whose containers reach this one: its own, and for one of an add-on the one that it was added to.
+    pub network: Uuid,
     pub environment_name: &'a str,
     pub environment_kind: EnvironmentKind,
     pub project_id: Uuid,
@@ -163,7 +165,7 @@ pub fn build(i: &SpecInput<'_>) -> Value {
             "deployment_id": i.deployment_id,
             "kind": i.kind,
         },
-        "isolation": { "group": i.environment_id, "ingress_from": ingress, "egress_routers": egress },
+        "isolation": { "group": i.network, "ingress_from": ingress, "egress_routers": egress },
         "hosts": hosts,
         "schedule": schedule,
     });
@@ -205,7 +207,7 @@ fn as_its_file_says(spec: &mut Value, i: &SpecInput<'_>, compose: &Compose) {
     if let Some(max) = compose.memory_max_bytes {
         spec["resources"]["memory_max_bytes"] = json!(max);
     }
-    spec["stack"] = json!({ "id": i.environment_id, "names": compose.names });
+    spec["stack"] = json!({ "id": i.network, "names": compose.names });
     if let Some(router) = Routers::pick(&i.routers.db, i.instance_id) {
         for name in &compose.databases {
             spec["hosts"][name.as_str()] = json!(router);
@@ -356,6 +358,7 @@ mod tests {
             service_name: "api",
             kind,
             environment_id: Uuid::from_u128(3),
+            network: Uuid::from_u128(3),
             environment_name: "production",
             environment_kind: EnvironmentKind::Production,
             project_id: Uuid::from_u128(4),
@@ -401,6 +404,12 @@ mod tests {
         assert_eq!(spec["resources"], resources);
         assert_eq!(spec["stack"], json!({ "id": spec["isolation"]["group"], "names": ["db", "database"] }));
         assert_eq!(spec["hosts"]["pg"], "10.90.0.4", "the database that it is given");
+        // One of an add-on is reached where it was added, and its logs are its own.
+        let added = SpecInput { network: Uuid::from_u128(9), ..input(&config, &routers, &names, ServiceKind::Worker) };
+        let added = build(&added);
+        assert_eq!(added["stack"], json!({ "id": Uuid::from_u128(9), "names": ["db", "database"] }));
+        assert_eq!(added["isolation"]["group"], json!(Uuid::from_u128(9)));
+        assert_eq!(added["service"]["environment_id"], spec["service"]["environment_id"]);
 
         // The rest is added when the state is sent.
         let own = json!({ "secret_env": { "A": "b" }, "health_command": ["pg_isready"], "hostname": "db" });
