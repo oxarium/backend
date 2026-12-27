@@ -389,29 +389,18 @@ pub async fn delete_volume(db: impl PgExecutor<'_>, environment_id: Uuid, id: Uu
     Ok(done.rows_affected() == 1)
 }
 
-/// The same of every disk of a workspace, a project or an environment that is deleted. The caller's
-/// transaction may lock nodes after this: those of the disks are locked first, as a report has its
-/// node locked when it writes here.
-pub async fn delete_volumes_of(
-    db: impl PgExecutor<'_>,
-    workspace_id: Option<Uuid>,
-    project_id: Option<Uuid>,
-    environment_id: Option<Uuid>,
-) -> Result<(), sqlx::Error> {
+/// The same of every disk of the environments, which are deleted. The caller's transaction may lock nodes after this:
+/// those of the disks are locked first, as a report has its node locked when it writes here.
+pub async fn delete_volumes_of(db: impl PgExecutor<'_>, environments: &[Uuid]) -> Result<(), sqlx::Error> {
     sqlx::query(
         "WITH ended AS MATERIALIZED \
-           (SELECT v.id, v.node_id FROM service_volumes v \
-            JOIN environments e ON e.id = v.environment_id JOIN projects p ON p.id = e.project_id \
-            WHERE v.deleted_at IS NULL AND ($1::uuid IS NULL OR p.workspace_id = $1) \
-              AND ($2::uuid IS NULL OR p.id = $2) AND ($3::uuid IS NULL OR e.id = $3)), \
+           (SELECT id, node_id FROM service_volumes WHERE deleted_at IS NULL AND environment_id = ANY($1)), \
          held AS MATERIALIZED \
            (SELECT id FROM nodes WHERE id IN (SELECT node_id FROM ended) ORDER BY id FOR NO KEY UPDATE) \
          UPDATE service_volumes SET deleted_at = now(), delete_after = now() + interval '24 hours' \
          WHERE id IN (SELECT id FROM ended) AND (SELECT count(*) FROM held) >= 0",
     )
-    .bind(workspace_id)
-    .bind(project_id)
-    .bind(environment_id)
+    .bind(environments)
     .execute(db)
     .await
     .map(|_| ())

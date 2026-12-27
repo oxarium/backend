@@ -1065,7 +1065,7 @@ async fn remove_locked(
     let Some(rt) = repo::compute::runtime(&mut *conn, env.id, service_id).await? else {
         return Ok(Effects::default());
     };
-    let placed = repo::compute::instance_nodes(&mut *conn, None, Some(env.id), Some(service_id)).await?;
+    let placed = repo::compute::instance_nodes(&mut *conn, &[env.id], Some(service_id)).await?;
     let mut nodes: Vec<Uuid> = placed.iter().map(|(_, node)| *node).collect();
     nodes.sort();
     nodes.dedup();
@@ -1451,13 +1451,10 @@ pub async fn on_owner_deleting(
     project_id: Option<Uuid>,
     environment_id: Option<Uuid>,
 ) -> AppResult<Effects> {
-    repo::compute::lock_environments(conn, workspace_id, project_id, environment_id).await?;
-    let placed = match workspace_id {
-        Some(workspace_id) => repo::compute::workspace_instance_nodes(&mut *conn, workspace_id).await?,
-        None => repo::compute::instance_nodes(&mut *conn, project_id, environment_id, None).await?,
-    };
+    let environments = repo::compute::lock_environments(conn, workspace_id, project_id, environment_id).await?;
+    let placed = repo::compute::instance_nodes(&mut *conn, &environments, None).await?;
     if placed.is_empty() {
-        repo::apps::delete_volumes_of(&mut *conn, workspace_id, project_id, environment_id).await?;
+        repo::apps::delete_volumes_of(&mut *conn, &environments).await?;
         return Ok(Effects::default());
     }
     let mut nodes: Vec<Uuid> = placed.iter().map(|(_, node)| *node).collect();
@@ -1466,7 +1463,7 @@ pub async fn on_owner_deleting(
     repo::fleet::lock_nodes(conn, &nodes).await?;
     let ids: Vec<Uuid> = placed.iter().map(|(id, _)| *id).collect();
     repo::compute::delete_instances(conn, &ids).await?;
-    repo::apps::delete_volumes_of(&mut *conn, workspace_id, project_id, environment_id).await?;
+    repo::apps::delete_volumes_of(&mut *conn, &environments).await?;
     let bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
     Ok(Effects { bumped, http_routes_changed: true, kick: true, ..Effects::default() })
 }

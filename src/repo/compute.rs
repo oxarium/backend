@@ -109,8 +109,21 @@ pub async fn lock_environment(conn: &mut PgConnection, id: Uuid) -> Result<Optio
     sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1 FOR NO KEY UPDATE OF e")).bind(id).fetch_optional(conn).await
 }
 
-/// Locks the environments of an owner that is about to be deleted, in id
-/// order (the first locks of that transaction).
+/// [`environment_of`], locked.
+pub async fn lock_environment_of(
+    conn: &mut PgConnection,
+    id: Uuid,
+    service_id: Uuid,
+) -> Result<Option<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(env_select!(), where_it_runs!(), " FOR NO KEY UPDATE OF e"))
+        .bind(id)
+        .bind(service_id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// Locks the environments of an owner that is about to be deleted, those of their add-ons among them, in id order (the
+/// first locks of that transaction). The owner is a workspace, a project or an environment.
 pub async fn lock_environments(
     conn: &mut PgConnection,
     workspace_id: Option<Uuid>,
@@ -118,10 +131,11 @@ pub async fn lock_environments(
     environment_id: Option<Uuid>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM environments \
-         WHERE ($1::uuid IS NOT NULL OR $2::uuid IS NOT NULL OR $3::uuid IS NOT NULL) \
-           AND ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR project_id = $2) \
-           AND ($3::uuid IS NULL OR id = $3) \
+        "SELECT id FROM environments WHERE id IN ( \
+           SELECT id FROM environments WHERE workspace_id = $1 OR project_id = $2 OR id = $3 \
+           UNION ALL \
+           SELECT a.inside_id FROM addons a JOIN environments e ON e.id = a.environment_id \
+           WHERE e.project_id = $2 OR e.id = $3) \
          ORDER BY id FOR NO KEY UPDATE",
     )
     .bind(workspace_id)
@@ -737,37 +751,19 @@ pub async fn set_instance_spec(conn: &mut PgConnection, id: Uuid, spec: &Value) 
     Ok(done.rows_affected() == 1)
 }
 
-/// Nodes that hold app instances of the environment, project or service
-/// runtime (to lock before deleting them).
+/// App instances of the environments, or of one service there, and the nodes that hold them (to lock before deleting
+/// them).
 pub async fn instance_nodes(
     db: impl PgExecutor<'_>,
-    project_id: Option<Uuid>,
-    environment_id: Option<Uuid>,
+    environments: &[Uuid],
     service_id: Option<Uuid>,
 ) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT i.id, i.node_id FROM instances i JOIN environments e ON e.id = i.environment_id \
-         WHERE ($1::uuid IS NULL OR e.project_id = $1) AND ($2::uuid IS NULL OR i.environment_id = $2) \
-           AND ($3::uuid IS NULL OR i.service_id = $3) \
-         ORDER BY i.node_id, i.id",
+        "SELECT id, node_id FROM instances \
+         WHERE environment_id = ANY($1) AND ($2::uuid IS NULL OR service_id = $2) ORDER BY node_id, id",
     )
-    .bind(project_id)
-    .bind(environment_id)
+    .bind(environments)
     .bind(service_id)
-    .fetch_all(db)
-    .await
-}
-
-/// App instances of a workspace (to remove before the workspace goes).
-pub async fn workspace_instance_nodes(
-    db: impl PgExecutor<'_>,
-    workspace_id: Uuid,
-) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT i.id, i.node_id FROM instances i JOIN environments e ON e.id = i.environment_id \
-         WHERE e.workspace_id = $1 ORDER BY i.node_id, i.id",
-    )
-    .bind(workspace_id)
     .fetch_all(db)
     .await
 }
