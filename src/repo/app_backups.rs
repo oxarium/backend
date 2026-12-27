@@ -121,10 +121,13 @@ pub async fn configure(
 // ------------------------------------------------------------------ when
 
 /// The night of an environment `e`: once a day at a minute of its own between one and five, where its
-/// project is. `night.due_at` was the last time, `night.next_at` is the one after.
+/// project is, which is for an add-on the one that it was added to. `night.due_at` was the last time, `night.next_at`
+/// is the one after.
 macro_rules! nights {
     () => {
-        "LEFT JOIN analytics_settings z ON z.project_id = e.project_id \
+        "LEFT JOIN analytics_settings z ON z.project_id = coalesce( \
+             (SELECT o.project_id FROM projects h JOIN environments o ON o.id = h.addon_of WHERE h.id = e.project_id), \
+             e.project_id) \
          CROSS JOIN LATERAL (SELECT coalesce(z.time_zone, 'Asia/Jakarta') AS zone_name, make_interval(mins => \
              60 + (get_byte(uuid_send(e.id), 14) * 256 + get_byte(uuid_send(e.id), 15)) % 240) AS its_minute) c \
          CROSS JOIN LATERAL (SELECT date_trunc('day', (now() AT TIME ZONE c.zone_name) - c.its_minute) + c.its_minute \

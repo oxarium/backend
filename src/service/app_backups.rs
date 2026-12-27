@@ -60,7 +60,11 @@ impl Whose {
     /// The environment, for who may see what is there.
     async fn seen_by(self, state: &AppState, caller: &Caller) -> AppResult<Uuid> {
         let (environment, project, access) = self.find(state, caller).await?;
-        access.require_in_project(Action::ProjectRead, project)?;
+        let action = match self {
+            Self::Project(_) => Action::ProjectRead,
+            Self::Addon(_) => Action::ComputeRead,
+        };
+        access.require_in_project(action, project)?;
         Ok(environment)
     }
 
