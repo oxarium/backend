@@ -23,7 +23,7 @@ pub type Keys = BTreeMap<String, String>;
 type Texts = BTreeMap<String, String>;
 
 /// Whether the platform gives this one to a service itself, now or as soon as the project has a database.
-fn is_ours(key: &str) -> bool {
+pub fn is_ours(key: &str) -> bool {
     key.starts_with("OXARIUM_")
         || matches!(key, "PORT" | "DATABASE_URL" | "DATABASE_MIGRATION_URL" | "WORKSPACE_DATABASE_URL")
 }

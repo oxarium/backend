@@ -147,8 +147,33 @@ pub async fn add(
     key: &str,
     value: &str,
 ) -> AppResult<bool> {
+    insert(conn, state, audit, env, key, value, false).await
+}
+
+/// The same with a random key that is made for this environment only: another one that begins with its variables
+/// gets a key of its own.
+pub async fn make(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    key: &str,
+    value: &str,
+) -> AppResult<bool> {
+    insert(conn, state, audit, env, key, value, true).await
+}
+
+async fn insert(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    key: &str,
+    value: &str,
+    made: bool,
+) -> AppResult<bool> {
     let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key })?;
-    let added = repo::variables::add(&mut *conn, env.id, key, &sealed, &audit.actor).await?;
+    let added = repo::variables::add(&mut *conn, env.id, key, &sealed, &audit.actor, made).await?;
     if added {
         audit_set(conn, audit, env, key, true).await?;
     }

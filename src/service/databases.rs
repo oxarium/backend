@@ -6,7 +6,7 @@
 //! the routes generation last when routers must see it. Placement, restore,
 //! move and cleanup run in [`crate::db::controller`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -275,6 +275,64 @@ async fn write_managed(
     let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
     repo::variables::upsert_managed(conn, environment_id, key, &sealed).await?;
     Ok(())
+}
+
+/// Writes the variables of the environment by which its project calls the parts of the address: each name with its part.
+async fn write_names(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    row: &DatabaseRow,
+    names: &BTreeMap<String, String>,
+) -> AppResult<()> {
+    let (app, migration) = (DbRole::App.as_str(), DbRole::Migration.as_str());
+    for (name, part) in names {
+        let value = match part.as_str() {
+            "host" => spec::HOST.to_owned(),
+            "port" => spec::PORT.to_string(),
+            "user" => format!("{app}.{}", row.db_ref),
+            "password" => role_password(conn, state, row.id, app).await?,
+            "name" => spec::DATABASE_NAME.to_owned(),
+            "url" => spec::connection_url(app, &row.db_ref, &role_password(conn, state, row.id, app).await?),
+            "direct_url" => {
+                let password = role_password(conn, state, row.id, migration).await?;
+                spec::connection_url(migration, &row.db_ref, &password)
+            }
+            // The word that the project has for this kind of database.
+            word => word.strip_prefix("type:").unwrap_or_default().to_owned(),
+        };
+        write_managed(conn, state, environment_id, name, &value).await?;
+    }
+    Ok(())
+}
+
+/// Gives the parts of the address of an environment's database the names that its project has for them. What somebody
+/// has set stays. Answers with the new ones.
+pub async fn add_names(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    database_id: Uuid,
+    names: &BTreeMap<String, String>,
+) -> AppResult<Vec<String>> {
+    let Some(row) = repo::databases::lock_one(conn, database_id).await? else { return Ok(Vec::new()) };
+    if row.status == "deleting" {
+        return Ok(Vec::new());
+    }
+    let has = repo::variables::keys(&mut *conn, environment_id).await?;
+    let mut all = row.names.0.clone();
+    let mut new = names.clone();
+    new.retain(|name, part| match all.get(name) {
+        Some(known) => known != part,
+        None => !has.contains_key(name),
+    });
+    if new.is_empty() {
+        return Ok(Vec::new());
+    }
+    write_names(conn, state, environment_id, &row, &new).await?;
+    all.extend(new.clone());
+    repo::databases::set_names(&mut *conn, row.id, &all).await?;
+    Ok(new.into_keys().collect())
 }
 
 /// The stored password of a role (to rewrite managed variables).
@@ -837,9 +895,19 @@ pub async fn create_for_preview(
     audit: &AuditCtx,
     env: &repo::environments::EnvironmentRef,
 ) -> AppResult<Effects> {
+    Ok(create_for_code(conn, state, audit, env).await?.1)
+}
+
+/// The database that the code of a project asks for, made by the deployment that says so ([`crate::compute::needs`]).
+pub async fn create_for_code(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &repo::environments::EnvironmentRef,
+) -> AppResult<(Uuid, Effects)> {
     let id = Uuid::now_v7();
     let db_ref = new_db_ref()?;
-    create_project_database(conn, state, audit, env, id, &db_ref, &audit.actor, None).await
+    Ok((id, create_project_database(conn, state, audit, env, id, &db_ref, &audit.actor, None).await?))
 }
 
 /// Deletes the database of an environment that is being removed (an
@@ -1276,7 +1344,7 @@ async fn delete_locked(conn: &mut PgConnection, state: &AppState, row: &Database
         }
         _ => Vec::new(),
     };
-    let keys = crate::db::model::managed_variables(row.kind);
+    let keys = crate::db::model::managed_variables(row);
     repo::variables::delete_managed(&mut *conn, &environments, &keys).await?;
     if row.kind == DatabaseKind::Apps {
         repo::app_databases::forget_all(&mut *conn, row.id).await?;
@@ -1770,6 +1838,13 @@ async fn rotate_locked(
         let key = if role == DbRole::App { "DATABASE_URL" } else { "DATABASE_MIGRATION_URL" };
         let url = spec::connection_url(role.as_str(), &row.db_ref, &minted.password);
         write_managed(conn, state, env, key, &url).await?;
+        let of_the_role = |part: &str| match role {
+            DbRole::App => matches!(part, "password" | "url"),
+            _ => part == "direct_url",
+        };
+        let mut names = row.names.0.clone();
+        names.retain(|_, part| of_the_role(part));
+        write_names(conn, state, env, &row, &names).await?;
         // The environment's services connect with the old value until they restart.
         restart.push(env);
     }

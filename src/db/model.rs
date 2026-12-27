@@ -19,7 +19,7 @@ pub struct Connection {
     pub users: BTreeMap<String, String>,
     /// Workspace DB: the project of each role in `users` (empty for a project DB).
     pub user_projects: BTreeMap<String, UserProject>,
-    pub variables: Vec<&'static str>,
+    pub variables: Vec<String>,
     /// Logins whose previous password still works after a rotation, by the key of `users`, and
     /// until when at the latest (RFC 3339).
     pub previous_until: BTreeMap<String, String>,
@@ -230,12 +230,14 @@ pub fn users(row: &DatabaseRow, roles: &[String]) -> BTreeMap<String, String> {
         .collect()
 }
 
-pub fn managed_variables(kind: DatabaseKind) -> Vec<&'static str> {
-    match kind {
-        DatabaseKind::Project => vec!["DATABASE_URL", "DATABASE_MIGRATION_URL"],
-        DatabaseKind::Workspace => vec!["WORKSPACE_DATABASE_URL"],
-        DatabaseKind::Apps => Vec::new(),
-    }
+/// The variables that say to an environment where the database is.
+pub fn managed_variables(row: &DatabaseRow) -> Vec<String> {
+    let own: &[&str] = match row.kind {
+        DatabaseKind::Project => &["DATABASE_URL", "DATABASE_MIGRATION_URL"],
+        DatabaseKind::Workspace => &["WORKSPACE_DATABASE_URL"],
+        DatabaseKind::Apps => &[],
+    };
+    own.iter().map(|name| (*name).to_owned()).chain(row.names.keys().cloned()).collect()
 }
 
 /// The quota as clients see it: on a self-hosted server, which sets none, the size of the
@@ -307,7 +309,7 @@ pub fn present(row: &DatabaseRow, config: &crate::config::Config) -> Database {
                 DatabaseKind::Workspace => row.user_projects.0.clone(),
                 DatabaseKind::Project | DatabaseKind::Apps => BTreeMap::new(),
             },
-            variables: managed_variables(row.kind),
+            variables: managed_variables(row),
             previous_until: {
                 let users = users(row, &row.roles);
                 row.previous_until

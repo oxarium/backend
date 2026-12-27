@@ -95,6 +95,9 @@ pub struct DatabaseRow {
     pub roles: Vec<String>,
     /// Workspace DB: each project role's project (`{"<role>": {"project_id", "project_name"}}`).
     pub user_projects: sqlx::types::Json<std::collections::BTreeMap<String, UserProject>>,
+    /// Of a project's: the names that its code has for the parts of the address, and the part that each takes
+    /// ([`crate::compute::needs::Names`]). The environment has them as variables.
+    pub names: sqlx::types::Json<std::collections::BTreeMap<String, String>>,
     /// Roles whose previous password still works (role → its end, RFC 3339).
     pub previous_until: sqlx::types::Json<std::collections::BTreeMap<String, String>>,
 }
@@ -119,7 +122,8 @@ macro_rules! database_select {
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
                 d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
                 d.size, d.pitr_days, d.download_days, d.write_limit_bytes, \
-                d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, d.traffic, \
+                d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, \
+                d.traffic, d.names, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
@@ -278,6 +282,19 @@ pub async fn insert(db: impl PgExecutor<'_>, d: &NewDatabase<'_>) -> Result<(), 
     .execute(db)
     .await
     .map(|_| ())
+}
+
+pub async fn set_names(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    names: &std::collections::BTreeMap<String, String>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET names = $2 WHERE id = $1")
+        .bind(id)
+        .bind(sqlx::types::Json(names))
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 pub async fn set_restored_from(db: impl PgExecutor<'_>, id: Uuid, from: &Value) -> Result<(), sqlx::Error> {

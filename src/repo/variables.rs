@@ -1,6 +1,8 @@
 //! Variables. Only sealed values are ever written; no query here reads a
 //! value back except [`exists`], which reads nothing but a boolean.
 
+use std::collections::BTreeMap;
+
 use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -91,7 +93,7 @@ pub async fn upsert(
          ON CONFLICT (environment_id, key) DO UPDATE SET \
            value_key_id = EXCLUDED.value_key_id, value_sealed = EXCLUDED.value_sealed, updated_at = now(), \
            updated_by_type = EXCLUDED.updated_by_type, updated_by_id = EXCLUDED.updated_by_id, \
-           updated_by_name = EXCLUDED.updated_by_name \
+           updated_by_name = EXCLUDED.updated_by_name, made = false \
          WHERE NOT variables.managed \
          RETURNING key, managed, addon_id, NULL::text AS addon_name, updated_at, updated_by_type, updated_by_id, \
                    updated_by_name, (xmax = 0) AS created",
@@ -108,18 +110,30 @@ pub async fn upsert(
     Ok(out.map(|out| (out.row.into(), out.created)))
 }
 
+/// The names of an environment's variables, and whether the platform has written them itself.
+pub async fn keys(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<BTreeMap<String, bool>, sqlx::Error> {
+    let rows: Vec<(String, bool)> =
+        sqlx::query_as("SELECT key, managed AND addon_id IS NULL FROM variables WHERE environment_id = $1")
+            .bind(environment_id)
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Creates a user variable. `false`: the environment has one of this name, and it stays.
+/// `made`: a random key that nobody has thought of.
 pub async fn add(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
     key: &str,
     sealed: &Sealed,
     by: &Actor,
+    made: bool,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, updated_by_type, updated_by_id, \
-                                updated_by_name) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (environment_id, key) DO NOTHING",
+                                updated_by_name, made) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (environment_id, key) DO NOTHING",
     )
     .bind(environment_id)
     .bind(key)
@@ -128,6 +142,7 @@ pub async fn add(
     .bind(by.kind.as_str())
     .bind(by.id)
     .bind(&by.name)
+    .bind(made)
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -210,7 +225,7 @@ pub async fn add_managed_uncounted(
 pub async fn delete_managed(
     db: impl PgExecutor<'_>,
     environment_ids: &[Uuid],
-    keys: &[&str],
+    keys: &[String],
 ) -> Result<u64, sqlx::Error> {
     let done = sqlx::query(
         "DELETE FROM variables WHERE environment_id = ANY($1) AND key = ANY($2) AND managed AND addon_id IS NULL",
