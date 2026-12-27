@@ -128,8 +128,8 @@ pub async fn setup(state: &AppState, meta: &ClientMeta, req: SetupRequest) -> Ap
         .await?
         .ok_or_else(|| AppError::internal("setup account vanished"))?;
     let session_token = create_session(&mut tx, account.id, meta).await?;
-    crate::analytics::server::console_session(state, account.id, true, meta).await;
     tx.commit().await?;
+    crate::analytics::server::console_session(state, account.id, true, meta).await;
     state.setup.mark_done();
     tracing::info!(account_id = %account.id, workspace_id = %workspace.id, "first-run setup completed");
 
@@ -196,7 +196,6 @@ pub async fn login(
     let mut tx = state.db.begin().await?;
     revoke_presented_session(state, &mut tx, presented_session).await?;
     let session_token = create_session(&mut tx, account.id, meta).await?;
-    crate::analytics::server::console_session(state, account.id, false, meta).await;
     let audit = AuditCtx::new(Actor::account(account.id, &account.name), meta.ip);
     repo::audit::insert_for_account(
         &mut *tx,
@@ -205,6 +204,7 @@ pub async fn login(
     )
     .await?;
     tx.commit().await?;
+    crate::analytics::server::console_session(state, account.id, false, meta).await;
     Ok(SignedIn {
         body: LoginResponse {
             status: LoginStatus::Ok,
@@ -323,7 +323,6 @@ pub async fn login_mfa(
     }
     revoke_presented_session(state, &mut tx, presented_session).await?;
     let session_token = create_session(&mut tx, account.id, meta).await?;
-    crate::analytics::server::console_session(state, account.id, false, meta).await;
     let audit = AuditCtx::new(Actor::account(account.id, &account.name), meta.ip);
     repo::audit::insert_for_account(
         &mut *tx,
@@ -332,6 +331,7 @@ pub async fn login_mfa(
     )
     .await?;
     tx.commit().await?;
+    crate::analytics::server::console_session(state, account.id, false, meta).await;
     Ok(SignedIn {
         body: LoginResponse {
             status: LoginStatus::Ok,

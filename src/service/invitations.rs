@@ -180,8 +180,8 @@ pub async fn accept(
         state.sessions.remove(&old_hash);
     }
     let session_token = create_session(&mut tx, account.id, meta).await?;
-    crate::analytics::server::console_session(state, account.id, true, meta).await;
     tx.commit().await?;
+    crate::analytics::server::console_session(state, account.id, true, meta).await;
     Ok(SignedIn { body: workspace, session_token: Some(session_token) })
 }
 

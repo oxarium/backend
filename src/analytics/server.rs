@@ -113,7 +113,8 @@ pub async fn platform_environment(state: &AppState) -> Option<Uuid> {
 }
 
 /// A console sign-in (or the first session of a new account, `signup`) in the platform
-/// environment, linking today's anonymous visits of that site to the account.
+/// environment, linking today's anonymous visits of that site to the account. After the
+/// commit: it asks the database itself.
 pub async fn console_session(state: &AppState, account_id: Uuid, signup: bool, meta: &crate::service::ClientMeta) {
     let Some(environment_id) = platform_environment(state).await else { return };
     let visitor = match (meta.ip, meta.user_agent.as_deref()) {

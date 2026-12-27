@@ -548,7 +548,6 @@ async fn finish(
     }
     revoke_presented_session(state, &mut tx, presented_session).await?;
     let session_token = create_session(&mut tx, account.id, meta).await?;
-    crate::analytics::server::console_session(state, account.id, created, meta).await;
     let audit = AuditCtx::new(Actor::account(account.id, &account.name), meta.ip);
     repo::audit::insert_for_account(
         &mut *tx,
@@ -557,6 +556,7 @@ async fn finish(
     )
     .await?;
     tx.commit().await?;
+    crate::analytics::server::console_session(state, account.id, created, meta).await;
     Ok(Outcome::SignedIn {
         session_token,
         account: Box::new(account.to_model(state.config.require_mfa)),
