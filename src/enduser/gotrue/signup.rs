@@ -343,6 +343,7 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
         // answers 429 for this address as for one that waits.
         return if store::count_mail_call(&mut conn, &email).await? { Ok(()) } else { Err(too_soon()) };
     };
+    drop(conn);
     // A password that waits without an account: the sign-in mail again.
     let (challenge, purpose) =
         if renewed.bound { (Some(renewed.id), Purpose::SignUp) } else { (None, Purpose::SignIn) };

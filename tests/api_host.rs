@@ -1287,7 +1287,7 @@ async fn account_id(site: &Site, email: &str) -> Uuid {
 /// same `{}` and sends nothing.
 #[tokio::test]
 async fn resend_renews_the_sign_up_that_waits() {
-    let site = site().await;
+    let site = site_with(one_connection).await;
     const LATE: &str = "late@example.test";
     let host = api_host(&site.a);
     let key = [("apikey", site.a.as_str())];
