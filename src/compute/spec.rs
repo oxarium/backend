@@ -230,6 +230,21 @@ pub fn joins(spec: &Value) -> bool {
     spec.pointer("/stack/joins").and_then(Value::as_bool).unwrap_or_default()
 }
 
+/// Gives a container of the project's own code its disks, `(id, folder)`. A new one takes over what the image has in
+/// its folder.
+pub fn mount(spec: &mut Value, disks: &[(Uuid, &str)]) {
+    if disks.is_empty() {
+        return;
+    }
+    let of = |(id, folder): &(Uuid, &str)| json!({ "id": id, "path": folder, "read_only": false, "copy": true });
+    spec["volumes"] = disks.iter().map(of).collect();
+}
+
+/// Whether it has disks of its own ([`mount`]). What a container of a compose file has is not in its stored spec.
+pub fn keeps(spec: &Value) -> bool {
+    !of_a_stack(spec) && spec.get("volumes").and_then(Value::as_array).is_some_and(|disks| !disks.is_empty())
+}
+
 /// What an agent that does not know how to join gets: it would refuse the whole instance.
 pub fn alone(spec: &mut Value) {
     if joins(spec)
@@ -404,6 +419,19 @@ mod tests {
             own_names: names,
             routers,
         }
+    }
+
+    #[test]
+    fn a_service_has_its_disks_in_their_folders() {
+        let config: ServiceConfig = serde_json::from_str("{}").unwrap();
+        let (routers, names) = (Routers::default(), Vec::new());
+        let mut spec = build(&SpecInput { joins: true, ..input(&config, &routers, &names, ServiceKind::Web) });
+        mount(&mut spec, &[]);
+        assert!(!keeps(&spec) && spec.get("volumes").is_none(), "{spec}");
+        let disk = Uuid::from_u128(9);
+        mount(&mut spec, &[(disk, "/data")]);
+        assert_eq!(spec["volumes"], json!([{ "id": disk, "path": "/data", "read_only": false, "copy": true }]));
+        assert!(keeps(&spec) && joins(&spec), "it still finds the add-ons");
     }
 
     #[test]

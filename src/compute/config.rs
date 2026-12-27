@@ -14,6 +14,8 @@ pub const FILE_MAX_BYTES: usize = 64 * 1024;
 pub const BUILDERS: &[&str] =
     &["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python", "php"];
 pub const DEFAULT_PORT: u16 = 8080;
+/// Disks of a service.
+const MAX_DISKS: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
@@ -61,6 +63,9 @@ pub struct ServiceConfig {
     /// environment (compute.md "Path routes", iteration 5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<Mount>,
+    /// The folders that it keeps over its deployments, by their names (compute.md "Disks"). Never empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disks: Option<BTreeMap<String, String>>,
     /// Set for the services of a compose file, by its deployments only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<Box<Compose>>,
@@ -149,6 +154,75 @@ fn mount_from(value: &Value) -> Result<Mount, &'static str> {
         (Some(service), Some(path)) => Ok(Mount { service: service.to_owned(), path: path.to_owned() }),
         _ => Err("invalid_value"),
     }
+}
+
+/// Where no disk can be: what lies there is the image's system or the code, or the agent puts it there itself.
+const NOT_KEPT: &[&str] = &[
+    "/",
+    "/app",
+    "/bin",
+    "/boot",
+    "/etc",
+    "/etc/hostname",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/root",
+    "/run",
+    "/sbin",
+    "/tmp",
+    "/usr",
+    "/var",
+];
+
+/// The folder of a disk, `/data` for `/data/`. None: there can be none.
+pub fn kept_folder(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').filter(|part| !matches!(*part, "" | ".")).collect();
+    let folder = format!("/{}", parts.join("/"));
+    let can = path.starts_with('/')
+        && !path.chars().any(char::is_control)
+        && !parts.contains(&"..")
+        && !matches!(parts.first(), Some(&("dev" | "proc" | "sys")))
+        && !NOT_KEPT.contains(&folder.as_str());
+    can.then_some(folder)
+}
+
+/// Whether `folder` is `of` or lies in it.
+fn is_within(folder: &str, of: &str) -> bool {
+    folder.strip_prefix(of).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn disks_from(value: &Value, prefix: &str, errors: &mut Vec<KeyError>) -> Option<BTreeMap<String, String>> {
+    let table = match value.as_object() {
+        Some(table) if table.len() <= MAX_DISKS => table,
+        wrong => {
+            errors.push(KeyError::new(prefix, if wrong.is_some() { "too_long" } else { "invalid_type" }));
+            return None;
+        }
+    };
+    let before = errors.len();
+    let mut disks = BTreeMap::<String, String>::new();
+    for (name, path) in table {
+        let mut fail = |code| errors.push(KeyError::new(format!("{prefix}.{name}"), code));
+        match path.as_str() {
+            _ if !is_service_name(name) => fail("invalid_format"),
+            None => fail("invalid_type"),
+            Some(path) if path.len() > 200 => fail("too_long"),
+            Some(path) => match kept_folder(path) {
+                // What is in both would be on one of them only.
+                Some(folder) if disks.values().any(|of| is_within(&folder, of) || is_within(of, &folder)) => {
+                    fail("invalid_value");
+                }
+                Some(folder) => {
+                    disks.insert(name.clone(), folder);
+                }
+                None => fail("invalid_value"),
+            },
+        }
+    }
+    (errors.len() == before).then_some(disks)
 }
 
 /// A rejected key: its path (`health.path`) and a stable code.
@@ -420,6 +494,12 @@ impl ServiceConfig {
                     Ok(mount) => self.mount = Some(mount),
                     Err(code) => fail(code),
                 },
+                "disks" if null => self.disks = None,
+                "disks" => {
+                    if let Some(disks) = disks_from(value, &path, errors) {
+                        self.disks = (!disks.is_empty()).then_some(disks);
+                    }
+                }
                 "deploy_strategy" if null => self.deploy_strategy = None,
                 "deploy_strategy" => match value.as_str() {
                     Some(v @ ("rolling" | "recreate")) => self.deploy_strategy = Some(v.to_owned()),
@@ -479,8 +559,25 @@ impl ServiceConfig {
         self.compose.as_ref().is_some_and(|compose| compose.on_failure && !compose.job)
     }
 
+    /// The old containers end before the new ones start: two at once would write to one disk.
     pub fn recreate(&self) -> bool {
-        self.deploy_strategy.as_deref() == Some("recreate")
+        self.deploy_strategy.as_deref() == Some("recreate") || self.disks.is_some()
+    }
+
+    /// Whether it runs where the disks of its environment are: a service with one, and everything of a compose file.
+    pub fn at_home(&self) -> bool {
+        self.disks.is_some() || self.compose.is_some()
+    }
+
+    /// Its disks as the environment knows them, by a name of their own in it (`web/data`), and their folders.
+    pub fn disks_of(&self, service: &str) -> Vec<(String, String)> {
+        let disks = self.disks.iter().flatten();
+        disks.map(|(disk, folder)| (format!("{service}/{disk}"), folder.clone())).collect()
+    }
+
+    /// Whether what it has written is still there when its container is not. Only one container can write to that.
+    pub fn keeps(&self) -> bool {
+        self.disks.is_some() || (self.compose.is_some() && self.recreate())
     }
 
     /// Whether the service is public by its definition (a runtime may turn
@@ -515,8 +612,9 @@ impl ServiceConfig {
             "schedule": self.schedule,
             "timeout_s": self.timeout_s.unwrap_or(900),
             "stop_grace_s": self.stop_grace_s(),
-            "deploy_strategy": self.deploy_strategy.as_deref().unwrap_or("rolling"),
+            "deploy_strategy": if self.recreate() { "recreate" } else { "rolling" },
             "mount": self.mount,
+            "disks": self.disks.clone().unwrap_or_default(),
         })
     }
 }
@@ -977,6 +1075,60 @@ service = "api"
         config.apply(&patch, ServiceKind::Web, "", &mut errors);
         assert_eq!(errors, [KeyError::new("compose", "unknown_key")]);
         assert!(config.compose.is_some() && config.view(ServiceKind::Web).get("compose").is_none());
+    }
+
+    #[test]
+    fn a_service_keeps_folders_over_its_deployments() {
+        let file = parsed(
+            "[services.web]\nkind = \"web\"\n\
+             disks = { data = \"/data/\", up-loads = \"/app/public//uploads\", more = \"/database\" }\n",
+        );
+        let web = &file.services["web"];
+        assert_eq!(web.keys, ["disks"]);
+        let kept = json!({ "data": "/data", "more": "/database", "up-loads": "/app/public/uploads" });
+        assert_eq!(web.config.to_stored()["disks"], kept);
+        assert_eq!(ServiceConfig::from_stored(&web.config.to_stored()), web.config);
+        // Two containers at once would write to them, whatever else is set.
+        let view = web.config.view(ServiceKind::Web);
+        assert_eq!((&view["disks"], &view["deploy_strategy"]), (&kept, &json!("recreate")));
+        assert!(web.config.recreate() && web.config.at_home() && web.config.keeps());
+        let none = ServiceConfig::default();
+        assert!(!none.recreate() && !none.at_home() && !none.keeps());
+        assert_eq!(none.view(ServiceKind::Web)["disks"], json!({}));
+
+        let nine = format!("{{ {} }}", (1..=9).map(|n| format!("d{n} = \"/d{n}\"")).collect::<Vec<_>>().join(", "));
+        let long = format!("{{ data = \"/{}\" }}", "x".repeat(200));
+        for (disks, key) in [
+            ("[\"/data\"]", ""),
+            (&*nine, ""),
+            ("{ data = 1 }", ".data"),
+            (&*long, ".data"),
+            ("{ Data = \"/data\" }", ".Data"),
+            ("{ data = \"data\" }", ".data"),
+            ("{ data = \"\" }", ".data"),
+            ("{ data = \"/data/../etc\" }", ".data"),
+            ("{ data = \"/\" }", ".data"),
+            ("{ data = \"/app/\" }", ".data"),
+            ("{ data = \"/tmp\" }", ".data"),
+            ("{ data = \"/etc/hosts\" }", ".data"),
+            ("{ data = \"/dev/shm\" }", ".data"),
+            ("{ data = \"/proc/1\" }", ".data"),
+            // What is in both would be on one of them only.
+            ("{ a = \"/data\", b = \"/data\" }", ".b"),
+            ("{ a = \"/data\", b = \"/data/db\" }", ".b"),
+            ("{ a = \"/data/db\", b = \"/data\" }", ".b"),
+        ] {
+            let text = format!("[services.web]\nkind = \"web\"\ndisks = {disks}\n");
+            assert_eq!(rejected(&text).key, Some(format!("services.web.disks{key}")), "{disks}");
+        }
+
+        // In the API an empty object is as good as null.
+        for nothing in [json!({}), Value::Null] {
+            let (mut config, mut errors) = (web.config.clone(), Vec::new());
+            let patch = json!({ "disks": nothing }).as_object().cloned().unwrap_or_default();
+            assert_eq!(config.apply(&patch, ServiceKind::Web, "config", &mut errors), ["disks"]);
+            assert_eq!((config, errors), (ServiceConfig::default(), Vec::new()));
+        }
     }
 
     #[test]

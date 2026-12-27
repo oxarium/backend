@@ -163,6 +163,7 @@ pub struct AdminUpdateRuntimeRequest {
 #[derive(Debug, Default, Deserialize)]
 pub struct RestartRequest {
     pub service_ids: Option<Vec<String>>,
+    pub empty_disks: Option<bool>,
 }
 
 /// Keeps `null` as `Some(Value::Null)`.
@@ -242,14 +243,41 @@ pub struct DeploymentNeeds {
     pub made: Vec<String>,
     /// It works with PostgreSQL: `made` with the deployment, or `there` before it.
     pub database: Option<String>,
-    /// It keeps its data in a file beside its code.
-    pub disk: bool,
+    /// Services that keep their data in a file beside their code, and have no disk.
+    pub disks: Vec<NeededDisk>,
     pub addons: Vec<NeededAddon>,
     /// What its example of a `.env` lists and the environment does not have.
     pub variables: Vec<NeededVariable>,
     /// Of a build that failed: what its code reads and the environment has, but builds do not see.
     #[serde(default)]
     pub build: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NeededDisk {
+    pub service_name: String,
+    /// The folder for a disk that would hold the file. None: only the code knows where it lies.
+    pub path: Option<String>,
+    /// What has to be set for that, name and value.
+    pub variables: std::collections::BTreeMap<String, String>,
+}
+
+/// A disk of a project's own service.
+#[derive(Clone, Debug, Serialize)]
+pub struct Disk {
+    pub id: Uuid,
+    /// `<service>/<name>`.
+    pub name: String,
+    pub service_name: String,
+    /// Its folder in the container that serves.
+    pub path: Option<String>,
+    pub bytes_used: Option<i64>,
+    pub in_use: bool,
+    pub backed_up: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub lost_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -437,6 +465,7 @@ pub struct PreviewInput {
 /// Deliberately no `Debug`: migration SQL stays out of logs.
 #[derive(Default, Deserialize)]
 pub struct CreateDeploymentRequest {
+    pub empty_disks: Option<bool>,
     pub source: Option<SourceInput>,
     pub git: Option<GitInput>,
     pub preview: Option<PreviewInput>,
