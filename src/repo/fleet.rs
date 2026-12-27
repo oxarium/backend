@@ -534,6 +534,8 @@ pub struct ReportUpdate<'a> {
     pub has: Option<Has>,
     pub usage: &'a Value,
     pub wireguard: Option<&'a Value>,
+    /// Why it can have no sandbox though its agent knows them.
+    pub cannot_sandbox: Option<&'a str>,
 }
 
 pub struct ReportOutcome {
@@ -599,7 +601,7 @@ pub async fn record_report(
                 disk_bytes = COALESCE($11, disk_bytes), \
                 most_cpu_millis = greatest(most_cpu_millis, cpu_millis, $9), \
                 most_memory_bytes = greatest(most_memory_bytes, memory_bytes, $10), \
-                workload_memory_bytes = $12 \
+                workload_memory_bytes = $12, cannot_sandbox = $13 \
          WHERE id = $1 AND status <> 'removed' \
          RETURNING old.status AS old_status, old.health AS old_health, hostname, old.disk_high AS was_high, \
                    new.disk_high AS is_high, old.cpu_millis AS old_cpu, new.cpu_millis AS new_cpu, \
@@ -618,6 +620,7 @@ pub async fn record_report(
     .bind(r.has.map(|has| has.capacity.memory_bytes))
     .bind(r.has.map(|has| has.capacity.disk_bytes))
     .bind(r.has.and_then(|has| has.workload_memory_bytes))
+    .bind(r.cannot_sandbox)
     .fetch_optional(conn)
     .await?;
     Ok(row.and_then(|row| {
@@ -711,12 +714,14 @@ pub struct SnapshotNode {
     /// What the node has, and what it has for instances.
     pub memory_bytes: i64,
     pub placeable_memory_bytes: i64,
+    pub cannot_sandbox: Option<String>,
 }
 
 pub async fn snapshot_node(conn: &mut PgConnection, id: Uuid) -> Result<Option<SnapshotNode>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n.hostname, n.generation, n.pool, n.status, n.labels, n.overlay_address, n.instance_subnet, \
-                n.wg_listen_port, s.peers_version, n.agent_version, n.memory_bytes, n.placeable_memory_bytes \
+                n.wg_listen_port, s.peers_version, n.agent_version, n.memory_bytes, n.placeable_memory_bytes, \
+                n.cannot_sandbox \
          FROM nodes n CROSS JOIN fleet_state s WHERE n.id = $1",
     )
     .bind(id)

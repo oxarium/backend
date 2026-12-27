@@ -47,6 +47,7 @@ pub mod ratelimit;
 pub mod reach;
 pub mod releases;
 pub mod repo;
+pub mod sandboxes;
 pub mod server;
 pub mod service;
 pub mod state;
