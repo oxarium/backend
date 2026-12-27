@@ -131,8 +131,8 @@ pub struct Filter {
     pub service_id: Option<Uuid>,
     pub deployment_id: Option<Uuid>,
     pub instance_id: Option<Uuid>,
-    /// Runtime chunks (`false`: the deployment's own output).
-    pub runtime: bool,
+    /// What apps print (`false`: a deployment's own output). None: both.
+    pub runtime: Option<bool>,
     pub since: Option<OffsetDateTime>,
     pub until: Option<OffsetDateTime>,
 }
@@ -155,7 +155,7 @@ pub async fn next_chunks(
                 "FROM log_chunks WHERE confirmed_at IS NOT NULL ",
                 "AND ($1::uuid IS NULL OR environment_id = $1) AND ($2::uuid IS NULL OR service_id = $2) ",
                 "AND ($3::uuid IS NULL OR deployment_id = $3) AND ($4::uuid IS NULL OR instance_id = $4) ",
-                "AND (source = 'runtime') = $5 ",
+                "AND ($5::boolean IS NULL OR (source = 'runtime') = $5) ",
                 "AND ($6::timestamptz IS NULL OR last_ts >= $6) AND ($7::timestamptz IS NULL OR first_ts <= $7) ",
                 "AND ($8::timestamptz IS NULL OR (",
                 $key,

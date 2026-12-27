@@ -4475,6 +4475,21 @@ async fn logs_are_stored_searched_tailed_and_pruned() {
     app.get(&format!("/v1/deployments/{deployment}/logs"), &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
     assert_eq!(texts(&app.get(&search, &developer).await).len(), 6);
 
+    // Of one that ended without serving, what its services have printed is part of it: there stands why.
+    let served = "UPDATE deployments SET switched_at = CASE WHEN $2 THEN finished_at END WHERE id = $1";
+    sqlx::query(served).bind(deployment).bind(false).execute(&app.owner_db).await.unwrap();
+    let whole = app.get(&format!("/v1/deployments/{deployment}/logs"), &logs_token).await;
+    assert_eq!(texts(&whole)[4..], ["ERROR payment declined", "slept", "applied 0001_init.sql", "1 of 1 applied"]);
+    let line = &whole.body["data"][4];
+    assert_eq!((line["stream"].clone(), line["service_name"].clone()), (json!("stderr"), json!("web")));
+    assert_eq!(
+        texts(&app.get(&from_its_end, &logs_token).await)[..3],
+        ["1 of 1 applied", "applied 0001_init.sql", "slept"]
+    );
+    app.get(&format!("/v1/deployments/{deployment}/logs"), &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    sqlx::query(served).bind(deployment).bind(true).execute(&app.owner_db).await.unwrap();
+    assert_eq!(texts(&app.get(&from_its_end, &logs_token).await).len(), 2);
+
     // Retention: runtime chunks past it lose their object and their row;
     // the deployment's output stays while the deployment exists.
     assert_eq!(oxarium_backend::compute::logs::prune(&app.state).await.unwrap(), 0);

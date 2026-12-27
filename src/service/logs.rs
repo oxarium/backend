@@ -183,7 +183,7 @@ pub async fn search(
             service_id: id(&mut errors, "service_id", q.service_id.as_deref()),
             deployment_id: id(&mut errors, "deployment_id", q.deployment_id.as_deref()),
             instance_id: id(&mut errors, "instance_id", q.instance_id.as_deref()),
-            runtime: true,
+            runtime: Some(true),
             since: Some(since),
             until: Some(until),
         },
@@ -204,7 +204,8 @@ pub async fn search(
 }
 
 /// `GET /v1/deployments/{id}/logs`: build, migration and release-command
-/// output, oldest first by default.
+/// output, oldest first by default. Of a deployment that ended without
+/// serving also what its services have printed: there stands why.
 pub async fn of_deployment(
     state: &AppState,
     caller: &Caller,
@@ -218,8 +219,14 @@ pub async fn of_deployment(
     access.require_in_project(Action::LogsRead, row.project_id)?;
     ensure_enabled(state)?;
     let mut errors = Vec::new();
+    let never_served = row.finished_at.is_some() && row.switched_at.is_none();
     let scan = Scan {
-        filter: Filter { deployment_id: Some(deployment_id), runtime: false, ..Filter::default() },
+        filter: Filter {
+            environment_id: never_served.then_some(row.environment_id),
+            deployment_id: Some(deployment_id),
+            runtime: (!never_served).then_some(false),
+            ..Filter::default()
+        },
         criteria: Criteria::default(),
         forward: forward(&mut errors, q.direction.as_deref(), true),
         limit: limit(&mut errors, q.limit.as_deref()),
