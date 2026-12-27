@@ -434,6 +434,9 @@ pub async fn maintenance(state: &AppState) {
     exec::maintenance(state).await;
     domains::spawn_maintenance(state);
     logs::maintenance(state).await;
+    if let Err(err) = crate::service::git::catch_up(state).await {
+        tracing::warn!(error = ?err, "deploying the pushes that waited failed");
+    }
     builds::run(state).await;
     if let Err(err) = crate::service::previews::expire(state).await {
         tracing::warn!(error = ?err, "removing idle previews failed");

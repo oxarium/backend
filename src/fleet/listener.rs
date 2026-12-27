@@ -14,7 +14,7 @@ use axum::extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, 
 use axum::http::request::Parts;
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use http::header::{CONNECTION, CONTENT_TYPE, UPGRADE};
 use http::{HeaderValue, StatusCode};
 use hyper::body::Incoming;
@@ -39,7 +39,7 @@ use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::agent::{self, AgentConn, Desired};
 use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
-use crate::http::extract::{ApiJson, JsonBytes, PeerAddr, parse_json};
+use crate::http::extract::{ApiJson, JsonBytes, PeerAddr, parse_json, read_body};
 use crate::http::{inflight, middleware};
 use crate::in_turn::{Io, in_turn};
 use crate::state::AppState;
@@ -48,6 +48,8 @@ pub const BODY_LIMIT: usize = 1024 * 1024;
 /// The HTTP router's report also carries analytics events (about 250
 /// bytes each); a router with more than fit sends a second report.
 pub const HTTP_REPORT_BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// What a build leaves behind ([`crate::objects::keys::ARTIFACTS_MAX`]).
+const BUILD_ARTIFACTS_LIMIT: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle keep-alive connections close after this (hyper starts the header
@@ -407,6 +409,19 @@ async fn log_tail(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `PUT /agent/v1/builds/{deployment_id}/artifacts`: what a build leaves behind, brought by the server that runs it.
+async fn build_artifacts(
+    State(state): State<AppState>,
+    NodeCaller(node_id): NodeCaller,
+    Path(deployment_id): Path<String>,
+    request: Request,
+) -> AppResult<StatusCode> {
+    let deployment_id = Uuid::try_parse(&deployment_id).map_err(|_| AppError::not_found())?;
+    let packed = read_body(request).await?;
+    crate::compute::builds::take_artifacts(&state, node_id, deployment_id, &packed).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `GET /agent/v1/streams/{operation_id}`: the server's end of a terminal (contract exec.md). It is handed to whoever
 /// has the client, and that has to be this process.
 async fn stream(
@@ -470,6 +485,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/agent/v1/logs/chunks", post(log_chunk))
         .route("/agent/v1/logs/tail", post(log_tail))
+        .route(
+            "/agent/v1/builds/{deployment_id}/artifacts",
+            put(build_artifacts).layer(DefaultBodyLimit::max(BUILD_ARTIFACTS_LIMIT)),
+        )
         .route("/agent/v1/streams/{operation_id}", get(stream))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))

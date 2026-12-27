@@ -9,18 +9,27 @@
 //! file and the migrations go through the same checks as an API request.
 
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+use hyper::StatusCode;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::compute::logs;
+use crate::db::s3::S3Client;
 use crate::error::{AppError, AppResult};
+use crate::fleet::model::DesiredInstance;
+use crate::fleet::{GIT_SINCE, agent_knows};
+use crate::git::push::{clipped, is_sha};
 use crate::objects::keys::{ARTIFACTS, ARTIFACTS_MAX};
-use crate::repo::{self, audit::Resource, builds::BuildRow};
-use crate::service::AuditCtx;
-use crate::service::deployments::{Built, BuiltService};
+use crate::repo::builds::{BuildRow, InstanceBuild, Place};
+use crate::repo::{self, audit::Resource};
+use crate::service::deployments::{Built, BuiltService, builds_unavailable};
+use crate::service::previews::is_branch;
+use crate::service::{AuditCtx, git, repository};
 use crate::state::AppState;
 
 /// Compressed source archives above this are refused (`413`).
@@ -85,23 +94,39 @@ fn limits(state: &AppState, location: &str) -> Limits {
     }
 }
 
-/// The builder image, the registry and a bucket are configured. The storage on the server itself is
-/// none for builds: they run other people's code and get no way to it (self-host.md).
-pub fn configured(state: &AppState) -> bool {
-    let c = &state.config.compute;
-    c.builder_image.is_some()
-        && c.registry_host.is_some()
-        && logs::storage(state).is_some()
-        && !state.config.storage_is_here()
+/// The bucket that builds take an uploaded source from. The storage on the server itself is none for them: they run
+/// other people's code and get no way to it (self-host.md).
+fn bucket(state: &AppState) -> Option<Arc<S3Client>> {
+    logs::storage(state).filter(|_| !state.config.storage_is_here())
 }
 
-/// Builds can run: configured, and a `builder` node exists or the system
-/// node may build (`Meta.features: builds`).
+/// There are a builder image and a registry.
+fn configured(state: &AppState) -> bool {
+    let c = &state.config.compute;
+    c.enabled() && c.builder_image.is_some() && c.registry_host.is_some()
+}
+
+/// Every kind of build can run: there is a bucket too, and a `builder` node exists or the system node may build
+/// (`Meta.features: builds`).
 pub async fn available(state: &AppState) -> AppResult<bool> {
-    if !state.config.compute.enabled() || !configured(state) {
+    if !configured(state) || bucket(state).is_none() {
         return Ok(false);
     }
     Ok(state.config.compute.build_on_system_node || repo::builds::builder_exists(&state.db).await?)
+}
+
+/// Builds from any Git can run, which need no bucket but a node whose agent knows them (`Meta.features: git`).
+pub async fn from_git(state: &AppState) -> AppResult<bool> {
+    if !configured(state) {
+        return Ok(false);
+    }
+    let versions = repo::builds::agent_versions(&state.db, state.config.compute.build_on_system_node).await?;
+    Ok(versions.iter().any(|version| agent_knows(version.as_deref(), GIT_SINCE)))
+}
+
+/// Builds from a repository of a GitHub installation can run, in the one way or the other.
+pub async fn from_github(state: &AppState) -> AppResult<bool> {
+    Ok(available(state).await? || from_git(state).await?)
 }
 
 pub fn source_key(deployment_id: Uuid) -> String {
@@ -132,9 +157,10 @@ async fn spec(conn: &mut sqlx::PgConnection, state: &AppState, b: &BuildRow, loc
         })
         .collect();
     let l = limits(state, location);
-    let source = match b.source.get("type").and_then(Value::as_str) {
-        Some("git") => json!({ "type": "git", "sha": b.source["sha"] }),
-        _ => json!({ "type": "archive", "sha256": b.source["sha256"] }),
+    let source = if is_git(&b.source) {
+        json!({ "type": "git" })
+    } else {
+        json!({ "type": "archive", "sha256": b.source["sha256"] })
     };
     Ok(json!({
         "image": c.builder_image,
@@ -154,33 +180,58 @@ async fn spec(conn: &mut sqlx::PgConnection, state: &AppState, b: &BuildRow, loc
     }))
 }
 
-/// Adds the secret fields to the `build` instances of a node's desired
-/// state: the source URL or clone token, the push password and the
-/// artifacts URL, each good for an hour.
-pub async fn inject(state: &AppState, instances: &mut [crate::fleet::model::DesiredInstance]) -> AppResult<()> {
+fn is_git(stored: &Value) -> bool {
+    stored.get("type").and_then(Value::as_str) == Some("git")
+}
+
+/// The builder has its source: what opens a repository is not handed out again.
+fn fetched(report: Option<&Value>) -> bool {
+    report.and_then(|r| r.get("phase")?.as_str()).is_some_and(|phase| phase != "fetching")
+}
+
+/// The secret fields of one build: the source with what opens it, the push password and, where the builder uploads
+/// what it leaves behind, the URL for that, each good for an hour.
+async fn complete(state: &AppState, b: &InstanceBuild, spec: &mut Value) -> AppResult<()> {
+    let bucket = bucket(state);
+    if is_git(&b.source) {
+        spec["source"] = repository::clone_source(state, &b.source, fetched(b.report.as_ref())).await?;
+    } else {
+        let key = b.source.get("key").and_then(Value::as_str).unwrap_or_default();
+        let url = bucket.as_ref().ok_or_else(builds_unavailable)?.presign_get(key, SPEC_VALID);
+        spec["source"]["url"] = json!(url.as_str());
+    }
+    spec["push"]["token"] = json!(crate::compute::registry::signer(state).await?.build_password(b.project_id)?);
+    if let Some(key) = b.artifacts_key.as_deref() {
+        let url = bucket.as_ref().ok_or_else(builds_unavailable)?.presign_put(key, None, SPEC_VALID);
+        spec["artifacts_url"] = json!(url.as_str());
+    }
+    Ok(())
+}
+
+/// Adds the secret fields to the `build` instances of a node's desired state. A build whose source is not to be had
+/// (its link is gone, GitHub refuses) fails and is left out: the rest of the node does not wait for it.
+pub async fn inject(state: &AppState, instances: &mut Vec<DesiredInstance>) -> AppResult<()> {
     let ids: Vec<Uuid> = instances.iter().filter(|i| i.kind == "build").map(|i| i.id).collect();
     if ids.is_empty() {
         return Ok(());
     }
-    let Some(storage) = logs::storage(state) else { return Ok(()) };
     let builds = repo::builds::of_instances(&state.db, &ids).await?;
-    let signer = crate::compute::registry::signer(state).await?;
+    let mut failed = Vec::new();
     for instance in instances.iter_mut().filter(|i| i.kind == "build") {
         let Some(b) = builds.iter().find(|b| b.instance_id == instance.id) else { continue };
-        match b.source.get("type").and_then(Value::as_str) {
-            Some("git") => {
-                let clone = crate::service::github::clone_source(state, &b.source).await?;
-                instance.spec["source"] = clone;
-            }
-            _ => {
-                let key = b.source.get("key").and_then(Value::as_str).unwrap_or_default();
-                instance.spec["source"]["url"] = json!(storage.presign_get(key, SPEC_VALID).as_str());
-            }
+        let Err(err) = complete(state, b, &mut instance.spec).await else { continue };
+        // The console's own trouble is no fault of the build: the node asks again.
+        if matches!(err.status(), StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE) {
+            return Err(err);
         }
-        instance.spec["push"]["token"] = json!(signer.build_password(b.project_id)?);
-        if let Some(key) = b.artifacts_key.as_deref() {
-            instance.spec["artifacts_url"] = json!(storage.presign_put(key, None, SPEC_VALID).as_str());
-        }
+        let detail = err.detail().unwrap_or("The source of this build is not there any more.");
+        let report = json!({ "phase": "fetching", "failure": "source_fetch_failed", "failure_detail": detail });
+        repo::builds::report_failure(&state.db, instance.id, &report).await?;
+        failed.push(instance.id);
+    }
+    if !failed.is_empty() {
+        instances.retain(|i| !failed.contains(&i.id));
+        kick(state);
     }
     Ok(())
 }
@@ -265,12 +316,14 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     match b.state.as_str() {
         "queued" => {
             let nodes = repo::builds::nodes(&mut *tx, state.config.compute.build_on_system_node).await?;
-            let node = nodes.iter().find(|(_, pool, running)| {
-                *running < limits(state, if pool == "builder" { "builder" } else { "system" }).concurrent
-            });
-            match node {
-                Some((node_id, pool, _)) => {
-                    let location = if pool == "builder" { "builder" } else { "system" };
+            let location = |pool: &str| if pool == "builder" { "builder" } else { "system" };
+            // An older agent knows no Git but GitHub's, and the builder needs a bucket there.
+            let any = bucket(state).is_some() && git::link_of(&b.source).is_none();
+            let room = |node: &Place| node.running < limits(state, location(&node.pool)).concurrent;
+            let known = nodes.iter().map(|node| (node, agent_knows(node.agent_version.as_deref(), GIT_SINCE)));
+            match known.into_iter().find(|(node, knows)| (any || *knows) && room(node)) {
+                Some((node, brings)) => {
+                    let (node_id, location) = (node.id, location(&node.pool));
                     let spec = spec(&mut tx, state, &b, location).await?;
                     let l = limits(state, location);
                     let instance_id = Uuid::now_v7();
@@ -278,24 +331,18 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                         &mut *tx,
                         &repo::builds::NewInstance {
                             id: instance_id,
-                            node_id: *node_id,
+                            node_id,
                             spec: &spec,
                             cpu_millis: l.cpu_millis,
                             memory_bytes: l.memory_mb << 20,
                         },
                     )
                     .await?;
-                    repo::builds::set_building(
-                        &mut *tx,
-                        deployment_id,
-                        instance_id,
-                        *node_id,
-                        location,
-                        &artifacts_key(deployment_id),
-                    )
-                    .await?;
+                    let key = (!brings).then(|| artifacts_key(deployment_id));
+                    repo::builds::set_building(&mut *tx, deployment_id, instance_id, node_id, location, key.as_deref())
+                        .await?;
                     repo::builds::set_deployment_building(&mut *tx, deployment_id).await?;
-                    bumped = repo::fleet::bump_generations(&mut tx, &[*node_id], false).await?;
+                    bumped = repo::fleet::bump_generations(&mut tx, &[node_id], false).await?;
                 }
                 None if b.queued_at.is_some_and(|at| now - at > WAIT_FOR_NODE) => {
                     fail(&mut tx, &b, "insufficient_capacity", "no builder had room for this build within 10 minutes")
@@ -306,6 +353,7 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
         }
         "building" => {
             let report = b.report.clone().unwrap_or(Value::Null);
+            let told = took(&mut tx, &b, &report).await?;
             let failure = report.get("failure").and_then(Value::as_str);
             let detail: String =
                 report.get("failure_detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect();
@@ -317,7 +365,7 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                 // The images exist: the deployment takes them (in its own
                 // transaction; object storage is read without locks held),
                 // also while the builder still exports the layer cache.
-                drop(tx);
+                tx.commit().await?;
                 return finish(state, b).await;
             } else if stopped {
                 bumped = remove_instance(&mut tx, &b).await?;
@@ -325,7 +373,7 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
             } else if b.started_at.is_some_and(|at| now - at > limit + REPORT_GRACE) {
                 bumped = remove_instance(&mut tx, &b).await?;
                 fail(&mut tx, &b, "build_timeout", "the build did not finish in time").await?;
-            } else {
+            } else if !told {
                 return Ok(());
             }
         }
@@ -334,6 +382,55 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     tx.commit().await?;
     state.fleet.hub.publish_all(&bumped);
     Ok(())
+}
+
+/// What the builder says it took: the deployment shows it, and a linked repository learns from it what its link has
+/// left open. `false`: nothing new. Of a repository by its address only the builder knows the commit; of one at GitHub
+/// the message about the push has said it before.
+async fn took(conn: &mut sqlx::PgConnection, b: &BuildRow, report: &Value) -> AppResult<bool> {
+    let Some(source) = report.get("source").filter(|source| source.is_object() && is_git(&b.source)) else {
+        return Ok(false);
+    };
+    let link = git::link_of(&b.source);
+    let text = |name: &str| source.get(name).and_then(Value::as_str).map(str::to_owned);
+    let sha = text("sha").filter(|sha| is_sha(sha));
+    let branch = text("branch").filter(|branch| is_branch(branch));
+    let before = b.git.clone().filter(Value::is_object).unwrap_or_else(|| {
+        json!({
+            "repository": b.source.get("repository"), "sha": null, "branch": null, "message": null, "author": null,
+            "pull_request": null,
+        })
+    });
+    let mut git = before.clone();
+    let mut learned = false;
+    for (name, said) in [
+        ("sha", sha),
+        ("branch", branch.clone()),
+        ("message", clipped(source, &["/message"], 500)),
+        ("author", clipped(source, &["/author"], 100)),
+    ] {
+        if let Some(said) = said.filter(|_| link.is_some() || git[name].is_null()) {
+            git[name] = json!(said);
+        }
+    }
+    if let Some(link) = link {
+        // Asked for neither a commit nor a branch, the builder took the repository's own one.
+        let open = ["sha", "branch"].iter().all(|name| b.source.get(name).is_none_or(Value::is_null));
+        let own = branch.as_deref().filter(|_| open);
+        learned = git::learned(&mut *conn, link, text("host_key").as_deref(), own).await?;
+    }
+    if git != before {
+        repo::builds::set_git(&mut *conn, b.deployment_id, &git).await?;
+    }
+    Ok(learned || git != before)
+}
+
+/// What a build leaves behind, brought by the node that runs it (`PUT /agent/v1/builds/{deployment_id}/artifacts`).
+pub async fn take_artifacts(state: &AppState, node_id: Uuid, deployment_id: Uuid, packed: &[u8]) -> AppResult<()> {
+    if repo::builds::put_artifacts(&state.db, deployment_id, node_id, packed).await? {
+        return Ok(());
+    }
+    Err(AppError::not_found())
 }
 
 /// The builder reported its images pushed and its artefact uploaded.
@@ -446,21 +543,26 @@ async fn finish(state: &AppState, b: BuildRow) -> AppResult<()> {
     let storage = logs::storage(state);
     let outcome: Result<Built, (&'static str, String)> = async {
         let services = built_services(&report).map_err(|e| ("build_failed", e))?;
-        let mut artifacts = Artifacts::default();
-        if let (Some(storage), Some(key)) = (storage.as_ref(), b.artifacts_key.as_deref()) {
-            match storage.size(key).await {
+        // `None`: a source without configuration or migrations leaves nothing behind.
+        let packed = match (b.artifacts_key.as_deref(), storage.as_ref()) {
+            (None, _) => {
+                let brought = repo::builds::artifacts(&state.db, b.deployment_id).await;
+                brought.map_err(|e| ("internal", e.to_string()))?.map(Bytes::from)
+            }
+            (Some(key), Some(storage)) => match storage.size(key).await {
                 Ok(Some(size)) if size > ARTIFACTS_MAX => {
                     return Err(("build_failed", "the build's artifacts are too large".to_owned()));
                 }
-                Ok(Some(_)) => {
-                    let packed = storage.get(key).await.map_err(|e| ("internal", e.to_string()))?.unwrap_or_default();
-                    artifacts = read_artifacts(&packed).map_err(|e| ("build_failed", e))?;
-                }
-                // A source without configuration or migrations uploads nothing.
-                Ok(None) => {}
+                Ok(Some(_)) => storage.get(key).await.map_err(|e| ("internal", e.to_string()))?,
+                Ok(None) => None,
                 Err(e) => return Err(("internal", e.to_string())),
-            }
-        }
+            },
+            (Some(_), None) => None,
+        };
+        let artifacts = match packed {
+            Some(packed) => read_artifacts(&packed).map_err(|e| ("build_failed", e))?,
+            None => Artifacts::default(),
+        };
         Ok(Built {
             services,
             config: artifacts.config,
