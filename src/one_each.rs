@@ -37,11 +37,25 @@ pub fn asks(pool: Pool) {
     let Some(task) = tokio::task::try_id() else { return };
     let has = held(|held| held.get(&task).cloned()).unwrap_or_default();
     if has.contains(&pool) {
-        panic!("a second connection of one pool in one task: it would wait for itself");
+        panic!("a second connection of one pool in one task, it would wait for itself: {}", places());
     }
     if matches!(pool, Pool::Workspace(_)) && has.iter().any(|one| matches!(one, Pool::ControlPlane(_))) {
-        panic!("a workspace's connection while the control plane's is held: it is taken first");
+        panic!("a workspace's connection while the control plane's is held, it is taken first: {}", places());
     }
+}
+
+/// Who asked, as `service/x.rs:12 < http/handlers/x.rs:34`: a panic itself names only the line in here.
+fn places() -> String {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let ours = trace.lines().filter_map(|line| line.trim().strip_prefix("at ./src/"));
+    let mut places: Vec<&str> = ours
+        .skip(2) // this function and the one above
+        .filter(|place| !["pool.rs", "wsdb.rs", "http/mod.rs", "http/to_end.rs"].iter().any(|f| place.starts_with(f)))
+        .filter_map(|place| Some(place.rsplit_once(':')?.0))
+        .collect();
+    places.dedup();
+    places.truncate(6);
+    places.join(" < ")
 }
 
 /// One connection that is out, for the task that asked for it.
@@ -86,55 +100,47 @@ mod tests {
     const HERE: Pool = Pool::ControlPlane(1);
     const THERE: Pool = Pool::Workspace(1);
 
-    async fn refused(work: impl FnOnce() + Send + 'static) -> bool {
-        tokio::spawn(async move { work() }).await.is_err()
+    /// What it panics with.
+    async fn refused(work: impl FnOnce() + Send + 'static) -> Option<String> {
+        let refused = tokio::spawn(async move { work() }).await.err()?;
+        Some(*refused.into_panic().downcast::<String>().expect("a text"))
     }
 
     #[tokio::test]
     async fn one_of_each_and_the_workspaces_first() {
-        assert!(
-            !refused(|| {
-                asks(HERE);
-                drop(Held::new(HERE));
-                asks(HERE);
-            })
-            .await,
-            "one after the other"
-        );
-        assert!(
-            !refused(|| {
-                let _there = Held::new(THERE);
-                asks(HERE);
-                asks(Pool::Workspace(2));
-            })
-            .await,
-            "a workspace's first"
-        );
-        assert!(
-            refused(|| {
-                let _here = Held::new(HERE);
-                asks(HERE);
-            })
-            .await,
-            "two of one pool"
-        );
-        assert!(
-            refused(|| {
-                let _here = Held::new(HERE);
-                asks(THERE);
-            })
-            .await,
-            "a workspace's last"
-        );
-        assert!(
-            !refused(|| {
-                let mut here = Held::new(HERE);
-                here.apart();
-                asks(HERE);
-                asks(THERE);
-            })
-            .await,
-            "kept on purpose"
-        );
+        let one_after_the_other = refused(|| {
+            asks(HERE);
+            drop(Held::new(HERE));
+            asks(HERE);
+        });
+        assert_eq!(one_after_the_other.await, None);
+        let the_workspaces_first = refused(|| {
+            let _there = Held::new(THERE);
+            asks(HERE);
+            asks(Pool::Workspace(2));
+        });
+        assert_eq!(the_workspaces_first.await, None);
+        let kept_on_purpose = refused(|| {
+            let mut here = Held::new(HERE);
+            here.apart();
+            asks(HERE);
+            asks(THERE);
+        });
+        assert_eq!(kept_on_purpose.await, None);
+
+        let two_of_one_pool = refused(|| {
+            let _here = Held::new(HERE);
+            asks(HERE);
+        });
+        let the_workspaces_last = refused(|| {
+            let _here = Held::new(HERE);
+            asks(THERE);
+        });
+        for (refused, why) in
+            [(two_of_one_pool.await, "a second connection"), (the_workspaces_last.await, "taken first")]
+        {
+            let text = refused.expect(why);
+            assert!(text.contains(why) && text.contains(": one_each.rs:"), "it names who asked: {text}");
+        }
     }
 }
