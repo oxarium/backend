@@ -23,6 +23,8 @@
 //! - one of those that did something and then nothing for [`Settings::idle`]
 //!   is replaced as well: its server process keeps what it learned of
 //!   statements and tables (up to 10 MiB) for as long as it lives;
+//! - what a pass says that comes once a minute is not kept prepared
+//!   ([`seldom`]);
 //! - a fair semaphore of `max_connections` permits decides who works, so a
 //!   waiter hears of a connection that is ready on the stack, in the order it
 //!   came.
@@ -32,6 +34,8 @@
 //! sqlx's idle queue, and the stack knows the age of each. A connection with
 //! an open transaction never reaches the stack.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,8 +45,9 @@ use std::time::{Duration, Instant};
 use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
+use sqlx::error::BoxDynError;
 use sqlx::pool::PoolConnection;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions, PgTransactionManager};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgPoolOptions, PgTransactionManager};
 use sqlx::{Connection, Database, Either, Execute, Executor, PgPool, Postgres, SqlStr};
 use sqlx_core::ext::async_stream::TryAsyncStream;
 use sqlx_core::transaction::TransactionManager;
@@ -824,6 +829,65 @@ impl fmt::Debug for Tx {
     }
 }
 
+tokio::task_local! {
+    /// What the pass in progress has said so far ([`seldom`]).
+    static SAID: RefCell<HashSet<SqlStr>>;
+}
+
+/// Runs a pass that comes once a minute, or once: what it says on the pool is not kept prepared.
+///
+/// A connection keeps the last hundred statements, and its server process keeps the plan of each
+/// (60 KiB). The passes say more than that every minute: they filled it with plans that lay there for
+/// a minute, pushed out what requests use, and were prepared again all the same.
+///
+/// What a pass says a second time is kept: the steps for each workspace or app cost what they did.
+pub async fn seldom<F: Future>(pass: F) -> F::Output {
+    // On the heap: the passes are large, and by value they are on the stack once more.
+    SAID.scope(RefCell::default(), Box::pin(pass)).await
+}
+
+/// Whether what is said now stays prepared.
+fn stays(sql: &SqlStr) -> bool {
+    SAID.try_with(|said| !said.borrow_mut().insert(sql.clone())).unwrap_or(true)
+}
+
+/// What a caller says on the pool.
+struct Said {
+    sql: SqlStr,
+    statement: Option<Statement>,
+    arguments: Option<Result<Option<PgArguments>, BoxDynError>>,
+    persistent: bool,
+}
+
+impl Said {
+    fn new<'q>(mut query: impl Execute<'q, Postgres>) -> Self {
+        let statement = query.statement().cloned();
+        let arguments = Some(query.take_arguments());
+        let persistent = query.persistent();
+        let sql = query.sql();
+        let persistent = persistent && stays(&sql);
+        Self { sql, statement, arguments, persistent }
+    }
+}
+
+impl<'q> Execute<'q, Postgres> for Said {
+    fn sql(self) -> SqlStr {
+        self.sql
+    }
+
+    fn statement(&self) -> Option<&Statement> {
+        self.statement.as_ref()
+    }
+
+    fn take_arguments(&mut self) -> Result<Option<PgArguments>, BoxDynError> {
+        self.arguments.take().unwrap_or(Ok(None))
+    }
+
+    fn persistent(&self) -> bool {
+        self.persistent
+    }
+}
+
 impl<'p> Executor<'p> for &'_ Db {
     type Database = Postgres;
 
@@ -831,10 +895,10 @@ impl<'p> Executor<'p> for &'_ Db {
     where
         E: 'q + Execute<'q, Postgres>,
     {
-        let db = self.clone();
+        let (db, said) = (self.clone(), Said::new(query));
         Box::pin(async move {
             let mut conn = db.acquire().await?;
-            let outcome = Executor::execute(&mut *conn, query).await;
+            let outcome = Executor::execute(&mut *conn, said).await;
             conn.settle(outcome)
         })
     }
@@ -843,10 +907,10 @@ impl<'p> Executor<'p> for &'_ Db {
     where
         E: 'q + Execute<'q, Postgres>,
     {
-        let db = self.clone();
+        let (db, said) = (self.clone(), Said::new(query));
         Box::pin(async move {
             let mut conn = db.acquire().await?;
-            let outcome = Executor::fetch_all(&mut *conn, query).await;
+            let outcome = Executor::fetch_all(&mut *conn, said).await;
             conn.settle(outcome)
         })
     }
@@ -855,11 +919,11 @@ impl<'p> Executor<'p> for &'_ Db {
     where
         E: 'q + Execute<'q, Postgres>,
     {
-        let db = self.clone();
+        let (db, said) = (self.clone(), Said::new(query));
         Box::pin(TryAsyncStream::new(move |yielder| async move {
             let mut conn = db.acquire().await?;
             let outcome = {
-                let mut steps = Executor::fetch_many(&mut *conn, query);
+                let mut steps = Executor::fetch_many(&mut *conn, said);
                 loop {
                     match steps.try_next().await {
                         Ok(Some(step)) => yielder.r#yield(step).await,
@@ -876,10 +940,10 @@ impl<'p> Executor<'p> for &'_ Db {
     where
         E: 'q + Execute<'q, Postgres>,
     {
-        let db = self.clone();
+        let (db, said) = (self.clone(), Said::new(query));
         Box::pin(async move {
             let mut conn = db.acquire().await?;
-            let outcome = Executor::fetch_optional(&mut *conn, query).await;
+            let outcome = Executor::fetch_optional(&mut *conn, said).await;
             conn.settle(outcome)
         })
     }

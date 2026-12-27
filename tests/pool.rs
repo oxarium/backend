@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{RUNTIME_ROLE, TestApp};
-use oxarium_backend::pool::{Db, Settings};
+use oxarium_backend::pool::{Db, Settings, seldom};
 use sqlx::postgres::PgConnectOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -456,6 +456,56 @@ async fn the_connection_that_was_opened_first_does_the_work() {
     assert_eq!((second != first, pid_of_the_next(&db).await), (true, second));
     one.done();
     assert_eq!(pid_of_the_next(&db).await, first);
+    db.close().await;
+}
+
+/// The statements that begin with `text` and that the only connection of the pool keeps prepared.
+async fn kept(db: &Db, text: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_prepared_statements WHERE position($1 in statement) = 1")
+        .bind(text)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_pass_that_comes_once_a_minute_keeps_only_what_it_says_again() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(runtime_options(&app, "pool-test-seldom"), settings(1, 1)).await.unwrap();
+    for _ in 0..2 {
+        seldom(async {
+            let all: Vec<i32> = sqlx::query_scalar("SELECT n + 1 FROM unnest($1::int[]) n")
+                .bind(vec![1, 2])
+                .fetch_all(&db)
+                .await
+                .unwrap();
+            let one: Option<i32> = sqlx::query_scalar("SELECT n + 2 FROM unnest($1::int[]) n LIMIT 1")
+                .bind(vec![1])
+                .fetch_optional(&db)
+                .await
+                .unwrap();
+            sqlx::query("SELECT n + 3 FROM unnest($1::int[]) n").bind(vec![1]).execute(&db).await.unwrap();
+            assert_eq!((all, one), (vec![2, 3], Some(3)));
+        })
+        .await;
+    }
+    assert_eq!(kept(&db, "SELECT n +").await, 0, "said once in each pass");
+    // A step for each workspace says the same again and again.
+    seldom(async {
+        for workspace in 0..3 {
+            let sum: i32 = sqlx::query_scalar("SELECT n + 4 FROM unnest($1::int[]) n")
+                .bind(vec![workspace])
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(sum, workspace + 4);
+        }
+    })
+    .await;
+    assert_eq!(kept(&db, "SELECT n + 4").await, 1, "said again in one pass");
+    // What a request says stays, also what a pass said before it.
+    sqlx::query("SELECT n + 3 FROM unnest($1::int[]) n").bind(vec![1]).execute(&db).await.unwrap();
+    assert_eq!(kept(&db, "SELECT n + 3").await, 1, "said by a request");
     db.close().await;
 }
 

@@ -697,7 +697,15 @@ fn serve() -> ExitCode {
     }
 }
 
-async fn run(config: Config) -> Result<(), String> {
+/// What [`start`] leaves: the state of the console, and the sockets of its API and of the agents.
+struct Started {
+    state: AppState,
+    listener: tokio::net::TcpListener,
+    agent_listener: tokio::net::TcpListener,
+}
+
+/// What a start does before anything answers.
+async fn start(config: Config) -> Result<Started, String> {
     let db = connect(&config, Duration::from_secs(60)).await.map_err(|e| format!("database: {e}"))?;
     prepare_database(&config, &db, Duration::from_secs(60)).await?;
     tracing::info!("database migrations applied");
@@ -745,6 +753,12 @@ async fn run(config: Config) -> Result<(), String> {
     } else {
         tracing::info!("compute disabled (set APPS_DOMAIN and HTTP_ROUTER_IMAGE)");
     }
+    Ok(Started { state, listener, agent_listener })
+}
+
+async fn run(config: Config) -> Result<(), String> {
+    // Said once: nothing of it stays prepared.
+    let Started { state, listener, agent_listener } = oxarium_backend::pool::seldom(start(config)).await?;
     let oxarium_backend::background::Background { tasks: background, analytics } =
         oxarium_backend::background::spawn(&state);
     oxarium_backend::names::spawn_restarts(&state);

@@ -38,7 +38,7 @@ pub async fn run_once(state: &AppState) {
 
 /// [`run_once`], waiting `within` that time for each answer of a Workspace DB.
 pub async fn run_within(state: &AppState, within: Duration) {
-    PASS.scope(Pass { within, silent: RefCell::default() }, steps(state)).await;
+    crate::pool::seldom(PASS.scope(Pass { within, silent: RefCell::default() }, steps(state))).await;
 }
 
 /// What a background step does at one workspace. `None`: its database gave no answer in time. The
