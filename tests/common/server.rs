@@ -63,7 +63,7 @@ pub struct Containers(pub Vec<(String, Value)>);
 impl Containers {
     pub fn of(desired: &Value) -> Self {
         let instances = desired["instances"].as_array().unwrap().iter();
-        let of_apps = instances.filter(|i| i["spec"]["stack"].is_object());
+        let of_apps = instances.filter(|i| i["spec"]["stack"].is_object() && i["spec"]["stack"]["joins"] != true);
         let mut all: Vec<_> = of_apps.map(|i| (name_of(i), i.clone())).collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
         Self(all)

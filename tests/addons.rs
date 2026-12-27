@@ -190,6 +190,14 @@ impl Shop {
         r.id_at("/id")
     }
 
+    /// The containers of the project's own code, by the names of their services.
+    async fn own(&self) -> BTreeMap<String, Value> {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        let named = |i: &Value| Some((i["spec"]["env"]["OXARIUM_SERVICE"].as_str()?.to_owned(), i["spec"].clone()));
+        r.body["instances"].as_array().unwrap().iter().filter_map(named).collect()
+    }
+
     /// The variables in the container of such a deployment.
     async fn has(&self, deployment: Uuid) -> Value {
         let r = self.server.node.desired(0, 0).await;
@@ -709,6 +717,100 @@ async fn one_yes_is_enough() {
     approves(&d["approval_id"]).await;
     shop.ready(deployment).await;
     assert_eq!(shop.gives(id).await["CACHE_LIMIT"], "128");
+}
+
+// ------------------------------------------------------------------ the network
+
+#[tokio::test]
+async fn the_projects_services_find_it_from_their_next_start_on() {
+    let mut shop = Shop::start().await;
+    let (production, owner) = (shop.production, shop.server.owner.auth.clone());
+    let image = format!("{}/acme/site@{}", shop.server.registry.host, digest(&image("acme/site").0));
+    let config = "[services.web]\nkind = \"web\"\n\n[services.nightly]\nkind = \"cron\"\nstart = \"node nightly.js\"\n\
+                  schedule = \"0 18 * * *\"\n\n[release]\ncommand = \"node migrate.js\"\nservice = \"web\"\n";
+    let images = json!({ "web": image, "nightly": image });
+    let code = json!({ "source": { "type": "images", "images": images, "config": config } });
+    let path = format!("/v1/environments/{production}/deployments");
+    let r = shop.server.app.post(&path, &owner, code.clone()).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/id")).await;
+    shop.server.rest().await;
+    let before = shop.own().await;
+    assert_eq!(before.keys().collect::<Vec<_>>(), ["nightly", "web"]);
+    assert!(before.values().all(|spec| spec["stack"].is_null()), "{before:?}");
+
+    // Adding something starts none of them again.
+    let id = shop.adds(json!({ "slug": "cache" })).await;
+    assert_eq!(shop.own().await, before);
+
+    // From their next start on they are in its network, without a name there, and otherwise as before.
+    let joins = json!({ "id": production, "joins": true });
+    let restarted = shop.server.restart(production, json!({})).await;
+    shop.ready(restarted).await;
+    shop.server.rest().await;
+    let after = shop.own().await;
+    assert_eq!(after.keys().collect::<Vec<_>>(), ["nightly", "web"]);
+    for (name, spec) in &after {
+        assert_eq!(spec["stack"], joins, "{name}");
+        for key in ["image", "command", "resources", "ports", "health", "restart", "schedule", "sandbox", "isolation"] {
+            assert_eq!(spec[key], before[name][key], "{key} of {name}");
+        }
+    }
+
+    // What a release does first finds it too.
+    let r = shop.server.app.post(&path, &owner, code).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.server.settle().await;
+    let asked = shop.server.node.desired(0, 0).await.body;
+    let migrates = |i: &&Value| i["spec"]["command"] == json!(["/bin/sh", "-c", "node migrate.js"]);
+    let first = asked["instances"].as_array().unwrap().iter().find(migrates).expect("the release command");
+    assert_eq!(first["spec"]["stack"], joins);
+    shop.ready(r.id_at("/id")).await;
+
+    // An older agent would refuse them: they run there as they always have, and nothing more can be added.
+    shop.server.node.version = "0.7.3-sim".to_owned();
+    shop.server.run().await;
+    assert!(shop.own().await.values().all(|spec| spec["stack"].is_null()));
+    assert_eq!(shop.server.asked().await.names(), ["cache"]);
+    let r = shop.wants(&owner, json!({ "slug": "queue" })).await;
+    r.assert(StatusCode::CONFLICT, "agent_outdated");
+    assert!(r.body["detail"].as_str().unwrap().contains("older than 0.8.0"), "{}", r.text);
+    shop.check(json!({ "slug": "queue" })).await.assert(StatusCode::CONFLICT, "agent_outdated");
+    assert_eq!(shop.seen(id).await["latest_deployment"], Value::Null, "what is there goes on");
+}
+
+/// Names lead to containers of the same server only.
+#[tokio::test]
+async fn the_projects_services_go_to_its_server() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    shop.adds(json!({ "slug": "cache" })).await;
+    let first = server.node.node_id.unwrap();
+    let fleet = app.start_fleet().await;
+    let second = app.ready_node(&fleet, &owner.auth, "compute", "server-2").await.node_id.unwrap();
+    let (_, other) = app.create_project(&owner.auth, owner.workspace_id, "Other").await;
+    let deploys = async |environment: Uuid, service: &str| {
+        let path = format!("/v1/environments/{environment}/deployments");
+        let r = app.post(&path, &owner.auth, shop.code(service)).await;
+        r.assert(StatusCode::CREATED, "");
+        server.settle().await;
+        let id = r.id_at("/id");
+        let on = "SELECT node_id FROM instances WHERE deployment_id = $1";
+        let on: Vec<Uuid> = sqlx::query_scalar(on).bind(id).fetch_all(&app.owner_db).await.unwrap();
+        (id, on)
+    };
+    // The new server is the first choice for everything else.
+    assert_eq!(deploys(other, "web").await.1, [second]);
+    let (id, on) = deploys(shop.production, "web").await;
+    assert_eq!(on, [first]);
+    shop.ready(id).await;
+
+    // No room there is no room, as always. (One that runs already would begin once the old one is gone.)
+    let less = "UPDATE nodes SET memory_bytes = 1 WHERE id = $1";
+    sqlx::query(less).bind(first).execute(&app.owner_db).await.unwrap();
+    let (id, on) = deploys(shop.production, "api").await;
+    let d = server.finish(id).await;
+    assert_eq!((on, &d["status_message"]), (vec![], &json!("insufficient_capacity")), "{d}");
 }
 
 // ------------------------------------------------------------------ what it is made of
