@@ -62,6 +62,8 @@ pub enum Observed {
 
 /// How an agent begins to say that an app was not ready in time.
 const NOT_READY: &str = "start_timeout: ";
+/// What it says then of one that listens on another port, or on 127.0.0.1 only.
+const ELSEWHERE: [&str; 2] = [", but on ", " inside the app"];
 
 /// What an agent says of an instance that did not start well, without what is only for itself.
 fn said(message: &str) -> &str {
@@ -96,7 +98,9 @@ pub fn observe(
     match (state, kind) {
         ("failed", _) => Observed::Failed { message: message.map(str::to_owned) },
         // It runs and listens where nobody asks. The next try would end like this one.
-        ("starting", _) if message.is_some_and(|m| m.starts_with(NOT_READY) && m.contains(", but on ")) => {
+        ("starting", _)
+            if message.is_some_and(|m| m.starts_with(NOT_READY) && ELSEWHERE.iter().any(|said| m.contains(said))) =>
+        {
             Observed::Failed { message: message.map(str::to_owned) }
         }
         // A cron service keeps no container: accepted once the agent has it.
@@ -411,7 +415,7 @@ mod tests {
         }
         for (message, text) in [
             ("crash_loop: exited with code 1 (5 failures); restarting in 60s", "exited with code 1 (5 failures)"),
-            (ELSEWHERE, "not ready within 60s: nothing listens on port 8080, but on 3000"),
+            (ON_3000, "not ready within 60s: nothing listens on port 8080, but on 3000"),
         ] {
             web.new = vec![failed(message)];
             let Step::Fail { detail, .. } = next(std::slice::from_ref(&web), now()) else { panic!("it goes on") };
@@ -435,13 +439,19 @@ mod tests {
     }
 
     /// Of an app with a port of its own.
-    const ELSEWHERE: &str =
+    const ON_3000: &str =
         "start_timeout: not ready within 60s: nothing listens on port 8080, but on 3000; restarting in 1s";
 
     #[test]
     fn one_that_starts_again_and_again() {
         let sees = |message: &str| observe(ServiceKind::Web, true, "starting", None, Some(message));
-        assert_eq!(sees(ELSEWHERE), failed(ELSEWHERE));
+        for sure in [
+            ON_3000,
+            "start_timeout: not ready within 60s: port 8080 is open only inside the app (127.0.0.1): it has to listen on 0.0.0.0",
+            "start_timeout: not ready within 60s: nothing listens on port 8080, only on 127.0.0.1:3000 inside the app: it has to listen on 0.0.0.0:8080",
+        ] {
+            assert_eq!(sees(sure), failed(sure));
+        }
         // It may only be slow.
         let slow = "start_timeout: not ready within 60s: nothing listens on port 8080";
         assert_eq!(sees(slow), Observed::Waiting);
