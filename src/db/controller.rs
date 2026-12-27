@@ -630,19 +630,21 @@ pub async fn run_pass(state: &AppState) -> AppResult<bool> {
     }
     // A session lock: until it is given up, this connection never goes back to the pool.
     conn.close_on_drop();
-    let result = pass(&mut conn, state).await;
+    let mut effects = Effects::default();
+    let result = pass(&mut conn, state, &mut effects).await;
     let unlocked =
         sqlx::query("SELECT pg_advisory_unlock($1)").bind(repo::fleet::SCHEDULER_LOCK).execute(&mut *conn).await;
     if unlocked.is_ok() {
         conn.reuse();
     }
+    // What the committed changes lead to asks for connections of its own: this one goes back first.
     conn.done();
+    effects.apply(state).await;
     result
 }
 
-async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<bool> {
-    let mut effects = Effects::default();
-    let mut more = handle_operations(conn, state, &mut effects).await?;
+async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) -> AppResult<bool> {
+    let mut more = handle_operations(conn, state, effects).await?;
 
     let mut capacity = Capacity::load(conn).await?;
     let after = *lock_cursor(state);
@@ -676,15 +678,14 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<bool> {
         }
     }
 
-    more |= super::verify::run_pass(conn, state, &mut capacity, &mut effects).await?;
-    more |= super::downloads::run_pass(conn, state, &mut capacity, &mut effects).await?;
+    more |= super::verify::run_pass(conn, state, &mut capacity, effects).await?;
+    more |= super::downloads::run_pass(conn, state, &mut capacity, effects).await?;
     effects.merge(sync_ingress(conn).await?);
-    more |= tell_apps(conn, state, &mut effects).await?;
-    more |= drop_app_databases(conn, &mut effects).await?;
-    more |= collect_volumes(conn, &mut effects).await?;
-    more |= queue_migrations(conn, &mut effects).await?;
+    more |= tell_apps(conn, state, effects).await?;
+    more |= drop_app_databases(conn, effects).await?;
+    more |= collect_volumes(conn, effects).await?;
+    more |= queue_migrations(conn, effects).await?;
     wake_unmigrated(conn, state).await?;
-    effects.apply(state).await;
     Ok(more)
 }
 
