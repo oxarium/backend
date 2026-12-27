@@ -1,4 +1,4 @@
-//! Brute-force protection of the sign-in host (auth.md "Limits and
+//! Brute-force protection of the auth runtime (auth.md "Limits and
 //! brute-force protection", AU-08). The quick limits are in memory per
 //! replica (governor); the password failure counts per user and per address
 //! are rows in `auth_private.attempts` so replicas and restarts share them
@@ -70,7 +70,7 @@ pub const IN_FLIGHT_LISTENER: i64 = 2_048;
 /// not counted: only failures, sign-ups, page loads per address, and the
 /// work in flight.
 pub struct Limits {
-    /// `/authorize`, `/signin` page loads and form posts: 600 a minute per address.
+    /// `/oauth/authorize`, `/signin` page loads and form posts: 600 a minute per address.
     pub pages: Limiter<(Uuid, IpAddr)>,
     /// `/token` failures per address: 30 a minute, then `429` for a minute.
     token_failures: Failures,

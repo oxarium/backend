@@ -255,6 +255,12 @@ impl ApiHost {
         Some(Self { project, preview, base, prefix, issuer })
     }
 
+    /// The environment that its path named.
+    pub fn env(&self) -> crate::domain::EnvironmentKind {
+        use crate::domain::EnvironmentKind::{Preview, Production};
+        if self.preview.is_some() { Preview } else { Production }
+    }
+
     pub fn kind(&self) -> keys::KeyKind {
         if self.preview.is_some() { keys::KeyKind::Preview } else { keys::KeyKind::Production }
     }
@@ -323,7 +329,7 @@ pub fn workspace_login_url(issuer: &str) -> String {
 }
 
 /// What `ProjectAuth.login_url` names: the sign-in page branded for the
-/// project. A sign-in itself always starts at the app (`/authorize`).
+/// project. A sign-in itself always starts at the app (`/oauth/authorize`).
 pub fn project_login_url(issuer: &str, client_id: &str) -> String {
     format!("{issuer}/signin?client_id={client_id}")
 }

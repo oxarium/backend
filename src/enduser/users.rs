@@ -4,7 +4,7 @@
 //! operation; every list walks an index of `auth_0002_schema` or
 //! `auth_0004_users` in id order (keyset pagination, never `OFFSET`).
 //!
-//! The **user object** of the sign-in host and of the webhooks is
+//! The **user object** of the server API and of the webhooks is
 //! `{ id, email, email_verified, name, picture, status, attributes,
 //! created_at }`, built by Postgres ([`user_object`]) so that every caller
 //! gets the same shape.

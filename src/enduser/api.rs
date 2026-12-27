@@ -1,4 +1,4 @@
-//! The runtime API on the sign-in host (auth.md "Endpoints on the sign-in
+//! The runtime API on a project's API host (auth.md "The project's API
 //! host", "Server API for project backends"):
 //!
 //! - for SDKs, with an access token: `GET /v1/me`, `PATCH /v1/me/attributes`
@@ -27,7 +27,7 @@ use crate::enduser::limits::address_key;
 use crate::enduser::token::access_token;
 use crate::enduser::users::{self, Filter};
 use crate::enduser::web::Ctx;
-use crate::enduser::{ApiHost, Tenant, browser_key, clients, connect, relay};
+use crate::enduser::{ApiHost, browser_key, clients, connect, relay};
 use crate::error::{AppError, AppResult};
 use crate::http::extract::ApiJson;
 use crate::repo;
@@ -53,10 +53,9 @@ pub fn routes() -> Router<AppState> {
 // ------------------------------------------------------------ secret keys
 
 /// The environment of the request's secret key (`Authorization: Bearer
-/// oxs_…`), when the key is this address's: on a project's API host its
-/// environment's own, and not sent by a browser; on a sign-in host any of
-/// the workspace's (until 0.1.0). Any other is answered like an unknown
-/// one. Every server API asks for it, also billing's and the events'.
+/// oxs_…`), when the key is that environment's own, and not sent by a
+/// browser. Any other is answered like an unknown one. Every server API asks
+/// for it, also billing's and the events'.
 ///
 /// Keys are looked up by their SHA-256, so no comparison of the secret
 /// itself can leak timing; failures count against the address like `/token`
@@ -67,14 +66,13 @@ impl FromRequestParts<AppState> for ServerKey {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let tenant = parts.extensions.get::<Arc<Tenant>>().cloned().ok_or_else(AppError::not_found)?;
-        let api = parts.extensions.get::<ApiHost>().cloned();
+        let api = parts.extensions.get::<ApiHost>().cloned().ok_or_else(AppError::not_found)?;
         let ip = address_key(crate::http::extract::client_ip(parts, state));
         let key =
             crate::http::extract::bearer(&parts.headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key));
         // A page has no key to send (one it did send never gets here): it
         // guesses nothing, so nothing is counted.
-        if api.is_some() && browser_key::from_browser(&parts.headers) {
+        if browser_key::from_browser(&parts.headers) {
             return Err(AppError::unauthenticated());
         }
         let blocked = state.enduser.limits.token_blocked(ip);
@@ -86,11 +84,7 @@ impl FromRequestParts<AppState> for ServerKey {
             Some(key) => key_owner(state, key).await?,
             None => None,
         };
-        let own = found.filter(|owner| match &api {
-            Some(api) => api.owns(owner),
-            None => owner.workspace_id == tenant.workspace_id,
-        });
-        match own {
+        match found.filter(|owner| api.owns(owner)) {
             Some(owner) => Ok(ServerKey(owner)),
             None if blocked => Err(AppError::rate_limited(60)),
             None => {
@@ -125,28 +119,6 @@ pub async fn key_owner(state: &AppState, key: &str) -> AppResult<Option<Arc<Secr
     }
     state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
     Ok(found)
-}
-
-/// Whether the request carries a preview environment's secret key, in
-/// any of the ways a server API reads one (`Authorization: Bearer`). Its
-/// requests see only the accounts that signed in at a preview
-/// ([`crate::wsdb::preview_accounts_only`]).
-pub async fn preview_key(state: &AppState, headers: &http::HeaderMap, ip: std::net::IpAddr) -> AppResult<bool> {
-    let Some(value) = headers.get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        return Ok(false);
-    };
-    let Some((_, key)) = value.trim().split_once(' ') else { return Ok(false) };
-    let key = key.trim();
-    if !looks_like_secret_key(key) {
-        return Ok(false);
-    }
-    // At a blocked address a made-up key costs no lookup.
-    let owner = if state.enduser.limits.token_blocked(ip) {
-        owner_at_blocked(state, key).await?
-    } else {
-        key_owner(state, key).await?
-    };
-    Ok(owner.is_some_and(|owner| owner.environment_kind == "preview"))
 }
 
 fn user_id(raw: &str) -> AppResult<Uuid> {

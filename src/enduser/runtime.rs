@@ -5,7 +5,7 @@
 //!
 //! - `<slug>.<AUTH_DOMAIN>`, a workspace's sign-in host: the hosted pages
 //!   ([`super::signin`], [`super::account`], [`super::authorize`]) and their
-//!   assets, billing's pages; and until 0.1.0 what the next one has.
+//!   assets, billing's pages and the providers' notifications.
 //! - `<label>.<APPS_DOMAIN>`, a project's API host: what is called and never
 //!   looked at. GoTrue's calls ([`super::gotrue`]), the hosted sign-in's
 //!   tokens and discovery ([`super::token`]), the server API of auth, billing
@@ -22,9 +22,7 @@ use http::header::{CACHE_CONTROL, HOST};
 use http::{HeaderValue, StatusCode};
 use tower_http::catch_panic::CatchPanicLayer;
 
-use crate::enduser::{
-    ApiHost, Tenant, api_label_of_host, api_preview, api_project, browser_key, key_set, slug_of_host, tenant,
-};
+use crate::enduser::{ApiHost, Tenant, api_label_of_host, api_preview, api_project, browser_key, slug_of_host, tenant};
 use uuid::Uuid;
 
 use crate::enduser::limits::Flight;
@@ -39,25 +37,17 @@ const JWKS_CACHE: &str = "public, max-age=600";
 pub fn router(state: AppState) -> Router {
     use crate::enduser::{account, authorize, not_me, signin, token};
     let form_limit = axum::extract::DefaultBodyLimit::max(crate::enduser::web::FORM_MAX);
-    // Called by apps (browser-only public clients included): no cookies, so
-    // any origin may call them.
-    let api = Router::new()
-        .route("/.well-known/openid-configuration", get(token::discovery))
-        .route("/.well-known/jwks.json", get(jwks))
-        .route("/token", post(token::token))
-        .route("/userinfo", get(token::userinfo).post(token::userinfo))
-        .route("/revoke", post(token::revoke))
-        .layer(axum::middleware::from_fn(open_cors));
-    // The same with the project's issuer, on its API host (auth.md "The
-    // hosted sign-in with the project's issuer"); its keys are GoTrue's route.
+    // The hosted sign-in's tokens and discovery, on a project's API host
+    // (auth.md "The hosted sign-in with the project's issuer"); its keys are
+    // GoTrue's route.
     let hosted = Router::new()
         .route("/auth/v1/.well-known/openid-configuration", get(token::discovery))
         .route("/auth/v1/oauth/token", post(token::token))
         .route("/auth/v1/oauth/userinfo", get(token::userinfo).post(token::userinfo))
         .route("/auth/v1/oauth/revoke", post(token::revoke));
     let pages = Router::new()
-        .route("/authorize", get(authorize::authorize))
-        .route("/oauth/authorize", get(authorize::project_authorize))
+        .route("/oauth/authorize", get(authorize::authorize))
+        .route("/authorize", get(authorize::old_address))
         .route("/consent", get(authorize::consent_page).post(authorize::consent_post))
         .route("/logout", get(authorize::logout).post(authorize::logout_post))
         .route("/signin", get(signin::signin_page))
@@ -101,13 +91,10 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/passkey.js", get(passkey_script))
         .route("/assets/accent/{file}", get(accent));
     let inner: Router = Router::new()
-        .merge(api)
         .merge(hosted)
         .merge(pages)
         .layer(form_limit)
-        .route(WEBHOOK_KEYS, get(own_webhook_keys))
-        .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
-        .route("/.well-known/oxarium-webhook-keys/{client_id}/preview", get(preview_webhook_keys))
+        .route(WEBHOOK_KEYS, get(webhook_keys))
         // GoTrue's calls of supabase-js, under `/auth/v1`.
         .merge(crate::enduser::gotrue::routes())
         // GoTrue's admin calls: behind their own guard, without CORS.
@@ -151,7 +138,8 @@ async fn track_event(
 /// Finds the workspace of the `Host`; unknown hosts and workspaces without
 /// sign-in are `404` (the same answer, nothing to enumerate). Only `Host`
 /// counts: no `X-Forwarded-Host`, and not the authority of an absolute URL
-/// in the request line.
+/// in the request line. What apps call is at their project's API host: none
+/// of it is served here.
 async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
         return match found {
@@ -170,22 +158,13 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
         return AppError::not_found().into_response();
     };
     let path = req.uri().path();
-    if below_auth(path) || path == WEBHOOK_KEYS {
+    if below_auth(path) || below_server_api(path) || path == WEBHOOK_KEYS {
         return AppError::not_found().into_response();
     }
     match tenant(&state, &slug).await {
         Ok(Some(found)) => {
             req.extensions_mut().insert(found);
-            let (parts, body) = req.into_parts();
-            let ip = crate::enduser::limits::address_key(crate::http::extract::client_ip(&parts, &state));
-            let req = Request::from_parts(parts, body);
-            // A preview's secret key sees only the accounts that signed in
-            // at a preview, on every route: decided here, before any handler.
-            match crate::enduser::api::preview_key(&state, req.headers(), ip).await {
-                Ok(true) => crate::wsdb::preview_accounts_only(next.run(req)).await,
-                Ok(false) => next.run(req).await,
-                Err(err) => err.into_response(),
-            }
+            next.run(req).await
         }
         Ok(None) => AppError::not_found().into_response(),
         Err(err) => err.into_response(),
@@ -524,24 +503,6 @@ async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next)
     response
 }
 
-/// `Access-Control-Allow-Origin: *` and the preflight of the endpoints
-/// apps call directly (none of them reads a cookie).
-async fn open_cors(req: Request, next: Next) -> Response {
-    use http::header::{
-        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE,
-    };
-    let preflight = req.method() == http::Method::OPTIONS;
-    let mut response = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
-    let headers = response.headers_mut();
-    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    if preflight {
-        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
-        headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type"));
-        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
-    }
-    response
-}
-
 /// Static for a day: the pages' stylesheets and script.
 const ASSET_CACHE: &str = "public, max-age=86400";
 
@@ -575,55 +536,16 @@ fn asset(kind: &'static str, body: String) -> Response {
         .into_response()
 }
 
-async fn jwks(State(state): State<AppState>, req: Request) -> Response {
-    let Some(tenant) = req.extensions().get::<Arc<Tenant>>().cloned() else {
-        return AppError::not_found().into_response();
-    };
-    match key_set(&state, tenant.workspace_id).await {
-        Ok(keys) => (StatusCode::OK, [(CACHE_CONTROL, HeaderValue::from_static(JWKS_CACHE))], axum::Json(keys.jwks()))
-            .into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
 /// `GET /.well-known/oxarium-webhook-keys` on a project's API host (auth.md
 /// "Keys"): the public keys that sign the webhooks of its production, or
 /// below a preview's path those of its previews, `{ keys: [{ key_id,
 /// public_key, created_at }] }`, cacheable for 10 minutes.
-async fn own_webhook_keys(State(state): State<AppState>, Extension(api): Extension<ApiHost>) -> Response {
-    let project = &api.project;
-    listed_webhook_keys(&state, project.tenant.workspace_id, &project.project_ref, api.preview.is_some()).await
-}
-
-/// `GET /.well-known/oxarium-webhook-keys/<client_id>` on the sign-in host,
-/// until 0.1.0: production's keys. A project of another workspace is `404`.
-async fn webhook_keys(
-    State(state): State<AppState>,
-    Path(client_id): Path<String>,
-    Extension(tenant): Extension<Arc<Tenant>>,
-) -> Response {
-    listed_webhook_keys(&state, tenant.workspace_id, &client_id, false).await
-}
-
-/// `GET /.well-known/oxarium-webhook-keys/<client_id>/preview`: the keys of
-/// all the project's previews, and none of production's.
-async fn preview_webhook_keys(
-    State(state): State<AppState>,
-    Path(client_id): Path<String>,
-    Extension(tenant): Extension<Arc<Tenant>>,
-) -> Response {
-    listed_webhook_keys(&state, tenant.workspace_id, &client_id, true).await
-}
-
-async fn listed_webhook_keys(state: &AppState, workspace_id: Uuid, project_ref: &str, preview: bool) -> Response {
-    if project_ref.len() != 10 || !project_ref.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-        return AppError::not_found().into_response();
-    }
+async fn webhook_keys(State(state): State<AppState>, Extension(api): Extension<ApiHost>) -> Response {
+    let (project, preview) = (&api.project, api.preview.is_some());
     let listed = async {
         let mut conn = state.db.acquire().await?;
-        Ok::<_, AppError>(
-            crate::repo::webhooks::listed_keys_by_ref(&mut conn, workspace_id, project_ref, preview).await?,
-        )
+        let (workspace, project) = (project.tenant.workspace_id, &project.project_ref);
+        Ok::<_, AppError>(crate::repo::webhooks::listed_keys_by_ref(&mut conn, workspace, project, preview).await?)
     };
     match listed.await {
         Ok(Some(rows)) => {

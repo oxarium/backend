@@ -1,9 +1,8 @@
 //! `POST /token` (authorization code with PKCE, refresh token with
-//! rotation), `GET|POST /userinfo`, `POST /revoke` (RFC 7009) and the
-//! discovery document (auth.md "Endpoints", "Tokens"): on a project's API
-//! host with that project's issuer, below `/auth/v1/oauth` ("The hosted
-//! sign-in with the project's issuer"); on the sign-in host with the
-//! workspace's, until 0.1.0.
+//! rotation), `GET|POST /userinfo`, `POST /revoke` (RFC 7009), all below
+//! `/auth/v1/oauth` on a project's API host, and its discovery document
+//! (auth.md "Endpoints", "Tokens", "The hosted sign-in with the project's
+//! issuer").
 //!
 //! Codes and refresh tokens are 256-bit random values stored as SHA-256;
 //! PKCE verifiers, secret keys and stored hashes are compared in constant
@@ -143,26 +142,21 @@ fn no_store(headers: &mut HeaderMap) {
 
 // ------------------------------------------------------------------ discovery
 
-/// `GET /.well-known/openid-configuration`: only what the runtime serves.
-/// The pages and the cookie of the single sign-on are the sign-in host's,
-/// whichever address the document is read at; a preview's document names the
-/// preview there (RFC 6749 3.1: a client keeps that query).
-pub async fn discovery(ctx: Ctx) -> Response {
-    let (pages, issuer) = (&ctx.tenant.issuer, ctx.issuer());
-    let (authorize, calls) = match &ctx.api {
-        Some(api) => {
-            let named = api.preview.as_ref().map(|(_, name)| format!("?preview={name}")).unwrap_or_default();
-            (format!("/oauth/authorize{named}"), format!("{issuer}/oauth"))
-        }
-        None => ("/authorize".to_owned(), issuer.to_owned()),
-    };
+/// `GET /auth/v1/.well-known/openid-configuration`: only what the runtime
+/// serves. The pages and the cookie of the single sign-on are the sign-in
+/// host's; a preview's document names the preview there (RFC 6749 3.1: a
+/// client keeps that query).
+pub async fn discovery(ctx: Ctx) -> Result<Response, AppError> {
+    let (pages, api) = (&ctx.tenant.issuer, ctx.api_host()?);
+    let issuer = &api.issuer;
+    let named = api.preview.as_ref().map(|(_, name)| format!("?preview={name}")).unwrap_or_default();
     let doc = json!({
         "issuer": issuer,
-        "authorization_endpoint": format!("{pages}{authorize}"),
-        "token_endpoint": format!("{calls}/token"),
-        "userinfo_endpoint": format!("{calls}/userinfo"),
+        "authorization_endpoint": format!("{pages}/oauth/authorize{named}"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
+        "userinfo_endpoint": format!("{issuer}/oauth/userinfo"),
         "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
-        "revocation_endpoint": format!("{calls}/revoke"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
         "end_session_endpoint": format!("{pages}/logout"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
@@ -184,12 +178,13 @@ pub async fn discovery(ctx: Ctx) -> Response {
     });
     let mut response = (StatusCode::OK, Json(doc)).into_response();
     response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(CACHE));
-    response
+    Ok(response)
 }
 
 // ------------------------------------------------------------------ minting
 
-/// `aud` of the access tokens of a project's API host (GoTrue's).
+/// `aud` of the access tokens: GoTrue's, the same for everyone; `client_id`
+/// names the project.
 pub const API_AUDIENCE: &str = "authenticated";
 
 /// The `aal` claim of a chain that passed a second step, and of any other.
@@ -247,8 +242,6 @@ struct IdClaims<'a> {
     sid: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     nonce: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    env: Option<&'a str>,
     #[serde(flatten)]
     person: PersonClaims<'a>,
 }
@@ -296,13 +289,11 @@ pub(crate) fn mint(
     let iat = OffsetDateTime::now_utc().unix_timestamp();
     let exp = iat + TOKEN_TTL_S;
     let (account, scope) = (&g.profile, g.scope.as_str());
-    let email = account.email();
+    let (email, iss) = (account.email(), ctx.api_host()?.issuer.as_str());
     let mut access = AccessClaims {
-        iss: ctx.issuer(),
+        iss,
         sub: account.id,
-        // On the project's API host GoTrue's audience, the same for everyone;
-        // `client_id` still names the project.
-        aud: if ctx.api.is_some() { API_AUDIENCE } else { &g.client_id },
+        aud: API_AUDIENCE,
         client_id: &g.client_id,
         sid: g.session_id,
         scope,
@@ -333,7 +324,7 @@ pub(crate) fn mint(
         claims = serde_json::to_vec(&access).map_err(AppError::internal)?;
     }
     let id = IdClaims {
-        iss: ctx.issuer(),
+        iss,
         sub: account.id,
         aud: &g.client_id,
         iat,
@@ -343,8 +334,6 @@ pub(crate) fn mint(
         amr: g.references(),
         sid: g.session_id,
         nonce,
-        // The workspace's issuer and key are the same for a preview.
-        env: ctx.api.is_none().then_some(&g.env),
         // The account's address and its confirmation, as in the access token.
         person: PersonClaims::new(scope, (email, account.confirmed()), &account.name, &account.picture),
     };
@@ -405,13 +394,14 @@ pub(crate) struct Caller {
 /// `client_secret_basic` (RFC 6749 2.3.1: form-encoded id and secret),
 /// `client_secret_post`, or a public client with `client_id` only.
 ///
-/// On a project's API host the only client is that project, its only secret
-/// the key of the environment the path names, and a browser sends none.
+/// The only client of an address is its project, its only secret the key of
+/// the environment the path names, and a browser sends none.
 async fn authenticate(
     state: &AppState,
     ctx: &Ctx,
     form: &std::collections::HashMap<String, String>,
 ) -> Result<Caller, OAuthError> {
+    let api = ctx.api_host()?;
     let basic = ctx.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| {
         let (scheme, rest) = v.split_once(' ')?;
         scheme.eq_ignore_ascii_case("basic").then_some(rest.trim())
@@ -431,20 +421,14 @@ async fn authenticate(
         }
         None => (form.get("client_id").cloned().unwrap_or_default(), form.get("client_secret").cloned(), false),
     };
-    if let (Some(api), Some(secret)) = (&ctx.api, &secret)
+    if let Some(secret) = &secret
         && browser_key::from_browser(&ctx.headers)
     {
         browser_key::tell(state, api, secret, ctx.ip);
         return Err(OAuthError { basic: used_basic, ..OAuthError::invalid_client() });
     }
     // Whether a secret key is this client's, here.
-    let own = |owner: &SecretKeyOwner| {
-        owner.project_ref == client_id
-            && match &ctx.api {
-                Some(api) => api.owns(owner),
-                None => owner.workspace_id == ctx.tenant.workspace_id,
-            }
-    };
+    let own = |owner: &SecretKeyOwner| owner.project_ref == client_id && api.owns(owner);
     // A blocked address: only the project's own secret key, found valid in
     // the last hour, goes on (an app's server speaks for many people);
     // anything else is refused here, at no database (auth.md "Limits").
@@ -470,8 +454,7 @@ async fn authenticate(
         return Err(OAuthError { basic: true, ..OAuthError::invalid_client() });
     }
     let fail = || counted(OAuthError { basic: used_basic, ..OAuthError::invalid_client() });
-    // An API host has one client, its project.
-    if client_id.is_empty() || ctx.api.as_ref().is_some_and(|api| api.project.project_ref != client_id) {
+    if api.project.project_ref != client_id {
         return Err(fail());
     }
     let client = web::client_of(state, ctx, &client_id).await?.ok_or_else(fail)?;
@@ -578,7 +561,7 @@ pub(crate) async fn redeem(
         return Err(guess());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let known = store::redeem_grant(&mut conn, &ctx.bound_hash(code), caller.client.id(), ctx.grant_env()).await?;
+    let known = store::redeem_grant(&mut conn, &ctx.bound_hash(code), caller.client.id(), ctx.grant_env()?).await?;
     let redeemed = match known {
         Ok(redeemed) => redeemed,
         Err(ended) => {
@@ -673,7 +656,7 @@ pub(crate) async fn refresh(
     let keys = ctx.keys(state).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let presented = match &theirs {
-        None => store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env()).await?,
+        None => store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env()?).await?,
         Some(theirs) => theirs.lock(state, &mut conn).await?,
     };
     let Some(presented) = presented else {
@@ -759,7 +742,7 @@ pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         let caller = authenticate(&state, &ctx, &form).await?;
         if let Some(token) = form.get("token").filter(|t| is_token(t)) {
             let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-            let ended = store::revoke(&mut conn, &ctx.bound_hash(token), caller.client.id(), ctx.grant_env()).await?;
+            let ended = store::revoke(&mut conn, &ctx.bound_hash(token), caller.client.id(), ctx.grant_env()?).await?;
             drop(conn);
             ended.tell(&state, ctx.tenant.workspace_id).await;
         }
@@ -814,7 +797,7 @@ impl crate::repo::enduser::OfEnvironment for AccessToken {
 /// otherwise. Whether its session still lasts is the caller's question.
 pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessToken>, AppError> {
     let Some(Ok(token)) = crate::http::extract::bearer(&ctx.headers) else { return Ok(None) };
-    let keys = ctx.keys(state).await?;
+    let (api, keys) = (ctx.api_host()?, ctx.keys(state).await?);
     let Some(claims) = keys.verify(token) else { return Ok(None) };
     // An access token has `scope` and `sid`; an ID token has no `scope`.
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
@@ -823,11 +806,10 @@ pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessTo
     else {
         return Ok(None);
     };
-    let audience = if ctx.api.is_some() { API_AUDIENCE } else { client_id };
-    if aud != audience {
+    if aud != API_AUDIENCE {
         return Ok(None);
     }
-    let ours = |iss: &str| crate::names::is_issuer(&state.config, iss, ctx.issuer());
+    let ours = |iss: &str| crate::names::is_issuer(&state.config, iss, &api.issuer);
     if !claims_valid(&claims, ours, None, OffsetDateTime::now_utc(), true) {
         return Ok(None);
     }

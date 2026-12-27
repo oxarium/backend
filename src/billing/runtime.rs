@@ -1,7 +1,8 @@
-//! Billing on the workspace host (the auth runtime's listener): the server
-//! API for project backends (secret key), provider notifications, and the
-//! payer's pages. Mounted by [`crate::enduser::runtime::router`], behind its
-//! tenant lookup: every handler here knows the workspace from the `Host`.
+//! Billing on the auth runtime's listener: the server API for project
+//! backends (secret key) on the project's API host; provider notifications
+//! and the payer's pages on the workspace's sign-in host. Mounted by
+//! [`crate::enduser::runtime::router`], behind its tenant lookup: every
+//! handler here knows the workspace from the `Host`.
 
 use std::sync::Arc;
 

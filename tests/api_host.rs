@@ -4649,7 +4649,7 @@ impl Refreshing {
     async fn begin(site: &Site, token: &str) -> Option<Self> {
         let mut conn = connect(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
         let pid = conn.query_one("SELECT to_jsonb(pg_backend_pid())", Vec::new()).await.unwrap();
-        let presented = store::lock_refresh(&mut conn, &token_hash(token), None).await.unwrap()?;
+        let presented = store::lock_refresh(&mut conn, &token_hash(token), "production").await.unwrap()?;
         Some(Self { conn, pid, presented })
     }
 

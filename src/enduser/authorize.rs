@@ -1,6 +1,5 @@
-//! `GET /oauth/authorize` (OIDC authorization code flow with PKCE; until
-//! 0.1.0 also `/authorize` with the workspace's issuer), the consent page
-//! (AU-04) and RP-initiated logout (auth.md "Endpoints").
+//! `GET /oauth/authorize` (OIDC authorization code flow with PKCE), the
+//! consent page (AU-04) and RP-initiated logout (auth.md "Endpoints").
 //!
 //! Until the client and its `redirect_uri` are known to be registered
 //! (exact match, no prefixes, no wildcards), every error is a page on the
@@ -26,7 +25,7 @@ use crate::enduser::member::Waiting;
 use crate::enduser::pages::{Page, T, form_target, html, html_to};
 use crate::enduser::store::{self, NewGrant, Session};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
-use crate::enduser::{api_preview, connect, environment_issuer, key_set, project_key_set};
+use crate::enduser::{api_preview, connect, environment_issuer, project_key_set};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::wsdb::Conn;
@@ -41,27 +40,29 @@ fn is_challenge(value: &str) -> bool {
     value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// `GET /authorize`: where apps sent people to sign in before 0.2.0. Whoever
+/// comes from one that still does is told whose matter it is; nothing of the
+/// address is read.
+pub async fn old_address(State(state): State<AppState>, ctx: Ctx) -> Response {
+    match ctx.page_limit(&state) {
+        Ok(()) => message_page(&ctx, None, ctx.lang(None), StatusCode::GONE, T::OldAddress),
+        Err(limited) => limited,
+    }
+}
+
 /// `GET /oauth/authorize`: the hosted sign-in with the project's issuer. The
 /// redirect URI decides the environment, and with it the issuer that the app
 /// hears of and the address where its code is known. A loopback URI is on
 /// nobody's hostname: `preview=<name>`, which a preview's discovery document
 /// has in this address, says that it is that preview's.
-pub async fn project_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
-    start(&state, &ctx, query.as_deref(), true).await
-}
-
-/// `GET /authorize`: with the workspace's issuer.
 pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
-    start(&state, &ctx, query.as_deref(), false).await
-}
-
-async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bool) -> Response {
+    let (state, ctx) = (&state, &ctx);
     if let Err(limited) = ctx.page_limit(state) {
         return limited;
     }
     let lang = ctx.lang(None);
     let bad = |message| message_page(ctx, None, lang, StatusCode::BAD_REQUEST, message);
-    let Some(q) = pairs(query.unwrap_or("").as_bytes()) else { return bad(T::BadRequest) };
+    let Some(q) = pairs(query.as_deref().unwrap_or("").as_bytes()) else { return bad(T::BadRequest) };
     let get = |name: &str| q.get(name).map(String::as_str).filter(|v| !v.is_empty());
     let Some(client_id) = get("client_id") else { return bad(T::BadClient) };
     let client = match web::client_of(state, ctx, client_id).await {
@@ -72,7 +73,7 @@ async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bo
     // Exactly one of the client's URIs, or nothing happens. A preview that
     // is not there is answered like a client that is not.
     let Some(redirect_uri) = get("redirect_uri") else { return bad(T::BadClient) };
-    let preview = match get("preview").filter(|_| for_project) {
+    let preview = match get("preview") {
         Some(name) => match api_preview(state, client.row.project_id, name).await {
             Ok(Some(id)) if client.redirect_in(redirect_uri, Some(id)) => Some((id, name)),
             Ok(_) => return bad(T::BadClient),
@@ -84,19 +85,13 @@ async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bo
         },
     };
     let env = if preview.is_some() { EnvironmentKind::Preview } else { EnvironmentKind::Production };
-    let issuer = if for_project {
-        let name = preview.map(|(_, name)| name);
-        let Some(issuer) = environment_issuer(&state.config, &client.row.api_label, name) else {
-            return bad(T::BadClient);
-        };
-        Some(issuer)
-    } else {
-        None
+    let name = preview.map(|(_, name)| name);
+    let Some(issuer) = environment_issuer(&state.config, &client.row.api_label, name) else {
+        return bad(T::BadClient);
     };
     let state_param = get("state");
     let fail = |error: &str, description: &str| {
-        let iss = issuer.as_deref().unwrap_or(&ctx.tenant.issuer);
-        let mut pairs = vec![("error", error), ("error_description", description), ("iss", iss)];
+        let mut pairs = vec![("error", error), ("error_description", description), ("iss", issuer.as_str())];
         if let Some(s) = state_param {
             pairs.push(("state", s));
         }
@@ -151,7 +146,7 @@ async fn start(state: &AppState, ctx: &Ctx, query: Option<&str>, for_project: bo
         scope,
         env: env.as_str().to_owned(),
         issuer: issuer.clone(),
-        preview: preview.filter(|_| for_project).map(|(id, _)| id),
+        preview: preview.map(|(id, _)| id),
         fresh: prompt.contains(&"login"),
         login_hint,
         locale: get("ui_locales").filter(|l| l.len() <= 64).map(str::to_owned),
@@ -308,7 +303,9 @@ pub(super) fn to_client(
     after_form: bool,
 ) -> Response {
     let lang = ctx.lang(Some(flow));
-    let mut pairs = vec![("code", code), ("iss", issuer_of(ctx, flow))];
+    // `iss` of the redirects back to the app (RFC 9207) is what the discovery
+    // document says that the app was set up with.
+    let mut pairs = vec![("code", code), ("iss", flow.issuer.as_str())];
     if let Some(s) = flow.state.as_deref() {
         pairs.push(("state", s));
     }
@@ -320,16 +317,10 @@ pub(super) fn to_client(
     }
 }
 
-/// `iss` of the redirects back to the app (RFC 9207): what the discovery
-/// document says that the app was set up with.
-fn issuer_of<'a>(ctx: &'a Ctx, flow: &'a Flow) -> &'a str {
-    flow.issuer.as_deref().unwrap_or(&ctx.tenant.issuer)
-}
-
 /// Sends the browser back to the app with `error=access_denied` or another
 /// OAuth error.
 pub fn deny(ctx: &Ctx, flow: &Flow, error: &str) -> Response {
-    let mut pairs = vec![("error", error), ("iss", issuer_of(ctx, flow))];
+    let mut pairs = vec![("error", error), ("iss", flow.issuer.as_str())];
     if let Some(s) = flow.state.as_deref() {
         pairs.push(("state", s));
     }
@@ -550,19 +541,11 @@ async fn hinted(state: &AppState, ctx: &Ctx, token: Option<&String>) -> Option<H
     let (client_id, iss) = (said.aud.as_str(), said.iss.as_str());
     let client = web::client_of(state, ctx, client_id).await.ok()??;
     let (config, project) = (&state.config, client.row.project_id);
-    let is = |issuer: &str| crate::names::is_issuer(config, iss, issuer);
     let of_project = |preview: Option<&str>| {
-        environment_issuer(config, &client.row.api_label, preview).is_some_and(|issuer| is(&issuer))
+        environment_issuer(config, &client.row.api_label, preview)
+            .is_some_and(|issuer| crate::names::is_issuer(config, iss, &issuer))
     };
-    let (keys, production) = if is(&ctx.tenant.issuer) {
-        // One issuer, key and audience for all: `scope` is an access token's,
-        // and `env` tells production's ID tokens from a preview's.
-        if said.scope.is_some() {
-            return None;
-        }
-        let production = said.env.as_deref() == Some(EnvironmentKind::Production.as_str());
-        (key_set(state, ctx.tenant.workspace_id).await.ok()?, production)
-    } else if of_project(None) {
+    let (keys, production) = if of_project(None) {
         (project_key_set(state, project, KeyKind::Production).await.ok()?, true)
     } else if keys::preview_named(iss).is_some_and(|name| of_project(Some(name))) {
         (project_key_set(state, project, KeyKind::Preview).await.ok()?, false)

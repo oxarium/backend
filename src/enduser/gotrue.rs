@@ -1,7 +1,7 @@
 //! `supabase-js` compatibility (auth.md "`supabase-js` compatibility"): the
 //! part of GoTrue's API that `@supabase/supabase-js` v2 calls for email +
 //! password, magic links and email codes, refresh, `getUser` and `signOut`,
-//! under `/auth/v1` on the sign-in host.
+//! under `/auth/v1` on a project's API host.
 //!
 //! An adapter, not a second auth system: passwords go through
 //! [`signin::check_password`], codes and links through [`signin::mail_code`]

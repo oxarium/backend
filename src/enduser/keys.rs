@@ -166,8 +166,6 @@ pub struct Header {
 pub struct Unverified {
     pub iss: String,
     pub aud: String,
-    pub scope: Option<String>,
-    pub env: Option<String>,
     pub sid: Option<String>,
 }
 
@@ -376,8 +374,8 @@ mod tests {
     fn a_token_that_nobody_checked_names_its_issuer_and_its_client() {
         let token = |claims: &Value| format!("e30.{}.c2ln", BASE64URL_NOPAD.encode(claims.to_string().as_bytes()));
         let said = unverified(&token(&json!({ "iss": "https://a", "aud": "shop", "sid": "1", "other": [{ "": 0 }] })));
-        let said = said.map(|said| (said.iss, said.aud, said.sid, said.scope, said.env));
-        assert_eq!(said, Some(("https://a".into(), "shop".into(), Some("1".into()), None, None)));
+        let said = said.map(|said| (said.iss, said.aud, said.sid));
+        assert_eq!(said, Some(("https://a".into(), "shop".into(), Some("1".into()))));
         for claims in [json!({ "iss": "https://a" }), json!({ "iss": "https://a", "aud": ["shop"] }), json!("shop")] {
             assert!(unverified(&token(&claims)).is_none(), "{claims}");
         }

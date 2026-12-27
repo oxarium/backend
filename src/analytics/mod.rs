@@ -1,7 +1,7 @@
 //! Web analytics ingest (insights.md "Web analytics", AN-01/AN-03).
 //!
 //! Events arrive in batches (the HTTP router's 10-second report, and
-//! `POST /v1/events` on the sign-in host). The path from there to the
+//! `POST /v1/events` on a project's API host). The path from there to the
 //! database is built to stay cheap on a 1 GB server:
 //!
 //! - [`event::Chunk`]: a batch is parsed straight out of the request body

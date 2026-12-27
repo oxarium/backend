@@ -1,4 +1,4 @@
-//! What every handler of the sign-in host shares: the request context
+//! What every handler of the runtime shares: the request context
 //! (workspace, MACs, address, limits), form bodies, redirects and the
 //! error pages.
 
@@ -25,12 +25,12 @@ use crate::error::{AppError, AppResult};
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
 
-/// Largest form body of the pages and of `/token`.
+/// Largest form body of the pages and of the token endpoint.
 pub const FORM_MAX: usize = 16 * 1024;
 /// Longest single form or query value.
 const VALUE_MAX: usize = 4096;
 
-/// The context of a request on a sign-in host.
+/// The context of a request to the runtime.
 pub struct Ctx {
     pub tenant: Arc<Tenant>,
     pub macs: Macs,
@@ -39,8 +39,8 @@ pub struct Ctx {
     /// The client's address as seen (stored with a session).
     pub raw_ip: Option<IpAddr>,
     pub headers: HeaderMap,
-    /// The project's API host the request came to (GoTrue's calls), with the
-    /// environment its path named; `None` on a sign-in host.
+    /// The project's API host the request came to (what apps call), with the
+    /// environment its path named; `None` on a sign-in host (the pages).
     pub api: Option<ApiHost>,
     /// `apikey` is this environment's own secret key, not sent by a browser:
     /// the call is the app's server.
@@ -148,10 +148,10 @@ impl Ctx {
         }))
     }
 
-    /// `iss` of the tokens made and read here: the API host's (of its
-    /// environment), else the workspace's sign-in host.
-    pub fn issuer(&self) -> &str {
-        self.api.as_ref().map_or(self.tenant.issuer.as_str(), |api| api.issuer.as_str())
+    /// The project's API host, where tokens are made and read. The sign-in
+    /// host serves none of the calls that ask for it.
+    pub fn api_host(&self) -> AppResult<&ApiHost> {
+        self.api.as_ref().ok_or_else(AppError::not_found)
     }
 
     /// Where this host's paths start: an API host's environment (with its
@@ -160,13 +160,11 @@ impl Ctx {
         self.api.as_ref().map_or(self.tenant.issuer.as_str(), |api| api.base.as_str())
     }
 
-    /// The keys that sign and check the tokens here: on an API host the
-    /// project's of its environment's kind, else the workspace's.
+    /// The keys that sign and check the tokens here: the project's, of its
+    /// environment's kind.
     pub async fn keys(&self, state: &AppState) -> AppResult<Arc<KeySet>> {
-        match &self.api {
-            Some(api) => crate::enduser::project_key_set(state, api.project.project_id, api.kind()).await,
-            None => crate::enduser::key_set(state, self.tenant.workspace_id).await,
-        }
+        let api = self.api_host()?;
+        crate::enduser::project_key_set(state, api.project.project_id, api.kind()).await
     }
 
     /// The preview environment below whose path the request came.
@@ -176,19 +174,15 @@ impl Ctx {
 
     /// The environment kind the request's path decides on an API host.
     pub fn api_env(&self) -> Option<EnvironmentKind> {
-        self.api.as_ref().map(|api| match api.preview {
-            Some(_) => EnvironmentKind::Preview,
-            None => EnvironmentKind::Production,
-        })
+        self.api.as_ref().map(ApiHost::env)
     }
 
-    /// The environment a code or a refresh token must have to be known
-    /// here: the path's on an API host, whatever it is on the sign-in host.
-    /// A hosted sign-in at a preview's redirect URI stores plain hashes
-    /// with `env = 'preview'`, so the hash alone would let production's
-    /// address redeem it.
-    pub fn grant_env(&self) -> Option<&'static str> {
-        self.api_env().map(EnvironmentKind::as_str)
+    /// The environment that a code or a refresh token must have to be known
+    /// here. Its hash does not always say it: a sign-in at a preview's
+    /// redirect URI stored a plain one before 0.2.0, as production's are,
+    /// with `env = 'preview'`.
+    pub fn grant_env(&self) -> AppResult<&'static str> {
+        Ok(self.api_host()?.env().as_str())
     }
 
     /// The stored hash of a refresh token or an authorization code made

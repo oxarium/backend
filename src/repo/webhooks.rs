@@ -215,7 +215,7 @@ pub async fn retire_keys(
 }
 
 /// The listed keys of a project addressed by its ref inside a workspace
-/// (the well-known document of the sign-in host); `None`: no such project.
+/// (the well-known document of its API host); `None`: no such project.
 pub async fn listed_keys_by_ref(
     conn: &mut PgConnection,
     workspace_id: Uuid,

@@ -146,7 +146,7 @@ fn former_hosts(config: &Config, hosts: &[HostEntry], certificates: &[(Uuid, Vec
 /// The id of the auth runtime's platform service (fixed: routers key their
 /// state by it).
 pub const AUTH_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_6175_7468_0001);
-/// Requests to the sign-in hosts: forms and token requests are small.
+/// Requests to the auth runtime: its forms and what apps call are small.
 const AUTH_MAX_BODY_BYTES: u64 = 1024 * 1024;
 const AUTH_RESPONSE_HEAD_TIMEOUT_S: u32 = 30;
 /// The id of the console's platform service (self-host.md: the dashboard and

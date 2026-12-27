@@ -1811,9 +1811,8 @@ crate::columns! {
     }
 }
 
-/// The code `$1` of the client `$2`, with `$3` only when it is of that environment.
-const KNOWN_GRANT: &str = "g.code_hash = decode($1, 'hex') AND g.client_id = $2::text \
-                           AND ($3::text IS NULL OR g.env = $3::text)";
+/// The code `$1` of the client `$2` in the environment `$3`.
+const KNOWN_GRANT: &str = "g.code_hash = decode($1, 'hex') AND g.client_id = $2::text AND g.env = $3::text";
 
 /// The query of [`redeem_grant`]. The provider's tokens kept with the code go with any use of it, whatever follows.
 static REDEEM_GRANT: LazyLock<String> = LazyLock::new(|| {
@@ -1831,15 +1830,15 @@ static REDEEM_GRANT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Uses an authorization code of `client` up and returns it, unless it was
-/// used before (then every token issued from it is revoked: RFC 6749 4.1.2)
-/// or does not exist. Another client's does not, nor with `env` one of
-/// another environment: it is neither used up nor are its tokens revoked.
+/// Uses an authorization code of `client` in `env` up and returns it, unless
+/// it was used before (then every token issued from it is revoked: RFC 6749
+/// 4.1.2) or does not exist. Another client's does not, nor one of another
+/// environment: it is neither used up nor are its tokens revoked.
 pub async fn redeem_grant(
     conn: &mut Conn,
     code_hash: &str,
     client: &str,
-    env: Option<&str>,
+    env: &str,
 ) -> DbResult<Result<Box<Redeemed>, super::ended::Ended>> {
     if let Some(redeemed) = conn.row(&REDEEM_GRANT, params![code_hash, client, env]).await? {
         return Ok(Ok(Box::new(redeemed)));
@@ -1936,20 +1935,18 @@ crate::columns! {
 
 /// Opens a transaction and locks the refresh token of `token_hash`, in one
 /// round trip. The caller ends the transaction ([`rotate`], [`revoke_family`]
-/// or [`Conn::commit`]). With `env`, a token of another environment is not
+/// or [`Conn::commit`]). A token of another environment than `env` is not
 /// found. Its user and its session come first: the next token needs them
 /// anyway, and whoever ends the session ([`super::ended`]) or moves the
 /// account to another user takes them in this order too.
-pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, env: Option<&str>) -> DbResult<Option<Presented>> {
+pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, env: &str) -> DbResult<Option<Presented>> {
     let lock = statement(&REFRESH_LOCK, params![token_hash, env]);
     first(conn.run(&[statement("BEGIN", Vec::new()), lock]).await?.pop())
 }
 
 /// The query of [`lock_refresh`].
-static REFRESH_LOCK: LazyLock<String> = LazyLock::new(|| {
-    let presented = "t.token_hash = decode($1, 'hex') AND ($2::text IS NULL OR t.env = $2::text)";
-    locked_refresh(&Presented::select(), presented)
-});
+static REFRESH_LOCK: LazyLock<String> =
+    LazyLock::new(|| locked_refresh(&Presented::select(), "t.token_hash = decode($1, 'hex') AND t.env = $2::text"));
 
 /// The query that locks the refresh token `t` with `condition`, its user and its session, and reads `columns`.
 fn locked_refresh(columns: &str, condition: &str) -> String {
@@ -2059,16 +2056,11 @@ pub async fn revoke_family(conn: &mut Conn, granted: &Granted, session: bool) ->
     Ok(ended)
 }
 
-/// RFC 7009: revokes the family of a refresh token of `client_id`.
+/// RFC 7009: revokes the family of a refresh token of `client_id` in `env`.
 /// Returns what ended: the family's session in its project.
-pub async fn revoke(
-    conn: &mut Conn,
-    token_hash: &str,
-    client_id: &str,
-    env: Option<&str>,
-) -> DbResult<super::ended::Ended> {
+pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str, env: &str) -> DbResult<super::ended::Ended> {
     let family = "(SELECT family_id FROM auth_private.refresh_tokens \
-                    WHERE token_hash = decode($1, 'hex') AND client_id = $2 AND ($3::text IS NULL OR env = $3::text))";
+                    WHERE token_hash = decode($1, 'hex') AND client_id = $2 AND env = $3::text)";
     end_family(conn, family, params![token_hash, client_id, env]).await
 }
 

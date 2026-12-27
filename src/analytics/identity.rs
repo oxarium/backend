@@ -19,8 +19,8 @@ pub struct Checked(HashMap<(Uuid, String), Option<String>>);
 
 /// The user an access token names, when the event's project signed it with
 /// the key of the event's environment (production's, or the previews'), it
-/// is an access token (`scope`, `sid`) and it has not expired. A token of the
-/// workspace, of another project or of the other kind names nobody.
+/// is an access token (`scope`, `sid`) and it has not expired. A token of
+/// another project or of the other kind names nobody.
 pub async fn user_of(state: &AppState, checked: &mut Checked, target: &Target, token: &str) -> Option<String> {
     if token.is_empty() || token.len() > 4096 {
         return None;

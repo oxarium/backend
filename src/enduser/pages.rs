@@ -121,6 +121,8 @@ pub enum T {
     TryLater,
     BadRequest,
     BadClient,
+    /// Of an app that still sends people to the address that signed them in before 0.2.0.
+    OldAddress,
     LinkTitle,
     LinkAsk,
     StartOver,
@@ -284,6 +286,10 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, BadRequest) => "Permintaan masuk ini tidak valid.",
         (Lang::En, BadClient) => "The app or its return address is not registered. Contact the app's owner.",
         (Lang::Id, BadClient) => "Aplikasi atau alamat kembalinya tidak terdaftar. Hubungi pemilik aplikasi.",
+        (Lang::En, OldAddress) => "This app still signs people in the old way, and whoever makes it has to update it.",
+        (Lang::Id, OldAddress) => {
+            "Aplikasi ini masih memakai cara masuk yang lama, dan pembuatnya harus memperbaruinya."
+        }
         (Lang::En, LinkTitle) => "Continue signing in",
         (Lang::Id, LinkTitle) => "Lanjutkan masuk",
         (Lang::En, LinkAsk) => "Continue signing in with the link from your email?",
