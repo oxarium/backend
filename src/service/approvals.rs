@@ -194,6 +194,12 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
                 effects = done;
                 result
             }
+            ApprovalAction::AddonAdd | ApprovalAction::AddonChange | ApprovalAction::AddonRemove => {
+                let (result, done) =
+                    crate::service::addons::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
+                effects = done;
+                result
+            }
             action if action.is_compute() => {
                 let (result, done) =
                     crate::service::compute::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
