@@ -54,6 +54,7 @@ pub struct AddonRow {
     added_by_id: Option<Uuid>,
     added_by_name: String,
     pub added_at: OffsetDateTime,
+    /// The one that serves. None: nothing of it does, also not of one that was removed or has not come back yet.
     pub active_deployment_id: Option<Uuid>,
 }
 
@@ -69,7 +70,9 @@ macro_rules! addon_select {
                 e.name AS environment_name, e.kind AS environment_kind, a.inside_id, a.name, a.variables, a.previews, \
                 a.removed_at, a.purge_at, m.slug, m.name AS title, m.installed_by_type AS added_by_type, \
                 m.installed_by_id AS added_by_id, m.installed_by_name AS added_by_name, m.installed_at AS added_at, \
-                i.active_deployment_id \
+                CASE WHEN EXISTS (SELECT FROM service_runtimes r \
+                                  WHERE r.environment_id = i.id AND r.deployment_id IS NOT NULL) \
+                     THEN i.active_deployment_id END AS active_deployment_id \
          FROM addons a JOIN environments e ON e.id = a.environment_id JOIN projects p ON p.id = e.project_id \
          JOIN environments i ON i.id = a.inside_id JOIN project_apps m ON m.project_id = a.id "
     };
@@ -159,6 +162,84 @@ pub async fn set(
         .execute(db)
         .await
         .map(|_| ())
+}
+
+// ------------------------------------------------------------------ gone, for a day
+
+/// It is removed from now on. Its disks and databases end in the same transaction, so that they have the same times:
+/// what comes back with it is known by these.
+pub async fn remove(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE addons SET removed_at = now(), purge_at = now() + interval '24 hours' WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// It is there again, and so are the disks and the databases that went with it. The databases stay locked until a
+/// release has them. The caller holds its environment.
+pub async fn bring_back(conn: &mut PgConnection, addon: &AddonRow) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE addons SET removed_at = NULL, purge_at = NULL WHERE id = $1")
+        .bind(addon.id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE service_volumes SET deleted_at = NULL, delete_after = NULL \
+         WHERE environment_id = $1 AND deleted_at = $2",
+    )
+    .bind(addon.inside_id)
+    .bind(addon.removed_at)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE app_databases SET delete_after = NULL \
+         WHERE environment_id = $1 AND deleted_at IS NULL AND delete_after = $2",
+    )
+    .bind(addon.inside_id)
+    .bind(addon.purge_at)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Calls it and its services by other names. Their ids stay, and with these what they have logged.
+pub async fn rename(
+    conn: &mut PgConnection,
+    id: Uuid,
+    name: &str,
+    services: &[(Uuid, &str)],
+) -> Result<(), sqlx::Error> {
+    let (ids, names): (Vec<Uuid>, Vec<&str>) = services.iter().copied().unzip();
+    sqlx::query("UPDATE addons SET name = $2 WHERE id = $1").bind(id).bind(name).execute(&mut *conn).await?;
+    sqlx::query("UPDATE projects SET name = $2 WHERE id = $1").bind(id).bind(name).execute(&mut *conn).await?;
+    sqlx::query(
+        "UPDATE services s SET name = n.name FROM unnest($2::uuid[], $3::text[]) AS n (id, name) \
+         WHERE s.id = n.id AND s.project_id = $1",
+    )
+    .bind(id)
+    .bind(ids)
+    .bind(names)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Those whose day is over.
+pub async fn due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM addons WHERE purge_at <= now() ORDER BY purge_at LIMIT $1")
+        .bind(limit)
+        .fetch_all(db)
+        .await
+}
+
+/// Deletes one of them with everything that it is inside. `false`: somebody has brought it back.
+pub async fn purge(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    let done =
+        sqlx::query("DELETE FROM projects p USING addons a WHERE a.id = p.id AND p.id = $1 AND a.purge_at <= now()")
+            .bind(id)
+            .execute(db)
+            .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 // ------------------------------------------------------------------ names

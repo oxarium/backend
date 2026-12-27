@@ -12,13 +12,13 @@ use oxa_compose::{Kind, Plan, Question, service_name};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
-use time::OffsetDateTime;
+use sqlx::{Connection, PgConnection};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::apps::catalogue::{self, Catalogue};
 use crate::apps::images::Images;
-use crate::apps::source::{Draft, Values};
+use crate::apps::source::{Draft, Source, Values, names_of};
 use crate::apps::views::{self, AppCheck, AppQuestion, NewerRevision, Space};
 use crate::compute::config::{ServiceConfig, is_service_name};
 use crate::compute::model::{MAX_KEYS, SummaryDeployment, keys, values};
@@ -41,11 +41,16 @@ use crate::service::apps::{
     Disks, Examined, Known, Origin, Said, Wanted, code_of, deploy, ensure_on, examine, invalid, known_in, said, space,
     variables_of,
 };
-use crate::service::compute::{compute_access, summary_of};
+use crate::service::compute::{compute_access, on_owner_deleting, summary_of};
+use crate::service::deployments::call_off;
 use crate::service::project_app::{Version, newer, versions, volumes};
 use crate::service::variables::Outcome;
+use crate::service::workspaces::ConfirmNameRequest;
 use crate::service::{AuditCtx, app_databases};
 use crate::state::AppState;
+
+/// In one pass. The next one has the others.
+const PURGED_AT_ONCE: i64 = 20;
 
 /// What somebody wants to add. No `Debug`: an answer can be a password.
 #[derive(Default, Deserialize)]
@@ -123,16 +128,21 @@ async fn ensure_found(state: &AppState) -> AppResult<()> {
     Err(AppError::conflict(ErrorCode::AgentOutdated, detail))
 }
 
-/// Whether an environment can have one more. Only who holds its lock knows for sure.
+/// Whether somebody can add one more to an environment. Only who holds its lock knows for sure.
 async fn ensure_room(conn: &mut PgConnection, env: &EnvRow) -> AppResult<()> {
     if env.kind != EnvironmentKind::Production {
         return Err(not_in_preview("A preview gets what production has. Add it to production."));
     }
-    if repo::apps::app(&mut *conn, env.project_id).await?.is_some() {
+    ensure_one_more(conn, env.project_id, env.id).await
+}
+
+/// Whether the environment can have one more, a new one or one that comes back.
+async fn ensure_one_more(conn: &mut PgConnection, project_id: Uuid, environment_id: Uuid) -> AppResult<()> {
+    if repo::apps::app(&mut *conn, project_id).await?.is_some() {
         let detail = "This project is an app itself, and its file says what belongs to it. Nothing can be added.";
         return Err(AppError::conflict(ErrorCode::Conflict, detail));
     }
-    if repo::addons::count(&mut *conn, env.id).await? >= MAX {
+    if repo::addons::count(&mut *conn, environment_id).await? >= MAX {
         let detail = format!("An environment can have {MAX} add-ons. Remove one first.");
         return Err(AppError::conflict(ErrorCode::AddonLimitReached, detail));
     }
@@ -371,16 +381,20 @@ async fn create(
     say(&mut *conn, audit, &inside, "addon.added", facts, approved.as_ref()).await?;
     let wanted = Wanted { audit, by_token: false, approved: approved.is_some(), git: None, disks: Disks::default() };
     deploy(&mut *conn, state, &inside, &new.app, wanted).await?;
+    hand_over(&mut *conn, state, &inside, new.app.draft).await?;
+    Ok((id, Effects { attention: vec![inside.id], ..Effects::default() }))
+}
 
-    // The project's services have what it gives from their next start on. Its passwords are made by now.
+/// The project's services have what it gives from their next start on. Its passwords are made by now.
+async fn hand_over(conn: &mut PgConnection, state: &AppState, inside: &EnvRow, draft: Draft) -> AppResult<()> {
     let sealed = repo::compute::sealed_variables(&mut *conn, inside.id).await?;
     let kept = variables_of(state, inside.id, sealed, false)?;
-    let draft = Draft { kept, answers: Values::new(), ..new.app.draft };
+    let draft = Draft { kept, answers: Values::new(), ..draft };
     if let Ok(ready) = draft.plan().map_err(invalid)?.ready() {
         let gives: Vec<_> = ready.gives().map(|(name, value)| (name.to_owned(), value.to_string())).collect();
-        addon_variables::write(&mut *conn, state, &inside, &gives).await?;
+        addon_variables::write(conn, state, inside, &gives).await?;
     }
-    Ok((id, Effects { attention: vec![inside.id], ..Effects::default() }))
+    Ok(())
 }
 
 /// An event about one. The log says where it was added ([`repo::audit::insert`]).
@@ -481,7 +495,8 @@ fn questions(version: &mut Version, withheld: bool) -> Vec<AppQuestion> {
     plan.questions.iter().map(|question| views::question(question, now(question))).collect()
 }
 
-/// `by_token`: an API token asks, which reads nothing of production in a version that no person has seen.
+/// Of one that was removed: what it was, and what comes back with it. `by_token`: an API token asks, which reads
+/// nothing of production in a version that no person has seen.
 async fn shown(
     conn: &mut PgConnection,
     state: &AppState,
@@ -490,9 +505,12 @@ async fn shown(
     by_token: bool,
 ) -> AppResult<Addon> {
     let by_token = by_token && addon.environment_kind == EnvironmentKind::Production;
-    let rows = repo::compute::services_of_project(&mut *conn, addon.id).await?;
+    let mut rows = repo::compute::services_of_project(&mut *conn, addon.id).await?;
     let mut versions = versions(&mut *conn, state, addon.inside_id, Some(&addon.name), &rows, by_token).await?;
-    let disks = repo::apps::volumes(&mut *conn, addon.inside_id).await?;
+    let disks = match addon.removed_at {
+        Some(at) => repo::apps::volumes_deleted(&mut *conn, addon.inside_id, at).await?,
+        None => repo::apps::volumes(&mut *conn, addon.inside_id).await?,
+    };
     let active = addon.active_deployment_id;
     let deployments = repo::compute::summary_deployments(&mut *conn, addon.inside_id, active).await?;
 
@@ -512,7 +530,7 @@ async fn shown(
     // What serves; one that never has as it will be.
     let at = versions.iter().position(|version| version.row.serves).unwrap_or_default();
     let mut version = (at < versions.len()).then(|| versions.swap_remove(at));
-    let latest = deployments.iter().find(|row| Some(row.id) != active).map(summary_of);
+    let latest = deployments.iter().find(|row| there && Some(row.id) != active).map(summary_of);
     if let (Some(version), Some(active), Some(_)) = (&mut version, active, &latest)
         && (!by_token || version.row.wanted)
         && let Some(sealed) = repo::compute::deployment_envs(&mut *conn, &[active]).await?.first()
@@ -526,10 +544,13 @@ async fn shown(
     let variables = plan.filter(|_| there).map(|plan| given(plan, &addon.variables)).unwrap_or_default();
     let memory_mb = plan.and_then(views::memory_mb);
     let revision = version.as_ref().and_then(|version| version.row.source.revision.clone());
-    let questions = version.as_mut().map(|version| {
+    let questions = version.as_mut().filter(|_| there).map(|version| {
         let withheld = by_token && !version.row.wanted;
         questions(version, withheld)
     });
+    if !there {
+        rows.clear();
+    }
     let service = |row: &repo::compute::ServiceRow| {
         let compose = ServiceConfig::from_stored(&row.config).compose?;
         Some(AddonService { service_id: row.id, service_name: row.name.clone(), compose_name: compose.name })
@@ -627,6 +648,9 @@ struct Change {
     values: BTreeMap<String, String>,
     variables: Keys,
     previews: Option<AddonPreviews>,
+    /// It was removed and comes back, and nothing else is different.
+    #[serde(default)]
+    recover: bool,
 }
 
 /// `PATCH /v1/addons/{id}`. New answers start it anew, and nothing else does.
@@ -646,7 +670,7 @@ pub async fn change(state: &AppState, caller: &Caller, id: Uuid, req: ChangeRequ
         return Err(not_in_preview("What a preview gets is said in production."));
     }
     let values = texts(&said.values);
-    let change = Change { values, variables, previews };
+    let change = Change { values, variables, previews, recover: false };
     let by_token = caller.principal.is_token();
     if change.values.is_empty() && change.variables.is_empty() && change.previews.is_none() {
         return Ok(Outcome::Applied(one(state, id, by_token).await?));
@@ -749,10 +773,9 @@ async fn apply(
         let known = known(&mut *conn, state, &addon, false).await?;
         let values = values_of(change.values);
         ensure_answerable(state, &known, &values)?;
-        // The version that the next one begins with, and its images: nobody is asked for them again.
+        // The version that the next one begins with.
         let source = known.source.as_ref().ok_or_else(AppError::not_found)?;
-        let images = source.images.values().map(|image| (image.text.clone(), image.clone())).collect();
-        let origin = Origin { images, ..Origin::again(source, known.from.clone()) };
+        let origin = as_it_is(source, known.from.clone());
         let app = examine(state, None, origin, known, Said { values, ..Said::default() }).await?;
         app.refuse(&Space::default())?;
         // Nothing is left when they are what it has already.
@@ -768,6 +791,12 @@ async fn apply(
         say(&mut *conn, audit, &inside, "addon.changed", facts, approved.as_ref()).await?;
     }
     Ok(effects)
+}
+
+/// The same version with the same images: nobody is asked for them again.
+fn as_it_is(source: &Source, from: Option<(String, String)>) -> Origin {
+    let images = source.images.values().map(|image| (image.text.clone(), image.clone())).collect();
+    Origin { images, ..Origin::again(source, from) }
 }
 
 // ------------------------------------------------------------------ newer versions
@@ -835,6 +864,204 @@ pub async fn update(state: &AppState, caller: &Caller, id: Uuid, req: UpdateRequ
     }
     Effects { attention: vec![inside.id], ..Effects::default() }.commit(state, tx).await?;
     Ok(deployment)
+}
+
+// ------------------------------------------------------------------ removing it, and taking that back
+
+/// `DELETE /v1/addons/{id}`: it stops, and what it gave goes at once. For a day it can come back.
+pub async fn remove(state: &AppState, caller: &Caller, id: Uuid, req: ConfirmNameRequest) -> AppResult<Outcome<()>> {
+    let (addon, held) = removable(state, caller, id).await?;
+    ensure_not_removed(&addon)?;
+    if req.confirm_name.as_deref() != Some(addon.name.as_str()) {
+        return Err(AppError::unprocessable(
+            ErrorCode::ConfirmationMismatch,
+            "Type the name of the add-on exactly to confirm that it goes.",
+        ));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    if held {
+        let inside = repo::compute::environment(&mut *tx, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
+        let gives = listed(addon.variables.values());
+        let detail = format!("Remove {}. What it gives goes at once ({gives}), and its disks a day later", addon.name);
+        let action = ApprovalAction::AddonRemove;
+        let approval = hold(&mut tx, state, &audit, &inside, action, &detail, &json!({})).await?;
+        tx.commit().await?;
+        return Ok(Outcome::HeldForApproval(Box::new(approval)));
+    }
+    take_away(&mut tx, state, &audit, id, None).await?.commit(state, tx).await?;
+    Ok(Outcome::Applied(()))
+}
+
+/// `POST /v1/addons/{id}/recover`: the version that served last, with its disks and its values.
+pub async fn recover(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Outcome<Addon>> {
+    let (addon, held) = removable(state, caller, id).await?;
+    recoverable(&addon)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    if held {
+        let inside = repo::compute::environment(&mut *tx, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
+        let detail = format!("Bring {} back, which was removed", addon.name);
+        let change = Change { values: BTreeMap::new(), variables: Keys::new(), previews: None, recover: true };
+        let action = ApprovalAction::AddonChange;
+        let approval = hold(&mut tx, state, &audit, &inside, action, &detail, &change).await?;
+        tx.commit().await?;
+        return Ok(Outcome::HeldForApproval(Box::new(approval)));
+    }
+    bring_back(&mut tx, state, &audit, id, None).await?.commit(state, tx).await?;
+    Ok(Outcome::Applied(one(state, id, caller.principal.is_token()).await?))
+}
+
+/// An add-on for who may remove it, which is also who may take that back. `true`: an API token wants it in production,
+/// and a person has to say yes.
+async fn removable(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(AddonRow, bool)> {
+    let (addon, access) = addon_access(state, caller, id).await?;
+    access.require_in_project(Action::AddonRemove, addon.project_id)?;
+    ensure_on(state)?;
+    let held = addon.environment_kind == EnvironmentKind::Production && caller.principal.is_token();
+    Ok((addon, held))
+}
+
+fn ensure_not_removed(addon: &AddonRow) -> AppResult<()> {
+    match addon.removed_at {
+        Some(_) => Err(AppError::conflict(ErrorCode::Conflict, "It was removed already.")),
+        None => Ok(()),
+    }
+}
+
+/// Whether one can come back. Its disks are deleted when its day is over, whoever wants it back in the last minute.
+fn recoverable(addon: &AddonRow) -> AppResult<()> {
+    match addon.purge_at {
+        None => Err(AppError::conflict(ErrorCode::Conflict, "It was not removed.")),
+        Some(at) if at < OffsetDateTime::now_utc() + Duration::minutes(1) => {
+            Err(AppError::conflict(ErrorCode::Conflict, "Its day is over, and its disks are being deleted."))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Removes it. `approved`: as of [`create`].
+async fn take_away(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    id: Uuid,
+    approved: Option<Value>,
+) -> AppResult<Effects> {
+    let (addon, inside) = lock(&mut *conn, id).await?;
+    ensure_not_removed(&addon)?;
+    // What others hold while they wait for a server comes before the servers.
+    repo::addons::take_back(&mut *conn, id, &[]).await?;
+    let open = repo::compute::open_deployments(&mut *conn, inside.id).await?;
+    // Every server that anything below is about, all at once and in their order.
+    let placed = repo::compute::instance_nodes(&mut *conn, &[inside.id], None).await?;
+    let mut nodes: Vec<Uuid> = placed.iter().map(|(_, node)| *node).collect();
+    nodes.extend(repo::apps::volumes(&mut *conn, inside.id).await?.iter().filter_map(|disk| disk.node_id));
+    nodes.extend(repo::app_restores::open_on(&mut *conn, inside.id).await?);
+    for deployment in &open {
+        nodes.extend(repo::prefetch::asked_by(&mut *conn, deployment.id).await?);
+    }
+    nodes.sort();
+    nodes.dedup();
+    repo::fleet::lock_nodes(&mut *conn, &nodes).await?;
+
+    let mut effects = Effects::default();
+    for deployment in &open {
+        effects.merge(call_off(&mut *conn, state, audit, &inside, deployment, true).await?);
+    }
+    let instances: Vec<Uuid> = placed.iter().map(|(instance, _)| *instance).collect();
+    repo::compute::delete_instances(&mut *conn, &instances).await?;
+    // Without these nobody starts it again, and it is in no list of what runs.
+    repo::compute::delete_runtimes_left_out(&mut *conn, inside.id, &[]).await?;
+    repo::apps::delete_volumes_of(&mut *conn, &[inside.id]).await?;
+    effects.merge(app_databases::end(&mut *conn, None, Some(inside.id)).await?);
+    repo::addons::remove(&mut *conn, id).await?;
+    effects.bumped.extend(repo::fleet::bump_generations(&mut *conn, &nodes, false).await?);
+    effects.kick = true;
+    effects.restart.clear();
+
+    let facts = json!({ "variables": addon.variables.values().collect::<Vec<_>>() });
+    say(conn, audit, &inside, "addon.removed", facts, approved.as_ref()).await?;
+    Ok(effects)
+}
+
+/// Brings one back that was removed: its disks are there, and what served last starts with them. Others may have taken
+/// its name or those of its variables; then it gets the next ones that are free. `approved`: as of [`create`].
+async fn bring_back(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    id: Uuid,
+    approved: Option<Value>,
+) -> AppResult<Effects> {
+    let (addon, mut inside) = lock(&mut *conn, id).await?;
+    recoverable(&addon)?;
+    ensure_one_more(&mut *conn, addon.project_id, addon.environment_id).await?;
+    let mut known = known(&mut *conn, state, &addon, false).await?;
+    let served = match inside.active_deployment_id {
+        Some(deployment) => repo::apps::source_of(&mut *conn, deployment).await?,
+        None => None,
+    };
+    let origin = match (served, known.source.take()) {
+        (Some(row), _) => as_it_is(&Source::open(&state.keyring, &row)?, row.slug.zip(row.revision)),
+        // It never served.
+        (None, Some(source)) => as_it_is(&source, known.from.clone()),
+        (None, None) => return Err(AppError::not_found()),
+    };
+    let mut app = examine(state, None, origin, known, Said::default()).await?;
+    app.refuse(&Space::default())?;
+
+    let in_use = in_use(&mut *conn, addon.project_id, addon.environment_id, Some(id)).await?;
+    let mut clash = clash_of(&app.plan, &in_use);
+    if clash.as_ref().is_some_and(|clash| clash.starts_with(&addon.name)) {
+        app.draft.names.clear();
+        (inside.project_name, clash) = first_free(&mut app, without_number(&addon.name), &in_use)?;
+    }
+    if let Some(clash) = clash {
+        return Err(name_taken(&clash));
+    }
+    repo::addons::bring_back(&mut *conn, &addon).await?;
+    if inside.project_name != addon.name {
+        let rows = repo::compute::services_of_project(&mut *conn, id).await?;
+        let of = |row: &repo::compute::ServiceRow| {
+            let compose = ServiceConfig::from_stored(&row.config).compose?;
+            let service = app.plan.services.iter().find(|service| service.compose_name == compose.name)?;
+            Some((row.id, service.name.as_str()))
+        };
+        let names: Vec<_> = rows.iter().filter_map(of).collect();
+        repo::addons::rename(&mut *conn, id, &inside.project_name, &names).await?;
+        app.draft.names = names_of(&repo::compute::services_of_project(&mut *conn, id).await?);
+    }
+    // Its disks were backed up while it ran, and nothing has written to them since.
+    let disks = Disks { without_backup: true, empty: false };
+    let wanted = Wanted { audit, by_token: false, approved: approved.is_some(), git: None, disks };
+    deploy(&mut *conn, state, &inside, &app, wanted).await?;
+    hand_over(&mut *conn, state, &inside, app.draft).await?;
+
+    let now = repo::addons::get(&mut *conn, id).await?.ok_or_else(AppError::not_found)?;
+    let facts = json!({ "name": now.name, "variables": now.variables.values().collect::<Vec<_>>() });
+    say(conn, audit, &inside, "addon.recovered", facts, approved.as_ref()).await?;
+    Ok(Effects { attention: vec![inside.id], ..Effects::default() })
+}
+
+/// `redis` of `redis-2`: what the names of all like it begin with.
+fn without_number(name: &str) -> &str {
+    let number = |end: &str| !end.is_empty() && end.bytes().all(|sign| sign.is_ascii_digit());
+    name.rsplit_once('-').filter(|(_, end)| number(end)).map_or(name, |(base, _)| base)
+}
+
+/// Those whose day is over are gone for good (part of the deployment controller's pass). Their servers are told to
+/// delete the disks beside this, and the shared Postgres drops their databases.
+pub async fn purge(conn: &mut PgConnection, effects: &mut Effects) -> AppResult<()> {
+    for id in repo::addons::due(&mut *conn, PURGED_AT_ONCE).await? {
+        let mut tx = conn.begin().await?;
+        let ended = on_owner_deleting(&mut tx, None, Some(id), None).await?;
+        if repo::addons::purge(&mut *tx, id).await? {
+            tx.commit().await?;
+            effects.merge(ended);
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ what waits for a yes
@@ -996,7 +1223,16 @@ pub async fn apply_approved(
             Ok((json!({ "addon_id": id }), effects))
         }
         ApprovalAction::AddonChange => {
-            let effects = apply(conn, state, audit, environment_id, open(state, locked)?, approved).await?;
+            let change: Change = open(state, locked)?;
+            let effects = if change.recover {
+                bring_back(conn, state, audit, locked.project()?, approved).await?
+            } else {
+                apply(conn, state, audit, environment_id, change, approved).await?
+            };
+            Ok((json!({ "applied": true }), effects))
+        }
+        ApprovalAction::AddonRemove => {
+            let effects = take_away(conn, state, audit, locked.project()?, approved).await?;
             Ok((json!({ "applied": true }), effects))
         }
         _ => Err(AppError::internal("not about an add-on")),

@@ -13,6 +13,7 @@ use crate::http::handlers::path_id;
 use crate::models::DataList;
 use crate::service::addons::{self, AddRequest, Addon, AddonCheck, ChangeRequest, UpdateRequest};
 use crate::service::variables::Outcome;
+use crate::service::workspaces::ConfirmNameRequest;
 use crate::state::AppState;
 
 /// With `status`, or `202` with the approval that it waits for.
@@ -74,6 +75,26 @@ pub async fn update(
 ) -> AppResult<(StatusCode, Json<Value>)> {
     let id = addons::update(&state, &caller, path_id(&addon_id)?, req).await?;
     Ok((StatusCode::CREATED, Json(json!({ "deployment_id": id }))))
+}
+
+pub async fn remove(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(addon_id): Path<String>,
+    ApiJson(req): ApiJson<ConfirmNameRequest>,
+) -> AppResult<Response> {
+    Ok(match addons::remove(&state, &caller, path_id(&addon_id)?, req).await? {
+        Outcome::Applied(()) => StatusCode::NO_CONTENT.into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    })
+}
+
+pub async fn recover(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(addon_id): Path<String>,
+) -> AppResult<Response> {
+    Ok(done(addons::recover(&state, &caller, path_id(&addon_id)?).await?, StatusCode::CREATED))
 }
 
 pub async fn reveal(

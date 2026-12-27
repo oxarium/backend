@@ -318,10 +318,13 @@ async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) 
         effects.http_routes_changed = true;
     }
     // What has been done above is committed: it does not wait for a disk that cannot be deleted.
-    if crate::apps::on(&state.config)
-        && let Err(err) = crate::apps::disks::pass(conn, state, effects).await
-    {
-        tracing::warn!(error = ?err, "the disks of apps could not be looked at");
+    if crate::apps::on(&state.config) {
+        if let Err(err) = crate::service::addons::purge(conn, effects).await {
+            tracing::warn!(error = ?err, "the add-ons that were removed could not be looked at");
+        }
+        if let Err(err) = crate::apps::disks::pass(conn, state, effects).await {
+            tracing::warn!(error = ?err, "the disks of apps could not be looked at");
+        }
     }
     let next = repo::compute::next_due_in(&mut *conn).await?.map(|s| Duration::from_secs_f64(s.clamp(0.0, 3600.0)));
     Ok(Pass { more: more || asked, next })

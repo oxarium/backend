@@ -351,6 +351,22 @@ pub async fn volumes(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Ve
     .await
 }
 
+/// Those that were deleted all at once, at this time.
+pub async fn volumes_deleted(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<Vec<VolumeRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, environment_id, key, name, node_id, bytes_used, lost_at FROM service_volumes \
+         WHERE environment_id = $1 AND deleted_at = $2 ORDER BY name, id",
+    )
+    .bind(environment_id)
+    .bind(at)
+    .fetch_all(db)
+    .await
+}
+
 /// The disks of an environment that have no server yet are on this one from now on: all containers of
 /// an app run on one.
 ///
