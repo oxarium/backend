@@ -257,6 +257,11 @@ pub fn release_command(value: &Value) -> Option<String> {
     text(value, 1000).ok()
 }
 
+/// A command that builds a service, as its settings take it.
+pub fn build_command(value: &Value) -> Result<String, &'static str> {
+    text(value, 1000)
+}
+
 fn number(value: &Value, range: std::ops::RangeInclusive<u32>) -> Result<u32, &'static str> {
     match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
         Some(n) if range.contains(&n) => Ok(n),
@@ -429,7 +434,7 @@ impl ServiceConfig {
                     Err(code) => fail(code),
                 },
                 "build" if null => self.build = None,
-                "build" => match text(value, 1000) {
+                "build" => match build_command(value) {
                     Ok(v) => self.build = Some(v),
                     Err(code) => fail(code),
                 },

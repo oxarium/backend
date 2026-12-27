@@ -1,0 +1,170 @@
+//! Several apps in one repository (compute.md "Several apps in one repository"). A build that looks for one app and
+//! finds more ends with what there is, and a person says which of them run. Each becomes a service of its own, and
+//! nothing has to be written into the repository.
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::compute::config::{self, ServiceConfig};
+use crate::compute::model::{DeploymentChoice, FoundApp};
+use crate::domain::ServiceKind;
+use crate::error::{AppError, AppResult};
+use crate::repo;
+use crate::repo::audit::Resource;
+use crate::repo::compute::{EnvRow, ServiceRow};
+use crate::service::AuditCtx;
+
+/// As many as the builder tells.
+pub const MAX_APPS: usize = 20;
+
+/// One app of a build's report, which is somebody else's text.
+fn app(said: &Value) -> Option<FoundApp> {
+    let text = |key: &str| said[key].as_str().map(str::to_owned);
+    let is_label = |label: &String| label.len() <= 60 && !label.chars().any(char::is_control);
+    // Built in another way it would be another app.
+    let build = Some(&said["build"]).filter(|build| !build.is_null()).map(config::build_command);
+    Some(FoundApp {
+        name: text("name").filter(|name| config::is_service_name(name))?,
+        kind: ServiceKind::parse(said["kind"].as_str()?).filter(|kind| *kind != ServiceKind::Cron)?,
+        root: text("root").filter(|root| config::is_root(root))?,
+        framework: text("framework").or_else(|| text("builder")).filter(is_label),
+        build: build.transpose().ok()?,
+    })
+}
+
+/// What a build that failed lets a person choose from. What makes no sense is passed over.
+pub fn of(report: &Value) -> Option<DeploymentChoice> {
+    let said = &report["choice"];
+    let service_name = said["service"].as_str().filter(|name| config::is_service_name(name))?.to_owned();
+    let mut names = BTreeSet::new();
+    let apps = said["apps"].as_array()?.iter().filter_map(app).filter(|app| names.insert(app.name.clone()));
+    let apps: Vec<FoundApp> = apps.take(MAX_APPS).collect();
+    (!apps.is_empty()).then_some(DeploymentChoice { service_name, apps })
+}
+
+/// The settings of a service that runs this app.
+fn set_up(config: &mut ServiceConfig, app: &FoundApp) {
+    config.build.clone_from(&app.build);
+}
+
+/// Whether a service runs this app already.
+fn runs(service: &ServiceRow, app: &FoundApp) -> bool {
+    let build = ServiceConfig::from_stored(&service.config).build;
+    service.root == app.root && (app.build.is_none() || app.build == build)
+}
+
+/// Makes a service of each of these apps, before the deployment that begins with them. The one that the build was about
+/// becomes the first of them where the project has it already.
+pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, names: &[String]) -> AppResult<()> {
+    repo::projects::lock(&mut *conn, env.project_id).await?.ok_or_else(AppError::not_found)?;
+    let unknown = || AppError::field("apps", "invalid_value");
+    let choice = repo::compute::newest_choice(&mut *conn, env.project_id).await?.ok_or_else(unknown)?;
+    let mut chosen = Vec::new();
+    for name in names {
+        let app = choice.apps.iter().find(|app| app.name == *name).ok_or_else(unknown)?;
+        if !chosen.contains(&app) {
+            chosen.push(app);
+        }
+    }
+    let services = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
+    chosen.retain(|app| !services.iter().any(|service| service.name == app.name && runs(service, app)));
+
+    // One that lies elsewhere was set up by somebody: it is not this one's place.
+    let first = services.iter().find(|service| service.name == choice.service_name && service.root == ".");
+    if let Some(service) = first.filter(|service| service.config_keys_from_file.is_empty())
+        && !chosen.is_empty()
+    {
+        let at = chosen.iter().position(|app| app.name == service.name).unwrap_or(0);
+        let app = chosen.remove(at);
+        let mut config = ServiceConfig::from_stored(&service.config);
+        set_up(&mut config, app);
+        repo::compute::update_service(&mut *conn, service.id, &app.root, &config.to_stored(), &[]).await?;
+        let event = audit
+            .event(Some(env.workspace_id), "service.updated")
+            .resource(Resource::new("service", service.id, &service.name))
+            .project(env.project_id)
+            .meta(json!({ "keys": ["build"], "root_changed": true }));
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
+
+    let (there, most) = repo::compute::service_room(&mut *conn, env.project_id).await?;
+    if there.saturating_add(i64::try_from(chosen.len()).unwrap_or(i64::MAX)) > most {
+        return Err(crate::service::compute::too_many_services(most));
+    }
+    let new: Vec<&str> = chosen.iter().map(|app| app.name.as_str()).collect();
+    if services.iter().any(|service| new.contains(&service.name.as_str())) {
+        return Err(crate::service::compute::name_taken());
+    }
+    if !new.is_empty()
+        && let Some(name) = repo::addons::have_name(&mut *conn, env.project_id, &new).await?
+    {
+        return Err(crate::service::compute::an_addon_has(&name));
+    }
+    for app in chosen {
+        let mut config = ServiceConfig::default();
+        set_up(&mut config, app);
+        let row = repo::compute::insert_service(
+            &mut *conn,
+            &repo::compute::NewService {
+                id: Uuid::now_v7(),
+                project_id: env.project_id,
+                workspace_id: env.workspace_id,
+                name: &app.name,
+                kind: app.kind,
+                root: &app.root,
+                config: &config.to_stored(),
+                keys_from_file: &[],
+            },
+        )
+        .await?;
+        let event = audit
+            .event(Some(env.workspace_id), "service.created")
+            .resource(Resource::new("service", row.id, &row.name))
+            .project(env.project_id)
+            .meta(json!({ "kind": app.kind, "from": "build" }));
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_build_offers_is_checked() {
+        let app = |name: &str, root: &str| json!({ "name": name, "kind": "web", "root": root, "builder": "node" });
+        let said = |apps: Vec<Value>| of(&json!({ "choice": { "service": "web", "apps": apps } }));
+        let mut named = app("api", "server");
+        named["build"] = json!("go build -o server ./cmd/api");
+        named["framework"] = json!("Gin");
+        named["kind"] = json!("worker");
+        let choice = said(vec![app("web", "apps/web"), named.clone(), app("web", "apps/other")]).unwrap();
+        assert_eq!((choice.service_name.as_str(), choice.apps.len()), ("web", 2));
+        let (web, api) = (&choice.apps[0], &choice.apps[1]);
+        assert_eq!((web.root.as_str(), web.framework.as_deref(), &web.build), ("apps/web", Some("node"), &None));
+        assert_eq!((api.kind, api.framework.as_deref()), (ServiceKind::Worker, Some("Gin")));
+        assert_eq!(api.build.as_deref(), Some("go build -o server ./cmd/api"));
+
+        named["build"] = json!("go build\nrm -rf /");
+        for wrong in [
+            app("Web", "apps/web"),
+            app("web", "../elsewhere"),
+            app("web", "/etc"),
+            json!({ "name": "web", "kind": "cron", "root": "apps/web" }),
+            json!({ "name": "web", "root": "apps/web" }),
+            json!("web"),
+            named,
+        ] {
+            assert!(said(vec![wrong.clone()]).is_none(), "{wrong}");
+        }
+        let many = (0..30).map(|n| app(&format!("app-{n}"), &format!("apps/{n}"))).collect();
+        assert_eq!(said(many).unwrap().apps.len(), MAX_APPS);
+        for nothing in [json!({}), json!({ "choice": null }), json!({ "choice": { "apps": [app("web", "a")] } })] {
+            assert!(of(&nothing).is_none(), "{nothing}");
+        }
+    }
+}
