@@ -649,7 +649,8 @@ async fn who_may_do_what_with_an_add_on() {
             (
                 "restore",
                 app.delete(&format!("{one}/restore"), &auth).await,
-                if writing == waits { (409, "no_rollback_target") } else { writing },
+                // Its update waits for a yes.
+                if writing == waits { (409, "deployment_in_progress") } else { writing },
             ),
             ("check", app.post(&format!("{list}/check"), &auth, cache()).await, asking),
             ("add", app.post(&list, &auth, cache()).await, writing),
@@ -1095,8 +1096,6 @@ async fn one_that_never_ran_comes_back_too() {
     let r = shop.wants(owner, json!({ "slug": "queue" })).await;
     r.assert(StatusCode::CREATED, "");
     let (id, deployment) = (r.id_at("/id"), r.id_at("/latest_deployment/id"));
-    server.settle().await;
-    server.run().await;
     server.settle().await;
     assert_eq!(server.asked().await.names(), ["queue-disk"], "the first of its containers starts");
     shop.removes(owner, id).await.assert(StatusCode::NO_CONTENT, "");

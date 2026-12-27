@@ -177,7 +177,7 @@ pub async fn remove(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error
 }
 
 /// It is there again, and so are the disks and the databases that went with it. The databases stay locked until a
-/// release has them. The caller holds its environment.
+/// release has them. The caller holds its environment, and has given it another name when somebody has its own.
 pub async fn bring_back(conn: &mut PgConnection, addon: &AddonRow) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE addons SET removed_at = NULL, purge_at = NULL WHERE id = $1")
         .bind(addon.id)

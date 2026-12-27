@@ -1020,7 +1020,7 @@ async fn bring_back(
     if let Some(clash) = clash {
         return Err(name_taken(&clash));
     }
-    repo::addons::bring_back(&mut *conn, &addon).await?;
+    // Before it is back: until then it may have the name of another one.
     if inside.project_name != addon.name {
         let rows = repo::compute::services_of_project(&mut *conn, id).await?;
         let of = |row: &repo::compute::ServiceRow| {
@@ -1032,6 +1032,7 @@ async fn bring_back(
         repo::addons::rename(&mut *conn, id, &inside.project_name, &names).await?;
         app.draft.names = names_of(&repo::compute::services_of_project(&mut *conn, id).await?);
     }
+    repo::addons::bring_back(&mut *conn, &addon).await?;
     // Its disks were backed up while it ran, and nothing has written to them since.
     let disks = Disks { without_backup: true, empty: false };
     let wanted = Wanted { audit, by_token: false, approved: approved.is_some(), git: None, disks };
