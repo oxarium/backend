@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -273,8 +273,19 @@ async fn write_managed(
     value: &str,
 ) -> AppResult<()> {
     let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
-    repo::variables::upsert_managed(conn, environment_id, key, &sealed).await?;
+    if !repo::variables::upsert_managed(&mut *conn, environment_id, key, &sealed).await? {
+        not_of_an_addon(conn, environment_id, key).await?;
+    }
     Ok(())
+}
+
+/// Nothing is written over in silence: the project works with what the add-on is.
+async fn not_of_an_addon(db: impl PgExecutor<'_>, environment_id: Uuid, key: &str) -> AppResult<()> {
+    let Some(addon) = repo::addons::whose(db, environment_id, key).await? else { return Ok(()) };
+    let detail = format!(
+        "`{key}` leads to the add-on `{addon}` here. Give that variable another name first, then create the database."
+    );
+    Err(AppError::conflict(ErrorCode::Conflict, detail))
 }
 
 /// Writes the variables of the environment by which its project calls the parts of the address: each name with its part.
@@ -858,6 +869,7 @@ pub async fn create(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
     if repo::databases::live_count(&state.db, None, None, Some(env.id)).await? > 0 {
         return Err(database_exists());
     }
+    not_of_an_addon(&state.db, env.id, "DATABASE_URL").await?;
     let audit = AuditCtx::from_caller(caller);
     let id = Uuid::now_v7();
     let db_ref = new_db_ref()?;
@@ -971,6 +983,7 @@ async fn insert_project_database(
 ) -> AppResult<Effects> {
     let tiers = &state.config.databases;
     let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
+    not_of_an_addon(&mut *conn, env.id, "DATABASE_URL").await?;
     let backup_key = state.keyring.seal(key, Aad::DbBackupKey { database_id: id })?;
     // With platform billing the workspace's plan decides (database.md "Plan limits").
     let limits = crate::platform::limits::of(state, &mut *conn, env.workspace_id).await?;
@@ -1685,7 +1698,6 @@ async fn restore_new_locked(
     .await?;
     let created = on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
     crate::service::enduser_auth::on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
-    let added = crate::service::addons::for_preview(conn, state, audit, project_id, env.id).await?;
     let env = repo::environments::get_ref(&mut *conn, env.id).await?.ok_or_else(AppError::not_found)?;
 
     // The source's key: the new database reads the source's backups.
@@ -1694,7 +1706,8 @@ async fn restore_new_locked(
     let mut effects =
         insert_project_database(conn, state, audit, &env, id, &db_ref, requester, approval_id, tier, &key).await?;
     effects.merge(created);
-    effects.merge(added);
+    // After the database, which has its own variables then, as in every new preview.
+    effects.merge(crate::service::addons::for_preview(conn, state, audit, project_id, env.id).await?);
     let effective = effective_of(&src, target)?;
     let params = restore_params(
         json!({ "target": target, "from": src.id }),

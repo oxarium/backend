@@ -486,6 +486,43 @@ async fn a_preview_gives_the_names_to_its_own_add_on() {
     assert_eq!((&has["CACHE_HOST"], &has["CACHE_PASSWORD"]), (&json!("redis"), &json!(password(&has["REDIS_URL"]))));
 }
 
+/// `DATABASE_URL` may lead to an add-on. Then no database of the platform takes its place, whoever wants one.
+#[tokio::test]
+async fn a_database_takes_no_address_from_an_add_on() {
+    let shop = Shop::start().await;
+    shop.offers().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let path = format!("/v1/environments/{production}/database");
+    let (_, token) = app.create_token(owner, shop.server.owner.workspace_id, &["databases:write"], None).await;
+    let held = app.post_empty(&path, &token).await;
+    held.assert(StatusCode::ACCEPTED, "");
+
+    let mut code = json!({ "addons": { "mysql": { "DATABASE_URL": "url" } } });
+    shop.deploys(production, code.clone()).await;
+    let added = shop.adds(json!({ "slug": "mysql" })).await;
+    let text = "mysql://app:••••••••@mysql:3306/app";
+    assert_eq!(added["names"], json!([{ "key": "DATABASE_URL", "part": "url", "text": text }]));
+    let approve = format!("/v1/approvals/{}/approve", held.id_at("/id"));
+    for (path, auth) in [(&path, owner), (&path, &token), (&approve, owner)] {
+        let r = app.post_empty(path, auth).await;
+        r.assert(StatusCode::CONFLICT, "conflict");
+        assert!(r.text.contains("`DATABASE_URL` leads to the add-on `mysql` here."), "{}", r.text);
+    }
+    code["database"] = json!({ "DB_HOST": "host" });
+    let d = shop.deploys(production, code).await;
+    assert_eq!((&d["needs"]["database"], &d["needs"]["variables"]), (&json!("there"), &asked(&["DB_HOST"])));
+    assert!(shop.container(&d).await["secret_env"]["DATABASE_URL"].as_str().unwrap().starts_with("mysql://app:"));
+    shop.database(production).await.assert(StatusCode::NOT_FOUND, "");
+
+    // Once it is called something else there is room for one, and none for the add-on under that name.
+    let addon = format!("/v1/addons/{}", added["id"].as_str().unwrap());
+    app.patch(&addon, owner, json!({ "names": { "SHOP_DB": "url" } })).await.assert(StatusCode::OK, "");
+    app.post_empty(&path, owner).await.assert(StatusCode::CREATED, "");
+    let r = app.patch(&addon, owner, json!({ "names": { "DATABASE_URL": "url" } })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert!(r.text.contains("names.DATABASE_URL"), "{}", r.text);
+}
+
 /// A build sees what a framework writes into its pages, what somebody has chosen, and what the project's file lists.
 #[tokio::test]
 async fn what_a_build_sees() {

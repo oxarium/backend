@@ -223,29 +223,31 @@ pub async fn delete(db: impl PgExecutor<'_>, environment_id: Uuid, key: &str) ->
     Ok(done.rows_affected() == 1)
 }
 
-/// Writes a managed variable of the platform (taking over a user variable of the same key, or an add-on's).
+/// Writes a managed variable of the platform (taking over a user variable of the same key). `false`: an add-on gives
+/// one of this name, and that one stays.
 pub async fn upsert_managed(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
     key: &str,
     sealed: &Sealed,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
         "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, managed, updated_by_type, \
                                 updated_by_id, updated_by_name) \
          VALUES ($1, $2, $3, $4, true, 'system', NULL, 'system') \
          ON CONFLICT (environment_id, key) DO UPDATE SET \
            value_key_id = EXCLUDED.value_key_id, value_sealed = EXCLUDED.value_sealed, managed = true, \
-           addon_id = NULL, updated_at = now(), updated_by_type = 'system', updated_by_id = NULL, \
-           updated_by_name = 'system', made = false, build = false",
+           updated_at = now(), updated_by_type = 'system', updated_by_id = NULL, updated_by_name = 'system', \
+           made = false, build = false \
+         WHERE variables.addon_id IS NULL",
     )
     .bind(environment_id)
     .bind(key)
     .bind(&sealed.key_id)
     .bind(&sealed.blob)
     .execute(db)
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 /// Adds managed variables that everything which runs can do without. A variable of that name

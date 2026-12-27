@@ -96,6 +96,17 @@ pub async fn of_environment(db: impl PgExecutor<'_>, environment_id: Uuid) -> Re
         .await
 }
 
+/// The name of the one that gives this variable to the environment.
+pub async fn whose(db: impl PgExecutor<'_>, environment_id: Uuid, key: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.name FROM variables v JOIN addons a ON a.id = v.addon_id WHERE v.environment_id = $1 AND v.key = $2",
+    )
+    .bind(environment_id)
+    .bind(key)
+    .fetch_optional(db)
+    .await
+}
+
 /// How many the environment has. One that was removed does not count.
 pub async fn count(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM addons WHERE environment_id = $1 AND removed_at IS NULL")
