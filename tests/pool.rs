@@ -421,6 +421,46 @@ async fn a_connection_that_was_used_and_rests_is_replaced_once() {
     db.close().await;
 }
 
+async fn pid_of_the_next(db: &Db) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(db).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_connection_that_was_opened_first_does_the_work() {
+    let app = TestApp::spawn().await;
+    let (name, idle) = ("pool-test-order", Duration::from_secs(2));
+    let options = Settings { idle, keeper_every: Duration::from_millis(50), ..settings(5, 3) };
+    let db = Db::connect_with(runtime_options(&app, name), options).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while db.size() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let all = pids(&app, name).await;
+    assert_eq!(all.len(), 3);
+    // It alone works, and rests: the fresh one has its place, before the two that nobody had.
+    assert!(all.contains(&pid_of_the_next(&db).await));
+    while db.refreshed() < 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // From here on the keeper replaces nothing.
+    db.lower_times(Duration::from_secs(600), Duration::from_secs(1800), Duration::from_millis(50));
+    let first = pid_of_the_next(&db).await;
+    assert!(!all.contains(&first), "a replacement goes behind the others: {first} of {all:?}");
+    // The others come back after it, and it goes on.
+    let (one, two, three) = (db.acquire().await.unwrap(), db.acquire().await.unwrap(), db.acquire().await.unwrap());
+    one.done();
+    three.done();
+    two.done();
+    assert_eq!(pid_of_the_next(&db).await, first);
+    // While somebody has it, the next one works, and only then.
+    let one = db.acquire().await.unwrap();
+    let second = pid_of_the_next(&db).await;
+    assert_eq!((second != first, pid_of_the_next(&db).await), (true, second));
+    one.done();
+    assert_eq!(pid_of_the_next(&db).await, first);
+    db.close().await;
+}
+
 #[tokio::test]
 async fn the_lifetime_passes_under_load_and_no_request_opens_a_connection() {
     let app = TestApp::spawn().await;

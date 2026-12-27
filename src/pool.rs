@@ -12,8 +12,9 @@
 //! - any other error, and a future dropped in the middle, give it back the
 //!   slow way: a task pings it, which waits out whatever the statement left,
 //!   rolls back a transaction left open, and stacks it then or closes it;
-//! - the newest is used first, so the ones beyond the steady need stay unused
-//!   and go after [`Settings::idle`];
+//! - they are used in a fixed order, the one that was opened first before the
+//!   others ([`Seat`]): the ones beyond the steady need stay unused, as small
+//!   as new ones, and go after [`Settings::idle`];
 //! - one that waited more than [`Settings::ping_after`] is pinged before use;
 //! - [`Settings::min_open`] stay open from the start on, a background task
 //!   replaces one that reached its lifetime before it closes it, and nothing
@@ -21,7 +22,7 @@
 //!   are in use and the maximum is not reached;
 //! - one of those that did something and then nothing for [`Settings::idle`]
 //!   is replaced as well: its server process keeps what it learned of
-//!   statements and tables (2 to 5 MiB) for as long as it lives;
+//!   statements and tables (up to 10 MiB) for as long as it lives;
 //! - a fair semaphore of `max_connections` permits decides who works, so a
 //!   waiter hears of a connection that is ready on the stack, in the order it
 //!   came.
@@ -106,28 +107,53 @@ struct Inner {
     started: Instant,
 }
 
+/// A connection's place in the order they are used in, and when it was opened.
+///
+/// With the one that came back last first, two that work at the same moment change places. Something
+/// overlaps every minute, so all of them had the whole work in turn, and the server process of each
+/// kept all of it: 14 MiB, for a second one that a server at rest needs for a few statements.
+#[derive(Clone, Copy)]
+struct Seat {
+    /// The lowest goes first. A replacement takes over the place.
+    place: u64,
+    born: Instant,
+}
+
 #[derive(Default)]
 struct Stack {
-    /// The newest last.
+    /// The one to use next last ([`Stack::put`]).
     ready: Vec<Ready>,
+    /// The last place given.
+    places: u64,
     in_use: u32,
     /// Being opened by the keeper.
     opening: u32,
     /// Replacements the keeper opened for connections that were in use when
     /// their lifetime passed: that many come back to be closed.
     owed: u32,
-    /// When each connection in use was opened: the keeper replaces one past its lifetime while
-    /// it is in use too (under a steady load a connection is on the stack only for moments).
-    out: Vec<Instant>,
+    /// The connections in use: the keeper replaces one past its lifetime while it is in
+    /// use too (under a steady load a connection is on the stack only for moments).
+    out: Vec<Seat>,
 }
 
 impl Stack {
-    fn lend(&mut self, born: Instant) {
-        self.out.push(born);
+    /// The place of a connection that replaces none: behind all the others.
+    fn newcomer(&mut self, born: Instant) -> Seat {
+        self.places += 1;
+        Seat { place: self.places, born }
     }
 
-    fn back(&mut self, born: Instant) {
-        if let Some(i) = self.out.iter().position(|b| *b == born) {
+    fn put(&mut self, entry: Ready) {
+        let at = self.ready.partition_point(|r| r.seat.place > entry.seat.place);
+        self.ready.insert(at, entry);
+    }
+
+    fn lend(&mut self, seat: Seat) {
+        self.out.push(seat);
+    }
+
+    fn back(&mut self, seat: Seat) {
+        if let Some(i) = self.out.iter().position(|s| s.born == seat.born) {
             self.out.swap_remove(i);
         }
     }
@@ -135,7 +161,7 @@ impl Stack {
 
 struct Ready {
     conn: PoolConnection<Postgres>,
-    born: Instant,
+    seat: Seat,
     since: Instant,
     /// Somebody had it: its server process is no longer as small as a new one.
     used: bool,
@@ -192,7 +218,11 @@ impl Db {
             started: Instant::now(),
         }));
         match db.open_one().await {
-            Ok((conn, born)) => db.stack().ready.push(Ready { conn, born, since: Instant::now(), used: false }),
+            Ok((conn, born)) => {
+                let mut stack = db.stack();
+                let seat = stack.newcomer(born);
+                stack.put(Ready { conn, seat, since: Instant::now(), used: false });
+            }
             Err(err) => {
                 db.0.pool.close().await;
                 return Err(err);
@@ -251,7 +281,7 @@ impl Db {
             let Some(mut ready) = ready else { break };
             if ready.since.elapsed() > settings.ping_after {
                 // While its ping runs it counts as gone: a caller that gives up now closes it.
-                let was_owed = self.forget_old(ready.born, &settings);
+                let was_owed = self.forget_old(ready.seat, &settings);
                 if let Err(err) = ready.conn.ping().await {
                     tracing::debug!(error = %err, "a ready database connection failed its ping; closed");
                     continue;
@@ -260,10 +290,13 @@ impl Db {
                     self.stack().owed += 1;
                 }
             }
-            return Ok(self.lend(ready.conn, ready.born, &mut slot));
+            return Ok(self.lend(ready.conn, ready.seat, &mut slot));
         }
         match tokio::time::timeout_at(deadline, self.open_one()).await {
-            Ok(Ok((conn, born))) => Ok(self.lend(conn, born, &mut slot)),
+            Ok(Ok((conn, born))) => {
+                let seat = self.stack().newcomer(born);
+                Ok(self.lend(conn, seat, &mut slot))
+            }
             Ok(Err(err)) => Err(err),
             Err(_) => Err(sqlx::Error::PoolTimedOut),
         }
@@ -279,8 +312,8 @@ impl Db {
     /// A connection that closes instead of being given back went away while
     /// a replacement was owed for it: that one is no longer owed.
     /// Whether one was owed.
-    fn forget_old(&self, born: Instant, settings: &Settings) -> bool {
-        if born.elapsed() < settings.lifetime {
+    fn forget_old(&self, seat: Seat, settings: &Settings) -> bool {
+        if seat.born.elapsed() < settings.lifetime {
             return false;
         }
         let mut stack = self.stack();
@@ -289,20 +322,20 @@ impl Db {
         owed
     }
 
-    fn lend(&self, conn: PoolConnection<Postgres>, born: Instant, slot: &mut Slot) -> Conn {
-        self.stack().lend(born);
+    fn lend(&self, conn: PoolConnection<Postgres>, seat: Seat, slot: &mut Slot) -> Conn {
+        self.stack().lend(seat);
         let mut slot = slot.take();
-        slot.lent = Some(born);
-        Conn { conn: Some(conn), born, slot: Some(slot), closes: false }
+        slot.lent = Some(seat);
+        Conn { conn: Some(conn), seat, slot: Some(slot), closes: false }
     }
 
     /// The fast way back: on the stack at once.
-    fn stack_up(&self, conn: PoolConnection<Postgres>, born: Instant, slot: Slot) {
+    fn stack_up(&self, conn: PoolConnection<Postgres>, seat: Seat, slot: Slot) {
         let settings = self.settings();
-        let old = born.elapsed() >= settings.lifetime;
+        let old = seat.born.elapsed() >= settings.lifetime;
         let mut stack = self.stack();
         stack.in_use = stack.in_use.saturating_sub(1);
-        stack.back(born);
+        stack.back(seat);
         if self.is_closed() || (old && stack.owed > 0) {
             if old {
                 stack.owed = stack.owed.saturating_sub(1);
@@ -312,7 +345,7 @@ impl Db {
             drop(conn);
             return;
         }
-        stack.ready.push(Ready { conn, born, since: Instant::now(), used: true });
+        stack.put(Ready { conn, seat, since: Instant::now(), used: true });
         drop(stack);
         // After the push: the next waiter finds it on the stack.
         slot.release();
@@ -338,7 +371,7 @@ impl Db {
     /// stopped waiting for), then stacks it, or closes it. The slot is held
     /// until then, so a waiter is served from the stack, not by a new
     /// connection.
-    fn slow(&self, mut conn: PoolConnection<Postgres>, born: Instant, slot: Slot) {
+    fn slow(&self, mut conn: PoolConnection<Postgres>, seat: Seat, slot: Slot) {
         let db = self.clone();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             // No runtime to close it in (shutdown): the socket just goes.
@@ -351,12 +384,12 @@ impl Db {
                 PgTransactionManager::start_rollback(&mut *conn);
             }
             match conn.ping().await {
-                Ok(()) if PgTransactionManager::get_transaction_depth(&*conn) == 0 => db.stack_up(conn, born, slot),
+                Ok(()) if PgTransactionManager::get_transaction_depth(&*conn) == 0 => db.stack_up(conn, seat, slot),
                 outcome => {
                     if let Err(err) = outcome {
                         tracing::debug!(error = %err, "a database connection failed its ping on the way back; closed");
                     }
-                    db.forget_old(born, &db.settings());
+                    db.forget_old(seat, &db.settings());
                     drop(slot);
                     drop(conn);
                 }
@@ -465,7 +498,10 @@ impl Db {
             let mut stack = self.stack();
             stack.opening = stack.opening.saturating_sub(1);
             match opened {
-                Ok((conn, born)) => stack.ready.insert(0, Ready { conn, born, since: Instant::now(), used: false }),
+                Ok((conn, born)) => {
+                    let seat = stack.newcomer(born);
+                    stack.put(Ready { conn, seat, since: Instant::now(), used: false });
+                }
                 Err(err) => {
                     drop(stack);
                     tracing::warn!(error = %err, "cannot open a database connection; the keeper tries again");
@@ -479,9 +515,9 @@ impl Db {
         loop {
             {
                 let mut stack = self.stack();
-                let old = |born: &Instant| born.elapsed() >= settings.lifetime;
-                let ready_old = stack.ready.iter().filter(|r| old(&r.born)).count();
-                let lent_old = stack.out.iter().filter(|b| old(b)).count();
+                let old = |seat: &Seat| seat.born.elapsed() >= settings.lifetime;
+                let ready_old = stack.ready.iter().filter(|r| old(&r.seat)).count();
+                let lent_old = stack.out.iter().filter(|s| old(s)).count();
                 // Old ones not yet covered by a replacement (`owed`), ready or in use.
                 let uncovered = (ready_old + lent_old).saturating_sub(stack.owed as usize);
                 // sqlx's pool holds one more than ours: room for one replacement at a time.
@@ -511,18 +547,21 @@ impl Db {
                     .ready
                     .iter()
                     .enumerate()
-                    .filter(|(_, r)| r.born.elapsed() >= settings.lifetime)
-                    .min_by_key(|(_, r)| r.born)
+                    .filter(|(_, r)| r.seat.born.elapsed() >= settings.lifetime)
+                    .min_by_key(|(_, r)| r.seat.born)
                     .map(|(i, _)| i);
                 match oldest {
                     Some(i) => {
                         let old = stack.ready.remove(i);
-                        stack.ready.insert(i, Ready { conn, born, since: old.since, used: false });
+                        let seat = Seat { born, ..old.seat };
+                        stack.put(Ready { conn, seat, since: old.since, used: false });
                         Some(old)
                     }
                     None => {
-                        // Taken meanwhile: it closes when it comes back.
-                        stack.ready.push(Ready { conn, born, since: Instant::now(), used: false });
+                        // Taken meanwhile: it closes when it comes back, and the fresh one has its place.
+                        let taken = stack.out.iter().min_by_key(|s| s.born).copied();
+                        let seat = taken.map_or_else(|| stack.newcomer(born), |old| Seat { born, ..old });
+                        stack.put(Ready { conn, seat, since: Instant::now(), used: false });
                         stack.owed += 1;
                         None
                     }
@@ -573,7 +612,8 @@ impl Db {
                 match stack.resting(settings.idle, |r| r.used) {
                     Some(i) => {
                         let old = stack.ready.remove(i);
-                        stack.ready.insert(i, Ready { conn, born, since: old.since, used: false });
+                        let seat = Seat { born, ..old.seat };
+                        stack.put(Ready { conn, seat, since: old.since, used: false });
                         self.0.refreshed.fetch_add(1, Ordering::Relaxed);
                         old.conn
                     }
@@ -594,7 +634,7 @@ struct Slot {
     permit: Option<OwnedSemaphorePermit>,
     counted: bool,
     /// The connection it was lent with (`Stack::out`).
-    lent: Option<Instant>,
+    lent: Option<Seat>,
 }
 
 impl Slot {
@@ -617,8 +657,8 @@ impl Drop for Slot {
         if self.counted {
             let mut stack = self.db.stack();
             stack.in_use = stack.in_use.saturating_sub(1);
-            if let Some(born) = self.lent {
-                stack.back(born);
+            if let Some(seat) = self.lent {
+                stack.back(seat);
             }
         }
     }
@@ -628,7 +668,7 @@ impl Drop for Slot {
 /// plain drop gives it back the slow way.
 pub struct Conn {
     conn: Option<PoolConnection<Postgres>>,
-    born: Instant,
+    seat: Seat,
     slot: Option<Slot>,
     /// Holds session state (a session lock): closes instead of going back.
     closes: bool,
@@ -650,7 +690,7 @@ impl Conn {
     /// Closes it without waiting (from `done` or a drop).
     fn discard(&mut self) {
         if let (Some(conn), Some(slot)) = (self.conn.take(), self.slot.take()) {
-            slot.db.forget_old(self.born, &slot.db.settings());
+            slot.db.forget_old(self.seat, &slot.db.settings());
             drop(slot);
             // `close_on_drop` (sqlx's): it closes in a task of sqlx's own.
             drop(conn);
@@ -667,9 +707,9 @@ impl Conn {
         if let (Some(conn), Some(slot)) = (self.conn.take(), self.slot.take()) {
             let db = slot.db.clone();
             if PgTransactionManager::get_transaction_depth(&*conn) == 0 {
-                db.stack_up(conn, self.born, slot);
+                db.stack_up(conn, self.seat, slot);
             } else {
-                db.slow(conn, self.born, slot);
+                db.slow(conn, self.seat, slot);
             }
         }
     }
@@ -678,7 +718,7 @@ impl Conn {
     /// may have left session state behind, such as a session lock).
     pub async fn close(mut self) {
         if let (Some(conn), Some(slot)) = (self.conn.take(), self.slot.take()) {
-            slot.db.forget_old(self.born, &slot.db.settings());
+            slot.db.forget_old(self.seat, &slot.db.settings());
             conn.close().await.ok();
             drop(slot);
         }
@@ -718,7 +758,7 @@ impl Drop for Conn {
         }
         if let (Some(conn), Some(slot)) = (self.conn.take(), self.slot.take()) {
             let db = slot.db.clone();
-            db.slow(conn, self.born, slot);
+            db.slow(conn, self.seat, slot);
         }
     }
 }
