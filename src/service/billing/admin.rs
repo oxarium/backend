@@ -895,7 +895,7 @@ pub async fn workspace_summary(state: &AppState, caller: &Caller, workspace_id: 
     let mut by_currency: Vec<CurrencyRevenue> = Vec::new();
     let mut by_project = Vec::with_capacity(projects.len());
     let mut awaiting_review = 0;
-    for project in &projects {
+    for project in projects.iter().map(|shown| &shown.project) {
         let mut rows = numbers.revenue.iter().filter(|r| r.project_id == project.id).peekable();
         let review = numbers.review.get(&project.id).copied().unwrap_or(0);
         let subscriptions = numbers.subscriptions.get(&project.id).copied().unwrap_or(0);

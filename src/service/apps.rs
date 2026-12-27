@@ -34,7 +34,7 @@ use crate::repo::apps::AppRow;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{DeploymentRow, EnvRow};
 use crate::repo::environments::EnvironmentRef;
-use crate::repo::projects::ProjectRow;
+use crate::repo::projects::{ProjectRow, ShownRow};
 use crate::service::deployments::{App, AppService, release_app};
 use crate::service::projects::{self, project_access};
 use crate::service::{AuditCtx, app_databases, variables};
@@ -697,9 +697,8 @@ pub async fn install(
     let mut effects = made.effects;
     effects.merge(Effects { attention: vec![env.id], ..Effects::default() });
     effects.commit(state, tx).await?;
-    // It became an app after it was read.
     let (app_slug, app_name) = (app.from.map(|(slug, _)| slug), app.draft.settings.and_then(|settings| settings.name));
-    let project = ProjectRow { is_app: true, app_slug, app_name, ..made.project };
+    let project = ShownRow { project: made.project, is_app: true, app_slug, app_name };
     Ok(AppInstalled { project: projects::shown(state, project).await, deployment_id: deployment.id })
 }
 

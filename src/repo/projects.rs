@@ -14,10 +14,24 @@ pub struct ProjectRow {
     pub project_ref: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+}
+
+/// A project as the API shows it. Every call inside a project reads the project, so [`get`] does without the app.
+#[derive(Debug, Clone, FromRow)]
+pub struct ShownRow {
+    #[sqlx(flatten)]
+    pub project: ProjectRow,
     /// It was made for an app (`project_apps`): one of the catalogue, or a compose file.
     pub is_app: bool,
     pub app_slug: Option<String>,
     pub app_name: Option<String>,
+}
+
+/// A project that has just been made.
+impl From<ProjectRow> for ShownRow {
+    fn from(project: ProjectRow) -> Self {
+        Self { project, is_app: false, app_slug: None, app_name: None }
+    }
 }
 
 impl From<ProjectRow> for Project {
@@ -35,7 +49,7 @@ impl From<ProjectRow> for Project {
     }
 }
 
-macro_rules! project_select {
+macro_rules! shown_select {
     ($from:literal) => {
         concat!(
             "SELECT p.id, p.workspace_id, p.name, p.slug, p.ref, p.created_at, p.updated_at, \
@@ -59,8 +73,7 @@ pub async fn insert(
 ) -> Result<ProjectRow, sqlx::Error> {
     sqlx::query_as(
         "INSERT INTO projects (id, workspace_id, name, slug, ref) VALUES ($1, $2, $3, $4, $5) \
-         RETURNING id, workspace_id, name, slug, ref, created_at, updated_at, \
-                   false AS is_app, NULL::text AS app_slug, NULL::text AS app_name",
+         RETURNING id, workspace_id, name, slug, ref, created_at, updated_at",
     )
     .bind(Uuid::now_v7())
     .bind(workspace_id)
@@ -77,7 +90,14 @@ pub async fn lock(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid
 }
 
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ProjectRow>, sqlx::Error> {
-    sqlx::query_as(concat!(project_select!("projects"), "WHERE p.id = $1")).bind(id).fetch_optional(db).await
+    sqlx::query_as("SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn get_shown(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ShownRow>, sqlx::Error> {
+    sqlx::query_as(concat!(shown_select!("projects"), "WHERE p.id = $1")).bind(id).fetch_optional(db).await
 }
 
 /// Keyset page, newest first. `only` restricts to one project (pinned tokens).
@@ -87,9 +107,9 @@ pub async fn list(
     only: Option<Uuid>,
     before: Option<Uuid>,
     limit: i64,
-) -> Result<Vec<ProjectRow>, sqlx::Error> {
+) -> Result<Vec<ShownRow>, sqlx::Error> {
     sqlx::query_as(concat!(
-        project_select!("projects"),
+        shown_select!("projects"),
         "WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR p.id = $2) AND ($3::uuid IS NULL OR p.id < $3) \
          ORDER BY p.id DESC LIMIT $4"
     ))
@@ -106,10 +126,10 @@ pub async fn rename(
     id: Uuid,
     name: &str,
     slug: &str,
-) -> Result<Option<ProjectRow>, sqlx::Error> {
+) -> Result<Option<ShownRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         "WITH renamed AS (UPDATE projects SET name = $2, slug = $3, updated_at = now() WHERE id = $1 RETURNING *) ",
-        project_select!("renamed")
+        shown_select!("renamed")
     ))
     .bind(id)
     .bind(name)

@@ -11,7 +11,8 @@ use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
 use crate::models::{InstalledApp, Project};
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
-use crate::repo::{self, audit::Resource, projects::ProjectRow};
+use crate::repo::projects::{ProjectRow, ShownRow};
+use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::workspaces::{ConfirmNameRequest, NameRequest, validate_name};
 use crate::state::AppState;
@@ -20,9 +21,14 @@ use crate::validation::{Page, PageRequest, slugify};
 /// Loads a project and the caller's access to its workspace (404 if either is invisible).
 pub async fn project_access(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<(ProjectRow, Access)> {
     let project = repo::projects::get(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
+    let access = access_to(state, caller, &project).await?;
+    Ok((project, access))
+}
+
+async fn access_to(state: &AppState, caller: &Caller, project: &ProjectRow) -> AppResult<Access> {
     let access = workspace_access(&state.db, &caller.principal, project.workspace_id).await?;
     access.ensure_project_visible(project.id)?;
-    Ok((project, access))
+    Ok(access)
 }
 
 pub fn name_and_slug(name: Option<&str>) -> AppResult<(String, String)> {
@@ -40,26 +46,26 @@ fn name_taken() -> AppError {
 
 /// The catalogue, when one of these projects is an app of it: it has their pictures. A picture that
 /// cannot be had is left out, and nothing fails for it.
-async fn pictures(state: &AppState, rows: &[ProjectRow]) -> Option<Arc<Catalogue>> {
+async fn pictures(state: &AppState, rows: &[ShownRow]) -> Option<Arc<Catalogue>> {
     if rows.iter().any(|row| row.app_slug.is_some()) { catalogue::list(state).await.ok() } else { None }
 }
 
 /// A project with the app that it is, on a server that has apps.
-fn with_app(state: &AppState, mut row: ProjectRow, catalogue: Option<&Catalogue>) -> Project {
+fn with_app(state: &AppState, row: ShownRow, catalogue: Option<&Catalogue>) -> Project {
+    let ShownRow { project, is_app, app_slug: slug, app_name: name } = row;
     if !crate::apps::on(&state.config) {
-        return row.into();
+        return project.into();
     }
-    let (slug, name) = (row.app_slug.take(), row.app_name.take());
-    let app = row.is_app.then(|| InstalledApp {
+    let app = is_app.then(|| InstalledApp {
         logo_url: slug.as_deref().and_then(|slug| Some(catalogue?.get(slug)?.logo_url())),
         slug,
-        name: name.unwrap_or_else(|| row.name.clone()),
+        name: name.unwrap_or_else(|| project.name.clone()),
     });
-    Project { app: Some(app), ..Project::from(row) }
+    Project { app: Some(app), ..Project::from(project) }
 }
 
 /// A project as the API shows it.
-pub async fn shown(state: &AppState, row: ProjectRow) -> Project {
+pub async fn shown(state: &AppState, row: ShownRow) -> Project {
     let catalogue = pictures(state, std::slice::from_ref(&row)).await;
     with_app(state, row, catalogue.as_deref())
 }
@@ -89,7 +95,7 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     let audit = AuditCtx::from_caller(caller);
     let made = create_in(&mut tx, state, &audit, workspace_id, &name, &slug).await?;
     made.effects.commit(state, tx).await?;
-    Ok(shown(state, made.project).await)
+    Ok(shown(state, made.project.into()).await)
 }
 
 /// A new project whose transaction goes on.
@@ -143,9 +149,10 @@ pub async fn create_in(
 }
 
 pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Project> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::ProjectRead, project.id)?;
-    Ok(shown(state, project).await)
+    let row = repo::projects::get_shown(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
+    let access = access_to(state, caller, &row.project).await?;
+    access.require_in_project(Action::ProjectRead, row.project.id)?;
+    Ok(shown(state, row).await)
 }
 
 pub async fn rename(state: &AppState, caller: &Caller, project_id: Uuid, req: NameRequest) -> AppResult<Project> {
@@ -159,14 +166,14 @@ pub async fn rename(state: &AppState, caller: &Caller, project_id: Uuid, req: Na
         Err(err) if unique_violation(&err) == Some(repo::projects::SLUG_CONSTRAINT) => return Err(name_taken()),
         Err(err) => return Err(err.into()),
     };
-    let audit = AuditCtx::from_caller(caller);
+    let (audit, now) = (AuditCtx::from_caller(caller), &updated.project);
     repo::audit::insert(
         &mut *tx,
         &audit
             .event(Some(project.workspace_id), "project.renamed")
-            .resource(Resource::new("project", updated.id, &updated.name))
-            .project(updated.id)
-            .meta(json!({ "from": project.name, "to": updated.name, "slug": updated.slug })),
+            .resource(Resource::new("project", now.id, &now.name))
+            .project(now.id)
+            .meta(json!({ "from": project.name, "to": now.name, "slug": now.slug })),
     )
     .await?;
     tx.commit().await?;
