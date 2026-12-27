@@ -16,6 +16,7 @@ mod event;
 mod export;
 mod extensions;
 mod http;
+mod in_turn;
 mod journeys;
 mod live;
 mod query;
@@ -118,7 +119,7 @@ async fn serve(
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             tracing::info!(socket = %path.display(), shard = %cfg.shard, "listening");
-            axum::serve(listener, router).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+            in_turn::serve(listener, router, shutdown()).await.map_err(|e| e.to_string())
         }
         Listen::Tcp(addr) => {
             let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
@@ -126,11 +127,11 @@ async fn serve(
                 Some((config, pin)) => {
                     tracing::info!(%addr, shard = %cfg.shard, tls_sha256 = %pin, "listening (TLS)");
                     let listener = tls::TlsListener::new(listener, config).map_err(|e| e.to_string())?;
-                    axum::serve(listener, router).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+                    in_turn::serve(listener, router, shutdown()).await.map_err(|e| e.to_string())
                 }
                 None => {
                     tracing::info!(%addr, shard = %cfg.shard, "listening (plain HTTP, loopback)");
-                    axum::serve(listener, router).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+                    in_turn::serve(listener, router, shutdown()).await.map_err(|e| e.to_string())
                 }
             }
         }
