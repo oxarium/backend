@@ -108,7 +108,7 @@ pub struct NewApproval<'a> {
     pub reason: Option<&'a str>,
     /// `database.*` only.
     pub database: Option<DatabaseTarget<'a>>,
-    /// `deployment.*` and `service.*` only.
+    /// `deployment.*` and `service.*`; of `variable.set` whether builds see it.
     pub compute: Option<ComputeTarget>,
     /// `billing.*` and `ledger.adjust` only.
     pub billing: Option<BillingTarget>,
@@ -136,7 +136,7 @@ pub struct BillingTarget {
     pub params: Value,
 }
 
-/// What a `deployment.release` or `service.*` approval is about.
+/// What a `deployment.release` or `service.*` approval is about, and what a `variable.set` says beside the value.
 pub struct ComputeTarget {
     pub deployment_id: Option<Uuid>,
     pub service_id: Option<Uuid>,

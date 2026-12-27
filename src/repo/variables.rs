@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::crypto::Sealed;
 use crate::domain::Actor;
 use crate::models::{AddonRef, Variable};
+use crate::validation::is_public_key;
 
 #[derive(FromRow)]
 struct VariableRow {
@@ -17,6 +18,7 @@ struct VariableRow {
     managed: bool,
     addon_id: Option<Uuid>,
     addon_name: Option<String>,
+    build: bool,
     updated_at: OffsetDateTime,
     updated_by_type: String,
     updated_by_id: Option<Uuid>,
@@ -29,6 +31,7 @@ impl From<VariableRow> for Variable {
             key: r.key,
             managed: r.managed,
             addon: r.addon_id.zip(r.addon_name).map(|(id, name)| AddonRef { id, name }),
+            build: r.build && !r.managed,
             updated_at: r.updated_at,
             updated_by: Actor::from_columns(&r.updated_by_type, r.updated_by_id, r.updated_by_name),
         }
@@ -37,8 +40,8 @@ impl From<VariableRow> for Variable {
 
 pub async fn list(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<Variable>, sqlx::Error> {
     let rows: Vec<VariableRow> = sqlx::query_as(
-        "SELECT v.key, v.managed, v.addon_id, a.name AS addon_name, v.updated_at, v.updated_by_type, v.updated_by_id, \
-                v.updated_by_name \
+        "SELECT v.key, v.managed, v.addon_id, a.name AS addon_name, v.build, v.updated_at, v.updated_by_type, \
+                v.updated_by_id, v.updated_by_name \
          FROM variables v LEFT JOIN addons a ON a.id = v.addon_id WHERE v.environment_id = $1 ORDER BY v.key",
     )
     .bind(environment_id)
@@ -72,13 +75,15 @@ pub async fn is_managed(db: impl PgExecutor<'_>, environment_id: Uuid, key: &str
 }
 
 /// Creates or replaces a user variable; returns the variable and whether it
-/// was created, or `None` if `key` is managed (left untouched).
+/// was created, or `None` if `key` is managed (left untouched). `build`: whether builds see it. Without it
+/// everything stays as it is, and they see a new one when its name is a public one.
 pub async fn upsert(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
     key: &str,
     sealed: &Sealed,
     by: &Actor,
+    build: Option<bool>,
 ) -> Result<Option<(Variable, bool)>, sqlx::Error> {
     #[derive(FromRow)]
     struct Upserted {
@@ -88,14 +93,14 @@ pub async fn upsert(
     }
     let out: Option<Upserted> = sqlx::query_as(
         "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, updated_by_type, updated_by_id, \
-                                updated_by_name) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                                updated_by_name, build) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, $9)) \
          ON CONFLICT (environment_id, key) DO UPDATE SET \
            value_key_id = EXCLUDED.value_key_id, value_sealed = EXCLUDED.value_sealed, updated_at = now(), \
            updated_by_type = EXCLUDED.updated_by_type, updated_by_id = EXCLUDED.updated_by_id, \
-           updated_by_name = EXCLUDED.updated_by_name, made = false \
+           updated_by_name = EXCLUDED.updated_by_name, made = false, build = COALESCE($8, variables.build) \
          WHERE NOT variables.managed \
-         RETURNING key, managed, addon_id, NULL::text AS addon_name, updated_at, updated_by_type, updated_by_id, \
+         RETURNING key, managed, addon_id, NULL::text AS addon_name, build, updated_at, updated_by_type, updated_by_id, \
                    updated_by_name, (xmax = 0) AS created",
     )
     .bind(environment_id)
@@ -105,9 +110,68 @@ pub async fn upsert(
     .bind(by.kind.as_str())
     .bind(by.id)
     .bind(&by.name)
+    .bind(build)
+    .bind(is_public_key(key))
     .fetch_optional(db)
     .await?;
     Ok(out.map(|out| (out.row.into(), out.created)))
+}
+
+/// Lets builds see a user variable, or no longer. `None`: there is no such one.
+pub async fn set_build(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    key: &str,
+    build: bool,
+) -> Result<Option<Variable>, sqlx::Error> {
+    let row: Option<VariableRow> = sqlx::query_as(
+        "UPDATE variables SET build = $3 WHERE environment_id = $1 AND key = $2 AND NOT managed \
+         RETURNING key, managed, addon_id, NULL::text AS addon_name, build, updated_at, updated_by_type, updated_by_id, \
+                   updated_by_name",
+    )
+    .bind(environment_id)
+    .bind(key)
+    .bind(build)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(Variable::from))
+}
+
+/// Lets builds see these user variables of an environment. Answers with those that they did not see before.
+pub async fn show_to_builds(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    keys: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE variables SET build = true \
+         WHERE environment_id = $1 AND key = ANY($2) AND NOT managed AND NOT build RETURNING key",
+    )
+    .bind(environment_id)
+    .bind(keys)
+    .fetch_all(db)
+    .await
+}
+
+/// A user variable of an environment, for a build there.
+#[derive(FromRow)]
+pub struct OfABuild {
+    pub key: String,
+    /// `None`: builds do not see it.
+    pub value_key_id: Option<String>,
+    pub value_sealed: Option<Vec<u8>>,
+    pub updated_at: OffsetDateTime,
+}
+
+pub async fn for_a_build(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<OfABuild>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT key, CASE WHEN build THEN value_key_id END AS value_key_id, \
+                CASE WHEN build THEN value_sealed END AS value_sealed, updated_at \
+         FROM variables WHERE environment_id = $1 AND NOT managed ORDER BY key",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
 }
 
 /// The names of an environment's variables, and whether the platform has written them itself.
@@ -132,8 +196,8 @@ pub async fn add(
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, updated_by_type, updated_by_id, \
-                                updated_by_name, made) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (environment_id, key) DO NOTHING",
+                                updated_by_name, made, build) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (environment_id, key) DO NOTHING",
     )
     .bind(environment_id)
     .bind(key)
@@ -143,6 +207,7 @@ pub async fn add(
     .bind(by.id)
     .bind(&by.name)
     .bind(made)
+    .bind(is_public_key(key))
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -172,7 +237,7 @@ pub async fn upsert_managed(
          ON CONFLICT (environment_id, key) DO UPDATE SET \
            value_key_id = EXCLUDED.value_key_id, value_sealed = EXCLUDED.value_sealed, managed = true, \
            addon_id = NULL, updated_at = now(), updated_by_type = 'system', updated_by_id = NULL, \
-           updated_by_name = 'system'",
+           updated_by_name = 'system', made = false, build = false",
     )
     .bind(environment_id)
     .bind(key)

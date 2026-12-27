@@ -114,16 +114,17 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
         match locked.action {
             ApprovalAction::VariableSet => {
                 let key = locked.key.as_deref().ok_or_else(|| AppError::internal("variable approval without key"))?;
-                let (Some(key_id), Some(blob)) = (locked.value_key_id.as_deref(), locked.value_sealed.as_deref())
-                else {
-                    return Err(AppError::internal("pending approval has no sealed value"));
+                let build = locked.params.as_ref().and_then(|params| params["build"].as_bool());
+                let sealed = match (locked.value_key_id.as_deref(), locked.value_sealed.as_deref()) {
+                    (Some(key_id), Some(blob)) => {
+                        let value = state.keyring.open(key_id, blob, Aad::ApprovalValue { approval_id })?;
+                        Some(state.keyring.seal(&value, Aad::Variable { environment_id: env.id, key })?)
+                    }
+                    // Only whether builds see it.
+                    _ => None,
                 };
-                let value = state.keyring.open(key_id, blob, Aad::ApprovalValue { approval_id })?;
-                let sealed = state.keyring.seal(&value, Aad::Variable { environment_id: env.id, key })?;
-                drop(value);
-                let (_, created) = repo::variables::upsert(&mut *tx, env.id, key, &sealed, &requester)
-                    .await?
-                    .ok_or_else(crate::service::variables::variable_managed)?;
+                let (_, created) =
+                    crate::service::variables::write(&mut tx, env.id, key, sealed.as_ref(), &requester, build).await?;
                 repo::audit::insert(
                     &mut *tx,
                     &audit

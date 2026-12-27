@@ -136,10 +136,10 @@ pub async fn find_or_create(
     let settings = repo::settings::deploy_settings(&mut *tx, env.project_id).await?;
     let mut copied = 0;
     if let Some(from) = settings.and_then(|s| s.preview_variables_from) {
-        for (key, key_id, blob) in repo::previews::user_variables(&mut *tx, from).await? {
+        for (key, key_id, blob, build) in repo::previews::user_variables(&mut *tx, from).await? {
             let plain = state.keyring.open(&key_id, &blob, Aad::Variable { environment_id: from, key: &key })?;
             let sealed = state.keyring.seal(&plain, Aad::Variable { environment_id: env.id, key: &key })?;
-            repo::variables::upsert(&mut *tx, env.id, &key, &sealed, &audit.actor).await?;
+            repo::variables::upsert(&mut *tx, env.id, &key, &sealed, &audit.actor, Some(build)).await?;
             copied += 1;
         }
     }

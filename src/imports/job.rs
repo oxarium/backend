@@ -754,7 +754,7 @@ async fn write_variables(
         )?;
         let sealed = state.keyring.seal(&value, Aad::Variable { environment_id: prod.id, key: &var.key })?;
         drop(value);
-        match repo::variables::upsert(&mut *tx, prod.id, &var.key, &sealed, &audit.actor).await? {
+        match repo::variables::upsert(&mut *tx, prod.id, &var.key, &sealed, &audit.actor, None).await? {
             None => managed.push(var.key.clone()),
             Some((_, created)) => {
                 repo::audit::insert(

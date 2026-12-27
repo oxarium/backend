@@ -536,7 +536,9 @@ async fn apply_vercel(
                         let sealed = state
                             .keyring
                             .seal(value.as_bytes(), Aad::Variable { environment_id: preview.id, key: &env.key })?;
-                        match repo::variables::upsert(&mut *conn, preview.id, &env.key, &sealed, &audit.actor).await? {
+                        match repo::variables::upsert(&mut *conn, preview.id, &env.key, &sealed, &audit.actor, None)
+                            .await?
+                        {
                             Some(_) => {
                                 written += 1;
                                 status.push("preview");

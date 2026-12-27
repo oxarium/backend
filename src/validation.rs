@@ -144,6 +144,25 @@ pub fn is_variable_key(key: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
+/// How the names begin whose values a framework writes into the pages of a site: Next.js, Vite, SvelteKit and Astro,
+/// Nuxt, Create React App, Gatsby, Expo, Angular, Vue CLI.
+const PUBLIC_PREFIXES: [&str; 9] = [
+    "NEXT_PUBLIC_",
+    "VITE_",
+    "PUBLIC_",
+    "NUXT_PUBLIC_",
+    "REACT_APP_",
+    "GATSBY_",
+    "EXPO_PUBLIC_",
+    "NG_APP_",
+    "VUE_APP_",
+];
+
+/// Whether every visitor reads the value of such a variable anyway. A build has to see it for that.
+pub fn is_public_key(key: &str) -> bool {
+    PUBLIC_PREFIXES.iter().any(|start| key.starts_with(start))
+}
+
 pub fn parse_uuid(raw: &str) -> Option<Uuid> {
     Uuid::try_parse(raw).ok()
 }
@@ -393,6 +412,8 @@ mod tests {
             assert!(!is_variable_key(bad), "{bad}");
         }
         assert!(!is_variable_key(&"A".repeat(129)));
+        assert!(is_public_key("NEXT_PUBLIC_API_URL") && is_public_key("VITE_KEY"));
+        assert!(!is_public_key("API_URL") && !is_public_key("PUBLICITY") && !is_public_key("MY_VITE_KEY"));
         assert!(is_environment_name("pr-12"));
         assert!(!is_environment_name("-x"));
         assert!(!is_environment_name("Upper"));

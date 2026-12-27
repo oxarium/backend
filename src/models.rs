@@ -215,6 +215,8 @@ pub struct Variable {
     pub managed: bool,
     /// It gives the variable and has its name.
     pub addon: Option<AddonRef>,
+    /// Builds see it too, not only what runs.
+    pub build: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
     pub updated_by: Actor,

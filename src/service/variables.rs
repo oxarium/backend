@@ -10,14 +10,15 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::crypto::Aad;
-use crate::domain::{ApprovalAction, EnvironmentKind};
+use crate::crypto::{Aad, Sealed};
+use crate::domain::{Actor, ApprovalAction, EnvironmentKind};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::models::{Approval, Variable};
 use crate::policy::Action;
 use crate::principal::Caller;
+use crate::repo::approvals::{ComputeTarget, NewApproval};
 use crate::repo::compute::EnvRow;
-use crate::repo::{self, approvals::NewApproval, audit::Resource, environments::EnvironmentRef};
+use crate::repo::{self, audit::Resource, environments::EnvironmentRef};
 use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
 use crate::state::AppState;
@@ -26,7 +27,10 @@ use crate::validation::{VARIABLE_VALUE_MAX_BYTES, is_variable_key};
 /// Deliberately no `Debug`: the value must never be formatted anywhere.
 #[derive(Default, Deserialize)]
 pub struct SetVariableRequest {
+    /// Without one the variable keeps what it has, and only `build` changes.
     pub value: Option<String>,
+    /// Whether builds see it too.
+    pub build: Option<bool>,
 }
 
 pub enum Outcome<T> {
@@ -63,8 +67,11 @@ pub async fn set(
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::VariableWrite, env.project_id)?;
     validate_key(key)?;
-    let value = req.value.ok_or_else(|| AppError::field("value", "required"))?;
-    if value.len() > VARIABLE_VALUE_MAX_BYTES {
+    let SetVariableRequest { value, build } = req;
+    if value.is_none() && build.is_none() {
+        return Err(AppError::field("value", "required"));
+    }
+    if value.as_ref().is_some_and(|value| value.len() > VARIABLE_VALUE_MAX_BYTES) {
         return Err(AppError::field("value", "too_long"));
     }
     let audit = AuditCtx::from_caller(caller);
@@ -74,9 +81,12 @@ pub async fn set(
 
     if needs_approval(caller, &env) {
         let replaces_existing = repo::variables::exists(&state.db, env.id, key).await?;
+        if value.is_none() && !replaces_existing {
+            return Err(AppError::not_found());
+        }
         let approval_id = Uuid::now_v7();
-        let sealed = state.keyring.seal(value.as_bytes(), Aad::ApprovalValue { approval_id })?;
-        drop(value);
+        let sealed =
+            value.map(|value| state.keyring.seal(value.as_bytes(), Aad::ApprovalValue { approval_id })).transpose()?;
         let approval = request_approval(
             state,
             &audit,
@@ -89,11 +99,11 @@ pub async fn set(
                 action: ApprovalAction::VariableSet,
                 key: Some(key),
                 replaces_existing,
-                value: Some(&sealed),
+                value: sealed.as_ref(),
                 requested_by: &audit.actor,
                 reason: audit.reason.as_deref(),
                 database: None,
-                compute: None,
+                compute: build.map(seen_by_builds),
                 billing: None,
                 end_user: None,
             },
@@ -102,22 +112,58 @@ pub async fn set(
         return Ok(Outcome::HeldForApproval(Box::new(approval)));
     }
 
-    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key })?;
-    drop(value);
+    let sealed = value
+        .map(|value| state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key }))
+        .transpose()?;
     let mut tx = state.db.begin().await?;
-    let (variable, created) =
-        repo::variables::upsert(&mut *tx, env.id, key, &sealed, &audit.actor).await?.ok_or_else(variable_managed)?;
+    let (variable, created) = write(&mut tx, env.id, key, sealed.as_ref(), &audit.actor, build).await?;
+    let mut meta = json!({ "environment_id": env.id, "environment_name": env.name, "key": key, "created": created });
+    if let Some(build) = build {
+        meta["build"] = json!(build);
+    }
     repo::audit::insert(
         &mut *tx,
         &audit
             .event(Some(env.workspace_id), "variable.set")
             .resource(Resource { kind: "variable", id: None, name: key })
             .project(env.project_id)
-            .meta(json!({ "environment_id": env.id, "environment_name": env.name, "key": key, "created": created })),
+            .meta(meta),
     )
     .await?;
     tx.commit().await?;
     Ok(Outcome::Applied(variable))
+}
+
+/// What an approval says, and keeps, of whether builds are to see a variable.
+fn seen_by_builds(build: bool) -> ComputeTarget {
+    ComputeTarget {
+        deployment_id: None,
+        service_id: None,
+        detail: if build { "builds see it" } else { "builds do not see it" }.to_owned(),
+        params: json!({ "build": build }),
+        fingerprint: None,
+    }
+}
+
+/// Gives a user variable a value, or without one only says whether builds see it. Answers with it, and whether it is new.
+pub async fn write(
+    conn: &mut PgConnection,
+    environment_id: Uuid,
+    key: &str,
+    sealed: Option<&Sealed>,
+    by: &Actor,
+    build: Option<bool>,
+) -> AppResult<(Variable, bool)> {
+    if let Some(sealed) = sealed {
+        let written = repo::variables::upsert(&mut *conn, environment_id, key, sealed, by, build).await?;
+        return written.ok_or_else(variable_managed);
+    }
+    let seen = build.ok_or_else(|| AppError::internal("a variable without a value and without a wish"))?;
+    match repo::variables::set_build(&mut *conn, environment_id, key, seen).await? {
+        Some(variable) => Ok((variable, false)),
+        None if repo::variables::is_managed(&mut *conn, environment_id, key).await? => Err(variable_managed()),
+        None => Err(AppError::not_found()),
+    }
 }
 
 /// Sets a variable in the caller's transaction, as [`set`] does. `false`: it is the platform's.
@@ -130,9 +176,8 @@ pub async fn put(
     value: &str,
 ) -> AppResult<bool> {
     let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key })?;
-    let Some((_, created)) = repo::variables::upsert(&mut *conn, env.id, key, &sealed, &audit.actor).await? else {
-        return Ok(false);
-    };
+    let written = repo::variables::upsert(&mut *conn, env.id, key, &sealed, &audit.actor, None).await?;
+    let Some((_, created)) = written else { return Ok(false) };
     audit_set(conn, audit, env, key, created).await?;
     Ok(true)
 }
