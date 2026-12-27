@@ -198,13 +198,17 @@ async fn a_backup_goes_to_the_bucket_once_and_opens_with_its_key_only() {
     // Nothing changed and the last one is young: the timer ends at once.
     let again = run::run(config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap();
     assert_eq!(again, Outcome::Unchanged);
-    // `--now` writes one all the same (in the next second: names are never used twice).
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // `--now` writes one all the same. Names are never used twice: where this second and the next have one, it waits.
+    let this_second = time::OffsetDateTime::now_utc();
+    let taken = [0, 1].map(|later| retention::object_key(this_second + time::Duration::seconds(later)));
+    for name in &taken {
+        s3.put(name);
+        s3.bodies.lock().unwrap().insert(name.clone(), vec![0]);
+    }
     let now = run::run(config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap();
     let Outcome::Written { object: second, .. } = now else { panic!("{now:?}") };
-    assert_ne!(second, object);
+    assert!(second != object && !taken.contains(&second), "{second}");
     // Another key is a change worth a backup.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let rotated = run::run(config, &app.db, &scratch.options(&pg_dump, &other, Trigger::Timer)).await.unwrap();
     assert!(matches!(rotated, Outcome::Written { .. }), "{rotated:?}");
 }

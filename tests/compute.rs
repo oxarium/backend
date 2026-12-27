@@ -4363,14 +4363,17 @@ async fn logs_are_stored_searched_tailed_and_pruned() {
         prod,
         deployment,
         "migration",
-        &["applied 0001_init.sql".to_owned()],
+        &["applied 0001_init.sql".to_owned(), "1 of 1 applied".to_owned()],
     )
     .await
     .unwrap();
     let own = app.get(&format!("/v1/deployments/{deployment}/logs"), &logs_token).await;
     own.assert(StatusCode::OK, "");
-    assert_eq!(texts(&own), ["applied 0001_init.sql"]);
+    assert_eq!(texts(&own), ["applied 0001_init.sql", "1 of 1 applied"]);
     assert_eq!(own.body["data"][0]["stream"], "system");
+    // From its end, although both lines are of the same moment.
+    let from_its_end = format!("/v1/deployments/{deployment}/logs?direction=backward");
+    assert_eq!(texts(&app.get(&from_its_end, &logs_token).await), ["1 of 1 applied", "applied 0001_init.sql"]);
     app.get(&format!("/v1/deployments/{deployment}/logs"), &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
     assert_eq!(texts(&app.get(&search, &developer).await).len(), 6);
 
@@ -4623,6 +4626,16 @@ async fn build_output_is_stored_with_the_deployment() {
         ["#1 resolve image config", "#2 pnpm install", "ERR_PNPM_OUTDATED_LOCKFILE", "exited with 1"]
     );
     assert!(page.body["data"].as_array().unwrap().iter().all(|l| l["stream"] == "build"), "{}", page.text);
+    // From its end, page by page: nobody reads a long output from its beginning to see why it failed.
+    let backward = format!("{logs_of}?direction=backward&limit=3");
+    let newest = app.get(&backward, &developer).await;
+    assert_eq!(texts(&newest), ["exited with 1", "ERR_PNPM_OUTDATED_LOCKFILE", "#2 pnpm install"]);
+    let cursor = newest.body["next_cursor"].as_str().unwrap();
+    let older = app.get(&format!("{backward}&cursor={cursor}"), &developer).await;
+    assert_eq!(texts(&older), ["#1 resolve image config"]);
+    app.get(&format!("{logs_of}?direction=up"), &developer)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 
     // System workloads stay outside: the router's output is not taken.
     let (router,): (Uuid,) = sqlx::query_as("SELECT id FROM instances WHERE workload_id IS NOT NULL LIMIT 1")
