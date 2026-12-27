@@ -33,8 +33,10 @@ fn read(app: &Json) -> Result<Vec<Finding>, String> {
     if !plan.errors.is_empty() {
         return Err(all(plan.errors));
     }
-    if plan.web.len() != 1 {
-        return Err(format!("{} addresses", plan.web.len()));
+    // One address, or as many as its settings name.
+    let named = settings.web.as_ref().map_or(1, Vec::len).max(1);
+    if plan.web.len() != named {
+        return Err(format!("{} addresses instead of {named}", plan.web.len()));
     }
     let shared = |service: &&String| plan.databases.iter().any(|db| db.service == **service && db.reason.is_none());
     if let Some(service) = settings.managed.iter().flatten().find(|service| !shared(service)) {
