@@ -19,6 +19,8 @@ pub struct BuildRow {
     pub artifacts_key: Option<String>,
     pub report: Option<Value>,
     pub instance_state: Option<String>,
+    /// What its instance may use, while there is one.
+    pub memory_bytes: Option<i64>,
     pub queued_at: Option<OffsetDateTime>,
     pub started_at: Option<OffsetDateTime>,
     /// The deployment's status, the commit it shows, and whether somebody has to say yes before it is released.
@@ -74,6 +76,7 @@ pub async fn lock(conn: &mut PgConnection, deployment_id: Uuid) -> Result<Option
     sqlx::query_as(
         "SELECT b.deployment_id, b.workspace_id, b.project_id, b.environment_id, b.source, b.state, \
                 b.location, b.instance_id, b.node_id, b.artifacts_key, b.report, b.instance_state, \
+                (SELECT i.memory_bytes FROM instances i WHERE i.id = b.instance_id) AS memory_bytes, \
                 b.queued_at, b.started_at, d.status, d.git, d.needs_approval \
          FROM builds b JOIN deployments d ON d.id = b.deployment_id \
          WHERE b.deployment_id = $1 FOR UPDATE OF b",

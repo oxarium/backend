@@ -169,6 +169,24 @@ pub fn no_room(c: &ComputeConfig, nodes: &[Place]) -> String {
     }
 }
 
+/// What a deployment says whose build needed more memory than it `had` on `node`.
+pub fn needed_more(c: &ComputeConfig, node: Option<&Place>, had: i64) -> String {
+    let most = node.and_then(|node| limits(c, node).ok()).map_or(had, |limits| limits.memory_bytes);
+    let elsewhere = "build it in GitHub Actions or with `oxa deploy`, which bring the finished image";
+    if most > had {
+        let (had, most) = (had / MIB, most / MIB);
+        format!(
+            "the build had {had} MiB of memory, all that was free, and needed more: stop an app and it gets up to \
+             {most} MiB, or {elsewhere}"
+        )
+    } else if c.build_memory_mb.is_none() && most < MEMORY_MAX {
+        let had = had / MIB;
+        format!("the build had {had} MiB of memory and needed more: a larger server gives it more, or {elsewhere}")
+    } else {
+        format!("the build had {} MiB of memory and needed more: {elsewhere}", had / MIB)
+    }
+}
+
 /// Whether one of the nodes runs builds, of those that are `able` to run this kind; or why none does.
 pub fn offer(c: &ComputeConfig, nodes: &[Place], able: impl Fn(&Place) -> bool) -> Result<(), CannotBuild> {
     let one = |node: &Place| match limits(c, node) {
@@ -207,6 +225,24 @@ mod tests {
         ];
         let of = |name: &str| base.iter().chain(vars).find(|(k, _)| *k == name).map(|(_, value)| (*value).to_owned());
         Config::from_lookup(of).unwrap_or_else(|e| panic!("{e}")).compute
+    }
+
+    #[test]
+    fn a_build_without_memory_says_how_much_it_had() {
+        let c = told(&[]);
+        let says = |c: &ComputeConfig, memory, had| needed_more(c, Some(&server(memory)), had * MIB);
+        let elsewhere = "build it in GitHub Actions or with `oxa deploy`, which bring the finished image";
+        let small = "the build had 784 MiB of memory and needed more: a larger server gives it more, or ";
+        assert_eq!(says(&c, 1966, 784), format!("{small}{elsewhere}"));
+        let full = "the build had 510 MiB of memory, all that was free, and needed more: stop an app and it gets up to \
+                    784 MiB, or ";
+        assert_eq!(says(&c, 1966, 510), format!("{full}{elsewhere}"));
+        // No server gives one more than that.
+        let most = "the build had 3072 MiB of memory and needed more: ";
+        assert_eq!(says(&c, 15_990, 3072), format!("{most}{elsewhere}"));
+        assert_eq!(needed_more(&c, None, 3072 * MIB), format!("{most}{elsewhere}"));
+        let set = told(&[("BUILD_MEMORY_MB", "1024")]);
+        assert!(says(&set, 1966, 1024).ends_with(&format!("needed more: {elsewhere}")));
     }
 
     /// The servers with 1, 2, 4, 8 and 32 GB, as their kernels show them.

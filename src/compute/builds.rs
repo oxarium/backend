@@ -418,6 +418,14 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                     return Ok(());
                 }
                 let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
+                let detail = match b.memory_bytes.filter(|_| message == "build_out_of_memory") {
+                    Some(had) => {
+                        let nodes = repo::builds::nodes(&mut *tx).await?;
+                        let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
+                        builders::needed_more(&state.config.compute, node, had)
+                    }
+                    None => detail,
+                };
                 fail(&mut tx, &b, message, &detail).await?;
                 let all = repo::variables::for_a_build(&mut *tx, b.environment_id).await?;
                 let unseen = all.into_iter().filter(|v| v.value_sealed.is_none()).map(|v| v.key);

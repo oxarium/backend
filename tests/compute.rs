@@ -4988,6 +4988,8 @@ async fn uploads_are_built_and_released() {
         (failed["status"].as_str(), failed["status_message"].as_str()),
         (Some("failed"), Some("build_out_of_memory"))
     );
+    let detail = failed["status_detail"].as_str().unwrap_or_default();
+    assert!(detail.starts_with("the build had 4096 MiB of memory and needed more: build it in "), "{detail}");
     assert!(instances(&builder.desired(0, 0).await.body).is_empty());
     assert_eq!(c.runtime(prod, "web").await["status"], "running");
 
