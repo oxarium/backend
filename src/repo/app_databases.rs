@@ -119,10 +119,31 @@ pub async fn of_environment(db: impl PgExecutor<'_>, environment_id: Uuid) -> Re
     .await
 }
 
-/// The services of an environment that have a database here now, by name.
-pub async fn services(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT service FROM app_databases WHERE environment_id = $1 AND locked_at IS NULL ORDER BY service",
+/// One that an app uses, and where it is.
+#[derive(Clone, Debug, FromRow)]
+pub struct InUse {
+    pub service: String,
+    pub name: String,
+    /// Its Postgres has been told of it.
+    pub told: bool,
+    /// None: its Postgres runs nowhere now.
+    pub instance_id: Option<Uuid>,
+    pub node_id: Option<Uuid>,
+}
+
+impl InUse {
+    /// Where it can be saved.
+    pub fn server(&self) -> Option<Uuid> {
+        self.node_id.filter(|_| self.told)
+    }
+}
+
+/// Those that the app of an environment uses now, by their services.
+pub async fn in_use(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<InUse>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.service, a.name, a.told > 0 AS told, i.id AS instance_id, i.node_id \
+         FROM app_databases a JOIN databases d ON d.id = a.database_id LEFT JOIN instances i ON i.id = d.instance_id \
+         WHERE a.environment_id = $1 AND a.locked_at IS NULL ORDER BY a.service",
     )
     .bind(environment_id)
     .fetch_all(db)
@@ -145,6 +166,8 @@ pub struct NewAppDatabase<'a> {
     pub role: &'a ScramKeys,
     pub client_key: &'a Sealed,
     pub extensions: &'a [String],
+    /// The restore that fills it: until the app takes it nobody gets in, and it goes when nothing comes of that.
+    pub filled_by: Option<Uuid>,
 }
 
 pub async fn insert(db: impl PgExecutor<'_>, a: &NewAppDatabase<'_>) -> Result<(), sqlx::Error> {
@@ -152,8 +175,11 @@ pub async fn insert(db: impl PgExecutor<'_>, a: &NewAppDatabase<'_>) -> Result<(
         "INSERT INTO app_databases (id, workspace_id, project_id, environment_id, service, database_id, name, \
                                     app_user, app_database, iterations, salt, stored_key, server_key, \
                                     role_iterations, role_salt, role_stored_key, role_server_key, \
-                                    client_key_key_id, client_key_sealed, extensions, asked_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, now())",
+                                    client_key_key_id, client_key_sealed, extensions, filled_by, asked_at, \
+                                    locked_at, delete_after) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
+                 CASE WHEN $21::uuid IS NULL THEN now() END, CASE WHEN $21::uuid IS NOT NULL THEN now() END, \
+                 CASE WHEN $21::uuid IS NOT NULL THEN now() + interval '14 days' END)",
     )
     .bind(a.id)
     .bind(a.workspace_id)
@@ -175,6 +201,7 @@ pub async fn insert(db: impl PgExecutor<'_>, a: &NewAppDatabase<'_>) -> Result<(
     .bind(&a.client_key.key_id)
     .bind(&a.client_key.blob)
     .bind(a.extensions)
+    .bind(a.filled_by)
     .execute(db)
     .await
     .map(|_| ())
@@ -317,12 +344,14 @@ pub async fn count(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<i64, sq
         .await
 }
 
-/// How many of them an app may use now.
+/// How many of them an app uses now, or as soon as they are filled.
 pub async fn count_open(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM app_databases WHERE database_id = $1 AND locked_at IS NULL")
-        .bind(database_id)
-        .fetch_one(db)
-        .await
+    sqlx::query_scalar(
+        "SELECT count(*) FROM app_databases WHERE database_id = $1 AND (locked_at IS NULL OR filled_by IS NOT NULL)",
+    )
+    .bind(database_id)
+    .fetch_one(db)
+    .await
 }
 
 /// The Postgres is deleted, and every database in it.
@@ -363,10 +392,12 @@ impl SpecRow {
     }
 }
 
+/// One that a restore fills is open there: what fills it signs in as its role. The routers lead nobody to it.
 pub async fn for_spec(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<Vec<SpecRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, revision, name, role_iterations, role_salt, role_stored_key, role_server_key, extensions, \
-                connections, limit_bytes, locked_at IS NOT NULL AS locked, deleted_at IS NOT NULL AS deleted \
+                connections, limit_bytes, locked_at IS NOT NULL AND filled_by IS NULL AS locked, \
+                deleted_at IS NOT NULL AS deleted \
          FROM app_databases WHERE database_id = $1 AND (deleted_at IS NULL OR told < revision) ORDER BY name",
     )
     .bind(database_id)
@@ -421,13 +452,15 @@ pub struct DropRow {
 }
 
 /// One for each Postgres that serves: an operation of a kind is open once for a database. One that
-/// failed is tried again an hour later, after the others.
+/// failed is tried again an hour later, after the others. Its server drops none that it has not been
+/// told to lock.
 pub async fn to_drop(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<DropRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT ON (a.database_id) a.id, a.database_id, a.name, i.id AS instance_id, i.node_id \
          FROM app_databases a JOIN databases d ON d.id = a.database_id AND d.status = 'ready' AND d.op IS NULL \
          JOIN instances i ON i.id = d.instance_id AND i.state IN ('running', 'sleeping') \
          WHERE a.delete_after <= now() AND (a.deleted_at IS NULL OR a.deleted_at < a.delete_after) \
+           AND a.told >= a.revision \
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.database_id = a.database_id \
                              AND o.kind = 'postgres.app_database.delete' AND o.state IN ('pending', 'running')) \
          ORDER BY a.database_id, a.delete_after LIMIT $1",
@@ -510,6 +543,83 @@ pub async fn routers(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error
          JOIN nodes n ON n.id = i.node_id AND n.status <> 'removed' AND n.health <> 'down'",
     )
     .fetch_all(db)
+    .await
+}
+
+// ------------------------------------------------------------------ back from a backup
+
+/// The Postgres that a workspace's apps have now, and the server that it runs on.
+pub async fn server_of(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, i.node_id FROM databases d JOIN instances i ON i.id = d.instance_id \
+         WHERE d.workspace_id = $1 AND d.kind = 'apps' AND d.status <> 'deleting'",
+    )
+    .bind(workspace_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Of those that are not dropped: the service, and with what the password of a login is made into keys.
+pub async fn filled(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<(Uuid, String, Vec<u8>, i32)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, service, salt, iterations FROM app_databases WHERE id = ANY($1) AND deleted_at IS NULL")
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
+/// Nobody gets into these any more, because others take their places. They stay: whether the app goes on without
+/// them is known only at the end of the deployment.
+pub async fn give_way(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE app_databases SET locked_at = now(), delete_after = now() + interval '14 days', \
+                revision = revision + 1 \
+         WHERE id = ANY($1) AND locked_at IS NULL",
+    )
+    .bind(ids)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// It is what this service of its app uses from now on, with this login.
+pub async fn take_place(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    service: &str,
+    login: &Login,
+    extensions: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE app_databases \
+         SET service = $2, app_user = $3, app_database = $4, stored_key = $5, server_key = $6, wished_at = now(), \
+             previous_user = NULL, previous_database = NULL, previous_stored_key = NULL, previous_server_key = NULL, \
+             extensions = $7, filled_by = NULL, locked_at = NULL, delete_after = NULL, revision = revision + 1 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(service)
+    .bind(&login.user)
+    .bind(&login.database)
+    .bind(&login.stored_key)
+    .bind(&login.server_key)
+    .bind(extensions)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Whether the Postgres of each of these has said that nobody gets in any more. One that is dropped needs no word.
+pub async fn are_locked(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT NOT EXISTS (SELECT 1 FROM app_databases a JOIN databases d ON d.id = a.database_id \
+                            LEFT JOIN instances i ON i.id = d.instance_id \
+                            WHERE a.id = ANY($1) AND a.deleted_at IS NULL \
+                              AND NOT EXISTS (SELECT 1 FROM ",
+        reported_apps!("i.postgres"),
+        " WHERE reported.app->>'name' = a.name AND reported.app->>'state' = 'locked'))",
+    ))
+    .bind(ids)
+    .fetch_one(db)
     .await
 }
 

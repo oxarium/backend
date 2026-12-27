@@ -809,8 +809,8 @@ async fn what_is_damaged_is_saved_anew_at_once() {
         }
         let check = world.page(&notes).await["check"].clone();
         assert_eq!((&check["ok"], &check["bytes"]), (&json!(false), &bytes));
-        let text = "The backups of Notes are damaged: the storage has lost or changed a part of them. All of its disks \
-                    are backed up once more.";
+        let text = "The backups of Notes are damaged: the storage has lost or changed a part of them. Everything is \
+                    backed up once more.";
         assert_eq!(world.alert("app_backup_damaged").await, Some(("firing".to_owned(), text.to_owned())));
         assert_eq!(world.count("SELECT count(*) FROM audit_events WHERE action = 'app.backup_damaged'").await, times);
 

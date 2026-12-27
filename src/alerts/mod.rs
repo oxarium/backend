@@ -364,8 +364,9 @@ SELECT s.workspace_id, r.id::text AS key, 'service' AS target_type, s.id::text A
         OR EXISTS (SELECT 1 FROM alerts o
                     WHERE o.rule = 'cron_failed' AND o.key = r.id::text AND o.status = 'firing'))";
 
-/// The apps whose disks are backed up, where there is a storage for it: since when, and whether their server
-/// is away. What went with a lost server is not late: its app says so itself.
+/// The apps that are backed up, where there is a storage for it: since when, and whether the server that does it is
+/// away. That is the one with their disks, and for an app without disks the one with its database. What went with
+/// a lost server is not late: its app says so itself.
 macro_rules! backed_up_apps {
     () => {
         "
@@ -373,10 +374,20 @@ macro_rules! backed_up_apps {
   JOIN projects p ON p.id = a.project_id
   JOIN environments e ON e.project_id = p.id AND e.kind = 'production'
   JOIN platform_installation i ON i.bucket_since IS NOT NULL AND i.superseded_at IS NULL
- CROSS JOIN LATERAL (SELECT min(v.backed_up_since) AS since, bool_or(n.health <> 'healthy') AS away
-                       FROM service_volumes v JOIN nodes n ON n.id = v.node_id
-                      WHERE v.environment_id = e.id AND v.backed_up AND v.deleted_at IS NULL AND v.lost_at IS NULL
-                     HAVING count(*) > 0) d"
+ CROSS JOIN LATERAL (
+       SELECT min(h.since) AS since, bool_or(h.away) AS away
+         FROM (SELECT v.backed_up_since AS since, n.health <> 'healthy' AS away
+                 FROM service_volumes v JOIN nodes n ON n.id = v.node_id
+                WHERE v.environment_id = e.id AND v.backed_up AND v.deleted_at IS NULL AND v.lost_at IS NULL
+                UNION ALL
+               SELECT x.backed_up_since, n.health <> 'healthy'
+                 FROM app_databases x JOIN databases b ON b.id = x.database_id
+                 JOIN instances t ON t.id = b.instance_id JOIN nodes n ON n.id = t.node_id
+                WHERE x.environment_id = e.id AND x.locked_at IS NULL AND x.told > 0
+                  AND NOT EXISTS (SELECT 1 FROM service_volumes v
+                                   WHERE v.environment_id = e.id AND v.deleted_at IS NULL
+                                     AND (v.lost_at IS NOT NULL OR (v.backed_up AND v.node_id IS NOT NULL)))) h
+       HAVING count(*) > 0) d"
     };
 }
 
@@ -421,8 +432,8 @@ const APP_BACKUP_DAMAGED: &str = concat!(
     "\
 SELECT p.workspace_id, e.id::text AS key, 'app' AS target_type, p.id::text AS target_id, p.name AS target_name,
        p.id AS project_id, e.id AS environment_id,
-       format('The backups of %s are damaged: the storage has lost or changed a part of them. All of its disks are '
-              'backed up once more.', p.name) AS summary,
+       format('The backups of %s are damaged: the storage has lost or changed a part of them. Everything is backed '
+              'up once more.', p.name) AS summary,
        jsonb_build_object('checked_at', c.checked_at, 'places', jsonb_array_length(c.damaged)) AS details,
        c.checked_at AS since",
     backed_up_apps!(),

@@ -1,8 +1,8 @@
-//! Backups of the apps' disks (contract app-backups.md): one each night, and one when somebody asks. The
-//! agent of their server does the work and writes to the bucket itself, one app after the other. Here it is
-//! decided when, with which key and into which place, and what came of it is written down.
+//! Backups of the apps, their disks and their databases (contract app-backups.md): one each night, and one when
+//! somebody asks. The agent of their server does the work and writes to the bucket itself, one app after the
+//! other. Here it is decided when, with which key and into which place, and what came of it is written down.
 //!
-//! Whoever changes something of this holds the server of the disks ([`repo::fleet::lock_nodes`]).
+//! Whoever changes something of this holds that server ([`repo::fleet::lock_nodes`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +21,10 @@ use crate::fleet::model::DesiredOperation;
 use crate::fleet::{DISKS_SINCE, agent_knows};
 use crate::objects::keys::{Principal, Root, app_prefix};
 use crate::repo;
-use crate::repo::app_backups::{AppRow, DiskRow, Ended, Known, Place, Running, Saved, SavedDisk, SetRow};
+use crate::repo::app_backups::{
+    AppRow, DiskRow, Ended, Known, Place, Running, Saved, SavedDatabase, SavedDisk, SetRow,
+};
+use crate::repo::app_databases::InUse;
 use crate::repo::audit::Resource;
 use crate::repo::compute::DeploymentRow;
 use crate::service::AuditCtx;
@@ -48,10 +51,61 @@ const ENDED_DAYS_HERE: i32 = 7;
 pub(super) const DEADLINE_S: i64 = 7 * 86_400;
 /// So often in one night it is tried.
 const TRIES: i64 = 5;
-/// So many backups are passed over in one look because their app has no disk any more.
+/// So many backups are passed over in one look because their app has nothing to save any more.
 const PASSED_OVER: usize = 20;
 /// So many old sets are deleted in one pass.
 const SETS: i64 = 5;
+
+// ------------------------------------------------------------------ what is saved
+
+/// What an app has that a backup can hold.
+pub struct Data {
+    pub disks: Vec<DiskRow>,
+    /// Those in the shared Postgres. One of its own is on a disk.
+    pub databases: Vec<InUse>,
+}
+
+impl Data {
+    pub async fn of(conn: &mut PgConnection, environment_id: Uuid) -> AppResult<Self> {
+        let disks = repo::app_backups::disks(&mut *conn, environment_id).await?;
+        let databases = repo::app_databases::in_use(&mut *conn, environment_id).await?;
+        Ok(Self { disks, databases })
+    }
+
+    /// Whether its disks went with a server, and none have taken their place.
+    pub fn is_lost(&self) -> bool {
+        self.disks.iter().any(|disk| disk.lost_at.is_some())
+    }
+
+    /// The server that backs it up: the one with its disks, which are all in one place, or the one with its
+    /// databases when no disk is saved. None: there is nothing to save, or it is nowhere. Of an app whose disks
+    /// are lost nothing is saved: the newest backup would be one without them.
+    pub fn home(&self) -> Option<Uuid> {
+        let disk = self.disks.iter().filter(|disk| disk.backed_up).find_map(|disk| disk.node_id);
+        disk.or_else(|| self.databases.iter().find_map(InUse::server)).filter(|_| !self.is_lost())
+    }
+
+    /// What a backup on this server holds of it.
+    pub fn on(self, node: Uuid) -> Self {
+        let is_saved = |disk: &DiskRow| disk.backed_up && disk.node_id == Some(node);
+        Self {
+            disks: self.disks.into_iter().filter(is_saved).collect(),
+            databases: self.databases.into_iter().filter(|of| of.server() == Some(node)).collect(),
+        }
+    }
+}
+
+/// How a sentence calls what an app has. None: nothing.
+pub fn in_words(disks: bool, databases: usize) -> Option<&'static str> {
+    match (disks, databases) {
+        (false, 0) => None,
+        (true, 0) => Some("disks"),
+        (false, 1) => Some("database"),
+        (false, _) => Some("databases"),
+        (true, 1) => Some("disks and database"),
+        (true, _) => Some("disks and databases"),
+    }
+}
 
 // ------------------------------------------------------------------ the minute
 
@@ -102,8 +156,7 @@ pub struct Turn {
     pub environments: Vec<Uuid>,
 }
 
-/// What a server has done for the disks of its apps is written down, and it gets the next thing to do. The
-/// caller holds it.
+/// What a server has done for its apps is written down, and it gets the next thing to do. The caller holds it.
 pub async fn turn(conn: &mut PgConnection, state: &AppState, node: Uuid) -> AppResult<Turn> {
     give_up_moved(conn, state, node).await?;
     let mut environments = restores::give_up_waiting(conn, node).await?;
@@ -215,9 +268,10 @@ fn here(config: &Config) -> Option<String> {
     config.server_storage().map(|(here, _)| here.endpoint)
 }
 
-/// The disks that are in the backups of an app: all of its containers run on one server.
-pub fn backed_up(disks: Vec<DiskRow>, node: Uuid) -> Vec<DiskRow> {
-    disks.into_iter().filter(|disk| disk.backed_up && disk.node_id == Some(node)).collect()
+/// Databases as an agent is told of them: `(service, the instance that it is in, its name there)`.
+pub(super) fn told_of<'a>(databases: impl Iterator<Item = (&'a str, Uuid, &'a str)>) -> Value {
+    let one = |(service, instance, name): (&str, Uuid, &str)| json!({ "name": service, "instance_id": instance, "database": name });
+    databases.map(one).collect()
 }
 
 /// Tells a server to make a backup that waits. `false`: there is nothing to save, or not there.
@@ -234,15 +288,17 @@ async fn begin(
         return Ok(false);
     }
     let app = repo::app_backups::app(&mut *conn, set.environment_id).await?;
-    let disks = backed_up(repo::app_backups::disks(&mut *conn, set.environment_id).await?, node);
-    let Some(app) = app.filter(|_| !disks.is_empty()) else {
+    let data = Data::of(conn, set.environment_id).await?;
+    let Some(app) = app.filter(|_| data.home() == Some(node)) else {
         let of = Running { id: *backup, set_id: set.id, environment_id: set.environment_id, why: why.clone() };
-        repo::app_backups::failed(&mut *conn, &of, "no_disks: the app has no disk to back up").await?;
+        let error = "no_disks: the app has no disk and no database to back up here";
+        repo::app_backups::failed(&mut *conn, &of, error).await?;
         return Ok(false);
     };
+    let Data { disks, databases } = data.on(node);
     let operation = Uuid::now_v7();
     // Without what is secret: that is added when the server asks for its state ([`inject`]).
-    let params = json!({
+    let mut params = json!({
         "set_id": set.id,
         "backup_id": backup,
         "why": why,
@@ -252,13 +308,18 @@ async fn begin(
         "stop_app": app.stop_for_backup,
         "keep": if state.config.storage_is_here() { KEEP_HERE } else { KEEP },
     });
+    if !databases.is_empty() {
+        params["databases"] =
+            told_of(databases.iter().filter_map(|of| Some((of.service.as_str(), of.instance_id?, of.name.as_str()))));
+    }
     let by = Actor::system();
     if !repo::app_backups::insert_operation(&mut *conn, operation, node, BACKUP, &params, &by, DEADLINE_S).await? {
         return Ok(false);
     }
     let disk = |of: &DiskRow| SavedDisk { key: of.key.clone(), name: of.name.clone(), ..SavedDisk::default() };
     let disks: Vec<_> = disks.iter().map(disk).collect();
-    repo::app_backups::begin(&mut *conn, *backup, operation, app.deployment_id, &disks).await?;
+    let databases: Vec<_> = databases.iter().map(|of| SavedDatabase::of(&of.service)).collect();
+    repo::app_backups::begin(&mut *conn, *backup, operation, app.deployment_id, &disks, &databases).await?;
     Ok(true)
 }
 
@@ -316,7 +377,12 @@ async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<Option<Uuid
         let name = names.iter().find(|disk| disk.key == key).map_or(key, |disk| disk.name.as_str());
         SavedDisk { key: key.to_owned(), name: name.to_owned(), ..SavedDisk::default() }
     };
-    let of_disks = || made.trees.iter().filter(|tree| tree.kind == "disk");
+    let trees = |kind: &'static str| made.trees.iter().filter(move |tree| tree.kind == kind);
+    let database = |tree: &Tree| SavedDatabase {
+        bytes: Some(tree.bytes),
+        disk_bytes: tree.disk_bytes,
+        ..SavedDatabase::of(&tree.name)
+    };
     let disk = |tree: &Tree| SavedDisk {
         files: Some(tree.files),
         bytes: Some(tree.bytes),
@@ -329,8 +395,9 @@ async fn settle(conn: &mut PgConnection, ended: &Ended) -> AppResult<Option<Uuid
         moment: made.moment,
         whole: made.whole,
         stood_still_ms: made.stood_still_ms,
-        disks: known.then(|| of_disks().map(disk).collect()),
-        files: known.then(|| of_disks().map(|tree| tree.files).sum()),
+        disks: known.then(|| trees("disk").map(disk).collect()),
+        databases: known.then(|| trees("postgres").map(database).collect()),
+        files: known.then(|| trees("disk").map(|tree| tree.files).sum()),
         bytes: made.bytes,
         new_bytes: made.new_bytes,
     };
@@ -360,7 +427,7 @@ async fn say_failed(conn: &mut PgConnection, of: &Running, error: &str) -> AppRe
 /// What stands between an update of an app and its beginning.
 pub enum Before {
     Nothing,
-    /// This server is to back the disks up.
+    /// This server is to back the app up.
     BackUp(Uuid),
     /// It is at it, or something else goes first.
     Wait,
@@ -368,8 +435,8 @@ pub enum Before {
     Failed(String),
 }
 
-/// An update begins when the disks of its app are backed up. Where no backup can be made (without a storage, a
-/// disk, or an agent that knows how) none is waited for: the app's page says why it has none.
+/// An update begins when its app is backed up. Where no backup can be made (without a storage, anything to save,
+/// or an agent that knows how) none is waited for: the app's page says why it has none.
 pub async fn before_update(conn: &mut PgConnection, state: &AppState, of: &DeploymentRow) -> AppResult<Before> {
     let Some(update) = repo::app_backups::update(&mut *conn, of.id).await? else { return Ok(Before::Nothing) };
     if update.without_backup || storage::of(&mut *conn, state).await?.is_none() {
@@ -384,23 +451,20 @@ pub async fn before_update(conn: &mut PgConnection, state: &AppState, of: &Deplo
         }
         _ => {}
     }
-    let disks = repo::app_backups::disks(&mut *conn, of.environment_id).await?;
-    let Some(node) = disks.iter().filter(|disk| disk.backed_up).find_map(|disk| disk.node_id) else {
-        return Ok(Before::Nothing);
-    };
+    let Some(node) = Data::of(conn, of.environment_id).await?.home() else { return Ok(Before::Nothing) };
     let versions = repo::fleet::agent_versions(&mut *conn, &[node]).await?;
     let knows = agent_knows(versions.get(&node).map(String::as_str), DISKS_SINCE);
     Ok(if knows { Before::BackUp(node) } else { Before::Nothing })
 }
 
-/// Whether somebody wants an update without a backup of the disks that the app has.
-pub async fn none_before(conn: &mut PgConnection, of: &DeploymentRow) -> AppResult<bool> {
+/// What an app has of which somebody wants no backup before an update ([`in_words`]).
+pub async fn none_before(conn: &mut PgConnection, of: &DeploymentRow) -> AppResult<Option<&'static str>> {
     let update = repo::app_backups::update(&mut *conn, of.id).await?;
     if !update.is_some_and(|update| update.without_backup) {
-        return Ok(false);
+        return Ok(None);
     }
-    let disks = repo::app_backups::disks(&mut *conn, of.environment_id).await?;
-    Ok(disks.iter().any(|disk| disk.node_id.is_some()))
+    let data = Data::of(conn, of.environment_id).await?;
+    Ok(in_words(data.disks.iter().any(|disk| disk.node_id.is_some()), data.databases.len()))
 }
 
 /// Whether somebody wants the app to begin anew, because its disks went with a lost server.
