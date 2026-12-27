@@ -1062,8 +1062,10 @@ async fn after_a_lost_server_its_disks_come_back_by_themselves() {
     shop.ready(page.id_at("/restore/deployment_id")).await;
     let after = server.rest().await;
     assert_eq!(after.names(), ["cache"]);
-    for part in ["secret_env", "stack", "isolation"] {
-        assert_eq!(after.spec("cache")[part], before.spec("cache")[part], "{part}");
+    // The router is another one: it was on the server that is gone.
+    for part in ["/secret_env", "/stack", "/isolation/group"] {
+        let (after, before) = (after.spec("cache").pointer(part), before.spec("cache").pointer(part));
+        assert!(after.is_some() && after == before, "{part}: {after:?}, and not {before:?}");
     }
     let filled = order["params"]["disks"][0]["volume_id"].as_str().unwrap();
     assert_eq!(disks_of(after.spec("cache")), [(filled, "/data")]);
