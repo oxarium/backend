@@ -10,13 +10,16 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::crypto::{Aad, Sealed};
+use crate::apps::source::Source;
+use crate::compute::config::of_a_compose_file;
+use crate::crypto::{Aad, Keyring, Sealed};
 use crate::domain::{Actor, ApprovalAction, EnvironmentKind};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::models::{Approval, Variable};
 use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo::approvals::{ComputeTarget, NewApproval};
+use crate::repo::apps::VersionRow;
 use crate::repo::compute::EnvRow;
 use crate::repo::{self, audit::Resource, environments::EnvironmentRef};
 use crate::service::AuditCtx;
@@ -223,6 +226,42 @@ async fn insert(
         audit_set(conn, audit, env, key, true).await?;
     }
     Ok(added)
+}
+
+/// Whether anything in an environment is told one of its variables `keys`: a service of a compose file only those whose
+/// names are in the file, one that somebody made beside it all of them.
+pub async fn is_told(
+    conn: &mut PgConnection,
+    keyring: &Keyring,
+    project_id: Uuid,
+    environment_id: Uuid,
+    keys: &[&str],
+) -> AppResult<bool> {
+    let services = repo::compute::services_of_project(&mut *conn, project_id).await?;
+    if services.iter().any(|service| !of_a_compose_file(&service.config)) {
+        return Ok(true);
+    }
+    let files = repo::apps::sources_of(conn, environment_id).await?;
+    let names = |file: &VersionRow| match Source::open(keyring, &file.source) {
+        Ok(source) => keys.iter().any(|key| source.compose.contains(key)),
+        Err(_) => true,
+    };
+    Ok(!files.iter().any(|file| file.serves) || files.iter().any(names))
+}
+
+/// After the platform has given an environment variables of its own (`written`) while apps may run there: they count as
+/// a change only when somebody is told one of them. Nobody starts an app again for what it never reads.
+pub async fn count_if_told(
+    conn: &mut PgConnection,
+    keyring: &Keyring,
+    project_id: Uuid,
+    environment_id: Uuid,
+    written: &[&str],
+) -> AppResult<()> {
+    if !written.is_empty() && !is_told(&mut *conn, keyring, project_id, environment_id, written).await? {
+        repo::variables::uncount(conn, environment_id, written.len()).await?;
+    }
+    Ok(())
 }
 
 async fn audit_set(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, key: &str, created: bool) -> AppResult<()> {

@@ -41,6 +41,7 @@ use crate::service::AuditCtx;
 use crate::service::environments::environment_access;
 use crate::service::projects::project_access;
 pub use crate::service::variables::Outcome;
+use crate::service::variables::count_if_told;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest, Validator};
 
@@ -2432,6 +2433,11 @@ pub(crate) async fn create_workspace_database_locked(
     let created = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
     for project_id in projects {
         add_project_role(tx, state, audit, &created, project_id).await?;
+        for preview in [false, true] {
+            for env in repo::databases::project_environments_of(&mut *tx, project_id, preview).await? {
+                count_if_told(tx, &state.keyring, project_id, env, &["WORKSPACE_DATABASE_URL"]).await?;
+            }
+        }
     }
     created_of_workspace(tx, audit, id).await?;
     Ok(id)

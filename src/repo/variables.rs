@@ -274,12 +274,20 @@ pub async fn replace_managed(
     .await?;
     let written = done.rows_affected() == 1;
     if written && !counts {
-        sqlx::query("UPDATE environment_versions SET variables = variables - 1 WHERE environment_id = $1")
-            .bind(environment_id)
-            .execute(&mut *conn)
-            .await?;
+        uncount(conn, environment_id, 1).await?;
     }
     Ok(written)
+}
+
+/// Takes back from the environment's count of changes what this transaction has added to it by writing `count`
+/// variables that nothing which runs there is told of. Why: see [`add_managed_uncounted`].
+pub async fn uncount(db: impl PgExecutor<'_>, environment_id: Uuid, count: usize) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE environment_versions SET variables = variables - $2 WHERE environment_id = $1")
+        .bind(environment_id)
+        .bind(count as i64)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Adds managed variables that everything which runs can do without. A variable of that name

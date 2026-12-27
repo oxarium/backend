@@ -10,8 +10,6 @@ use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::apps::source::Source;
-use crate::compute::config::of_a_compose_file;
 use crate::compute::spec;
 use crate::config::{Config, is_domain_name, is_mail_from};
 use crate::crypto::{Aad, Keyring, new_secret_key, sha256};
@@ -21,7 +19,6 @@ use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation}
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
 use crate::reach::Unavailable;
-use crate::repo::apps::VersionRow;
 use crate::repo::enduser::{
     Addressed, AddressedAs, ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow,
 };
@@ -31,7 +28,7 @@ use crate::service::enduser_providers::{self, ProviderUpdate};
 use crate::service::environments::environment_access;
 use crate::service::project_passkeys::{self, ProjectPasskeys, ProjectPasskeysUpdate, Renaming};
 use crate::service::projects::project_access;
-use crate::service::variables::Outcome;
+use crate::service::variables::{Outcome, count_if_told, is_told};
 use crate::state::AppState;
 
 /// A rotated secret key stays valid this long.
@@ -633,13 +630,19 @@ async fn put_addresses(
 }
 
 /// The managed variables of an environment (auth.md "Server API for project backends"): its
-/// addresses, and a secret key when it has none.
-async fn provision_environment(conn: &mut PgConnection, state: &AppState, env: &Addressed) -> AppResult<()> {
-    put_addresses(conn, &state.config, &state.keyring, env).await?;
+/// addresses, and a secret key when it has none. Returns the names of those that were written.
+async fn provision_environment(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &Addressed,
+) -> AppResult<Vec<&'static str>> {
+    let addresses = put_addresses(conn, &state.config, &state.keyring, env).await?;
+    let mut written: Vec<_> = addresses.into_iter().map(|(key, _)| key).collect();
     if !repo::enduser::has_secret_key(&mut *conn, env.environment_id).await? {
         issue_secret_key(conn, state, env.workspace_id, env.project_id, env.environment_id).await?;
+        written.push(VAR_SECRET_KEY);
     }
-    Ok(())
+    Ok(written)
 }
 
 /// What the apps do when the server's names change ([`rename_issuers`]).
@@ -786,9 +789,9 @@ pub async fn correct_issuers(state: &AppState) -> AppResult<usize> {
                 }
             }
             let new = state.keyring.seal(issuer.as_bytes(), aad())?;
-            let counts = is_told(state, env, VAR_ISSUER).await?;
             // Each one by itself: nobody waits for this, and a change that comes in between wins.
             let mut tx = state.db.begin().await?;
+            let counts = is_told(&mut tx, &state.keyring, env.project_id, environment_id, &[VAR_ISSUER]).await?;
             if repo::variables::replace_managed(&mut tx, environment_id, VAR_ISSUER, sealed, &new, counts).await? {
                 corrected += 1;
             }
@@ -803,21 +806,6 @@ pub async fn correct_issuers(state: &AppState) -> AppResult<usize> {
         tracing::warn!(environments = unread, "OXARIUM_AUTH_ISSUER cannot be opened with this ENCRYPTION_KEY");
     }
     Ok(corrected)
-}
-
-/// Whether anything in an environment is told its variable `key`: a service of a compose file only
-/// when that name is in the file, one that somebody made beside it is told all of them.
-async fn is_told(state: &AppState, env: &Addressed, key: &str) -> AppResult<bool> {
-    let services = repo::compute::services_of_project(&state.db, env.project_id).await?;
-    if services.iter().any(|service| !of_a_compose_file(&service.config)) {
-        return Ok(true);
-    }
-    let files = repo::apps::sources_of(&state.db, env.environment_id).await?;
-    let names = |file: &VersionRow| match Source::open(&state.keyring, &file.source) {
-        Ok(source) => source.compose.contains(key),
-        Err(_) => true,
-    };
-    Ok(!files.iter().any(|file| file.serves) || files.iter().any(names))
 }
 
 /// Google's entry of `providers` is the old `methods.google` and `google`:
@@ -977,7 +965,8 @@ pub async fn put_workspace(
         }
         effects.routes_changed |= effects.kick;
         for env in repo::enduser::addressed(&mut *tx, workspace_id, None).await? {
-            provision_environment(&mut tx, state, &env).await?;
+            let written = provision_environment(&mut tx, state, &env).await?;
+            count_if_told(&mut tx, &state.keyring, env.project_id, env.environment_id, &written).await?;
         }
     }
     let provider_keys: Vec<Value> = providers.iter().map(|p| json!({ "key": p.key, "enabled": p.enabled })).collect();

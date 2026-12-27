@@ -940,6 +940,84 @@ async fn an_app_is_behind_by_the_new_issuer_when_it_names_it() {
     assert!(!stale(reader, "web").await);
 }
 
+/// Whether what runs in an environment is behind its variables.
+async fn is_behind(server: &Server, environment: Uuid) -> bool {
+    let services = server.services(environment).await;
+    let runs = services.iter().find(|s| ["web", "jobs"].iter().any(|name| s["service_name"] == *name));
+    runs.unwrap()["config_stale"] == true
+}
+
+/// Three projects that run: an app whose file names none of the platform's variables, one whose file names `key`, and
+/// one of somebody's own.
+async fn three_that_run(server: &Server, key: &str) -> [Uuid; 3] {
+    let (app, owner) = (&server.app, &server.owner);
+    let installed = async |name: &str, file: String| {
+        let (_, environment, deployment) = server.install(json!({ "compose": file, "name": name })).await;
+        assert_eq!(server.finish(deployment).await["status"], "ready", "{name}");
+        environment
+    };
+    let notes = installed("Notes", server.file(NOTES)).await;
+    let names_it = format!("${{{key}:-none}}");
+    let reader = installed("Reader", server.file(NOTES).replace("${PUBLIC_URL:-http://localhost}", &names_it)).await;
+    let (project, shop) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let jobs = json!({ "name": "jobs", "kind": "worker" });
+    app.post(&format!("/v1/projects/{project}/services"), &owner.auth, jobs).await.ok();
+    let image = format!("{}@{}", server.file("REGISTRY/acme/jobs"), digest("jobs"));
+    let source = json!({ "type": "images", "images": { "jobs": image } });
+    let r = app.post(&format!("/v1/environments/{shop}/deployments"), &owner.auth, json!({ "source": source })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(server.finish(r.id_at("/id")).await["status"], "ready");
+    for environment in [notes, reader, shop] {
+        assert!(!is_behind(server, environment).await);
+    }
+    [notes, reader, shop]
+}
+
+/// A workspace that turns sign-in on gives every environment its variables, and the address of the database that it
+/// makes. A project's own code may wait for them and is behind until it starts again, an app only when its file names
+/// one of them.
+#[tokio::test]
+async fn an_app_is_behind_by_the_sign_in_when_it_reads_of_it() {
+    let sign_in = [
+        ("AUTH_DOMAIN", "auth.example.test"),
+        ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none"),
+        ("MAIL_FROM", "Oxarium <login@example.test>"),
+    ];
+    let server = Server::with(&[&DATABASES[..], &sign_in[..]].concat()).await;
+    let (app, owner) = (&server.app, &server.owner);
+    let [notes, reader, shop] = three_that_run(&server, "OXARIUM_API_URL").await;
+
+    let path = format!("/v1/workspaces/{}/auth", owner.workspace_id);
+    // Whoever saves the settings again changes nothing here.
+    for _ in 0..2 {
+        app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi" })).await.assert(StatusCode::OK, "");
+        assert!(!is_behind(&server, notes).await, "it is told none of them");
+        assert!(is_behind(&server, reader).await);
+        assert!(is_behind(&server, shop).await);
+    }
+    for environment in [notes, reader, shop] {
+        let r = app.get(&format!("/v1/environments/{environment}/variables"), &owner.auth).await;
+        let all: Vec<&str> = r.body["data"].as_array().unwrap().iter().filter_map(|v| v["key"].as_str()).collect();
+        assert_eq!(all.iter().filter(|key| key.starts_with("OXARIUM_")).count(), 6, "{all:?}");
+        assert!(all.contains(&"WORKSPACE_DATABASE_URL"), "{all:?}");
+    }
+    // The next change of a variable counts as ever.
+    server.sets(notes, "PUBLIC_URL", Some("https://notes.example.test")).await;
+    assert!(is_behind(&server, notes).await);
+}
+
+/// The same when somebody creates the workspace's database.
+#[tokio::test]
+async fn an_app_is_behind_by_the_workspaces_database_when_it_reads_of_it() {
+    let server = Server::with_databases().await;
+    let [notes, reader, shop] = three_that_run(&server, "WORKSPACE_DATABASE_URL").await;
+    let path = format!("/v1/workspaces/{}/database", server.owner.workspace_id);
+    server.app.post_empty(&path, &server.owner.auth).await.assert(StatusCode::CREATED, "");
+    assert!(!is_behind(&server, notes).await, "it is not told of it");
+    assert!(is_behind(&server, reader).await);
+    assert!(is_behind(&server, shop).await);
+}
+
 #[tokio::test]
 async fn what_was_before_comes_back() {
     let server = Server::start().await;
