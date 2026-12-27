@@ -67,9 +67,6 @@ use crate::in_turn::in_turn;
 pub const FILE_THREADS: usize = 4;
 /// The bytes of a transfer a thread reads or writes at a time.
 pub const PIECE: usize = 256 * 1024;
-/// What comes in less than this is copied together. Each part of a body keeps the whole buffer it
-/// was read into (8 KiB at least): one that came byte by byte would hold gigabytes for a [`PIECE`].
-const SMALL: usize = 2 * 1024;
 pub const CONNECTIONS: usize = 64;
 /// One more from the same address is closed.
 pub const PEER_CONNECTIONS: usize = 24;
@@ -959,21 +956,23 @@ impl Upload {
         }
     }
 
-    /// The next [`PIECE`], or what was left: the data, its length, and whether more comes.
-    async fn piece(&mut self) -> (Vec<Bytes>, u64, Result<bool, S3Error>) {
-        let mut piece = Gathered::default();
+    /// The next [`PIECE`] of the `left` bytes that are to come, or what there was of it, and whether
+    /// more comes. The parts are copied together: each keeps the whole buffer it was read into,
+    /// which is 8 KiB at least, however little came.
+    async fn piece(&mut self, left: u64) -> (Vec<u8>, Result<bool, S3Error>) {
+        let whole = PIECE + MAX_HEAD;
+        let mut piece = Vec::with_capacity(usize::try_from(left).map_or(whole, |left| left.min(whole)));
         let more = loop {
-            if piece.len >= PIECE as u64 {
+            if piece.len() >= PIECE {
                 break Ok(true);
             }
             match self.next().await {
-                Ok(Some(data)) => piece.add(data),
+                Ok(Some(part)) => piece.extend_from_slice(&part),
                 Ok(None) => break Ok(false),
                 Err(e) => break Err(e),
             }
         };
-        let len = piece.len;
-        (piece.into_list(), len, more)
+        (piece, more)
     }
 
     /// Reads on what is left of a refused request's body. A client reads the answer when it has
@@ -989,37 +988,6 @@ impl Upload {
             }
         };
         let _ = tokio::time::timeout(DRAIN_WITHIN, rest).await;
-    }
-}
-
-/// The data of one [`PIECE`]: large parts as they came, and each run of [`SMALL`] ones as one.
-#[derive(Default)]
-struct Gathered {
-    list: Vec<Bytes>,
-    run: Vec<u8>,
-    len: u64,
-}
-
-impl Gathered {
-    fn add(&mut self, data: Bytes) {
-        self.len += data.len() as u64;
-        if data.len() < SMALL {
-            self.run.extend_from_slice(&data);
-        } else {
-            self.end_run();
-            self.list.push(data);
-        }
-    }
-
-    fn end_run(&mut self) {
-        if !self.run.is_empty() {
-            self.list.push(Bytes::from(std::mem::take(&mut self.run)));
-        }
-    }
-
-    fn into_list(mut self) -> Vec<Bytes> {
-        self.end_run();
-        self.list
     }
 }
 
@@ -1051,15 +1019,13 @@ struct Sink {
 }
 
 impl Sink {
-    fn take(mut self, piece: &[Bytes]) -> Result<Self, S3Error> {
+    fn take(mut self, piece: &[u8]) -> Result<Self, S3Error> {
         let writer = self.writer.as_mut().ok_or_else(stopped)?;
-        for data in piece {
-            match &mut self.decoder {
-                Some(decoder) => decoder.feed(data, &mut |decoded| writer.write(decoded))?,
-                None => writer.write(data)?,
-            }
+        match &mut self.decoder {
+            Some(decoder) => decoder.feed(piece, &mut |decoded| writer.write(decoded))?,
+            None => writer.write(piece)?,
         }
-        self.coming.wrote(piece.iter().map(|data| data.len() as u64).sum());
+        self.coming.wrote(piece.len() as u64);
         Ok(self)
     }
 
@@ -1086,18 +1052,18 @@ impl Drop for Sink {
 
 /// Takes a body of `wire_len` bytes in: a piece is written while the next one comes. Gives back
 /// the write and the last piece, for the job that ends it.
-async fn receive(upload: &mut Upload, sink: Sink, wire_len: u64) -> Result<(Sink, Vec<Bytes>), S3Error> {
+async fn receive(upload: &mut Upload, sink: Sink, wire_len: u64) -> Result<(Sink, Vec<u8>), S3Error> {
     let mut here = Some(sink);
     let mut writing: Option<JoinHandle<Result<Sink, S3Error>>> = None;
     let mut came = 0;
     loop {
-        let (piece, len, more) = upload.piece().await;
+        let (piece, more) = upload.piece(wire_len - came).await;
         // The write's own error goes first: whatever else went wrong came after it.
         if let Some(job) = writing.take() {
             here = Some(job.await.unwrap_or_else(|_| Err(stopped()))?);
         }
         let more = more?;
-        came += len;
+        came += piece.len() as u64;
         if came > wire_len {
             return Err(S3Error::new(Code::IncompleteBody, "the body is longer than it said"));
         }
@@ -1722,39 +1688,23 @@ mod tests {
         client.join().unwrap();
     }
 
+    // Byte by byte, then in parts of every size up to more than the connection reads at a time.
     #[test]
-    fn small_parts_of_a_body_are_copied_together() {
-        let read = |data: &[u8]| {
-            let mut buffer = bytes::BytesMut::with_capacity(8 * 1024);
-            buffer.extend_from_slice(data);
-            buffer.freeze()
-        };
-        let large = read(&[7; SMALL]);
-        let at = large.as_ptr();
-        let mut piece = Gathered::default();
-        for _ in 0..10_000 {
-            piece.add(read(b"a"));
-        }
-        piece.add(large);
-        piece.add(read(b"end"));
-        assert_eq!(piece.len, 10_000 + SMALL as u64 + 3);
-        let list = piece.into_list();
-        assert_eq!(list.iter().map(Bytes::len).collect::<Vec<_>>(), [10_000, SMALL, 3]);
-        assert_eq!(list[1].as_ptr(), at, "a large one stays where it is");
-        assert_eq!(list.concat(), [vec![b'a'; 10_000], vec![7; SMALL], b"end".to_vec()].concat());
-    }
-
-    #[test]
-    fn a_body_that_comes_byte_by_byte_is_stored_whole() {
+    fn a_body_is_stored_whole_however_it_comes() {
         let server = start(0);
         let control = As::new(server.addr, CONTROL_ID);
-        let body: Vec<u8> = (0..PIECE + 3_000).map(|n| n.to_le_bytes()[0]).collect();
+        let body: Vec<u8> = (0..3 * PIECE + 3_000).map(|n| (n % 251) as u8).collect();
         let mut slow = control.begin_put("platform/slow", body.len());
         slow.set_nodelay(true).unwrap();
         for byte in body[..3_000].chunks(1) {
             slow.write_all(byte).unwrap();
         }
-        slow.write_all(&body[3_000..]).unwrap();
+        let (mut rest, mut size) = (&body[3_000..], 1_000);
+        while !rest.is_empty() {
+            let (part, after) = rest.split_at(size.min(rest.len()));
+            slow.write_all(part).unwrap();
+            (rest, size) = (after, size % 40_000 + 1_111);
+        }
         assert_eq!(answer(&mut slow, "PUT").status, 200);
         assert_eq!(control.ask("GET", "platform/slow", &[]).body, body);
     }

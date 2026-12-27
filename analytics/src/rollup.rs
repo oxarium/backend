@@ -33,6 +33,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use duckdb::{Connection, params};
 use serde_json::Value;
@@ -284,6 +285,7 @@ pub fn delete(conn: &Connection, env: Uuid, day: Option<&str>) -> Result<(), Str
         }
         .map_err(e)?;
     }
+    answers().changed();
     Ok(())
 }
 
@@ -325,7 +327,9 @@ pub fn rebuild(conn: &Connection, data: &Path, env: Uuid, day: Option<&str>) -> 
     if files.is_empty() {
         return Ok(());
     }
-    add(conn, &format!("read_parquet([{}], union_by_name = true, hive_partitioning = false)", files.join(", ")))
+    add(conn, &format!("read_parquet([{}], union_by_name = true, hive_partitioning = false)", files.join(", ")))?;
+    answers().changed();
+    Ok(())
 }
 
 /// At start: builds every environment's rollups again when they were built by
@@ -467,14 +471,63 @@ fn read_period(
     Ok(p)
 }
 
-/// Answers per request and rollup state: the rollups change at a flush only.
-static ANSWERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Value>>> =
-    std::sync::LazyLock::new(Default::default);
-/// Answers kept at most (all go past it).
-const ANSWERS_MAX: usize = 500;
+/// The answers kept take this much together, at the most: a few hundred of a month.
+const ANSWERS_MAX: usize = 4 << 20;
+/// What an answer takes beside its texts, about: its place in a map that has just doubled.
+const ANSWER: usize = 160;
+
+/// Answers for whoever asks the same again, while the rollups are as they were. Kept as text,
+/// which takes a seventh of what its values do.
+#[derive(Default)]
+struct Answers {
+    /// The flush they are of; none before the first.
+    flush: Option<String>,
+    /// How often days were built again or deleted: the rollups change without a flush then.
+    changes: u64,
+    texts: HashMap<String, Arc<str>>,
+    bytes: usize,
+}
+
+static ANSWERS: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
+
+fn answers() -> MutexGuard<'static, Answers> {
+    ANSWERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Answers {
+    fn clear(&mut self) {
+        self.texts = HashMap::new();
+        self.bytes = 0;
+    }
+
+    fn changed(&mut self) {
+        self.changes += 1;
+        self.clear();
+    }
+
+    fn get(&self, flush: Option<&str>, key: &str) -> Option<Arc<str>> {
+        if self.flush.as_deref() == flush { self.texts.get(key).cloned() } else { None }
+    }
+
+    /// Keeps an answer of `flush` that was begun after `changes` changes. One of rollups that have
+    /// changed since is not kept, and all go when there is no place for it.
+    fn keep(&mut self, flush: Option<&str>, changes: u64, key: String, text: String) {
+        if changes != self.changes || flush < self.flush.as_deref() {
+            return;
+        }
+        let bytes = ANSWER + key.len() + text.len();
+        if flush != self.flush.as_deref() || self.bytes + bytes > ANSWERS_MAX {
+            self.clear();
+            self.flush = flush.map(str::to_owned);
+        }
+        if bytes <= ANSWERS_MAX && self.texts.insert(key, text.into()).is_none() {
+            self.bytes += bytes;
+        }
+    }
+}
 
 /// `overview` from the rollups (query.rs `overview` decides when): as of the last
-/// flush (`refreshed_at`), cached until the next.
+/// flush (`refreshed_at`), kept until the next.
 pub fn overview(
     conn: &mut Connection,
     env: Uuid,
@@ -483,26 +536,25 @@ pub fn overview(
     compared: Option<Span>,
     series_unit: &str,
 ) -> Result<Value, Failed> {
+    let changes = answers().changes;
     let tx = conn.transaction().map_err(db_err)?;
     let (flush, refreshed): (Option<String>, Option<i64>) = tx
         .query_row("SELECT max(id), epoch_us(max(flushed_at)) FROM flushes", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(db_err)?;
+    let flush = flush.as_deref();
     let main = hours(bounds(&tx, tz, span)?);
     let other = compared.map(|c| bounds(&tx, tz, c)).transpose()?.map(hours);
-    let key = format!("{env} {tz} {series_unit} {main:?} {other:?} {flush:?}");
-    let cached = ANSWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
-    if let Some(answer) = cached {
+    let key = format!("{env} {tz} {series_unit} {main:?} {other:?}");
+    let kept = answers().get(flush, &key);
+    if let Some(answer) = kept.and_then(|text| serde_json::from_str(&text).ok()) {
         return Ok(answer);
     }
     let mut p = read_period(&tx, env, tz, series_unit, main)?;
     let mut q = other.map(|other| read_period(&tx, env, tz, series_unit, other)).transpose()?;
     tx.commit().map_err(db_err)?;
     let answer = oxa_rollup::overview_answer(&mut p, q.as_mut(), refreshed);
-    let mut answers = ANSWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if answers.len() >= ANSWERS_MAX {
-        answers.clear();
-    }
-    answers.insert(key, answer.clone());
+    let text = answer.to_string();
+    answers().keep(flush, changes, key, text);
     Ok(answer)
 }
 
@@ -540,6 +592,37 @@ mod tests {
             }
             _ => assert_eq!(got, want, "{at}"),
         }
+    }
+
+    #[test]
+    fn answers_are_kept_until_the_rollups_change_and_within_their_room() {
+        let mut a = Answers::default();
+        let text = |a: &Answers, flush, key| a.get(flush, key).map(|text| text.to_string());
+        a.keep(None, 0, "empty".into(), "{}".into());
+        assert_eq!(text(&a, None, "empty").as_deref(), Some("{}"));
+        // A flush: the answers before it go, and one that comes late is not kept.
+        a.keep(Some("f1"), 0, "x".into(), "1".into());
+        assert_eq!((text(&a, None, "empty"), text(&a, Some("f1"), "x").as_deref()), (None, Some("1")));
+        a.keep(None, 0, "y".into(), "0".into());
+        a.keep(Some("f1"), 0, "x".into(), "1".into());
+        assert_eq!((a.texts.len(), a.bytes), (1, ANSWER + 2), "two may have asked for the same at once");
+        assert_eq!(text(&a, Some("f2"), "x"), None, "not for rollups newer than it");
+        // Days built again: neither the answers of before nor one begun before is given.
+        let begun = a.changes;
+        a.changed();
+        a.keep(Some("f1"), begun, "x".into(), "1".into());
+        assert_eq!((text(&a, Some("f1"), "x"), a.bytes), (None, 0));
+        a.keep(Some("f1"), a.changes, "x".into(), "2".into());
+        assert_eq!(text(&a, Some("f1"), "x").as_deref(), Some("2"));
+        // The room: forty of 104 KB fit, whatever is asked for.
+        for n in 0..500 {
+            a.keep(Some("f1"), a.changes, format!("{n}"), "x".repeat(104_000));
+            assert!(a.bytes <= ANSWERS_MAX, "{n}: {}", a.bytes);
+        }
+        assert_eq!(a.bytes, a.texts.iter().map(|(key, text)| ANSWER + key.len() + text.len()).sum::<usize>());
+        assert!(a.texts.len() > 10 && text(&a, Some("f1"), "499").is_some());
+        a.keep(Some("f1"), a.changes, "large".into(), "x".repeat(ANSWERS_MAX));
+        assert_eq!(text(&a, Some("f1"), "large"), None);
     }
 
     /// Overview and realtime from the rollups answer what the exact path does:
@@ -617,6 +700,9 @@ mod tests {
             overview(&mut reader.try_clone().unwrap(), dir.path(), o, now).unwrap()
         };
         let (got, want) = (ask(false, "previous_period"), ask(true, "previous_period"));
+        let again: Value = serde_json::from_str(&got.to_string()).unwrap();
+        assert_eq!(again.to_string(), got.to_string(), "one kept as text is given as it was");
+        assert_eq!(ask(false, "previous_period"), got);
         assert_eq!((got["estimated"].clone(), want["estimated"].clone()), (json!(true), json!(false)));
         assert!(got["totals"]["visitors"].as_i64().unwrap() > 0, "{got}");
         close(&got["totals"], &want["totals"], "totals");
