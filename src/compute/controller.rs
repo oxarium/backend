@@ -1638,6 +1638,9 @@ async fn switch(
     d: &DeploymentRow,
     services: &[DeploymentServiceRow],
 ) -> AppResult<()> {
+    if d.app_source_id.is_some() {
+        containers::give(conn, cx.state, &world.env, d.id).await?;
+    }
     cx.nodes.extend(forget_images(conn, d).await?);
     // What it has waited for is the app's now. This locks the server of it: before any instance.
     let restored = if d.app_source_id.is_some() { restores::take_place(conn, d.id).await? } else { None };
