@@ -26,6 +26,7 @@ pub mod spec;
 pub mod terminal;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -334,6 +335,21 @@ pub async fn load_auth_certificate(state: &AppState) -> Result<(), String> {
     let auth = &state.config.auth;
     let files = auth.tls_cert_file.as_deref().zip(auth.tls_key_file.as_deref());
     load_certificate(state, files, auth.domain.as_deref(), OperatorOrigin::Auth).await
+}
+
+/// The CA that the installer has made for its self-signed certificate `cert` lies beside it. Clients of the server trust
+/// it, and new ones ask for it after a restore. An operator's own certificate has none.
+pub fn own_ca(cert: &Path) -> Option<Vec<u8>> {
+    let path = cert.with_file_name("ca.pem");
+    match std::fs::read(&path) {
+        Ok(ca) => Some(ca),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(file = %path.display(), error = %e, "the server's own CA cannot be read");
+            }
+            None
+        }
+    }
 }
 
 async fn load_certificate(

@@ -21,6 +21,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{RecoveryKey, bundle, format, retention, tables};
+use crate::compute::own_ca;
 use crate::config::Config;
 use crate::db::s3::S3Client;
 use crate::pool::Db;
@@ -519,21 +520,6 @@ struct Operator {
     cert: Vec<u8>,
     key: Vec<u8>,
     ca: Option<Vec<u8>>,
-}
-
-/// The CA that the installer made for its self-signed certificate lies beside it. Clients of the
-/// server trust it, and new ones ask for it after a restore. An operator's own certificate has none.
-fn own_ca(cert: &Path) -> Option<Vec<u8>> {
-    let path = cert.with_file_name("ca.pem");
-    match std::fs::read(&path) {
-        Ok(ca) => Some(ca),
-        Err(e) => {
-            if e.kind() != io::ErrorKind::NotFound {
-                tracing::warn!(file = %path.display(), error = %e, "the CA is not in this backup");
-            }
-            None
-        }
-    }
 }
 
 /// Seals the bundle into `out`; gives back `out` and the object's length.

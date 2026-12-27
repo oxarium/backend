@@ -8,8 +8,10 @@
 //! are computed here, digests and names are validated, the configuration
 //! file and the migrations go through the same checks as an API request.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,19 +19,20 @@ use bytes::Bytes;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use url::Url;
 use uuid::Uuid;
 
 use crate::compute::builders::{self, CannotBuild, Limits};
 use crate::compute::model::DeploymentNeeds;
 use crate::compute::needs::Wants;
-use crate::compute::{config, logs};
+use crate::compute::{config, hostnames, logs};
 use crate::crypto::{Aad, sha256};
 use crate::db::s3::S3Client;
 use crate::error::{AppError, AppResult};
 use crate::fleet::model::DesiredInstance;
 use crate::git::push::{clipped, is_sha};
 use crate::objects::keys::{ARTIFACTS, ARTIFACTS_MAX};
-use crate::repo::builds::{BuildRow, InstanceBuild};
+use crate::repo::builds::{BuildRow, InstanceBuild, Place};
 use crate::repo::{self, audit::Resource};
 use crate::service::deployments::{Built, BuiltService, builds_unavailable, no_bucket};
 use crate::service::previews::is_branch;
@@ -113,9 +116,50 @@ fn artifacts_key(deployment_id: Uuid) -> String {
     format!("{ARTIFACTS}{deployment_id}.tar.zst")
 }
 
+/// How a build on `node` finds this server. A CA of its own is trusted beside the usual ones. Where the edge is on the
+/// same node, the names that a build meets lead there at once: from the inside of a network with address translation
+/// their public address often leads nowhere. An operator's own certificate may belong to something in front of the
+/// server: then they go the usual way.
+async fn found_here(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    node: Uuid,
+    source: &Value,
+) -> AppResult<(Option<String>, BTreeMap<String, Ipv4Addr>)> {
+    let (c, mut hosts) = (&state.config.compute, BTreeMap::new());
+    let ca = c.tls_cert_file.as_deref().and_then(|cert| crate::compute::own_ca(Path::new(cert)));
+    let ca = ca.and_then(|ca| String::from_utf8(ca).ok());
+    if c.tls_cert_file.is_some() && ca.is_none() {
+        return Ok((ca, hosts));
+    }
+    let edge = repo::domains::edge_address_of(&mut *conn, node).await?.and_then(|address| address.parse().ok());
+    if let Some(edge) = edge.filter(|_| state.config.public_edge_port == 443) {
+        let apps = format!("*.{}", c.apps_domain.as_deref().unwrap_or_default());
+        let registry = format!("https://{}", c.registry_host.as_deref().unwrap_or_default());
+        for url in [registry.as_str(), source.get("url").and_then(Value::as_str).unwrap_or_default()] {
+            // With a port of its own it is another server, or another way in.
+            let url = Url::parse(url).ok().filter(|url| url.scheme() == "https" && url.port().is_none());
+            let Some(name) = url.as_ref().and_then(Url::domain) else { continue };
+            if state.config.console_host().as_deref() == Some(name)
+                || hostnames::covered_by(std::slice::from_ref(&apps), name)
+                || repo::domains::is_active(&mut *conn, name).await?
+            {
+                hosts.insert(name.to_owned(), edge);
+            }
+        }
+    }
+    Ok((ca, hosts))
+}
+
 /// The stored spec of a build instance: everything but the secrets
 /// ([`inject`] adds those when the node asks).
-async fn spec(conn: &mut sqlx::PgConnection, state: &AppState, b: &BuildRow, l: &Limits) -> AppResult<Value> {
+async fn spec(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    b: &BuildRow,
+    node: &Place,
+    l: &Limits,
+) -> AppResult<Value> {
     let c = &state.config.compute;
     let registry = c.registry_host.as_deref().unwrap_or_default();
     let project = repo::projects::get(&mut *conn, b.project_id).await?.ok_or_else(AppError::not_found)?;
@@ -138,7 +182,7 @@ async fn spec(conn: &mut sqlx::PgConnection, state: &AppState, b: &BuildRow, l: 
     } else {
         json!({ "type": "archive", "sha256": b.source["sha256"] })
     };
-    Ok(json!({
+    let mut spec = json!({
         "image": c.builder_image,
         "deployment_id": b.deployment_id,
         "source": source,
@@ -153,7 +197,18 @@ async fn spec(conn: &mut sqlx::PgConnection, state: &AppState, b: &BuildRow, l: 
         },
         "weights": { "cpu": l.weight, "io": l.weight },
         "timeout_s": c.build_timeout.as_secs(),
-    }))
+    });
+    // An older agent refuses what it does not know.
+    if builders::knows_git(node) {
+        let (ca, hosts) = found_here(conn, state, node.id, &b.source).await?;
+        if ca.is_some() {
+            spec["ca"] = json!(ca);
+        }
+        if !hosts.is_empty() {
+            spec["hosts"] = json!(hosts);
+        }
+    }
+    Ok(spec)
 }
 
 fn is_git(stored: &Value) -> bool {
@@ -318,7 +373,7 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
             nodes.retain(|node| any || builders::knows_git(node));
             if let Some((node, limits)) = builders::room(c, &nodes) {
                 let (node_id, location) = (node.id, builders::location(node));
-                let spec = spec(&mut tx, state, &b, &limits).await?;
+                let spec = spec(&mut tx, state, &b, node, &limits).await?;
                 let instance_id = Uuid::now_v7();
                 repo::builds::insert_instance(
                     &mut *tx,

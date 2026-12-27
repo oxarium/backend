@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use commands::{logs, stands_in};
-use common::agent::SimAgent;
+use common::agent::{SimAgent, new_key};
 use common::{Auth, Resp, TestApp, User, never_comes};
 use data_encoding::HEXLOWER;
 use http::{Method, Request, StatusCode};
@@ -48,6 +48,10 @@ impl Server {
 
     /// With this agent and so much memory. Nobody has said whether it builds.
     async fn of(version: &str, memory_mib: i64) -> Self {
+        Self::with(version, memory_mib, &[]).await
+    }
+
+    async fn with(version: &str, memory_mib: i64, settings: &[(&str, &str)]) -> Self {
         let app = TestApp::spawn_with(|env| {
             for (name, value) in [
                 ("APPS_DOMAIN", "apps.example.test"),
@@ -55,8 +59,11 @@ impl Server {
                 ("REGISTRY_HOST", "registry.example.test"),
                 ("BUILDER_IMAGE", "registry.example/oxarium-builder:1"),
                 ("BUILD_RATE_PER_HOUR", "100"),
-            ] {
-                env.insert(name.to_owned(), value.to_owned());
+            ]
+            .iter()
+            .chain(settings)
+            {
+                env.insert((*name).to_owned(), (*value).to_owned());
             }
         })
         .await;
@@ -371,6 +378,7 @@ async fn a_server_without_a_bucket_builds_it() {
     });
     assert_eq!(spec["source"], source);
     assert!(spec.get("artifacts_url").is_none() && spec["push"]["token"].is_string(), "{spec}");
+    assert!(spec.get("ca").is_none() && spec.get("hosts").is_none(), "everybody finds this server");
     assert_eq!(stands_in(app, "OPENSSH PRIVATE KEY").await, Vec::<String>::new());
 
     // What opens the repository is there until the builder has it. Then the deployment shows what it took, and the
@@ -445,6 +453,62 @@ async fn a_server_without_a_bucket_builds_it() {
     let audit = app.get(&format!("/v1/workspaces/{}/audit", s.owner.workspace_id), &s.owner.auth).await.text;
     assert_eq!(audit.matches("repository.host_key_forgotten").count(), 1, "{audit}");
     assert!(!logs().text().contains("OPENSSH PRIVATE KEY"));
+}
+
+/// A server at home often has made its certificates itself, and from the inside its names lead nowhere. A repository may
+/// be in one of its own apps.
+#[tokio::test]
+async fn a_build_finds_a_server_that_nobody_else_knows() {
+    const CONSOLE: &str = "console.example.test";
+    let (dir, key) = (std::env::temp_dir().join(format!("oxarium-test-{}", Uuid::now_v7().simple())), new_key());
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["*.apps.example.test".to_owned()]).unwrap().self_signed(&key);
+    let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    std::fs::write(at("cert.pem"), cert.unwrap().pem()).unwrap();
+    std::fs::write(at("key.pem"), key.serialize_pem()).unwrap();
+    std::fs::write(at("ca.pem"), "the CA of this server").unwrap();
+    let (cert, key, console) = (at("cert.pem"), at("key.pem"), format!("https://{CONSOLE}"));
+    let settings = [
+        ("APPS_TLS_CERT_FILE", cert.as_str()),
+        ("APPS_TLS_KEY_FILE", key.as_str()),
+        ("PUBLIC_DASHBOARD_URL", console.as_str()),
+        ("CONSOLE_UPSTREAMS", "10.90.0.1:8080"),
+        ("REGISTRY_HOST", CONSOLE),
+    ];
+    let s = &Server::with("0.8.0-sim", 8192, &settings).await;
+    let here = s.node.join_body("", "")["advertise_address"].clone();
+    let own = "git-p4k9x2m7qa.apps.example.test";
+    for (address, hosts) in [
+        (ADDRESS.to_owned(), json!({ (CONSOLE): here })),
+        (format!("https://{own}/acme/shop"), json!({ (CONSOLE): here, (own): here })),
+        (format!("https://{own}:8443/acme/shop"), json!({ (CONSOLE): here })),
+    ] {
+        s.put(json!({ "provider": "git", "url": address })).await.assert(StatusCode::OK, "");
+        s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
+        let build = s.build().await.expect("a build");
+        assert_eq!(
+            (&build["spec"]["ca"], &build["spec"]["hosts"]),
+            (&json!("the CA of this server"), &hosts),
+            "{address}"
+        );
+        s.says(&build, "stopped", json!({ "phase": "building", "services": [], "failure": "build_failed" })).await;
+    }
+
+    // One that an operator has given may belong to something in front of the server.
+    std::fs::remove_file(at("ca.pem")).unwrap();
+    assert_eq!(s.build().await, None);
+    s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    assert!(build["spec"].get("ca").is_none() && build["spec"].get("hosts").is_none(), "{build}");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Those that it gets for its names everybody trusts, and the way to it is the same.
+    let s = &Server::with("0.8.0-sim", 8192, &settings[2..]).await;
+    s.put(json!({ "provider": "git", "url": ADDRESS })).await.assert(StatusCode::OK, "");
+    s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    assert!(build["spec"].get("ca").is_none(), "{build}");
+    assert_eq!(build["spec"]["hosts"], json!({ (CONSOLE): here }));
 }
 
 /// The rest of a server does not wait for a build whose link is gone.

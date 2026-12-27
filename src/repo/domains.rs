@@ -289,6 +289,28 @@ pub async fn edge_addresses(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx
     .await
 }
 
+/// The address of this node, when an HTTP router runs on it.
+pub async fn edge_address_of(db: impl PgExecutor<'_>, node: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT n.advertise_address FROM nodes n \
+          WHERE n.id = $1 \
+            AND EXISTS (SELECT 1 FROM instances i JOIN system_workloads w ON w.id = i.workload_id \
+                         WHERE i.node_id = n.id AND w.name = $2)",
+    )
+    .bind(node)
+    .bind(crate::compute::ROUTER_WORKLOAD)
+    .fetch_optional(db)
+    .await
+}
+
+/// Whether the HTTP routers serve a service at this hostname.
+pub async fn is_active(db: impl PgExecutor<'_>, hostname: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM domains WHERE hostname = $1 AND status = 'active')")
+        .bind(hostname)
+        .fetch_one(db)
+        .await
+}
+
 /// A service of the project that takes requests, with whether it runs in
 /// the environment: (name, kind, runtime exists).
 pub async fn service_in_environment(
