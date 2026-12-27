@@ -148,9 +148,11 @@ pub async fn draw_month(
     month: BillingMonth,
     now: OffsetDateTime,
 ) -> AppResult<bool> {
-    let view = usage::month(&state.db, workspace_id, month, true, now).await?;
-    let plans = usage::plans(&state.db).await?;
-    let periods = usage::periods(&state.db, workspace_id).await?;
+    let mut conn = state.db.acquire().await?;
+    let view = usage::month(&mut conn, workspace_id, month, true, now).await?;
+    let plans = usage::plans(&mut *conn).await?;
+    let periods = usage::periods(&mut *conn, workspace_id).await?;
+    conn.done();
     // The plan now, or for a past month the plan in force at its last moment.
     let end = month.last_day().next_day().unwrap_or(month.last_day()).midnight().assume_offset(super::WIB);
     let at = if now < end { now } else { end - time::Duration::seconds(1) };

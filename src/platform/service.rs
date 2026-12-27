@@ -291,7 +291,7 @@ pub async fn change_plan(
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
     let name = lock_workspace(&mut tx, workspace_id).await?;
-    let periods = usage::periods(&state.db, workspace_id).await?;
+    let periods = usage::periods(&mut *tx, workspace_id).await?;
     let current = usage::plan_at(&periods, now).to_owned();
     if current == "enterprise" {
         return Err(AppError::new(
@@ -395,7 +395,10 @@ pub async fn workspace_usage(
             .filter(|m| *m <= BillingMonth::containing(now))
             .ok_or_else(|| AppError::field("month", "invalid_format"))?,
     };
-    Ok(usage::month(&state.db, workspace_id, month, state.config.platform.enabled, now).await?)
+    let mut conn = state.db.acquire().await?;
+    let usage = usage::month(&mut conn, workspace_id, month, state.config.platform.enabled, now).await?;
+    conn.done();
+    Ok(usage)
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -437,7 +440,7 @@ pub async fn invoices(state: &AppState, caller: &Caller, workspace_id: Uuid) -> 
     .await?)
 }
 
-pub(crate) async fn invoice_row(db: &crate::pool::Db, id: Uuid) -> AppResult<Invoice> {
+pub(crate) async fn invoice_row(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> AppResult<Invoice> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {INVOICE_COLUMNS} FROM platform_invoices WHERE id = $1")))
         .bind(id)
         .fetch_optional(db)
@@ -600,7 +603,7 @@ pub async fn admin_set_plan(
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
     let name = lock_workspace(&mut tx, workspace_id).await?;
-    let from = usage::plan_at(&usage::periods(&state.db, workspace_id).await?, now).to_owned();
+    let from = usage::plan_at(&usage::periods(&mut *tx, workspace_id).await?, now).to_owned();
     start_plan_at(&mut tx, workspace_id, wanted, now).await?;
     if wanted == "enterprise" {
         // Billed by contract: no paid period, nothing pending, never renewed or suspended.
@@ -649,7 +652,7 @@ pub async fn admin_void(state: &AppState, caller: &Caller, id: Uuid, req: VoidRe
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
-        invoice_row(&state.db, id).await?;
+        invoice_row(&mut *tx, id).await?;
         return Err(AppError::conflict(ErrorCode::Conflict, "Only an open invoice can be voided."));
     };
     let audit = AuditCtx::from_caller(caller);
@@ -700,7 +703,7 @@ pub async fn invoice_due(state: &AppState, now: OffsetDateTime) -> Result<usize,
         .await?;
         let audit = AuditCtx::system();
         for (workspace_id, name) in workspaces {
-            let month = usage::month(&state.db, workspace_id, target, true, now).await?;
+            let month = usage::month(&mut tx, workspace_id, target, true, now).await?;
             if month.total_idr == 0 {
                 continue;
             }

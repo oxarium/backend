@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
+use sqlx::{PgConnection, PgExecutor};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
@@ -319,7 +320,7 @@ pub fn plan_at(periods: &[Period], at: OffsetDateTime) -> &str {
         .map_or("free", |p| p.plan.as_str())
 }
 
-pub async fn plans(db: &crate::pool::Db) -> Result<Vec<PlanRow>, sqlx::Error> {
+pub async fn plans(db: impl PgExecutor<'_>) -> Result<Vec<PlanRow>, sqlx::Error> {
     let rows: Vec<PlanRow> = sqlx::query_as(
         "SELECT plan, tier, price_idr, price_usd, price_per, included, unit_prices, unit_prices_usd, \
                 fee_rate::float8 AS fee_rate \
@@ -330,7 +331,7 @@ pub async fn plans(db: &crate::pool::Db) -> Result<Vec<PlanRow>, sqlx::Error> {
     Ok(rows.into_iter().map(PlanRow::priced).collect())
 }
 
-pub async fn periods(db: &crate::pool::Db, workspace_id: Uuid) -> Result<Vec<Period>, sqlx::Error> {
+pub async fn periods(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<Period>, sqlx::Error> {
     sqlx::query_as("SELECT plan, starts_at, ends_at FROM workspace_plans WHERE workspace_id = $1 ORDER BY starts_at")
         .bind(workspace_id)
         .fetch_all(db)
@@ -340,7 +341,7 @@ pub async fn periods(db: &crate::pool::Db, workspace_id: Uuid) -> Result<Vec<Per
 /// The month's usage and lines. `enabled`: platform billing is on (otherwise `self_host`,
 /// quantities only). The current month is counted up to now (`estimate`).
 pub async fn month(
-    db: &crate::pool::Db,
+    conn: &mut PgConnection,
     workspace_id: Uuid,
     month: BillingMonth,
     enabled: bool,
@@ -351,7 +352,7 @@ pub async fn month(
     let estimate = today <= month.last_day();
     let currency: String = sqlx::query_scalar("SELECT COALESCE(currency, 'IDR') FROM workspaces WHERE id = $1")
         .bind(workspace_id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?
         .unwrap_or_else(|| "IDR".to_owned());
     let last = if estimate { today } else { month.last_day() };
@@ -364,7 +365,7 @@ pub async fn month(
     .bind(workspace_id)
     .bind(first)
     .bind(month.last_day())
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let derived: Vec<(Uuid, String, f64)> = sqlx::query_as(
         "SELECT c.project_id, 'analytics_events', sum(c.events)::float8 \
@@ -388,7 +389,7 @@ pub async fn month(
     .bind(workspace_id)
     .bind(first)
     .bind(month.last_day())
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
 
     let mut totals: BTreeMap<&str, f64> = BTreeMap::new();
@@ -412,7 +413,7 @@ pub async fn month(
     let names: BTreeMap<Uuid, String> =
         sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM projects WHERE id = ANY($1)")
             .bind(per_project.keys().copied().collect::<Vec<_>>())
-            .fetch_all(db)
+            .fetch_all(&mut *conn)
             .await?
             .into_iter()
             .collect();
@@ -430,11 +431,11 @@ pub async fn month(
         .collect();
 
     let as_of: Option<OffsetDateTime> =
-        sqlx::query_scalar("SELECT sampled_at FROM platform_meter_state").fetch_one(db).await?;
+        sqlx::query_scalar("SELECT sampled_at FROM platform_meter_state").fetch_one(&mut *conn).await?;
 
     let (meters, lines, total_idr) = if enabled {
-        let all = plans(db).await?;
-        let periods = periods(db, workspace_id).await?;
+        let all = plans(&mut *conn).await?;
+        let periods = periods(&mut *conn, workspace_id).await?;
         let find = |name: &str| all.iter().find(|p| p.plan == name);
         let free = find("free").cloned().unwrap_or_else(PlanRow::self_host);
         let mut days: Vec<(&PlanRow, f64)> = Vec::new();
@@ -465,7 +466,7 @@ pub async fn month(
         (meters, Vec::new(), 0)
     };
 
-    let credit = if enabled { Some(credit_view(db, workspace_id, &month.to_string()).await?) } else { None };
+    let credit = if enabled { Some(credit_view(conn, workspace_id, &month.to_string()).await?) } else { None };
     Ok(WorkspaceUsage {
         workspace_id,
         month: month.to_string(),
@@ -480,17 +481,17 @@ pub async fn month(
     })
 }
 
-async fn credit_view(db: &crate::pool::Db, workspace_id: Uuid, month: &str) -> Result<CreditView, sqlx::Error> {
+async fn credit_view(conn: &mut PgConnection, workspace_id: Uuid, month: &str) -> Result<CreditView, sqlx::Error> {
     let (balance, last_topup): (i64, Option<i64>) =
         sqlx::query_as("SELECT credit_idr, credit_last_topup FROM workspaces WHERE id = $1")
             .bind(workspace_id)
-            .fetch_one(db)
+            .fetch_one(&mut *conn)
             .await?;
     let drawn: Vec<(String, i64)> =
         sqlx::query_as("SELECT meter, amount FROM credit_draws WHERE workspace_id = $1 AND month = $2")
             .bind(workspace_id)
             .bind(month)
-            .fetch_all(db)
+            .fetch_all(conn)
             .await?;
     Ok(CreditView { balance, last_topup, drawn: drawn.into_iter().collect() })
 }
