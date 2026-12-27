@@ -21,8 +21,9 @@ pub struct BuildRow {
     pub instance_state: Option<String>,
     pub queued_at: Option<OffsetDateTime>,
     pub started_at: Option<OffsetDateTime>,
-    /// The deployment's status.
+    /// The deployment's status, and the commit it shows.
     pub status: String,
+    pub git: Option<Value>,
 }
 
 pub struct NewBuild<'a> {
@@ -72,7 +73,7 @@ pub async fn lock(conn: &mut PgConnection, deployment_id: Uuid) -> Result<Option
     sqlx::query_as(
         "SELECT b.deployment_id, b.workspace_id, b.project_id, b.environment_id, b.source, b.state, \
                 b.location, b.instance_id, b.node_id, b.artifacts_key, b.report, b.instance_state, \
-                b.queued_at, b.started_at, d.status \
+                b.queued_at, b.started_at, d.status, d.git \
          FROM builds b JOIN deployments d ON d.id = b.deployment_id \
          WHERE b.deployment_id = $1 FOR UPDATE OF b",
     )
@@ -101,14 +102,35 @@ pub async fn set_queued(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<
     .map(|r| r.rows_affected() == 1)
 }
 
-/// Nodes a build may run on with the builds they run now: `builder` nodes,
-/// and `system` nodes when allowed.
-pub async fn nodes(db: impl PgExecutor<'_>, system: bool) -> Result<Vec<(Uuid, String, i64)>, sqlx::Error> {
+/// A node that a build may run on.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Place {
+    pub id: Uuid,
+    pub pool: String,
+    pub agent_version: Option<String>,
+    /// The builds it runs now.
+    pub running: i64,
+}
+
+/// Nodes a build may run on: `builder` nodes, and `system` nodes when allowed.
+pub async fn nodes(db: impl PgExecutor<'_>, system: bool) -> Result<Vec<Place>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT n.id, n.pool, (SELECT count(*) FROM instances i WHERE i.node_id = n.id AND i.kind = 'build') \
+        "SELECT n.id, n.pool, n.agent_version, \
+                (SELECT count(*) FROM instances i WHERE i.node_id = n.id AND i.kind = 'build') AS running \
          FROM nodes n WHERE n.status = 'ready' AND n.health = 'healthy' \
            AND (n.pool = 'builder' OR ($1 AND n.pool = 'system')) \
-         ORDER BY (n.pool = 'builder') DESC, 3, n.id",
+         ORDER BY (n.pool = 'builder') DESC, running, n.id",
+    )
+    .bind(system)
+    .fetch_all(db)
+    .await
+}
+
+/// The versions of the agents on such nodes, also of those that are not healthy at the moment.
+pub async fn agent_versions(db: impl PgExecutor<'_>, system: bool) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT agent_version FROM nodes \
+         WHERE status = 'ready' AND (pool = 'builder' OR ($1 AND pool = 'system'))",
     )
     .bind(system)
     .fetch_all(db)
@@ -148,13 +170,14 @@ pub async fn delete_instance(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sq
     sqlx::query("DELETE FROM instances WHERE id = $1 AND kind = 'build'").bind(id).execute(db).await.map(|_| ())
 }
 
+/// `artifacts_key`: where the builder puts what it leaves behind. `None`: its node brings it.
 pub async fn set_building(
     db: impl PgExecutor<'_>,
     deployment_id: Uuid,
     instance_id: Uuid,
     node_id: Uuid,
     location: &str,
-    artifacts_key: &str,
+    artifacts_key: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE builds SET state = 'building', instance_id = $2, node_id = $3, location = $4, artifacts_key = $5, \
@@ -170,8 +193,45 @@ pub async fn set_building(
     .map(|_| ())
 }
 
+/// What a build has left behind, brought by the node that runs it. `false`: that node runs no such build.
+pub async fn put_artifacts(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    node_id: Uuid,
+    packed: &[u8],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE builds SET artifacts = $3 \
+         WHERE deployment_id = $1 AND node_id = $2 AND state = 'building' AND artifacts_key IS NULL",
+    )
+    .bind(deployment_id)
+    .bind(node_id)
+    .bind(packed)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+pub async fn artifacts(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT artifacts FROM builds WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .fetch_optional(db)
+        .await
+        .map(Option::flatten)
+}
+
+/// The commit that a deployment shows.
+pub async fn set_git(db: impl PgExecutor<'_>, deployment_id: Uuid, git: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET git = $2 WHERE id = $1")
+        .bind(deployment_id)
+        .bind(git)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 pub async fn finish(db: impl PgExecutor<'_>, deployment_id: Uuid, state: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE builds SET state = $2, finished_at = now() WHERE deployment_id = $1")
+    sqlx::query("UPDATE builds SET state = $2, finished_at = now(), artifacts = NULL WHERE deployment_id = $1")
         .bind(deployment_id)
         .bind(state)
         .execute(db)
@@ -202,6 +262,16 @@ pub async fn record_report(
     .map(|r| r.rows_affected() == 1)
 }
 
+/// The console says of a build what its builder would: it has not come to run.
+pub async fn report_failure(db: impl PgExecutor<'_>, instance_id: Uuid, report: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE builds SET report = $2 WHERE instance_id = $1 AND state = 'building'")
+        .bind(instance_id)
+        .bind(report)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// What a node's `build` instances need injected into their specs.
 #[derive(Debug, sqlx::FromRow)]
 pub struct InstanceBuild {
@@ -209,11 +279,12 @@ pub struct InstanceBuild {
     pub project_id: Uuid,
     pub source: Value,
     pub artifacts_key: Option<String>,
+    pub report: Option<Value>,
 }
 
 pub async fn of_instances(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<InstanceBuild>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT instance_id, project_id, source, artifacts_key FROM builds \
+        "SELECT instance_id, project_id, source, artifacts_key, report FROM builds \
          WHERE instance_id = ANY($1) AND state = 'building'",
     )
     .bind(ids)

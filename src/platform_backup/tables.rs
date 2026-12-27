@@ -112,6 +112,7 @@ pub const SAVED: &[&str] = &[
     "environments",
     "fleet_ca",
     "fleet_state",
+    "git_links",
     "github_deliveries",
     "github_installations",
     "imports",

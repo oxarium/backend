@@ -1,0 +1,597 @@
+//! Repositories linked by their address (compute.md "Any other Git"): the link and what opens it, builds from it on
+//! one server that has no bucket, and the messages about pushes.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "common/commands.rs"]
+mod commands;
+mod common;
+
+use std::time::Duration;
+
+use axum::body::Body;
+use commands::{logs, stands_in};
+use common::agent::SimAgent;
+use common::{Auth, Resp, TestApp, User, never_comes};
+use data_encoding::HEXLOWER;
+use http::{Method, Request, StatusCode};
+use oxarium_backend::compute::{self, builds, controller};
+use oxarium_backend::fleet::scheduler;
+use oxarium_backend::service::git;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const WORKER: &str = "[services.jobs]\nkind = \"worker\"\nstart = \"node worker.js\"\n";
+const ADDRESS: &str = "https://git.example.com/acme/shop";
+const SHA: &str = "da1560886d4f094c3e6c9ef40349f7d38b5d27d7";
+/// A key of a Git server, with what `ssh-keygen -l` says of it.
+const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4";
+const FINGERPRINT: &str = "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg";
+const GITHUBS: &str = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+
+/// One server without a bucket: it runs the console, its agent and the builds.
+struct Server {
+    app: TestApp,
+    owner: User,
+    node: SimAgent,
+    project: Uuid,
+    production: Uuid,
+}
+
+impl Server {
+    async fn start() -> Self {
+        Self::with_agent("0.8.0-sim").await
+    }
+
+    async fn with_agent(version: &str) -> Self {
+        let app = TestApp::spawn_with(|env| {
+            for (name, value) in [
+                ("APPS_DOMAIN", "apps.example.test"),
+                ("HTTP_ROUTER_IMAGE", "registry.example/http-router:0.4.0"),
+                ("REGISTRY_HOST", "registry.example.test"),
+                ("BUILDER_IMAGE", "registry.example/oxarium-builder:1"),
+                ("BUILD_ON_SYSTEM_NODE", "true"),
+                ("BUILD_RATE_PER_HOUR", "100"),
+            ] {
+                env.insert(name.to_owned(), value.to_owned());
+            }
+        })
+        .await;
+        let owner = app.setup_owner().await;
+        let fleet = app.start_fleet().await;
+        compute::startup(&app.state).await.unwrap();
+        let token = app.join_token(&owner.auth, "system").await.body["token"].as_str().unwrap().to_owned();
+        let mut node = app.agent(&fleet);
+        node.version = version.to_owned();
+        node.join(&token, "server-1").await.assert(201, "");
+        node.report(0, json!([]), json!([])).await.assert(200, "");
+        while scheduler::run_pass(&app.state, true).await.unwrap().skipped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (project, production) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+        Self { app, owner, node, project, production }
+    }
+
+    fn at(&self, rest: &str) -> String {
+        format!("/v1/projects/{}/repository{rest}", self.project)
+    }
+
+    async fn put(&self, wanted: Value) -> Resp {
+        self.app.put(&self.at(""), &self.owner.auth, wanted).await
+    }
+
+    /// Links the repository `wanted`; answers with the link, its id, and the secret that proves a push.
+    async fn linked(&self, wanted: Value) -> (Value, Uuid, String) {
+        let r = self.put(wanted).await;
+        r.assert(StatusCode::OK, "");
+        let secret = r.body["webhook_secret"].as_str().unwrap_or_default().to_owned();
+        (r.body.clone(), id_in(&r.body), secret)
+    }
+
+    async fn link(&self) -> Value {
+        let r = self.app.get(&self.at(""), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    async fn refused(&self, wanted: Value, field: &str, code: &str) {
+        let r = self.put(wanted.clone()).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        let errors = r.body["errors"].as_array().unwrap();
+        assert!(
+            errors.iter().any(|e| e["field"] == field && e["code"] == code),
+            "{field} {code}: {wanted}: {}",
+            r.text
+        );
+    }
+
+    /// The project's guide for agents.
+    async fn guide(&self) -> String {
+        let r = self.app.get(&format!("/v1/projects/{}/agents.md", self.project), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.text
+    }
+
+    async fn deploy(&self, source: Value) -> Resp {
+        let path = format!("/v1/environments/{}/deployments", self.production);
+        self.app.post(&path, &self.owner.auth, json!({ "source": source })).await
+    }
+
+    async fn deployment(&self, id: Uuid) -> Value {
+        let r = self.app.get(&format!("/v1/deployments/{id}"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    /// The deployments of an environment, the newest first.
+    async fn deployments(&self, environment: Uuid) -> Vec<Value> {
+        let r = self.app.get(&format!("/v1/environments/{environment}/deployments"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body["data"].as_array().unwrap().clone()
+    }
+
+    async fn previews(&self) -> Vec<Value> {
+        let r = self.app.get(&format!("/v1/projects/{}/environments", self.project), &self.owner.auth).await;
+        r.body["data"].as_array().unwrap().iter().filter(|e| e["kind"] == "preview").cloned().collect()
+    }
+
+    /// The build that the server has to do now.
+    async fn build(&self) -> Option<Value> {
+        builds::run(&self.app.state).await;
+        let desired = self.node.desired(0, 0).await;
+        desired.assert(200, "");
+        desired.body["instances"].as_array().unwrap().iter().find(|i| i["kind"] == "build").cloned()
+    }
+
+    /// The server says how that build goes.
+    async fn says(&self, build: &Value, state: &str, block: Value) {
+        let generation = self.node.desired(0, 0).await.body["generation"].as_i64().unwrap();
+        let said = json!({
+            "id": build["id"], "generation": build["generation"], "state": state, "restarts": 0, "build": block,
+        });
+        self.node.report(generation, json!([said]), json!([])).await.assert(200, "");
+    }
+
+    /// A message to the address of a link, as a Git host sends one: no session, no `Origin`.
+    async fn tells(&self, link: Uuid, headers: &[(&str, &str)], body: impl Into<Body>) -> Resp {
+        let mut req = Request::builder().method(Method::POST).uri(format!("/webhooks/git/{link}"));
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        self.app.send(req.body(body.into()).unwrap()).await
+    }
+
+    /// A push as GitLab tells it.
+    async fn pushed(&self, link: Uuid, secret: &str, branch: &str, sha: &str) -> Resp {
+        let said = json!({
+            "object_kind": "push", "ref": format!("refs/heads/{branch}"), "after": sha, "user_name": "Alice",
+            "project": { "default_branch": "main" }, "commits": [{ "id": sha, "message": "Fix the cart" }],
+        });
+        let headers = [("x-gitlab-event", "Push Hook"), ("x-gitlab-token", secret)];
+        self.tells(link, &headers, said.to_string()).await
+    }
+
+    async fn deployed(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM deployments").fetch_one(&self.app.owner_db).await.unwrap()
+    }
+}
+
+/// The id of a link, which stands in the address of its webhook.
+fn id_in(link: &Value) -> Uuid {
+    let url = link["git"]["webhook"]["url"].as_str().unwrap();
+    let id = url.strip_prefix("http://localhost:5180/webhooks/git/").unwrap_or_else(|| panic!("{url}"));
+    id.parse().unwrap()
+}
+
+fn signature(secret: &str, body: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    HEXLOWER.encode(&mac.finalize().into_bytes())
+}
+
+fn commit(n: u8) -> String {
+    format!("{n:02x}").repeat(20)
+}
+
+fn tar_zst(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 512];
+    out[..name.len()].copy_from_slice(name.as_bytes());
+    out[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+    out[156] = b'0';
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(512) * 512 + 1024, 0);
+    ruzstd::encoding::compress_to_vec(out.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+#[tokio::test]
+async fn a_repository_is_linked_by_its_address() {
+    let _ = logs();
+    let s = &Server::start().await;
+    let (app, owner) = (&s.app, &s.owner.auth);
+    let ws = s.owner.workspace_id;
+    let meta = app.get("/v1/meta", &Auth::None).await;
+    let features = meta.body["features"].as_array().unwrap();
+    assert!(features.contains(&json!("git")) && !features.contains(&json!("builds")), "{}", meta.text);
+    app.get(&s.at(""), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // What is no address, and what does not go together.
+    for (url, code) in [
+        (Value::Null, "required"),
+        (json!("shop"), "invalid_format"),
+        (json!("http://git.example.com/acme/shop"), "invalid_format"),
+        (json!("https://me:secret@git.example.com/acme/shop"), "credentials_in_url"),
+        (json!("https://10.0.0.7/acme/shop"), "private_address"),
+    ] {
+        s.refused(json!({ "provider": "git", "url": url }), "url", code).await;
+    }
+    let with = |more: Value| {
+        let mut wanted = json!({ "provider": "git", "url": ADDRESS });
+        wanted.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        wanted
+    };
+    s.refused(with(json!({ "auth": "password" })), "auth", "invalid_value").await;
+    s.refused(with(json!({ "url": "git@git.example.com:acme/shop", "auth": "token" })), "auth", "invalid_value").await;
+    s.refused(with(json!({ "url": "https://git.example.com:3000/a/b", "auth": "key" })), "url", "ssh_address_required")
+        .await;
+    s.refused(with(json!({ "auth": "token" })), "token", "required").await;
+    s.refused(with(json!({ "token": "it" })), "token", "invalid_value").await;
+    s.refused(with(json!({ "auth": "token", "token": "it", "username": "a:b" })), "username", "invalid_format").await;
+    s.refused(with(json!({ "production_branch": "bad branch" })), "production_branch", "invalid_format").await;
+    s.refused(with(json!({ "previews": "pull_requests" })), "previews", "invalid_value").await;
+    s.refused(json!({ "provider": "svn", "url": ADDRESS }), "provider", "invalid_value").await;
+    app.get(&s.at(""), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Admins do it, and only people.
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let (_, token) = app.create_token(owner, ws, &["deployments:write", "projects:read"], None).await;
+    for who in [&developer, &token] {
+        app.put(&s.at(""), who, with(json!({}))).await.assert(StatusCode::FORBIDDEN, "forbidden");
+        app.post_empty(&s.at("/webhook-secret"), who).await.assert(StatusCode::FORBIDDEN, "forbidden");
+        app.delete(&s.at("/host-key"), who).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    }
+
+    // A private one, opened by a key that is made here.
+    let private = json!({ "provider": "git", "url": "git@git.example.com:acme/shop.git" });
+    let (link, id, secret) = s.linked(private.clone()).await;
+    assert_eq!(link["provider"], "git");
+    assert_eq!(link["repository"], "acme/shop");
+    assert_eq!((&link["installation_id"], &link["production_branch"]), (&Value::Null, &Value::Null), "{link}");
+    assert_eq!(link["previews"], "off");
+    assert_eq!(link["linked_by"]["type"], "account");
+    let by_address = &link["git"];
+    assert_eq!(by_address["url"], "ssh://git@git.example.com/acme/shop.git");
+    assert_eq!((&by_address["auth"], &by_address["username"]), (&json!("key"), &Value::Null));
+    let public_key = by_address["public_key"].as_str().unwrap();
+    assert!(public_key.starts_with("ssh-ed25519 AAAA") && public_key.ends_with(" oxarium-shop"), "{public_key}");
+    assert!(by_address["host_key"].is_null() && by_address["webhook"]["last_at"].is_null(), "{link}");
+    assert!(secret.starts_with("oxw_") && secret.len() == 47, "a secret of 256 bits");
+    let seen = app.get(&s.at(""), &developer).await;
+    assert_eq!(seen.body["git"], *by_address);
+    assert!(!seen.text.contains("webhook_secret") && !seen.text.contains(&secret), "{}", seen.text);
+
+    // The same repository again keeps its key, its address and its secret, however it is reached.
+    let (again, same, none) = s.linked(json!({ "provider": "git", "url": ADDRESS, "auth": "key" })).await;
+    assert_eq!((same, again["git"]["public_key"].as_str(), none.as_str()), (id, Some(public_key), ""));
+    // A password is for the server it was given for.
+    let wanted = with(json!({ "auth": "token", "token": "glpat-of-the-shop", "production_branch": "trunk" }));
+    let (link, same, _) = s.linked(wanted).await;
+    assert_eq!((same, link["production_branch"].as_str()), (id, Some("trunk")));
+    assert_eq!((&link["git"]["username"], &link["git"]["public_key"]), (&json!("git"), &Value::Null));
+    let (link, ..) = s.linked(with(json!({ "auth": "token", "username": "bot", "previews": "all_branches" }))).await;
+    assert_eq!((&link["git"]["username"], &link["production_branch"]), (&json!("bot"), &json!("trunk")), "{link}");
+    let moved = "https://git.example.com:3000/acme/shop";
+    s.refused(json!({ "provider": "git", "url": moved, "auth": "token" }), "token", "required").await;
+    assert_eq!(s.link().await["git"]["url"], ADDRESS);
+
+    // Another repository has nothing of the first one. The large hosts are known.
+    let (link, other, second) = s.linked(json!({ "provider": "git", "url": "git@github.com:acme/site" })).await;
+    assert!(other != id && second != secret && link["git"]["public_key"].as_str() != Some(public_key), "{link}");
+    let known = json!({ "type": "ssh-ed25519", "fingerprint": GITHUBS, "learned": false });
+    assert_eq!((&link["git"]["host_key"], &link["production_branch"]), (&known, &Value::Null));
+    s.tells(id, &[("authorization", &format!("Bearer {secret}"))], "").await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Another secret ends the one before.
+    let made = app.post_empty(&s.at("/webhook-secret"), owner).await;
+    made.assert(StatusCode::CREATED, "");
+    let third = made.body["secret"].as_str().unwrap().to_owned();
+    assert_eq!(made.body["url"], link["git"]["webhook"]["url"]);
+    let ping = |secret: &str| {
+        let proof = format!("Bearer {secret}");
+        async move { s.tells(other, &[("authorization", &proof), ("x-github-event", "ping")], "{}").await }
+    };
+    ping(&second).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    ping(&third).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(s.link().await["git"]["webhook"]["last_result"], "ignored");
+
+    // Nothing of it is written down anywhere as it is.
+    for what in ["glpat-of-the-shop", &secret, &second, &third] {
+        assert_eq!(stands_in(app, what).await, Vec::<String>::new(), "{what}");
+        assert!(!logs().text().contains(what), "{what} in the logs");
+    }
+
+    app.delete(&s.at(""), &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    for _ in 0..2 {
+        app.delete(&s.at(""), owner).await.assert(StatusCode::NO_CONTENT, "");
+        app.get(&s.at(""), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    }
+    app.post_empty(&s.at("/webhook-secret"), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.delete(&s.at("/host-key"), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    ping(&third).await.assert(StatusCode::NOT_FOUND, "not_found");
+    s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CONFLICT, "repository_not_linked");
+    let audit = app.get(&format!("/v1/workspaces/{ws}/audit"), owner).await.text;
+    for action in ["repository.linked", "repository.webhook_secret_made", "repository.unlinked"] {
+        assert!(audit.contains(action), "{action} in {audit}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_a_bucket_builds_it() {
+    let _ = logs();
+    let s = &Server::start().await;
+    let app = &s.app;
+    s.linked(json!({ "provider": "git", "url": "git@git.example.com:acme/shop.git" })).await;
+    for bad in [json!({ "sha": "abc" }), json!({ "branch": "bad branch" })] {
+        let mut source = json!({ "type": "git" });
+        source.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        s.deploy(source).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+
+    // Nobody knows its branch yet: the builder takes the repository's own one.
+    let r = s.deploy(json!({ "type": "git" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    assert_eq!((&r.body["trigger"], &r.body["source"]["type"]), (&json!("api"), &json!("git")));
+    assert_eq!(r.body["git"]["repository"], "acme/shop");
+    assert!(r.body["git"]["sha"].is_null() && r.body["git"]["branch"].is_null(), "{}", r.text);
+    let build = s.build().await.expect("a build");
+    let spec = &build["spec"];
+    let private_key = spec["source"]["ssh"]["private_key"].as_str().unwrap().to_owned();
+    assert!(private_key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+    let source = json!({
+        "type": "git", "clone_url": "ssh://git@git.example.com/acme/shop.git",
+        "ssh": { "private_key": private_key, "host_keys": null },
+    });
+    assert_eq!(spec["source"], source);
+    assert!(spec.get("artifacts_url").is_none() && spec["push"]["token"].is_string(), "{spec}");
+    assert_eq!(stands_in(app, "OPENSSH PRIVATE KEY").await, Vec::<String>::new());
+
+    // What opens the repository is there until the builder has it. Then the deployment shows what it took, and the
+    // link knows the branch and the server.
+    s.says(&build, "running", json!({ "phase": "fetching", "services": [], "failure": null })).await;
+    assert_eq!(s.build().await.unwrap()["spec"]["source"], source);
+    let took = json!({
+        "sha": SHA, "branch": "trunk", "message": "Fix the cart\n", "author": "Alice", "host_key": HOST_KEY,
+    });
+    s.says(&build, "running", json!({ "phase": "building", "services": [], "failure": null, "source": took })).await;
+    let spec = s.build().await.unwrap()["spec"].clone();
+    assert_eq!(spec["source"], json!({ "type": "git", "clone_url": "ssh://git@git.example.com/acme/shop.git" }));
+    let d = s.deployment(id).await;
+    let git = json!({
+        "repository": "acme/shop", "sha": SHA, "branch": "trunk", "message": "Fix the cart", "author": "Alice",
+        "pull_request": null,
+    });
+    assert_eq!((&d["status"], &d["git"]), (&json!("building"), &git));
+    let link = s.link().await;
+    assert_eq!(link["production_branch"], "trunk");
+    let learned = json!({ "type": "ssh-ed25519", "fingerprint": FINGERPRINT, "learned": true });
+    assert_eq!(link["git"]["host_key"], learned);
+
+    // The server brings what the build leaves behind.
+    let brings = |deployment: Uuid, bytes: Vec<u8>| async move {
+        s.node.bring(&format!("/agent/v1/builds/{deployment}/artifacts"), bytes).await
+    };
+    brings(Uuid::now_v7(), vec![1]).await.assert(404, "not_found");
+    brings(id, tar_zst("oxarium.toml", WORKER.as_bytes())).await.assert(204, "");
+    let digest = format!("sha256:{}", "5e".repeat(32));
+    let done = json!({ "phase": "done", "failure": null, "source": took, "services": [
+        { "name": "jobs", "state": "succeeded", "builder": "node", "runtime": "container", "digest": digest,
+          "image_bytes": 81234567, "start": "node worker.js", "duration_ms": 84211 }
+    ]});
+    s.says(&build, "stopped", done).await;
+    assert_eq!(s.build().await, None, "the build is over");
+    brings(id, vec![1]).await.assert(404, "not_found");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM builds WHERE artifacts IS NOT NULL")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "what it left behind is taken");
+    let mut status = Value::Null;
+    for _ in 0..12 {
+        for _ in 0..20 {
+            if !controller::run_pass(&app.state).await.unwrap().more {
+                break;
+            }
+        }
+        status = s.deployment(id).await["status"].take();
+        if status == "ready" {
+            break;
+        }
+        let desired = s.node.desired(0, 0).await.body;
+        s.node.report_running(&desired).await.assert(200, "");
+    }
+    assert_eq!(status, "ready", "{}", s.deployment(id).await);
+
+    // The next one goes to that branch and to that server only; a commit can be asked for by name.
+    s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
+    let build = s.build().await.unwrap();
+    let source = &build["spec"]["source"];
+    assert_eq!((&source["branch"], &source["ssh"]["host_keys"]), (&json!("trunk"), &json!([HOST_KEY])), "{source}");
+    s.deploy(json!({ "type": "git", "sha": SHA })).await.assert(StatusCode::CREATED, "");
+    let source = &s.build().await.unwrap()["spec"]["source"];
+    assert_eq!((&source["sha"], source.get("branch")), (&json!(SHA), None), "{source}");
+    // Its server has another key now: a person says that this is right.
+    for _ in 0..2 {
+        app.delete(&s.at("/host-key"), &s.owner.auth).await.assert(StatusCode::NO_CONTENT, "");
+    }
+    assert!(s.link().await["git"]["host_key"].is_null());
+    let audit = app.get(&format!("/v1/workspaces/{}/audit", s.owner.workspace_id), &s.owner.auth).await.text;
+    assert_eq!(audit.matches("repository.host_key_forgotten").count(), 1, "{audit}");
+    assert!(!logs().text().contains("OPENSSH PRIVATE KEY"));
+}
+
+/// The rest of a server does not wait for a build whose link is gone.
+#[tokio::test]
+async fn a_build_without_its_link_fails_alone() {
+    let s = &Server::start().await;
+    let (app, owner) = (&s.app, &s.owner.auth);
+    s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    let r = s.deploy(json!({ "type": "git" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    assert_eq!(build["spec"]["source"], json!({ "type": "git", "clone_url": ADDRESS }));
+    app.delete(&s.at(""), owner).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(s.build().await, None);
+    builds::run(&app.state).await;
+    let d = s.deployment(r.id_at("/id")).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("source_fetch_failed")), "{d}");
+    let desired = s.node.desired(0, 0).await;
+    desired.assert(200, "");
+    assert!(!desired.body["instances"].as_array().unwrap().is_empty(), "what else the server runs is still there");
+
+    // One that has its source goes on without the link.
+    s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    s.says(&build, "running", json!({ "phase": "building", "services": [], "failure": null })).await;
+    app.delete(&s.at(""), owner).await.assert(StatusCode::NO_CONTENT, "");
+    let source = s.build().await.expect("it goes on")["spec"]["source"].clone();
+    assert_eq!(source, json!({ "type": "git", "clone_url": ADDRESS }));
+}
+
+#[tokio::test]
+async fn an_older_agent_builds_from_no_other_git() {
+    let s = &Server::with_agent("0.7.0-sim").await;
+    let meta = s.app.get("/v1/meta", &Auth::None).await;
+    assert!(!meta.body["features"].as_array().unwrap().contains(&json!("git")), "{}", meta.text);
+    let link = json!({ "provider": "git", "url": ADDRESS });
+    s.put(link).await.assert(StatusCode::CONFLICT, "builds_unavailable");
+}
+
+#[tokio::test]
+async fn pushes_are_deployed() {
+    let s = &Server::start().await;
+    let (_, link, secret) = s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    let bearer = format!("Bearer {secret}");
+    let latest = |environment: Uuid| async move { s.deployments(environment).await[0].clone() };
+
+    // Without the secret nothing is looked up, and nothing is read.
+    let push =
+        json!({ "ref": "refs/heads/main", "after": SHA, "repository": { "default_branch": "main" } }).to_string();
+    let signed = signature(&secret, &push);
+    let wrong = signature("another", &push);
+    s.tells(link, &[("x-gitlab-event", "Push Hook")], never_comes())
+        .await
+        .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    s.tells(link, &[("x-gitlab-token", "another")], never_comes())
+        .await
+        .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    for (event, proof, given) in [
+        ("x-github-event", "x-hub-signature-256", format!("sha256={wrong}")),
+        ("x-gitea-event", "x-gitea-signature", wrong),
+    ] {
+        s.tells(link, &[(event, "push"), (proof, &given)], push.clone())
+            .await
+            .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    s.tells(Uuid::now_v7(), &[("x-gitlab-token", &secret)], never_comes())
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+    let large = vec![b' '; (1 << 20) + 1];
+    assert_eq!(s.tells(link, &[("authorization", &bearer)], large).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+    s.tells(link, &[("authorization", &bearer)], "not JSON").await.assert(StatusCode::BAD_REQUEST, "");
+    assert_eq!(s.deployed().await, 0);
+    assert!(s.link().await["git"]["webhook"]["last_at"].is_null(), "nothing has come yet");
+    let guide = s.guide().await;
+    assert!(
+        guide.contains(&format!("## Deploying\n\nThe project is built from `{ADDRESS}`, its default branch.")),
+        "{guide}"
+    );
+    assert!(guide.contains("Its host does not tell the server of a push yet"), "{guide}");
+
+    // A push to production's branch, which its host names.
+    let r = s.pushed(link, &secret, "main", SHA).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let d = latest(s.production).await;
+    assert_eq!((&r.body, &d["trigger"]), (&json!({ "deployment_id": d["id"] }), &json!("git_push")));
+    let git = json!({
+        "repository": "acme/shop", "sha": SHA, "branch": "main", "message": "Fix the cart", "author": "Alice",
+        "pull_request": null,
+    });
+    assert_eq!((&d["git"], &d["created_by"]["type"]), (&git, &json!("system")), "{d}");
+    let source = s.build().await.unwrap()["spec"]["source"].clone();
+    let expected = json!({ "type": "git", "clone_url": ADDRESS, "branch": "main", "expected": SHA });
+    assert_eq!(source, expected, "the code comes from the repository, not from the message");
+    let webhook = s.link().await["git"]["webhook"].clone();
+    assert!(webhook["last_at"].is_string() && webhook["last_result"] == "deployed", "{webhook}");
+    assert!(s.guide().await.contains("A push to it is deployed by itself"), "the guide for agents knows of it");
+    // The same again, by the same host or another one, is nothing new.
+    s.pushed(link, &secret, "main", SHA).await.assert(StatusCode::NO_CONTENT, "");
+    let gitea = [("x-gitea-event", "push"), ("x-gitea-signature", signed.as_str())];
+    s.tells(link, &gitea, push.clone()).await.assert(StatusCode::NO_CONTENT, "");
+    // Neither are other branches while there are no previews, tags, and whatever else a host tells.
+    s.pushed(link, &secret, "cart", &commit(1)).await.assert(StatusCode::NO_CONTENT, "");
+    let tag = json!({ "ref": "refs/tags/v1", "after": SHA }).to_string();
+    let proof = format!("sha256={}", signature(&secret, &tag));
+    let github = [("x-github-event", "push"), ("x-hub-signature-256", proof.as_str())];
+    s.tells(link, &github, tag).await.assert(StatusCode::NO_CONTENT, "");
+    let issue = [("x-gitlab-event", "Issue Hook"), ("x-gitlab-token", secret.as_str())];
+    s.tells(link, &issue, "{}").await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(s.deployed().await, 1);
+
+    // A script names nothing: production's newest commit.
+    let r = s.tells(link, &[("authorization", &bearer)], Body::empty()).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    let d = latest(s.production).await;
+    assert_eq!((&r.body["deployment_id"], &d["git"]["sha"]), (&d["id"], &Value::Null), "{d}");
+
+    // Every branch has a preview until it is gone.
+    s.linked(json!({ "provider": "git", "url": ADDRESS, "production_branch": "main", "previews": "all_branches" }))
+        .await;
+    s.pushed(link, &secret, "feature/cart", &commit(2)).await.assert(StatusCode::ACCEPTED, "");
+    s.pushed(link, &secret, "feature/cart", &commit(3)).await.assert(StatusCode::ACCEPTED, "");
+    let previews = s.previews().await;
+    assert_eq!((previews.len(), &previews[0]["name"]), (1, &json!("feature-cart")), "{previews:?}");
+    let preview: Uuid = previews[0]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(latest(preview).await["git"]["sha"], commit(3));
+    assert_eq!(s.deployments(preview).await.len(), 2);
+    s.pushed(link, &secret, "feature/cart", &"0".repeat(40)).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(s.previews().await, Vec::<Value>::new());
+    // Production stays, also when its branch goes.
+    let before = s.deployed().await;
+    s.pushed(link, &secret, "main", &"0".repeat(40)).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(s.deployed().await, before);
+}
+
+/// Whoever pushes faster than the server may deploy loses nothing: the newest commit has its turn a little later.
+#[tokio::test]
+async fn too_many_pushes_wait() {
+    let s = &Server::start().await;
+    let (_, link, secret) = s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    s.app.state.limits.git_push_link.check_n(&link, git::AT_ONCE).unwrap();
+    for n in 1..4 {
+        let r = s.pushed(link, &secret, "main", &commit(n)).await;
+        r.assert(StatusCode::ACCEPTED, "");
+        assert_eq!(r.body, json!({ "deployment_id": null }));
+    }
+    git::catch_up(&s.app.state).await.unwrap();
+    assert_eq!(s.deployed().await, 0, "it is not its turn yet");
+    let mut deployed = 0;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        git::catch_up(&s.app.state).await.unwrap();
+        deployed = s.deployed().await;
+        if deployed > 0 {
+            break;
+        }
+    }
+    assert_eq!(deployed, 1);
+    let source = s.build().await.unwrap()["spec"]["source"].clone();
+    assert_eq!(
+        source,
+        json!({ "type": "git", "clone_url": ADDRESS }),
+        "the newest commit of the repository's own branch"
+    );
+    git::catch_up(&s.app.state).await.unwrap();
+    assert_eq!(s.deployed().await, 1);
+}

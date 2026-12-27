@@ -58,6 +58,7 @@ pub mod domains;
 pub mod enduser;
 pub mod environments;
 pub mod fleet;
+pub mod git;
 pub mod github;
 pub mod imports;
 pub mod invitations;

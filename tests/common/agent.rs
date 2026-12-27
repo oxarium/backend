@@ -116,8 +116,6 @@ impl Conn {
     }
 
     pub async fn send(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<AgentResp, AgentError> {
-        let started = Instant::now();
-        self.sender.ready().await.map_err(AgentError::Http)?;
         let mut req = hyper::Request::builder().method(method).uri(path).header("host", "localhost");
         let payload = match body {
             Some(value) => {
@@ -126,8 +124,13 @@ impl Conn {
             }
             None => Bytes::new(),
         };
-        let response =
-            self.sender.send_request(req.body(Full::new(payload)).unwrap()).await.map_err(AgentError::Http)?;
+        self.ask(req.body(Full::new(payload)).unwrap()).await
+    }
+
+    async fn ask(&mut self, req: hyper::Request<Full<Bytes>>) -> Result<AgentResp, AgentError> {
+        let started = Instant::now();
+        self.sender.ready().await.map_err(AgentError::Http)?;
+        let response = self.sender.send_request(req).await.map_err(AgentError::Http)?;
         let status = response.status().as_u16();
         let retry_after =
             response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
@@ -213,6 +216,13 @@ impl SimAgent {
 
     pub async fn call(&self, method: &str, path: &str, body: Option<&Value>) -> AgentResp {
         self.try_call(method, path, body).await.unwrap_or_else(|e| panic!("{method} {path}: {e:?}"))
+    }
+
+    /// `PUT`s some bytes.
+    pub async fn bring(&self, path: &str, bytes: Vec<u8>) -> AgentResp {
+        let req = hyper::Request::builder().method("PUT").uri(path).header("host", "localhost");
+        let req = req.body(Full::new(Bytes::from(bytes))).unwrap();
+        self.conn().await.unwrap().ask(req).await.unwrap_or_else(|e| panic!("PUT {path}: {e:?}"))
     }
 
     pub fn join_body(&self, token: &str, hostname: &str) -> Value {

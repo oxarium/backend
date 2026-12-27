@@ -113,32 +113,6 @@ pub async fn repositories(
     Ok(Json(found))
 }
 
-pub async fn get_link(
-    State(state): State<AppState>,
-    Auth(caller): Auth,
-    Path(project_id): Path<String>,
-) -> AppResult<impl IntoResponse> {
-    Ok(Json(github::get_link(&state, &caller, path_id(&project_id)?).await?))
-}
-
-pub async fn put_link(
-    State(state): State<AppState>,
-    Auth(caller): Auth,
-    Path(project_id): Path<String>,
-    ApiJson(req): ApiJson<github::LinkRepositoryRequest>,
-) -> AppResult<impl IntoResponse> {
-    Ok(Json(github::put_link(&state, &caller, path_id(&project_id)?, req).await?))
-}
-
-pub async fn delete_link(
-    State(state): State<AppState>,
-    Auth(caller): Auth,
-    Path(project_id): Path<String>,
-) -> AppResult<StatusCode> {
-    github::delete_link(&state, &caller, path_id(&project_id)?).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// The longest of the header lines that a notice of GitHub's is read by: a longer one is not GitHub's.
 const HEADER_MAX: usize = 256;
 

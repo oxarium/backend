@@ -178,8 +178,12 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             "/v1/projects/{project_id}/repository",
-            get(handlers::github::get_link).put(handlers::github::put_link).delete(handlers::github::delete_link),
+            get(handlers::repository::get_link)
+                .put(handlers::repository::put_link)
+                .delete(handlers::repository::delete_link),
         )
+        .route("/v1/projects/{project_id}/repository/webhook-secret", post(handlers::repository::new_webhook_secret))
+        .route("/v1/projects/{project_id}/repository/host-key", delete(handlers::repository::forget_host_key))
         .route("/v1/workspaces/{workspace_id}/alerts", get(handlers::alerts::list))
         .route("/v1/workspaces/{workspace_id}/alerts/{alert_id}/acknowledge", post(handlers::alerts::acknowledge))
         .route(
@@ -204,6 +208,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/status/incidents/{incident_id}/updates", post(handlers::status::add_update))
         .route("/alerts/confirm", get(handlers::alerts::confirm_page).post(handlers::alerts::confirm))
         .route("/webhooks/github", post(handlers::github::webhook))
+        .route("/webhooks/git/{link_id}", post(handlers::repository::webhook))
         .route("/v1/admin/overview", get(admin::overview))
         .route("/v1/admin/nodes", get(admin::list_nodes))
         .route("/v1/admin/nodes/{node_id}", get(admin::get_node))

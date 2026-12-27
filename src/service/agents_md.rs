@@ -13,6 +13,7 @@ use crate::domain::ApprovalAction;
 use crate::error::{AppError, AppResult};
 use crate::principal::Caller;
 use crate::service::billing::products;
+use crate::service::repository::{self, RepositoryLink};
 use crate::service::{attributes, compute, databases, enduser_auth, environments, ledgers, projects, variables};
 use crate::state::AppState;
 
@@ -56,6 +57,33 @@ fn plain(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().replace(['<', '>'], "")
 }
 
+/// Where the project's code comes from, and what brings the next version of it here.
+fn deploying(link: &RepositoryLink) -> String {
+    let from = match &link.git {
+        Some(git) => code(&git.url),
+        None => format!("{} on GitHub", code(&link.repository)),
+    };
+    let branch = match &link.production_branch {
+        Some(branch) => format!("branch {}", code(branch)),
+        None => "its default branch".to_owned(),
+    };
+    // GitHub's app tells of every push. Any other host does once somebody has given it the address for that.
+    let told = link.git.as_ref().is_none_or(|git| git.webhook.last_at.is_some());
+    let mut md = format!("The project is built from {from}, {branch}. ");
+    md += if told {
+        "A push to it is deployed by itself; `oxa deploy --from-git` builds the newest commit once more."
+    } else {
+        "`oxa deploy --from-git` builds the newest commit on the server and releases it. Its host does not tell the \
+         server of a push yet: `oxa repository` shows the address that it has to call."
+    };
+    match link.previews.as_str() {
+        "all_branches" => md += " Every other branch gets a preview environment.",
+        "pull_requests" => md += " An open pull request gets a preview environment.",
+        _ => {}
+    }
+    md
+}
+
 pub async fn render(
     state: &AppState,
     caller: &Caller,
@@ -82,6 +110,7 @@ pub async fn render(
     let runtimes: Vec<Value> = optional(compute::list_runtimes(state, caller, env_id).await)?
         .map(|v| v.iter().map(json).collect())
         .unwrap_or_default();
+    let link = optional(repository::get_link(state, caller, project_id).await)?;
     let vars: Option<Vec<Value>> =
         optional(variables::list(state, caller, env_id).await)?.map(|v| v.iter().map(json).collect());
     let database: Option<Value> = optional(databases::list_for_project(state, caller, project_id).await)?
@@ -158,6 +187,10 @@ pub async fn render(
     }
     if !services.is_empty() {
         let _ = writeln!(md);
+    }
+
+    if let Some(link) = &link {
+        let _ = writeln!(md, "## Deploying\n\n{}\n", deploying(link));
     }
 
     if let Some(vars) = &vars {

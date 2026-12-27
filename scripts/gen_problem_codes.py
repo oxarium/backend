@@ -56,7 +56,7 @@ AGENT_ONLY = {
     "join_token_invalid", "client_certificate_required", "certificate_expired", "node_revoked", "other_console",
 }
 # CSRF exemptions of http/middleware.rs `csrf`.
-CSRF_EXEMPT = {"/webhooks/github", "/webhooks/telegram", "/v1/registry/token"}
+CSRF_EXEMPT = {"/webhooks/github", "/webhooks/git/{link_id}", "/webhooks/telegram", "/v1/registry/token"}
 
 # Codes the contract asserted before this pass (kept unless the code shows
 # them wrong).
