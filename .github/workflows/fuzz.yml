@@ -26,6 +26,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The whole server is one piece for the compiler here, and its checks for the fuzzer make that piece large.
+      - name: Room for the build
+        run: |
+          sudo fallocate -l 24G /swap-build
+          sudo chmod 600 /swap-build
+          sudo mkswap /swap-build > /dev/null
+          sudo swapon /swap-build
+          free -m
+          nohup bash -c 'while sleep 15; do free -m | awk "/Mem|Swap/ {printf \"%s %s of %s  \", \$1, \$3, \$2} END {print \"\"}"; done' > "$RUNNER_TEMP/memory.txt" 2>&1 &
       - name: Rust nightly and cargo-fuzz
         run: |
           rustup toolchain install nightly --profile minimal
@@ -44,6 +53,9 @@ jobs:
           mkdir -p fuzz/corpus/compose_plan
           awk '/^### /{n++; next} n{print > ("fuzz/corpus/compose_plan/" n)}' crates/compose/tests/corners.yml
           cargo +nightly fuzz run compose_plan -- -max_total_time=180 -timeout=10
+      - name: How much memory it took
+        if: always()
+        run: sort -k5 -n "$RUNNER_TEMP/memory.txt" | tail -n 3; wc -l < "$RUNNER_TEMP/memory.txt"; tail -n 60 "$RUNNER_TEMP/memory.txt"
       - name: What a crash left
         if: failure()
         run: ls -la fuzz/artifacts/*/ 2>/dev/null && for f in fuzz/artifacts/*/*; do echo "$f"; base64 -w0 "$f"; echo; done || true
