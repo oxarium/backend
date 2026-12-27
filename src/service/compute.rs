@@ -16,11 +16,11 @@ use crate::apps::restores::Lost;
 use crate::compute::config::{self, ServiceConfig};
 use crate::compute::model::{
     AdminUpdateRuntimeRequest, CreateServiceRequest, CronRun, ProjectSummary, RestartRequest, Service, ServiceInstance,
-    ServiceResources, ServiceRuntime, SummaryActivity, SummaryApprovals, SummaryCompute, SummaryDatabase,
+    ServiceList, ServiceResources, ServiceRuntime, SummaryActivity, SummaryApprovals, SummaryCompute, SummaryDatabase,
     SummaryDeployment, UpdateRuntimeRequest, UpdateServiceRequest,
 };
 use crate::compute::sizes::{self, Availability};
-use crate::compute::{controller, ensure_enabled, hostnames, release, spec};
+use crate::compute::{choice, controller, ensure_enabled, hostnames, release, spec};
 use crate::config::{ComputeConfig, Sandbox};
 use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind, ServiceMaker, ServiceTier};
 use crate::effects::Effects;
@@ -104,12 +104,14 @@ async fn service_access(state: &AppState, caller: &Caller, service_id: Uuid) -> 
     Ok((shown.row, shown.shown_project_id, access))
 }
 
-pub async fn list_services(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Vec<Service>> {
+pub async fn list_services(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<ServiceList> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ComputeRead, project.id)?;
     ensure_enabled(state)?;
     let rows = repo::compute::services_of_project(&state.db, project.id).await?;
-    Ok(rows.into_iter().map(service_view).collect())
+    let choice = repo::compute::newest_choice(&state.db, project.id).await?;
+    let found = choice.map(|choice| choice::not_running(choice, &rows)).unwrap_or_default();
+    Ok(ServiceList { data: rows.into_iter().map(service_view).collect(), found })
 }
 
 /// `POST /v1/projects/{id}/services`. The next build in production has it too, so a token waits for a yes.
