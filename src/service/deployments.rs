@@ -25,7 +25,7 @@ use crate::compute::model::{
 };
 use crate::compute::{ensure_enabled, spec};
 use crate::db::user_migrations;
-use crate::domain::{Actor, ActorType, DeploymentStatus, EnvironmentKind, ServiceKind};
+use crate::domain::{Actor, ActorType, ApprovalStatus, DeploymentStatus, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::models::AddonRef;
@@ -1497,20 +1497,33 @@ pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<De
             )
         });
     }
+    call_off(&mut tx, state, &audit, &env, &row, waits).await?.commit(state, tx).await?;
+    load_view(state, id).await
+}
+
+/// Ends a deployment that has not ended. `begun`: the controller may hold something for it, and that is given back.
+/// The caller holds its environment.
+pub(super) async fn call_off(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    row: &DeploymentRow,
+    begun: bool,
+) -> AppResult<Effects> {
     if let Some(approval_id) = row.approval_id {
         // Nothing is left to approve (approval rows are locked before deployment rows).
         let note = Some("The deployment was canceled.");
-        repo::approvals::decide(&mut *tx, approval_id, crate::domain::ApprovalStatus::Rejected, &audit.actor, note)
-            .await?;
+        repo::approvals::decide(&mut *conn, approval_id, ApprovalStatus::Rejected, &audit.actor, note).await?;
     }
     let mut effects = Effects { attention: vec![env.id], ..Effects::default() };
-    if waits {
-        effects.merge(crate::compute::controller::take_back(&mut tx, state, &env, &row).await?);
+    if begun {
+        effects.merge(crate::compute::controller::take_back(&mut *conn, state, env, row).await?);
     }
-    repo::compute::set_deployment_status(&mut *tx, id, &[row.status], DeploymentStatus::Canceled, None, None).await?;
-    audit_created(&mut tx, &audit, &env, &row, "deployment.canceled", json!({ "from_status": row.status })).await?;
-    effects.commit(state, tx).await?;
-    load_view(state, id).await
+    let canceled = DeploymentStatus::Canceled;
+    repo::compute::set_deployment_status(&mut *conn, row.id, &[row.status], canceled, None, None).await?;
+    audit_created(conn, audit, env, row, "deployment.canceled", json!({ "from_status": row.status })).await?;
+    Ok(effects)
 }
 
 /// Applies an approved `deployment.release`: the deployment continues with
