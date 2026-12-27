@@ -12,16 +12,19 @@
 //!   each day before its files change, and until it was built again. Only then is the tombstone
 //!   done (`done_at`), so nothing reads a rollup with an erased user in it, a crash in between
 //!   included.
-//! - A tombstone stays after its rewrite for 30 days: rows still arriving for the user are
-//!   stored but never shown.
+//! - A tombstone stays after its rewrite for 30 days: what still arrives for the user is
+//!   dropped before anything counts it ([`Gone`]).
 
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 
 use duckdb::{Connection, params};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::event::Incoming;
 use crate::query::flush_of;
 use crate::store::{events_dir, next_flush_id};
 
@@ -109,6 +112,46 @@ pub fn erased(conn: &Connection, env: Uuid) -> Result<Vec<String>, String> {
         .map_err(e("tombstones"))?;
     let rows = stmt.query_map([env.to_string()], |r| r.get(0)).map_err(e("tombstones"))?;
     rows.collect::<Result<_, _>>().map_err(e("tombstones"))
+}
+
+/// Who was erased, by environment: eight bytes for each, however long the ids are.
+#[derive(Default)]
+pub struct Gone {
+    key: RandomState,
+    users: HashSet<u64>,
+}
+
+impl Gone {
+    /// The users with a tombstone.
+    pub fn read(conn: &Connection) -> Result<Self, String> {
+        let mut gone = Self::default();
+        let mut stmt = conn.prepare("SELECT environment_id, user_id FROM tombstones").map_err(e("tombstones"))?;
+        let mut rows = stmt.query([]).map_err(e("tombstones"))?;
+        while let Some(row) = rows.next().map_err(e("tombstones"))? {
+            let (env, user): (String, String) =
+                (row.get(0).map_err(e("tombstones"))?, row.get(1).map_err(e("tombstones"))?);
+            gone.insert(&env, &user);
+        }
+        Ok(gone)
+    }
+
+    pub fn add(&mut self, r: &Erase) {
+        r.environment_ids.iter().for_each(|env| self.insert(&env.to_string(), &r.user_id));
+    }
+
+    fn insert(&mut self, env: &str, user: &str) {
+        let user = self.key.hash_one((env, user));
+        self.users.insert(user);
+    }
+
+    /// Whether this event is about somebody who was erased. The rest of its session stays: without
+    /// this event it is a visit that nobody is known to have made.
+    pub fn has(&self, event: &Incoming) -> bool {
+        !self.users.is_empty()
+            && event.user().is_some_and(|user| {
+                self.users.contains(&self.key.hash_one((event.environment_id.to_string().as_str(), user.as_str())))
+            })
+    }
 }
 
 /// Environments with a tombstone not yet rewritten, or with a day to build again.
@@ -369,8 +412,8 @@ mod tests {
         .unwrap()
     }
 
-    fn view(env: Uuid, at: &str, visitor: &str, user: Option<&str>) -> (crate::event::Incoming, i64) {
-        let event: crate::event::Incoming = serde_json::from_value(json!({
+    fn view(env: Uuid, at: &str, visitor: &str, user: Option<&str>) -> (Incoming, i64) {
+        let event: Incoming = serde_json::from_value(json!({
             "environment_id": env, "at": at, "name": "pageview", "visitor": visitor, "user_id": user, "path": "/"
         }))
         .unwrap();
@@ -436,6 +479,58 @@ mod tests {
         assert!(done(&reader, env));
         assert_eq!((numbers(&reader, &data, env, false), numbers(&reader, &data, env, true)), ([2; 3], [2; 3]));
         drop(w);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_arrives_late_for_somebody_erased_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = settings(dir.path());
+        let data = cfg.data_dir.clone();
+        let (env, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let (w, handle, reader) = crate::store::start(cfg.clone()).unwrap();
+        let request = Erase { workspace_id: None, user_id: "u1".into(), environment_ids: vec![env] };
+        assert_eq!(ask(&w, |tx| Job::Erase(request.clone(), tx)).await, Ok(false));
+        assert_eq!(ask(&w, |tx| Job::Rewrite(None, tx)).await, Ok(0));
+        assert!(done(&reader, env));
+
+        let now = time::OffsetDateTime::now_utc();
+        let just = (now - time::Duration::minutes(2)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        let batch = |hour: u8| {
+            let at = format!("2026-12-15T{hour:02}:00:00Z");
+            vec![
+                view(env, &at, "a", Some("u1")),
+                view(env, &at, "b", Some("u2")),
+                // As a row would name them.
+                view(env, &at, "c", Some("u1\u{7}")),
+                // Another environment's u1 is somebody else.
+                view(other, &at, "a", Some("u1")),
+                view(env, &just, "a", Some("u1")),
+            ]
+        };
+        assert_eq!(append(&w, batch(9)).await, 2);
+        assert_eq!(append(&w, vec![view(env, &just, "a", Some("u1"))]).await, 0);
+        assert_eq!(crate::live::realtime(env, now)["visitors_30m"], json!(0));
+        assert_eq!(ask(&w, Job::Flush).await, Ok(2));
+        assert_eq!((numbers(&reader, &data, env, false), numbers(&reader, &data, env, true)), ([1; 3], [1; 3]));
+        assert_eq!(numbers(&reader, &data, other, false), [1; 3]);
+        let billed: i64 = reader
+            .query_row(
+                "SELECT sum(events)::BIGINT FROM flush_counts WHERE environment_id = ?",
+                [env.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(billed, 1);
+
+        // It is known after a start too, and forgotten with the environment.
+        drop((w, reader));
+        handle.join().unwrap();
+        let (w, handle, reader) = crate::store::start(cfg).unwrap();
+        assert_eq!(append(&w, batch(11)).await, 2);
+        assert_eq!(ask(&w, |tx| Job::Drop(env, tx)).await, Ok(()));
+        assert_eq!(append(&w, batch(11)).await, 5);
+        drop((w, reader));
         handle.join().unwrap();
     }
 
@@ -547,9 +642,9 @@ mod tests {
             "the new file is read"
         );
         assert_eq!(ask(&w, |tx| Job::Erase(request.clone(), tx)).await, Ok(true), "a re-send learns it is done");
-        // Rows still arriving for u1 are stored and never shown.
+        // What still arrives for u1 is not kept.
         let late = vec![ev(env, "2026-12-15T11:00:00Z", "pageview", "d", Some("u1"))];
-        assert_eq!(append(&w, late).await, 1);
+        assert_eq!(append(&w, late).await, 0);
         assert_eq!(count(&mut conn, env)["pageviews"], json!(2));
 
         // Retention for this environment only, then a purge.
