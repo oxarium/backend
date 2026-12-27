@@ -95,6 +95,31 @@ pub async fn count(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<i64,
         .await
 }
 
+/// The add-ons of an environment, for who has to be where they are.
+#[derive(Clone, Copy, Debug, FromRow)]
+pub struct Beside {
+    /// The server where one of them has a disk, else a container. `None`: none of them has begun yet.
+    pub node_id: Option<Uuid>,
+}
+
+/// `None`: the environment has none.
+pub async fn beside(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<Beside>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH added AS (SELECT inside_id FROM addons WHERE environment_id = $1 AND removed_at IS NULL) \
+         SELECT COALESCE( \
+           (SELECT node_id FROM service_volumes \
+             WHERE environment_id IN (SELECT inside_id FROM added) AND node_id IS NOT NULL AND deleted_at IS NULL \
+             ORDER BY id LIMIT 1), \
+           (SELECT node_id FROM instances \
+             WHERE environment_id IN (SELECT inside_id FROM added) AND draining_since IS NULL \
+             ORDER BY id LIMIT 1)) AS node_id \
+         WHERE EXISTS (SELECT 1 FROM added)",
+    )
+    .bind(environment_id)
+    .fetch_optional(db)
+    .await
+}
+
 pub struct NewAddon<'a> {
     /// The project that it is inside, and its environment there ([`crate::repo::projects::insert_addon`]).
     pub id: Uuid,
