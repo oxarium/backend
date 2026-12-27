@@ -33,7 +33,9 @@ use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
-use crate::fleet::scheduler::{Placed, SchedNode, Share, most_room, place_app, place_apps, place_as, pool_of};
+use crate::fleet::scheduler::{
+    Placed, SchedNode, Share, most_room, place_app, place_apps, place_as, pool_of, servers_for,
+};
 use crate::fleet::{DISKS_SINCE, agent_knows};
 use crate::models::AddonRef;
 use crate::repo;
@@ -111,16 +113,26 @@ impl Capacity {
     }
 
     /// Places `count` instances of `spec` (what they count: [`Placed::of_instance`]) or none, on `home` only when they
-    /// have one ([`World::home`]). Those of a compose file have to, and those with a disk.
-    fn place(&mut self, count: usize, cpu: i64, memory: i64, spec: &Value, home: Option<Uuid>) -> Option<Vec<Uuid>> {
+    /// have one ([`World::home`]). Those of a compose file have to, and those with a disk. `had_one`: they had their
+    /// place already ([`servers_for`]).
+    fn place(
+        &mut self,
+        count: usize,
+        cpu: i64,
+        memory: i64,
+        spec: &Value,
+        home: Option<Uuid>,
+        had_one: bool,
+    ) -> Option<Vec<Uuid>> {
         let what = Placed::of_instance("container", None, spec);
+        let servers = servers_for(&self.nodes, had_one);
         let home = if goes_home(spec) { Some(home?) } else { home };
         let mut used = self.used.clone();
         let mut placed = Vec::with_capacity(count);
         for _ in 0..count {
             let node = match home {
-                Some(_) => place_app(&self.nodes, &used, cpu, memory, what, home),
-                None => place_as(&self.nodes, &used, Pool::Compute, cpu, memory, what, &[]),
+                Some(_) => place_app(&servers, &used, cpu, memory, what, home),
+                None => place_as(&servers, &used, Pool::Compute, cpu, memory, what, &[]),
             };
             let node = node.ok()?;
             let (cpu, memory) = self.counted(node, cpu, memory, what);
@@ -980,7 +992,9 @@ async fn release_command(
             value["health"] = Value::Null;
             value["sleep_after_s"] = Value::Null;
             value["schedule"] = Value::Null;
-            let Some(placed) = cap.place(1, cpu, memory, &value, world.home(cx, cap, &value)) else {
+            // Beside a version that serves it has a place where that one has its own: nobody could change it otherwise.
+            let home = world.home(cx, cap, &value);
+            let Some(placed) = cap.place(1, cpu, memory, &value, home, rt.deployment_id.is_some()) else {
                 repo::migrations::set_release_command(&mut *conn, d.id, &with_state("failed"), false).await?;
                 let detail = "no node has room for the release command";
                 return fail(conn, cx, cap, world, d, "insufficient_capacity", detail).await.map(Some);
@@ -1142,6 +1156,16 @@ async fn request_approval(
     Ok(())
 }
 
+/// What an instance of `rt` may use, `(cpu, memory)`.
+fn size_of(cx: &Cx<'_>, rt: &RuntimeRow, runtime: &str) -> (i64, i64) {
+    let compute = &cx.state.config.compute;
+    if runtime == spec::STATIC_RUNTIME {
+        (i64::from(compute.static_cpu_millis), compute.static_memory_bytes)
+    } else {
+        (i64::from(rt.cpu_millis), rt.memory_bytes)
+    }
+}
+
 /// The spec of an instance of `rt` as the deployment `deployment_id`
 /// defines it.
 #[allow(clippy::too_many_arguments)]
@@ -1157,12 +1181,7 @@ fn build_spec(
     git_sha: Option<&str>,
 ) -> (Value, i64, i64) {
     let compute = &cx.state.config.compute;
-    let is_static = runtime == spec::STATIC_RUNTIME;
-    let (cpu, memory) = if is_static {
-        (i64::from(compute.static_cpu_millis), compute.static_memory_bytes)
-    } else {
-        (i64::from(rt.cpu_millis), rt.memory_bytes)
-    };
+    let (cpu, memory) = size_of(cx, rt, runtime);
     let apps_domain = compute.apps_domain.as_deref().unwrap_or_default();
     let url = world.environment_url(apps_domain);
     let service_url = world.service_url(rt, apps_domain);
@@ -1196,7 +1215,7 @@ fn build_spec(
 }
 
 /// Places `count` instances of `rt` for `deployment_id`; `false` when they
-/// do not all fit (nothing is placed then).
+/// do not all fit (nothing is placed then). `had_one`: as for [`Capacity::place`].
 #[allow(clippy::too_many_arguments)]
 async fn place_instances(
     conn: &mut PgConnection,
@@ -1210,6 +1229,7 @@ async fn place_instances(
     runtime: &str,
     config: &ServiceConfig,
     git_sha: Option<&str>,
+    had_one: bool,
 ) -> AppResult<bool> {
     if count == 0 {
         return Ok(true);
@@ -1219,7 +1239,7 @@ async fn place_instances(
     let mounts = config.disks_of(&rt.service_name);
     spec::mount(&mut probe, &mounts.iter().map(|(_, folder)| (Uuid::nil(), &**folder)).collect::<Vec<_>>());
     let home = world.home(cx, cap, &probe);
-    let Some(placed) = cap.place(count, cpu, memory, &probe, home) else { return Ok(false) };
+    let Some(placed) = cap.place(count, cpu, memory, &probe, home, had_one) else { return Ok(false) };
     let mut sorted = placed.clone();
     sorted.sort();
     sorted.dedup();
@@ -1307,7 +1327,8 @@ async fn home(
         let known = disks.iter().find_map(|disk| disk.node_id);
         let known = known.or_else(|| world.instances.iter().find(there).map(|i| i.node_id));
         let known = known.or_else(|| world.beside(cap));
-        match known.map_or_else(|| place_apps(&cap.nodes, &cap.used, each), Ok) {
+        let servers = servers_for(&cap.nodes, world.env.active_deployment_id.is_some());
+        match known.map_or_else(|| place_apps(&servers, &cap.used, each), Ok) {
             Ok(node) => cx.home = Some(node),
             Err(code) => return Ok(Err(code)),
         }
@@ -1842,7 +1863,9 @@ async fn start_service(
     let mut strategy = Strategy::Rolling;
     let mut placed = false;
     if !asks_recreate {
-        placed = place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha()).await?;
+        // Beside what serves, only where there is room for both now.
+        placed =
+            place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha(), false).await?;
     }
     if !placed {
         let Some(chosen) = release::strategy(asks_recreate, !old.is_empty(), false) else { return Ok(false) };
@@ -1853,13 +1876,23 @@ async fn start_service(
         // Of a service without a route it only says that nobody starts the old set again ([`steady`]).
         repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
         cx.routes |= rt.kind.routed();
-        if !place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha()).await? {
+        let had_one = no_more_than(&old, count, size_of(cx, rt, runtime));
+        if !place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha(), had_one)
+            .await?
+        {
             return Ok(false);
         }
     }
     repo::compute::set_service_phase(&mut *conn, d.id, s.service_id, Phase::Starting.as_str(), Some(strategy.as_str()))
         .await?;
     Ok(true)
+}
+
+/// Whether `count` instances of this size, `(cpu, memory)`, take no more than these did.
+fn no_more_than(old: &[&AppInstanceRow], count: usize, (cpu, memory): (i64, i64)) -> bool {
+    let had = old.iter().fold((0, 0), |sum, i| (sum.0 + i.cpu_millis, sum.1 + i.memory_bytes));
+    let count = i64::try_from(count).unwrap_or(i64::MAX);
+    count.saturating_mul(cpu) <= had.0 && count.saturating_mul(memory) <= had.1
 }
 
 /// Steps 3 and 4: every runtime of the deployment serves the new set from
@@ -2199,6 +2232,7 @@ async fn steady(
                     runtime,
                     &config,
                     git_sha.as_deref(),
+                    true,
                 )
                 .await?;
             let message = (!placed).then_some(if disk_lost { DISK_LOST } else { "unschedulable" });

@@ -21,6 +21,7 @@
 //! - when fewer than `replicas` can be placed, the workload gets an
 //!   `unschedulable_reason` (what could be placed stays placed).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -155,6 +156,9 @@ pub struct SchedNode {
     pub health: NodeHealth,
     pub cpu_millis: i64,
     pub memory_bytes: i64,
+    /// The most that it has had since it joined ([`servers_for`]).
+    pub most_cpu_millis: i64,
+    pub most_memory_bytes: i64,
     /// Its agent knows `egress_to` ([`crate::fleet::EGRESS_TO_SINCE`]); an older one refuses the instance.
     pub knows_egress_to: bool,
     /// Its agent knows the containers of a compose file ([`crate::fleet::APPS_SINCE`]).
@@ -179,6 +183,23 @@ impl SchedNode {
     fn limits(&self) -> (i64, i64) {
         self.pool.placeable(1, self.cpu_millis, self.memory_bytes)
     }
+}
+
+/// The servers as somebody finds them who looks for a place. Whatever is new, or wants more than before, finds them with
+/// what they have. `had_one`: it takes no more than it had there already, or begins again after its version before has
+/// gone. That finds a server which has got smaller since then as it was: the server is overcommitted then, but nothing
+/// that ran there loses its place, and nobody the way to repair their app.
+pub fn servers_for(nodes: &[SchedNode], had_one: bool) -> Cow<'_, [SchedNode]> {
+    let has_less = |n: &SchedNode| n.cpu_millis < n.most_cpu_millis || n.memory_bytes < n.most_memory_bytes;
+    if !had_one || !nodes.iter().any(has_less) {
+        return Cow::Borrowed(nodes);
+    }
+    let as_it_was = |n: &SchedNode| SchedNode {
+        cpu_millis: n.cpu_millis.max(n.most_cpu_millis),
+        memory_bytes: n.memory_bytes.max(n.most_memory_bytes),
+        ..n.clone()
+    };
+    Cow::Owned(nodes.iter().map(as_it_was).collect())
 }
 
 #[derive(Clone, Debug)]
@@ -940,6 +961,8 @@ mod tests {
             health: NodeHealth::Healthy,
             cpu_millis: cpu,
             memory_bytes: memory,
+            most_cpu_millis: cpu,
+            most_memory_bytes: memory,
             knows_egress_to: true,
             knows_apps: true,
         }
@@ -1151,6 +1174,37 @@ mod tests {
         let cpu = vec![node(1, Pool::Compute, 250, 64 * GIB)];
         let w = vec![workload(1, Pool::Compute, 3, GIB)];
         assert_eq!(plan(&cpu, &w, &[], &[], now(), &mut ids()).creates.len(), 2, "CPU is never overcommitted");
+    }
+
+    /// One that has got smaller takes nothing new, and nobody who had a place there loses it: neither for what the others
+    /// count, nor because one alone is larger than the server is now.
+    #[test]
+    fn a_server_that_has_got_smaller_keeps_a_place_for_what_had_one() {
+        const MIB: i64 = 1 << 20;
+        let mut server = node(1, Pool::System, 4000, 4 * GIB);
+        let same = [server.clone()];
+        assert!(matches!(servers_for(&same, true), Cow::Borrowed(_)));
+        (server.cpu_millis, server.memory_bytes) = (1000, GIB);
+        let server = [server];
+        let place = |had_one: bool, used: (i64, i64), cpu: i64, memory: i64| {
+            let used = HashMap::from([(server[0].id, used)]);
+            place_as(&servers_for(&server, had_one), &used, Pool::Compute, cpu, memory, Placed::App, &[])
+        };
+        let (full, there) = ((1000, 2 * GIB), Ok(server[0].id));
+        assert_eq!(place(false, full, 250, 64 * MIB), Err("insufficient_memory"));
+        assert_eq!(place(true, full, 250, 64 * MIB), there);
+        assert_eq!(place(false, (6000, 0), 250, 64 * MIB), Err("insufficient_cpu"));
+        assert_eq!(place(true, (6000, 0), 250, 64 * MIB), there);
+        assert_eq!(place(false, (0, 0), 250, GIB), Err("insufficient_memory"), "by itself, whole");
+        assert_eq!(place(true, (0, 0), 250, GIB), there);
+        // By what the server had, and not by more.
+        assert_eq!(place(true, full, 250, 4 * GIB), Err("insufficient_memory"));
+        assert_eq!(place(true, (15_900, 0), 250, 64 * MIB), Err("insufficient_cpu"));
+        // For an app too, whose containers go to one server together.
+        let app = |had_one| place_apps(&servers_for(&server, had_one), &HashMap::new(), &[(250, GIB); 2]);
+        assert_eq!((app(false), app(true)), (Err("insufficient_memory"), there));
+        // What it has now is what there is to say of it.
+        assert_eq!(most_room(&server, &HashMap::new(), Pool::Compute).memory, 768 * MIB);
     }
 
     /// A one-server install keeps memory for the platform: a database cannot take

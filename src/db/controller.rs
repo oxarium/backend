@@ -22,7 +22,7 @@ use crate::config::TierDefaults;
 use crate::db::{migrations, spec, window};
 use crate::domain::{Actor, DatabaseKind, DatabaseTier, NodeHealth, NodeStatus, Pool};
 use crate::error::{AppError, AppResult};
-use crate::fleet::scheduler::{Placed, Room, SchedNode, Share, place_as, pool_of};
+use crate::fleet::scheduler::{Placed, Room, SchedNode, Share, place_as, pool_of, servers_for};
 use crate::repo::app_databases::SpecRow;
 use crate::repo::data_api::DataApiRow;
 use crate::repo::databases::{CredentialRow, DatabaseRow, DbInstanceRow};
@@ -396,12 +396,13 @@ impl Capacity {
         let pool = row.tier.pool();
         let mut exclude = exclude.to_vec();
         exclude.extend(self.closed_to(row.kind));
+        let servers = servers_for(&self.nodes, had_one(row));
         let node = match preferred {
             Some(id) => {
-                let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == id).cloned().collect();
+                let only: Vec<SchedNode> = servers.iter().filter(|n| n.id == id).cloned().collect();
                 place_as(&only, &self.used, pool, cpu, memory, placed(row), &exclude)?
             }
-            None => place_as(&self.nodes, &self.used, pool, cpu, memory, placed(row), &exclude)?,
+            None => place_as(&servers, &self.used, pool, cpu, memory, placed(row), &exclude)?,
         };
         self.take(node, row);
         Ok(node)
@@ -421,13 +422,13 @@ impl Capacity {
         entry.1 += memory;
     }
 
-    /// Whether [`Capacity::place`] would find a node now, without taking the room.
-    fn fits(&self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid]) -> bool {
+    /// Whether [`Capacity::place`] would find a node now, without taking the room. `had_one`: as for [`servers_for`].
+    fn fits(&self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid], had_one: bool) -> bool {
         let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
         let mut exclude = exclude.to_vec();
         exclude.extend(self.closed_to(row.kind));
-        let nodes: Vec<SchedNode> =
-            self.nodes.iter().filter(|n| preferred.is_none_or(|id| n.id == id)).cloned().collect();
+        let servers = servers_for(&self.nodes, had_one);
+        let nodes: Vec<SchedNode> = servers.iter().filter(|n| preferred.is_none_or(|id| n.id == id)).cloned().collect();
         place_as(&nodes, &self.used, row.tier.pool(), cpu, memory, placed(row), &exclude).is_ok()
     }
 
@@ -445,6 +446,11 @@ impl Capacity {
         let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == node).cloned().collect();
         place_as(&only, &used, new.tier.pool(), cpu, memory, placed(new), &[]).is_ok()
     }
+}
+
+/// Whether a database has had its place: it has a server now, or its data is where a new one gets it from.
+fn had_one(row: &DatabaseRow) -> bool {
+    row.instance_id.is_some() || row.archived_at.is_some()
 }
 
 /// How a database changes to another tier or size (G1, database.md "Tiers, placement
@@ -499,7 +505,7 @@ pub async fn move_fits(conn: &mut PgConnection, row: &DatabaseRow, preferred: Op
     let cap = Capacity::load(conn).await?;
     let mut exclude: Vec<Uuid> = row.inst_node_id.into_iter().collect();
     exclude.extend(cap.other_arch(row.inst_node_id));
-    Ok(cap.fits(row, preferred, &exclude))
+    Ok(cap.fits(row, preferred, &exclude, had_one(row)))
 }
 
 /// Whether `cpu_millis` and `memory_bytes` more find room on a node of `pool` now: the databases'
@@ -586,7 +592,7 @@ pub async fn plan_resize(conn: &mut PgConnection, row: &DatabaseRow, new: &Datab
     }
     let mut exclude: Vec<Uuid> = row.inst_node_id.into_iter().collect();
     exclude.extend(cap.other_arch(row.inst_node_id));
-    Ok(if cap.fits(new, None, &exclude) { Resize::Move } else { Resize::NoTarget })
+    Ok(if cap.fits(new, None, &exclude, false) { Resize::Move } else { Resize::NoTarget })
 }
 
 fn other_arch(arch: &HashMap<Uuid, String>, source: Option<Uuid>) -> Vec<Uuid> {
@@ -874,7 +880,7 @@ async fn plain_step(
                 // Never stop a database that has nowhere to go: the drain waits for a node.
                 let mut exclude = vec![inst.node_id];
                 exclude.extend(cap.other_arch(Some(inst.node_id)));
-                if !cap.fits(row, None, &exclude) {
+                if !cap.fits(row, None, &exclude, had_one(row)) {
                     tracing::debug!(database_id = %row.id, "drain waits: no other node has room for this database");
                     return Ok(false);
                 }
@@ -1097,7 +1103,7 @@ async fn move_step(
         let refused = if state.config.databases.backup.is_none() {
             Some("no_backup_storage")
         } else {
-            (!cap.fits(row, preferred, &exclude)).then_some("no_target")
+            (!cap.fits(row, preferred, &exclude, had_one(row))).then_some("no_target")
         };
         if let Some(detail) = refused {
             tracing::warn!(database_id = %row.id, %reason, tier = row.tier.as_str(), from = %s.node_id, detail,

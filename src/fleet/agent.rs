@@ -19,8 +19,8 @@ use crate::domain::{Actor, NodeHealth, NodeStatus, Pool};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::model::{
-    Capacity, DesiredInstance, DesiredNode, DesiredState, JoinRequest, JoinResponse, Network, Peer, PostgresReport,
-    RenewRequest, RenewResponse, Report, ReportResponse, ServiceCertResponse, VolumeReport,
+    Capacity, CapacityInput, DesiredInstance, DesiredNode, DesiredState, JoinRequest, JoinResponse, Network, Peer,
+    PostgresReport, RenewRequest, RenewResponse, Report, ReportResponse, ServiceCertResponse, VolumeReport,
 };
 use crate::fleet::pki;
 use crate::fleet::pki::{NodeCsr, NodeIdentity, PeerIdentity};
@@ -131,6 +131,15 @@ fn short_token(v: &mut Validator, field: &str, value: Option<&str>, max: usize) 
     }
 }
 
+/// What a server has, as its agent says it.
+fn what_it_has(v: &mut Validator, said: CapacityInput) -> Capacity {
+    Capacity {
+        cpu_millis: bounded(v, "capacity.cpu_millis", said.cpu_millis, 1, 10_000_000),
+        memory_bytes: bounded(v, "capacity.memory_bytes", said.memory_bytes, 1 << 20, 1 << 52),
+        disk_bytes: bounded(v, "capacity.disk_bytes", said.disk_bytes, 0, 1 << 60),
+    }
+}
+
 fn bounded(v: &mut Validator, field: &str, value: Option<i64>, min: i64, max: i64) -> i64 {
     match value {
         None => {
@@ -184,11 +193,7 @@ pub async fn join(state: &AppState, ip: IpAddr, req: JoinRequest) -> AppResult<J
             v.error("capacity", "required");
             Capacity::default()
         }
-        Some(c) => Capacity {
-            cpu_millis: bounded(&mut v, "capacity.cpu_millis", c.cpu_millis, 1, 10_000_000),
-            memory_bytes: bounded(&mut v, "capacity.memory_bytes", c.memory_bytes, 1 << 20, 1 << 52),
-            disk_bytes: bounded(&mut v, "capacity.disk_bytes", c.disk_bytes, 0, 1 << 60),
-        },
+        Some(said) => what_it_has(&mut v, said),
     };
     let labels = req.labels.unwrap_or_default();
     if labels.len() > LABELS_MAX {
@@ -787,6 +792,12 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     if report.volumes.len() > MAX_REPORTED_VOLUMES {
         v.error("volumes", "too_many");
     }
+    // An agent that could not measure it says numbers that cannot be. That is no reason to lose its report.
+    let capacity = report.capacity.and_then(|said| {
+        let mut v = Validator::new();
+        let has = what_it_has(&mut v, said);
+        v.finish().is_ok().then_some(has)
+    });
     // Postgres blocks: parsed for what the control plane reads, kept as JSON.
     let mut postgres: Vec<(Uuid, Value, PostgresReport)> = Vec::new();
     for (i, inst) in report.instances.iter_mut().enumerate() {
@@ -868,6 +879,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         &repo::fleet::ReportUpdate {
             observed_generation: i64::try_from(report.observed_generation).unwrap_or(i64::MAX),
             agent_version: &report.agent_version,
+            capacity,
             usage: &usage,
             wireguard: wireguard.as_ref(),
         },
@@ -945,6 +957,19 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         )
         .await?;
     }
+    // Another size: the most memory that its databases and apps may have follows it, and so does the number of
+    // connections in a database's pool. What has found no room there is looked at again.
+    let (cpus, memory) = (outcome.cpu_millis, outcome.memory_bytes);
+    let more_or_less_cpus = cpus.0 != cpus.1;
+    if more_or_less_cpus || memory.0 != memory.1 {
+        tracing::info!(
+            hostname = %outcome.hostname, %node_id, cpu_millis = cpus.1, cpu_millis_before = cpus.0,
+            memory_bytes = memory.1, memory_bytes_before = memory.0,
+            "this server has another size than before"
+        );
+        bump = true;
+        schedule = true;
+    }
     // Disk headroom (blog #10): once per crossing.
     if outcome.disk_high.0 != outcome.disk_high.1 {
         let action = if outcome.disk_high.1 { "node.disk_high" } else { "node.disk_ok" };
@@ -1000,7 +1025,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let effects = Effects {
         bumped,
         kick: schedule,
-        routes_changed: changed.routes_changed || pools_changed,
+        routes_changed: changed.routes_changed || pools_changed || more_or_less_cpus,
         http_routes_changed: changed.apps_changed,
         attention,
         commands: commands.of,

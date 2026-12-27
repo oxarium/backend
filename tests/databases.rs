@@ -1493,6 +1493,9 @@ async fn restore_is_make_before_break_and_volumes_are_collected() {
     restore(json!({ "target": { "time": "yesterday" }, "confirm_name": db_ref }))
         .await
         .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    // The server has got so small that nothing new finds room there. What had its place is restored there all the same.
+    let smaller = "UPDATE nodes SET most_memory_bytes = memory_bytes, memory_bytes = 1048576 WHERE id = $1";
+    sqlx::query(smaller).bind(c.db_node.node_id).execute(&app.owner_db).await.unwrap();
     let r = restore(json!({ "target": { "backup": "base_A" }, "confirm_name": db_ref })).await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["status"], "restoring");
@@ -2175,8 +2178,9 @@ async fn self_hosted_databases_get_more_connections_once_postgres_runs_with_them
         (r["pool"]["size"].as_i64(), r["pool"]["platform"].as_i64())
     };
     // Reports what the node was asked to run, as an agent of `version`.
+    let has = std::sync::Mutex::new(Value::Null);
     let report_as = |version: &'static str| {
-        let c = &c;
+        let (c, has) = (&c, &has);
         async move {
             let desired = c.db_node.desired(0, 0).await.body;
             let mut reports = Vec::new();
@@ -2186,6 +2190,7 @@ async fn self_hosted_databases_get_more_connections_once_postgres_runs_with_them
             let mut body =
                 SimAgent::report_body(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]));
             body["agent_version"] = json!(version);
+            body["capacity"] = has.lock().unwrap().clone();
             c.db_node.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
         }
     };
@@ -2216,6 +2221,17 @@ async fn self_hosted_databases_get_more_connections_once_postgres_runs_with_them
     c.pg_block.lock().unwrap()["max_connections"] = json!(75);
     report_as("0.4.0").await;
     assert_eq!(pool(&c.sync_routes().await), (Some(30), Some(6)));
+
+    // Started again with 8 CPUs and 16 GiB, the server has more for the same database: a larger pool, and half of the
+    // memory as the limit of its container. It is neither moved nor given another size.
+    let database = postgres(&c.db_node.desired(0, 0).await.body);
+    assert_eq!(database["spec"]["resources"]["memory_max_bytes"], 4_i64 << 30, "{database}");
+    *has.lock().unwrap() = json!({ "cpu_millis": 8000, "memory_bytes": 16_i64 << 30, "disk_bytes": 100_i64 << 30 });
+    report_as("0.4.0").await;
+    assert_eq!(pool(&c.sync_routes().await), (Some(50), Some(6)));
+    let mut expected = database.clone();
+    expected["spec"]["resources"]["memory_max_bytes"] = json!(8_i64 << 30);
+    assert_eq!(postgres(&c.db_node.desired(0, 0).await.body), expected);
 }
 
 /// 75 % of the disk quota (YouTube P0 #45): `disk_high` while ready, one

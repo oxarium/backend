@@ -439,6 +439,66 @@ async fn reports_drive_readiness_and_health_with_audited_transitions() {
     assert_eq!(admin_audit(&app, &owner, "node.ready").await.len(), 1);
 }
 
+/// Reports what the server has, and answers with what the console takes it for (CPUs, memory, disk) and with the
+/// generation of what the server is to run.
+async fn has_now(app: &TestApp, owner: &User, agent: &SimAgent, capacity: Value) -> ([i64; 3], i64) {
+    let mut body = SimAgent::report_body(1, json!([]), json!([]));
+    body["capacity"] = capacity;
+    agent.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+    let node = node(app, owner, agent.node_id.unwrap()).await;
+    let has = ["cpu_millis", "memory_bytes", "disk_bytes"].map(|what| node["capacity"][what].as_i64().unwrap());
+    (has, agent.desired(0, 0).await.body["generation"].as_i64().unwrap())
+}
+
+/// A server that is started again with more memory, or less, is taken for what it has from the first report on.
+#[tokio::test]
+async fn a_server_is_taken_for_what_it_has_now() {
+    let app = TestApp::spawn_cloud().await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let agent = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
+    let gib = 1_i64 << 30;
+    let status = async |id: Uuid| {
+        schedule(&app).await;
+        let status = workload(&app, &owner, id).await["status"].clone();
+        (status["placed"].as_i64().unwrap(), status["unschedulable_reason"].as_str().map(ToOwned::to_owned))
+    };
+    let no_memory = Some("insufficient_memory".to_owned());
+    let large = create_workload(&app, &owner, "large", "edge", 1, 12 * gib).await;
+    assert_eq!(status(large).await, (0, no_memory.clone()));
+
+    let size =
+        |cpu: i64, memory: i64, disk: i64| json!({ "cpu_millis": cpu, "memory_bytes": memory, "disk_bytes": disk });
+    let (has, generation) = has_now(&app, &owner, &agent, size(8000, 16 * gib, 200 * gib)).await;
+    assert_eq!(has, [8000, 16 * gib, 200 * gib]);
+    assert_eq!(status(large).await, (1, None));
+
+    // The same again changes nothing, and neither does a kernel that shows a little less memory of the same server.
+    let (_, before) = has_now(&app, &owner, &agent, size(8000, 16 * gib, 200 * gib)).await;
+    assert!(before > generation, "the workload came");
+    assert_eq!(has_now(&app, &owner, &agent, size(8000, 15 * gib, 200 * gib)).await, (has, before));
+    // An agent that does not say it, or could not measure it: its report is as good as any other.
+    let nothing = size(0, 0, 0);
+    for other in [Value::Null, json!({ "cpu_millis": 16000 }), nothing] {
+        assert_eq!(has_now(&app, &owner, &agent, other.clone()).await, (has, before), "{other}");
+    }
+
+    // One that is really smaller is no large one any more. What runs there stays, and nothing new comes to it.
+    let (has, after) = has_now(&app, &owner, &agent, size(2000, 15 * gib - 1, 200 * gib)).await;
+    assert_eq!((has, after), ([2000, 15 * gib - 1, 200 * gib], before + 1), "the server hears its new limits once");
+    let (has, _) = has_now(&app, &owner, &agent, size(2000, 4 * gib, 150 * gib)).await;
+    assert_eq!(has, [2000, 4 * gib, 150 * gib]);
+    assert_eq!(status(large).await, (1, None));
+    let small = create_workload(&app, &owner, "small", "edge", 1, gib).await;
+    assert_eq!(status(small).await, (0, no_memory));
+    let most: (i64, i64) = sqlx::query_as("SELECT most_cpu_millis, most_memory_bytes FROM nodes WHERE id = $1")
+        .bind(agent.node_id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(most, (8000, 16 * gib));
+}
+
 #[tokio::test]
 async fn scheduler_spreads_fits_memory_and_explains_what_it_cannot_place() {
     let app = TestApp::spawn_cloud().await;

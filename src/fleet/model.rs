@@ -532,7 +532,7 @@ pub fn is_workload_name(name: &str) -> bool {
 
 // ------------------------------------------------------------------ agent protocol
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct CapacityInput {
     pub cpu_millis: Option<i64>,
     pub memory_bytes: Option<i64>,
@@ -1068,6 +1068,8 @@ pub struct DisksReport {
 pub struct Report {
     pub observed_generation: u64,
     pub agent_version: String,
+    /// What the server has, as measured when its agent started. An older agent says it only when it joins.
+    pub capacity: Option<CapacityInput>,
     pub usage: Usage,
     #[serde(default)]
     pub instances: Vec<InstanceReport>,

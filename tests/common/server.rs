@@ -92,7 +92,7 @@ pub struct Server {
     pub node: SimAgent,
     pub router: HttpRouterSim,
     pub registry: FakeWeb,
-    /// What the agent says of a container that does not go well, by its name in the file.
+    /// What the agent says of a container that does not go well, by its name in the file (or in oxarium.toml).
     pub goes: Mutex<HashMap<&'static str, Value>>,
     /// What it says of an image that it fetches ahead, by a part of its name: `null` while it is on its way.
     /// It holds every other one.
@@ -281,7 +281,8 @@ impl Server {
                 said["postgres"] =
                     json!({ "size_bytes": 20_000_000, "connections": 1, "apps": apps, "max_connections": most });
             }
-            if let Some(other) = goes.get(name_of(i).as_str()).and_then(Value::as_object) {
+            let own = i["spec"]["env"]["OXARIUM_SERVICE"].as_str().unwrap_or_default();
+            if let Some(other) = goes.get(name_of(i).as_str()).or_else(|| goes.get(own)).and_then(Value::as_object) {
                 other.iter().for_each(|(key, value)| said[key] = value.clone());
             }
             said

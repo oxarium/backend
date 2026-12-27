@@ -521,6 +521,8 @@ pub async fn evict_node(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::E
 pub struct ReportUpdate<'a> {
     pub observed_generation: i64,
     pub agent_version: &'a str,
+    /// None: its agent says it only when it joins.
+    pub capacity: Option<Capacity>,
     pub usage: &'a Value,
     pub wireguard: Option<&'a Value>,
 }
@@ -531,6 +533,22 @@ pub struct ReportOutcome {
     pub hostname: String,
     /// `disk_high` before and after (blog #10).
     pub disk_high: (bool, bool),
+    /// What the server had before, and what it has now.
+    pub cpu_millis: (i64, i64),
+    pub memory_bytes: (i64, i64),
+}
+
+#[derive(FromRow)]
+struct ReportedRow {
+    old_status: String,
+    old_health: String,
+    hostname: String,
+    was_high: bool,
+    is_high: bool,
+    old_cpu: i64,
+    new_cpu: i64,
+    old_memory: i64,
+    new_memory: i64,
 }
 
 /// A node's disk use from its `usage` (blog #10): at it, no new database.
@@ -547,19 +565,30 @@ pub fn disk_ratio(usage: &Value) -> Option<f64> {
 
 /// Records the heartbeat: the node becomes `healthy`, a `joining` node
 /// becomes `ready`. `None` if the node is unknown or removed.
+///
+/// What it has now is what it is taken for from here on. Its memory only follows when it has got more, or less by more
+/// than a sixteenth: another kernel shows some MiB less of the same.
 pub async fn record_report(
     conn: &mut PgConnection,
     node_id: Uuid,
     r: &ReportUpdate<'_>,
 ) -> Result<Option<ReportOutcome>, sqlx::Error> {
-    let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
+    let row: Option<ReportedRow> = sqlx::query_as(
         "UPDATE nodes SET last_report_at = now(), observed_generation = $2, agent_version = $3, usage = $4, \
                 wireguard = COALESCE($5, wireguard), health = 'healthy', \
                 status = CASE WHEN status = 'joining' THEN 'ready' ELSE status END, \
                 disk_high = CASE WHEN $6::float8 IS NULL THEN disk_high WHEN $6 >= $7 THEN true \
-                                 WHEN $6 < $8 THEN false ELSE disk_high END \
+                                 WHEN $6 < $8 THEN false ELSE disk_high END, \
+                cpu_millis = COALESCE($9, cpu_millis), \
+                memory_bytes = CASE WHEN $10 > memory_bytes OR $10 < memory_bytes - memory_bytes / 16 THEN $10 \
+                                    ELSE memory_bytes END, \
+                disk_bytes = COALESCE($11, disk_bytes), \
+                most_cpu_millis = greatest(most_cpu_millis, cpu_millis, $9), \
+                most_memory_bytes = greatest(most_memory_bytes, memory_bytes, $10) \
          WHERE id = $1 AND status <> 'removed' \
-         RETURNING old.status, old.health, hostname, old.disk_high, new.disk_high",
+         RETURNING old.status AS old_status, old.health AS old_health, hostname, old.disk_high AS was_high, \
+                   new.disk_high AS is_high, old.cpu_millis AS old_cpu, new.cpu_millis AS new_cpu, \
+                   old.memory_bytes AS old_memory, new.memory_bytes AS new_memory",
     )
     .bind(node_id)
     .bind(r.observed_generation)
@@ -569,14 +598,19 @@ pub async fn record_report(
     .bind(disk_ratio(r.usage))
     .bind(DISK_HIGH)
     .bind(DISK_FULL)
+    .bind(r.capacity.map(|has| has.cpu_millis))
+    .bind(r.capacity.map(|has| has.memory_bytes))
+    .bind(r.capacity.map(|has| has.disk_bytes))
     .fetch_optional(conn)
     .await?;
-    Ok(row.and_then(|(status, health, hostname, was_high, high)| {
+    Ok(row.and_then(|row| {
         Some(ReportOutcome {
-            old_status: NodeStatus::parse(&status)?,
-            old_health: NodeHealth::parse(&health)?,
-            hostname,
-            disk_high: (was_high, high),
+            old_status: NodeStatus::parse(&row.old_status)?,
+            old_health: NodeHealth::parse(&row.old_health)?,
+            hostname: row.hostname,
+            disk_high: (row.was_high, row.is_high),
+            cpu_millis: (row.old_cpu, row.new_cpu),
+            memory_bytes: (row.old_memory, row.new_memory),
         })
     }))
 }
@@ -656,7 +690,7 @@ pub struct SnapshotNode {
     pub wg_listen_port: i32,
     pub peers_version: i64,
     pub agent_version: Option<String>,
-    /// The node's memory, as it registered.
+    /// What the node has.
     pub memory_bytes: i64,
 }
 
