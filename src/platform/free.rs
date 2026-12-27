@@ -185,7 +185,7 @@ pub async fn ensure_active_room(
         Some(l) if !l.paid => {}
         _ => return Ok(()),
     }
-    let platform = crate::platform::limits::platform_workspace(state).await?;
+    let platform = crate::platform::limits::platform_workspace(&mut *conn, state).await?;
     let owners: Vec<Uuid> = sqlx::query_scalar(
         "SELECT a.id FROM memberships m JOIN accounts a ON a.id = m.account_id \
           WHERE m.workspace_id = $1 AND m.role = 'owner' ORDER BY a.id FOR UPDATE OF a",
@@ -285,7 +285,7 @@ pub async fn pause_idle(state: &AppState) -> AppResult<usize> {
     let notice = i32::try_from(free.idle_notice_days).unwrap_or(1);
     let warn_after = i32::try_from(free.idle_pause_days - free.idle_notice_days).unwrap_or(6);
     let audit = AuditCtx::system();
-    let platform = crate::platform::limits::platform_workspace(state).await?;
+    let platform = crate::platform::limits::platform_workspace(&state.db, state).await?;
     let mut paused = 0;
 
     let due: Vec<Idle> = sqlx::query_as(concat!(

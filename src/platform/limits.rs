@@ -300,7 +300,7 @@ pub async fn sweep(state: &AppState) -> AppResult<usize> {
     if !state.config.platform.enabled {
         return Ok(0);
     }
-    let platform = platform_workspace(state).await?;
+    let platform = platform_workspace(&state.db, state).await?;
     let workspaces: Vec<Uuid> = sqlx::query_scalar(
         "WITH plan AS ( \
            SELECT w.id, COALESCE((SELECT p.tier FROM workspace_plans wp JOIN platform_plans p USING (plan) \
@@ -330,16 +330,16 @@ pub async fn sweep(state: &AppState) -> AppResult<usize> {
 
 /// The workspace of `PLATFORM_BILLING_PROJECT` (`workspace-slug/project-slug` or a
 /// project id), if any.
-pub(crate) async fn platform_workspace(state: &AppState) -> Result<Option<Uuid>, sqlx::Error> {
+pub(crate) async fn platform_workspace(db: impl PgExecutor<'_>, state: &AppState) -> Result<Option<Uuid>, sqlx::Error> {
     let Some(named) = state.config.platform.billing_project.as_deref() else { return Ok(None) };
     if let Ok(project_id) = Uuid::parse_str(named) {
         return sqlx::query_scalar("SELECT workspace_id FROM projects WHERE id = $1")
             .bind(project_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(db)
             .await;
     }
     let workspace = named.split_once('/').map_or(named, |(w, _)| w);
-    sqlx::query_scalar("SELECT id FROM workspaces WHERE slug = $1").bind(workspace).fetch_optional(&state.db).await
+    sqlx::query_scalar("SELECT id FROM workspaces WHERE slug = $1").bind(workspace).fetch_optional(db).await
 }
 
 // ---------------------------------------------------------------------- view
