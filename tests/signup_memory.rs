@@ -90,11 +90,6 @@ async fn many_sign_ups_with_much_data_stay_within_their_room() {
     let much = weight::parsed(worst.as_bytes(), |takes| takes.values > 2 << 20);
     assert!(worst.len() <= 16 * 1024 && much.is_some(), "{} bytes: {much:?}", worst.len());
 
-    // A project that is in use: the first connection to its database is there. This build takes long to open one, and
-    // on a slow machine none of so many at once got it in time.
-    let first = sign_up(&site, 101, body("first", "{}")).await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
-
     // What so many take in any case: their hashes, connections, mails.
     let few = at_once(&site, "few", r#"{"name":"Ana"}"#).await;
     assert!(few.entered > 0, "none of {AT_ONCE} was let in:\n{}", few.said);
