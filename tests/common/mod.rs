@@ -21,6 +21,7 @@ pub mod http_router;
 pub mod memory;
 pub mod providers;
 pub mod router;
+pub mod routes;
 pub mod s3;
 pub mod server;
 pub mod sign_in_host;

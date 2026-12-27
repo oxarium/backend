@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Auth, PASSWORD, TestApp};
+use common::{Auth, PASSWORD, TestApp, routes};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -132,43 +132,10 @@ async fn operators_manage_console_accounts() {
     );
 }
 
-/// Every `/v1/admin/*` route, read from the router's source so a new route is covered without
-/// editing this list: (method, path with sample ids).
+/// Every `/v1/admin/*` route: (method, path with fresh ids, as the check must answer before any lookup).
 fn admin_routes() -> Vec<(Method, String)> {
-    let source = include_str!("../src/http/mod.rs");
-    let mut routes = Vec::new();
-    for chunk in source.split(".route(").skip(1) {
-        let chunk = chunk.split(".route(").next().unwrap_or(chunk);
-        let Some(start) = chunk.find('"') else { continue };
-        let Some(len) = chunk[start + 1..].find('"') else { continue };
-        let path = &chunk[start + 1..start + 1 + len];
-        if !path.starts_with("/v1/admin") {
-            continue;
-        }
-        // Path parameters as fresh ids: the check must answer before any lookup.
-        let sample: String = path
-            .split('/')
-            .map(|part| if part.starts_with('{') { Uuid::now_v7().to_string() } else { part.to_owned() })
-            .collect::<Vec<_>>()
-            .join("/");
-        let handlers = &chunk[start + 1 + len..];
-        for (name, method) in [
-            ("get(", Method::GET),
-            ("post(", Method::POST),
-            ("put(", Method::PUT),
-            ("patch(", Method::PATCH),
-            ("delete(", Method::DELETE),
-        ] {
-            let routed = handlers.match_indices(name).any(|(at, _)| {
-                // `get(` as a method router, not the end of a handler's name (`admin_get(`).
-                at == 0 || !handlers[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
-            });
-            if routed {
-                routes.push((method, sample.clone()));
-            }
-        }
-    }
-    routes
+    let admin = routes::all().into_iter().filter(|(_, path)| path.starts_with("/v1/admin"));
+    admin.map(|(method, path)| (method, routes::filled(path, |_| Uuid::now_v7().to_string()))).collect()
 }
 
 const MANIFEST: &str = "/v1/admin/github/app/manifest";
