@@ -176,6 +176,8 @@ pub enum Step {
 
 fn failure(service: &ServiceState, message: Option<&str>) -> Step {
     let text = message.unwrap_or("the instance failed to start");
+    // Its agent would start it again. With the deployment it goes.
+    let text = text.rsplit_once("; restarting in ").map_or(text, |(why, _)| why);
     let pull = text.to_ascii_lowercase().contains("pull");
     Step::Fail {
         message: if pull { "image_pull_failed" } else { "unhealthy" },
@@ -384,6 +386,9 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        web.new = vec![failed("start_timeout: nothing listens on port 8080; restarting in 1s")];
+        let Step::Fail { detail, .. } = next(std::slice::from_ref(&web), now()) else { panic!("it goes on") };
+        assert_eq!(detail, "service `s2`: start_timeout: nothing listens on port 8080");
         web.new = vec![failed("image pull failed: manifest unknown")];
         assert!(matches!(next(std::slice::from_ref(&web), now()), Step::Fail { message: "image_pull_failed", .. }));
 
