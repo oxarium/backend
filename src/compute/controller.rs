@@ -927,8 +927,13 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
     } else if files > 0 {
         detail.push_str("; no pending migrations");
     }
-    if d.app_source_id.is_some() && backups::none_before(conn, d).await? {
-        detail.push_str("; without a backup of its disks first: there is no way back to what is in them now");
+    if d.app_source_id.is_some()
+        && let Some(what) = backups::none_before(conn, d).await?
+    {
+        let them = if what == "database" { "it" } else { "them" };
+        detail.push_str(&format!(
+            "; without a backup of its {what} first: there is no way back to what is in {them} now"
+        ));
     }
     if d.app_source_id.is_some() && backups::begins_empty(conn, d).await? {
         detail.push_str("; with empty disks, because its own went with a lost server: whoever opens it first owns it");
@@ -1329,6 +1334,12 @@ async fn release_step(
                         return fail(conn, cx, cap, world, d, message, no_home(code)).await;
                     }
                 }
+                match databases_back(conn, cx, world, d).await? {
+                    Back::Here => {}
+                    Back::Acted => return Ok(true),
+                    Back::OnTheWay => return Ok(false),
+                    Back::Failed(why) => return fail(conn, cx, cap, world, d, "config_invalid", &why).await,
+                }
             }
             for service_id in ids {
                 let Some(s) = services.iter().find(|s| s.service_id == service_id) else { continue };
@@ -1480,6 +1491,65 @@ async fn images(
     Ok(Images::OnTheWay)
 }
 
+/// How far the databases are that a release gets back from a backup.
+enum Back {
+    Here,
+    /// Something has changed: the next step sees it.
+    Acted,
+    OnTheWay,
+    /// In words for a person.
+    Failed(String),
+}
+
+/// The databases that an app gets back take the places of those that it has, before the first of its new containers
+/// starts. All of those from before end first: what they wrote after that would be in a database that the app does
+/// not have any more.
+async fn databases_back(conn: &mut PgConnection, cx: &mut Cx<'_>, world: &World, d: &DeploymentRow) -> AppResult<Back> {
+    if d.app_source_id.is_none() || world.instances.iter().any(|i| i.deployment_id == d.id) {
+        return Ok(Back::Here);
+    }
+    let Some(of) = restores::with_databases(conn, d.id).await? else { return Ok(Back::Here) };
+    if of.databases_at.is_some() {
+        return Ok(match containers::databases(conn, cx.state, &mut cx.effects, world.env.id, d.id).await? {
+            Databases::Ready => Back::Here,
+            Databases::Pending => {
+                cx.again(JOB_RECHECK_S);
+                Back::OnTheWay
+            }
+            Databases::Failed(why) => Back::Failed(why),
+        });
+    }
+    let before: Vec<&AppInstanceRow> = world.instances.iter().filter(|i| spec::of_a_stack(&i.spec)).collect();
+    let asked = |i: &AppInstanceRow| i.draining_since.is_some() && i.desired_state == "stopped";
+    let runs: Vec<&AppInstanceRow> = before.iter().copied().filter(|i| !asked(i)).collect();
+    // Nobody starts them again meanwhile ([`steady`]), and the routers hold what comes for them.
+    let held = |rt: &&RuntimeRow| of_a_compose_file(&rt.config) && rt.route_status != "releasing";
+    let held: Vec<&RuntimeRow> = world.runtimes.iter().filter(held).collect();
+    if !(runs.is_empty() && held.is_empty()) {
+        let nodes: BTreeSet<Uuid> = runs.iter().map(|i| i.node_id).collect();
+        repo::fleet::lock_nodes(conn, &nodes.iter().copied().collect::<Vec<_>>()).await?;
+        for rt in held {
+            repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
+        }
+        let ids: Vec<Uuid> = runs.iter().map(|i| i.id).collect();
+        repo::compute::set_draining(conn, &ids).await?;
+        for id in ids {
+            repo::compute::stop_instance(conn, id).await?;
+        }
+        cx.nodes.extend(nodes);
+        cx.routes = true;
+        return Ok(Back::Acted);
+    }
+    if !before.is_empty() {
+        // Each leaves when it has ended ([`steady`]).
+        return Ok(Back::OnTheWay);
+    }
+    Ok(match containers::change_over(conn, cx.state, &mut cx.effects, &of).await? {
+        Ok(()) => Back::Acted,
+        Err(why) => Back::Failed(why),
+    })
+}
+
 /// The release is over, and with it what its server was asked for: answers with the servers that hear of it. Locks
 /// them: before any instance.
 async fn forget_images(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<Vec<Uuid>> {
@@ -1494,8 +1564,9 @@ async fn forget_images(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<
     Ok(nodes)
 }
 
-/// Somebody cancels a release that waits for its images ([`repo::compute::awaited_images`]): what serves goes on, and
-/// of the release is nothing left. The caller holds the environment's lock and ends the deployment.
+/// Somebody cancels a release that waits for its images ([`repo::compute::awaited_images`]), or whose first container
+/// has not started yet: what served before goes on, and of the release is nothing left. The caller holds the
+/// environment's lock and ends the deployment.
 pub async fn take_back(
     conn: &mut PgConnection,
     state: &AppState,
@@ -1503,9 +1574,10 @@ pub async fn take_back(
     d: &DeploymentRow,
 ) -> AppResult<Effects> {
     let nodes = forget_images(conn, d).await?;
+    let mut effects = Effects::default();
+    restores::go_back(conn, &mut effects, d.id).await?;
     repo::apps::delete_containers(&mut *conn, d.id).await?;
-    let mut effects =
-        Effects { bumped: repo::fleet::bump_generations(conn, &nodes, false).await?, ..Effects::default() };
+    effects.bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
     if missed_a_rotation(conn, state, env, d).await? {
         effects.restart.push(env.id);
     }
@@ -1567,7 +1639,7 @@ async fn switch(
     services: &[DeploymentServiceRow],
 ) -> AppResult<()> {
     cx.nodes.extend(forget_images(conn, d).await?);
-    // The disks that it has waited for are the app's now. This locks their server: before any instance.
+    // What it has waited for is the app's now. This locks the server of it: before any instance.
     let restored = if d.app_source_id.is_some() { restores::take_place(conn, d.id).await? } else { None };
     let version = d.variables_version.unwrap_or(world.env.variables_version);
     let mut draining = Vec::new();
@@ -1673,6 +1745,9 @@ async fn fail(
     detail: &str,
 ) -> AppResult<bool> {
     cx.nodes.extend(forget_images(conn, d).await?);
+    if d.app_source_id.is_some() {
+        restores::go_back(conn, &mut cx.effects, d.id).await?;
+    }
     let new: Vec<&AppInstanceRow> =
         world.instances.iter().chain(world.one_offs.iter()).filter(|i| i.deployment_id == d.id).collect();
     remove_instances(conn, cx, cap, &new).await?;
@@ -1927,6 +2002,10 @@ async fn steady(
 
     remove.sort_by_key(|i| i.id);
     remove.dedup_by_key(|i| i.id);
+    if releasing.is_some() && !remove.is_empty() {
+        // The release may have waited for their end ([`databases_back`]).
+        cx.again(0.0);
+    }
     remove_instances(conn, cx, cap, &remove).await
 }
 

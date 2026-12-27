@@ -1,5 +1,5 @@
-//! The backups of an app's disks as people and tokens see them (app-backups.md "API"): the list, one more
-//! now, and what the app does about them.
+//! The backups of an app as people and tokens see them (app-backups.md "API"): the list, one more now, and what
+//! the app does about them.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7,17 +7,18 @@ use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::apps::backups;
+use crate::apps::backups::{self, Data};
 use crate::db::storage;
 use crate::domain::{Actor, ApprovalAction};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
-use crate::fleet::{DISKS_SINCE, agent_knows};
+use crate::fleet::{DISKS_SINCE, DUMPS_SINCE, agent_knows};
 use crate::models::Approval;
 use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo;
 use crate::repo::app_backups::{AppRow, BackupRow, DiskRow, Place};
+use crate::repo::app_databases::InUse;
 use crate::repo::app_restores::Shown;
 use crate::repo::audit::Resource;
 use crate::service::AuditCtx;
@@ -92,9 +93,16 @@ struct Database {
 }
 
 impl Database {
-    /// No agent saves one yet.
-    fn of(service: String) -> Self {
-        Self { service, backed_up: false, reason: None }
+    /// `home`: the server that backs its app up, and whether its agent knows databases. None: there is none now,
+    /// and the page says why.
+    fn of(of: InUse, home: Option<(Uuid, bool)>) -> Self {
+        let (backed_up, reason) = match (home, of.server()) {
+            (Some((home, _)), Some(there)) if home != there => (false, Some("elsewhere")),
+            (Some((_, false)), Some(_)) => (false, Some("agent_too_old")),
+            (Some(_), Some(_)) => (true, None),
+            _ => (false, None),
+        };
+        Self { service: of.service, backed_up, reason }
     }
 }
 
@@ -122,20 +130,13 @@ pub(super) async fn app_of(conn: &mut PgConnection, project_id: Uuid) -> AppResu
     repo::app_backups::app(&mut *conn, environment).await?.ok_or_else(AppError::not_found)
 }
 
-/// Where the disks are that are backed up. They are all on one server; those of an app that has never run
-/// are nowhere.
-fn home(disks: &[DiskRow]) -> Option<Uuid> {
-    disks.iter().filter(|disk| disk.backed_up).find_map(|disk| disk.node_id)
-}
-
-/// Whether their server is gone.
-fn lost(disks: &[DiskRow]) -> bool {
-    disks.iter().any(|disk| disk.lost_at.is_some())
+/// The version of a server's agent.
+async fn agent(conn: &mut PgConnection, node: Uuid) -> AppResult<Option<String>> {
+    Ok(repo::fleet::agent_versions(&mut *conn, &[node]).await?.remove(&node))
 }
 
 pub(super) async fn knows(conn: &mut PgConnection, node: Uuid) -> AppResult<bool> {
-    let versions = repo::fleet::agent_versions(&mut *conn, &[node]).await?;
-    Ok(agent_knows(versions.get(&node).map(String::as_str), DISKS_SINCE))
+    Ok(agent_knows(agent(conn, node).await?.as_deref(), DISKS_SINCE))
 }
 
 pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<AppBackups> {
@@ -149,18 +150,23 @@ pub async fn list(state: &AppState, caller: &Caller, project_id: Uuid) -> AppRes
 }
 
 async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResult<AppBackups> {
-    let disks = repo::app_backups::disks(&mut *conn, app.environment_id).await?;
+    let has = Data::of(conn, app.environment_id).await?;
     let set = repo::app_backups::open_set(&mut *conn, app.environment_id).await?;
     let data = repo::app_backups::backups(&mut *conn, app.environment_id, SHOWN).await?;
+    let home = has.home();
+    let agent = match home {
+        Some(node) => agent(conn, node).await?,
+        None => None,
+    };
     let reason = if storage::of(&mut *conn, state).await?.is_none() {
         Some("no_storage")
+    } else if home.is_some() {
+        (!agent_knows(agent.as_deref(), DISKS_SINCE)).then_some("agent_too_old")
+    } else if has.is_lost() {
+        Some("disks_lost")
     } else {
-        match home(&disks) {
-            None if lost(&disks) => Some("disks_lost"),
-            None => Some("no_disks"),
-            Some(node) if !knows(&mut *conn, node).await? => Some("agent_too_old"),
-            Some(_) => None,
-        }
+        // The Postgres of an app that has only a database there runs nowhere for a moment.
+        has.databases.is_empty().then_some("no_disks")
     };
     let next_at = match reason {
         None => repo::app_backups::next_night(&mut *conn, app.environment_id).await?,
@@ -168,7 +174,7 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
     };
     let set = set.as_ref();
     let check = repo::app_backups::last_check(&mut *conn, app.environment_id).await?;
-    let databases = repo::app_databases::services(&mut *conn, app.environment_id).await?;
+    let home = home.map(|node| (node, agent_knows(agent.as_deref(), DUMPS_SINCE)));
     Ok(AppBackups {
         data,
         reason,
@@ -183,8 +189,8 @@ async fn page(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppRes
             bytes: check.and_then(|check| check.bytes),
         },
         stop_app: app.stop_for_backup,
-        disks: disks.into_iter().map(BackedUp::from).collect(),
-        databases: databases.into_iter().map(Database::of).collect(),
+        disks: has.disks.into_iter().map(BackedUp::from).collect(),
+        databases: has.databases.into_iter().map(|of| Database::of(of, home)).collect(),
         restore: repo::app_restores::shown(&mut *conn, app.environment_id).await?,
         undo_until: repo::app_restores::last(&mut *conn, app.environment_id).await?.and_then(|last| last.undo_until()),
     })
@@ -200,9 +206,9 @@ pub async fn back_up(state: &AppState, caller: &Caller, project_id: Uuid) -> App
     let mut tx = state.db.begin().await?;
     let app = app_of(&mut tx, project.id).await?;
     if caller.principal.is_token() {
-        let node = can(&mut tx, state, &app).await?;
+        let (node, what) = can(&mut tx, state, &app).await?;
         not_running(&mut tx, &app, node).await?;
-        let detail = format!("Back up the disks of {}", app.project_name);
+        let detail = format!("Back up the {what} of {}", app.project_name);
         let held = hold(&mut tx, &audit, &app, ApprovalAction::AppBackup, &detail, json!({})).await?;
         tx.commit().await?;
         return Ok(Outcome::HeldForApproval(Box::new(held)));
@@ -213,21 +219,25 @@ pub async fn back_up(state: &AppState, caller: &Caller, project_id: Uuid) -> App
     Ok(Outcome::Applied(made))
 }
 
-/// The server that the app's disks are on. An error: they cannot be backed up.
-async fn can(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResult<Uuid> {
+/// The server that can back up an app, and what it has there ([`backups::in_words`]). An error: none can.
+async fn can(conn: &mut PgConnection, state: &AppState, app: &AppRow) -> AppResult<(Uuid, &'static str)> {
     storage::require(state)?;
     let no = |detail| AppError::conflict(ErrorCode::Conflict, detail);
-    let disks = repo::app_backups::disks(&mut *conn, app.environment_id).await?;
-    let none = if lost(&disks) {
-        "The disks of this app went with a lost server."
-    } else {
-        "This app has no disk to back up."
+    let has = Data::of(conn, app.environment_id).await?;
+    let Some(node) = has.home() else {
+        return Err(no(if has.is_lost() {
+            "The disks of this app went with a lost server."
+        } else if has.databases.is_empty() {
+            "This app has no disk and no database to back up."
+        } else {
+            "The Postgres that this app uses does not run now. Try again in a minute."
+        }));
     };
-    let node = home(&disks).ok_or_else(|| no(none))?;
     if !knows(&mut *conn, node).await? {
-        return Err(no("The server of this app runs an agent that cannot back up disks yet. Update it first."));
+        return Err(no("The server of this app runs an agent that cannot back up apps yet. Update it first."));
     }
-    Ok(node)
+    let has = has.on(node);
+    Ok((node, backups::in_words(!has.disks.is_empty(), has.databases.len()).unwrap_or("disks")))
 }
 
 async fn not_running(conn: &mut PgConnection, app: &AppRow, node: Uuid) -> AppResult<()> {
@@ -248,7 +258,7 @@ async fn back_up_locked(
     app: &AppRow,
     extra: Value,
 ) -> AppResult<(Uuid, Effects)> {
-    let node = can(conn, state, app).await?;
+    let (node, _) = can(conn, state, app).await?;
     repo::fleet::lock_nodes(conn, &[node]).await?;
     not_running(conn, app, node).await?;
     let place = storage::of(&mut *conn, state).await?.map(Place::of);

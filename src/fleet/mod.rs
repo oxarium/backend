@@ -56,6 +56,9 @@ pub const EXEC_SINCE: (u64, u64, u64) = (0, 7, 0);
 /// The first agent version that saves the disks of apps and brings them back (app-backups.md "Server
 /// agent").
 pub const DISKS_SINCE: (u64, u64, u64) = (0, 7, 0);
+/// The first agent version that has the databases of apps in the same backups. It is the same release, so a server
+/// that can be asked for a backup knows them.
+pub const DUMPS_SINCE: (u64, u64, u64) = DISKS_SINCE;
 
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.

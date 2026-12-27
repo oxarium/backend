@@ -1,7 +1,7 @@
-//! The SQL of the backups of the apps' disks (contract app-backups.md "Model"): the sets with their keys,
-//! what is in them, and what a server is told to do for them.
+//! The SQL of the backups of the apps (contract app-backups.md "Model"): the sets with their keys, what is in
+//! them, and what a server is told to do for them.
 //!
-//! Whoever writes here holds the server of the disks: one after the other.
+//! Whoever writes here holds the server that makes them: one after the other.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -137,9 +137,9 @@ pub async fn next_night(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result
         .await
 }
 
-/// An app on this server that has no backup of the last night in this place yet. One that failed is tried
-/// again after an hour, so many times. One of up to two hours before counts as the night's; an hour that
-/// a clock shows twice makes no second one.
+/// An app on this server that has no backup of the last night in this place yet: one with disks here, or with a
+/// database here when it has no disks. One that failed is tried again after an hour, so many times. One of up to
+/// two hours before counts as the night's; an hour that a clock shows twice makes no second one.
 pub async fn night(
     db: impl PgExecutor<'_>,
     node_id: Uuid,
@@ -152,9 +152,16 @@ pub async fn night(
         "WHERE e.kind = 'production' \
            AND NOT EXISTS (SELECT 1 FROM app_restores r \
                            WHERE r.environment_id = e.id AND r.state IN ('waiting', 'running', 'filled')) \
-           AND night.due_at > (SELECT min(v.created_at) FROM service_volumes v \
-                               WHERE v.environment_id = e.id AND v.node_id = $1 AND v.backed_up \
-                                 AND v.deleted_at IS NULL AND v.lost_at IS NULL) \
+           AND night.due_at > coalesce(\
+               (SELECT min(v.created_at) FROM service_volumes v \
+                WHERE v.environment_id = e.id AND v.node_id = $1 AND v.backed_up \
+                  AND v.deleted_at IS NULL AND v.lost_at IS NULL), \
+               (SELECT min(x.backed_up_since) FROM app_databases x JOIN databases d ON d.id = x.database_id \
+                JOIN instances i ON i.id = d.instance_id \
+                WHERE x.environment_id = e.id AND x.locked_at IS NULL AND x.told > 0 AND i.node_id = $1 \
+                  AND NOT EXISTS (SELECT 1 FROM service_volumes v \
+                                  WHERE v.environment_id = e.id AND v.deleted_at IS NULL \
+                                    AND (v.lost_at IS NOT NULL OR (v.backed_up AND v.node_id IS NOT NULL))))) \
            AND NOT EXISTS (SELECT 1 FROM app_backup_sets s JOIN app_backups b ON b.set_id = s.id \
                            WHERE s.environment_id = e.id AND s.ended_at IS NULL AND s.node_id = $1 \
                              AND s.place->>'endpoint' = $2 AND s.place->>'bucket' = $3 AND s.place->>'prefix' = $4 \
@@ -469,6 +476,24 @@ pub struct SavedDisk {
     pub left_out: Option<i64>,
 }
 
+/// One of the app's databases in a backup.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDatabase {
+    /// The service of the compose file that it stands in for.
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<i64>,
+    /// What it took in Postgres, its indexes among it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<i64>,
+}
+
+impl SavedDatabase {
+    pub fn of(service: &str) -> Self {
+        Self { service: service.to_owned(), ..Self::default() }
+    }
+}
+
 /// Why something has failed, as the API shows it: a word that a console has a sentence of its own for, and
 /// what its server has said. Kept as `<word>: <text>`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -507,8 +532,7 @@ pub struct BackupRow {
     pub whole: Option<bool>,
     pub stood_still_ms: Option<i64>,
     pub disks: Option<Json<Vec<SavedDisk>>>,
-    /// Those of the shared Postgres that are in it. No agent saves one yet.
-    pub databases: Option<Value>,
+    pub databases: Option<Json<Vec<SavedDatabase>>>,
     pub files: Option<i64>,
     pub bytes: Option<i64>,
     pub new_bytes: Option<i64>,
@@ -525,7 +549,8 @@ pub struct BackupRow {
 macro_rules! backup_select {
     () => {
         "SELECT b.id, b.why, b.state, b.deployment_id, b.created_at, b.started_at, b.finished_at, b.moment, b.whole, \
-                b.stood_still_ms, b.disks, CASE WHEN b.disks IS NOT NULL THEN '[]'::jsonb END AS databases, \
+                b.stood_still_ms, b.disks, \
+                CASE WHEN b.disks IS NOT NULL THEN coalesce(b.databases, '[]') END AS databases, \
                 b.files, b.bytes, b.new_bytes, o.progress, s.delete_after, b.error \
          FROM app_backups b JOIN app_backup_sets s ON s.id = b.set_id \
          LEFT JOIN operations o ON o.id = b.operation_id AND b.state = 'running' "
@@ -590,15 +615,17 @@ pub async fn begin(
     operation_id: Uuid,
     deployment_id: Option<Uuid>,
     disks: &[SavedDisk],
+    databases: &[SavedDatabase],
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE app_backups SET state = 'running', operation_id = $2, deployment_id = $3, disks = $4, \
-                started_at = now() WHERE id = $1",
+                databases = $5, started_at = now() WHERE id = $1",
     )
     .bind(id)
     .bind(operation_id)
     .bind(deployment_id)
     .bind(Json(disks))
+    .bind(Json(databases))
     .execute(db)
     .await
     .map(|_| ())
@@ -642,6 +669,7 @@ pub struct Saved {
     pub whole: Option<bool>,
     pub stood_still_ms: Option<i64>,
     pub disks: Option<Vec<SavedDisk>>,
+    pub databases: Option<Vec<SavedDatabase>>,
     pub files: Option<i64>,
     pub bytes: Option<i64>,
     pub new_bytes: Option<i64>,
@@ -658,7 +686,8 @@ pub async fn done(
         "WITH its_set AS (UPDATE app_backup_sets SET stored_bytes = coalesce($10, stored_bytes), based_on = NULL \
                           WHERE id = $2) \
          UPDATE app_backups SET state = 'done', finished_at = now(), moment = $3, whole = $4, stood_still_ms = $5, \
-                disks = coalesce($6, disks), files = $7, bytes = $8, new_bytes = $9 WHERE id = $1",
+                disks = coalesce($6, disks), files = $7, bytes = $8, new_bytes = $9, \
+                databases = coalesce($11, databases) WHERE id = $1",
     )
     .bind(of.id)
     .bind(of.set_id)
@@ -670,6 +699,7 @@ pub async fn done(
     .bind(saved.bytes)
     .bind(saved.new_bytes)
     .bind(stored_bytes)
+    .bind(saved.databases.as_ref().map(Json))
     .execute(db)
     .await
     .map(|_| ())
@@ -700,6 +730,9 @@ pub struct Known {
     /// Their keys.
     #[serde(default)]
     pub disks: Vec<String>,
+    /// Their services.
+    #[serde(default)]
+    pub databases: Vec<String>,
     pub bytes: i64,
     pub new_bytes: i64,
     #[serde(default)]
@@ -720,14 +753,16 @@ pub async fn follow(
     let Some(oldest) = ids.iter().min().copied() else { return Ok(()) };
     let disks: Vec<_> =
         known.iter().map(|of| Json(of.disks.iter().map(|key| named(key)).collect::<Vec<_>>())).collect();
+    let databases = |of: &Known| Json(of.databases.iter().map(|of| SavedDatabase::of(of)).collect::<Vec<_>>());
     let why = |of: &Known| if matches!(of.why.as_str(), "night" | "update") { of.why.clone() } else { "asked".into() };
     sqlx::query(
         "INSERT INTO app_backups AS b (id, set_id, why, state, deployment_id, created_at, started_at, finished_at, \
-                                       moment, whole, disks, bytes, new_bytes) \
+                                       moment, whole, disks, bytes, new_bytes, databases) \
          SELECT k.id, $1, k.why, 'done', k.deployment_id, k.moment, k.moment, k.moment, k.moment, k.whole, k.disks, \
-                k.bytes, k.new_bytes \
+                k.bytes, k.new_bytes, k.databases \
          FROM UNNEST($2::uuid[], $3::text[], $4::uuid[], $5::timestamptz[], $6::bool[], $7::jsonb[], $8::bigint[], \
-                     $9::bigint[]) AS k(id, why, deployment_id, moment, whole, disks, bytes, new_bytes) \
+                     $9::bigint[], $10::jsonb[]) \
+              AS k(id, why, deployment_id, moment, whole, disks, bytes, new_bytes, databases) \
          ON CONFLICT (id) DO UPDATE SET state = 'done', error = NULL, moment = EXCLUDED.moment, \
                 whole = EXCLUDED.whole, bytes = EXCLUDED.bytes, new_bytes = EXCLUDED.new_bytes, \
                 finished_at = coalesce(b.finished_at, EXCLUDED.finished_at) \
@@ -742,6 +777,7 @@ pub async fn follow(
     .bind(disks)
     .bind(known.iter().map(|of| of.bytes).collect::<Vec<_>>())
     .bind(known.iter().map(|of| of.new_bytes).collect::<Vec<_>>())
+    .bind(known.iter().map(databases).collect::<Vec<_>>())
     .execute(&mut *conn)
     .await?;
     // Why one failed is of interest for a week.
@@ -761,7 +797,7 @@ pub async fn follow(
 
 // ------------------------------------------------------------------ updates
 
-/// What an update of an app does about its disks, and what became of the backup that it waits for.
+/// What an update of an app does about what is in it, and what became of the backup that it waits for.
 #[derive(Clone, Debug, FromRow)]
 pub struct UpdateRow {
     pub without_backup: bool,
@@ -959,10 +995,13 @@ pub async fn record_progress(db: impl PgExecutor<'_>, node_id: Uuid, of: &[(Uuid
     .map(|_| ())
 }
 
-/// The servers that have disks of apps, or have something to do for them, or have done it.
+/// The servers that have disks or databases of apps, or have something to do for them, or have done it.
 pub async fn nodes(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(concat!(
         "SELECT node_id FROM service_volumes WHERE node_id IS NOT NULL AND deleted_at IS NULL \
+         UNION SELECT i.node_id FROM databases d JOIN instances i ON i.id = d.instance_id \
+               WHERE d.kind = 'apps' AND EXISTS (SELECT 1 FROM app_databases a \
+                                                 WHERE a.database_id = d.id AND a.locked_at IS NULL) \
          UNION SELECT node_id FROM app_restores WHERE state IN ('waiting', 'running', 'filled') \
          UNION SELECT node_id FROM operations WHERE handled_at IS NULL AND kind IN ",
         kinds!(),
