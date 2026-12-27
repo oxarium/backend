@@ -251,12 +251,14 @@ pub async fn upsert_managed(
 }
 
 /// Writes a managed variable anew that still is what the caller read (`was`, sealed); `false`: somebody has changed it.
+/// One that nothing which runs there is told of does not count (`counts`), as in [`add_managed_uncounted`].
 pub async fn replace_managed(
-    db: impl PgExecutor<'_>,
+    conn: &mut PgConnection,
     environment_id: Uuid,
     key: &str,
     was: &[u8],
     sealed: &Sealed,
+    counts: bool,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE variables SET value_key_id = $4, value_sealed = $5, updated_at = now(), updated_by_type = 'system', \
@@ -268,9 +270,16 @@ pub async fn replace_managed(
     .bind(was)
     .bind(&sealed.key_id)
     .bind(&sealed.blob)
-    .execute(db)
+    .execute(&mut *conn)
     .await?;
-    Ok(done.rows_affected() == 1)
+    let written = done.rows_affected() == 1;
+    if written && !counts {
+        sqlx::query("UPDATE environment_versions SET variables = variables - 1 WHERE environment_id = $1")
+            .bind(environment_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(written)
 }
 
 /// Adds managed variables that everything which runs can do without. A variable of that name

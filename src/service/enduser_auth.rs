@@ -10,6 +10,8 @@ use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::apps::source::Source;
+use crate::compute::config::of_a_compose_file;
 use crate::compute::spec;
 use crate::config::{Config, is_domain_name, is_mail_from};
 use crate::crypto::{Aad, Keyring, new_secret_key, sha256};
@@ -19,6 +21,7 @@ use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation}
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
 use crate::reach::Unavailable;
+use crate::repo::apps::VersionRow;
 use crate::repo::enduser::{
     Addressed, AddressedAs, ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow,
 };
@@ -759,8 +762,9 @@ pub async fn add_new_addresses(state: &AppState) -> AppResult<()> {
 
 /// Before 0.2.0 `OXARIUM_AUTH_ISSUER` was the sign-in host, where nobody issues tokens any more.
 /// Each start looks for environments that still have it so (a server that went back to 0.1 for a
-/// while may have some again) and gives them their project's. What runs keeps what it took and is
-/// behind by it, until somebody restarts or deploys it. Returns how many environments changed.
+/// while may have some again) and gives them their project's. What runs keeps what it took and, if
+/// it is told this variable, is behind by it until somebody restarts or deploys it. Returns how many
+/// environments changed.
 pub async fn correct_issuers(state: &AppState) -> AppResult<usize> {
     let (mut after, mut corrected, mut unread) = (Uuid::nil(), 0, 0);
     loop {
@@ -781,10 +785,13 @@ pub async fn correct_issuers(state: &AppState) -> AppResult<usize> {
                 }
             }
             let new = state.keyring.seal(issuer.as_bytes(), aad())?;
+            let counts = is_told(state, env, VAR_ISSUER).await?;
             // Each one by itself: nobody waits for this, and a change that comes in between wins.
-            if repo::variables::replace_managed(&state.db, environment_id, VAR_ISSUER, sealed, &new).await? {
+            let mut tx = state.db.begin().await?;
+            if repo::variables::replace_managed(&mut tx, environment_id, VAR_ISSUER, sealed, &new, counts).await? {
                 corrected += 1;
             }
+            tx.commit().await?;
         }
         tokio::time::sleep(ADD_PAUSE).await;
     }
@@ -795,6 +802,21 @@ pub async fn correct_issuers(state: &AppState) -> AppResult<usize> {
         tracing::warn!(environments = unread, "OXARIUM_AUTH_ISSUER cannot be opened with this ENCRYPTION_KEY");
     }
     Ok(corrected)
+}
+
+/// Whether anything in an environment is told its variable `key`: a service of a compose file only
+/// when that name is in the file, one that somebody made beside it is told all of them.
+async fn is_told(state: &AppState, env: &Addressed, key: &str) -> AppResult<bool> {
+    let services = repo::compute::services_of_project(&state.db, env.project_id).await?;
+    if services.iter().any(|service| !of_a_compose_file(&service.config)) {
+        return Ok(true);
+    }
+    let files = repo::apps::sources_of(&state.db, env.environment_id).await?;
+    let names = |file: &VersionRow| match Source::open(&state.keyring, &file.source) {
+        Ok(source) => source.compose.contains(key),
+        Err(_) => true,
+    };
+    Ok(!files.iter().any(|file| file.serves) || files.iter().any(names))
 }
 
 /// Google's entry of `providers` is the old `methods.google` and `google`:

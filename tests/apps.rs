@@ -15,6 +15,7 @@ use http::StatusCode;
 use oxarium_backend::apps::backups;
 use oxarium_backend::compute::spec::DB_HOST;
 use oxarium_backend::crypto::Aad;
+use oxarium_backend::service::enduser_auth::correct_issuers;
 use oxarium_backend::{alerts, platform_backup, repo};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -884,6 +885,58 @@ async fn a_restart_takes_the_variables_of_now() {
     let r = server.app.post(&update, &owner.auth, json!({})).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     assert_eq!(r.body["errors"], json!([{ "field": "values.WELCOME", "code": "required" }]));
+}
+
+/// The start corrects `OXARIUM_AUTH_ISSUER` of the environments from before 0.2.0. An app is behind by that only when
+/// its file names the variable: nobody restarts the others for nothing. A service beside the file is told all of them.
+#[tokio::test]
+async fn an_app_is_behind_by_the_new_issuer_when_it_names_it() {
+    const KEY: &str = "OXARIUM_AUTH_ISSUER";
+    let server = Server::start().await;
+    let app = &server.app;
+    let stale = async |environment: Uuid, service: &str| {
+        let services = server.services(environment).await;
+        services.iter().find(|s| s["service_name"] == service).unwrap()["config_stale"] == true
+    };
+    let installed = async |name: &str, file: String| {
+        let (project, environment, deployment) = server.install(json!({ "compose": file, "name": name })).await;
+        assert_eq!(server.finish(deployment).await["status"], "ready");
+        let aad = Aad::Variable { environment_id: environment, key: KEY };
+        let sealed = app.state.keyring.seal(b"https://kopi.auth.example.test", aad).unwrap();
+        repo::variables::upsert_managed(&app.owner_db, environment, KEY, &sealed).await.unwrap();
+        assert_eq!(server.finish(server.restart(environment, json!({})).await).await["status"], "ready");
+        assert!(!stale(environment, "web").await, "{name}");
+        (project, environment)
+    };
+    let (_, notes) = installed("Notes", server.file(NOTES)).await;
+    let file = server.file(NOTES).replace("${PUBLIC_URL:-http://localhost}", "${OXARIUM_AUTH_ISSUER:-none}");
+    let (_, reader) = installed("Reader", file).await;
+    let (project, mixed) = installed("Mixed", server.file(NOTES)).await;
+    let jobs = json!({ "name": "jobs", "kind": "worker" });
+    app.post(&format!("/v1/projects/{project}/services"), &server.owner.auth, jobs).await.ok();
+    let image = format!("{}@{}", server.file("REGISTRY/acme/jobs"), digest("jobs"));
+    let source = json!({ "type": "images", "images": { "jobs": image } });
+    let path = format!("/v1/environments/{mixed}/deployments");
+    let r = app.post(&path, &server.owner.auth, json!({ "source": source })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(server.finish(r.id_at("/id")).await["status"], "ready");
+    assert_eq!(server.finish(server.restart(mixed, json!({})).await).await["status"], "ready");
+    assert!(!stale(mixed, "jobs").await);
+
+    assert_eq!(correct_issuers(&app.state).await.unwrap(), 3);
+    assert!(!stale(notes, "web").await, "it is not told of it");
+    assert!(stale(reader, "web").await);
+    assert!(stale(mixed, "jobs").await);
+    let told = async || -> Vec<String> {
+        let all = server.rest().await.0;
+        all.iter().filter_map(|(_, i)| Some(i["spec"]["secret_env"]["PUBLIC_URL"].as_str()?.to_owned())).collect()
+    };
+    let is_new = |address: &String| address.ends_with(".apps.example.test/auth/v1");
+    assert!(!told().await.iter().any(is_new), "it goes on as it was");
+    assert_eq!(server.finish(server.restart(reader, json!({})).await).await["status"], "ready");
+    let now = told().await;
+    assert!(now.iter().any(is_new), "{now:?}");
+    assert!(!stale(reader, "web").await);
 }
 
 #[tokio::test]
