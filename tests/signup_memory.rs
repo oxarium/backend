@@ -17,7 +17,7 @@ use http::{Method, StatusCode};
 use oxarium_backend::http::bodies::{BYTES_MAX, UNCOUNTED_MAX};
 use oxarium_backend::http::weight;
 use serde_json::{Value, json};
-use two_projects::{Answer, PASSWORD, Site, site};
+use two_projects::{PASSWORD, Site, site};
 
 /// The server's allocator (`main.rs`).
 #[global_allocator]
@@ -41,10 +41,21 @@ fn body(name: &str, data: &str) -> String {
     format!(r#"{{"email":"{name}@example.test","password":"{PASSWORD}","data":{data}}}"#)
 }
 
-async fn sign_up(site: &Site, from: usize, body: String) -> Answer {
+/// What the test keeps of an answer. All of them parsed would be the test's own memory, and it would count that as the
+/// server's.
+struct Said {
+    status: StatusCode,
+    /// It says when to come again.
+    later: bool,
+    text: String,
+}
+
+async fn sign_up(site: &Site, from: usize, body: String) -> Said {
     let (host, peer) = (api_host(&site.a), format!("198.51.100.{}:40000", from + 1));
     let key = [("apikey", site.a.as_str())];
-    site.call_from(&peer, &host, Method::POST, "/auth/v1/signup", &key, Some(body)).await
+    let answer = site.call_from(&peer, &host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+    let later = answer.headers.contains_key("retry-after");
+    Said { status: answer.status, later, text: answer.text.chars().take(300).collect() }
 }
 
 /// What came of so many at once.
@@ -64,17 +75,13 @@ async fn at_once(site: &Site, round: &str, data: &str) -> Round {
     let answers = join_all((0..AT_ONCE).map(|n| sign_up(site, n / 4, body(&format!("{round}{n}"), data)))).await;
     let most = kib("VmHWM:") >> 10;
     let entered = answers.iter().filter(|answer| answer.status == StatusCode::OK).count();
-    let no_room = |answer: &&Answer| {
-        answer.status == StatusCode::SERVICE_UNAVAILABLE && answer.headers.contains_key("retry-after")
-    };
-    let refused = answers.iter().filter(no_room).count();
+    let refused = answers.iter().filter(|answer| answer.status == StatusCode::SERVICE_UNAVAILABLE && answer.later);
+    let refused = refused.count();
     let mut kinds: BTreeMap<u16, (usize, &str)> = BTreeMap::new();
     for answer in &answers {
         kinds.entry(answer.status.as_u16()).or_insert((0, &answer.text)).0 += 1;
     }
-    let said = |(status, (n, text)): (&u16, &(usize, &str))| {
-        format!("{n} x {status}: {}\n", text.chars().take(300).collect::<String>())
-    };
+    let said = |(status, (n, text)): (&u16, &(usize, &str))| format!("{n} x {status}: {text}\n");
     Round { entered, refused, most, said: kinds.iter().map(said).collect() }
 }
 
@@ -116,7 +123,8 @@ async fn many_sign_ups_with_much_data_stay_within_their_room() {
     );
     // Not through `print!`: the harness shows that of a red test only.
     std::io::stderr().write_all(line.as_bytes()).unwrap();
-    assert!(entered > 0 && refused > AT_ONCE / 2, "{line}{said}");
+    // How many there is room for depends on how fast the ones before them are done.
+    assert!(entered > 0 && refused > 0 && entered + refused == AT_ONCE, "{line}{said}");
     // Eight more for what the allocator keeps.
     assert!(most <= ordinary + room + 8, "{line}");
     assert!(uncounted > ordinary + 2 * room, "the test proves nothing: {line}");
