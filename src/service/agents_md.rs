@@ -91,8 +91,10 @@ fn deploying(link: &RepositoryLink) -> String {
 fn added(addons: &[Value], production: bool) -> String {
     let mut md = String::new();
     for addon in addons {
-        let gives = addon.get("variables").and_then(Value::as_array).into_iter().flatten();
-        let gives: Vec<String> = gives.filter_map(|variable| s(variable, "key")).map(code).collect();
+        // Those of the catalogue, and the names that the project has beside them.
+        let gives = ["variables", "names"].map(|list| addon.get(list).and_then(Value::as_array));
+        let gives = gives.into_iter().flatten().flatten().filter_map(|variable| s(variable, "key"));
+        let gives: Vec<String> = gives.map(code).collect();
         let (name, title) = (s(addon, "name").unwrap_or(""), s(addon, "title").unwrap_or("?"));
         let _ = writeln!(md, "- {} ({}): gives {}", code(name), plain(title), gives.join(", "));
     }

@@ -22,6 +22,7 @@ use crate::apps::source::{Draft, Source, Values, names_of};
 use crate::apps::views::{self, AppCheck, AppQuestion, NewerRevision, Space};
 use crate::compute::config::{ServiceConfig, is_service_name};
 use crate::compute::model::{MAX_KEYS, SummaryDeployment, keys, values};
+use crate::compute::needs::Names;
 use crate::compute::spec;
 use crate::crypto::{Aad, Sealed, new_project_ref};
 use crate::domain::{Actor, AddonPreviews, ApprovalAction, EnvironmentKind};
@@ -36,6 +37,7 @@ use crate::repo::addons::{AddonRow, MAX, NewAddon};
 use crate::repo::approvals::{ComputeTarget, Locked, NewApproval};
 use crate::repo::audit::Resource;
 use crate::repo::compute::EnvRow;
+use crate::service::addon_names::{self, Given, Naming};
 use crate::service::addon_variables::{self, Keys};
 use crate::service::apps::{
     Disks, Examined, Known, Origin, Said, Wanted, code_of, deploy, ensure_on, examine, invalid, known_in, said, space,
@@ -63,6 +65,10 @@ pub struct AddRequest {
     /// The names that somebody wants for its variables, by those in the catalogue.
     #[serde(deserialize_with = "keys")]
     pub variables: Option<Keys>,
+    /// The names that the project has for parts of its address. Without it: those that its code has, as the newest
+    /// deployment says.
+    #[serde(deserialize_with = "keys")]
+    pub names: Option<Names>,
     pub previews: Option<String>,
 }
 
@@ -74,13 +80,18 @@ pub struct ChangeRequest {
     pub values: Option<BTreeMap<String, String>>,
     #[serde(deserialize_with = "keys")]
     pub variables: Option<Keys>,
+    /// All that the project has from now on, in place of what it had.
+    #[serde(deserialize_with = "keys")]
+    pub names: Option<Names>,
     pub previews: Option<String>,
 }
 
-fn wished(variables: Option<Keys>, errors: &mut Vec<FieldError>) -> Keys {
+fn wished(variables: Option<Keys>, names: Option<&Names>, errors: &mut Vec<FieldError>) -> Keys {
     let variables = variables.unwrap_or_default();
-    if variables.len() > MAX_KEYS {
-        errors.push(FieldError::new("variables", "too_many"));
+    for (field, wished) in [("variables", Some(&variables)), ("names", names)] {
+        if wished.is_some_and(|wished| wished.len() > MAX_KEYS) {
+            errors.push(FieldError::new(field, "too_many"));
+        }
     }
     variables
 }
@@ -170,6 +181,8 @@ struct New {
     wished: Keys,
     /// Of a preview's: what its variables are called in production.
     had: Keys,
+    /// The names that the project has beside these.
+    naming: Naming,
     previews: AddonPreviews,
 }
 
@@ -177,6 +190,7 @@ struct New {
 struct Called {
     name: String,
     keys: Keys,
+    names: Names,
     /// One of its names has somebody else, and no other name of its own would help.
     clash: Option<String>,
 }
@@ -233,7 +247,7 @@ async fn look(state: &AppState, caller: &Caller, env: &EnvRow, req: AddRequest) 
     conn.done();
     let mut errors = Vec::new();
     let said = said(req.values, None, &mut errors);
-    let wished = wished(req.variables, &mut errors);
+    let wished = wished(req.variables, req.names.as_ref(), &mut errors);
     let previews = previews(req.previews.as_deref(), &mut errors).unwrap_or(AddonPreviews::Own);
     if req.name.as_deref().is_some_and(|name| !is_service_name(name)) {
         errors.push(FieldError::new("name", "invalid_format"));
@@ -251,7 +265,8 @@ async fn look(state: &AppState, caller: &Caller, env: &EnvRow, req: AddRequest) 
     let Some(entry) = entry.filter(|_| errors.is_empty()) else { return Err(AppError::validation(errors)) };
     let known = named(req.name.as_deref(), &entry.slug);
     let app = examine(state, Some(caller.principal.person()), Origin::of_catalogue(&entry), known, said).await?;
-    Ok(New { app, name: req.name, wished, had: Keys::new(), previews })
+    let naming = req.names.map_or(Naming::OfTheCode, Naming::Said);
+    Ok(New { app, name: req.name, wished, had: Keys::new(), naming, previews })
 }
 
 /// What is known of one that is not there yet: a name to begin with.
@@ -276,8 +291,17 @@ async fn call(conn: &mut PgConnection, env: &EnvRow, new: &mut New) -> AppResult
         }
     };
     let gives: Vec<&str> = new.app.plan.gives.iter().map(|gift| gift.name.as_str()).collect();
-    let keys = addon_variables::choose(&gives, &name, &new.had, &new.wished, &taken);
-    Ok(Called { name, keys: keys.map_err(AppError::validation)?, clash })
+    let keys = addon_variables::choose(&gives, &name, &new.had, &new.wished, &taken).map_err(AppError::validation)?;
+    let given = Given::new(gifts(&new.app.plan), &keys, &taken);
+    let names = match &new.naming {
+        Naming::OfTheCode => {
+            let wants = repo::compute::newest_wants(&mut *conn, env.id).await?;
+            wants.map(|wants| given.of_the_code(&wants)).unwrap_or_default()
+        }
+        Naming::Free { names, .. } => given.free(names),
+        Naming::Said(names) => given.said(names).map_err(AppError::validation)?,
+    };
+    Ok(Called { name, keys, names, clash })
 }
 
 /// What adding it would make, and what it would be called.
@@ -287,6 +311,7 @@ pub struct AddonCheck {
     check: AppCheck,
     name: String,
     gives: Vec<AddonVariable>,
+    names: Vec<AddonName>,
 }
 
 /// `POST /v1/environments/{id}/addons/check`. It makes nothing.
@@ -298,7 +323,7 @@ pub async fn check(state: &AppState, caller: &Caller, environment_id: Uuid, req:
     let mut new = look(state, caller, &env, req).await?;
     let space = space(state, env.workspace_id, &new.app.plan, false).await?;
     let mut conn = state.db.acquire().await?;
-    let Called { name, keys, clash } = call(&mut conn, &env, &mut new).await?;
+    let Called { name, keys, names, clash } = call(&mut conn, &env, &mut new).await?;
     conn.done();
     let wanted = |clash: &String| new.name.as_ref().is_some_and(|name| clash.starts_with(name));
     if clash.as_ref().is_some_and(wanted) {
@@ -313,8 +338,8 @@ pub async fn check(state: &AppState, caller: &Caller, environment_id: Uuid, req:
         code: "not_allowed",
         message: format!("Another service here is called `{clash}` already, as one of this app is"),
     }));
-    let gives = given(&new.app.plan, &keys);
-    Ok(AddonCheck { check: views::check(&new.app.plan, &new.app.images, &space, errors), name, gives })
+    let (gives, names) = (given(&new.app.plan, &keys), named_by_the_project(&new.app.plan, &names));
+    Ok(AddonCheck { check: views::check(&new.app.plan, &new.app.images, &space, errors), name, gives, names })
 }
 
 /// `POST /v1/environments/{id}/addons`.
@@ -337,11 +362,15 @@ pub async fn add(
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     if held {
-        let Called { name, keys, clash } = call(&mut tx, &env, &mut new).await?;
+        let Called { name, keys, names, clash } = call(&mut tx, &env, &mut new).await?;
         if let Some(clash) = clash {
             return Err(name_taken(&clash));
         }
-        let detail = new.told(&name, &keys);
+        let detail = new.told(&name, keys.values().chain(names.keys()));
+        if matches!(new.naming, Naming::OfTheCode) {
+            // Whoever says yes has read these, and the code may be another one by then.
+            new.naming = Naming::Free { names, said: false };
+        }
         let approval = hold(&mut tx, state, &audit, &env, ApprovalAction::AddonAdd, &detail, &Wish::of(new)).await?;
         tx.commit().await?;
         return Ok(Outcome::HeldForApproval(Box::new(approval)));
@@ -376,12 +405,21 @@ async fn make(
     mut new: New,
     approved: Option<Value>,
 ) -> AppResult<(Uuid, Effects)> {
-    let Called { name, keys, clash } = call(&mut *conn, env, &mut new).await?;
+    let Called { name, keys, names, clash } = call(&mut *conn, env, &mut new).await?;
     if let Some(clash) = clash {
         return Err(name_taken(&clash));
     }
     let (id, inside_id) = repo::projects::insert_addon(&mut *conn, env, &name, &new_project_ref()?).await?;
-    let row = NewAddon { id, inside_id, environment_id: env.id, name: &name, variables: &keys, previews: new.previews };
+    let row = NewAddon {
+        id,
+        inside_id,
+        environment_id: env.id,
+        name: &name,
+        variables: &keys,
+        names: &names,
+        names_said: new.naming.is_said(),
+        previews: new.previews,
+    };
     // Before anything is written about it: the audit log finds its environment here.
     repo::addons::insert(&mut *conn, &row).await?;
     let inside = repo::compute::lock_environment(&mut *conn, inside_id).await?.ok_or_else(AppError::not_found)?;
@@ -389,7 +427,7 @@ async fn make(
     let facts = json!({
         "slug": slug,
         "revision": revision,
-        "variables": keys.values().collect::<Vec<_>>(),
+        "variables": keys.values().chain(names.keys()).collect::<Vec<_>>(),
         "previews": new.previews,
     });
     say(&mut *conn, audit, &inside, "addon.added", facts, approved.as_ref()).await?;
@@ -450,6 +488,28 @@ fn given(plan: &Plan, keys: &Keys) -> Vec<AddonVariable> {
     plan.gives.iter().filter_map(of).collect()
 }
 
+/// A name that the project has for a part of its address, without the passwords in it.
+#[derive(Serialize)]
+pub struct AddonName {
+    key: String,
+    part: String,
+    text: String,
+}
+
+fn named_by_the_project(plan: &Plan, names: &Names) -> Vec<AddonName> {
+    let of = |(key, part, text): (&str, &str, &str)| AddonName {
+        key: key.to_owned(),
+        part: part.to_owned(),
+        text: text.to_owned(),
+    };
+    addon_names::texts(gifts(plan), names).into_iter().map(of).collect()
+}
+
+/// What its variables say, without the passwords in them.
+fn gifts(plan: &Plan) -> impl Iterator<Item = (&str, &str)> {
+    plan.gives.iter().map(|gift| (gift.name.as_str(), gift.shown.as_str()))
+}
+
 #[derive(Serialize)]
 struct AddonService {
     service_id: Uuid,
@@ -478,6 +538,7 @@ pub struct Addon {
     revision: String,
     update: Option<NewerRevision>,
     variables: Vec<AddonVariable>,
+    names: Vec<AddonName>,
     previews: AddonPreviews,
     questions: Vec<AppQuestion>,
     services: Vec<AddonService>,
@@ -561,6 +622,7 @@ async fn shown(
     }
     let plan = version.as_ref().and_then(|version| version.plan.as_ref());
     let variables = plan.filter(|_| there).map(|plan| given(plan, &addon.variables)).unwrap_or_default();
+    let names = plan.filter(|_| there).map(|plan| named_by_the_project(plan, &addon.names)).unwrap_or_default();
     let memory_mb = plan.and_then(views::memory_mb);
     let revision = version.as_ref().and_then(|version| version.row.source.revision.clone());
     let questions = version.as_mut().filter(|_| there).map(|version| {
@@ -586,6 +648,7 @@ async fn shown(
         revision: revision.unwrap_or_default(),
         update,
         variables,
+        names,
         previews: addon.previews,
         questions: questions.unwrap_or_default(),
         services: rows.iter().filter_map(service).collect(),
@@ -662,10 +725,11 @@ pub async fn reveal(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Ve
 // ------------------------------------------------------------------ changes
 
 /// What is to be different. No `Debug`: a new answer can be a password.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Change {
     values: BTreeMap<String, String>,
     variables: Keys,
+    names: Option<Names>,
     previews: Option<AddonPreviews>,
     /// It was removed and comes back, and nothing else is different.
     #[serde(default)]
@@ -679,7 +743,7 @@ pub async fn change(state: &AppState, caller: &Caller, id: Uuid, req: ChangeRequ
     ensure_on(state)?;
     let mut errors = Vec::new();
     let said = said(req.values, None, &mut errors);
-    let variables = wished(req.variables, &mut errors);
+    let variables = wished(req.variables, req.names.as_ref(), &mut errors);
     let previews = previews(req.previews.as_deref(), &mut errors);
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
@@ -689,16 +753,17 @@ pub async fn change(state: &AppState, caller: &Caller, id: Uuid, req: ChangeRequ
         return Err(not_in_preview("What a preview gets is said in production."));
     }
     let values = texts(&said.values);
-    let change = Change { values, variables, previews, recover: false };
+    let change = Change { values, variables, names: req.names, previews, recover: false };
     let by_token = caller.principal.is_token();
-    if change.values.is_empty() && change.variables.is_empty() && change.previews.is_none() {
+    let nothing = change.variables.is_empty() && change.names.is_none() && change.previews.is_none();
+    if change.values.is_empty() && nothing {
         return Ok(Outcome::Applied(one(state, id, by_token).await?));
     }
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     if held {
         let inside = repo::compute::environment(&mut *tx, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
-        renamed(&mut tx, &addon, &change.variables).await?;
+        renamed(&mut tx, state, &addon, &change).await?;
         if !said.values.is_empty() {
             let known = known(&mut tx, state, &addon, true).await?;
             ensure_answerable(state, &known, &said.values)?;
@@ -728,11 +793,28 @@ async fn known(conn: &mut PgConnection, state: &AppState, addon: &AddonRow, by_t
     Ok(Known { addon: Some(addon.name.clone()), ..known_in(&mut *conn, state, &env, by_token).await? })
 }
 
-/// What its variables are called when some are to have these names.
-async fn renamed(conn: &mut PgConnection, addon: &AddonRow, wished: &Keys) -> AppResult<Keys> {
+/// What its variables are called after the change, and the names that the project has beside these.
+async fn renamed(
+    conn: &mut PgConnection,
+    state: &AppState,
+    addon: &AddonRow,
+    change: &Change,
+) -> AppResult<(Keys, Names)> {
     let taken = addon_variables::taken(&mut *conn, addon.environment_id, Some(addon.id)).await?;
     let gives: Vec<&str> = addon.variables.keys().map(String::as_str).collect();
-    addon_variables::choose(&gives, &addon.name, &addon.variables, wished, &taken).map_err(AppError::validation)
+    // Those that stay are as good as taken.
+    let stay = addon.names.keys().filter(|_| change.names.is_none());
+    let all = taken.iter().chain(stay).cloned().collect();
+    let keys = addon_variables::choose(&gives, &addon.name, &addon.variables, &change.variables, &all);
+    let keys = keys.map_err(AppError::validation)?;
+    let names = match &change.names {
+        Some(names) => {
+            let values = addon_variables::own(conn, state, addon).await?;
+            Given::new(addon_variables::read(&values), &keys, &taken).said(names).map_err(AppError::validation)?
+        }
+        None => addon.names.clone(),
+    };
+    Ok((keys, names))
 }
 
 /// Refuses an answer that nobody has asked for. A person is asked for some, and the file has a default for others. A
@@ -774,18 +856,25 @@ async fn apply(
     ensure_there(addon.removed_at)?;
     let mut facts = json!({});
     if let Some(previews) = change.previews.filter(|previews| *previews != addon.previews) {
-        repo::addons::set(&mut *conn, addon.id, &addon.variables, previews).await?;
         addon.previews = previews;
+        repo::addons::set(&mut *conn, &addon).await?;
         facts["previews"] = json!(previews);
     }
-    if !change.variables.is_empty() {
-        let keys = renamed(&mut *conn, &addon, &change.variables).await?;
+    if !change.variables.is_empty() || change.names.is_some() {
+        let (keys, names) = renamed(&mut *conn, state, &addon, &change).await?;
         let mut new = keys.clone();
         new.retain(|name, key| addon.variables.get(name) != Some(key));
         if !new.is_empty() {
             facts["variables"] = json!(new);
-            addon_variables::rename(&mut *conn, state, &addon, &keys).await?;
         }
+        if names != addon.names {
+            facts["names"] = json!(names);
+        }
+        if change.names.is_some() && !addon.names_said {
+            addon.names_said = true;
+            repo::addons::set(&mut *conn, &addon).await?;
+        }
+        addon_variables::rename(&mut *conn, state, &addon, &keys, &names).await?;
     }
     let mut effects = Effects::default();
     if !change.values.is_empty() {
@@ -918,7 +1007,7 @@ pub async fn remove(state: &AppState, caller: &Caller, id: Uuid, req: ConfirmNam
     let mut tx = state.db.begin().await?;
     if held {
         let inside = repo::compute::environment(&mut *tx, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
-        let gives = listed(addon.variables.values());
+        let gives = listed(all_names(&addon));
         let detail = format!("Remove {}. What it gives goes at once ({gives}), and its disks a day later", addon.name);
         let action = ApprovalAction::AddonRemove;
         let approval = hold(&mut tx, state, &audit, &inside, action, &detail, &json!({})).await?;
@@ -939,7 +1028,7 @@ pub async fn recover(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<O
         let inside = repo::compute::environment(&mut *tx, addon.inside_id).await?.ok_or_else(AppError::not_found)?;
         ensure_disks(&mut tx, &addon, &inside).await?;
         let detail = format!("Bring {} back, which was removed", addon.name);
-        let change = Change { values: BTreeMap::new(), variables: Keys::new(), previews: None, recover: true };
+        let change = Change { recover: true, ..Change::default() };
         let action = ApprovalAction::AddonChange;
         let approval = hold(&mut tx, state, &audit, &inside, action, &detail, &change).await?;
         tx.commit().await?;
@@ -1033,7 +1122,7 @@ async fn take_away(
     effects.kick = true;
     effects.restart.clear();
 
-    let facts = json!({ "variables": addon.variables.values().collect::<Vec<_>>() });
+    let facts = json!({ "variables": all_names(&addon).collect::<Vec<_>>() });
     say(conn, audit, &inside, "addon.removed", facts, approved.as_ref()).await?;
     Ok(effects)
 }
@@ -1085,7 +1174,7 @@ async fn bring_back(
     hand_over(&mut *conn, state, &inside, app.draft).await?;
 
     let now = repo::addons::get(&mut *conn, id).await?.ok_or_else(AppError::not_found)?;
-    let facts = json!({ "name": now.name, "variables": now.variables.values().collect::<Vec<_>>() });
+    let facts = json!({ "name": now.name, "variables": all_names(&now).collect::<Vec<_>>() });
     say(conn, audit, &inside, "addon.recovered", facts, approved.as_ref()).await?;
     Ok(Effects { attention: vec![inside.id], ..Effects::default() })
 }
@@ -1182,7 +1271,8 @@ async fn like(conn: &mut PgConnection, state: &AppState, addon: AddonRow) -> App
     let fresh = Known { addon: name.clone(), ..Known::default() };
     let app = examine(state, None, as_it_is(&source, from), fresh, said).await?;
     app.refuse(&Space::default())?;
-    Ok(New { app, name, wished: Keys::new(), had: addon.variables, previews: AddonPreviews::Own })
+    let naming = Naming::Free { names: addon.names, said: addon.names_said };
+    Ok(New { app, name, wished: Keys::new(), had: addon.variables, naming, previews: AddonPreviews::Own })
 }
 
 // ------------------------------------------------------------------ what waits for a yes
@@ -1199,12 +1289,13 @@ struct Wish {
     values: BTreeMap<String, String>,
     name: Option<String>,
     variables: Keys,
+    naming: Naming,
     previews: AddonPreviews,
 }
 
 impl Wish {
     fn of(new: New) -> Self {
-        let New { app, name, wished, previews, .. } = new;
+        let New { app, name, wished, naming, previews, .. } = new;
         let (slug, revision) = app.from.unwrap_or_default();
         Self {
             slug,
@@ -1215,19 +1306,20 @@ impl Wish {
             values: texts(&app.draft.answers),
             name,
             variables: wished,
+            naming,
             previews,
         }
     }
 
     /// The same once more, as it was when somebody asked for it.
     async fn again(self, state: &AppState) -> AppResult<New> {
-        let Self { slug, revision, compose, settings, images, values, name, variables, previews } = self;
+        let Self { slug, revision, compose, settings, images, values, name, variables, naming, previews } = self;
         let known = named(name.as_deref(), &slug);
         let origin = Origin { compose, settings, from: Some((slug, revision)), tested: BTreeMap::new(), images };
         let said = Said { values: values_of(values), ..Said::default() };
         let app = examine(state, None, origin, known, said).await?;
         app.refuse(&Space::default())?;
-        Ok(New { app, name, wished: variables, had: Keys::new(), previews })
+        Ok(New { app, name, wished: variables, had: Keys::new(), naming, previews })
     }
 }
 
@@ -1235,12 +1327,17 @@ fn listed<'a>(names: impl Iterator<Item = &'a String>) -> String {
     names.map(String::as_str).collect::<Vec<_>>().join(", ")
 }
 
+/// What all that it gives is called.
+fn all_names(addon: &AddonRow) -> impl Iterator<Item = &String> {
+    addon.variables.values().chain(addon.names.keys())
+}
+
 impl New {
     /// In words for whoever says yes. Names only, never a value.
-    fn told(&self, name: &str, keys: &Keys) -> String {
+    fn told<'a>(&self, name: &str, gives: impl Iterator<Item = &'a String>) -> String {
         let title = self.app.draft.settings.as_ref().and_then(|settings| settings.name.as_deref());
         let title = title.unwrap_or("an app of the catalogue");
-        let mut told = format!("Add {title} as {name}. It gives {}", listed(keys.values()));
+        let mut told = format!("Add {title} as {name}. It gives {}", listed(gives));
         if !self.app.draft.answers.is_empty() {
             told += &format!(". Answered: {}", listed(self.app.draft.answers.keys()));
         }
@@ -1256,6 +1353,11 @@ impl Change {
             parts.push(format!("new answers for {}", listed(self.values.keys())));
         }
         parts.extend(self.variables.iter().map(|(name, key)| format!("{name} is called {key}")));
+        parts.extend(self.names.as_ref().map(|names| {
+            let all: Vec<String> = names.iter().map(|(name, part)| format!("{name} ({part})")).collect();
+            let all = if all.is_empty() { "none".to_owned() } else { all.join(", ") };
+            format!("the project's own names for it: {all}")
+        }));
         parts.extend(self.previews.map(|previews| match previews {
             AddonPreviews::Own => "new previews get one of their own".to_owned(),
             AddonPreviews::None => "new previews get none".to_owned(),

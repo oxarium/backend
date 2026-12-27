@@ -108,6 +108,30 @@ fn newer_cache(server: &Server, more: &str) -> Value {
     server.entry("cache", "000000000002", &server.file(&file), settings)
 }
 
+/// One that is spoken to as Redis: code that knows it wants the parts of its address.
+fn redis(server: &Server) -> Value {
+    let more = json!({
+        "values": {
+            "CACHE_PASSWORD": { "generate": "password" },
+            "MEMORY": { "ask": "How much it may keep, in MB", "type": "number" },
+        },
+        "gives": { "REDIS_URL": "redis://default:${CACHE_PASSWORD}@${name}:6379" },
+    });
+    entry(server, "redis", "Redis", CACHE, more)
+}
+
+/// One whose address names a database.
+fn mysql(server: &Server) -> Value {
+    let more = json!({
+        "values": {
+            "CACHE_PASSWORD": { "generate": "password" },
+            "MEMORY": { "ask": "How much it may keep, in MB", "type": "number" },
+        },
+        "gives": { "MYSQL_HOST": "${name}", "MYSQL_URL": "mysql://app:${CACHE_PASSWORD}@${name}:3306/app?ssl=no" },
+    });
+    entry(server, "mysql", "MySQL", CACHE, more)
+}
+
 fn queue(server: &Server) -> Value {
     let more = json!({
         "values": { "QUEUE_SECRET": { "generate": "hex" } },
@@ -466,6 +490,175 @@ async fn no_two_things_of_a_project_have_one_name() {
     }
     shop.deploys(shop.production).await;
     shop.wants(owner, json!({ "slug": "cache", "name": "web" })).await.assert(StatusCode::CONFLICT, "name_taken");
+}
+
+/// Code that wants the parts of the address, each under a name of its own.
+#[tokio::test]
+async fn a_project_has_its_own_names_for_it() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    server.offers(&[redis(server), mysql(server), cache(server)]).await;
+    server.sets(shop.production, "TAKEN", Some("mine")).await;
+    let laravel = json!({
+        "DB_CONNECTION": "type:mysql", "DB_HOST": "host", "DB_PORT": "port", "DB_DATABASE": "name",
+        "DB_USERNAME": "user", "DB_PASSWORD": "password", "DATABASE_URL": "url",
+    });
+
+    // Whoever asks reads them before anything is made, and hears which cannot be had.
+    let r = shop.check(json!({ "slug": "mysql", "names": laravel })).await;
+    r.assert(StatusCode::OK, "");
+    let texts = |list: &Value| -> BTreeMap<String, String> {
+        let text = |of: &Value, name: &str| of[name].as_str().unwrap().to_owned();
+        list.as_array().unwrap().iter().map(|of| (text(of, "key"), text(of, "text"))).collect()
+    };
+    let shown = [
+        ("DATABASE_URL", "mysql://app:••••••••@mysql:3306/app?ssl=no"),
+        ("DB_CONNECTION", "mysql"),
+        ("DB_DATABASE", "app"),
+        ("DB_HOST", "mysql"),
+        ("DB_PASSWORD", "••••••••"),
+        ("DB_PORT", "3306"),
+        ("DB_USERNAME", "app"),
+    ];
+    let shown = shown.map(|(key, text)| (key.to_owned(), text.to_owned()));
+    assert_eq!(texts(&r.body["names"]), BTreeMap::from(shown.clone()));
+    assert_eq!(r.body["names"][3], json!({ "key": "DB_HOST", "part": "host", "text": "mysql" }));
+    assert_eq!(each(&r.body["gives"], "key"), ["MYSQL_HOST", "MYSQL_URL"]);
+    let refused = json!({
+        "slug": "redis",
+        "names": {
+            "1ST": "host", "DB": "name", "HOST": "where", "OK": "host", "PORT": "port", "REDIS_URL": "host",
+            "TAKEN": "host",
+        },
+    });
+    let expected = [
+        ("names.1ST", "invalid_format"),
+        ("names.DB", "unknown"),
+        ("names.HOST", "invalid_value"),
+        ("names.PORT", "taken"),
+        ("names.REDIS_URL", "taken"),
+        ("names.TAKEN", "taken"),
+    ];
+    assert_eq!(wrong(&shop.check(refused.clone()).await), expected);
+    assert_eq!(wrong(&shop.wants(&owner.auth, refused).await), expected);
+    let many: BTreeMap<String, &str> = (0..31).map(|n| (format!("HOST_{n}"), "host")).collect();
+    let r = shop.wants(&owner.auth, json!({ "slug": "redis", "names": many })).await;
+    assert_eq!(wrong(&r), [("names", "too_many")]);
+
+    // The project's own services have them as the others, and whoever reads the passwords reads these too.
+    let id = shop.adds(json!({ "slug": "mysql", "names": laravel })).await;
+    assert_eq!(texts(&shop.seen(id).await["names"]), BTreeMap::from(shown));
+    let given = shop.gives(id).await;
+    let password = server.asked().await.spec("mysql")["secret_env"]["PASSWORD"].as_str().unwrap().to_owned();
+    let url = format!("mysql://app:{password}@mysql:3306/app?ssl=no");
+    let expected = [
+        ("DATABASE_URL", url.as_str()),
+        ("DB_CONNECTION", "mysql"),
+        ("DB_DATABASE", "app"),
+        ("DB_HOST", "mysql"),
+        ("DB_PASSWORD", password.as_str()),
+        ("DB_PORT", "3306"),
+        ("DB_USERNAME", "app"),
+        ("MYSQL_HOST", "mysql"),
+        ("MYSQL_URL", url.as_str()),
+    ];
+    assert_eq!(given, BTreeMap::from(expected.map(|(key, value)| (key.to_owned(), value.to_owned()))));
+    let has = shop.has(shop.deploys(shop.production).await).await;
+    assert!(expected.iter().all(|(key, value)| has[key] == **value), "{has}");
+    let variables = app.get(&format!("/v1/environments/{}/variables", shop.production), &owner.auth).await.body;
+    let of_it = variables["data"].as_array().unwrap().iter().filter(|v| v["addon"]["id"] == json!(id));
+    assert_eq!(of_it.filter(|v| v["managed"] == true).count(), expected.len(), "{variables}");
+
+    // Others say which there are from then on, and nothing starts anew for it. What is said once stays said.
+    let version = async || -> i64 {
+        let version = "SELECT variables FROM environment_versions WHERE environment_id = $1";
+        sqlx::query_scalar(version).bind(shop.production).fetch_one(&app.owner_db).await.unwrap()
+    };
+    let r = shop.changes(id, json!({ "names": { "DB_HOST": "host", "SHOP_DB": "name", "MYSQL_HOST": "host" } })).await;
+    r.assert(StatusCode::OK, "");
+    let (names, own) = (each(&r.body["names"], "key"), each(&r.body["variables"], "key"));
+    assert_eq!((names, own), (vec!["DB_HOST", "SHOP_DB"], vec!["MYSQL_HOST", "MYSQL_URL"]));
+    assert_eq!(r.body["latest_deployment"], Value::Null);
+    let keys: Vec<String> = shop.gives(id).await.into_keys().collect();
+    assert_eq!(keys, ["DB_HOST", "MYSQL_HOST", "MYSQL_URL", "SHOP_DB"]);
+    let before = version().await;
+    shop.changes(id, json!({ "names": { "DB_HOST": "host", "SHOP_DB": "name" } })).await.assert(StatusCode::OK, "");
+    assert_eq!(version().await, before, "nothing is written that is there");
+    let taken = shop.changes(id, json!({ "variables": { "MYSQL_URL": "SHOP_DB" } })).await;
+    assert_eq!(wrong(&taken), [("variables.MYSQL_URL", "taken")], "one of its own is called so");
+    let swapped = json!({ "variables": { "MYSQL_URL": "SHOP_DB" }, "names": { "MYSQL_URL": "url" } });
+    shop.changes(id, swapped).await.assert(StatusCode::OK, "");
+    let gives = shop.gives(id).await;
+    assert_eq!((&gives["SHOP_DB"], &gives["MYSQL_URL"], gives.len()), (&url, &url, 3));
+    shop.changes(id, json!({ "names": {} })).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.gives(id).await.into_keys().collect::<Vec<_>>(), ["MYSQL_HOST", "SHOP_DB"]);
+    let audit = app.get(&format!("/v1/workspaces/{}/audit?limit=100", owner.workspace_id), &owner.auth).await;
+    assert!(!audit.text.contains(&password), "{}", audit.text);
+    let changed = audit.body["data"].as_array().unwrap().iter().filter(|event| event["action"] == "addon.changed");
+    let named: Vec<&Value> = changed.map(|event| &event["metadata"]["names"]).collect();
+    let now = [json!({}), json!({ "MYSQL_URL": "url" }), json!({ "DB_HOST": "host", "SHOP_DB": "name" })];
+    assert_eq!(named, now.iter().collect::<Vec<_>>(), "{}", audit.text);
+}
+
+/// They go where it goes: into a preview, away for a day and back, and through a yes.
+#[tokio::test]
+async fn its_names_go_with_it() {
+    let shop = Shop::start().await;
+    let (server, app, owner) = (&shop.server, &shop.server.app, &shop.server.owner);
+    server.offers(&[redis(server)]).await;
+    let names = json!({ "CACHE_HOST": "host", "CACHE_PASSWORD": "password" });
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["deployments:write"], None).await;
+    let detail = |r: &Resp| {
+        r.assert(StatusCode::ACCEPTED, "");
+        r.body["resource"]["detail"].as_str().unwrap().to_owned()
+    };
+    let r = shop.wants(&token, json!({ "slug": "redis", "names": names })).await;
+    assert_eq!(detail(&r), "Add Redis as redis. It gives REDIS_URL, CACHE_HOST, CACHE_PASSWORD");
+    shop.approves(&r.body["id"]).await;
+    let id = shop.all(shop.production).await["redis"];
+    let deployment = shop.seen(id).await["latest_deployment"]["id"].as_str().unwrap().parse().unwrap();
+    shop.ready(deployment).await;
+    assert_eq!(each(&shop.seen(id).await["names"], "key"), ["CACHE_HOST", "CACHE_PASSWORD"]);
+    let path = format!("/v1/addons/{id}");
+    let body = json!({ "names": { "CACHE_HOST": "host", "CACHE_PASSWORD": "password", "CACHE_PORT": "port" } });
+    let r = app.patch(&path, &token, body).await;
+    let own = "CACHE_HOST (host), CACHE_PASSWORD (password), CACHE_PORT (port)";
+    assert_eq!(detail(&r), format!("Change redis: the project's own names for it: {own}"));
+    assert_eq!(each(&shop.seen(id).await["names"], "key").len(), 2, "it goes on until somebody has said yes");
+    shop.approves(&r.body["id"]).await;
+    assert_eq!(each(&shop.seen(id).await["names"], "key"), ["CACHE_HOST", "CACHE_PASSWORD", "CACHE_PORT"]);
+    let r = app.patch(&path, &token, json!({ "names": {} })).await;
+    assert_eq!(detail(&r), "Change redis: the project's own names for it: none");
+
+    // A preview's own has them with a password of its own.
+    let (preview, _) = shop.branch("try").await;
+    let its = shop.all(preview).await["redis"];
+    let (given, own) = (shop.gives(id).await, shop.gives(its).await);
+    assert_eq!(given.keys().collect::<Vec<_>>(), own.keys().collect::<Vec<_>>());
+    assert_eq!((&own["CACHE_HOST"], &own["CACHE_PORT"]), (&"redis".to_owned(), &"6379".to_owned()));
+    assert!(own["CACHE_PASSWORD"] != given["CACHE_PASSWORD"], "one for both");
+    assert_eq!(own["REDIS_URL"], format!("redis://default:{}@redis:6379", own["CACHE_PASSWORD"]));
+
+    // Away for a day, and somebody takes one of the names meanwhile. It comes back with the rest.
+    let r = shop.removes(&token, id).await;
+    let gone = "Remove redis. What it gives goes at once (REDIS_URL, CACHE_HOST, CACHE_PASSWORD, CACHE_PORT), and its \
+                disks a day later";
+    assert_eq!(detail(&r), gone);
+    shop.approves(&r.body["id"]).await;
+    let seen = shop.seen(id).await;
+    assert_eq!((&seen["names"], &seen["variables"]), (&json!([]), &json!([])));
+    server.sets(shop.production, "CACHE_PORT", Some("7000")).await;
+    shop.recovers(&owner.auth, id).await.assert(StatusCode::CREATED, "");
+    let back = shop.gives(id).await;
+    assert_eq!(back.keys().collect::<Vec<_>>(), ["CACHE_HOST", "CACHE_PASSWORD", "REDIS_URL"]);
+    assert_eq!(back["CACHE_PASSWORD"], given["CACHE_PASSWORD"]);
+
+    // One of them says where the server is: whoever has set it works with another one, and gets none of the rest.
+    shop.removes(&owner.auth, id).await.assert(StatusCode::NO_CONTENT, "");
+    server.sets(shop.production, "CACHE_HOST", Some("redis.example.com")).await;
+    shop.recovers(&owner.auth, id).await.assert(StatusCode::CREATED, "");
+    assert_eq!(shop.gives(id).await.into_keys().collect::<Vec<_>>(), ["REDIS_URL"]);
+    assert_eq!(shop.seen(id).await["names"], json!([]));
 }
 
 #[tokio::test]

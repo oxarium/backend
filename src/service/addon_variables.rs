@@ -1,17 +1,20 @@
 //! The variables that an add-on gives to the environment that it was added to (addons.md "Model"): what they are called
-//! there, and their values. The add-on owns them: nobody else writes them, and it touches nobody else's.
+//! there, and their values. The add-on owns them: nobody else writes them, and it touches nobody else's. Those of the
+//! catalogue are its own; the others are names that the project has for parts of its address ([`super::addon_names`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::compute::needs::{Names, is_name};
 use crate::compute::spec;
 use crate::crypto::Aad;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::repo;
 use crate::repo::addons::AddonRow;
 use crate::repo::compute::EnvRow;
+use crate::service::addon_names::{self, Given};
 use crate::state::AppState;
 use crate::validation::is_variable_key;
 
@@ -20,7 +23,7 @@ use crate::validation::is_variable_key;
 pub type Keys = BTreeMap<String, String>;
 
 /// Values by the names of the variables in the environment, or in the catalogue.
-type Texts = BTreeMap<String, String>;
+pub type Texts = BTreeMap<String, String>;
 
 /// Whether the platform gives this one to a service itself, now or as soon as the project has a database.
 pub fn is_ours(key: &str) -> bool {
@@ -29,7 +32,8 @@ pub fn is_ours(key: &str) -> bool {
 }
 
 /// What the variables `gives` of the add-on `name` are called: as somebody `wished`, else as they were before (`had`),
-/// else as in the catalogue, and with the add-on's name in front when somebody has that. `taken`: what others have.
+/// else as in the catalogue, and with the add-on's name in front when somebody has that. `taken`: what others have, and
+/// the project's names for this one.
 pub fn choose(
     gives: &[&str],
     name: &str,
@@ -54,7 +58,7 @@ pub fn choose(
             "unknown"
         } else if !is_variable_key(key) {
             "invalid_format"
-        } else if is_ours(key) || !used.insert(key.clone()) {
+        } else if !is_name(key) || !used.insert(key.clone()) {
             "taken"
         } else {
             keys.insert(gift.clone(), key.clone());
@@ -100,15 +104,29 @@ async fn given(conn: &mut PgConnection, state: &AppState, addon: &AddonRow) -> A
     spec::open_variables(state, addon.environment_id, sealed)
 }
 
-/// What it gives, as `(name in the catalogue, name there, value)`.
+/// What it gives, as `(name in the catalogue, name there, value)`, and after its own the project's names, each with
+/// its part of the address in the first place.
 pub async fn open(
     conn: &mut PgConnection,
     state: &AppState,
     addon: &AddonRow,
 ) -> AppResult<Vec<(String, String, String)>> {
     let mut given = given(conn, state, addon).await?;
+    let all = addon.variables.iter().chain(addon.names.iter().map(|(name, part)| (part, name)));
     let of = |(name, key): (&String, &String)| Some((name.clone(), key.clone(), given.remove(key)?));
+    Ok(all.filter_map(of).collect())
+}
+
+/// What its own variables say, by their names in the catalogue.
+pub async fn own(conn: &mut PgConnection, state: &AppState, addon: &AddonRow) -> AppResult<Texts> {
+    let mut given = given(conn, state, addon).await?;
+    let of = |(name, key): (&String, &String)| Some((name.clone(), given.remove(key)?));
     Ok(addon.variables.iter().filter_map(of).collect())
+}
+
+/// Each with its name, as [`super::addon_names`] reads them.
+pub fn read(texts: &Texts) -> impl Iterator<Item = (&str, &str)> {
+    texts.iter().map(|(name, text)| (name.as_str(), text.as_str()))
 }
 
 /// Writes the variables of a version that serves from now on: its file or its values may be others than before. The
@@ -124,17 +142,27 @@ pub async fn write(
     if addon.removed_at.is_some() {
         return Ok(());
     }
-    let names: Vec<&str> = gives.iter().map(|(name, _)| name.as_str()).collect();
+    let values: Texts = gives.iter().cloned().collect();
+    let catalogue: Vec<&str> = values.keys().map(String::as_str).collect();
     let taken = taken(conn, addon.environment_id, Some(addon.id)).await?;
+    let all = taken.iter().chain(addon.names.keys()).cloned().collect();
     // Nobody wishes anything here, so nothing can be wrong with it.
-    let keys = choose(&names, &addon.name, &addon.variables, &Keys::new(), &taken).map_err(AppError::validation)?;
-    put(conn, state, &addon, &keys, &gives.iter().cloned().collect()).await
+    let keys = choose(&catalogue, &addon.name, &addon.variables, &Keys::new(), &all).map_err(AppError::validation)?;
+    // One that was away for a day may have lost some of them to others.
+    let names = Given::new(read(&values), &keys, &taken).free(&addon.names);
+    put(conn, state, &addon, &keys, &names, &values).await
 }
 
 /// Calls them by other names; their values stay. The caller holds the environment that the add-on runs in.
-pub async fn rename(conn: &mut PgConnection, state: &AppState, addon: &AddonRow, keys: &Keys) -> AppResult<()> {
-    let values = open(conn, state, addon).await?.into_iter().map(|(name, _, value)| (name, value)).collect();
-    put(conn, state, addon, keys, &values).await
+pub async fn rename(
+    conn: &mut PgConnection,
+    state: &AppState,
+    addon: &AddonRow,
+    keys: &Keys,
+    names: &Names,
+) -> AppResult<()> {
+    let values = own(conn, state, addon).await?;
+    put(conn, state, addon, keys, names, &values).await
 }
 
 /// Only what differs is written: with every write the services there learn that their variables have changed.
@@ -143,12 +171,14 @@ async fn put(
     state: &AppState,
     addon: &AddonRow,
     keys: &Keys,
+    names: &Names,
     values: &Texts,
 ) -> AppResult<()> {
     let given = given(conn, state, addon).await?;
-    let wanted: Vec<(&str, &str)> =
-        values.iter().filter_map(|(name, value)| Some((keys.get(name)?.as_str(), value.as_str()))).collect();
-    let stay: Vec<&str> = wanted.iter().map(|(key, _)| *key).collect();
+    let own = values.iter().filter_map(|(name, value)| Some((keys.get(name)?.as_str(), value.as_str())));
+    let parts = addon_names::texts(read(values), names).into_iter().map(|(name, _, text)| (name, text));
+    let wanted: BTreeMap<&str, &str> = parts.chain(own).collect();
+    let stay: Vec<&str> = wanted.keys().copied().collect();
     if given.keys().any(|key| !stay.contains(&key.as_str())) {
         repo::addons::take_back(&mut *conn, addon.id, &stay).await?;
     }
@@ -160,10 +190,11 @@ async fn put(
     if !new.is_empty() && !repo::addons::give(conn, environment_id, addon.id, &new).await? {
         return Err(taken_meanwhile());
     }
-    let mut all = addon.variables.clone();
-    all.extend(keys.iter().map(|(name, key)| (name.clone(), key.clone())));
-    if all != addon.variables {
-        repo::addons::set(&mut *conn, addon.id, &all, addon.previews).await?;
+    let mut now = addon.clone();
+    now.names = names.clone();
+    now.variables.extend(keys.iter().map(|(name, key)| (name.clone(), key.clone())));
+    if now.variables != addon.variables || now.names != addon.names {
+        repo::addons::set(&mut *conn, &now).await?;
     }
     Ok(())
 }
@@ -211,6 +242,9 @@ mod tests {
         assert_eq!(chosen("redis", &had, &[("REDIS_URL", "B"), ("REDIS_HOST", "A")], &[]), ["B", "A", "C"]);
         // One that has not changed is not taken, and what somebody has got meanwhile is.
         assert_eq!(chosen("redis", &had, &[("PORT", "C")], &["B"]), ["A", "REDIS_HOST", "C"]);
+        // The platform has this one only where there is a database.
+        assert_eq!(chosen("redis", &had, &[("REDIS_URL", "DATABASE_URL")], &[])[0], "DATABASE_URL");
+        assert_eq!(refused(&had, &[("REDIS_URL", "DATABASE_URL")], &["DATABASE_URL"])[0].1, "taken");
     }
 
     #[test]
@@ -218,7 +252,7 @@ mod tests {
         let of = |name: &str, code: &'static str| (format!("variables.{name}"), code);
         for (key, code) in [
             ("A", "taken"),
-            ("DATABASE_URL", "taken"),
+            ("DATABASE_MIGRATION_URL", "taken"),
             ("OXARIUM_URL", "taken"),
             ("PORT", "taken"),
             ("", "invalid_format"),

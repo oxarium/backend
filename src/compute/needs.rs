@@ -61,7 +61,8 @@ fn new_key(text: &str) -> AppResult<String> {
     Ok(if kind == "hex" { HEXLOWER.encode(&bytes) } else { format!("base64:{}", BASE64.encode(&bytes)) })
 }
 
-fn is_part(part: &str) -> bool {
+/// Whether a name can take it: a part of an address, or the project's word for the kind of a server.
+pub(crate) fn is_part(part: &str) -> bool {
     match part.strip_prefix("type:") {
         Some(word) => {
             (1..=40).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
@@ -71,12 +72,13 @@ fn is_part(part: &str) -> bool {
 }
 
 /// Where something is: whoever has set this one has an address of their own.
-fn is_address(part: &str) -> bool {
+pub(crate) fn is_address(part: &str) -> bool {
     matches!(part, "host" | "url" | "direct_url")
 }
 
-/// `DATABASE_URL` is the platform's as soon as the environment has a database, and somebody else's until then.
-fn is_name(name: &str) -> bool {
+/// Whether somebody can have a variable of this name. `DATABASE_URL` is the platform's as soon as the environment has a
+/// database, and somebody else's until then.
+pub(crate) fn is_name(name: &str) -> bool {
     is_variable_key(name) && (name == "DATABASE_URL" || !is_ours(name))
 }
 

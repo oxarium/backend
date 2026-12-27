@@ -1152,6 +1152,20 @@ pub async fn fill_deployment(
     .await
 }
 
+/// What the code of an environment's newest deployment needs beside it. `None`: nothing, or nobody has looked at it.
+pub async fn newest_wants(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<Wants>, sqlx::Error> {
+    // One that is still being built says nothing yet, and one that somebody has canceled before that never does.
+    let wants: Option<Option<Json<Wants>>> = sqlx::query_scalar(
+        "SELECT wants FROM deployments d WHERE environment_id = $1 \
+           AND (wants IS NOT NULL OR EXISTS (SELECT FROM deployment_services s WHERE s.deployment_id = d.id)) \
+         ORDER BY number DESC LIMIT 1",
+    )
+    .bind(environment_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(wants.flatten().map(|wants| wants.0))
+}
+
 pub async fn insert_deployment(conn: &mut PgConnection, d: &NewDeployment<'_>) -> Result<DeploymentRow, sqlx::Error> {
     sqlx::query_as(concat!(
         "INSERT INTO deployments (id, number, workspace_id, project_id, environment_id, status, status_message, \

@@ -3,6 +3,7 @@
 //! writes the matching audit event inside that same transaction.
 
 pub mod accounts;
+pub mod addon_names;
 pub mod addon_variables;
 pub mod addons;
 pub mod admin;

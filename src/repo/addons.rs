@@ -43,6 +43,11 @@ pub struct AddonRow {
     /// What each variable that it gives is called where it was added.
     #[sqlx(json)]
     pub variables: BTreeMap<String, String>,
+    /// The names that the project has for parts of its address, beside those, and the part that each takes.
+    #[sqlx(json)]
+    pub names: BTreeMap<String, String>,
+    /// Somebody has said them, so no deployment adds to them.
+    pub names_said: bool,
     #[sqlx(try_from = "String")]
     pub previews: AddonPreviews,
     pub removed_at: Option<OffsetDateTime>,
@@ -67,9 +72,10 @@ impl AddonRow {
 macro_rules! addon_select {
     () => {
         "SELECT a.id, e.workspace_id, e.project_id, p.name AS project_name, a.environment_id, \
-                e.name AS environment_name, e.kind AS environment_kind, a.inside_id, a.name, a.variables, a.previews, \
-                a.removed_at, a.purge_at, m.slug, m.name AS title, m.installed_by_type AS added_by_type, \
-                m.installed_by_id AS added_by_id, m.installed_by_name AS added_by_name, m.installed_at AS added_at, \
+                e.name AS environment_name, e.kind AS environment_kind, a.inside_id, a.name, a.variables, a.names, \
+                a.names_said, a.previews, a.removed_at, a.purge_at, m.slug, m.name AS title, \
+                m.installed_by_type AS added_by_type, m.installed_by_id AS added_by_id, \
+                m.installed_by_name AS added_by_name, m.installed_at AS added_at, \
                 CASE WHEN EXISTS (SELECT FROM service_runtimes r \
                                   WHERE r.environment_id = i.id AND r.deployment_id IS NOT NULL) \
                      THEN i.active_deployment_id END AS active_deployment_id \
@@ -155,35 +161,38 @@ pub struct NewAddon<'a> {
     pub environment_id: Uuid,
     pub name: &'a str,
     pub variables: &'a BTreeMap<String, String>,
+    pub names: &'a BTreeMap<String, String>,
+    pub names_said: bool,
     pub previews: AddonPreviews,
 }
 
 pub async fn insert(db: impl PgExecutor<'_>, new: &NewAddon<'_>) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO addons (id, inside_id, environment_id, name, variables, previews) VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO addons (id, inside_id, environment_id, name, variables, names, names_said, previews) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(new.id)
     .bind(new.inside_id)
     .bind(new.environment_id)
     .bind(new.name)
     .bind(Json(new.variables))
+    .bind(Json(new.names))
+    .bind(new.names_said)
     .bind(new.previews.as_str())
     .execute(db)
     .await
     .map(|_| ())
 }
 
-/// What its variables are called, and what a preview gets that is made from now on.
-pub async fn set(
-    db: impl PgExecutor<'_>,
-    id: Uuid,
-    variables: &BTreeMap<String, String>,
-    previews: AddonPreviews,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE addons SET variables = $2, previews = $3 WHERE id = $1")
-        .bind(id)
-        .bind(Json(variables))
-        .bind(previews.as_str())
+/// What its variables are called, the names that the project has beside those, and what a preview gets that is made
+/// from now on.
+pub async fn set(db: impl PgExecutor<'_>, addon: &AddonRow) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE addons SET variables = $2, names = $3, names_said = $4, previews = $5 WHERE id = $1")
+        .bind(addon.id)
+        .bind(Json(&addon.variables))
+        .bind(Json(&addon.names))
+        .bind(addon.names_said)
+        .bind(addon.previews.as_str())
         .execute(db)
         .await
         .map(|_| ())
