@@ -124,6 +124,10 @@ pub struct Entry {
     /// By their names in the compose file.
     pub images: BTreeMap<String, Image>,
     pub questions: Vec<Question>,
+    /// The variables that a project gets when it is added to one (addons.md). None: that cannot be.
+    pub gives: Vec<String>,
+    /// It can be a project of its own.
+    pub alone: bool,
     /// What a server without any of its images downloads.
     pub download_bytes: i64,
     pub logo: Logo,
@@ -347,6 +351,8 @@ fn app(
         settings,
         images,
         questions: plan.questions,
+        gives: read.gives.iter().map(|(name, _)| name.clone()).collect(),
+        alone: read.alone(),
         download_bytes,
         logo,
     };
@@ -393,6 +399,8 @@ struct Summary<'a> {
     tags: &'a [String],
     memory_mb: u32,
     managed: &'static [&'static str],
+    gives: &'a [String],
+    alone: bool,
     logo_url: String,
     revision: &'a str,
     translations: Translations,
@@ -430,6 +438,8 @@ impl<'a> Summary<'a> {
             tags: &settings.tags,
             memory_mb: settings.memory.unwrap_or_default(),
             managed: if settings.managed.as_ref().is_some_and(|m| !m.is_empty()) { &["postgres"] } else { &[] },
+            gives: &entry.gives,
+            alone: entry.alone,
             logo_url: entry.logo_url(),
             revision: &entry.revision,
             translations: translations(settings),

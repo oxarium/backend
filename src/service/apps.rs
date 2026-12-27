@@ -618,6 +618,11 @@ async fn origin(
                 errors.push(FieldError::new("slug", "not_allowed"));
             }
             match catalogue::get(state, &slug).await? {
+                // Nobody could open it: it is there for a project (addons.md).
+                Some(entry) if of.is_none() && !entry.alone => {
+                    errors.push(FieldError::new("slug", "not_allowed"));
+                    None
+                }
                 Some(entry) => Some(Origin::of_catalogue(&entry)),
                 None => {
                     errors.push(FieldError::new("slug", "not_found"));
