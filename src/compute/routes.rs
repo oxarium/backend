@@ -162,6 +162,9 @@ pub const REGISTRY_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000
 /// the server"); the body is passed on as it comes.
 const REGISTRY_MAX_BODY_BYTES: u64 = 1 << 40;
 const REGISTRY_RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
+/// The registry's proxy takes 256 connections: 64 are for the server itself, its pulls and the
+/// retention.
+const REGISTRY_MAX_REQUESTS: u32 = 192;
 /// Where the console's host sends the registry's requests.
 const REGISTRY_PREFIX: &str = "/v2";
 
@@ -195,13 +198,15 @@ fn console_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
 }
 
 fn registry_service(upstream: std::net::SocketAddr) -> PlatformService {
-    platform_service(
+    let mut service = platform_service(
         REGISTRY_SERVICE_ID,
         "registry",
         &[upstream],
         REGISTRY_MAX_BODY_BYTES,
         REGISTRY_RESPONSE_HEAD_TIMEOUT_S,
-    )
+    );
+    service.limits.max_requests = Some(REGISTRY_MAX_REQUESTS);
+    service
 }
 
 fn platform_service(

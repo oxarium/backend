@@ -3471,6 +3471,7 @@ async fn the_registry_on_the_server() {
         json!([{ "address": "127.0.0.1", "port": port, "state": "running", "wake_url": null }])
     );
     assert_eq!(service["limits"]["max_body_bytes"], json!(1_u64 << 40), "a layer is often over 100 MiB");
+    assert_eq!(service["limits"]["max_requests"], json!(192), "a quarter of its places is the server's own");
     let console = snapshot.host(CONSOLE).unwrap_or_else(|| panic!("no console host: {snapshot:?}"));
     assert_eq!(console["paths"], json!([{ "prefix": "/v2", "service_id": service["id"] }]));
 
