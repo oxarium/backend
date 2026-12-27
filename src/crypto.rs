@@ -276,6 +276,10 @@ pub enum Aad<'a> {
     ServiceCommand {
         command_id: Uuid,
     },
+    /// The variables that whoever made a sandbox has given it (JSON object).
+    Sandbox {
+        sandbox_id: Uuid,
+    },
     /// What the backups of an app's disks are sealed with (32 bytes).
     AppBackupKey {
         set_id: Uuid,
@@ -450,6 +454,10 @@ impl Aad<'_> {
             Self::ServiceCommand { command_id } => {
                 out.extend_from_slice(b"service-command/v1/");
                 out.extend_from_slice(command_id.as_bytes());
+            }
+            Self::Sandbox { sandbox_id } => {
+                out.extend_from_slice(b"sandbox/v1/");
+                out.extend_from_slice(sandbox_id.as_bytes());
             }
             Self::AppBackupKey { set_id } => {
                 out.extend_from_slice(b"app-backup-key/v1/");

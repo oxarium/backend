@@ -48,7 +48,7 @@ async fn placed_instances_counts_what_share_says_for_every_kind() {
     let mut n = 0u128;
     for (p, pool) in pools.iter().enumerate() {
         for (w, workload) in workloads.iter().enumerate() {
-            for kind in ["container", "postgres", "build"] {
+            for kind in ["container", "postgres", "build", "sandbox"] {
                 for spec in &specs {
                     n += 1;
                     let id = Uuid::from_u128(0x10_000 + n);

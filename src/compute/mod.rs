@@ -450,6 +450,7 @@ pub async fn maintenance(state: &AppState) {
     }
     retention::maintenance(state).await;
     exec::maintenance(state).await;
+    crate::sandboxes::maintenance(state).await;
     domains::spawn_maintenance(state);
     logs::maintenance(state).await;
     if let Err(err) = crate::service::git::catch_up(state).await {

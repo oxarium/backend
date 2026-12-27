@@ -525,6 +525,8 @@ pub struct ReportUpdate<'a> {
     pub capacity: Option<Capacity>,
     pub usage: &'a Value,
     pub wireguard: Option<&'a Value>,
+    /// Why it can have no sandbox though its agent knows them.
+    pub cannot_sandbox: Option<&'a str>,
 }
 
 pub struct ReportOutcome {
@@ -584,7 +586,8 @@ pub async fn record_report(
                                     ELSE memory_bytes END, \
                 disk_bytes = COALESCE($11, disk_bytes), \
                 most_cpu_millis = greatest(most_cpu_millis, cpu_millis, $9), \
-                most_memory_bytes = greatest(most_memory_bytes, memory_bytes, $10) \
+                most_memory_bytes = greatest(most_memory_bytes, memory_bytes, $10), \
+                cannot_sandbox = $12 \
          WHERE id = $1 AND status <> 'removed' \
          RETURNING old.status AS old_status, old.health AS old_health, hostname, old.disk_high AS was_high, \
                    new.disk_high AS is_high, old.cpu_millis AS old_cpu, new.cpu_millis AS new_cpu, \
@@ -601,6 +604,7 @@ pub async fn record_report(
     .bind(r.capacity.map(|has| has.cpu_millis))
     .bind(r.capacity.map(|has| has.memory_bytes))
     .bind(r.capacity.map(|has| has.disk_bytes))
+    .bind(r.cannot_sandbox)
     .fetch_optional(conn)
     .await?;
     Ok(row.and_then(|row| {
@@ -692,12 +696,13 @@ pub struct SnapshotNode {
     pub agent_version: Option<String>,
     /// What the node has.
     pub memory_bytes: i64,
+    pub cannot_sandbox: Option<String>,
 }
 
 pub async fn snapshot_node(conn: &mut PgConnection, id: Uuid) -> Result<Option<SnapshotNode>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n.hostname, n.generation, n.pool, n.status, n.labels, n.overlay_address, n.instance_subnet, \
-                n.wg_listen_port, s.peers_version, n.agent_version, n.memory_bytes \
+                n.wg_listen_port, s.peers_version, n.agent_version, n.memory_bytes, n.cannot_sandbox \
          FROM nodes n CROSS JOIN fleet_state s WHERE n.id = $1",
     )
     .bind(id)

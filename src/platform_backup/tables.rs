@@ -33,6 +33,8 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("database_reach", "whether each Workspace DB answers: the new server finds out itself"),
     ("node_prefetch", "what a node was last sent: the old node is gone after a restore"),
     ("service_commands", "commands in containers of the old servers: a copy must not run one again"),
+    ("sandboxes", "containers of the old servers, which are never started again"),
+    ("sandbox_rests", "addresses of the old servers that rest for a minute"),
     ("import_follows", "the connection to a moved app's old database, kept for a day: a copy must not keep it longer"),
     ("alert_messages", "messages on their way: a copy must not tell old news"),
     ("awaited_images", "what releases have asked the old node for: they ask the new one again"),
