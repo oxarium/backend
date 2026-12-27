@@ -1,6 +1,6 @@
 name: connection-memory
 
-# Which statements of a control plane that nobody uses make the server processes of its Postgres large.
+# What the connections of a control plane that nobody uses hold, for some numbers of kept statements.
 on:
   push:
     branches: ["bench/connection-memory*"]
@@ -12,50 +12,53 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Two builds, each with a Postgres of its own
+      - name: The same console with different numbers of kept statements
         run: |
           set -euo pipefail
           python3 -m pip install -q --break-system-packages 'psycopg[binary]'
           docker pull -q postgres:18-trixie
-          start() { # name run port malloc
-            gh run download "$2" -R "$GITHUB_REPOSITORY" -n oxarium-backend-linux-amd64 -D "bin-$1"
-            chmod +x bin-"$1"/oxarium-backend-*
-            mkdir -m 777 "log-$1"
-            docker run -d --name "pg-$1" --pid=host -p "$3:5432" -v "$PWD/log-$1:/log" -e POSTGRES_USER=oxarium -e POSTGRES_PASSWORD=ci \
-              -e POSTGRES_DB=oxarium ${4:+-e "$4"} postgres:18-trixie postgres -c max_connections=30 -c shared_buffers=8MB -c huge_pages=off \
+          gh run download 51993055495 -R "$GITHUB_REPOSITORY" -n oxarium-backend-linux-amd64 -D bin-before
+          gh run download 52022784498 -R "$GITHUB_REPOSITORY" -n oxarium-backend-linux-amd64 -D bin-now
+          chmod +x bin-*/oxarium-backend-*
+          some="$(printf '1%.0s' $(seq 64))"
+          start() { # name build port kept [malloc setting]
+            docker run -d --name "pg-$1" --pid=host -p "$3:5432" -e POSTGRES_USER=oxarium -e POSTGRES_PASSWORD=ci \
+              -e POSTGRES_DB=oxarium ${5:+-e "$5"} postgres:18-trixie postgres -c max_connections=30 -c shared_buffers=8MB -c huge_pages=off \
               -c work_mem=2MB -c maintenance_work_mem=16MB -c effective_cache_size=256MB -c wal_buffers=256kB -c max_worker_processes=2 \
-              -c max_parallel_workers=0 -c max_parallel_workers_per_gather=0 -c max_parallel_maintenance_workers=0 -c jit=off -c io_method=sync \
-              -c logging_collector=on -c log_destination=jsonlog -c log_directory=/log -c log_file_mode=0644 -c log_statement=all >/dev/null
+              -c max_parallel_workers=0 -c max_parallel_workers_per_gather=0 -c max_parallel_maintenance_workers=0 -c jit=off -c io_method=sync >/dev/null
             for _ in $(seq 60); do docker exec "pg-$1" pg_isready -q -h 127.0.0.1 -U oxarium && break; sleep 0.5; done
-            local url="postgres://oxarium:ci@127.0.0.1:$3/oxarium" some
-            some="$(printf '1%.0s' $(seq 64))"
-            env -i PATH="$PATH" DATABASE_URL="$url" MIGRATION_DATABASE_URL="$url" ENCRYPTION_KEY="$(openssl rand -base64 32)" ENCRYPTION_KEY_ID=k1 \
-              DB_MAX_CONNECTIONS=5 DB_CONNECTION_LIFETIME_SECS=1800 BIND_ADDR="127.0.0.1:$(($3 + 1000))" AUTH_BIND_ADDR="127.0.0.1:$(($3 + 2000))" \
-              AGENT_BIND_ADDR="127.0.0.1:$(($3 + 3000))" AGENT_PUBLIC_URL="https://127.0.0.1:$(($3 + 3000))" AGENT_PUBLIC_HOSTS=127.0.0.1,localhost \
-              PUBLIC_DASHBOARD_URL=https://console.bench.test ALLOWED_ORIGINS=https://console.bench.test APPS_DOMAIN=apps.bench.test \
-              AUTH_DOMAIN=auth.bench.test ROUTER_IMAGE="ghcr.io/oxarium/router@sha256:$some" HTTP_ROUTER_IMAGE="ghcr.io/oxarium/http-router@sha256:$some" \
-              POSTGRES_IMAGE="ghcr.io/oxarium/postgres@sha256:$some" SETUP_TOKEN="$(openssl rand -hex 24)" COMPUTE_SANDBOX=gvisor \
-              bin-"$1"/oxarium-backend-*-linux-amd64 serve > "backend-$1.log" 2>&1 &
+            local url="postgres://oxarium:ci@127.0.0.1:$3/oxarium"
+            env -i PATH="$PATH" DATABASE_URL="$url?statement-cache-capacity=$4" MIGRATION_DATABASE_URL="$url" ENCRYPTION_KEY="$(openssl rand -base64 32)" \
+              ENCRYPTION_KEY_ID=k1 DB_MAX_CONNECTIONS=5 DB_CONNECTION_LIFETIME_SECS=1800 BIND_ADDR="127.0.0.1:$(($3 + 1000))" \
+              AUTH_BIND_ADDR="127.0.0.1:$(($3 + 2000))" AGENT_BIND_ADDR="127.0.0.1:$(($3 + 3000))" AGENT_PUBLIC_URL="https://127.0.0.1:$(($3 + 3000))" \
+              AGENT_PUBLIC_HOSTS=127.0.0.1,localhost PUBLIC_DASHBOARD_URL=https://console.bench.test ALLOWED_ORIGINS=https://console.bench.test \
+              APPS_DOMAIN=apps.bench.test AUTH_DOMAIN=auth.bench.test ROUTER_IMAGE="ghcr.io/oxarium/router@sha256:$some" \
+              HTTP_ROUTER_IMAGE="ghcr.io/oxarium/http-router@sha256:$some" POSTGRES_IMAGE="ghcr.io/oxarium/postgres@sha256:$some" \
+              SETUP_TOKEN="$(openssl rand -hex 24)" COMPUTE_SANDBOX=gvisor bin-"$2"/oxarium-backend-*-linux-amd64 serve > "backend-$1.log" 2>&1 &
           }
-          start before 51993055495 5481 ""
-          start now 52022784498 5482 ""
-          start now-mmap 52022784498 5483 MALLOC_MMAP_THRESHOLD_=131072
-          sleep 15
-          tail -n 4 backend-*.log | cut -c1-300
-          sleep 110
-      - name: What each connection holds, and what planning each statement takes
+          start before-100 before 5481 100
+          start before-250 before 5482 250
+          start now-50 now 5483 50
+          start now-100 now 5484 100
+          start now-150 now 5485 150
+          start now-250 now 5486 250
+          start now-100-trim now 5487 100 MALLOC_TRIM_THRESHOLD_=131072
+          start now-250-trim now 5488 250 MALLOC_TRIM_THRESHOLD_=131072
+          sleep 5
+          tail -qn 1 backend-*.log | cut -c1-200
+      - name: Five minutes
         run: |
           set -euo pipefail
-          sudo chmod -R a+rX log-*
-          python3 -B bench/connection_memory.py now-mmap=5483="$PWD/log-now-mmap" before=5481="$PWD/log-before" now=5482="$PWD/log-now" | tee result.md
-          cat result.md >> "$GITHUB_STEP_SUMMARY"
+          python3 -B bench/idle_connections.py 5 before-100=5481 before-250=5482 now-50=5483 now-100=5484 now-150=5485 now-250=5486 \
+            now-100-trim=5487 now-250-trim=5488 | tee result.md
+          sed -n '/^| console/,$p' result.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -63,4 +66,3 @@ jobs:
           path: |
             result.md
             backend-*.log
-            log-*
