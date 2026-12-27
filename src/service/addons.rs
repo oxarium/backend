@@ -91,7 +91,7 @@ fn previews(word: Option<&str>, errors: &mut Vec<FieldError>) -> Option<AddonPre
 // ------------------------------------------------------------------ who may do what
 
 /// An add-on, and what the caller may do in the project that it was added to (404 if either is invisible).
-async fn addon_access(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(AddonRow, Access)> {
+pub(super) async fn addon_access(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(AddonRow, Access)> {
     let addon = repo::addons::get(&state.db, id).await?.ok_or_else(AppError::not_found)?;
     let access = workspace_access(&state.db, &caller.principal, addon.workspace_id).await?;
     access.ensure_project_visible(addon.project_id)?;
@@ -143,8 +143,8 @@ fn not_in_preview(detail: &str) -> AppError {
     AppError::conflict(ErrorCode::NotInPreview, detail)
 }
 
-fn ensure_there(addon: &AddonRow) -> AppResult<()> {
-    match addon.removed_at {
+pub(super) fn ensure_there(removed_at: Option<OffsetDateTime>) -> AppResult<()> {
+    match removed_at {
         Some(_) => Err(AppError::conflict(ErrorCode::Conflict, "It was removed. Bring it back first.")),
         None => Ok(()),
     }
@@ -607,7 +607,7 @@ pub async fn change(state: &AppState, caller: &Caller, id: Uuid, req: ChangeRequ
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
-    ensure_there(&addon)?;
+    ensure_there(addon.removed_at)?;
     if previews.is_some() && addon.environment_kind != EnvironmentKind::Production {
         return Err(not_in_preview("What a preview gets is said in production."));
     }
@@ -694,7 +694,7 @@ async fn apply(
     let inside = repo::compute::lock_environment(&mut *conn, inside_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut *conn, inside.project_id).await?.ok_or_else(AppError::not_found)?;
     let mut addon = repo::addons::get(&mut *conn, inside.project_id).await?.ok_or_else(AppError::not_found)?;
-    ensure_there(&addon)?;
+    ensure_there(addon.removed_at)?;
     let mut facts = json!({});
     if let Some(previews) = change.previews.filter(|previews| *previews != addon.previews) {
         repo::addons::set(&mut *conn, addon.id, &addon.variables, previews).await?;

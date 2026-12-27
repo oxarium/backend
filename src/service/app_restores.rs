@@ -21,7 +21,6 @@ use crate::db::storage;
 use crate::domain::{Actor, ApprovalAction, DeploymentStatus};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
-use crate::policy::Action;
 use crate::principal::Caller;
 use crate::repo;
 use crate::repo::app_backups::{AppRow, DiskRow, SavedDatabase};
@@ -29,15 +28,14 @@ use crate::repo::app_databases::{InUse, MAX_IN_ONE};
 use crate::repo::app_restores::{Backup, Comes, ComesDatabase, RestoreRow, Tried};
 use crate::repo::audit::Resource;
 use crate::repo::compute::{DeploymentRow, EnvRow};
-use crate::service::app_backups::{app_of, hold, knows};
+use crate::service::app_backups::{Whose, app_of, hold, knows};
 use crate::service::apps::variables_of;
-use crate::service::projects::project_access;
 use crate::service::variables::Outcome;
 use crate::service::{AuditCtx, app_databases, deployments};
 use crate::state::AppState;
 use crate::validation::parse_uuid;
 
-/// `POST /v1/projects/{id}/app/restore`.
+/// `POST /v1/projects/{id}/app/restore`, and the same of an add-on.
 #[derive(Debug, Default, Deserialize)]
 pub struct RestoreRequest {
     backup_id: Option<String>,
@@ -113,17 +111,16 @@ fn no_version(detail: &'static str) -> AppError {
 pub async fn restore(
     state: &AppState,
     caller: &Caller,
-    project_id: Uuid,
+    whose: Whose,
     request: RestoreRequest,
 ) -> AppResult<Outcome<Begun>> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::RuntimeWriteProduction, project.id)?;
+    let (environment, held) = whose.changed_by(state, caller).await?;
     ensure_enabled(state)?;
     let ask = request.read()?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
-    let app = app_of(&mut tx, project.id).await?;
-    if caller.principal.is_token() {
+    if held {
+        let app = app_of(&mut tx, environment).await?;
         // What is refused now is not asked of a person.
         let plan = plan(&mut tx, state, &app, &ask).await?;
         let params = serde_json::to_value(ask).map_err(AppError::internal)?;
@@ -131,7 +128,7 @@ pub async fn restore(
         tx.commit().await?;
         return Ok(Outcome::HeldForApproval(Box::new(held)));
     }
-    let (env, app) = lock(&mut tx, app.environment_id).await?;
+    let (env, app) = lock(&mut tx, environment).await?;
     let (begun, effects) = begin(&mut tx, state, &audit, &env, &app, &ask, json!({})).await?;
     effects.commit(state, tx).await?;
     Ok(Outcome::Applied(begun))
@@ -139,14 +136,13 @@ pub async fn restore(
 
 /// `DELETE /v1/projects/{id}/app/restore`: the disks and databases from before the last restore, and the version of
 /// then.
-pub async fn undo(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Outcome<Begun>> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::RuntimeWriteProduction, project.id)?;
+pub async fn undo(state: &AppState, caller: &Caller, whose: Whose) -> AppResult<Outcome<Begun>> {
+    let (environment, held) = whose.changed_by(state, caller).await?;
     ensure_enabled(state)?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
-    let app = app_of(&mut tx, project.id).await?;
-    if caller.principal.is_token() {
+    if held {
+        let app = app_of(&mut tx, environment).await?;
         let last = last(&mut tx, &app).await?;
         let what = backups::in_words(!last.disks.is_empty(), last.databases.len()).unwrap_or("disks");
         let detail = format!("Take back the last restore of the {what} of {}", app.project_name);
@@ -154,7 +150,7 @@ pub async fn undo(state: &AppState, caller: &Caller, project_id: Uuid) -> AppRes
         tx.commit().await?;
         return Ok(Outcome::HeldForApproval(Box::new(held)));
     }
-    let (env, app) = lock(&mut tx, app.environment_id).await?;
+    let (env, app) = lock(&mut tx, environment).await?;
     let (begun, effects) = take_back(&mut tx, state, &audit, &env, &app, json!({})).await?;
     effects.commit(state, tx).await?;
     Ok(Outcome::Applied(begun))
@@ -183,7 +179,7 @@ pub async fn apply_approved(
 /// No deployment of the app begins or ends until the caller has committed.
 async fn lock(conn: &mut PgConnection, environment_id: Uuid) -> AppResult<(EnvRow, AppRow)> {
     let env = repo::compute::lock_environment(&mut *conn, environment_id).await?.ok_or_else(AppError::not_found)?;
-    let app = repo::app_backups::app(&mut *conn, environment_id).await?.ok_or_else(AppError::not_found)?;
+    let app = app_of(&mut *conn, environment_id).await?;
     Ok((env, app))
 }
 
@@ -367,7 +363,8 @@ async fn needs(
     let kept = variables_of(state, app.environment_id, sealed, false)?;
     let (draft, _) = Source::open(&state.keyring, &row)?.draft(row.slug.is_some());
     let databases = app_databases::available(state);
-    let draft = Draft { kept, databases, names: source::names_of(&services), ..draft };
+    let names = source::names_of(&services);
+    let draft = Draft { addon: app.addon.clone(), kept, databases, names, ..draft };
     let of = |plan: oxa_compose::Plan| Needs {
         disks: plan.volumes.into_iter().map(|volume| (volume.key, volume.name)).collect(),
         databases: plan.databases.into_iter().filter(|db| db.reason.is_none()).map(|db| db.service).collect(),

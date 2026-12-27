@@ -35,14 +35,19 @@ pub struct AppRow {
     /// Its containers end for a backup.
     pub stop_for_backup: bool,
     pub check_backups: bool,
+    /// What it is called in the project that it was added to. None: it is no add-on.
+    pub addon: Option<String>,
+    pub removed_at: Option<OffsetDateTime>,
 }
 
 /// The app that an environment runs, if it runs one.
 pub async fn app(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<AppRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.workspace_id, e.project_id, p.name AS project_name, e.id AS environment_id, \
-                e.active_deployment_id AS deployment_id, a.stop_for_backup, a.check_backups \
+                e.active_deployment_id AS deployment_id, a.stop_for_backup, a.check_backups, x.name AS addon, \
+                x.removed_at \
          FROM environments e JOIN projects p ON p.id = e.project_id JOIN project_apps a ON a.project_id = e.project_id \
+         LEFT JOIN addons x ON x.id = e.project_id \
          WHERE e.id = $1",
     )
     .bind(environment_id)

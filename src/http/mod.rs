@@ -388,6 +388,11 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/app/restore", post(app_backups::restore).delete(app_backups::undo))
         .route("/v1/projects/{project_id}/app/volumes/{volume_id}", delete(apps::delete_volume))
         .route("/v1/addons/{addon_id}/variables/reveal", post(addons::reveal))
+        .route(
+            "/v1/addons/{addon_id}/backups",
+            get(app_backups::list).post(app_backups::back_up).patch(app_backups::change),
+        )
+        .route("/v1/addons/{addon_id}/restore", post(app_backups::restore).delete(app_backups::undo))
         .route("/v1/projects/{project_id}/services", get(compute::list_services).post(compute::create_service))
         .route(
             "/v1/services/{service_id}",
