@@ -100,6 +100,15 @@ pub enum Action {
     AppSourceRead,
     /// Delete a disk that the app no longer uses: admins, humans only.
     AppVolumeDelete,
+    /// Add something of the catalogue to a project, such as Redis, and change or update it (addons.md). Tokens on
+    /// production are held for approval.
+    AddonWrite,
+    /// The same on production for humans (admin+).
+    AddonWriteProduction,
+    /// Take an add-on away, or bring it back (admin+).
+    AddonRemove,
+    /// Read the variables that an add-on gives, with the passwords in them: admins, humans only.
+    AddonSecretsRead,
     /// Read the workspace's end-user sign-in settings (auth.md "Permissions").
     WorkspaceAuthRead,
     /// Enable sign-in, methods, Google client, sender, sign-in host: admins, humans only.
@@ -286,6 +295,10 @@ fn rule(action: Action) -> Rule {
         CommandRunProduction => r(Admin, TokenRule::Scope(Scope::ServicesExec), Project),
         AppSourceRead => r(Developer, Denied, Project),
         AppVolumeDelete => r(Admin, Denied, Project),
+        AddonWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        AddonWriteProduction => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        AddonRemove => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        AddonSecretsRead => r(Admin, Denied, Project),
         WorkspaceAuthRead => r(Viewer, TokenRule::Scope(Scope::AuthRead), Workspace),
         WorkspaceAuthWrite => r(Admin, Denied, Workspace),
         ProjectAuthRead => r(Viewer, TokenRule::Scope(Scope::AuthRead), Project),
@@ -639,21 +652,27 @@ mod tests {
         assert_eq!(humans(CommandRunProduction), [false, false, true, true]);
         assert_eq!(humans(AppSourceRead), [false, true, true, true]);
         assert_eq!(humans(AppVolumeDelete), [false, false, true, true]);
+        assert_eq!(humans(AddonWrite), [false, true, true, true]);
+        for a in [AddonWriteProduction, AddonRemove, AddonSecretsRead] {
+            assert_eq!(humans(a), [false, false, true, true], "{a:?}");
+        }
 
         let read = Access::for_token(ws, [Scope::DeploymentsRead].into_iter().collect(), Role::Developer, None);
         let write = Access::for_token(ws, [Scope::DeploymentsWrite].into_iter().collect(), Role::Developer, None);
         let logs = Access::for_token(ws, [Scope::LogsRead].into_iter().collect(), Role::Developer, None);
         assert!(ok(&read, ComputeRead) && !ok(&read, DeploymentWrite) && !ok(&read, ServiceWrite));
         assert!(ok(&write, DeploymentWrite) && ok(&write, ServiceWrite) && ok(&write, RuntimeWrite));
+        // On production the service asks for no more than this and holds what the token wants.
+        assert!(ok(&write, AddonWrite) && !ok(&write, AddonRemove) && !ok(&read, AddonWrite));
         assert!(!ok(&write, ComputeRead), "write does not imply read");
         assert!(!ok(&logs, ComputeRead) && !ok(&logs, DeploymentWrite));
         // No other scope runs a command, and that one does nothing else.
         let exec = Access::for_token(ws, [Scope::ServicesExec].into_iter().collect(), Role::Developer, None);
         assert!(ok(&exec, CommandRun) && !ok(&exec, ComputeRead) && !ok(&exec, RuntimeWrite));
         assert!(!ok(&write, CommandRun) && !ok(&logs, CommandRun));
-        // Deleting a service definition is human-only, and so are an app's file and its disks.
+        // Deleting a service definition is human-only, and so are an app's file and its disks, and passwords.
         let all = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
-        for a in [ServiceDelete, AppSourceRead, AppVolumeDelete] {
+        for a in [ServiceDelete, AppSourceRead, AppVolumeDelete, AddonSecretsRead] {
             assert_eq!(all.require(a).err().map(|e| e.code()), Some(ErrorCode::Forbidden), "{a:?}");
         }
         // A token never has more than its creator: a viewer's token cannot deploy.
