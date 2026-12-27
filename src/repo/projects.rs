@@ -84,6 +84,40 @@ pub async fn insert(
     .await
 }
 
+/// The project that an add-on is inside ([`crate::repo::addons`]), with the environment that it runs in. Both are
+/// hidden: whoever looks for a project or an environment by its id does not find them.
+pub async fn insert_addon(
+    db: impl PgExecutor<'_>,
+    parent: &super::compute::EnvRow,
+    name: &str,
+    project_ref: &str,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
+    sqlx::query_as(
+        "WITH made AS (INSERT INTO projects (id, workspace_id, name, slug, ref, addon_of) \
+                       VALUES ($1, $2, $3, 'addon-' || $4, $4, $5) RETURNING id, workspace_id) \
+         INSERT INTO environments (id, project_id, workspace_id, name, kind) \
+         SELECT $6, id, workspace_id, $7, $8 FROM made RETURNING project_id, id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(parent.workspace_id)
+    .bind(name)
+    .bind(project_ref)
+    .bind(parent.id)
+    .bind(Uuid::now_v7())
+    .bind(&parent.name)
+    .bind(parent.kind.as_str())
+    .fetch_one(db)
+    .await
+}
+
+/// The project that an add-on was added to, by the one that it is inside.
+pub async fn added_to(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT o.project_id FROM projects p JOIN environments o ON o.id = p.addon_of WHERE p.id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
 /// Locks the project row (serializes changes of its set of services).
 pub async fn lock(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE").bind(id).fetch_optional(conn).await

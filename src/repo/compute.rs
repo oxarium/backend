@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::compute::model::AwaitedImages;
 use crate::crypto::Sealed;
 use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
+use crate::models::AddonRef;
 
 pub const HTTP_ROUTES_CHANNEL: &str = "oxarium_http_routes";
 pub const SERVICE_NAME_CONSTRAINT: &str = "services_project_name_key";
@@ -36,20 +37,71 @@ pub struct EnvRow {
     pub workspace_slug: String,
     pub variables_version: i64,
     pub active_deployment_id: Option<Uuid>,
+    /// Of an add-on ([`crate::repo::addons`]), which is inside a project of its own: the environment that it was added
+    /// to, and that one's project.
+    pub parent_id: Option<Uuid>,
+    pub parent_project_id: Option<Uuid>,
+}
+
+impl EnvRow {
+    /// The environment that people know it as: an add-on is a part of the one that it was added to.
+    pub fn shown_id(&self) -> Uuid {
+        self.parent_id.unwrap_or(self.id)
+    }
+
+    pub fn shown_project(&self) -> Uuid {
+        self.parent_project_id.unwrap_or(self.project_id)
+    }
+
+    /// The add-on that it is inside: its project has its name.
+    pub fn addon(&self) -> Option<AddonRef> {
+        self.parent_id.map(|_| AddonRef { id: self.project_id, name: self.project_name.clone() })
+    }
 }
 
 macro_rules! env_select {
     () => {
         "SELECT e.id, e.project_id, e.workspace_id, e.name, e.kind, p.ref AS project_ref, p.name AS project_name, \
-                w.slug AS workspace_slug, v.variables AS variables_version, e.active_deployment_id \
+                w.slug AS workspace_slug, v.variables AS variables_version, e.active_deployment_id, \
+                o.id AS parent_id, o.project_id AS parent_project_id \
          FROM environments e JOIN projects p ON p.id = e.project_id \
          JOIN workspaces w ON w.id = e.workspace_id \
-         JOIN environment_versions v ON v.environment_id = e.id "
+         JOIN environment_versions v ON v.environment_id = e.id \
+         LEFT JOIN environments o ON o.id = p.addon_of "
+    };
+}
+
+/// The environment where the service `$2` of the environment `$1` runs: `$1` itself, or that of an add-on.
+macro_rules! where_it_runs {
+    () => {
+        "WHERE e.id = COALESCE((SELECT a.inside_id FROM addons a JOIN services s ON s.project_id = a.id \
+                                WHERE a.environment_id = $1 AND s.id = $2), $1)"
     };
 }
 
 pub async fn environment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
     sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1")).bind(id).fetch_optional(db).await
+}
+
+/// The environment, or that of one of its add-ons when the service is a part of it.
+pub async fn environment_of(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    service_id: Uuid,
+) -> Result<Option<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(env_select!(), where_it_runs!())).bind(id).bind(service_id).fetch_optional(db).await
+}
+
+/// The environment first, and then those of its add-ons by their names.
+pub async fn environment_with_addons(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        env_select!(),
+        "WHERE e.id IN (SELECT $1 UNION ALL SELECT inside_id FROM addons WHERE environment_id = $1) \
+         ORDER BY e.id <> $1, p.name"
+    ))
+    .bind(id)
+    .fetch_all(db)
+    .await
 }
 
 /// Locks the environment row: the first lock of every compute change.

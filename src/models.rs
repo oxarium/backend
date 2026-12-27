@@ -201,6 +201,13 @@ pub struct Environment {
     pub created_at: OffsetDateTime,
 }
 
+/// An add-on of a project (addons.md), where something says that it is a part of one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AddonRef {
+    pub id: Uuid,
+    pub name: String,
+}
+
 /// Variables never carry their value.
 #[derive(Clone, Debug, Serialize)]
 pub struct Variable {

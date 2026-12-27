@@ -1,0 +1,230 @@
+//! Add-ons (contract addons.md): what was added to an environment of a project from the catalogue, such as Redis. SQL
+//! only. Inside, each is an app with a project and an environment of its own, which are hidden (`projects.addon_of`):
+//! whatever lists projects or finds one by its id passes them over, and here is how they are found.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use sqlx::types::Json;
+use sqlx::{FromRow, PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::crypto::Sealed;
+use crate::domain::{Actor, AddonPreviews, EnvironmentKind};
+
+/// The most that an environment can have.
+pub const MAX: i64 = 10;
+
+/// An add-on that something is a part of, and where it was added.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Added {
+    pub id: Uuid,
+    pub name: String,
+    pub project_id: Uuid,
+    pub environment_id: Uuid,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AddonRow {
+    /// Also of the project that it is inside.
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    /// Where it was added.
+    pub project_id: Uuid,
+    pub project_name: String,
+    pub environment_id: Uuid,
+    pub environment_name: String,
+    #[sqlx(try_from = "String")]
+    pub environment_kind: EnvironmentKind,
+    /// The environment that it runs in.
+    pub inside_id: Uuid,
+    pub name: String,
+    /// What each variable that it gives is called where it was added.
+    #[sqlx(json)]
+    pub variables: BTreeMap<String, String>,
+    #[sqlx(try_from = "String")]
+    pub previews: AddonPreviews,
+    pub removed_at: Option<OffsetDateTime>,
+    pub purge_at: Option<OffsetDateTime>,
+    pub slug: Option<String>,
+    /// Its name in the catalogue.
+    pub title: Option<String>,
+    added_by_type: String,
+    added_by_id: Option<Uuid>,
+    added_by_name: String,
+    pub added_at: OffsetDateTime,
+    pub active_deployment_id: Option<Uuid>,
+}
+
+impl AddonRow {
+    pub fn added_by(&self) -> Actor {
+        Actor::from_columns(&self.added_by_type, self.added_by_id, self.added_by_name.clone())
+    }
+}
+
+macro_rules! addon_select {
+    () => {
+        "SELECT a.id, e.workspace_id, e.project_id, p.name AS project_name, a.environment_id, \
+                e.name AS environment_name, e.kind AS environment_kind, a.inside_id, a.name, a.variables, a.previews, \
+                a.removed_at, a.purge_at, m.slug, m.name AS title, m.installed_by_type AS added_by_type, \
+                m.installed_by_id AS added_by_id, m.installed_by_name AS added_by_name, m.installed_at AS added_at, \
+                i.active_deployment_id \
+         FROM addons a JOIN environments e ON e.id = a.environment_id JOIN projects p ON p.id = e.project_id \
+         JOIN environments i ON i.id = a.inside_id JOIN project_apps m ON m.project_id = a.id "
+    };
+}
+
+pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<AddonRow>, sqlx::Error> {
+    sqlx::query_as(concat!(addon_select!(), "WHERE a.id = $1")).bind(id).fetch_optional(db).await
+}
+
+/// By their names. One that was removed is among them for as long as its disks are there.
+pub async fn of_environment(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<AddonRow>, sqlx::Error> {
+    sqlx::query_as(concat!(addon_select!(), "WHERE a.environment_id = $1 ORDER BY a.name, a.id"))
+        .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+/// How many the environment has. One that was removed does not count.
+pub async fn count(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM addons WHERE environment_id = $1 AND removed_at IS NULL")
+        .bind(environment_id)
+        .fetch_one(db)
+        .await
+}
+
+pub struct NewAddon<'a> {
+    /// The project that it is inside, and its environment there ([`crate::repo::projects::insert_addon`]).
+    pub id: Uuid,
+    pub inside_id: Uuid,
+    pub environment_id: Uuid,
+    pub name: &'a str,
+    pub variables: &'a BTreeMap<String, String>,
+    pub previews: AddonPreviews,
+}
+
+pub async fn insert(db: impl PgExecutor<'_>, new: &NewAddon<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO addons (id, inside_id, environment_id, name, variables, previews) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(new.id)
+    .bind(new.inside_id)
+    .bind(new.environment_id)
+    .bind(new.name)
+    .bind(Json(new.variables))
+    .bind(new.previews.as_str())
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// What its variables are called, and what a preview gets that is made from now on.
+pub async fn set(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    variables: &BTreeMap<String, String>,
+    previews: AddonPreviews,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE addons SET variables = $2, previews = $3 WHERE id = $1")
+        .bind(id)
+        .bind(Json(variables))
+        .bind(previews.as_str())
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+// ------------------------------------------------------------------ names
+
+/// What a service of an add-on cannot be called in the environment: the names of the project's own services, those of
+/// the other add-ons' services there, and what these are called in the network that they share. The caller holds the
+/// project's lock when it takes one of the others.
+pub async fn names_in_use(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    environment_id: Uuid,
+    but: Option<Uuid>,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM services WHERE project_id = $1 \
+         UNION \
+         SELECT n.name FROM addons a JOIN services s ON s.project_id = a.id \
+         CROSS JOIN LATERAL (SELECT s.name UNION ALL \
+                             SELECT jsonb_array_elements_text(s.config #> '{compose,names}')) AS n (name) \
+         WHERE a.environment_id = $2 AND a.removed_at IS NULL AND a.id IS DISTINCT FROM $3",
+    )
+    .bind(project_id)
+    .bind(environment_id)
+    .bind(but)
+    .fetch_all(db)
+    .await
+}
+
+/// Which of the names a service of an add-on has, in any environment of the project.
+pub async fn have_name(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    names: &[&str],
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT s.name FROM environments e JOIN addons a ON a.environment_id = e.id \
+         JOIN services s ON s.project_id = a.id \
+         WHERE e.project_id = $1 AND a.removed_at IS NULL AND s.name = ANY($2) ORDER BY s.name LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(names)
+    .fetch_optional(db)
+    .await
+}
+
+// ------------------------------------------------------------------ what they give
+
+/// The variables that an add-on gives, as they are: name, key id, sealed value.
+pub async fn given(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<(String, String, Vec<u8>)>, sqlx::Error> {
+    sqlx::query_as("SELECT key, value_key_id, value_sealed FROM variables WHERE addon_id = $1 ORDER BY key")
+        .bind(id)
+        .fetch_all(db)
+        .await
+}
+
+/// Writes variables that an add-on gives, new ones and those that it has given before. `false`: one of the names has
+/// somebody else, and that one stays.
+pub async fn give(
+    conn: &mut PgConnection,
+    environment_id: Uuid,
+    id: Uuid,
+    variables: &[(&str, Sealed)],
+) -> Result<bool, sqlx::Error> {
+    let keys: Vec<&str> = variables.iter().map(|(key, _)| *key).collect();
+    let key_ids: Vec<&str> = variables.iter().map(|(_, sealed)| sealed.key_id.as_str()).collect();
+    let blobs: Vec<&[u8]> = variables.iter().map(|(_, sealed)| sealed.blob.as_slice()).collect();
+    let done = sqlx::query(
+        "INSERT INTO variables (environment_id, key, value_key_id, value_sealed, managed, updated_by_type, \
+                                updated_by_id, updated_by_name, addon_id) \
+         SELECT $1, key, key_id, blob, true, 'system', NULL, 'system', $2 \
+           FROM unnest($3::text[], $4::text[], $5::bytea[]) AS n (key, key_id, blob) \
+         ON CONFLICT (environment_id, key) DO UPDATE SET \
+           value_key_id = EXCLUDED.value_key_id, value_sealed = EXCLUDED.value_sealed, updated_at = now() \
+         WHERE variables.addon_id = EXCLUDED.addon_id",
+    )
+    .bind(environment_id)
+    .bind(id)
+    .bind(keys)
+    .bind(key_ids)
+    .bind(blobs)
+    .execute(conn)
+    .await?;
+    Ok(usize::try_from(done.rows_affected()).is_ok_and(|written| written == variables.len()))
+}
+
+/// Takes back what an add-on has given, but for `keys`.
+pub async fn take_back(db: impl PgExecutor<'_>, id: Uuid, keys: &[&str]) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM variables WHERE addon_id = $1 AND key <> ALL($2)")
+        .bind(id)
+        .bind(keys)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
