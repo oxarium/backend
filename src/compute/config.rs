@@ -440,7 +440,7 @@ impl ServiceConfig {
                     Err(code) => fail(code),
                 },
                 "port" if null => self.port = None,
-                "port" => match number(value, 1024..=65535) {
+                "port" => match number(value, 1..=65535) {
                     Ok(v) => self.port = u16::try_from(v).ok(),
                     Err(code) => fail(code),
                 },
@@ -1021,7 +1021,8 @@ service = "api"
     fn values_are_validated() {
         for (text, key) in [
             ("[services.web]\nkind = \"website\"\n", "services.web.kind"),
-            ("[services.web]\nkind = \"web\"\nport = 80\n", "services.web.port"),
+            ("[services.web]\nkind = \"web\"\nport = 0\n", "services.web.port"),
+            ("[services.web]\nkind = \"web\"\nport = 65536\n", "services.web.port"),
             ("[services.web]\nkind = \"web\"\nport = \"8080\"\n", "services.web.port"),
             ("[services.web]\nkind = \"web\"\nbuilder = \"cobol\"\n", "services.web.builder"),
             ("[services.web]\nkind = \"web\"\nroot = \"../x\"\n", "services.web.root"),
