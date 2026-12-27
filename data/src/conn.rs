@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::Receive;
 use crate::budget::{Charge, PART, Patience, Room};
 use crate::pipeline::{Broken, Exchange, Own, Settings, Statement, Step};
 use crate::wire::{self, Fields, Message, Out, ServerError, WireError, frontend};
@@ -469,10 +470,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 }
 
 /// Opens the connection under a [`Conn`]. Its rows are read when there is room for them; without a limit megabytes of
-/// each large answer would wait for that in the kernel.
-pub async fn open(addr: SocketAddr) -> std::io::Result<TcpStream> {
+/// each large answer would wait for that in the kernel, and a server with little memory has no room for them there.
+pub async fn open(addr: SocketAddr, receive: Receive) -> std::io::Result<TcpStream> {
     let socket = crate::socket(addr)?;
-    socket.set_recv_buffer_size(crate::RECEIVE_ROWS)?;
+    if receive == Receive::Little {
+        socket.set_recv_buffer_size(crate::RECEIVE_ROWS)?;
+    }
     socket.connect(addr).await
 }
 
@@ -490,8 +493,9 @@ pub async fn dial(
     db_ref: &str,
     login: &str,
     within: Duration,
+    receive: Receive,
 ) -> Result<Dialed, ConnError> {
-    tokio::time::timeout(within, dial_inner(tls, addr, db_ref, login)).await.map_err(|_| ConnError::Timeout)?
+    tokio::time::timeout(within, dial_inner(tls, addr, db_ref, login, receive)).await.map_err(|_| ConnError::Timeout)?
 }
 
 async fn dial_inner(
@@ -499,8 +503,9 @@ async fn dial_inner(
     addr: SocketAddr,
     db_ref: &str,
     login: &str,
+    receive: Receive,
 ) -> Result<Dialed, ConnError> {
-    let tcp = open(addr).await?;
+    let tcp = open(addr, receive).await?;
     tcp.set_nodelay(true)?;
     let name = ServerName::try_from(crate::tls::ROUTER_NAME).map_err(|_| ConnError::Wire(WireError("server name")))?;
     let mut stream = TlsConnector::from(tls).connect(name, tcp).await.map_err(ConnError::Tls)?;

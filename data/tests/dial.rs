@@ -4,10 +4,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxa_data::conn::{ConnError, dial};
+use oxa_data::Receive;
+use oxa_data::conn::{ConnError, Dialed, dial};
 use oxa_data::tls::Identity;
 use rcgen::string::Ia5String;
 use rcgen::{
@@ -107,14 +109,18 @@ fn identity(ca_pem: &str, issuer: &Issuer<'static, KeyPair>, n: u32) -> Identity
 
 const ROUTER: &str = "0193bbbb-0000-7000-8000-000000000002";
 
+async fn dials(id: &Identity, addr: SocketAddr) -> Result<Dialed, ConnError> {
+    let (tls, within) = (id.router_client().unwrap(), Duration::from_secs(5));
+    dial(tls, addr, "k3x9p2m7q4r8tz", "authenticator", within, Receive::Free).await
+}
+
 #[tokio::test]
 async fn a_router_is_dialled_and_named_by_its_certificate() {
     let (ca_pem, issuer) = ca();
     let id = identity(&ca_pem, &issuer, 1);
     let cert = leaf(&issuer, &format!("urn:oxarium:service:db-router:{ROUTER}"), true);
     let (addr, line) = router(&ca_pem, &cert, 0).await;
-    let tls = id.router_client().unwrap();
-    let dialed = dial(tls, addr, "k3x9p2m7q4r8tz", "authenticator", Duration::from_secs(5)).await.unwrap();
+    let dialed = dials(&id, addr).await.unwrap();
     assert_eq!(dialed.router, ROUTER);
     assert_eq!(dialed.conn.cancel_key.as_deref(), Some(&b"\0\0\0\x07\0\0\0\x09"[..]));
     let line = line.await.unwrap();
@@ -130,17 +136,17 @@ async fn another_certificate_or_a_password_request_is_refused() {
     // A service certificate of the fleet, but not a router's.
     let other = leaf(&issuer, "urn:oxarium:service:data:0193cccc-0000-7000-8000-000000000003", true);
     let (addr, _) = router(&ca_pem, &other, 0).await;
-    let r = dial(id.router_client().unwrap(), addr, "k3x9p2m7q4r8tz", "authenticator", Duration::from_secs(5)).await;
+    let r = dials(&id, addr).await;
     assert!(matches!(r, Err(ConnError::Tls(_))), "{:?}", r.err());
     // A router's certificate from another CA.
     let (_, foreign) = ca();
     let forged = leaf(&foreign, &format!("urn:oxarium:service:db-router:{ROUTER}"), true);
     let (addr, _) = router(&ca_pem, &forged, 0).await;
-    let r = dial(id.router_client().unwrap(), addr, "k3x9p2m7q4r8tz", "authenticator", Duration::from_secs(5)).await;
+    let r = dials(&id, addr).await;
     assert!(matches!(r, Err(ConnError::Tls(_))), "{:?}", r.err());
     // The right router, but it asks for a password (cleartext: 3).
     let cert = leaf(&issuer, &format!("urn:oxarium:service:db-router:{ROUTER}"), true);
     let (addr, _) = router(&ca_pem, &cert, 3).await;
-    let r = dial(id.router_client().unwrap(), addr, "k3x9p2m7q4r8tz", "authenticator", Duration::from_secs(5)).await;
+    let r = dials(&id, addr).await;
     assert!(matches!(r, Err(ConnError::AuthAsked)), "{:?}", r.err());
 }

@@ -14,6 +14,7 @@ use bytes::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use oxa_data::Receive;
 use oxa_data::conn::{self, Conn, ConnError};
 use oxa_data::pool::Dial;
 use oxa_data::revocations::{Answer, Revocations};
@@ -39,7 +40,7 @@ impl Dial for Direct {
     type Stream = TcpStream;
 
     async fn dial(&self) -> Result<Conn<TcpStream>, ConnError> {
-        let stream = conn::open(self.addr.parse().unwrap()).await?;
+        let stream = conn::open(self.addr.parse().unwrap(), Receive::here()).await?;
         stream.set_nodelay(true)?;
         Conn::start(stream, &[("user", &self.login), ("database", &self.database), ("application_name", "oxa-data")])
             .await
@@ -122,7 +123,7 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
     let connect = Straight { addr: pg.clone(), login, cancel: Arc::new(DirectCancel { addr: pg }) };
     let service = Arc::new(Service::new(connect, revocations).with_pool_data(pool));
     service.set_routes(Routes::new(snapshot));
-    let listener = oxa_data::listen(listen).unwrap();
+    let listener = oxa_data::listen(listen, Receive::here()).unwrap();
     eprintln!("direct: serving on {listen}");
     loop {
         let Ok((tcp, _)) = listener.accept().await else { continue };

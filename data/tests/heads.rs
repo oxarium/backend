@@ -44,7 +44,7 @@ async fn status(s: &mut TcpStream, within: Duration) -> Option<u16> {
 #[tokio::test]
 async fn a_head_is_charged_for_what_was_read_of_it() {
     let Some((_admin, service)) = common::project("heads_weight", NOTES, 2).await else { return };
-    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap(), oxa_data::Receive::Little).unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(oxa_data::listener::serve(listener, service.clone(), std::future::pending()));
     let used = async |expected: usize| {
@@ -76,7 +76,7 @@ async fn a_head_is_charged_for_what_was_read_of_it() {
 #[tokio::test]
 async fn larger_heads_take_turns() {
     let Some((_admin, service)) = common::project("heads_turns", NOTES, 2).await else { return };
-    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap(), oxa_data::Receive::Little).unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(oxa_data::listener::serve(listener, service.clone(), std::future::pending()));
     let (soon, moment) = (Duration::from_secs(5), Duration::from_millis(300));

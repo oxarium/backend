@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use oxa_data::Receive;
 use oxa_data::control::{Control, follow_projects, follow_revocations};
 use oxa_data::revocations::Revocations;
 use oxa_data::router::{Routers, Shared};
@@ -64,7 +65,8 @@ fn start() -> Result<(), String> {
 async fn serve(listen: SocketAddr, control_addr: SocketAddr, url: &str, identity_dir: PathBuf) -> Result<(), String> {
     // A bad certificate stops the start before anything else.
     let identity = Identity::load(&identity_dir).map_err(|e| e.to_string())?;
-    let shared = Arc::new(Shared::default());
+    let receive = Receive::here();
+    let shared = Arc::new(Shared::new(receive));
     *shared.tls.write().unwrap_or_else(PoisonError::into_inner) =
         Some(identity.router_client().map_err(|e| e.to_string())?);
     let control = Arc::new(
@@ -132,8 +134,8 @@ async fn serve(listen: SocketAddr, control_addr: SocketAddr, url: &str, identity
         }
     });
 
-    let listener = oxa_data::listen(listen).map_err(|e| format!("bind {listen}: {e}"))?;
-    tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "oxa-data serves");
+    let listener = oxa_data::listen(listen, receive).map_err(|e| format!("bind {listen}: {e}"))?;
+    tracing::info!(%listen, ?receive, version = env!("CARGO_PKG_VERSION"), "oxa-data serves");
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
     oxa_data::listener::serve(listener, service, async move {

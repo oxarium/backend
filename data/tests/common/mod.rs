@@ -45,7 +45,7 @@ impl Dial for Direct {
     type Stream = TcpStream;
 
     async fn dial(&self) -> Result<Conn<TcpStream>, ConnError> {
-        let stream = conn::open(self.addr.parse().unwrap()).await?;
+        let stream = conn::open(self.addr.parse().unwrap(), oxa_data::Receive::Little).await?;
         Conn::start(stream, &[("user", "postgres"), ("database", "postgres"), ("application_name", "oxa-data-test")])
             .await
     }

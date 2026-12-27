@@ -238,7 +238,7 @@ async fn attacked(what: &str) {
     let (pg, schema) = what.split_once(' ').unwrap();
     let signer = Signer::new();
     let service = common::service(pg, schema, &["a", "b"], POOL, &signer);
-    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap(), oxa_data::Receive::Little).unwrap();
     let mut objects = String::from("[");
     while objects.len() < 5700 {
         objects.push_str(r#"{"a":1},"#);

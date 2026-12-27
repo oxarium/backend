@@ -24,7 +24,7 @@ struct Instance {
 
 async fn start(pg: &str) -> Instance {
     let service = common::service(pg, "replace_test", &["a"], 4, &Signer::new());
-    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = oxa_data::listen("127.0.0.1:0".parse().unwrap(), oxa_data::Receive::Little).unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let ended = tokio::spawn(oxa_data::listener::serve(listener, service, async move {
