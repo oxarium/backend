@@ -1,9 +1,9 @@
-//! The hosted sign-in with the workspace's issuer (auth.md): the sign-in flows on
-//! the sign-in host against a real Workspace DB (reached as `platform`
-//! through the fake DB router): discovery, `/authorize` with PKCE, the
-//! hosted pages (password, email codes, magic links, sign-up, reset),
-//! consent, sessions and logout, `/token` with refresh rotation,
-//! `/userinfo`, `/revoke`, the brute-force limits and the outbox relay.
+//! The hosted sign-in (auth.md) against a real Workspace DB (reached as
+//! `platform` through the fake DB router). On the sign-in host
+//! `/oauth/authorize` with PKCE, the pages (password, email codes, magic
+//! links, sign-up, reset), consent, sessions and logout; at the project's
+//! address the discovery, the tokens with refresh rotation, `userinfo`, the
+//! revocation and the server API; the brute-force limits and the outbox relay.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -16,9 +16,11 @@ use std::net::SocketAddr;
 
 use axum::body::Body;
 use common::github as github_stub;
-use common::stack::{HOST, Stack};
+use common::stack::{HOST, Stack, api_host};
 use data_encoding::BASE64;
 use http::{HeaderMap, Method, Request, StatusCode};
+use oxarium_backend::enduser::keys::KeyKind;
+use oxarium_backend::enduser::project_key_set;
 use oxarium_backend::http::bodies::BYTES_MAX;
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
@@ -142,8 +144,23 @@ impl Site {
         Self { stack, client_id, project, environment }
     }
 
-    async fn send(&self, browser: Option<&mut Browser>, req: http::request::Builder, body: Body) -> Page {
-        let mut req = req.header("host", HOST);
+    /// The project's issuer.
+    fn issuer(&self) -> String {
+        format!("https://{}/auth/v1", api_host(&self.client_id))
+    }
+
+    /// Where a path is served: what apps call at the project's address, the pages on the sign-in host.
+    fn host_of(&self, path: &str) -> String {
+        let called = ["/auth/v1/", "/v1/", "/preview/"].iter().any(|below| path.starts_with(below));
+        if called { api_host(&self.client_id) } else { HOST.to_owned() }
+    }
+
+    /// Sends a request to where its path is served, or to the host that it names itself.
+    async fn send(&self, browser: Option<&mut Browser>, mut req: http::request::Builder, body: Body) -> Page {
+        if !req.headers_ref().unwrap().contains_key("host") {
+            let host = self.host_of(req.uri_ref().unwrap().path());
+            req = req.header("host", host);
+        }
         if let Some(b) = &browser {
             let cookie: Vec<String> = b.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
             if !cookie.is_empty() {
@@ -205,7 +222,8 @@ impl Site {
 
     fn authorize_path_for(client_id: &str, extra: &str) -> String {
         format!(
-            "/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email%20profile%20offline_access\
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}\
+             &scope=openid%20email%20profile%20offline_access\
              &state=st-1&nonce=n-1&code_challenge={CHALLENGE}&code_challenge_method=S256{extra}",
             client_id,
             url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>()
@@ -272,7 +290,7 @@ impl Site {
         self.stack.app.state.mailer.captured().len()
     }
 
-    /// `/authorize` without an SSO session: the sign-in page's form.
+    /// `/oauth/authorize` without an SSO session: the sign-in page's form.
     async fn start(&self, browser: &mut Browser) -> Page {
         let r = self.get(browser, &self.authorize_path("")).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
@@ -336,26 +354,28 @@ impl Site {
         self.exchange_for(&self.client_id, code, verifier).await
     }
 
+    /// Redeems a code at the address of the project that it was made for.
     async fn exchange_for(&self, client_id: &str, code: &str, verifier: &str) -> Page {
-        self.post_form(
-            None,
-            "/token",
-            &[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", CALLBACK),
-                ("code_verifier", verifier),
-                ("client_id", client_id),
-            ],
-            None,
-        )
-        .await
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", CALLBACK),
+            ("code_verifier", verifier),
+            ("client_id", client_id),
+        ];
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/v1/oauth/token")
+            .header("host", api_host(client_id))
+            .header("content-type", "application/x-www-form-urlencoded");
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        self.send(None, req, Body::from(body)).await
     }
 
     async fn refresh(&self, token: &str) -> Page {
         self.post_form(
             None,
-            "/token",
+            "/auth/v1/oauth/token",
             &[("grant_type", "refresh_token"), ("refresh_token", token), ("client_id", &self.client_id)],
             None,
         )
@@ -408,7 +428,7 @@ impl Site {
         r.body["secret_key"].as_str().unwrap().to_owned()
     }
 
-    /// A JSON call on the sign-in host with a bearer token.
+    /// A JSON call at the project's address with a bearer token.
     async fn api(&self, method: Method, path: &str, bearer: &str, body: Option<Value>) -> Page {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {bearer}"));
         let body = match body {
@@ -460,11 +480,10 @@ impl Site {
             .unwrap()
     }
 
-    /// Claims of a token, checked against the workspace's JWKS.
+    /// Claims of a token, checked against the project's keys.
     async fn claims(&self, token: &str) -> Value {
-        let keys =
-            oxarium_backend::enduser::key_set(&self.stack.app.state, self.stack.owner.workspace_id).await.unwrap();
-        keys.verify(token).expect("signed by the workspace key")
+        let keys = project_key_set(&self.stack.app.state, self.project, KeyKind::Production).await.unwrap();
+        keys.verify(token).expect("signed by the project's key")
     }
 }
 
@@ -472,20 +491,20 @@ impl Site {
 async fn discovery_lists_what_the_runtime_serves() {
     let site = Site::open().await;
     let mut b = Browser::new("198.51.100.1:5000");
-    let r = site.get(&mut b, "/.well-known/openid-configuration").await;
+    let r = site.get(&mut b, "/auth/v1/.well-known/openid-configuration").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let doc = r.json();
-    let issuer = format!("https://{HOST}");
+    let (issuer, pages) = (site.issuer(), format!("https://{HOST}"));
     assert_eq!(doc["issuer"], issuer);
-    for (key, path) in [
-        ("authorization_endpoint", "/authorize"),
-        ("token_endpoint", "/token"),
-        ("userinfo_endpoint", "/userinfo"),
-        ("jwks_uri", "/.well-known/jwks.json"),
-        ("revocation_endpoint", "/revoke"),
-        ("end_session_endpoint", "/logout"),
+    for (key, address) in [
+        ("authorization_endpoint", format!("{pages}/oauth/authorize")),
+        ("token_endpoint", format!("{issuer}/oauth/token")),
+        ("userinfo_endpoint", format!("{issuer}/oauth/userinfo")),
+        ("jwks_uri", format!("{issuer}/.well-known/jwks.json")),
+        ("revocation_endpoint", format!("{issuer}/oauth/revoke")),
+        ("end_session_endpoint", format!("{pages}/logout")),
     ] {
-        assert_eq!(doc[key], format!("{issuer}{path}"), "{key}");
+        assert_eq!(doc[key], address, "{key}");
     }
     assert_eq!(doc["code_challenge_methods_supported"], json!(["S256"]));
     assert_eq!(doc["response_types_supported"], json!(["code"]));
@@ -521,7 +540,7 @@ async fn authorize_never_redirects_to_an_unregistered_uri() {
         "http://app.example.test/auth/callback",
     ] {
         let path = format!(
-            "/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid&code_challenge={CHALLENGE}\
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid&code_challenge={CHALLENGE}\
              &code_challenge_method=S256",
             site.client_id,
             enc(uri)
@@ -531,20 +550,22 @@ async fn authorize_never_redirects_to_an_unregistered_uri() {
         assert!(r.headers.get("location").is_none(), "{uri}");
     }
     // Unknown client, no redirect_uri: a page, never a redirect.
-    let r = site
-        .get(&mut b, "/authorize?response_type=code&client_id=zzzzzzzzzz&redirect_uri=https%3A%2F%2Fevil.example%2F")
-        .await;
+    let evil = "&redirect_uri=https%3A%2F%2Fevil.example%2F";
+    let r = site.get(&mut b, &format!("/oauth/authorize?response_type=code&client_id=zzzzzzzzzz{evil}")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.headers.get("location").is_none());
-    let r = site.get(&mut b, &format!("/authorize?response_type=code&client_id={}", site.client_id)).await;
+    let r = site.get(&mut b, &format!("/oauth/authorize?response_type=code&client_id={}", site.client_id)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // A repeated parameter is refused.
     let r = site.get(&mut b, &format!("{}&state=again", site.authorize_path(""))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
     // Registered URI: protocol errors go back to the app, with the state.
-    let base =
-        format!("/authorize?response_type=code&client_id={}&redirect_uri={}&state=s1", site.client_id, enc(CALLBACK));
+    let base = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=s1",
+        site.client_id,
+        enc(CALLBACK)
+    );
     let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=S256");
     for (extra, error) in [
         ("&scope=openid".to_owned(), "invalid_request"),
@@ -560,7 +581,7 @@ async fn authorize_never_redirects_to_an_unregistered_uri() {
         let q = r.redirect_query();
         assert_eq!(q["error"], error, "{extra}");
         assert_eq!(q["state"], "s1");
-        assert_eq!(q["iss"], format!("https://{HOST}"));
+        assert_eq!(q["iss"], site.issuer());
     }
     let r = site.get(&mut b, &format!("{}&response_type=token", base.replace("response_type=code&", ""))).await;
     assert_eq!(r.redirect_query()["error"], "unsupported_response_type");
@@ -583,7 +604,7 @@ async fn sign_up_consent_tokens_refresh_userinfo_and_logout() {
     assert!(back.location().starts_with(CALLBACK));
     let q = back.redirect_query();
     assert_eq!(q["state"], "st-1");
-    assert_eq!(q["iss"], format!("https://{HOST}"));
+    assert_eq!(q["iss"], site.issuer());
     let code = q["code"].clone();
 
     // The first consent announced the user to the project's webhooks.
@@ -631,15 +652,15 @@ async fn sign_up_consent_tokens_refresh_userinfo_and_logout() {
     assert_eq!(tokens["token_type"], "Bearer");
     assert_eq!(tokens["expires_in"], 600);
     let id = site.claims(tokens["id_token"].as_str().unwrap()).await;
-    assert_eq!(id["iss"], format!("https://{HOST}"));
+    assert_eq!(id["iss"], site.issuer());
     assert_eq!(id["aud"], site.client_id);
     assert_eq!(id["nonce"], "n-1");
     assert_eq!(id["email"], "ana@example.test");
     assert_eq!(id["email_verified"], true);
     assert_eq!(id["amr"], json!(["pwd"]));
     let access = site.claims(tokens["access_token"].as_str().unwrap()).await;
-    assert_eq!(access["env"], "production");
-    assert_eq!(access["sub"], id["sub"]);
+    assert_eq!((&access["env"], &access["aud"]), (&json!("production"), &json!("authenticated")));
+    assert_eq!((&access["sub"], &access["client_id"]), (&id["sub"], &json!(site.client_id)));
     assert!(access["sid"].is_string());
     assert_eq!(r.json()["error"], Value::Null);
     let r = site.exchange(&code, VERIFIER).await;
@@ -654,11 +675,11 @@ async fn sign_up_consent_tokens_refresh_userinfo_and_logout() {
     let access_token = tokens["access_token"].as_str().unwrap().to_owned();
     let refresh = tokens["refresh_token"].as_str().unwrap().to_owned();
 
-    // /userinfo with the access token; an ID token is not an access token.
+    // `userinfo` with the access token; an ID token is not an access token.
     let info = site
         .send(
             None,
-            Request::builder().uri("/userinfo").header("authorization", format!("Bearer {access_token}")),
+            Request::builder().uri("/auth/v1/oauth/userinfo").header("authorization", format!("Bearer {access_token}")),
             Body::empty(),
         )
         .await;
@@ -668,7 +689,7 @@ async fn sign_up_consent_tokens_refresh_userinfo_and_logout() {
     let info = site
         .send(
             None,
-            Request::builder().uri("/userinfo").header("authorization", format!("Bearer {id_token}")),
+            Request::builder().uri("/auth/v1/oauth/userinfo").header("authorization", format!("Bearer {id_token}")),
             Body::empty(),
         )
         .await;
@@ -698,13 +719,13 @@ async fn sign_up_consent_tokens_refresh_userinfo_and_logout() {
     let info = site
         .send(
             None,
-            Request::builder().uri("/userinfo").header("authorization", format!("Bearer {access_token}")),
+            Request::builder().uri("/auth/v1/oauth/userinfo").header("authorization", format!("Bearer {access_token}")),
             Body::empty(),
         )
         .await;
     assert_eq!(info.status, StatusCode::UNAUTHORIZED, "userinfo checks the session");
 
-    // Signed out by the revocation: /authorize shows the sign-in page; the
+    // Signed out by the revocation: `/oauth/authorize` shows the sign-in page; the
     // password works, and consent is remembered.
     let page = site.start(&mut b).await;
     let r = site
@@ -724,9 +745,10 @@ async fn sign_up_consent_tokens_refresh_userinfo_and_logout() {
     assert!(r.location().starts_with(CALLBACK), "consented before: {}", r.location());
     let tokens = site.exchange(&r.redirect_query()["code"], VERIFIER).await.json();
 
-    // /revoke ends the family.
+    // The revocation ends the family.
     let refresh = tokens["refresh_token"].as_str().unwrap();
-    let r = site.post_form(None, "/revoke", &[("token", refresh), ("client_id", &site.client_id)], None).await;
+    let given_up = [("token", refresh), ("client_id", &site.client_id)];
+    let r = site.post_form(None, "/auth/v1/oauth/revoke", &given_up, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(site.refresh(refresh).await.json()["error"], "invalid_grant");
 
@@ -953,7 +975,7 @@ async fn password_reset_signs_out_everywhere_else() {
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     assert_eq!(site.sessions().await, 1, "only the new session is left");
-    // The first browser is signed out: /authorize shows the sign-in page.
+    // The first browser is signed out: `/oauth/authorize` shows the sign-in page.
     let r = site.get(&mut b, &site.authorize_path("")).await;
     assert!(r.location().starts_with("/signin?flow="), "{}", r.location());
     // The ticket is bound to the browser that verified the code.
@@ -1192,7 +1214,7 @@ async fn token_endpoint_checks_clients_and_csrf_protects_forms() {
     let r = site
         .post_form(
             None,
-            "/token",
+            "/auth/v1/oauth/token",
             &[
                 ("grant_type", "authorization_code"),
                 ("code", &code),
@@ -1208,7 +1230,7 @@ async fn token_endpoint_checks_clients_and_csrf_protects_forms() {
     let r = site
         .post_form(
             None,
-            "/token",
+            "/auth/v1/oauth/token",
             &[
                 ("grant_type", "authorization_code"),
                 ("code", &code),
@@ -1220,11 +1242,11 @@ async fn token_endpoint_checks_clients_and_csrf_protects_forms() {
         )
         .await;
     assert_eq!(r.json()["error"], "invalid_grant");
-    let r = site.post_form(None, "/token", &[("grant_type", "password"), ("client_id", &site.client_id)], None).await;
+    let asked = [("grant_type", "password"), ("client_id", &site.client_id)];
+    let r = site.post_form(None, "/auth/v1/oauth/token", &asked, None).await;
     assert_eq!(r.json()["error"], "unsupported_grant_type");
-    let r = site
-        .post_form(None, "/token", &[("grant_type", "authorization_code"), ("client_id", "zzzzzzzzzz")], None)
-        .await;
+    let asked = [("grant_type", "authorization_code"), ("client_id", "zzzzzzzzzz")];
+    let r = site.post_form(None, "/auth/v1/oauth/token", &asked, None).await;
     assert_eq!(r.json()["error"], "invalid_client");
 
     // Form posts without the pre-session's CSRF token are refused.
@@ -2464,31 +2486,36 @@ async fn a_shared_attribute_is_written_only_by_the_projects_it_names() {
 }
 
 /// A preview changes nothing that production reads (auth.md "The project's API host"): a visitor's
-/// token of a preview reads `GET /v1/me` but writes no attribute, `403 not_in_preview`. The token is
-/// what a hosted sign-in at a preview's redirect URI makes: the workspace's key, `env: preview`.
+/// token of a preview reads `GET /v1/me` there but writes no attribute, `403 not_in_preview`.
 #[tokio::test]
 async fn a_preview_token_writes_no_attribute() {
     let site = Site::open().await;
     site.define("theme", "enum", None, "user", json!({ "options": ["light", "dark"] })).await;
     let (_, tokens) = site.signed_up("198.51.100.42:5000", "nia@example.test").await;
     let access = tokens["access_token"].as_str().unwrap();
-    let keys = oxarium_backend::enduser::key_set(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
-    let mut claims = keys.verify(access).unwrap();
+    // The same person signed in at a preview: its key, its issuer and its mark on the account.
+    let app = &site.stack.app;
+    app.create_environment(&site.stack.owner.auth, site.project, "pr-7").await;
+    sqlx::query("UPDATE auth.consents SET preview_seen_at = now()")
+        .execute(&mut site.stack.admin().await)
+        .await
+        .unwrap();
+    let mut claims = site.claims(access).await;
     assert_eq!(claims["env"], "production");
     claims["env"] = json!("preview");
+    claims["iss"] = json!(format!("https://{}/preview/pr-7/auth/v1", api_host(&site.client_id)));
+    let keys = project_key_set(&app.state, site.project, KeyKind::Preview).await.unwrap();
     let preview = keys.signer.sign(&claims).unwrap();
     let rows = || site.stack.scalar("SELECT count(*) FROM auth.user_attributes");
     let before = rows().await;
-    let me = site.api(Method::GET, "/v1/me", &preview, None).await;
+    let me = site.api(Method::GET, "/preview/pr-7/v1/me", &preview, None).await;
     assert_eq!(me.status, StatusCode::OK, "{}", me.text);
-    let r = site
-        .api(Method::PATCH, "/v1/me/attributes", &preview, Some(json!({ "attributes": { "theme": "dark" } })))
-        .await;
+    let write = json!({ "attributes": { "theme": "dark" } });
+    let r = site.api(Method::PATCH, "/preview/pr-7/v1/me/attributes", &preview, Some(write.clone())).await;
     assert_eq!((r.status, &r.json()["code"]), (StatusCode::FORBIDDEN, &json!("not_in_preview")), "{}", r.text);
     assert_eq!(rows().await, before);
     // The same visitor's production token writes.
-    let r =
-        site.api(Method::PATCH, "/v1/me/attributes", access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
+    let r = site.api(Method::PATCH, "/v1/me/attributes", access, Some(write)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     site.stack.teardown().await;
 }
@@ -2554,7 +2581,7 @@ async fn withdrawing_keeps_the_account_its_ban_and_its_id() {
 }
 
 /// Withdrawing ends what the project's tokens may do at once, also those of a sign-in at the pages, whose session is
-/// the person's and stays: `/v1/me`, `/userinfo` and `/v1/sessions/verify` refuse. Another project's token goes on.
+/// the person's and stays: `/v1/me`, `userinfo` and `/v1/sessions/verify` refuse. Another project's token goes on.
 #[tokio::test]
 async fn withdrawing_refuses_the_projects_tokens_at_once() {
     let site = Site::open().await;
@@ -2579,12 +2606,15 @@ async fn withdrawing_refuses_the_projects_tokens_at_once() {
     let other_access = other_tokens.json()["access_token"].as_str().unwrap().to_owned();
 
     let key = site.secret_key().await;
-    let userinfo = |token: String| {
-        let req = Request::builder().uri("/userinfo").header("authorization", format!("Bearer {token}"));
+    let userinfo = |client: &str, token: &str| {
+        let req = Request::builder()
+            .uri("/auth/v1/oauth/userinfo")
+            .header("host", api_host(client))
+            .header("authorization", format!("Bearer {token}"));
         site.send(None, req, Body::empty())
     };
     assert_eq!(site.api(Method::GET, "/v1/me", &access, None).await.status, StatusCode::OK);
-    assert_eq!(userinfo(access.clone()).await.status, StatusCode::OK);
+    assert_eq!(userinfo(&site.client_id, &access).await.status, StatusCode::OK);
 
     let csrf = site.get(&mut b, "/account").await.field("csrf");
     let id = site.project.to_string();
@@ -2597,7 +2627,7 @@ async fn withdrawing_refuses_the_projects_tokens_at_once() {
         .api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "light" } })))
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
-    assert_eq!(userinfo(access.clone()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(userinfo(&site.client_id, &access).await.status, StatusCode::UNAUTHORIZED);
     let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": sid }))).await;
     assert_eq!(r.json()["active"], false, "{}", r.text);
     // The project still lists the account, without the person's address.
@@ -2605,7 +2635,7 @@ async fn withdrawing_refuses_the_projects_tokens_at_once() {
     assert_eq!(listed.json()["data"][0]["email"], Value::Null, "{}", listed.text);
 
     // Project B: its token goes on, and the person's own session stays.
-    assert_eq!(userinfo(other_access).await.status, StatusCode::OK);
+    assert_eq!(userinfo(&other_client, &other_access).await.status, StatusCode::OK);
     assert!(b.sso().is_some() && site.get(&mut b, "/account").await.status == StatusCode::OK);
     site.stack.teardown().await;
 }

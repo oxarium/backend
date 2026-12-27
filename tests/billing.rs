@@ -22,7 +22,18 @@ struct Shop {
     providers: Providers,
     project: Uuid,
     environment: Uuid,
+    /// The project's address, where its backend calls the server API.
+    host: String,
     key: String,
+}
+
+/// A request to `host`, of whoever has `key`.
+fn request_at(host: &str, method: Method, path: &str, key: Option<&str>) -> http::request::Builder {
+    let mut req = Request::builder().method(method).uri(path).header("host", host);
+    if let Some(key) = key {
+        req = req.header("authorization", format!("Bearer {key}"));
+    }
+    req
 }
 
 impl Shop {
@@ -52,10 +63,11 @@ impl Shop {
         r.assert(StatusCode::OK, "");
         let key = r.body["secret_key"].as_str().unwrap().to_owned();
         stack.hook(environment, &format!("{}/hook", providers.url)).await;
-        Self { stack, providers, project, environment, key }
+        let host = stack.api_host_of(project).await;
+        Self { stack, providers, project, environment, host, key }
     }
 
-    /// A request to the workspace host (the auth runtime's listener).
+    /// A request to the auth runtime's listener.
     async fn send(&self, req: Request<Body>) -> Resp {
         let router = oxarium_backend::enduser::runtime::router(self.stack.app.state.clone());
         let response = router.oneshot(req).await.unwrap();
@@ -67,12 +79,10 @@ impl Shop {
         Resp { status, headers, body, text }
     }
 
+    /// A request to the pages, or to the server API, which is at the project's address.
     fn request(&self, method: Method, path: &str, key: Option<&str>) -> http::request::Builder {
-        let mut req = Request::builder().method(method).uri(path).header("host", HOST);
-        if let Some(key) = key {
-            req = req.header("authorization", format!("Bearer {key}"));
-        }
-        req
+        let server_api = path.starts_with("/v1/") || path.starts_with("/preview/");
+        request_at(if server_api { &self.host } else { HOST }, method, path, key)
     }
 
     /// The server API, as the project's backend calls it.
@@ -2526,6 +2536,7 @@ async fn a_project_names_its_own_accounts_and_reaches_no_others() {
     let (other, other_env) = app.create_project(&owner.auth, ws, "Other").await;
     let r = app.post_empty(&format!("/v1/environments/{other_env}/auth/secret-key/rotate"), &owner.auth).await;
     let other_key = r.body["secret_key"].as_str().unwrap().to_owned();
+    let other_host = shop.stack.api_host_of(other).await;
     shop.stack.hook(other_env, &format!("{}/hook", shop.providers.url)).await;
     let other_path = format!("/v1/projects/{other}/products");
     let product = json!({ "key": "credits", "name": "Credits", "kind": "top_up",
@@ -2540,7 +2551,7 @@ async fn a_project_names_its_own_accounts_and_reaches_no_others() {
     let r = app.put(&format!("/v1/projects/{other}/billing/connections/xendit/test"), &owner.auth, xendit).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let ask = |method: Method, path: String, body: Option<Value>, key: &'static str| {
-        let mut req = shop.request(method, &path, Some(&other_key)).header("idempotency-key", key);
+        let mut req = request_at(&other_host, method, &path, Some(&other_key)).header("idempotency-key", key);
         if body.is_some() {
             req = req.header("content-type", "application/json");
         }
@@ -2692,6 +2703,7 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
     r.assert(StatusCode::OK, "");
     let preview_key = r.body["secret_key"].as_str().unwrap().to_owned();
     let ask = |method: Method, path: String, body: Option<Value>| {
+        let path = format!("/preview/pr-7{path}");
         let mut req = shop.request(method, &path, Some(&preview_key)).header("idempotency-key", "preview-0001");
         if body.is_some() {
             req = req.header("content-type", "application/json");
@@ -2868,18 +2880,26 @@ async fn a_preview_has_balances_of_its_own() {
     let before = real().await;
 
     // A preview of the project, with its own key; the account signed in there.
+    struct Server {
+        host: String,
+        below: String,
+        key: String,
+    }
+    let stack = &shop.stack;
     let preview_of = |project: Uuid, name: &'static str| async move {
         let r = app.post(&format!("/v1/projects/{project}/environments"), &owner.auth, json!({ "name": name })).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let env = r.id_at("/id");
         let r = app.post_empty(&format!("/v1/environments/{env}/auth/secret-key/rotate"), &owner.auth).await;
         r.assert(StatusCode::OK, "");
-        (env, r.body["secret_key"].as_str().unwrap().to_owned())
+        let key = r.body["secret_key"].as_str().unwrap().to_owned();
+        (env, Server { host: stack.api_host_of(project).await, below: format!("/preview/{name}"), key })
     };
-    let (preview, preview_key) = preview_of(shop.project, "pr-7").await;
+    let (preview, pr_7) = preview_of(shop.project, "pr-7").await;
     shop.exec(&format!("UPDATE auth.consents SET preview_seen_at = now() WHERE user_id = '{person}'")).await;
-    let ask = |key: String, method: Method, path: String, body: Option<Value>, idempotency: &'static str| {
-        let mut req = shop.request(method, &path, Some(&key)).header("idempotency-key", idempotency);
+    let ask = |server: &Server, method: Method, path: String, body: Option<Value>, idempotency: &'static str| {
+        let path = format!("{}{path}", server.below);
+        let mut req = request_at(&server.host, method, &path, Some(&server.key)).header("idempotency-key", idempotency);
         if body.is_some() {
             req = req.header("content-type", "application/json");
         }
@@ -2888,7 +2908,7 @@ async fn a_preview_has_balances_of_its_own() {
     };
     let top_up = |idempotency: &'static str| {
         let body = json!({ "product": "credits", "user_id": person, "amount": 50_000 });
-        ask(preview_key.clone(), Method::POST, "/v1/checkouts".to_owned(), Some(body), idempotency)
+        ask(&pr_7, Method::POST, "/v1/checkouts".to_owned(), Some(body), idempotency)
     };
     let (s, connection) = (&shop, connection.as_str());
     let pay = move |created: Value| async move {
@@ -2916,38 +2936,33 @@ async fn a_preview_has_balances_of_its_own() {
     let balance = "SELECT balance FROM ledger.preview_accounts WHERE ledger = 'credits'";
     assert_eq!(shop.count(balance).await, 500);
     let credit = json!({ "user_id": person, "amount": 5, "reason": "bonus" });
-    let r =
-        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/credit".into(), Some(credit), "preview-0001").await;
+    let r = ask(&pr_7, Method::POST, "/v1/ledgers/credits/credit".into(), Some(credit), "preview-0001").await;
     assert_eq!((r.status, &r.body["balance_after"]), (StatusCode::OK, &json!(505)), "{}", r.text);
     let too_much = json!({ "user_id": person, "amount": 600, "reason": "render" });
-    let r = ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(too_much), "preview-0002")
-        .await;
+    let r = ask(&pr_7, Method::POST, "/v1/ledgers/credits/debit".into(), Some(too_much), "preview-0002").await;
     r.assert(StatusCode::CONFLICT, "insufficient_balance");
     let debit = json!({ "user_id": person, "amount": 20, "reason": "render" });
-    let first =
-        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit.clone()), "preview-0003")
-            .await;
+    let first = ask(&pr_7, Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit.clone()), "preview-0003").await;
     assert_eq!((first.status, &first.body["balance_after"]), (StatusCode::OK, &json!(485)), "{}", first.text);
-    let again =
-        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit), "preview-0003").await;
+    let again = ask(&pr_7, Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit), "preview-0003").await;
     assert_eq!((again.status, &again.body["id"]), (StatusCode::OK, &first.body["id"]), "a replay: {}", again.text);
     let other = json!({ "user_id": person, "amount": 21, "reason": "render" });
-    let r =
-        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(other), "preview-0003").await;
+    let r = ask(&pr_7, Method::POST, "/v1/ledgers/credits/debit".into(), Some(other), "preview-0003").await;
     r.assert(StatusCode::CONFLICT, "idempotency_key_reused");
     assert_eq!(shop.count(balance).await, 485);
     // A debit costs a preview what it costs production: one round trip, one commit (the fewest of
     // three, as in `auth_cost.rs`).
     assert_eq!(real().await, before, "production's balances and entries, after the preview's moves");
     let state = &app.state;
+    let production = Server { host: shop.host.clone(), below: String::new(), key: shop.key.clone() };
     let mut cost = [(u64::MAX, u64::MAX); 2];
     for i in 0..3 {
-        for (which, key) in [shop.key.clone(), preview_key.clone()].into_iter().enumerate() {
+        for (which, server) in [&production, &pr_7].into_iter().enumerate() {
             let debit = json!({ "user_id": person, "amount": 1, "reason": "cost" });
             let idempotency: &'static str =
                 ["cost-0-0", "cost-0-1", "cost-1-0", "cost-1-1", "cost-2-0", "cost-2-1"][i * 2 + which];
             let before = state.wsdb.counts();
-            let r = ask(key, Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit), idempotency).await;
+            let r = ask(server, Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit), idempotency).await;
             let after = state.wsdb.counts();
             assert_eq!(r.status, StatusCode::OK, "{}", r.text);
             cost[which] = (cost[which].0.min(after.0 - before.0), cost[which].1.min(after.1 - before.1));
@@ -2958,9 +2973,9 @@ async fn a_preview_has_balances_of_its_own() {
     assert_eq!(cost.map(|c| c.0), [1, 1], "a debit's round trips: production, preview");
     // From here production changes no more.
     let before = real().await;
-    let r = ask(preview_key.clone(), Method::GET, format!("/v1/users/{person}/balances"), None, "preview-0004").await;
+    let r = ask(&pr_7, Method::GET, format!("/v1/users/{person}/balances"), None, "preview-0004").await;
     assert_eq!(r.body["data"][0]["balance"], 482, "{}", r.text);
-    let r = ask(preview_key.clone(), Method::GET, "/v1/ledgers/credits/entries".into(), None, "preview-0005").await;
+    let r = ask(&pr_7, Method::GET, "/v1/ledgers/credits/entries".into(), None, "preview-0005").await;
     assert_eq!(r.body["data"].as_array().map(Vec::len), Some(6), "top-up, credit, four debits: {}", r.text);
 
     // Production: the same to the byte, and its key reads its own balance.
@@ -2975,10 +2990,10 @@ async fn a_preview_has_balances_of_its_own() {
         "UPDATE auth.consents SET preview_seen_at = now() WHERE user_id = '{person}' AND project_id = '{other_project}'"
     ))
     .await;
-    let (_, other_key) = preview_of(other_project, "pr-1").await;
-    let r = ask(other_key.clone(), Method::GET, format!("/v1/users/{person}/balances"), None, "other-0001").await;
+    let (_, pr_1) = preview_of(other_project, "pr-1").await;
+    let r = ask(&pr_1, Method::GET, format!("/v1/users/{person}/balances"), None, "other-0001").await;
     assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
-    let r = ask(other_key, Method::GET, "/v1/ledgers/credits/entries".into(), None, "other-0002").await;
+    let r = ask(&pr_1, Method::GET, "/v1/ledgers/credits/entries".into(), None, "other-0002").await;
     assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
 
     // A top-up paid after its preview was deleted moves no real balance.

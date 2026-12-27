@@ -7,7 +7,7 @@
 mod common;
 
 use axum::body::Body;
-use common::stack::{HOST, Stack};
+use common::stack::Stack;
 use http::{Request, StatusCode};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -46,6 +46,7 @@ async fn accounts_page_by_when_they_joined_then_by_id() {
     let expected_accounts: Vec<Uuid> = [first[0], first[1], 1, 2].iter().map(|i| subjects[*i]).collect();
 
     // The server API, one at a time.
+    let host = stack.api_host_of(project).await;
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..5 {
@@ -54,7 +55,7 @@ async fn accounts_page_by_when_they_joined_then_by_id() {
             None => "/v1/users?limit=1".to_owned(),
         };
         let req = Request::get(&path)
-            .header("host", HOST)
+            .header("host", &host)
             .header("authorization", format!("Bearer {key}"))
             .body(Body::empty())
             .unwrap();

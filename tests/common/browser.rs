@@ -51,7 +51,7 @@ impl<'a> Browser<'a> {
     pub async fn asked(&mut self, key: &str, more: &str) -> &mut Self {
         let back = url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>();
         let path = format!(
-            "/authorize?response_type=code&client_id={key}&redirect_uri={back}\
+            "/oauth/authorize?response_type=code&client_id={key}&redirect_uri={back}\
              &scope=openid%20email%20profile%20offline_access&state=st-1&nonce=n-1&code_challenge={CHALLENGE}\
              &code_challenge_method=S256{more}"
         );

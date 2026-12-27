@@ -9,6 +9,7 @@ mod common;
 
 use std::time::Duration;
 
+use common::stack::api_host;
 use common::web::{Answer, FakeWeb};
 use common::{TestApp, User};
 use data_encoding::BASE64;
@@ -459,7 +460,7 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
     let rotate = format!("/v1/projects/{project}/webhook-signing-key/rotate");
     app.post_empty(&rotate, &dev.auth).await.assert(StatusCode::FORBIDDEN, "forbidden");
 
-    // The well-known document on the sign-in host.
+    // The well-known document at the project's address.
     let r = app
         .put(&format!("/v1/workspaces/{}/auth", owner.workspace_id), auth, json!({ "enabled": true, "slug": "kopi" }))
         .await;
@@ -469,15 +470,14 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
         .fetch_one(&app.owner_db)
         .await
         .unwrap();
-    let host = format!("kopi.{AUTH_DOMAIN}");
-    let (status, headers, body) =
-        runtime_get(&app, &host, &format!("/.well-known/oxarium-webhook-keys/{project_ref}")).await;
+    let document = "/.well-known/oxarium-webhook-keys";
+    let (status, headers, body) = runtime_get(&app, &api_host(&project_ref), document).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers[http::header::CACHE_CONTROL], "public, max-age=600");
     let listed: Vec<&str> = body["keys"].as_array().unwrap().iter().map(|k| k["key_id"].as_str().unwrap()).collect();
     assert_eq!(listed, [keys[0]["key_id"].as_str().unwrap(), keys[1]["key_id"].as_str().unwrap()]);
     assert!(body["keys"][0]["public_key"].is_string() && body["keys"][0]["created_at"].is_string());
-    let (status, _, _) = runtime_get(&app, &host, "/.well-known/oxarium-webhook-keys/zzzzzzzzzz").await;
+    let (status, _, _) = runtime_get(&app, &api_host("zzzzzzzzzz"), document).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -554,7 +554,7 @@ async fn a_preview_signs_with_a_key_of_its_own() {
         .await
         .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 
-    // Two documents on the sign-in host; neither lists the other's keys.
+    // Two documents at the project's address; neither lists the other's keys.
     let r = app
         .put(&format!("/v1/workspaces/{}/auth", owner.workspace_id), auth, json!({ "enabled": true, "slug": "kopi" }))
         .await;
@@ -564,19 +564,19 @@ async fn a_preview_signs_with_a_key_of_its_own() {
         .fetch_one(&app.owner_db)
         .await
         .unwrap();
-    let host = format!("kopi.{AUTH_DOMAIN}");
+    let host = api_host(&project_ref);
     let ids = |keys: &Value| -> Vec<String> {
         keys.as_array().unwrap().iter().map(|k| k["key_id"].as_str().unwrap().to_owned()).collect()
     };
-    let document = format!("/.well-known/oxarium-webhook-keys/{project_ref}");
-    let (status, _, production_doc) = runtime_get(&app, &host, &document).await;
+    let document = "/.well-known/oxarium-webhook-keys";
+    let (status, _, production_doc) = runtime_get(&app, &host, document).await;
     assert_eq!(status, StatusCode::OK, "{production_doc}");
-    let (status, headers, preview_doc) = runtime_get(&app, &host, &format!("{document}/preview")).await;
+    let (status, headers, preview_doc) = runtime_get(&app, &host, &format!("/preview/pr-1{document}")).await;
     assert_eq!(status, StatusCode::OK, "{preview_doc}");
     assert_eq!(headers[http::header::CACHE_CONTROL], "public, max-age=600");
     assert_eq!(ids(&production_doc["keys"]), ids(&prod_rotated));
     assert_eq!(ids(&preview_doc["keys"]), ids(&rotated));
-    let (status, _, _) = runtime_get(&app, &host, "/.well-known/oxarium-webhook-keys/zzzzzzzzzz/preview").await;
+    let (status, _, _) = runtime_get(&app, &host, &format!("/preview/pr-2{document}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 

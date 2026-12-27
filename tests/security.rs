@@ -137,7 +137,7 @@ impl Shop {
     async fn transfer(&self, key: &str) -> (String, String) {
         let user = self.stack.account(self.project, &format!("{key}@example.com")).await;
         let req = Request::post("/v1/checkouts")
-            .header("host", HOST)
+            .header("host", self.stack.api_host_of(self.project).await)
             .header("authorization", format!("Bearer {}", self.key))
             .header("idempotency-key", format!("security-{key}-0001"))
             .header("content-type", "application/json")

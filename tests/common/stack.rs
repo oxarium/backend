@@ -397,6 +397,16 @@ impl Stack {
         admin.close().await.ok();
     }
 
+    /// The API host of `project`.
+    pub async fn api_host_of(&self, project: Uuid) -> String {
+        let key: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
+            .bind(project)
+            .fetch_one(&self.app.owner_db)
+            .await
+            .unwrap();
+        api_host(&key)
+    }
+
     /// A person with an account in `project` (its id there is theirs).
     pub async fn account(&self, project: Uuid, email: &str) -> Uuid {
         let id = self.user(email).await;

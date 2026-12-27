@@ -448,7 +448,7 @@ impl World {
     async fn password_signin(&self, email: &str, password: &str) -> StatusCode {
         let mut cookies = Vec::new();
         let authorize = format!(
-            "/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email&state=s&nonce=n\
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email&state=s&nonce=n\
              &code_challenge={CHALLENGE}&code_challenge_method=S256",
             self.client_id,
             url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>()

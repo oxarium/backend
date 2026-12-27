@@ -10,7 +10,7 @@ mod common;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use common::stack::{HOST, Stack};
+use common::stack::Stack;
 use common::{Auth, TestApp, build, memory};
 use http::{Method, Request, StatusCode};
 use oxarium_backend::billing::jobs;
@@ -60,6 +60,8 @@ struct Shop {
     stack: Stack,
     project: Uuid,
     environment: Uuid,
+    /// The project's address, where its backend calls the server API.
+    host: String,
     key: String,
 }
 
@@ -75,12 +77,14 @@ impl Shop {
         let r = app.post_empty(&format!("/v1/environments/{environment}/auth/secret-key/rotate"), &owner.auth).await;
         r.assert(StatusCode::OK, "");
         let key = r.body["secret_key"].as_str().unwrap().to_owned();
-        Self { stack, project, environment, key }
+        let host = stack.api_host_of(project).await;
+        Self { stack, project, environment, host, key }
     }
 
     /// As the project's backend asks.
     async fn server(&self, path: &str) -> Bytes {
-        let request = Request::get(path).header("host", HOST).header("authorization", format!("Bearer {}", self.key));
+        let request = Request::get(path).header("host", &self.host);
+        let request = request.header("authorization", format!("Bearer {}", self.key));
         ask(runtime::router(self.stack.app.state.clone()), request.body(Body::empty()).unwrap()).await
     }
 }

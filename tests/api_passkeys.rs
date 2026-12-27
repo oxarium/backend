@@ -1165,7 +1165,7 @@ async fn a_browser_uses_passkeys_on_the_pages_and_in_an_app() {
     site.allow_passkeys(true).await;
     let back = url::form_urlencoded::byte_serialize(format!("{PAGE}/auth/callback").as_bytes()).collect::<String>();
     let sign_in = format!(
-        "{PAGES}/authorize?response_type=code&client_id={}&redirect_uri={back}&scope=openid%20email&state=st-1\
+        "{PAGES}/oauth/authorize?response_type=code&client_id={}&redirect_uri={back}&scope=openid%20email&state=st-1\
          &nonce=n-1&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256",
         site.a
     );
