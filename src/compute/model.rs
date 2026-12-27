@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::db::user_migrations::MAX_FILES;
 use crate::domain::{Actor, DeploymentStatus, ServiceKind, ServiceTier};
 use crate::http::first;
+use crate::models::AddonRef;
 
 // ------------------------------------------------------------------ services
 
@@ -215,6 +216,8 @@ pub struct Deployment {
     pub awaited_images: Option<AwaitedImages>,
     pub approval_id: Option<Uuid>,
     pub schema_newer: bool,
+    /// It starts this add-on.
+    pub addon: Option<AddonRef>,
     pub created_by: Actor,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,

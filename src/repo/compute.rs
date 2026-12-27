@@ -13,6 +13,7 @@ use crate::compute::model::AwaitedImages;
 use crate::crypto::Sealed;
 use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
 use crate::models::AddonRef;
+use crate::repo::addons::Added;
 
 pub const HTTP_ROUTES_CHANNEL: &str = "oxarium_http_routes";
 pub const SERVICE_NAME_CONSTRAINT: &str = "services_project_name_key";
@@ -875,6 +876,8 @@ pub struct ShownDeployment {
     /// As Postgres wrote it.
     pub shown_plan: Option<Json<Box<RawValue>>>,
     pub awaited_images: Option<Json<AwaitedImages>>,
+    /// The add-on that it starts, and where that was added.
+    pub added: Option<Json<Added>>,
 }
 
 /// Of the update of an app that waits for its images, and only as long as nothing of it has started: how many of them
@@ -892,6 +895,14 @@ macro_rules! awaited_images {
     };
 }
 
+/// The `added` of a [`ShownDeployment`].
+macro_rules! added {
+    () => {
+        "(SELECT jsonb_build_object('id', p.id, 'name', p.name, 'project_id', o.project_id, 'environment_id', o.id) \
+          FROM projects p JOIN environments o ON o.id = p.addon_of WHERE p.id = deployments.project_id) AS added"
+    };
+}
+
 /// The columns of a [`ShownDeployment`], with at most `$listed` findings in its plan and as many warnings: the first
 /// ones over all its files, the true numbers beside them. Postgres leaves out the rest: a plan may be stored from the
 /// time when it kept them all, tens of MiB long.
@@ -901,6 +912,8 @@ macro_rules! shown_columns {
             deployment_columns!(),
             ", ",
             awaited_images!(),
+            ", ",
+            added!(),
             ", (SELECT (migration_plan - 'pending') || jsonb_build_object('pending', COALESCE(jsonb_agg( \
                   (file - 'findings' - 'warnings') || jsonb_build_object( \
                     'findings', jsonb_path_query_array(file, '$.findings[0 to $n]', \

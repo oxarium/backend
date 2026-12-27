@@ -28,6 +28,7 @@ use crate::db::user_migrations;
 use crate::domain::{Actor, ActorType, DeploymentStatus, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
+use crate::models::AddonRef;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo::audit::Resource;
@@ -64,12 +65,16 @@ fn build_view(row: &DeploymentServiceRow) -> DeploymentBuild {
 fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment {
     let row = shown.row;
     let created_by = row.created_by();
+    // An add-on is a part of the project that it was added to.
+    let added = shown.added.map(|added| added.0);
+    let (project_id, environment_id) =
+        added.as_ref().map_or((row.project_id, row.environment_id), |added| (added.project_id, added.environment_id));
     Deployment {
         builds: services.iter().filter(|s| s.deployment_id == row.id).map(build_view).collect(),
         id: row.id,
         number: row.number,
-        project_id: row.project_id,
-        environment_id: row.environment_id,
+        project_id,
+        environment_id,
         status: row.status,
         status_message: row.status_message,
         status_detail: row.status_detail,
@@ -85,6 +90,7 @@ fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment
         awaited_images: shown.awaited_images.map(|awaited| awaited.0),
         approval_id: row.approval_id,
         schema_newer: row.schema_newer,
+        addon: added.map(|added| AddonRef { id: added.id, name: added.name }),
         created_by,
         created_at: row.created_at,
         started_at: row.started_at,

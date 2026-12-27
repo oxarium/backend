@@ -213,6 +213,8 @@ pub struct AddonRef {
 pub struct Variable {
     pub key: String,
     pub managed: bool,
+    /// It gives the variable and has its name.
+    pub addon: Option<AddonRef>,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
     pub updated_by: Actor,
