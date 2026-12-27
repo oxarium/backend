@@ -128,7 +128,8 @@ async fn spec(conn: &mut sqlx::PgConnection, state: &AppState, b: &BuildRow, l: 
             json!({
                 "name": s.name, "root": s.root, "builder": s.config.get("builder").cloned().unwrap_or(json!("auto")),
                 "dockerfile": key("dockerfile"), "build": key("build"), "start": key("start"),
-                "output": key("output"), "port": key("port"), "repository": format!("{prefix}/{}", s.name),
+                "output": key("output"), "port": key("port"), "disks": key("disks"),
+                "repository": format!("{prefix}/{}", s.name),
             })
         })
         .collect();
