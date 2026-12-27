@@ -15,8 +15,8 @@ Best-effort static pass over the backend (stdlib only, run with `python3 -I`):
    exactly one method of that name) up to MAX_DEPTH levels, collecting
    `ErrorCode::X` and the codes of the `AppError` constructors of
    src/error.rs, plus a few patterns (`Validator` -> validation_failed,
-   `limits.x.check(` -> rate_limited, Workspace DB errors ->
-   database_unavailable).
+   `limits.x.check(` -> rate_limited, `caller.recent(&state)` ->
+   recent_sign_in_required, Workspace DB errors -> database_unavailable).
 4. Add the codes of the handler's extractors (Auth, Human, OperatorAuth,
    ApiJson, ...) and of the middleware by kind of route (CSRF, X-Change-Reason,
    in-flight limit), then filter what a route cannot answer.
@@ -30,7 +30,8 @@ prints, for each code the pass finds, the call chain it came from.
 Blind spots: calls through trait objects, closures stored in variables and
 generic parameters are not followed; a method call `.f(` is followed only when
 the receiver's name, the first argument's type or uniqueness picks one method;
-errors a caller catches and replaces are still counted (see OVERRIDES);
+errors a caller catches and replaces are still counted (see OVERRIDES), those
+that it only logs are not where they are named (UNANSWERED);
 calls deeper than MAX_DEPTH are not followed.
 """
 
@@ -42,7 +43,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SRC = os.path.join(ROOT, "backend", "src")
 OPENAPI = os.path.join(ROOT, "contract", "openapi.yaml")
 
-MAX_DEPTH = 4
+MAX_DEPTH = 6
 
 # Codes every operation can answer: a panic or a database error is `500
 # internal`, and a request timeout is a bare 503 rendered from its status
@@ -75,6 +76,8 @@ SEED = {
     ("PUT", "/v1/projects/{project_id}/registry-credentials/{registry_host}"): {"not_supported"},
     ("DELETE", "/v1/projects/{project_id}/registry-credentials/{registry_host}"): {"not_supported"},
     ("GET", "/v1/registry/jwks"): {"not_supported"},
+    # A GET, but as mighty as a POST: `service::terminals::allowed` asks for it.
+    ("GET", "/v1/environments/{environment_id}/services/{service_id}/terminal"): {"mfa_setup_required"},
     ("POST", "/v1/environments/{environment_id}/webhooks"): {"webhook_limit_reached"},
     ("GET", "/v1/workspaces/{workspace_id}/users/{user_id}/balances"): {"ledger_not_enabled", "billing_not_ready"},
 }
@@ -85,6 +88,20 @@ OVERRIDES = {
         {"auth_disabled", "auth_not_ready", "billing_not_ready", "compute_not_ready", "ledger_not_enabled"},
         "service::agents_md::optional() turns the 403/404/409 of each section into an omitted section",
     ),
+    ("GET", "/v1/environments/{environment_id}/services/{service_id}/terminal"): (
+        {"approval_invalid"},
+        "service::commands::send() is given no approval: a terminal is for people only",
+    ),
+}
+
+# Receivers whose name does not say their type: (receiver, method) -> type.
+RECEIVERS = {("app", "refuse"): "Examined"}
+
+# What fails in these is logged and not answered: what follows a commit, and what a push that has proven where it comes
+# from sets off. The last one is only for people who are signed in, on the routes for long bodies (`long_bodies`).
+UNANSWERED = {
+    "effects::Effects::apply", "service::git::moved", "service::github::on_push", "service::github::on_pull_request",
+    "service::github::on_delete", "service::github::on_installation", "http::uploads::Upload::read",
 }
 
 # Method names too common to resolve a `.name(` call by name alone.
@@ -104,7 +121,7 @@ METHOD_STOPLIST = {
     "h1", "href", "email", "password", "issuer", "subject", "section", "button", "days", "on", "previous",
     "recent", "routed", "runtime", "startup", "vars", "without", "again", "alive", "active", "action",
     "capacity", "captured", "epoch", "intersect", "meta", "pipeline", "render", "reply", "resolver",
-    "sha256", "ticket", "tier", "weekday", "environment", "environments", "command", "csrf",
+    "sha256", "ticket", "tier", "weekday", "environment", "environments", "command", "csrf", "column",
 }
 
 STATUS_NAMES = {
@@ -453,6 +470,10 @@ def snake(name):
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
+def whole_name(fn):
+    return "::".join(fn.module + ((fn.impl,) if fn.impl else ()) + (fn.name,))
+
+
 class Collector:
     def __init__(self, crate):
         self.crate = crate
@@ -476,8 +497,10 @@ class Collector:
                 codes |= self.ctor_codes.get(c, set())
             if re.search(r"\bValidator\b", text):
                 codes.add("validation_failed")
-            if re.search(r"\blimits\.\w+\.check\(", text):
+            if re.search(r"\blimits\.\w+\.check(_n)?\(", text):
                 codes.add("rate_limited")  # `state.limits.x.check(` (Limiter::check)
+            if re.search(r"\.recent\(\s*&?state\s*\)", text):
+                codes.add("recent_sign_in_required")  # `caller.recent(&state)` (Caller::recent)
             if re.search(r"\b(DbError|DbResult)\b|\bwsdb::", text):
                 codes.add("database_unavailable")
         self.direct_cache[key] = codes
@@ -561,6 +584,9 @@ class Collector:
             if not cands:
                 continue
             last = receiver[-1]
+            if (last, name) in RECEIVERS:
+                found += type_fns(RECEIVERS[(last, name)], name)
+                continue
             if last == "self":
                 found += [f for f in cands if f.impl == fn.impl]
                 continue
@@ -581,7 +607,9 @@ class Collector:
                 found += typed
             elif len(cands) == 1 and name not in METHOD_STOPLIST:
                 found += cands
-        result = [f for f in found if f is not fn and f.file != "error.rs"]
+        if re.search(r"\bbodies\.read\(", body):
+            found += type_fns("Refused", "into_response")  # why a body was not read (http::bodies)
+        result = [f for f in found if f is not fn and f.file != "error.rs" and whole_name(f) not in UNANSWERED]
         self.calls_cache[key] = result
         return result
 
@@ -638,6 +666,8 @@ def router_table(crate):
         if not pm:
             continue
         path = pm.group(1)
+        if "DefaultBodyLimit::max(" in inner:
+            long_bodies.add(path)
         for hm in re.finditer(r"\b(get|post|put|patch|delete)\(\s*([\w:]+)\s*\)", inner):
             segs = hm.group(2).split("::")
             if segs[0] == "handlers":
@@ -683,6 +713,8 @@ def route_codes(method, path, fn, col):
             cross.add("csrf_rejected")
     if re.search(r"\b(ApiJson|JsonBytes|OptionalJson|Bytes|Form|Json)\s*<|\bBytes\b", sig):
         cross |= {"bad_request", "payload_too_large"}
+        if path in long_bodies:
+            cross.add("request_timeout")  # nothing of it came for a while (http::uploads)
         if re.search(r"\b(ApiJson|OptionalJson|Json)\s*<", sig):
             cross.add("validation_failed")
     if re.search(r"Option\s*<\s*ApprovalId\s*>", sig):
@@ -755,6 +787,8 @@ def documented_statuses(lines, a, b):
 
 
 crate_raw = {}
+# Paths whose route takes a longer body than the others (filled by `router_table`).
+long_bodies = set()
 
 
 def main():
@@ -777,8 +811,7 @@ def main():
         why = {}
         col.collect(fn, why)
         for code in sorted(why):
-            print(f"{code}: " + " -> ".join(f"{'::'.join(f.module)}::{f.impl + '::' if f.impl else ''}{f.name}"
-                                            for f in why[code]))
+            print(f"{code}: " + " -> ".join(whole_name(f) for f in why[code]))
         return 0
 
     with open(OPENAPI, encoding="utf-8") as fh:
