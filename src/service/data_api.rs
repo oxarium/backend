@@ -46,6 +46,7 @@ pub struct DataApi {
     pub anon_timeout_ms: i32,
     pub user_timeout_ms: i32,
     pub server_timeout_ms: i32,
+    pub realtime: bool,
     pub environments: Vec<DataApiEnvironment>,
 }
 
@@ -73,6 +74,7 @@ pub struct DataApiUpdate {
     pub anon_timeout_ms: Option<i64>,
     pub user_timeout_ms: Option<i64>,
     pub server_timeout_ms: Option<i64>,
+    pub realtime: Option<bool>,
 }
 
 impl DataApiUpdate {
@@ -86,6 +88,7 @@ impl DataApiUpdate {
             && self.anon_timeout_ms.is_none()
             && self.user_timeout_ms.is_none()
             && self.server_timeout_ms.is_none()
+            && self.realtime.is_none()
     }
 
     /// The whole setting of a row: what an approval keeps of it.
@@ -100,6 +103,7 @@ impl DataApiUpdate {
             anon_timeout_ms: Some(row.anon_timeout_ms.into()),
             user_timeout_ms: Some(row.user_timeout_ms.into()),
             server_timeout_ms: Some(row.server_timeout_ms.into()),
+            realtime: Some(row.realtime),
         }
     }
 }
@@ -225,6 +229,7 @@ async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppRe
         anon_timeout_ms: row.anon_timeout_ms,
         user_timeout_ms: row.user_timeout_ms,
         server_timeout_ms: row.server_timeout_ms,
+        realtime: row.realtime,
         environments: environments
             .iter()
             .map(|env| {
@@ -556,6 +561,9 @@ fn apply(before: &DataApiRow, req: &DataApiUpdate) -> Result<DataApiRow, Vec<Fie
     if let Some(count) = req.anon_exact_count {
         after.anon_exact_count = count;
     }
+    if let Some(realtime) = req.realtime {
+        after.realtime = realtime;
+    }
     for (field, asked, limit) in [
         ("anon_timeout_ms", req.anon_timeout_ms, &mut after.anon_timeout_ms),
         ("user_timeout_ms", req.user_timeout_ms, &mut after.user_timeout_ms),
@@ -571,11 +579,12 @@ fn apply(before: &DataApiRow, req: &DataApiUpdate) -> Result<DataApiRow, Vec<Fie
 }
 
 /// What opens data and so needs a recent sign-in (openapi.yaml): switching on, a schema exposed
-/// that was not, the app's server bypassing RLS. Everything that closes does not: switching off
-/// has to be quick in an emergency.
+/// that was not, realtime, the app's server bypassing RLS. Everything that closes does not: switching
+/// off has to be quick in an emergency.
 fn opens(before: &DataApiRow, after: &DataApiRow) -> bool {
     (after.enabled && !before.enabled)
         || (after.enabled && after.schemas.iter().any(|s| !before.schemas.contains(s)))
+        || (after.enabled && after.realtime && !before.realtime)
         || (after.server_bypasses_rls == Some(true) && before.server_bypasses_rls != Some(true))
 }
 
@@ -764,6 +773,7 @@ async fn change(
         "anon_timeout_ms": after.anon_timeout_ms,
         "user_timeout_ms": after.user_timeout_ms,
         "server_timeout_ms": after.server_timeout_ms,
+        "realtime": after.realtime,
     });
     if let Some((approval_id, requester)) = approved {
         meta["approval_id"] = json!(approval_id);
@@ -795,6 +805,7 @@ fn differences(before: &DataApiRow, after: &DataApiRow) -> Vec<&'static str> {
         ("anon_timeout_ms", after.anon_timeout_ms != before.anon_timeout_ms),
         ("user_timeout_ms", after.user_timeout_ms != before.user_timeout_ms),
         ("server_timeout_ms", after.server_timeout_ms != before.server_timeout_ms),
+        ("realtime", after.realtime != before.realtime),
     ]
     .into_iter()
     .filter_map(|(name, differs)| differs.then_some(name))
@@ -969,6 +980,9 @@ fn detail(before: &DataApiRow, after: &DataApiRow, opening: &Opening) -> String 
         let bypasses = after.server_bypasses_rls == Some(true);
         parts.push(format!("the app's server {} RLS", if bypasses { "skips" } else { "obeys" }));
     }
+    if after.realtime != before.realtime || (turning_on && after.realtime) {
+        parts.push(format!("realtime {}", if after.realtime { "on" } else { "off" }));
+    }
     if after.auto_rls != before.auto_rls {
         parts.push(format!("auto RLS {}", if after.auto_rls { "on" } else { "off" }));
     }
@@ -979,10 +993,10 @@ fn detail(before: &DataApiRow, after: &DataApiRow, opening: &Opening) -> String 
     ]
     .into_iter()
     .filter(|(was, now, _)| was != now)
-    .map(|(_, now, who)| format!("{} s for {who}", f64::from(now) / 1000.0))
+    .map(|(_, now, who)| format!("{who} {} s", f64::from(now) / 1000.0))
     .collect();
     if !limits.is_empty() {
-        parts.push(format!("statements may take {}", limits.join(", ")));
+        parts.push(format!("statement limits: {}", limits.join(", ")));
     }
     if after.max_rows != before.max_rows {
         parts.push(format!("{} rows an answer", after.max_rows));
@@ -1040,6 +1054,10 @@ mod tests {
         let bypass = DataApiRow { server_bypasses_rls: Some(true), ..on.clone() };
         assert!(opens(&on, &bypass));
         assert!(!opens(&bypass, &on));
+        let realtime = DataApiRow { realtime: true, ..on.clone() };
+        assert!(opens(&on, &realtime));
+        assert!(!opens(&realtime, &on));
+        assert!(!opens(&off, &DataApiRow { realtime: true, ..off.clone() }), "nothing is served while the API is off");
     }
 
     /// What decides is never cut, whatever a request changes at once and however long its schemas' names are.
@@ -1057,6 +1075,7 @@ mod tests {
             anon_timeout_ms: 59_999,
             user_timeout_ms: 59_998,
             server_timeout_ms: 59_997,
+            realtime: true,
             ..row()
         };
         let most = Opening::Tables { open: 2000, no_policy: 2000, closed: 2000, more: true };
@@ -1065,8 +1084,9 @@ mod tests {
         for part in [
             "switch the Data API on; in production at least 2000 tables open, 2000 without a policy, 2000 stay closed",
             "the app's server skips RLS",
+            "realtime on",
             "auto RLS off",
-            "statements may take 59.999 s for visitors, 59.998 s for users, 59.997 s for the server",
+            "statement limits: visitors 59.999 s, users 59.998 s, the server 59.997 s",
             "9999 rows an answer",
             "no exact counts for visitors",
             "8 schemas",
@@ -1083,18 +1103,18 @@ mod tests {
         assert_eq!(detail(&on, &off, &Opening::Nothing), "switch the Data API off; the app's server obeys RLS");
         let kept = DataApiRow { enabled: false, ..on.clone() };
         assert_eq!(detail(&on, &kept, &Opening::Nothing), "switch the Data API off");
+        let live = DataApiRow { realtime: true, ..on.clone() };
+        assert_eq!(detail(&on, &live, &Opening::Nothing), "change the Data API; realtime on");
+        assert_eq!(detail(&live, &on, &Opening::Nothing), "change the Data API; realtime off");
         let faster = DataApiRow { anon_timeout_ms: 1500, ..on.clone() };
-        assert_eq!(
-            detail(&on, &faster, &Opening::Nothing),
-            "change the Data API; statements may take 1.5 s for visitors"
-        );
+        assert_eq!(detail(&on, &faster, &Opening::Nothing), "change the Data API; statement limits: visitors 1.5 s");
     }
 
     /// An approval keeps the setting before and after: read back it is the same, and anything else is
     /// not the setting that it was asked for.
     #[test]
     fn an_approval_keeps_the_whole_setting() {
-        let on = DataApiRow { enabled: true, schemas: vec!["api".into()], max_rows: 7, ..row() };
+        let on = DataApiRow { enabled: true, schemas: vec!["api".into()], max_rows: 7, realtime: true, ..row() };
         let asked = Asked { before: DataApiUpdate::of(&row()), after: DataApiUpdate::of(&on) };
         let params = serde_json::to_value(&asked).unwrap();
         let read: Asked = serde_json::from_value(params.clone()).unwrap();

@@ -7175,6 +7175,14 @@ async fn the_data_api_switch_reaches_the_spec() {
         changed["databases"][0]["settings"]["timeouts_ms"],
         json!({ "anon": 1000, "authenticated": 8000, "service_role": 60_000 })
     );
+    // Realtime is off until somebody switches it on, and the service is told.
+    assert_eq!((&r.body["realtime"], &changed["databases"][0]["settings"]["realtime"]), (&json!(false), &json!(false)));
+    let r = app.patch(&path, auth, json!({ "realtime": true })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["realtime"], true);
+    let live = snapshot().await;
+    assert!(live["generation"].as_i64() > changed["generation"].as_i64(), "{live}");
+    assert_eq!(live["databases"][0]["settings"]["realtime"], true);
 
     // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
     // project's key tells its admins once.
@@ -7306,7 +7314,7 @@ async fn the_data_api_switch_reaches_the_spec() {
     .await
     .unwrap();
     let updated = "data_api.updated";
-    assert_eq!(actions, ["data_api.enabled", updated, updated, "data_api.disabled", "data_api.enabled"]);
+    assert_eq!(actions, ["data_api.enabled", updated, updated, updated, "data_api.disabled", "data_api.enabled"]);
     c.drop_test_databases().await;
 }
 
@@ -7356,7 +7364,7 @@ async fn a_tokens_change_of_the_data_api_waits_for_an_admin() {
         asked.body["resource"]["data_api"],
         json!({ "enabled": true, "schemas": ["public"], "auto_rls": true, "server_bypasses_rls": false,
                 "max_rows": 1000, "anon_exact_count": true, "anon_timeout_ms": 3000, "user_timeout_ms": 8000,
-                "server_timeout_ms": 8000 })
+                "server_timeout_ms": 8000, "realtime": false })
     );
     assert_eq!(app.get(&path, auth).await.body["enabled"], false);
     assert!(project_spec(&c, &db_ref).await.get("data_api").is_none());
