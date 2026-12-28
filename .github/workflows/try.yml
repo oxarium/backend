@@ -1,0 +1,25 @@
+# How the changes of a table can leave Postgres, measured. A trial, not a test of the product.
+name: try
+on:
+  push:
+    branches: [try/changes-out]
+permissions:
+  contents: read
+concurrency:
+  group: changes-out
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: lscpu | grep -E 'Model name|^CPU\(s\)'
+      - run: bash try/changes.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: changes-${{ github.run_id }}
+          path: out
