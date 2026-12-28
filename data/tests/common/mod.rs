@@ -167,6 +167,23 @@ pub fn service_with(
     signer: &Signer,
     timeouts: &Value,
 ) -> Arc<Service<Straight>> {
+    let revocations = Arc::new(RwLock::new(Revocations::new()));
+    revocations
+        .write()
+        .unwrap()
+        .apply(serde_json::from_value::<Answer>(json!({ "seq": 0, "entries": [] })).unwrap(), 0);
+    let service = Arc::new(Service::new(straight(addr), revocations).with_pool_data(pool));
+    service.set_routes(Routes::new(snapshot(schema, names, signer, timeouts)));
+    service
+}
+
+/// Connections to `addr` itself, without a DB router.
+pub fn straight(addr: &str) -> Straight {
+    Straight { addr: addr.to_owned(), cancel: Arc::new(DirectCancel { addr: addr.to_owned() }) }
+}
+
+/// What the control plane says of these projects.
+pub fn snapshot(schema: &str, names: &[&str], signer: &Signer, timeouts: &Value) -> Snapshot {
     let sha = HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, SECRET.as_bytes()).as_ref());
     let project = |name: &&str| {
         json!({
@@ -174,22 +191,13 @@ pub fn service_with(
             "host": format!("{name}.apps.test"), "path": "", "issuer": format!("https://{name}.apps.test/auth/v1"),
             "publishable_key": format!("pk{name}"), "secret_keys": [{ "sha256": sha, "expires_at": null }],
             "jwks": [signer.jwk()],
-            "settings": { "schemas": [schema], "max_rows": 1000, "anon_exact_count": true, "timeouts_ms": timeouts },
+            "settings": { "schemas": [schema], "max_rows": 1000, "anon_exact_count": true, "timeouts_ms": timeouts,
+                          "realtime": true },
             "memory_bytes": 268_435_456
         })
     };
     let databases: Vec<Value> = names.iter().map(project).collect();
-    let snapshot: Snapshot =
-        serde_json::from_value(json!({ "generation": 1, "db_routers": [], "databases": databases })).unwrap();
-    let revocations = Arc::new(RwLock::new(Revocations::new()));
-    revocations
-        .write()
-        .unwrap()
-        .apply(serde_json::from_value::<Answer>(json!({ "seq": 0, "entries": [] })).unwrap(), 0);
-    let connect = Straight { addr: addr.to_owned(), cancel: Arc::new(DirectCancel { addr: addr.to_owned() }) };
-    let service = Arc::new(Service::new(connect, revocations).with_pool_data(pool));
-    service.set_routes(Routes::new(snapshot));
-    service
+    serde_json::from_value(json!({ "generation": 1, "db_routers": [], "databases": databases })).unwrap()
 }
 
 /// One request to project `name` and its whole answer.
