@@ -800,6 +800,23 @@ secrets: { s: { file: hunter2 } }
 }
 
 #[test]
+fn the_text_of_a_secret_is_asked_for_where_it_is_not_here() {
+    let file = "
+services:
+  app: { image: 'shop/app:1', secrets: [db-password, mail], configs: [rules] }
+secrets:
+  db-password: { file: ./secrets/db.txt }
+  mail: { file: '${FOLDER}/mail' }
+configs:
+  rules: { file: ./rules.conf }
+";
+    let first = plan(file, &Given::default());
+    assert_eq!(said(&first.errors), ["- configs.rules.file file_not_here", "- values.MAIL needs_answer"]);
+    assert_eq!(first.make, [("DB_PASSWORD".to_owned(), Secret::Password(32))]);
+    assert_eq!(first.questions.iter().map(|q| &*q.name).collect::<Vec<_>>(), ["DB_PASSWORD", "MAIL"]);
+}
+
+#[test]
 fn a_name_is_one_that_a_variable_can_have() {
     let file = |name: &str| {
         format!(
