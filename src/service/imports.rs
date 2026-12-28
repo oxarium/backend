@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::compute::config::{self, ServiceConfig};
 use crate::crypto::{Aad, random_array};
-use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind};
+use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind, ServiceMaker};
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
 use crate::imports::access::Api;
 use crate::imports::report::{CutoverReport, DomainReport, Looks, Report, VariableReport, VercelReport, clip};
@@ -667,6 +667,7 @@ async fn web_service(
             root: &root,
             config: &stored,
             keys_from_file: &[],
+            made_by: ServiceMaker::Person,
         },
     )
     .await?;

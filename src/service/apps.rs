@@ -24,7 +24,7 @@ use crate::compute::model::{MAX_MANAGED, MAX_VALUES, SourceInput, managed, value
 use crate::compute::{ensure_enabled, spec};
 use crate::config::Edition;
 use crate::db::controller::{ForAnApp, room_for_an_app};
-use crate::domain::{EnvironmentKind, Pool};
+use crate::domain::{EnvironmentKind, Pool, ServiceMaker};
 use crate::effects::Effects;
 use crate::error::{AppError, AppFinding, AppResult, ErrorCode, FieldError};
 use crate::fleet::scheduler::{Placed, Share};
@@ -545,6 +545,7 @@ pub(super) async fn deploy(
                     root: ".",
                     config: &config,
                     keys_from_file: &[],
+                    made_by: ServiceMaker::Person,
                 };
                 let row = repo::compute::insert_service(&mut *conn, &new).await?;
                 let event = audit

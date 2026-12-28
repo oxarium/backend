@@ -27,7 +27,7 @@ use crate::compute::model::{
 use crate::compute::needs::Wants;
 use crate::compute::{builds, ensure_enabled, spec};
 use crate::db::user_migrations;
-use crate::domain::{Actor, ActorType, ApprovalStatus, DeploymentStatus, EnvironmentKind, ServiceKind};
+use crate::domain::{Actor, ActorType, ApprovalStatus, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceMaker};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::models::AddonRef;
@@ -804,6 +804,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                     *slot = updated;
                 }
             }
+            let made_by = if resolved.unnamed { ServiceMaker::Build } else { ServiceMaker::File };
             for (name, kind, root, cfg, keys) in resolved.create.iter().filter(|_| failure.is_none()) {
                 let row = repo::compute::insert_service(
                     &mut *tx,
@@ -816,6 +817,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                         root,
                         config: &cfg.to_stored(),
                         keys_from_file: keys,
+                        made_by,
                     },
                 )
                 .await?;

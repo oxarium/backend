@@ -22,7 +22,7 @@ use crate::compute::model::{
 use crate::compute::sizes::{self, Availability};
 use crate::compute::{controller, ensure_enabled, hostnames, release, spec};
 use crate::config::{ComputeConfig, Sandbox};
-use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind, ServiceTier};
+use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind, ServiceMaker, ServiceTier};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
 use crate::models::Approval;
@@ -180,6 +180,7 @@ pub async fn create_service(
             root,
             config: &stored,
             keys_from_file: &[],
+            made_by: ServiceMaker::Person,
         },
     )
     .await

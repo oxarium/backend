@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::compute::model::{AwaitedImages, DeploymentNeeds};
 use crate::compute::needs::Wants;
 use crate::crypto::Sealed;
-use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
+use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceMaker, ServiceTier};
 use crate::models::AddonRef;
 use crate::repo::addons::Added;
 
@@ -184,13 +184,16 @@ pub struct ServiceRow {
     pub root: String,
     pub config: Value,
     pub config_keys_from_file: Vec<String>,
+    #[sqlx(try_from = "String")]
+    pub made_by: ServiceMaker,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
 
 macro_rules! service_columns {
     () => {
-        "id, project_id, workspace_id, name, kind, root, config, config_keys_from_file, created_at, updated_at"
+        "id, project_id, workspace_id, name, kind, root, config, config_keys_from_file, made_by, created_at, \
+         updated_at"
     };
 }
 
@@ -268,12 +271,14 @@ pub struct NewService<'a> {
     pub root: &'a str,
     pub config: &'a Value,
     pub keys_from_file: &'a [String],
+    pub made_by: ServiceMaker,
 }
 
 pub async fn insert_service(db: impl PgExecutor<'_>, s: &NewService<'_>) -> Result<ServiceRow, sqlx::Error> {
     sqlx::query_as(concat!(
-        "INSERT INTO services (id, project_id, workspace_id, name, kind, root, config, config_keys_from_file) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
+        "INSERT INTO services (id, project_id, workspace_id, name, kind, root, config, config_keys_from_file, \
+                               made_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
         service_columns!()
     ))
     .bind(s.id)
@@ -284,6 +289,7 @@ pub async fn insert_service(db: impl PgExecutor<'_>, s: &NewService<'_>) -> Resu
     .bind(s.root)
     .bind(s.config)
     .bind(s.keys_from_file)
+    .bind(s.made_by.as_str())
     .fetch_one(db)
     .await
 }

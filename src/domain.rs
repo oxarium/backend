@@ -396,6 +396,12 @@ impl ServiceKind {
     }
 }
 
+text_enum!(
+    /// Who has made a service: somebody by hand, the project's `oxarium.toml`, or its first build, because nobody has
+    /// named one. It says which builds have it (compute.md "A file speaks for its own version").
+    ServiceMaker { Person => "person", File => "file", Build => "build" }
+);
+
 text_enum!(ServiceTier { Free => "free", Paid => "paid" });
 
 text_enum!(
