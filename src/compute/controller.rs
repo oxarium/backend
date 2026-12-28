@@ -27,7 +27,7 @@ use crate::apps::restores::{self, Gate};
 use crate::compute::config::{ServiceConfig, of_a_compose_file};
 use crate::compute::release::{self, Drain, Observed, Phase, Report, ServiceState, Step, Strategy};
 use crate::compute::spec::{self, Routers, SpecInput};
-use crate::compute::{ROUTER_WORKLOAD, hostnames, jobs, needs};
+use crate::compute::{ROUTER_WORKLOAD, choice, hostnames, jobs, needs};
 use crate::config::{Config, Edition};
 use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
@@ -1118,6 +1118,9 @@ async fn request_approval(
     }
     if d.app_source_id.is_some() {
         said.extend(app_builds::in_words(conn, state, d).await?);
+    }
+    if deployments::defines(d) {
+        said.extend(choice::in_words(&repo::compute::picked_for(&mut *conn, d.id).await?));
     }
     let pending: Vec<String> = repo::migrations::planned_files(&mut *conn, d.id)
         .await?
