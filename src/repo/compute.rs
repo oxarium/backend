@@ -370,12 +370,18 @@ pub async fn delete_unused_services(
     .await
 }
 
-/// Environments in which the service still runs (a runtime exists).
-pub async fn service_runtime_count(db: impl PgExecutor<'_>, service_id: Uuid) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM service_runtimes WHERE service_id = $1")
-        .bind(service_id)
-        .fetch_one(db)
-        .await
+/// Whether the service runs in an environment, or a deployment with it is under way. One whose deployments have all
+/// failed or were refused runs nowhere.
+pub async fn is_in_use(db: impl PgExecutor<'_>, service_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM service_runtimes WHERE service_id = $1 AND deployment_id IS NOT NULL) \
+             OR EXISTS (SELECT 1 FROM instances WHERE service_id = $1) \
+             OR EXISTS (SELECT 1 FROM deployment_services s JOIN deployments d ON d.id = s.deployment_id \
+                        WHERE s.service_id = $1 AND d.status NOT IN ('ready', 'failed', 'canceled', 'superseded'))",
+    )
+    .bind(service_id)
+    .fetch_one(db)
+    .await
 }
 
 // ------------------------------------------------------------------ service runtimes
