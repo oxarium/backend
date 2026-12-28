@@ -581,6 +581,7 @@ fn one_sandbox() -> Router<AppState> {
     Router::new()
         .route("/v1/sandboxes/{sandbox_id}", get(sandboxes::get).delete(sandboxes::end))
         .route("/v1/sandboxes/{sandbox_id}/extend", post(sandboxes::extend))
+        .route("/v1/sandboxes/{sandbox_id}/ports", post(sandboxes::open_port))
         .route(
             "/v1/sandboxes/{sandbox_id}/commands",
             post(sandboxes::run_command).layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT)),

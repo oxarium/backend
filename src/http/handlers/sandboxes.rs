@@ -21,6 +21,7 @@ use crate::http::to_end::Clock;
 use crate::service::commands::wait_of;
 use crate::service::sandbox_commands::{self, SandboxCommand};
 use crate::service::sandbox_files as files;
+use crate::service::sandbox_ports::{self, OpenRequest, Port};
 use crate::service::sandbox_runs::{self, RunRequest};
 use crate::service::sandboxes::{self, CreateRequest, ExtendRequest, Sandbox};
 use crate::service::terminals::At;
@@ -88,6 +89,16 @@ pub async fn extend(
     ApiJson(request): ApiJson<ExtendRequest>,
 ) -> AppResult<Json<Sandbox>> {
     sandboxes::extend(&state, &who, path_id(&sandbox_id)?, request).await.map(Json)
+}
+
+/// `POST /v1/sandboxes/{sandbox_id}/ports`
+pub async fn open_port(
+    State(state): State<AppState>,
+    By(who): By,
+    Path(sandbox_id): Path<String>,
+    ApiJson(request): ApiJson<OpenRequest>,
+) -> AppResult<Json<Port>> {
+    sandbox_ports::open(&state, &who, path_id(&sandbox_id)?, request).await.map(Json)
 }
 
 /// `POST /v1/sandboxes/{sandbox_id}/commands`

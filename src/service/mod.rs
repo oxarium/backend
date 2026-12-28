@@ -60,6 +60,7 @@ pub mod registry;
 pub mod repository;
 pub mod sandbox_commands;
 pub mod sandbox_files;
+pub mod sandbox_ports;
 pub mod sandbox_runs;
 pub mod sandboxes;
 pub mod service_metrics;
