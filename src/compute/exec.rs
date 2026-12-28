@@ -28,6 +28,7 @@ use crate::repo::audit::Resource;
 use crate::repo::commands::{Changed, CommandRow, News, OpenCommand, Params, RanOn, Reported, Secret, Told, Which};
 use crate::repo::{self};
 use crate::service::AuditCtx;
+use crate::service::sandbox_files::Files;
 use crate::state::AppState;
 
 /// What is kept of what a command prints: the end of each of its two streams.
@@ -42,11 +43,12 @@ pub const UNKNOWN_END: &str = "unknown_end";
 /// A server that has just asked for a stream has it by then.
 const UPGRADES_WITHIN: Duration = Duration::from_secs(5);
 
-/// The commands that calls of this process wait for, and its terminals.
+/// The commands that calls of this process wait for, its terminals, and the files that go through it.
 #[derive(Default)]
 pub struct Exec {
     waiting: Mutex<HashMap<Uuid, watch::Sender<()>>>,
     pub terminals: Terminals,
+    pub files: Files,
 }
 
 impl Exec {
