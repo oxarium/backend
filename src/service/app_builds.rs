@@ -14,7 +14,7 @@ use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use crate::apps::images::{Images, Made, MadeImage};
-use crate::apps::repository::{self, Chosen, Pending};
+use crate::apps::repository::{self, Choice, Chosen, Counts, Given, Wish};
 use crate::apps::source::{self, Draft, Source, SourceImage};
 use crate::apps::views::Space;
 use crate::compute::builds::{compose_file, show};
@@ -85,15 +85,17 @@ pub(super) fn no_previews(file: &str) -> AppError {
     conflict(format!("This project runs `{file}` of its repository, and such a project has no previews yet."))
 }
 
-/// What has been said about this file of a project's repository. None: the project does not run it.
-pub async fn chosen(
+/// What has been said about this file of a project's repository, as it counts for `token`. None: the project does not
+/// run it, and this token does not want that either.
+pub async fn counts(
     db: impl PgExecutor<'_>,
     state: &AppState,
     project_id: Uuid,
     file: &str,
-) -> AppResult<Option<Chosen>> {
-    let row = repo::apps::project_compose(db, project_id).await?.filter(|row| row.file == file);
-    row.map(|row| Chosen::open(&state.keyring, project_id, &row)).transpose()
+    token: Option<Uuid>,
+) -> AppResult<Option<Counts>> {
+    let Some(row) = repo::apps::project_compose(db, project_id).await? else { return Ok(None) };
+    Ok(Chosen::open(&state.keyring, project_id, &row)?.counts(token, &row.file, file))
 }
 
 /// Why a project cannot run a compose file of its repository: that needs a project of its own.
@@ -140,60 +142,114 @@ pub async fn settle(
         repo::apps::delete_project_compose(&mut *conn, env.project_id).await?;
         return Ok(None);
     }
+    let before = match row {
+        Some(row) => Some((Chosen::open(&state.keyring, env.project_id, &row)?, row.file)),
+        None => None,
+    };
+    let token = audit.actor.id.filter(|_| by_token);
     let Asked { file, settings, said } = asked;
-    let Some(file) = file.or_else(|| row.as_ref().map(|row| row.file.clone())) else {
+    let other = || before.as_ref()?.0.wishes.get(&token?)?.file.clone();
+    let Some(file) = file.or_else(other).or_else(|| before.as_ref().map(|(_, file)| file.clone())) else {
         return Err(AppError::field("source.compose_file", "required"));
     };
     if env.kind != EnvironmentKind::Production {
         return Err(no_previews(&file));
     }
-    if row.is_none()
+    if before.is_none()
         && let Some(why) = in_the_way(&mut *conn, env.project_id, app.as_ref(), &file).await?
     {
         return Err(why);
     }
-
-    let before = match row.filter(|row| row.file == file) {
-        Some(row) => Some(Chosen::open(&state.keyring, env.project_id, &row)?),
-        None => None,
-    };
-    let mut now = before.clone().unwrap_or_default();
-    if let Some(text) = settings {
-        let (_, wrong) = source::settings(Some(&text), false);
+    if let Some(text) = &settings {
+        let (_, wrong) = source::settings(Some(text), false);
         if let Some(first) = wrong.first() {
             let detail = first.to_string();
             let findings = wrong.into_iter().map(AppFinding::from).collect();
             return Err(AppError::compose(ErrorCode::ComposeNotSupported, detail, findings));
         }
-        now.settings = Some(text);
     }
-    now.managed.extend(said.managed);
-    // An API token's values for production wait for a person's yes, which comes after the build.
-    let token = audit.actor.id.filter(|_| by_token);
-    let there = if token.is_some() { repo::variables::keys(&mut *conn, env.id).await? } else { BTreeMap::new() };
+    let choice = Choice { settings, managed: said.managed };
+    let (mut now, mut runs) = before.clone().unwrap_or_else(|| (Chosen::default(), file.clone()));
     let mut refused = Vec::new();
-    for (name, value) in &said.values {
-        let taken = if let Some(by) = token {
-            let build = now.pending.get(name).is_some_and(|before| before.by == by && before.build);
-            now.pending.insert(name.clone(), Pending { value: value.to_string(), by, build });
-            !there.contains_key(name)
-        } else {
-            now.pending.remove(name);
-            variables::put(conn, state, audit, env, name, value).await?
-        };
-        if !taken {
-            refused.push(FieldError::new(format!("values.{name}"), "not_allowed"));
+    if let Some(token) = token {
+        // It waits for a person's yes, which comes after the build.
+        let there = repo::variables::keys(&mut *conn, env.id).await?;
+        let wish = now.wishes.entry(token).or_default();
+        let other = Some(&file).filter(|file| **file != runs).cloned();
+        if wish.file != other {
+            (wish.file, wish.choice) = (other, Choice::default());
+        }
+        wish.choice.take(&choice);
+        for (name, value) in &said.values {
+            let build = wish.values.get(name).is_some_and(|before| before.build);
+            wish.values.insert(name.clone(), Given { value: value.to_string(), build });
+        }
+        refused.extend(said.values.keys().filter(|name| there.contains_key(*name)).cloned());
+        // A person has said yes to these.
+        for wish in now.wishes.values_mut() {
+            wish.values.retain(|name, _| !there.contains_key(name));
+        }
+        now.wishes.retain(|_, wish| *wish != Wish::default());
+    } else {
+        if runs != file {
+            (now, runs) = (Chosen::default(), file.clone());
+        }
+        now.choice.take(&choice);
+        for (name, value) in &said.values {
+            if !variables::put(conn, state, audit, env, name, value).await? {
+                refused.push(name.clone());
+            }
         }
     }
     if !refused.is_empty() {
-        return Err(AppError::validation(refused));
+        let refused = refused.iter().map(|name| FieldError::new(format!("values.{name}"), "not_allowed"));
+        return Err(AppError::validation(refused.collect()));
     }
-    // A person has said yes to these.
-    now.pending.retain(|name, _| !there.contains_key(name));
-    if before.as_ref() != Some(&now) {
-        put(conn, state, env.project_id, &file, &now).await?;
+    if before.as_ref().is_none_or(|(chosen, file)| (chosen, file) != (&now, &runs)) {
+        put(conn, state, env.project_id, &runs, &now).await?;
     }
     Ok(Some(file))
+}
+
+/// A person has said yes to a deployment of an API token: how that one wanted `file` to run is how the project runs it
+/// from now on. A second time nothing happens. The caller holds the environment.
+pub async fn agreed(
+    conn: &mut PgConnection,
+    state: &AppState,
+    d: &DeploymentRow,
+    file: &str,
+    wish: &Choice,
+) -> AppResult<()> {
+    let Some((token, runs, mut chosen)) = wished(&mut *conn, state, d).await? else { return Ok(()) };
+    if runs != file {
+        chosen = Chosen::default();
+    } else if chosen.wishes.get(&token).is_some_and(|now| now.choice == *wish) {
+        // Otherwise it has said more since.
+        chosen.wishes.remove(&token);
+    }
+    chosen.choice.take(wish);
+    put(conn, state, d.project_id, file, &chosen).await
+}
+
+/// A person has said no to it: nothing stays of what the token wanted. The caller holds the environment.
+pub async fn refused(conn: &mut PgConnection, state: &AppState, d: &DeploymentRow) -> AppResult<()> {
+    let Some((token, runs, mut chosen)) = wished(&mut *conn, state, d).await? else { return Ok(()) };
+    chosen.wishes.remove(&token);
+    put(conn, state, d.project_id, &runs, &chosen).await
+}
+
+/// The token that asked for a deployment, the file that its project runs, and what has been said about that. None: this
+/// token wants nothing.
+async fn wished(
+    conn: &mut PgConnection,
+    state: &AppState,
+    d: &DeploymentRow,
+) -> AppResult<Option<(Uuid, String, Chosen)>> {
+    let Some(token) = d.created_by_id.filter(|_| d.created_by_type == "token") else { return Ok(None) };
+    repo::projects::lock(&mut *conn, d.project_id).await?.ok_or_else(AppError::not_found)?;
+    let Some(row) = repo::apps::project_compose(&mut *conn, d.project_id).await? else { return Ok(None) };
+    let chosen = Chosen::open(&state.keyring, d.project_id, &row)?;
+    Ok(chosen.wishes.contains_key(&token).then_some((token, row.file, chosen)))
 }
 
 async fn put(
@@ -214,17 +270,17 @@ async fn put(
 /// repository, what the token that asked for it gave, and which profiles are on, whether builds see that name or not.
 pub async fn add_said(state: &AppState, b: &InstanceBuild, build: &mut Value) -> AppResult<()> {
     let file = build["compose"]["file"].as_str().unwrap_or_default().to_owned();
-    let chosen = chosen(&state.db, state, b.project_id, &file).await?.unwrap_or_default();
-    build["compose"]["settings"] = json!(chosen.settings);
+    let counts = counts(&state.db, state, b.project_id, &file, b.token_id).await?.unwrap_or_default();
+    build["compose"]["settings"] = json!(counts.choice.settings);
     let listed = build["build_env_unseen"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let mut unseen: BTreeSet<String> = listed.map(str::to_owned).collect();
-    for (name, pending) in chosen.given_by(b.token_id) {
+    for (name, given) in &counts.wish.values {
         // A variable goes before it.
         if unseen.contains(name) || build["build_env"].get(name).is_some() {
             continue;
         }
-        if pending.build || name == PROFILES {
-            build["build_env"][name] = json!(pending.value);
+        if given.build || name == PROFILES {
+            build["build_env"][name] = json!(given.value);
         } else {
             unseen.insert(name.clone());
         }
@@ -260,7 +316,8 @@ pub async fn take(conn: &mut PgConnection, state: &AppState, b: &BuildRow, file:
 /// A build's compose file as its builder has read it.
 struct Read {
     file: String,
-    chosen: Chosen,
+    /// What the token that asked for the build wants.
+    wish: Wish,
     draft: Draft,
     /// The names in `draft.hidden` that stand in what is built.
     open: BTreeSet<String>,
@@ -275,8 +332,9 @@ async fn read(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &s
     };
     let env = repo::environments::inside(&mut *conn, b.environment_id).await?.ok_or_else(AppError::not_found)?;
     let mut known = known_in(&mut *conn, state, &env, false).await?;
-    let chosen = chosen(&mut *conn, state, b.project_id, &found.file).await?.unwrap_or_default();
-    known.gave(chosen.given_by(b.token_id));
+    let counts = counts(&mut *conn, state, b.project_id, &found.file, b.token_id).await?;
+    let Counts { choice, wish } = counts.unwrap_or_default();
+    known.gave(&wish);
     let shown = repo::variables::for_a_build(&mut *conn, b.environment_id).await?;
     let mut hidden: BTreeSet<String> =
         shown.into_iter().filter(|variable| variable.value_sealed.is_none()).map(|variable| variable.key).collect();
@@ -285,9 +343,9 @@ async fn read(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &s
     let file = found.file.clone();
     let mut draft = Draft {
         compose: found.compose.clone(),
-        settings: source::settings(chosen.over(found.settings.as_deref()).as_deref(), false).0,
+        settings: source::settings(choice.over(found.settings.as_deref()).as_deref(), false).0,
         kept: known.kept,
-        managed: chosen.managed_beside(&known.placed),
+        managed: choice.managed_beside(&known.placed),
         placed: known.placed,
         databases: app_databases::available(state),
         names: known.names,
@@ -300,7 +358,7 @@ async fn read(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &s
     draft.hidden = hidden;
     let Ok(plan) = draft.plan() else { return Ok(None) };
     let open = plan.services.iter().filter_map(|service| service.build.as_ref()).flat_map(|build| build.open.clone());
-    Ok(Some(Read { file, chosen, open: open.collect(), plan, draft: Draft { kept: whole, ..draft } }))
+    Ok(Some(Read { file, wish, open: open.collect(), plan, draft: Draft { kept: whole, ..draft } }))
 }
 
 /// A build has ended before it began, because it does not see names that stand in what it builds. Those become
@@ -308,7 +366,7 @@ async fn read(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &s
 /// now. `false`: nothing of that is new. Who has to wait for a yes shows a build nothing more before that one, only
 /// what it gave itself.
 pub async fn open(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &str) -> AppResult<bool> {
-    let Some(Read { file, mut chosen, open, plan, .. }) = read(&mut *conn, state, b, found).await? else {
+    let Some(Read { file, mut wish, open, plan, .. }) = read(&mut *conn, state, b, found).await? else {
         return Ok(false);
     };
     let env = repo::compute::environment(&mut *conn, b.environment_id).await?.ok_or_else(AppError::not_found)?;
@@ -318,14 +376,19 @@ pub async fn open(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found
         if let Some((_, secret)) = plan.make.iter().find(|(made, _)| *made == name) {
             any |= variables::make(&mut *conn, state, &audit, &env, &name, &source::made(*secret)?).await?;
             names.push(name);
-        } else if let Some(pending) = chosen.pending.get_mut(&name).filter(|pending| Some(pending.by) == b.token_id) {
-            own |= !std::mem::replace(&mut pending.build, true);
+        } else if let Some(given) = wish.values.get_mut(&name) {
+            own |= !std::mem::replace(&mut given.build, true);
         } else if !b.needs_approval {
             names.push(name);
         }
     }
-    if own {
-        put(&mut *conn, state, b.project_id, &file, &chosen).await?;
+    if own && let Some(token) = b.token_id {
+        repo::projects::lock(&mut *conn, b.project_id).await?.ok_or_else(AppError::not_found)?;
+        if let Some(row) = repo::apps::project_compose(&mut *conn, b.project_id).await? {
+            let mut chosen = Chosen::open(&state.keyring, b.project_id, &row)?;
+            chosen.wishes.insert(token, wish);
+            put(&mut *conn, state, b.project_id, &row.file, &chosen).await?;
+        }
     }
     Ok(!names.is_empty() && show(&mut *conn, b, &names, &file).await? || any || own)
 }
@@ -339,12 +402,12 @@ pub async fn found(conn: &mut PgConnection, state: &AppState, b: &BuildRow, foun
     if compose_file(&b.source).is_none() {
         return Ok(needs);
     }
-    let Some(Read { open, chosen, mut draft, .. }) = read(&mut *conn, state, b, found).await? else {
+    let Some(Read { open, wish, mut draft, .. }) = read(&mut *conn, state, b, found).await? else {
         return Ok(needs);
     };
     // The next build of the same token sees what it gave.
-    let is_own = |name: &String| chosen.given_by(b.token_id).any(|(own, _)| own == name);
-    needs.build = open.into_iter().filter(|name| draft.hidden.contains(name) && !is_own(name)).collect();
+    let is_open = |name: &String| draft.hidden.contains(name) && !wish.values.contains_key(name);
+    needs.build = open.into_iter().filter(is_open).collect();
     draft.hidden.clear();
     if let Ok(plan) = draft.plan() {
         let missing = plan.wrong.into_iter().filter(|(_, wrong)| *wrong == Wrong::Missing);
@@ -430,27 +493,26 @@ async fn fit_in(
     found: &Arc<Repository>,
     made: Made,
 ) -> AppResult<Option<Failure>> {
-    let not_there = || format!("the project does not run `{}` any more", found.file);
     let env = repo::environments::inside(&state.db, b.environment_id).await?.ok_or_else(AppError::not_found)?;
     let by_token = row.created_by_type == "token";
-    let Some(chosen) = chosen(&state.db, state, b.project_id, &found.file).await? else {
-        return Ok(Some(("config_invalid", not_there())));
+    let Some(counts) = counts(&state.db, state, b.project_id, &found.file, b.token_id).await? else {
+        return Ok(Some(("config_invalid", format!("the project does not run `{}` any more", found.file))));
     };
     let mut known = known(state, &env, by_token).await?;
-    known.gave(chosen.given_by(b.token_id));
+    known.gave(&counts.wish);
     let older = known.source.as_ref().map(Source::images_of_others).unwrap_or_default();
     // A push is about the code. Whoever asks for a deployment wants what the names of the images mean today.
     let same = if row.created_by_type == "system" { older.clone() } else { Images::new() };
     let origin = Origin {
         compose: found.compose.clone(),
-        settings: chosen.over(found.settings.as_deref()),
+        settings: counts.choice.over(found.settings.as_deref()),
         images: same,
         older,
         repository: Some(Arc::clone(found)),
         made: Some(made),
         ..Origin::default()
     };
-    let said = Said { managed: chosen.managed_beside(&known.placed), ..Said::default() };
+    let said = Said { managed: counts.choice.managed_beside(&known.placed), ..Said::default() };
     let update = known.newest.is_some();
     // Nobody waits for an answer: the project itself pays for the questions to registries.
     let app = examine(state, Some(b.project_id), origin, known, said).await?;
@@ -472,7 +534,7 @@ async fn fit_in(
         return Ok(None);
     }
     ensure_alone(&mut *tx, env.project_id).await?;
-    if self::chosen(&mut *tx, state, env.project_id, &found.file).await?.as_ref() != Some(&chosen) {
+    if self::counts(&mut *tx, state, env.project_id, &found.file, b.token_id).await?.as_ref() != Some(&counts) {
         return Err(changed_meanwhile());
     }
     // What was said about its disks when somebody asked for it.

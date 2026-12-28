@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::apps::catalogue::{self, Entry};
 use crate::apps::images::{self, Before, Images, Made};
-use crate::apps::repository::{self, Pending};
+use crate::apps::repository::{self, Choice, Counts, Wish};
 use crate::apps::restores::Lost;
 use crate::apps::source::{self, Draft, Source, Values};
 use crate::apps::views::{self, AppCheck, Space};
@@ -199,6 +199,8 @@ pub(super) struct Known {
     pub pending: Values,
     /// Those of the pending ones that the token which asks has given itself, and whether its builds see them.
     pub own: BTreeMap<String, bool>,
+    /// How it wants the file to run.
+    pub wish: Choice,
     pub placed: BTreeMap<String, Option<Reason>>,
 }
 
@@ -217,8 +219,9 @@ impl Known {
     }
 
     /// The same of what the token that asks has given itself, for a file of the repository. It knows these values.
-    pub(super) fn gave<'a>(&mut self, given: impl Iterator<Item = (&'a String, &'a Pending)>) {
-        for (name, Pending { value, build, .. }) in given {
+    pub(super) fn gave(&mut self, wish: &Wish) {
+        self.wish = wish.choice.clone();
+        for (name, repository::Given { value, build }) in &wish.values {
             // A variable goes before it.
             if self.kept.contains_key(name) {
                 continue;
@@ -272,8 +275,11 @@ pub(super) async fn known_in(
             continue;
         }
         let source = Source::open(&state.keyring, &row)?;
-        for (service, reason) in source.placed() {
-            known.placed.entry(service).or_insert(reason);
+        // Nothing has run of what waits for a yes or got a no, and a token says each time where it wants a database.
+        if version.wanted || source.repository.is_none() {
+            for (service, reason) in source.placed() {
+                known.placed.entry(service).or_insert(reason);
+            }
         }
         if known.newest.is_none() {
             // For a file of the repository it waits beside that file ([`Known::gave`]).
@@ -635,6 +641,7 @@ pub(super) async fn deploy(
         images,
         for_builds: shown.map(|(name, _)| name.clone()).collect(),
         pending,
+        wish: held.then(|| app.known.wish.clone()).filter(|_| app.draft.repository.is_some()),
     };
     let id = Uuid::now_v7();
     let sealed = source.seal(&state.keyring, id)?;
@@ -794,8 +801,8 @@ pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: A
     Ok(views::check(&app.plan, &app.images, &space, errors))
 }
 
-/// The check of the compose file that a build has found in the project's repository: what the next deployment would make
-/// of it.
+/// The check of the compose file that the build of a deployment has found in the project's repository: what the next
+/// deployment would make of it.
 async fn check_found(state: &AppState, caller: &Caller, access: &Access, req: AppRequest) -> AppResult<AppCheck> {
     let not_there = || AppError::field("deployment_id", "not_found");
     let mut errors = Vec::new();
@@ -818,20 +825,27 @@ async fn check_found(state: &AppState, caller: &Caller, access: &Access, req: Ap
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
-    let found = repo::apps::found(&state.db, id).await?.ok_or_else(not_there)?;
-    let found = repository::open_found(&state.keyring, id, &found)?;
+    let found = match repo::apps::found(&state.db, id).await? {
+        Some(found) => repository::open_found(&state.keyring, id, &found)?,
+        // Its build went well, and it is about what came after that.
+        None => {
+            let source = repo::apps::source_of(&state.db, id).await?.ok_or_else(not_there)?;
+            Source::open(&state.keyring, &source)?.repository.ok_or_else(not_there)?
+        }
+    };
     let env = repo::environments::inside(&state.db, row.environment_id).await?.ok_or_else(not_there)?;
-    let mut chosen = app_builds::chosen(&state.db, state, env.project_id, &found.file).await?.unwrap_or_default();
-    chosen.settings = settings.or(chosen.settings);
-    chosen.managed.extend(said.managed);
-
     let by_token = caller.principal.is_token();
+    let token = AuditCtx::from_caller(caller).actor.id.filter(|_| by_token);
+    let counts = app_builds::counts(&state.db, state, env.project_id, &found.file, token).await?;
+    let Counts { mut choice, wish } = counts.unwrap_or_default();
+    choice.take(&Choice { settings, managed: said.managed });
+
     let mut known = known(state, &env, by_token).await?;
-    known.gave(chosen.given_by(AuditCtx::from_caller(caller).actor.id.filter(|_| by_token)));
-    let said = Said { values: said.values, managed: chosen.managed_beside(&known.placed) };
+    known.gave(&wish);
+    let said = Said { values: said.values, managed: choice.managed_beside(&known.placed) };
     let origin = Origin {
         compose: found.compose.clone(),
-        settings: chosen.over(found.settings.as_deref()),
+        settings: choice.over(found.settings.as_deref()),
         older: known.source.as_ref().map(Source::images_of_others).unwrap_or_default(),
         repository: Some(Arc::new(found)),
         ..Origin::default()

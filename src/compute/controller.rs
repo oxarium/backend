@@ -42,7 +42,7 @@ use crate::repo;
 use crate::repo::app_backups::DiskRow;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
-use crate::service::{AuditCtx, compute, deployments, disk_restores};
+use crate::service::{AuditCtx, app_builds, compute, deployments, disk_restores};
 use crate::state::AppState;
 
 /// Environments per round, rounds per pass.
@@ -723,6 +723,9 @@ async fn advance(
                     transition(conn, d, next).await
                 }
                 Some((status, _)) if status == "rejected" => {
+                    if d.app_source_id.is_some() && containers::of_its_own(d) {
+                        app_builds::refused(&mut *conn, cx.state, d).await?;
+                    }
                     fail(conn, cx, cap, world, d, "approval_rejected", "").await
                 }
                 Some((status, expired)) if status == "expired" || expired => {
