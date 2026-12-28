@@ -36,7 +36,6 @@ use crate::http::first;
 use crate::http::inflight::Slot;
 use crate::http::to_end;
 use crate::policy::Action;
-use crate::principal::Caller;
 use crate::repo;
 use crate::repo::commands::{InSandbox, Params};
 use crate::repo::compute::EnvRow;
@@ -44,13 +43,11 @@ use crate::repo::sandboxes::{SandboxRow, Which};
 use crate::sandboxes;
 use crate::sandboxes::numbers::{DISK_MB, DISK_USUAL_MB};
 use crate::sandboxes::talk::{self, Ended, Hears, Lost, SILENCE, Said, Says, is_path};
-use crate::service::AuditCtx;
 use crate::service::commands::{STDIN_MAX_BYTES, check_env, printed, whole, wrong_with};
-use crate::service::compute::compute_access;
 use crate::service::sandbox_commands::{self as commands, Order, send, start_s};
 use crate::service::sandboxes::{
-    self as service, NAMES_MAX, Whose, check_image, ends_later, enter, folder, labels, make, marked, memory, names,
-    offered, processors, why_ended,
+    self as service, NAMES_MAX, Who, Whose, check_image, ends_later, enter, environment_of, folder, labels, make,
+    marked, memory, names, offered, processors, why_ended,
 };
 use crate::state::AppState;
 use crate::validation::Validator;
@@ -330,35 +327,35 @@ impl Runs {
 
 // ------------------------------------------------------------------ the call
 
-/// `POST /v1/environments/{environment_id}/sandboxes/run`: files in, one command, files out.
+/// `POST /v1/environments/{environment_id}/sandboxes/run`: files in, one command, files out. An app names no
+/// environment.
 pub async fn run(
     state: &AppState,
-    caller: &Caller,
-    environment_id: Uuid,
+    who: &Who,
+    environment_id: Option<Uuid>,
     request: RunRequest,
     slot: Option<&Slot>,
 ) -> AppResult<Response> {
     let begun = Instant::now();
-    let (env, access) = compute_access(state, caller, environment_id, None).await?;
-    access.require_in_project(Action::SandboxRun, env.project_id)?;
-    let audit = AuditCtx::from_caller(caller);
+    let (env, own_images) = environment_of(state, who, environment_id, Action::SandboxRun).await?;
+    let audit = who.audit();
     let (runs, place) = asked(request)?;
     let is_new = matches!(place, In::New(_));
     let (sandbox, coming) = match place {
         In::New(asked) => {
-            let own_images = access.require_in_project(Action::DeploymentWrite, env.project_id).is_ok();
-            let whose = Whose { env: &env, audit: Some(&audit), own_images };
+            let whose = Whose { env: &env, audit: audit.as_ref(), own_images };
             let offered = offered(state, &whose).await?;
             make(state, &whose, &asked, &offered, begun, Some(&runs)).await?
         }
         In::There(id) => {
-            let of = enter(state, caller, id).await?;
+            let of = enter(state, who, id).await?;
             if of.sandbox.environment_id != env.id {
                 return Err(AppError::not_found());
             }
-            of.entered(state, &audit).await?;
+            of.entered(state, audit.as_ref()).await?;
             let coming = Coming::new(state, of.sandbox.node_id, Instant::now() + STARTS_WITHIN);
-            send(state, &of, runs.order(state, coming.id, Some(&audit.actor))?).await?;
+            let by = audit.as_ref().map(|audit| &audit.actor);
+            send(state, &of, runs.order(state, coming.id, by)?).await?;
             (of.sandbox, Some(coming))
         }
     };

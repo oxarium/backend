@@ -20,7 +20,6 @@ use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::http::first;
 use crate::http::inflight::Slot;
-use crate::principal::Caller;
 use crate::repo;
 use crate::repo::commands::{CommandRow, InSandbox, NewCommand, Params, Place, START_S};
 use crate::repo::compute::EnvRow;
@@ -29,7 +28,7 @@ use crate::sandboxes;
 use crate::sandboxes::numbers::{LIFETIME_S, WAITING_BYTES_MAX};
 use crate::service::AuditCtx;
 use crate::service::commands::{STDIN_MAX_BYTES, TIMEOUT_S, TOO_LATE, WAIT_S, check_env, printed, whole, wrong_with};
-use crate::service::sandboxes::{Found, NAMES_MAX, ended, enter, folder, names, reach};
+use crate::service::sandboxes::{Found, NAMES_MAX, Who, ended, enter, folder, names, reach};
 use crate::state::AppState;
 use crate::validation::Validator;
 
@@ -276,16 +275,16 @@ async fn forget(state: &AppState, id: Uuid) {
 /// is to run on.
 pub async fn create(
     state: &AppState,
-    caller: &Caller,
+    who: &Who,
     sandbox_id: Uuid,
     request: CreateRequest,
     slot: Option<&Slot>,
 ) -> AppResult<SandboxCommand> {
     let begun = Instant::now();
-    let of = enter(state, caller, sandbox_id).await?;
+    let of = enter(state, who, sandbox_id).await?;
     let (asked, wait) = Asked::of(request)?;
-    let audit = AuditCtx::from_caller(caller);
-    of.entered(state, &audit).await?;
+    let audit = who.audit();
+    of.entered(state, audit.as_ref()).await?;
     if begun.elapsed() > TOO_LATE {
         return Err(AppError::overloaded());
     }
@@ -293,7 +292,7 @@ pub async fn create(
     let order = Order {
         id,
         kind: CommandKind::Exec,
-        by: Some(&audit.actor),
+        by: audit.as_ref().map(|audit| &audit.actor),
         console_id: None,
         params: serde_json::to_value(&asked.params).map_err(AppError::internal)?,
         secret: exec::seal(state, id, &asked.env, asked.stdin.as_deref())?,
@@ -319,7 +318,7 @@ pub async fn create(
 pub(super) async fn open(
     state: &AppState,
     of: &Found,
-    audit: &AuditCtx,
+    audit: Option<&AuditCtx>,
     id: Uuid,
     start: StartTerminal,
 ) -> AppResult<()> {
@@ -328,7 +327,7 @@ pub(super) async fn open(
     let order = Order {
         id,
         kind: CommandKind::Exec,
-        by: Some(&audit.actor),
+        by: audit.map(|audit| &audit.actor),
         console_id: Some(state.compute.exec.terminals.console),
         params: serde_json::to_value(&asked.params).map_err(AppError::internal)?,
         secret: exec::seal(state, id, &asked.env, None)?,
@@ -347,21 +346,21 @@ async fn one(state: &AppState, sandbox_id: Uuid, command_id: Uuid) -> AppResult<
 /// what it has printed lies in the sandbox, so it is asked for there.
 pub async fn get(
     state: &AppState,
-    caller: &Caller,
+    who: &Who,
     (sandbox_id, command_id): (Uuid, Uuid),
     wait: Duration,
     slot: Option<&Slot>,
 ) -> AppResult<SandboxCommand> {
     let until = Instant::now() + wait;
-    let of = reach(state, caller, sandbox_id).await?;
+    let of = reach(state, who, sandbox_id).await?;
     let mut command = one(state, sandbox_id, command_id).await?;
-    let audit = AuditCtx::from_caller(caller);
-    of.entered(state, &audit).await?;
+    let audit = who.audit();
+    of.entered(state, audit.as_ref()).await?;
     if !wait.is_zero() && command.ended_at.is_none() {
         command = exec::ended(state, command, until, slot).await;
     }
     if command.detached() && command.started_at.is_some() {
-        let told = so_far(state, &of, command_id, &audit.actor, slot).await?;
+        let told = so_far(state, &of, command_id, audit.as_ref().map(|audit| &audit.actor), slot).await?;
         // With its sandbox it is gone.
         command.truncated = told.as_ref().is_none_or(|told| told.truncated);
         (command.stdout, command.stderr) = told.map(|told| (told.stdout, told.stderr)).unwrap_or_default();
@@ -374,7 +373,7 @@ async fn so_far(
     state: &AppState,
     of: &Found,
     command_id: Uuid,
-    by: &Actor,
+    by: Option<&Actor>,
     slot: Option<&Slot>,
 ) -> AppResult<Option<CommandRow>> {
     if of.sandbox.state == "ended" {
@@ -384,7 +383,7 @@ async fn so_far(
     let order = Order {
         id,
         kind: CommandKind::Control,
-        by: Some(by),
+        by,
         console_id: None,
         params: json!({ "command_id": command_id, "do": "look" }),
         secret: exec::seal_nothing(state, id)?,
@@ -400,19 +399,19 @@ async fn so_far(
 
 /// `DELETE …/commands/{command_id}`: its server ends it, politely first. One that no server has been given yet never
 /// runs.
-pub async fn end(state: &AppState, caller: &Caller, (sandbox_id, command_id): (Uuid, Uuid)) -> AppResult<()> {
-    let of = reach(state, caller, sandbox_id).await?;
+pub async fn end(state: &AppState, who: &Who, (sandbox_id, command_id): (Uuid, Uuid)) -> AppResult<()> {
+    let of = reach(state, who, sandbox_id).await?;
     let command = one(state, sandbox_id, command_id).await?;
     if command.ended_at.is_some() {
         return Ok(());
     }
-    let audit = AuditCtx::from_caller(caller);
-    of.entered(state, &audit).await?;
+    let audit = who.audit();
+    of.entered(state, audit.as_ref()).await?;
     let id = Uuid::now_v7();
     let order = Order {
         id,
         kind: CommandKind::Control,
-        by: Some(&audit.actor),
+        by: audit.as_ref().map(|audit| &audit.actor),
         console_id: None,
         params: json!({ "command_id": command_id, "do": "end" }),
         secret: exec::seal_nothing(state, id)?,
