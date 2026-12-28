@@ -1,6 +1,7 @@
 //! Several apps in one repository (compute.md "Several apps in one repository"). A build that looks for one app and
 //! finds more ends with what there is, and a person says which of them run. Each becomes a service of its own, and
-//! nothing has to be written into the repository.
+//! nothing has to be written into the repository. A compose file beside them can run in their place (apps.md "A compose
+//! file in a repository").
 
 use std::collections::BTreeSet;
 
@@ -8,8 +9,9 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::apps::repository;
 use crate::compute::config::{self, ServiceConfig};
-use crate::compute::model::{DeploymentChoice, FoundApp};
+use crate::compute::model::{DeploymentChoice, FoundApp, FoundCompose, FoundService};
 use crate::domain::ServiceKind;
 use crate::error::{AppError, AppResult};
 use crate::repo;
@@ -19,6 +21,7 @@ use crate::service::AuditCtx;
 
 /// As many as the builder tells.
 pub const MAX_APPS: usize = 20;
+const MAX_SERVICES: usize = 60;
 
 /// One app of a build's report, which is somebody else's text.
 fn app(said: &Value) -> Option<FoundApp> {
@@ -35,14 +38,42 @@ fn app(said: &Value) -> Option<FoundApp> {
     })
 }
 
+fn file_of(said: &Value) -> Option<&str> {
+    said["file"].as_str().filter(|file| repository::is_path(file))
+}
+
+/// The compose file of a build's report.
+fn compose(said: &Value) -> Option<FoundCompose> {
+    let service = |said: &Value| {
+        let text = |key: &str, most: usize| {
+            said[key].as_str().filter(|text| text.len() <= most && !text.chars().any(char::is_control))
+        };
+        Some(FoundService {
+            name: text("name", 100).filter(|name| !name.is_empty())?.to_owned(),
+            built: said["built"].as_bool().unwrap_or_default(),
+            image: text("image", 512).map(str::to_owned),
+            started: said["started"].as_bool().unwrap_or(true),
+        })
+    };
+    let services: Vec<_> = said["services"].as_array()?.iter().filter_map(service).take(MAX_SERVICES).collect();
+    (!services.is_empty()).then_some(FoundCompose { file: file_of(said)?.to_owned(), services })
+}
+
 /// What a build that failed lets a person choose from. What makes no sense is passed over.
 pub fn of(report: &Value) -> Option<DeploymentChoice> {
     let said = &report["choice"];
     let service_name = said["service"].as_str().filter(|name| config::is_service_name(name))?.to_owned();
     let mut names = BTreeSet::new();
-    let apps = said["apps"].as_array()?.iter().filter_map(app).filter(|app| names.insert(app.name.clone()));
-    let apps: Vec<FoundApp> = apps.take(MAX_APPS).collect();
-    (!apps.is_empty()).then_some(DeploymentChoice { service_name, apps })
+    let apps = said["apps"].as_array().into_iter().flatten().filter_map(app);
+    let apps: Vec<FoundApp> = apps.filter(|app| names.insert(app.name.clone())).take(MAX_APPS).collect();
+    let compose = compose(&said["compose"]);
+    (!apps.is_empty() || compose.is_some()).then_some(DeploymentChoice { service_name, apps, compose })
+}
+
+/// The compose file that the repository has set up for Oxarium itself: nobody has to choose it.
+pub fn wanted(report: &Value) -> Option<&str> {
+    let said = &report["choice"]["compose"];
+    file_of(said).filter(|_| said["wanted"].as_bool() == Some(true))
 }
 
 /// The settings of a service that runs this app.
@@ -175,6 +206,37 @@ mod tests {
         assert_eq!(said(many).unwrap().apps.len(), MAX_APPS);
         for nothing in [json!({}), json!({ "choice": null }), json!({ "choice": { "apps": [app("web", "a")] } })] {
             assert!(of(&nothing).is_none(), "{nothing}");
+        }
+    }
+
+    #[test]
+    fn a_compose_file_beside_the_apps() {
+        let services = json!([
+            { "name": "vote", "built": true, "image": null, "started": true },
+            { "name": "redis", "built": false, "image": "redis:alpine", "started": true },
+            { "name": "seed", "built": true, "started": false },
+            { "name": "", "built": true },
+            { "built": true },
+        ]);
+        let report = |compose: Value| json!({ "choice": { "service": "web", "apps": [], "compose": compose } });
+        let whole = report(json!({ "file": "docker-compose.yml", "wanted": false, "services": services }));
+        let choice = of(&whole).unwrap();
+        assert!(choice.apps.is_empty());
+        let compose = choice.compose.unwrap();
+        assert_eq!((compose.file.as_str(), compose.services.len()), ("docker-compose.yml", 3));
+        let [vote, redis, seed] = compose.services.as_slice() else { panic!("{compose:?}") };
+        assert!(vote.built && vote.image.is_none() && vote.started && !seed.started);
+        assert_eq!((redis.built, redis.image.as_deref()), (false, Some("redis:alpine")));
+        assert_eq!(wanted(&whole), None);
+        assert_eq!(wanted(&report(json!({ "file": "a/compose.yaml", "wanted": true }))), Some("a/compose.yaml"));
+        for wrong in [
+            json!(null),
+            json!({ "file": "../compose.yaml", "wanted": true, "services": services }),
+            json!({ "wanted": true, "services": services }),
+            json!({ "file": "compose.yaml", "services": [] }),
+        ] {
+            let report = report(wrong);
+            assert!(of(&report).is_none() && wanted(&report).is_none(), "{report}");
         }
     }
 }
