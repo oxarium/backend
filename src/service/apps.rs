@@ -469,7 +469,8 @@ fn space_in(there: &ForAnApp, plan: &Plan, update: bool) -> Space {
     let ForAnApp { room, postgres, beside, full } = there;
     let share = Share::on(room.pool(Pool::Compute), Placed::App);
     let (mut cpu, mut memory) = (0, 0);
-    for service in &plan.services {
+    // What runs before a service starts has the place of that one.
+    for service in plan.services.iter().filter(|service| service.before.is_none()) {
         let bytes = i64::try_from(service.memory_bytes).unwrap_or(i64::MAX).min(room.alone_memory);
         let (counted_cpu, counted_memory) = share.count(service.cpu_millis.into(), bytes);
         cpu += counted_cpu;

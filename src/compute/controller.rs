@@ -1474,6 +1474,7 @@ fn service_state(
         late: String::new(),
         after: None,
         started: false,
+        before: None,
     };
     let mine = |i: &&AppInstanceRow| i.deployment_id == s.deployment_id && i.service_id == s.service_id;
     let mine: Vec<&AppInstanceRow> = world.instances.iter().filter(mine).collect();
@@ -1484,6 +1485,10 @@ fn service_state(
     if let Some(compose) = config.compose.as_deref() {
         let after = compose.waits_for.iter().filter_map(|wait| Some((*named.get(&*wait.service)?, wait.until)));
         state.after = Some(after.collect());
+        state.before = compose.before.as_ref().map(|name| {
+            let rt = named.get(&**name).and_then(|id| world.runtime(*id));
+            rt.map_or_else(|| name.clone(), |rt| rt.service_name.clone())
+        });
         if compose.job {
             timeout_s = u32::try_from(cx.state.config.compute.release_command_timeout.as_secs()).unwrap_or(timeout_s);
             has_not = "did not come to its end";
@@ -1545,7 +1550,15 @@ async fn release_step(
         cx.again(PULL_RECHECK_S);
     }
 
-    for s in services.iter().filter(|s| Phase::parse(&s.phase) == Phase::Starting) {
+    let compose_of = |id: Uuid| {
+        let at = services.iter().position(|s| s.service_id == id)?;
+        configs[at].compose.as_deref()
+    };
+    let before = |id: Uuid| compose_of(id).and_then(|compose| compose.before.as_deref());
+    // What a compose file gives its services stays.
+    let may_grow =
+        |s: &&DeploymentServiceRow| Phase::parse(&s.phase) == Phase::Starting && compose_of(s.service_id).is_none();
+    for s in services.iter().filter(may_grow) {
         let its = |i: &&AppInstanceRow| i.deployment_id == d.id && i.service_id == s.service_id && ran_out(i);
         if let Some(inst) = world.instances.iter().find(its)
             && grows(conn, cx, cap, world, d, inst).await?
@@ -1554,13 +1567,19 @@ async fn release_step(
             return Ok(true);
         }
     }
-
     match release::next(&states, cx.now) {
         Step::Start(ids) => {
+            if ids.iter().any(|id| before(*id).is_some()) && has_run_before(conn, d).await? {
+                for id in ids.into_iter().filter(|id| before(*id).is_some()) {
+                    repo::compute::set_service_phase(&mut *conn, d.id, id, Phase::Healthy.as_str(), None).await?;
+                }
+                return Ok(true);
+            }
             let of = services.iter().zip(&configs);
             if of.clone().any(|(s, config)| config.at_home() && ids.contains(&s.service_id)) {
                 let each: Vec<(i64, i64)> = of
-                    .filter(|(_, config)| config.at_home())
+                    // What runs before a service starts has the place of that one.
+                    .filter(|(s, config)| config.at_home() && before(s.service_id).is_none())
                     .filter_map(|(s, config)| {
                         let rt = as_released(world.runtime(s.service_id)?, s, config);
                         (wanted(&rt, config, true) > 0).then_some((i64::from(rt.cpu_millis), rt.memory_bytes))
@@ -1599,10 +1618,26 @@ async fn release_step(
                     return fail(conn, cx, cap, world, d, "restore_failed", &why).await;
                 }
             }
-            for service_id in ids {
+            // Whoever waits for the end of another one holds up nobody else.
+            let ends = |id: &Uuid| compose_of(*id).is_some_and(|compose| !compose.ends.is_empty());
+            let (last, first): (Vec<Uuid>, Vec<Uuid>) = ids.into_iter().partition(ends);
+            let now = if first.is_empty() { last } else { first };
+            for service_id in now {
                 let Some(s) = services.iter().find(|s| s.service_id == service_id) else { continue };
                 let Some(rt) = world.runtime(service_id) else { continue };
+                let ends = compose_of(service_id).map(|compose| &compose.ends[..]).unwrap_or_default();
+                let ends = ends.iter().filter_map(|name| named.get(&**name).copied()).collect::<Vec<_>>();
+                match those_before(conn, cx, world, d, &ends).await? {
+                    Back::Here => {}
+                    other => return Ok(matches!(other, Back::Acted)),
+                }
                 if !start_service(conn, cx, cap, world, d, s, rt).await? {
+                    // It has the place of the service that it runs before, once that one has ended.
+                    let whose = before(service_id).and_then(|name| named.get(name).copied());
+                    match those_before(conn, cx, world, d, whose.as_slice()).await? {
+                        Back::Here => {}
+                        other => return Ok(matches!(other, Back::Acted)),
+                    }
                     let detail = format!("service `{}`: no node has room for its instances", s.service_name);
                     return fail(conn, cx, cap, world, d, "insufficient_capacity", &detail).await;
                 }
@@ -1610,6 +1645,12 @@ async fn release_step(
             Ok(true)
         }
         Step::Healthy(ids) => {
+            // The service that waited for it gets its place.
+            let is_over = |i: &&AppInstanceRow| {
+                i.deployment_id == d.id && ids.contains(&i.service_id) && before(i.service_id).is_some()
+            };
+            let over: Vec<&AppInstanceRow> = world.instances.iter().filter(is_over).collect();
+            remove_instances(conn, cx, cap, &over).await?;
             for service_id in ids {
                 repo::compute::set_service_phase(&mut *conn, d.id, service_id, Phase::Healthy.as_str(), None).await?;
             }
@@ -1710,6 +1751,35 @@ async fn has_grown(
         }));
     repo::audit::insert(&mut *conn, &event).await?;
     Ok(())
+}
+
+/// Whether this version has run here before, with the data that it finds now. Then there is nothing to do before its
+/// services start. What people do by hand they do for a new version: the tools of an old one often refuse tables that a
+/// later one has changed.
+async fn has_run_before(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<bool> {
+    if !matches!(d.source_kind.as_deref(), Some("rollback" | repo::compute::RESTART_KIND)) {
+        return Ok(false);
+    }
+    let has_others = repo::app_restores::of_deployment(&mut *conn, d.id).await?.is_some();
+    let update = repo::app_backups::update(&mut *conn, d.id).await?;
+    Ok(!has_others && !update.is_some_and(|update| update.empty_disks))
+}
+
+/// The containers from before of these services end, and only then does the release go on.
+async fn those_before(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    world: &World,
+    d: &DeploymentRow,
+    services: &[Uuid],
+) -> AppResult<Back> {
+    let is_one = |i: &&AppInstanceRow| i.deployment_id != d.id && services.contains(&i.service_id);
+    let before: Vec<&AppInstanceRow> = world.instances.iter().filter(is_one).collect();
+    if before.is_empty() {
+        return Ok(Back::Here);
+    }
+    let runtimes: Vec<&RuntimeRow> = world.runtimes.iter().filter(|rt| services.contains(&rt.service_id)).collect();
+    end(conn, cx, &runtimes, &before).await
 }
 
 /// What was added to a preview was made with it, and the first code that is deployed there expects to find it
@@ -1862,7 +1932,8 @@ async fn images(
     Ok(Images::OnTheWay)
 }
 
-/// How far the databases are that a release gets back from a backup.
+/// How far a release is with what comes before its containers: the databases that it gets back from a backup, or the
+/// end of the containers from before.
 enum Back {
     Here,
     /// Something has changed: the next step sees it.
@@ -1891,34 +1962,45 @@ async fn databases_back(conn: &mut PgConnection, cx: &mut Cx<'_>, world: &World,
         });
     }
     let before: Vec<&AppInstanceRow> = world.instances.iter().filter(|i| spec::of_a_stack(&i.spec)).collect();
-    let asked = |i: &AppInstanceRow| i.draining_since.is_some() && i.desired_state == "stopped";
-    let runs: Vec<&AppInstanceRow> = before.iter().copied().filter(|i| !asked(i)).collect();
-    // Nobody starts them again meanwhile ([`steady`]), and the routers hold what comes for them.
-    let held = |rt: &&RuntimeRow| of_a_compose_file(&rt.config) && rt.route_status != "releasing";
-    let held: Vec<&RuntimeRow> = world.runtimes.iter().filter(held).collect();
-    if !(runs.is_empty() && held.is_empty()) {
-        let nodes: BTreeSet<Uuid> = runs.iter().map(|i| i.node_id).collect();
-        repo::fleet::lock_nodes(conn, &nodes.iter().copied().collect::<Vec<_>>()).await?;
-        for rt in held {
-            repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
-        }
-        let ids: Vec<Uuid> = runs.iter().map(|i| i.id).collect();
-        repo::compute::set_draining(conn, &ids).await?;
-        for id in ids {
-            repo::compute::stop_instance(conn, id).await?;
-        }
-        cx.nodes.extend(nodes);
-        cx.routes = true;
-        return Ok(Back::Acted);
-    }
-    if !before.is_empty() {
-        // Each leaves when it has ended ([`steady`]).
-        return Ok(Back::OnTheWay);
+    let runtimes: Vec<&RuntimeRow> = world.runtimes.iter().filter(|rt| of_a_compose_file(&rt.config)).collect();
+    match end(conn, cx, &runtimes, &before).await? {
+        Back::Here => {}
+        other => return Ok(other),
     }
     Ok(match containers::change_over(conn, cx.state, &mut cx.effects, &of).await? {
         Ok(()) => Back::Acted,
         Err(why) => Back::Failed(why),
     })
+}
+
+/// Ends containers from before. Nobody starts them again meanwhile ([`steady`]), and the routers hold what comes for
+/// them: `runtimes`, those of their services.
+async fn end(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    runtimes: &[&RuntimeRow],
+    before: &[&AppInstanceRow],
+) -> AppResult<Back> {
+    let asked = |i: &AppInstanceRow| i.draining_since.is_some() && i.desired_state == "stopped";
+    let runs: Vec<&AppInstanceRow> = before.iter().copied().filter(|i| !asked(i)).collect();
+    let held: Vec<&RuntimeRow> = runtimes.iter().copied().filter(|rt| rt.route_status != "releasing").collect();
+    if runs.is_empty() && held.is_empty() {
+        // Each leaves when it has ended ([`steady`]).
+        return Ok(if before.is_empty() { Back::Here } else { Back::OnTheWay });
+    }
+    let nodes: BTreeSet<Uuid> = runs.iter().map(|i| i.node_id).collect();
+    repo::fleet::lock_nodes(conn, &nodes.iter().copied().collect::<Vec<_>>()).await?;
+    for rt in held {
+        repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
+    }
+    let ids: Vec<Uuid> = runs.iter().map(|i| i.id).collect();
+    repo::compute::set_draining(conn, &ids).await?;
+    for id in ids {
+        repo::compute::stop_instance(conn, id).await?;
+    }
+    cx.nodes.extend(nodes);
+    cx.routes = true;
+    Ok(Back::Acted)
 }
 
 /// The release is over, and with it what its server was asked for: answers with the servers that hear of it. Locks
