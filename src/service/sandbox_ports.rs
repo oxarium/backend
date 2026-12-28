@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::compute::hostnames;
+use crate::compute::{hostnames, routes};
 use crate::crypto;
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
@@ -79,6 +79,10 @@ pub async fn open(state: &AppState, who: &Who, id: Uuid, request: OpenRequest) -
     // The routers hear of the ports of one that does not run yet when it does.
     let http_routes_changed = changed && sandbox.state == "running";
     Effects { http_routes_changed, ..Effects::default() }.commit(state, tx).await?;
+    if sandbox.state == "running" {
+        // Whoever opens it at once finds it there.
+        routes::taken(state).await;
+    }
     let (address, key) = (state.config.edge_url(&hostname), state.keyring.sandbox_port_key(id, port));
     Ok(Port { port, url: format!("{address}/?key={key}"), address, key })
 }
