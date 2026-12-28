@@ -692,8 +692,17 @@ impl<'f> Shape<'f> {
             .filter(|n| !self.provided(*n) && !self.awaited(*n, service::Condition::Completed))
             .map(|n| self.services[n])
             .collect();
-        let ports = |service: &service::Service| given.image(service).map_or(Vec::new(), |image| image.ports.clone());
-        let found = if given.catalogue { web::Doors::default() } else { web::find(text, &able, &ports) };
+        let ports = |service: &service::Service| {
+            let of_the_file = || given.dockerfile(service).map_or(Vec::new(), |from| from.ports().to_vec());
+            given.image(service).map_or_else(of_the_file, |image| image.ports.clone())
+        };
+        let found = if given.catalogue {
+            web::Doors::default()
+        } else if given.repository.is_some() {
+            web::of_a_repository(text, &able, &ports)
+        } else {
+            web::find(text, &able, &ports)
+        };
         self.choices = found.choices;
         let Some(settled) = given.settings.and_then(|s| s.web.as_ref()) else {
             let web = |door: &Door| Web { service: door.service.to_string(), port: door.port, path: None };
