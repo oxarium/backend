@@ -60,7 +60,7 @@ fn describe(issued: &Issued) -> String {
 }
 
 /// What a check does with a step's challenges: the routers get them, here `seconds` ago.
-async fn publish(app: &TestApp, hostname: &str, issued: &Issued, seconds: f64) {
+async fn publish(app: &TestApp, issued: &Issued, seconds: f64) {
     let Issued::Pending(challenges) = issued else { return };
     for c in challenges {
         sqlx::query(
@@ -68,7 +68,7 @@ async fn publish(app: &TestApp, hostname: &str, issued: &Issued, seconds: f64) {
              VALUES ($1, $2, $3, now() - make_interval(secs => $4)) \
              ON CONFLICT (token) DO UPDATE SET created_at = EXCLUDED.created_at",
         )
-        .bind(hostname)
+        .bind(&c.hostname)
         .bind(&c.token)
         .bind(&c.key_authorization)
         .bind(seconds)
@@ -80,17 +80,25 @@ async fn publish(app: &TestApp, hostname: &str, issued: &Issued, seconds: f64) {
 
 /// Steps the way the domain check does, until the order ends.
 async fn finish(app: &TestApp, issuer: &AcmeIssuer, hostname: &str) -> Issued {
+    finish_all(app, issuer, &[hostname.to_owned()]).await
+}
+
+/// The same for one certificate with several names.
+async fn finish_all(app: &TestApp, issuer: &AcmeIssuer, names: &[String]) -> Issued {
     let mut seen = Vec::new();
     for _ in 0..40 {
-        let issued = issuer.issue(&app.state, hostname).await;
+        let issued = match names {
+            [hostname] => issuer.issue(&app.state, hostname).await,
+            _ => issuer.issue_for_all(&app.state, names).await,
+        };
         seen.push(describe(&issued));
         if !matches!(issued, Issued::Pending(_) | Issued::Later) {
             return issued;
         }
-        publish(app, hostname, &issued, 5.0).await;
+        publish(app, &issued, 5.0).await;
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    panic!("{hostname}: no certificate after 40 steps: {seen:?}");
+    panic!("{names:?}: no certificate after 40 steps: {seen:?}");
 }
 
 async fn answered(app: &TestApp, hostname: &str) -> Option<bool> {
@@ -192,6 +200,33 @@ async fn an_address_gets_a_certificate_of_a_few_days() {
     assert!((1..10).contains(&days), "{days} days");
 }
 
+/// As many names as a certificate of sandboxes has: each has a challenge of its own, which is asked for at that name.
+#[tokio::test]
+async fn one_certificate_names_fifty_hosts() {
+    let Some((directory, ca_file, management)) = pebble() else { return };
+    let app = app_for(&directory, &ca_file, &management).await;
+    let issuer = AcmeIssuer::from_config(&app.state.config.compute).unwrap().expect("ACME_DIRECTORY_URL is set");
+    let of = uuid::Uuid::now_v7().simple().to_string();
+    let mut names: Vec<String> = (10..60).map(|n| format!("sbx-{n}-{of}.apps.example.com")).collect();
+    let first = issuer.issue_for_all(&app.state, &names).await;
+    let Issued::Pending(challenges) = &first else { panic!("{}", describe(&first)) };
+    let mut asked_at: Vec<&str> = challenges.iter().map(|c| c.hostname.as_str()).collect();
+    asked_at.sort_unstable();
+    assert_eq!(asked_at, names);
+    let mut tokens: Vec<&str> = challenges.iter().map(|c| c.token.as_str()).collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    assert_eq!(tokens.len(), 50);
+    let issued = finish_all(&app, &issuer, &names).await;
+    let Issued::Ready { chain_pem, key_pem, .. } = issued else { panic!("{}", describe(&issued)) };
+    let provider = oxarium_backend::fleet::tls::provider();
+    let mut parsed = oxarium_backend::compute::parse_operator_certificate(&chain_pem, &key_pem, &provider).unwrap();
+    parsed.names.sort();
+    names.sort();
+    assert_eq!(parsed.names, names);
+    assert_eq!(answered(&app, &names[0]).await, None, "the order is gone");
+}
+
 #[tokio::test]
 async fn a_certificate_is_issued_step_by_step_and_revoked() {
     let Some((directory, ca_file, management)) = pebble() else { return };
@@ -209,7 +244,7 @@ async fn a_certificate_is_issued_step_by_step_and_revoked() {
     assert_eq!(answered(&app, &hostname).await, Some(false));
     for (out_for, told) in [(None, false), (Some(-30.0), false), (Some(5.0), true)] {
         if let Some(seconds) = out_for {
-            publish(&app, &hostname, &first, seconds).await;
+            publish(&app, &first, seconds).await;
         }
         let Issued::Pending(again) = issuer.issue(&app.state, &hostname).await else { panic!("not pending") };
         assert_eq!(again.len(), 1, "the same challenge stays published");
