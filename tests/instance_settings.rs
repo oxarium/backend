@@ -14,7 +14,7 @@ use axum::routing::post;
 use common::{Auth, TestApp};
 use http::{Method, StatusCode};
 use oxarium_backend::config::Config;
-use oxarium_backend::service::instance_settings;
+use oxarium_backend::service::instance_settings::{self, Group};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "4242:settings-token-never-shown";
@@ -60,6 +60,14 @@ async fn spawn(host: &str, extra: &[(&str, &str)]) -> TestApp {
 }
 
 const PATH: &str = "/v1/instance/settings/telegram";
+
+/// What the console starts with the next time: the environment, and what is stored under it.
+async fn next_start(app: &TestApp) -> Config {
+    let env = app.state.config.settings_env.clone();
+    let mut fresh = Config::from_lookup(|name| env.get(name).cloned()).unwrap();
+    fresh.settings_env = env;
+    instance_settings::apply(fresh, &app.state.db).await
+}
 
 #[tokio::test]
 async fn operators_only_and_people_only() {
@@ -242,6 +250,25 @@ async fn a_group_the_environment_sets_is_read_only() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["detail"], format!("the bot @{BOT} answered"));
     assert!(!app.state.restart_requested());
+}
+
+/// After a step back to this version there may be a group of the newer one. The others are read all the same.
+#[tokio::test]
+async fn a_group_of_a_newer_version_is_left_alone() {
+    let (_bot, host) = bot().await;
+    let app = spawn(&host, &[]).await;
+    let owner = app.setup_owner().await;
+    let bot = json!({ "bot_token": TOKEN, "bot_username": BOT });
+    app.call(Method::PUT, PATH, &owner.auth, Some(bot)).await.ok();
+    for later in [
+        "ALTER TABLE instance_settings DROP CONSTRAINT instance_settings_settings_group_check",
+        "INSERT INTO instance_settings (settings_group, vals) VALUES ('later', '{\"number\": 1}')",
+    ] {
+        sqlx::query(later).execute(&app.owner_db).await.unwrap();
+    }
+    assert_eq!(next_start(&app).await.telegram.as_ref().map(|bot| bot.username.as_str()), Some(BOT));
+    let r = app.call(Method::GET, "/v1/instance/settings", &owner.auth, None).await;
+    assert_eq!((r.status, r.body["data"].as_array().unwrap().len()), (StatusCode::OK, Group::ALL.len()), "{}", r.text);
 }
 
 /// Backups on the server's own disk are nobody's setting: the group says where they are and for how
