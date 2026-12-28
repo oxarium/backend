@@ -5,10 +5,13 @@ use std::sync::Arc;
 
 use crate::access::{Asked, Beside, Found, Path, Reader};
 use crate::finding::{Code, Finding, Place, shown};
-use crate::interpolate::{How, Use, Values};
+use crate::interpolate::{How, NAME_MAX, Use, Values};
 use crate::order;
 use crate::service::{self, Service, Start};
 use crate::yaml::{Entry, Id, Tree, Value};
+
+/// About a config whose text is somewhere else.
+const NOT_HERE: &str = "This file is not here. Write its text under `configs`, with `content`";
 
 pub(crate) struct File {
     pub services: Vec<Service>,
@@ -292,10 +295,23 @@ fn network<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, path: &Path<'_>) -> Res
     Ok(Shared::default())
 }
 
-/// A config, or a secret. Only a config may have its text in the file.
+/// The value with the text of a secret that is not here: `db_password` has the one of `DB_PASSWORD`.
+fn of_secret(r: &mut Reader<'_, '_>, name: &str) -> Arc<str> {
+    let fits = |c: char| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' };
+    let mut name: String = name.chars().map(fits).collect();
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        name.insert_str(0, "SECRET_");
+    }
+    name.truncate(NAME_MAX);
+    r.value_or_question(&name, How::Secret)
+}
+
+/// A config, or a secret. Only a config may have its text in the file, and only a secret is asked for: nobody puts one
+/// into a repository, or into a text for others.
 fn content<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, path: &Path<'_>, config: bool) -> Result<Shared, Finding> {
     let mut shared = Shared::default();
     let mut from = 0;
+    let secret = entry.key.clone();
     for entry in r.map(entry.value, path)? {
         let path = path.key(&entry.key);
         match &*entry.key {
@@ -306,16 +322,27 @@ fn content<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, path: &Path<'_>, config
             "environment" => {
                 from += 1;
                 let name = r.text(entry.value, &path)?;
-                let value = r.value_of(&name);
-                let how = if value.is_some() { How::Set } else { How::Required(String::new()) };
-                shared.content = Some(value.unwrap_or_else(|| "".into()));
-                r.uses.push(Use { name: name.to_string(), how });
+                let how = if config { How::Required(String::new()) } else { How::Secret };
+                shared.content = Some(r.value_or_question(&name, how));
             }
-            "file" if r.beside.is_some() => {
+            "file" => {
                 from += 1;
-                let named = r.text(entry.value, &path)?;
-                let beside = r.beside;
-                match beside.and_then(|beside| r.look(beside, (&named, None), &path, entry.place)) {
+                let (named, uses) = r.text_apart(entry.value, &path)?;
+                let beside = r.beside.filter(|beside| config || beside.repository.path(&named).is_some());
+                let Some(beside) = beside else {
+                    if config {
+                        r.error(Code::FileNotHere, &path, entry.place, NOT_HERE);
+                    } else {
+                        shared.content = Some(of_secret(r, &secret));
+                    }
+                    continue;
+                };
+                match r.look(beside, (&named, None), &path, entry.place) {
+                    Some(Found::Folder(_) | Found::Nothing) if !config => {
+                        // The names in its path matter to nobody then.
+                        shared.content = Some(of_secret(r, &secret));
+                        continue;
+                    }
                     Some(Found::File(file)) => shared.content = Some(file.text.as_str().into()),
                     Some(_) if !r.waits(entry.value) => {
                         let message = "The repository does not have this file. With `environment` in the place of \
@@ -324,18 +351,16 @@ fn content<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, path: &Path<'_>, config
                     }
                     _ => {}
                 }
-            }
-            "file" => {
-                from += 1;
-                r.text_apart(entry.value, &path)?;
-                let message = "This file is not here. Write its text under `configs`, with `content`";
-                r.error(Code::FileNotHere, &path, entry.place, message);
+                r.uses.extend(uses);
             }
             "external" => {
                 if external(r, entry, &path)?.0 {
                     from += 1;
-                    let message = "This file is not here. Write its text under `configs`, with `content`";
-                    r.error(Code::FileNotHere, &path, entry.place, message);
+                    if config {
+                        r.error(Code::FileNotHere, &path, entry.place, NOT_HERE);
+                    } else {
+                        shared.content = Some(of_secret(r, &secret));
+                    }
                 }
             }
             "driver" if r.given(entry.value) => {

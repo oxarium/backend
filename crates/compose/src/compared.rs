@@ -368,7 +368,7 @@ fn compare(compose: &Compose, name: &str, text: &str, with_values: bool, counts:
         // lists is made, and Coolify's own keys are known.
         (Err(e), Ok(_)) if TAKEN.iter().any(|t| e.contains(t)) => return counts.taken += 1,
         (Err(e), Ok(file)) => {
-            let waits = |how: &How| matches!(how, How::Missing | How::Required(_));
+            let waits = |how: &How| matches!(how, How::Missing | How::Required(_) | How::Secret);
             let missing = |s: &Service| s.uses.iter().any(|u| waits(&u.how));
             let elsewhere = |s: &Service| s.environment.iter().flat_map(|v| &v.uses).any(|u| waits(&u.how));
             if file.services.iter().any(|s| missing(s) || elsewhere(s)) {
