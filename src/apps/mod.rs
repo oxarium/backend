@@ -7,6 +7,7 @@ pub mod checks;
 pub mod containers;
 pub mod disks;
 pub mod images;
+pub mod repository;
 pub mod restores;
 pub mod source;
 pub mod views;
