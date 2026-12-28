@@ -34,6 +34,8 @@ const READY_WAIT: Duration = Duration::from_secs(15 * 60);
 const EXTENSION_WAIT: Duration = Duration::from_secs(60);
 /// And for the Data API's roles and triggers, when the project has it on.
 const DATA_API_WAIT: Duration = Duration::from_secs(120);
+/// For the table of the private channels, which an agent before 0.11.0 does not make.
+const CHANNELS_WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(500);
 /// How long a ready database may still refuse to open: the routers learn its route a moment after
 /// the node reports it (in a fleet, through their long-poll), and a full one answers `overloaded`.
@@ -426,6 +428,13 @@ async fn open_target(
         }
         lease.check()?;
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // Without it the import goes on, and says of each of their policies that its table is not here.
+    let deadline = Instant::now() + CHANNELS_WAIT;
+    let channels = order.api.enabled && access::speaks_of_channels(order.cat);
+    while channels && Instant::now() < deadline && !access::has_channels(&mut dst).await? {
+        lease.check()?;
+        tokio::time::sleep(POLL).await;
     }
     Ok((dst, installed))
 }

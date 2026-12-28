@@ -569,6 +569,19 @@ fn is_channels(schema: &str, table: &str) -> bool {
     (schema, table) == ("realtime", "messages")
 }
 
+/// Whether policies of private channels come along, which want the platform's table.
+pub fn speaks_of_channels(cat: &Catalog) -> bool {
+    cat.policies.iter().any(|p| is_channels(&p.schema, &p.table))
+}
+
+/// Whether that table is there. The agent makes it a moment after the rest of the Data API ([`installed`]).
+pub async fn has_channels<T: Stream>(dst: &mut PgConn<T>) -> Result<bool, JobError> {
+    let sql = format!(
+        "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE {CHANNELS}"
+    );
+    dst.run(&[&sql], 0, 1, 1024).await.map(|found| !found.rows.is_empty()).map_err(unread)
+}
+
 /// An object as a statement and as the report names it.
 struct Named {
     written: String,

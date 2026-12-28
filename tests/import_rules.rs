@@ -635,7 +635,9 @@ async fn the_policies_of_private_channels_come_along() {
     let sides = Sides::start(&members).await;
     let mut here = sides.superuser("dst").await;
     let owner = format!("{}_dst", sides.name);
+    assert!(!access::has_channels(&mut sides.owner("dst").await).await.unwrap(), "an import waits for them");
     data_api::messages(&mut here, &owner).await;
+    assert!(access::has_channels(&mut sides.owner("dst").await).await.unwrap());
     // One of an earlier import.
     let earlier = "CREATE POLICY \"members read\" ON realtime.messages FOR SELECT USING (true)";
     run(&mut here, &format!("SET ROLE {owner}; {earlier}; RESET ROLE")).await;
