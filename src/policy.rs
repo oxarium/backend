@@ -95,6 +95,12 @@ pub enum Action {
     CommandRun,
     /// The same on production for humans (admin+), and what others have run there or anywhere.
     CommandRunProduction,
+    /// See the sandboxes of a project: a token only those that it has made itself (sandboxes.md "Who").
+    SandboxRead,
+    /// Make one, and go into it. It has nothing of the project, so nobody is asked for it, on production neither.
+    SandboxRun,
+    /// Go into one that somebody else has made on production, or end it (admin+).
+    SandboxRunProduction,
     /// Read the compose file of a project's app and how to sign in to it: humans only, because
     /// people paste passwords into such files.
     AppSourceRead,
@@ -293,6 +299,9 @@ fn rule(action: Action) -> Rule {
         RuntimeRemove => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         CommandRun => r(Developer, TokenRule::Scope(Scope::ServicesExec), Project),
         CommandRunProduction => r(Admin, TokenRule::Scope(Scope::ServicesExec), Project),
+        SandboxRead => r(Viewer, TokenRule::Scope(Scope::SandboxesRun), Project),
+        SandboxRun => r(Developer, TokenRule::Scope(Scope::SandboxesRun), Project),
+        SandboxRunProduction => r(Admin, Denied, Project),
         AppSourceRead => r(Developer, Denied, Project),
         AppVolumeDelete => r(Admin, Denied, Project),
         AddonWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
@@ -659,6 +668,9 @@ mod tests {
         assert_eq!(humans(RuntimeRemove), [false, false, true, true]);
         assert_eq!(humans(CommandRun), [false, true, true, true]);
         assert_eq!(humans(CommandRunProduction), [false, false, true, true]);
+        assert_eq!(humans(SandboxRead), [true, true, true, true]);
+        assert_eq!(humans(SandboxRun), [false, true, true, true]);
+        assert_eq!(humans(SandboxRunProduction), [false, false, true, true]);
         assert_eq!(humans(AppSourceRead), [false, true, true, true]);
         assert_eq!(humans(AppVolumeDelete), [false, false, true, true]);
         assert_eq!(humans(AddonWrite), [false, true, true, true]);
@@ -679,6 +691,11 @@ mod tests {
         let exec = Access::for_token(ws, [Scope::ServicesExec].into_iter().collect(), Role::Developer, None);
         assert!(ok(&exec, CommandRun) && !ok(&exec, ComputeRead) && !ok(&exec, RuntimeWrite));
         assert!(!ok(&write, CommandRun) && !ok(&logs, CommandRun));
+        // The same is true of sandboxes, and running a command in a service is none of it.
+        let boxes = Access::for_token(ws, [Scope::SandboxesRun].into_iter().collect(), Role::Developer, None);
+        assert!(ok(&boxes, SandboxRun) && ok(&boxes, SandboxRead) && !ok(&boxes, SandboxRunProduction));
+        assert!(!ok(&boxes, ComputeRead) && !ok(&boxes, CommandRun) && !ok(&boxes, DeploymentWrite));
+        assert!(!ok(&exec, SandboxRun) && !ok(&write, SandboxRun) && !ok(&read, SandboxRead));
         // Deleting a service definition is human-only, and so are an app's file and its disks, and passwords.
         let all = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
         for a in [ServiceDelete, AppSourceRead, AppVolumeDelete, AddonSecretsRead] {

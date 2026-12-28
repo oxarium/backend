@@ -5,13 +5,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult, FieldError};
 use crate::policy::Action;
 use crate::principal::Caller;
+use crate::repo::sandboxes::Which;
 use crate::repo::settings::DeploySettingsRow;
 use crate::repo::{self, audit::Resource};
-use crate::service::AuditCtx;
+use crate::sandboxes;
 use crate::service::projects::project_access;
+use crate::service::{AuditCtx, enduser_auth};
 use crate::state::AppState;
 
 #[derive(Debug, Serialize)]
@@ -19,6 +22,8 @@ pub struct DeploySettings {
     pub production_deploys: String,
     pub preview_variables_from: Option<Uuid>,
     pub preview_ttl_days: i32,
+    /// Who may make sandboxes (sandboxes.md "Who"): `off`, `people` or `people_and_app`.
+    pub sandboxes: String,
     /// Set by the instance.
     pub preview_limit: u32,
 }
@@ -30,6 +35,7 @@ pub struct UpdateDeploySettingsRequest {
     #[serde(default, deserialize_with = "present")]
     pub preview_variables_from: Option<Value>,
     pub preview_ttl_days: Option<i64>,
+    pub sandboxes: Option<String>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -41,6 +47,7 @@ fn view(state: &AppState, row: DeploySettingsRow) -> DeploySettings {
         production_deploys: row.production_deploys,
         preview_variables_from: row.preview_variables_from,
         preview_ttl_days: row.preview_ttl_days,
+        sandboxes: row.sandboxes,
         preview_limit: state.config.compute.preview_limit,
     }
 }
@@ -75,6 +82,11 @@ pub async fn update(
         Some(days @ 1..=90) => after.preview_ttl_days = i32::try_from(days).unwrap_or(7),
         Some(_) => errors.push(FieldError::new("preview_ttl_days", "out_of_range")),
     }
+    match req.sandboxes.as_deref() {
+        None => {}
+        Some(who @ ("off" | "people" | "people_and_app")) => after.sandboxes = who.to_owned(),
+        Some(_) => errors.push(FieldError::new("sandboxes", "invalid_value")),
+    }
     match req.preview_variables_from {
         None => {}
         Some(Value::Null) => after.preview_variables_from = None,
@@ -101,6 +113,10 @@ pub async fn update(
     if after.preview_ttl_days != before.preview_ttl_days {
         changed.insert("preview_ttl_days".into(), json!(after.preview_ttl_days));
     }
+    if after.sandboxes != before.sandboxes {
+        changed.insert("sandboxes".into(), json!(after.sandboxes));
+    }
+    let mut effects = Effects::default();
     if !changed.is_empty() {
         repo::settings::set_deploy_settings(&mut *tx, project.id, &after).await?;
         let audit = AuditCtx::from_caller(caller);
@@ -113,7 +129,20 @@ pub async fn update(
                 .meta(Value::Object(changed)),
         )
         .await?;
+        // What is not allowed any longer ends with the change that says so.
+        let no_longer = match (before.sandboxes.as_str(), after.sandboxes.as_str()) {
+            (was, "off") if was != "off" => Some(false),
+            ("people_and_app", "people") => Some(true),
+            _ => None,
+        };
+        if after.sandboxes == "people_and_app" && before.sandboxes != after.sandboxes {
+            enduser_auth::on_sandboxes_for_apps(&mut tx, state, project.id).await?;
+        }
+        if let Some(only_its_apps) = no_longer {
+            let these = Which::OfProject { id: project.id, only_its_apps };
+            effects = sandboxes::end(&mut tx, these, "switched_off", None, Some(&audit)).await?;
+        }
     }
-    tx.commit().await?;
+    effects.commit(state, tx).await?;
     Ok(view(state, after))
 }
