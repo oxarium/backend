@@ -48,6 +48,11 @@ volumes:
   votes:
 ";
 
+/// The same, and it is known when the store is there. What waits for it runs only once then.
+fn checked() -> String {
+    VOTING.replace("['votes:/data']", "['votes:/data']\n    healthcheck: { test: [CMD, store, ping] }")
+}
+
 /// A page that wants to know some things, two of them while it is built.
 const SHOP: &str = "
 services:
@@ -765,8 +770,8 @@ async fn what_a_token_wants_is_what_the_project_does_after_a_yes() {
     let site = Site::start().await;
     let (server, owner) = (&site.server, site.owner());
     let app = &server.app;
-    let found = repository(server, VOTING, &ALL);
-    let other = Repository { file: OTHER.to_owned(), ..repository(server, VOTING, &ALL) };
+    let found = repository(server, &checked(), &ALL);
+    let other = Repository { file: OTHER.to_owned(), ..repository(server, &checked(), &ALL) };
     site.deploys(json!({ "compose_file": FILE, "settings": { "memory": 300 } }), &found, made(&ALL, 1)).await;
     let (_, token) = app.create_token(owner, server.owner.workspace_id, &TOKEN, None).await;
 
@@ -830,7 +835,7 @@ async fn what_fails_before_a_service_can_be_left_out() {
     let site = Site::start().await;
     let (server, owner) = (&site.server, site.owner());
     let release = [("vote".to_owned(), "bin/migrate".to_owned())].into();
-    let found = Repository { release, ..repository(server, VOTING, &ALL) };
+    let found = Repository { release, ..repository(server, &checked(), &ALL) };
     let runs = |d: &Value| d["builds"].as_array().unwrap().iter().any(|b| b["service_name"] == "vote-release");
     server.goes.lock().unwrap().insert("vote-release", json!({ "app": { "exit_code": 1 } }));
     let (id, build) = site.begins(owner, json!({ "compose_file": FILE })).await;
