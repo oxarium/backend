@@ -34,6 +34,7 @@ pub struct AppCheck {
     web_choices: Vec<AppPort>,
     questions: Vec<AppQuestion>,
     variables: Vec<AppVariable>,
+    release: Vec<AppRelease>,
     notes: Vec<AppFinding>,
     errors: Vec<AppFinding>,
     memory_mb: Option<i64>,
@@ -57,6 +58,14 @@ struct CheckedService {
 struct CheckedVolume {
     name: String,
     services: Vec<String>,
+}
+
+/// What runs once before a service starts in a new version.
+#[derive(Serialize)]
+struct AppRelease {
+    /// Its name in the compose file.
+    service: String,
+    command: String,
 }
 
 #[derive(Serialize)]
@@ -211,6 +220,8 @@ pub fn check(plan: &Plan, images: &Images, space: &Space, errors: Vec<AppFinding
         waits_for: service.waits_for.iter().map(|wait| wait.service.clone()).collect(),
     };
     let port = |web: &oxa_compose::Web| AppPort { service: web.service.clone(), port: web.port };
+    let release = plan.release.iter();
+    let release = release.map(|one| AppRelease { service: one.service.clone(), command: one.command.clone() });
     AppCheck {
         services: plan.services.iter().map(service).collect(),
         volumes: plan
@@ -223,6 +234,7 @@ pub fn check(plan: &Plan, images: &Images, space: &Space, errors: Vec<AppFinding
         web_choices: plan.web_choices.iter().map(port).collect(),
         questions: plan.questions.iter().map(|q| question(q, q.default.clone())).collect(),
         variables: variables(plan, true),
+        release: release.collect(),
         notes: plan.notes.iter().cloned().map(AppFinding::from).chain(space.note.clone()).collect(),
         errors,
         memory_mb: memory_mb(plan),
