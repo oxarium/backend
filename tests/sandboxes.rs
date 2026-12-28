@@ -758,6 +758,32 @@ async fn neither_the_disk_nor_the_memory_nor_the_addresses_of_apps_are_taken() {
     s.made(owner, s.staging, of(256)).await;
 }
 
+/// An agent takes a desired state of 8 MiB at most, and what waits to run brings its variables along.
+#[tokio::test]
+async fn what_waits_for_a_server_is_bounded() {
+    let s = Site::start().await;
+    let owner = &s.server.owner.auth;
+    // Each character becomes six on its way there.
+    let body = || json!({ "memory_mb": 128, "wait_s": 0, "env": { "LONG": "\u{1}".repeat(32 << 10) } });
+    let mut made = Vec::new();
+    let full = loop {
+        let r = s.create(owner, s.staging, body()).await;
+        if r.status != StatusCode::CREATED {
+            break r;
+        }
+        made.push(r.body["id"].clone());
+        assert!(made.len() < 15, "nothing holds them up");
+    };
+    full.assert(StatusCode::CONFLICT, "no_room");
+    assert!(full.body["detail"].as_str().unwrap().starts_with("Too much waits"), "{}", full.text);
+    assert_eq!((made.len(), again_in(&full)), (11, 5));
+    assert!(s.server.node.desired(0, 0).await.text.len() < 3 << 20);
+    // They run, and what was secret of them waits no longer.
+    let run: Vec<Value> = made.iter().map(|id| Site::word(id, "running", &json!({}))).collect();
+    s.says(&run).await;
+    s.create(owner, s.staging, body()).await.assert(StatusCode::CREATED, "");
+}
+
 #[tokio::test]
 async fn nobody_makes_them_faster_than_a_server_can_bear() {
     let s = Site::start().await;
