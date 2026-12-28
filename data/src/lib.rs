@@ -28,6 +28,7 @@ pub mod pipeline;
 pub mod plan;
 pub mod pool;
 pub mod prefer;
+pub mod realtime;
 pub mod report;
 pub mod revocations;
 pub mod router;

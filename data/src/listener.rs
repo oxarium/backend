@@ -10,7 +10,7 @@ use hyper::body::{Body, Incoming};
 use hyper::header::{CONNECTION, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -72,7 +72,8 @@ pub async fn serve<C: Connect>(listener: TcpListener, service: Arc<Service<C>>, 
                 let (service, leaving) = (service.clone(), leaving.clone());
                 async move {
                     let mut answer = service.handle(req).await?;
-                    if leaving.load(Ordering::Relaxed) {
+                    // A socket is no HTTP connection any more: it is told by itself (`Realtime::stop`).
+                    if leaving.load(Ordering::Relaxed) && answer.status() != StatusCode::SWITCHING_PROTOCOLS {
                         answer.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
                     }
                     Ok::<_, Infallible>(answer)
@@ -82,7 +83,8 @@ pub async fn serve<C: Connect>(listener: TcpListener, service: Arc<Service<C>>, 
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEAD_WITHIN)
                 .max_buf_size(HEAD_MAX)
-                .serve_connection(TokioIo::new(tcp), svc);
+                .serve_connection(TokioIo::new(tcp), svc)
+                .with_upgrades();
             tokio::pin!(conn);
             let ends = async {
                 let _ = stopping.wait_for(|stopped| *stopped).await;
@@ -102,7 +104,8 @@ pub async fn serve<C: Connect>(listener: TcpListener, service: Arc<Service<C>>, 
     }
     drop(listener);
     let _ = stopped.send(true);
-    let _ = tokio::time::timeout(STOP_GRACE, open.acquire_many(MAX_CONNECTIONS)).await;
+    let ends = async { tokio::join!(open.acquire_many(MAX_CONNECTIONS), service.realtime().stop()) };
+    let _ = tokio::time::timeout(STOP_GRACE, ends).await;
 }
 
 /// What the requests of a connection are served with: each begins in the connection's ledger as soon as its head is

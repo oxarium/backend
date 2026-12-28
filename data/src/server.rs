@@ -7,6 +7,8 @@
 //!
 //! Errors have PostgREST's shape (`code`, `message`, `details`, `hint`). A closed object answers
 //! exactly as a missing one: the cache of `anon` and `authenticated` holds open objects only.
+//!
+//! What is below `/realtime/v1` goes to [`crate::realtime`].
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -16,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use hyper::header::{HeaderMap, HeaderValue};
+use hyper::http::request::Parts;
+use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -31,6 +35,7 @@ use crate::plan::{
 };
 use crate::pool::{Dial, Pool, Room};
 use crate::prefer::Preferences;
+use crate::realtime::{self, Realtime};
 use crate::report::Report;
 use crate::revocations::Revocations;
 use crate::run::{Cancel, Failure, Request as RunRequest, run_for};
@@ -187,6 +192,7 @@ pub struct Service<C: Connect> {
     report: Arc<Report>,
     /// Bodies being read and answers not yet sent ([`crate::budget`]).
     budget: Arc<Budget>,
+    realtime: Arc<Realtime>,
 }
 
 /// What an answer leaves behind for the one who sends it.
@@ -263,7 +269,7 @@ impl Texts {
 }
 
 /// An answer as it is built.
-type Answer = Response<Payload>;
+pub(crate) type Answer = Response<Payload>;
 /// An answer as it is sent: charged to the budget until the client has taken it.
 pub type Sent = Response<Charged>;
 
@@ -273,6 +279,9 @@ fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 
 impl<C: Connect> Service<C> {
     pub fn new(connect: C, revocations: Arc<RwLock<Revocations>>) -> Self {
+        let report = Arc::new(Report::new());
+        let limits = realtime::Limits::of(crate::Receive::here());
+        let realtime = Arc::new(Realtime::new(limits, revocations.clone(), report.clone()));
         Self {
             connect,
             routes: RwLock::new(None),
@@ -280,8 +289,9 @@ impl<C: Connect> Service<C> {
             dbs: Mutex::new(HashMap::new()),
             parse_limits: Limits::default(),
             pool_data: POOL_DATA,
-            report: Arc::new(Report::new()),
+            report,
             budget: Arc::new(Budget::new(budget::BYTES)),
+            realtime,
         }
     }
 
@@ -289,6 +299,13 @@ impl<C: Connect> Service<C> {
     #[must_use]
     pub fn with_budget(mut self, bytes: usize) -> Self {
         self.budget = Arc::new(Budget::new(bytes));
+        self
+    }
+
+    /// Other limits for what is below `/realtime/v1` (tests).
+    #[must_use]
+    pub fn with_realtime(mut self, limits: realtime::Limits) -> Self {
+        self.realtime = Arc::new(Realtime::new(limits, self.revocations.clone(), self.report.clone()));
         self
     }
 
@@ -309,7 +326,13 @@ impl<C: Connect> Service<C> {
                 routes.pool_data(db_ref).is_some_and(|n| n.map_or(self.pool_data, |n| n as usize) == db.size)
             });
         }
-        *self.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(routes);
+        *self.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(routes.clone());
+        self.realtime.follow(&routes);
+    }
+
+    /// The sockets of all projects.
+    pub fn realtime(&self) -> &Realtime {
+        &self.realtime
     }
 
     pub fn routes(&self) -> Option<Arc<Routes>> {
@@ -443,12 +466,16 @@ impl<C: Connect> Service<C> {
         let (parts, body) = req.into_parts();
         let ledger = parts.extensions.get::<Arc<Ledger>>();
         let head = ledger.map_or(0, |l| l.head());
-        let cors = below_rest(parts.uri.path());
+        let sockets = below("/realtime/v1", parts.uri.path());
+        let cors = sockets || below("/rest/v1", parts.uri.path());
         if cors && parts.method == Method::OPTIONS && parts.headers.contains_key("access-control-request-method") {
             if let Some(ledger) = ledger {
                 ledger.answered();
             }
             return Ok(last_of(head, preflight()));
+        }
+        if sockets {
+            return Ok(self.below_realtime(parts, body).await);
         }
         let started = Instant::now();
         let mut kept = Kept { head, ledger, ..Kept::default() };
@@ -474,6 +501,38 @@ impl<C: Connect> Service<C> {
             ledger.answered();
         }
         Ok(sent)
+    }
+
+    /// A request below `/realtime/v1`: a handshake, or a message over HTTP. Its answer is always small.
+    async fn below_realtime<B>(&self, mut parts: Parts, body: B) -> Sent
+    where
+        B: hyper::body::Body<Data = Bytes>,
+    {
+        let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
+        let head = ledger.as_ref().map_or(0, |l| l.head());
+        let upgrade = parts.extensions.remove::<OnUpgrade>();
+        let mut body = std::pin::pin!(body);
+        let answer = match (self.routes(), host_of(&parts.headers)) {
+            (None, _) => unavailable(5),
+            (Some(routes), host) => match host.and_then(|host| routes.realtime(&host, parts.uri.path())) {
+                Some(to) => {
+                    realtime::answer(&self.realtime, to.served, to.rest, (&parts, upgrade), body.as_mut()).await
+                }
+                None => not_found(),
+            },
+        };
+        let charged = ledger.clone().filter(|_| head > 0);
+        let mut sent = answer.map(|body| Charged::new(body, Charge::default(), charged));
+        if sent.status() != StatusCode::SWITCHING_PROTOCOLS {
+            sent = last_of(head, sent);
+            if !body.is_end_stream() {
+                budget::drain(&self.budget, body, crate::plan::BODY_MAX, head, DRAIN_WITHIN).await;
+            }
+        }
+        if let Some(ledger) = ledger {
+            ledger.answered();
+        }
+        sent
     }
 
     /// The answer, charged to the budget (to its project's share) until it is taken. `held`: what its rows were
@@ -986,15 +1045,15 @@ fn last_of(head: usize, mut answer: Sent) -> Sent {
     answer
 }
 
-/// `/rest/v1…` or `/preview/<name>/rest/v1…`, served here or not.
-fn below_rest(path: &str) -> bool {
-    let rest = |p: &str| p.strip_prefix("/rest/v1").is_some_and(|r| r.is_empty() || r.starts_with('/'));
-    rest(path) || path.strip_prefix("/preview/").and_then(|p| p.find('/').map(|i| &p[i..])).is_some_and(rest)
+/// `<api>…` or `/preview/<name><api>…`, served here or not.
+fn below(api: &str, path: &str) -> bool {
+    let api = |p: &str| p.strip_prefix(api).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    api(path) || path.strip_prefix("/preview/").and_then(|p| p.find('/').map(|i| &p[i..])).is_some_and(api)
 }
 
 /// Any origin may call: no cookie is read or set here, so credentials are never allowed. The
 /// answer is the same for every origin (`*`), so it needs no `Vary`.
-fn allow_any_origin(headers: &mut HeaderMap) {
+pub(crate) fn allow_any_origin(headers: &mut HeaderMap) {
     headers.insert("access-control-allow-origin", HeaderValue::from_static("*"));
     headers.insert(
         "access-control-expose-headers",
@@ -1023,7 +1082,7 @@ fn preflight() -> Sent {
     answer
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
@@ -1045,7 +1104,7 @@ fn relation_of(rest: &str) -> Option<String> {
     String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
 }
 
-fn percent_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn percent_decode(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1315,7 +1374,7 @@ fn rows_body(rows: Vec<Bytes>, offset: u64) -> Option<Page> {
     Some(Page { json, range, rows, total: counted })
 }
 
-fn json_answer(status: StatusCode, body: &Value) -> Answer {
+pub(crate) fn json_answer(status: StatusCode, body: &Value) -> Answer {
     let mut answer = Response::new(Bytes::from(body.to_string()).into());
     *answer.status_mut() = status;
     answer.headers_mut().insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));

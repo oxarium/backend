@@ -168,6 +168,7 @@ mod tests {
                 max_rows: 1000,
                 anon_exact_count: true,
                 timeouts_ms: Timeouts::default(),
+                realtime: false,
             },
             memory_bytes: 1 << 28,
             pool_data: None,

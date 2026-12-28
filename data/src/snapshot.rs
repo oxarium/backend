@@ -70,6 +70,9 @@ pub struct Settings {
     pub anon_exact_count: bool,
     #[serde(default)]
     pub timeouts_ms: Timeouts,
+    /// `/realtime/v1` is served too.
+    #[serde(default)]
+    pub realtime: bool,
 }
 
 /// How long a statement of each role may run, in milliseconds (`docs/data-api.md` section 4). What the
@@ -110,7 +113,7 @@ pub struct Routes {
     by_host: HashMap<String, Vec<Arc<Served>>>,
 }
 
-/// Where a request goes: the entry and the path after `/rest/v1`.
+/// Where a request goes: the entry and the path after `/rest/v1` or `/realtime/v1`.
 #[derive(Debug)]
 pub struct Target<'a> {
     pub served: &'a Arc<Served>,
@@ -136,11 +139,25 @@ impl Routes {
     /// The entry for `host` (without a port) and `path`: `/rest/v1…` for production,
     /// `/preview/<name>/rest/v1…` for that preview. `None`: not served here (`404`).
     pub fn target<'a>(&'a self, host: &str, path: &'a str) -> Option<Target<'a>> {
+        self.below("/rest/v1", host, path)
+    }
+
+    /// The same for `/realtime/v1`, where it is switched on.
+    pub fn realtime<'a>(&'a self, host: &str, path: &'a str) -> Option<Target<'a>> {
+        self.below("/realtime/v1", host, path).filter(|to| to.served.db.settings.realtime)
+    }
+
+    fn below<'a>(&'a self, api: &str, host: &str, path: &'a str) -> Option<Target<'a>> {
         let entries = self.by_host.get(host.to_ascii_lowercase().as_str())?;
         entries.iter().find_map(|served| {
-            let rest = path.strip_prefix(served.db.path.as_str())?.strip_prefix("/rest/v1")?;
+            let rest = path.strip_prefix(served.db.path.as_str())?.strip_prefix(api)?;
             (rest.is_empty() || rest.starts_with('/')).then_some(Target { served, rest })
         })
+    }
+
+    /// A database's entry, if it is still in the snapshot.
+    pub fn served(&self, db_ref: &str) -> Option<Arc<Served>> {
+        self.by_host.values().flatten().find(|s| s.db.db_ref == db_ref).cloned()
     }
 
     /// Whether a database is still in the snapshot.

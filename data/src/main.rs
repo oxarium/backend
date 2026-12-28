@@ -94,8 +94,11 @@ async fn serve(listen: SocketAddr, control_addr: SocketAddr, url: &str, identity
         }
     });
     tokio::spawn({
-        let control = control.clone();
-        async move { follow_revocations(&control, &revocations, unix_now).await }
+        let (control, service) = (control.clone(), service.clone());
+        async move {
+            let ended = |projects: &_| service.realtime().revoked(projects);
+            follow_revocations(&control, &revocations, unix_now, ended).await;
+        }
     });
     tokio::spawn({
         let (service, control) = (service.clone(), control.clone());
