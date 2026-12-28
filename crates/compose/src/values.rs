@@ -35,6 +35,8 @@ struct Seen {
     password: bool,
     /// And Oxarium provides that one: an empty password would let everybody in.
     needed: bool,
+    /// It is the text of one of the `secrets`.
+    secret: bool,
 }
 
 /// The names of a file in the order in which they are met.
@@ -58,6 +60,10 @@ impl Names {
                 How::Required(text) => {
                     seen.open = true;
                     seen.required.get_or_insert_with(|| text.clone());
+                }
+                How::Secret => {
+                    (seen.open, seen.secret) = (true, true);
+                    seen.required.get_or_insert_default();
                 }
                 How::Missing | How::Handed => seen.open = true,
                 How::Example(text) => {
@@ -263,7 +269,7 @@ impl<'g> Values<'g> {
         let mut question = Question {
             name: name.to_owned(),
             label: seen.required.as_deref().and_then(label).unwrap_or_else(|| name.to_owned()),
-            kind: guess::kind(name),
+            kind: if seen.secret { Kind::Secret } else { guess::kind(name) },
             choices: Vec::new(),
             optional: default.is_some() || !(seen.required.is_some() || seen.needed),
             default,
