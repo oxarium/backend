@@ -730,7 +730,7 @@ async fn nothing_begins_with_empty_disks_unasked() {
     let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
     let seen = app.get(&approval, owner).await;
     let words = seen.body["resource"]["detail"].as_str().unwrap();
-    assert!(words.ends_with("; with empty disks, because its own went with a lost server"), "{words}");
+    assert!(words.contains(": with empty disks, because its own went with a lost server; "), "{words}");
     app.post_empty(&format!("{approval}/approve"), owner).await.assert(StatusCode::OK, "");
     shop.ready(r.id_at("/id")).await;
     let web = shop.container("web").await;

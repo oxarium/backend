@@ -217,14 +217,16 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
 /// Approvals as clients see them; a pending one past its expiry reads as `expired` even before the background sweep
 /// persists that. One about an add-on (addons.md) is shown where the add-on was added.
 macro_rules! approval_select {
-    ($exec:literal, $sql:literal) => {
+    ($detail:literal, $exec:literal, $sql:literal) => {
         concat!(
             "SELECT a.id, a.workspace_id, coalesce(q.id, a.project_id) AS project_id, \
                     coalesce(q.name, p.name) AS project_name, coalesce(o.id, a.environment_id) AS environment_id, \
                     coalesce(o.name, e.name) AS environment_name, coalesce(o.kind, e.kind) AS environment_kind, \
                     a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, a.deployment_id, \
                     a.service_id, CASE WHEN o.id IS NOT NULL THEN p.id END AS addon_id, \
-                    CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, a.detail, ",
+                    CASE WHEN a.action = 'data_api.update' THEN a.params -> 'after' END AS data_api, ",
+            $detail,
+            " AS detail, ",
             $exec,
             " AS exec, ",
             $sql,
@@ -243,6 +245,7 @@ macro_rules! approval_select {
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, sqlx::Error> {
     let row: Option<ApprovalRow> = sqlx::query_as(concat!(
         approval_select!(
+            "coalesce(CASE WHEN a.action = 'deployment.release' THEN a.params ->> 'detail' END, a.detail)",
             "CASE WHEN a.action = 'service.exec' THEN a.params END",
             "CASE WHEN a.action = 'database.query' THEN a.params ->> 'sql' END"
         ),
@@ -269,7 +272,7 @@ pub async fn list(
     limit: i64,
 ) -> Result<Vec<Approval>, sqlx::Error> {
     let rows: Vec<ApprovalRow> = sqlx::query_as(concat!(
-        approval_select!("NULL::jsonb", "NULL::text"),
+        approval_select!("a.detail", "NULL::jsonb", "NULL::text"),
         "WHERE a.workspace_id = $1 \
            AND ($2::uuid IS NULL OR a.project_id = $2 OR o.project_id = $2) \
            AND ($3::uuid IS NULL OR a.id < $3) \

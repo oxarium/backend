@@ -942,7 +942,7 @@ async fn an_approval_names_what_will_be_made() {
     assert_eq!(shop.variables(shop.production).await, []);
     let approval = d["approval_id"].as_str().unwrap();
     let seen = app.get(&format!("/v1/approvals/{approval}"), shop.owner()).await.text;
-    assert!(seen.contains("; makes what the project needs: a PostgreSQL database, APP_KEY"), "{seen}");
+    assert!(seen.contains(": makes what the project needs: a PostgreSQL database, APP_KEY; "), "{seen}");
     app.post_empty(&format!("/v1/approvals/{approval}/approve"), shop.owner()).await.assert(StatusCode::OK, "");
     assert_eq!(shop.ready(id).await["needs"]["database"], "made");
 }
@@ -1028,7 +1028,7 @@ async fn a_deployment_gives_an_add_on_the_names_of_its_code() {
     assert_eq!(d["status"], "awaiting_approval", "{d}");
     let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
     let seen = app.get(&approval, shop.owner()).await.text;
-    let made = "; makes what the project needs: CACHE_HOST of redis, CACHE_PASSWORD of redis\"";
+    let made = ": makes what the project needs: CACHE_HOST of redis, CACHE_PASSWORD of redis; ";
     assert!(seen.contains(made), "{seen}");
     assert!(shop.names(production).await.is_empty());
     app.post_empty(&format!("{approval}/approve"), shop.owner()).await.assert(StatusCode::OK, "");
@@ -1103,7 +1103,7 @@ async fn new_code_with_its_data_in_a_file_gets_a_disk() {
     assert_eq!(d["status"], "awaiting_approval", "{d}");
     let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
     let seen = app.get(&approval, shop.owner()).await.text;
-    assert!(seen.contains("; makes what the project needs: a disk for web at /data, SQLITE_FILE\""), "{seen}");
+    assert!(seen.contains(": makes what the project needs: a disk for web at /data, SQLITE_FILE; "), "{seen}");
     assert_eq!(shop.disks_of_web().await, json!({}));
     app.post_empty(&format!("{approval}/approve"), shop.owner()).await.assert(StatusCode::OK, "");
 
