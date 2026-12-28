@@ -19,6 +19,7 @@ use crate::http::to_end::Clock;
 use crate::service::commands::wait_of;
 use crate::service::sandbox_commands::{self, SandboxCommand};
 use crate::service::sandbox_files as files;
+use crate::service::sandbox_runs::{self, RunRequest};
 use crate::service::sandboxes::{self, CreateRequest, ExtendRequest, Sandbox};
 use crate::service::terminals::At;
 use crate::state::AppState;
@@ -44,6 +45,17 @@ pub async fn create(
 ) -> AppResult<(StatusCode, Json<Sandbox>)> {
     let sandbox = sandboxes::create(&state, &caller, path_id(&environment_id)?, request, slot.as_deref()).await?;
     Ok((StatusCode::CREATED, Json(sandbox)))
+}
+
+/// `POST /v1/environments/{environment_id}/sandboxes/run`
+pub async fn run(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    slot: Option<Extension<Slot>>,
+    Path(environment_id): Path<String>,
+    ApiJson(request): ApiJson<RunRequest>,
+) -> AppResult<Response> {
+    sandbox_runs::run(&state, &caller, path_id(&environment_id)?, request, slot.as_deref()).await
 }
 
 /// `GET /v1/sandboxes/{sandbox_id}`

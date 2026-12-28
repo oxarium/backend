@@ -505,10 +505,11 @@ pub async fn extend(
     id: Uuid,
     seconds: i32,
     most: i32,
+    exactly: bool,
 ) -> Result<Option<(SandboxRow, bool)>, sqlx::Error> {
     let row: Option<SandboxRow> = sqlx::query_as(concat!(
         "UPDATE sandboxes s \
-         SET lifetime_s = GREATEST(s.lifetime_s, \
+         SET lifetime_s = GREATEST(CASE WHEN $4 THEN 0 ELSE s.lifetime_s END, \
                                    LEAST($3, ceil(EXTRACT(EPOCH FROM now() - s.started_at))::int + $2)) \
          WHERE s.id = $1 AND s.state = 'running' \
            AND now() < s.started_at + make_interval(secs => s.lifetime_s) RETURNING ",
@@ -518,6 +519,7 @@ pub async fn extend(
     .bind(id)
     .bind(seconds)
     .bind(most)
+    .bind(exactly)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else { return Ok(None) };
