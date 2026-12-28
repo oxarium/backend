@@ -1,5 +1,6 @@
-//! Terminals in the running containers of a service (contract exec.md): who may have one and for how long, how it comes
-//! about, and what is written down of it. What goes through one is [`crate::compute::terminal`]'s.
+//! Terminals in the running containers of a service (contract exec.md) and in sandboxes (sandboxes.md "Commands"): who may
+//! have one and for how long, how it comes about, and what is written down of it. What goes through one is
+//! [`crate::compute::terminal`]'s.
 //!
 //! What a person has to read is said after the upgrade: a browser tells its page nothing of an answer before it.
 
@@ -21,7 +22,7 @@ use crate::repo;
 use crate::repo::compute::EnvRow;
 use crate::service::commands::{Asked, Going, admit, refusal, send, service_of, target_of};
 use crate::service::compute::{compute_access, token_on_production};
-use crate::service::{AuditCtx, auth};
+use crate::service::{AuditCtx, auth, sandbox_commands, sandboxes};
 use crate::state::AppState;
 
 /// A server that has just asked for the stream has it by then.
@@ -32,30 +33,63 @@ const STOPS_WITHIN: Duration = Duration::from_secs(2);
 /// it is updated.
 const BLIND_LOOKS: u32 = 10;
 
+/// What a terminal is in.
+#[derive(Clone, Copy, Debug)]
+pub enum At {
+    /// An instance of this service.
+    Service {
+        environment_id: Uuid,
+        service_id: Uuid,
+    },
+    Sandbox(Uuid),
+}
+
 /// A client that has asked for a terminal.
 pub struct Opening {
     pub caller: Caller,
     pub audit: AuditCtx,
-    pub environment_id: Uuid,
-    pub service_id: Uuid,
+    pub at: At,
     /// `Err`: this person or token has as many open as they may, and a place to read that.
     pub place: Result<Slot, Slot>,
     pub request_id: String,
 }
 
-/// Whether the caller can see this service at all.
-pub async fn visible(state: &AppState, caller: &Caller, environment_id: Uuid, service_id: Uuid) -> AppResult<()> {
-    let (env, _) = compute_access(state, caller, environment_id, Some(service_id)).await?;
-    repo::compute::runtime(&state.db, env.id, service_id).await?.map(|_| ()).ok_or_else(AppError::not_found)
+/// Whether the caller can see this service or this sandbox at all.
+pub async fn visible(state: &AppState, caller: &Caller, at: At) -> AppResult<()> {
+    match at {
+        At::Service { environment_id, service_id } => {
+            let (env, _) = compute_access(state, caller, environment_id, Some(service_id)).await?;
+            let there = repo::compute::runtime(&state.db, env.id, service_id).await?;
+            there.map(|_| ()).ok_or_else(AppError::not_found)
+        }
+        At::Sandbox(id) => sandboxes::visible(state, caller, id).await,
+    }
 }
 
-/// Whether the caller may have a terminal here. That is asked again as long as it is open.
-async fn allowed(state: &AppState, caller: &Caller, opening: &Opening) -> AppResult<EnvRow> {
-    let (env, access) = compute_access(state, caller, opening.environment_id, Some(opening.service_id)).await?;
-    // The request is a `GET`, which every person may make without a second factor.
-    if matches!(&caller.principal, Principal::Account(account) if account.mfa_required) {
-        return Err(AppError::mfa_setup_required());
+/// Whether the caller may have a terminal there. That is asked again as long as it is open.
+async fn allowed(state: &AppState, caller: &Caller, at: At) -> AppResult<()> {
+    match at {
+        At::Service { environment_id, service_id } => {
+            allowed_in(state, caller, environment_id, service_id).await.map(|_| ())
+        }
+        At::Sandbox(id) => {
+            has_second_factor(caller)?;
+            sandboxes::admitted(state, caller, id).await.map(|_| ())
+        }
     }
+}
+
+/// The request is a `GET`, which every person may make without one.
+fn has_second_factor(caller: &Caller) -> AppResult<()> {
+    match &caller.principal {
+        Principal::Account(account) if account.mfa_required => Err(AppError::mfa_setup_required()),
+        _ => Ok(()),
+    }
+}
+
+async fn allowed_in(state: &AppState, caller: &Caller, environment_id: Uuid, service_id: Uuid) -> AppResult<EnvRow> {
+    let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
+    has_second_factor(caller)?;
     admit(caller, &env, &access)?;
     if token_on_production(caller, env.kind) {
         return Err(AppError::forbidden().with_detail(
@@ -88,7 +122,7 @@ pub async fn serve(state: AppState, opening: Opening, socket: WebSocket) {
         }
         None => return,
     };
-    let (end, ran) = match stream(&state, &mut open, &mut client).await {
+    let (end, ran) = match stream(&state, opening.at, &mut open, &mut client).await {
         Ok(stream) => {
             let pace = state.compute.exec.terminals.pace();
             let over = over(&state, &opening, &open, pace.look);
@@ -100,7 +134,7 @@ pub async fn serve(state: AppState, opening: Opening, socket: WebSocket) {
             (end, false)
         }
     };
-    let (exit_code, problem, refusal) = said(&end, ran);
+    let (exit_code, problem, refusal) = said(opening.at, &end, ran);
     if let Err(err) = exec::close(&state, (open.id, open.node_id), ran, exit_code, problem).await {
         // Its server tells the end of it as well.
         tracing::warn!(command = %open.id, error = ?err, "writing down the end of a terminal failed");
@@ -143,34 +177,48 @@ async fn open(state: &AppState, opening: &Opening, client: &mut Client) -> Optio
     })
 }
 
+/// Waits for the stream of a terminal, of which its server is only told afterwards: that may ask for it at once.
+fn expect(state: &AppState, instance_id: Uuid, node_id: Uuid) -> Open {
+    let (id, exec) = (Uuid::now_v7(), &state.compute.exec);
+    let (expected, news) = (exec.terminals.expect(id, node_id), exec.follow(id));
+    Open { id, node_id, instance_id, expected, news, until: Instant::now() + exec.terminals.pace().begin }
+}
+
 /// Sends it to its server.
 async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> AppResult<Open> {
-    let env = allowed(state, &opening.caller, opening).await?;
+    let (environment_id, service_id) = match opening.at {
+        At::Service { environment_id, service_id } => (environment_id, service_id),
+        At::Sandbox(id) => {
+            has_second_factor(&opening.caller)?;
+            let of = sandboxes::enter(state, &opening.caller, id).await?;
+            let open = expect(state, id, of.sandbox.node_id);
+            sandbox_commands::open(state, &of, &opening.audit, open.id, start).await?;
+            return Ok(open);
+        }
+    };
+    let env = allowed_in(state, &opening.caller, environment_id, service_id).await?;
     ensure_enabled(state)?;
     let asked = Asked::terminal(start)?;
     state.limits.commands_workspace.check(&env.workspace_id)?;
-    let rt = service_of(state, &env, opening.service_id).await?;
+    let rt = service_of(state, &env, service_id).await?;
     let target = target_of(state, &env, &rt, asked.instance_id).await?;
-    let (id, exec) = (Uuid::now_v7(), &state.compute.exec);
-    // Its server may ask for the stream as soon as it has heard of it.
-    let (expected, news) = (exec.terminals.expect(id, target.node_id), exec.follow(id));
-    let until = Instant::now() + exec.terminals.pace().begin;
+    let open = expect(state, target.id, target.node_id);
     let going = Going {
-        id,
+        id: open.id,
         audit: &opening.audit,
         env: &env,
         rt: &rt,
         target: &target,
         asked: &asked,
         approval: None,
-        console_id: Some(exec.terminals.console),
+        console_id: Some(state.compute.exec.terminals.console),
     };
     send(state, going).await?;
-    Ok(Open { id, node_id: target.node_id, instance_id: target.id, expected, news, until })
+    Ok(open)
 }
 
 /// The stream of its server, or why there is none.
-async fn stream(state: &AppState, open: &mut Open, client: &mut Client) -> Result<Stream, End> {
+async fn stream(state: &AppState, at: At, open: &mut Open, client: &mut Client) -> Result<Stream, End> {
     let word = |word: String| End::Process { exit_code: None, problem: Some(word) };
     loop {
         let now = Instant::now();
@@ -203,7 +251,7 @@ async fn stream(state: &AppState, open: &mut Open, client: &mut Client) -> Resul
             // Its service is deleted, and it with that.
             Ok(None) => return Err(word("container_ended".to_owned())),
             Ok(Some(told)) => {
-                let refused = told.refused.filter(|said| WORDS.contains(&said.as_str()) || refusal(said).is_some());
+                let refused = told.refused.filter(|said| known(at, said).is_some() || refusal_in(at, said).is_some());
                 return Err(word(refused.or(told.problem).unwrap_or_default()));
             }
             Err(err) => tracing::warn!(command = %open.id, error = %err, "looking at a terminal failed"),
@@ -251,24 +299,39 @@ async fn over(state: &AppState, opening: &Opening, open: &Open, every: Duration)
 /// Whether its server is there. An error: the caller may not have the terminal any longer, or nobody knows.
 async fn look(state: &AppState, opening: &Opening, node_id: Uuid) -> AppResult<bool> {
     let caller = auth::renewed(state, &opening.caller).await?;
-    allowed(state, &caller, opening).await?;
+    allowed(state, &caller, opening.at).await?;
     Ok(repo::commands::answers(&state.db, node_id).await?)
 }
 
 /// The words for an end that a server has and a person may read. Any other one says nothing.
 const WORDS: [&str; 4] = ["not_found", "no_shell", "not_started", "container_ended"];
+/// In a sandbox these as well.
+const WORDS_OF_SANDBOXES: [&str; 2] = ["out_of_memory", "too_many_processes"];
+
+fn known(at: At, word: &str) -> Option<&'static str> {
+    let more = WORDS_OF_SANDBOXES.into_iter().filter(|_| matches!(at, At::Sandbox(_)));
+    WORDS.into_iter().chain(more).find(|known| *known == word)
+}
+
+/// What the client hears when its server has not taken it, if there is more to say than that it has not started.
+fn refusal_in(at: At, word: &str) -> Option<AppError> {
+    match at {
+        At::Service { .. } => refusal(word),
+        At::Sandbox(_) => sandbox_commands::refused(word),
+    }
+}
 
 /// The exit code or the problem, as the client hears it and the audit log keeps it, or what is refused. `ran`: the
 /// process had started.
-fn said(end: &End, ran: bool) -> (Option<i32>, Option<&'static str>, Option<AppError>) {
+fn said(at: At, end: &End, ran: bool) -> (Option<i32>, Option<&'static str>, Option<AppError>) {
     let problem = match end {
         End::Process { exit_code: Some(code), .. } => return (Some(*code), None, None),
         End::Process { problem, .. } => {
             let word = problem.as_deref().unwrap_or_default();
-            if let Some(refusal) = refusal(word).filter(|_| !ran) {
+            if let Some(refusal) = refusal_in(at, word).filter(|_| !ran) {
                 return (None, Some("not_started"), Some(refusal));
             }
-            WORDS.into_iter().find(|known| *known == word).unwrap_or(exec::UNKNOWN_END)
+            known(at, word).unwrap_or(exec::UNKNOWN_END)
         }
         End::Lost | End::Console => exec::UNKNOWN_END,
         End::Idle => "idle",
@@ -285,13 +348,17 @@ fn said(end: &End, ran: bool) -> (Option<i32>, Option<&'static str>, Option<AppE
 mod tests {
     use super::*;
 
+    fn word(word: &str) -> End {
+        End::Process { exit_code: None, problem: Some(word.to_owned()) }
+    }
+
     #[test]
     fn what_an_end_is_called() {
         let of = |end: End, ran: bool| {
-            let (exit_code, problem, refusal) = said(&end, ran);
+            let at = At::Service { environment_id: Uuid::nil(), service_id: Uuid::nil() };
+            let (exit_code, problem, refusal) = said(at, &end, ran);
             (exit_code, problem, refusal.map(|r| r.code().as_str()))
         };
-        let word = |word: &str| End::Process { exit_code: None, problem: Some(word.to_owned()) };
         assert_eq!(of(End::Process { exit_code: Some(137), problem: None }, true), (Some(137), None, None));
         for known in WORDS {
             assert_eq!(of(word(known), false), (None, Some(known), None));
@@ -301,9 +368,24 @@ mod tests {
         assert_eq!(of(word("unsupported_operation"), false), (None, Some("not_started"), Some("agent_outdated")));
         // Once it has run it was not refused, and what somebody makes up is said to nobody.
         assert_eq!(of(word("too_many"), true), (None, Some("unknown_end"), None));
+        assert_eq!(of(word("out_of_memory"), true), (None, Some("unknown_end"), None));
         assert_eq!(of(word("<b>pay here</b>"), false), (None, Some("unknown_end"), None));
         assert_eq!(of(End::Process { exit_code: None, problem: None }, true), (None, Some("unknown_end"), None));
         assert_eq!(of(End::Access, true), (None, Some("access_ended"), None));
         assert_eq!(of(End::Unreadable, true), (None, Some("invalid_message"), Some("validation_failed")));
+    }
+
+    #[test]
+    fn a_sandbox_has_words_of_its_own_for_it() {
+        let of = |word: End, ran: bool| {
+            let (_, problem, refusal) = said(At::Sandbox(Uuid::nil()), &word, ran);
+            (problem, refusal.map(|r| r.code().as_str()))
+        };
+        for known in WORDS.into_iter().chain(WORDS_OF_SANDBOXES) {
+            assert_eq!(of(word(known), true), (Some(known), None));
+        }
+        assert_eq!(of(word("too_many"), false), (Some("not_started"), Some("too_many_commands")));
+        assert_eq!(of(word("not_running"), false), (Some("not_started"), Some("sandbox_ended")));
+        assert_eq!(of(word("not_running"), true), (Some("unknown_end"), None));
     }
 }

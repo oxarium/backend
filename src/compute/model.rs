@@ -445,7 +445,10 @@ pub struct StartTerminal {
     pub env: Option<BTreeMap<String, String>>,
     /// `None`: no terminal, and its two outputs stay apart.
     pub terminal: Option<Window>,
+    /// Which one of a service. A sandbox is itself one.
     pub instance_id: Option<String>,
+    /// Where it begins. Only in a sandbox.
+    pub folder: Option<String>,
 }
 
 /// `ServiceCommand`: a command in a container and what came of it. Not `Debug`: a program may print what is secret.

@@ -542,6 +542,7 @@ fn long_routes() -> Router<AppState> {
             "/v1/sandboxes/{sandbox_id}/commands/{command_id}",
             get(sandboxes::command).delete(sandboxes::end_command),
         )
+        .route("/v1/sandboxes/{sandbox_id}/terminal", get(sandboxes::terminal))
         // The images of a compose file are looked up at their registries.
         .route(
             "/v1/workspaces/{workspace_id}/apps/check",
