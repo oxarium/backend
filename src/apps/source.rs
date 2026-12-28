@@ -284,6 +284,8 @@ pub fn config_of(service: &Service) -> ServiceConfig {
         on_failure: service.on_failure,
         retries: None,
         waits_for: waits.collect(),
+        before: service.before.clone(),
+        ends: service.ends.clone(),
         cpu_millis: millis(service.cpu_millis),
         cpu_max_millis: service.cpu_max_millis.map(millis),
         memory_bytes: bytes(service.memory_bytes),
