@@ -117,6 +117,10 @@ impl Built {
             notes.extend(service.notes.iter().cloned());
             errors.extend(service.errors.iter().cloned());
             let is_built = service.is_built || service.build.is_some();
+            // What is to say about a job before a service has been said about that one.
+            let (mut told, mut wrong) = (Vec::new(), Vec::new());
+            let (notes, errors) =
+                if service.before.is_some() { (&mut told, &mut wrong) } else { (&mut *notes, &mut *errors) };
             let mut said = Said { service, own: own.as_ref(), notes, errors };
             let image = given.image(service);
             let web = shape.web.iter().position(|web| *web.service == *service.name);
@@ -128,6 +132,8 @@ impl Built {
                     || (quiet && service.restart.as_deref() == Some("no") && !healthy));
             let policy = service.restart.as_deref().map(|r| r.split_once(':').map_or(r, |(name, _)| name));
             let on_failure = match policy {
+                // Nobody knows when the database that it needs is there.
+                _ if service.before.is_some() => shape.may_come_too_early(n),
                 Some("on-failure") => true,
                 // Docker starts neither of these again. What has not ended well is started again here.
                 Some("no") => !job,
@@ -139,7 +145,7 @@ impl Built {
             let counted = size(service.reserved).or(share).unwrap_or(MEMORY);
             let (command, args) = process(service, image);
             let mut mounts = built.mounts(&mut said);
-            if let Some(image) = image.filter(|_| !job) {
+            if let Some(image) = image.filter(|_| !job || service.before.is_some()) {
                 built.image_mounts(service, image, &mut mounts);
             }
             let (tmpfs, shm_bytes) = memory_disks(service);
@@ -214,7 +220,8 @@ impl Built {
             };
             let volume = self.volume(key, name);
             let services = &mut self.volumes[volume].services;
-            if !services.iter().any(|known| **known == *service.name) {
+            // The two of them are never there at the same time.
+            if service.before.is_none() && !services.iter().any(|known| **known == *service.name) {
                 if let Some(first) = services.first() {
                     let message = format!(
                         "It has the same disk as `{}`. They see each other's files, but no locks, sockets or events",
@@ -241,7 +248,9 @@ impl Built {
             }
             let (key, name) = anonymous(service, &path);
             let volume = self.volume(key, name);
-            self.volumes[volume].services.push(service.name.to_string());
+            if service.before.is_none() {
+                self.volumes[volume].services.push(service.name.to_string());
+            }
             mounts.push(Mount { volume, path, read_only: false, copy: true });
         }
     }
@@ -285,7 +294,8 @@ fn bytes(service: &Service) -> usize {
 
 fn anonymous(service: &service::Service, path: &str) -> (String, String) {
     let name: String = path.trim_matches('/').replace('/', "-");
-    (format!("{}:{path}", service.name), format!("{}-{name}", service.name))
+    let of = service.known_as();
+    (format!("{of}:{path}"), format!("{of}-{name}"))
 }
 
 fn of(service: &service::Service, key: Option<&str>, place: Place, code: Code, message: String) -> Finding {
