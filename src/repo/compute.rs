@@ -1013,6 +1013,8 @@ pub struct ShownDeployment {
     pub awaited_images: Option<Json<AwaitedImages>>,
     /// The add-on that it starts, and where that was added.
     pub added: Option<Json<Added>>,
+    /// The compose file of the repository that says what runs.
+    pub compose_file: Option<String>,
 }
 
 /// Of the update of an app that waits for its images, and only as long as nothing of it has started: how many of them
@@ -1049,7 +1051,8 @@ macro_rules! shown_columns {
             awaited_images!(),
             ", ",
             added!(),
-            ", (SELECT (migration_plan - 'pending') || jsonb_build_object('pending', COALESCE(jsonb_agg( \
+            ", (SELECT b.source ->> 'compose_file' FROM builds b WHERE b.deployment_id = deployments.id) AS compose_file, \
+               (SELECT (migration_plan - 'pending') || jsonb_build_object('pending', COALESCE(jsonb_agg( \
                   (file - 'findings' - 'warnings') || jsonb_build_object( \
                     'findings', jsonb_path_query_array(file, '$.findings[0 to $n]', \
                                                        jsonb_build_object('n', ",
@@ -1242,11 +1245,12 @@ pub async fn fill_deployment(
     config_text: Option<&str>,
     release_command: Option<&Value>,
     wants: Option<&Wants>,
+    app_source_id: Option<Uuid>,
 ) -> Result<Option<DeploymentRow>, sqlx::Error> {
     sqlx::query_as(concat!(
         "UPDATE deployments SET status = CASE WHEN $2::text IS NULL THEN 'queued' ELSE 'failed' END, \
                 status_message = $2, status_detail = left($3, 2000), config_text = $4, release_command = $5, wants = $6, \
-                finished_at = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END \
+                app_source_id = $7, finished_at = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END \
          WHERE id = $1 AND status = 'building' RETURNING ",
         deployment_columns!()
     ))
@@ -1256,6 +1260,7 @@ pub async fn fill_deployment(
     .bind(config_text)
     .bind(release_command)
     .bind(wants.map(Json))
+    .bind(app_source_id)
     .fetch_optional(&mut *conn)
     .await
 }
