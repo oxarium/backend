@@ -3,6 +3,7 @@
 //! environment (the instance looks up no names); the certificate is checked for the host of the
 //! control plane's URL.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,11 +185,13 @@ pub async fn follow_projects(control: &Control, mut on: impl FnMut(crate::snapsh
 }
 
 /// Follows `/agent/v1/data/revocations` into `store`. Never returns. Until the first answer the
-/// store's `seq` is `None`, and nothing that needs a token is served.
+/// store's `seq` is `None`, and nothing that needs a token is served. `on` is told in which projects
+/// something has ended, once the store knows it.
 pub async fn follow_revocations(
     control: &Control,
     store: &std::sync::RwLock<crate::revocations::Revocations>,
     now: impl Fn() -> i64,
+    on: impl Fn(&HashSet<String>),
 ) {
     let mut failures = 0;
     loop {
@@ -201,9 +204,13 @@ pub async fn follow_revocations(
             Ok(None) => Ok(()),
             Ok(Some(body)) => match serde_json::from_slice::<crate::revocations::Answer>(&body) {
                 Ok(answer) => {
-                    let mut s = store.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    s.apply(answer, now());
-                    s.prune(now());
+                    let projects = answer.entries.iter().map(|entry| entry.project_id.clone()).collect();
+                    {
+                        let mut s = store.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        s.apply(answer, now());
+                        s.prune(now());
+                    }
+                    on(&projects);
                     Ok(())
                 }
                 Err(e) => Err(ControlError::Bad(format!("the revocations: {e}"))),
