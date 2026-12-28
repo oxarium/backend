@@ -114,6 +114,13 @@ pub(crate) struct Port {
     pub protocol: &'static str,
 }
 
+impl Port {
+    /// Whether only the server itself reaches it.
+    pub fn is_own(&self) -> bool {
+        self.ip.is_some_and(|ip| ip.is_loopback())
+    }
+}
+
 /// `[ip:][port of the server:]port of the container[/protocol]` (Docker's `nat`).
 pub(crate) fn port(text: &str) -> Option<Port> {
     let (before, container) = text.rsplit_once(':').unwrap_or(("", text));

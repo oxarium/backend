@@ -35,6 +35,7 @@ mod settings;
 mod tests;
 mod units;
 mod values;
+mod wants;
 mod web;
 mod words;
 mod yaml;
@@ -44,9 +45,11 @@ pub use finding::{Code, Finding, Place};
 pub use gives::Gift;
 pub use names::service_name;
 pub use plan::{
-    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Plan, Question, Ready, Reason, Role,
-    Service, ServiceFile, Tmpfs, Until, Volume, Wait, Wrong,
+    Build, Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Plan, Question, Ready, Reason,
+    Role, Service, ServiceFile, ServiceFolder, Tmpfs, Until, Volume, Wait, Wrong,
 };
 pub use repository::{Fault, FromDockerfile, Repository, RepositoryFile, Unfit};
 pub use secret::Secret;
+pub use service::is_for_data;
 pub use settings::{Ask, Kind, Login, Settings, Source, Translation, Version, Web};
+pub use wants::{Listed, Mounted, Wanted, Wants};
