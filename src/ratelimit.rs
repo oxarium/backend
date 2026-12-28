@@ -70,6 +70,12 @@ pub struct RateLimits {
     /// Images that one person, or one project for its sandboxes, has looked up at strangers' registries
     /// ([`crate::apps::images`]).
     pub app_images_person: Limiter<Uuid>,
+    /// New sandboxes per project (sandboxes.md "Who").
+    pub sandboxes_project: Limiter<Uuid>,
+    /// Images that a project's sandboxes bring to a server.
+    pub sandbox_images_project: Limiter<Uuid>,
+    /// Calls into one sandbox.
+    pub sandbox_calls: Limiter<Uuid>,
     /// Commands and terminals in containers per workspace (exec.md: 30 a minute).
     pub commands_workspace: Limiter<Uuid>,
     /// Queries that wait for a person's yes per workspace: each is kept whole.
@@ -111,6 +117,9 @@ impl RateLimits {
             sensitive_account: Limiter::new(5, Duration::from_secs(30)),
             import_workspace: Limiter::new(10, Duration::from_secs(360)),
             app_images_person: Limiter::new(crate::apps::images::AT_ONCE, crate::apps::images::ONE_MORE),
+            sandboxes_project: Limiter::new(60, Duration::from_secs(1)),
+            sandbox_images_project: Limiter::new(20, Duration::from_secs(180)),
+            sandbox_calls: Limiter::new(300, Duration::from_millis(200)),
             commands_workspace: Limiter::new(30, Duration::from_secs(2)),
             held_queries_workspace: Limiter::new(30, Duration::from_secs(2)),
             alert_message_workspace: Limiter::new(20, Duration::from_secs(180)),
@@ -136,6 +145,9 @@ impl RateLimits {
         self.sensitive_account.prune();
         self.import_workspace.prune();
         self.app_images_person.prune();
+        self.sandboxes_project.prune();
+        self.sandbox_images_project.prune();
+        self.sandbox_calls.prune();
         self.commands_workspace.prune();
         self.held_queries_workspace.prune();
         self.alert_message_workspace.prune();

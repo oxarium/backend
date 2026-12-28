@@ -31,7 +31,7 @@ use crate::state::AppState;
 use handlers::{
     addons, admin, admin_console, agents, analytics, app_backups, app_catalogue, approvals, apps, attributes, auth,
     billing, commands, compute, data_api, databases, enduser, imports, instance, ledgers, me, platform, projects,
-    system, users, webhooks, workspaces,
+    sandboxes, system, users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -40,6 +40,8 @@ pub const BODY_LIMIT: usize = 64 * 1024;
 /// JSON-escaped, so this one route accepts more (the value itself is still
 /// capped at 32768 bytes).
 pub const VARIABLE_BODY_LIMIT: usize = 256 * 1024;
+/// `POST .../sandboxes`: its variables have as much together, and are escaped as well.
+pub const SANDBOX_BODY_LIMIT: usize = 256 * 1024;
 /// `POST .../query`: SQL up to 100 KiB, JSON-escaped.
 pub const QUERY_BODY_LIMIT: usize = 640 * 1024;
 /// `POST .../commands`: 64 KiB of input beside 32 KiB of values and the command itself, JSON-escaped.
@@ -393,6 +395,8 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/app/restore", post(app_backups::restore).delete(app_backups::undo))
         .route("/v1/projects/{project_id}/app/volumes/{volume_id}", delete(apps::delete_volume))
         .route("/v1/addons/{addon_id}/variables/reveal", post(addons::reveal))
+        .route("/v1/sandboxes/{sandbox_id}", get(sandboxes::get).delete(sandboxes::end))
+        .route("/v1/sandboxes/{sandbox_id}/extend", post(sandboxes::extend))
         .route(
             "/v1/addons/{addon_id}/backups",
             get(app_backups::list).post(app_backups::back_up).patch(app_backups::change),
@@ -525,6 +529,11 @@ fn long_routes() -> Router<AppState> {
         )
         .route("/v1/environments/{environment_id}/services/{service_id}/commands/{command_id}", get(commands::get))
         .route("/v1/environments/{environment_id}/services/{service_id}/terminal", get(commands::terminal))
+        // The same goes for a sandbox to run, whose image may have to be looked up first.
+        .route(
+            "/v1/environments/{environment_id}/sandboxes",
+            get(sandboxes::list).post(sandboxes::create).layer(DefaultBodyLimit::max(SANDBOX_BODY_LIMIT)),
+        )
         // The images of a compose file are looked up at their registries.
         .route(
             "/v1/workspaces/{workspace_id}/apps/check",
