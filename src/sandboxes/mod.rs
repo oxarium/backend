@@ -22,16 +22,21 @@ use crate::repo::sandboxes::{Changed, Open, SandboxRow, Which};
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
+/// Who has to hear that sandboxes are in another state.
+#[derive(Debug, Default)]
+struct News {
+    /// Those with something new, and commands in them.
+    of: Vec<Uuid>,
+    /// The routers lead to one of them now, or no longer.
+    ports: bool,
+}
+
 /// What the change of a sandbox brings with it: what was in one that has ended ends too, whoever waits hears of it, and
 /// the audit log has the end of one that has outlived the call that made it. Those of a project's own code are too many
-/// for it. `by`: who has ended it, if somebody has. Answers with all of which there is something new, commands too.
-async fn follow_up(
-    conn: &mut PgConnection,
-    changed: &[Changed],
-    by: Option<&AuditCtx>,
-) -> Result<Vec<Uuid>, sqlx::Error> {
+/// for it. `by`: who has ended it, if somebody has.
+async fn follow_up(conn: &mut PgConnection, changed: &[Changed], by: Option<&AuditCtx>) -> Result<News, sqlx::Error> {
     if changed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(News::default());
     }
     let system = AuditCtx::system();
     for c in changed {
@@ -56,7 +61,7 @@ async fn follow_up(
     if !ended.is_empty() {
         ids.extend(exec::end_in(conn, &ended).await?);
     }
-    Ok(ids)
+    Ok(News { of: ids, ports: changed.iter().any(|c| c.has_address && c.started_at.is_some()) })
 }
 
 fn nodes_of(open: &[Open]) -> Vec<Uuid> {
@@ -94,26 +99,29 @@ async fn end_locked(
         return Ok(Effects::default());
     }
     let changed = repo::sandboxes::end(&mut *conn, ids, ended_as, detail).await?;
-    let commands = follow_up(&mut *conn, &changed, by).await?;
+    let news = follow_up(&mut *conn, &changed, by).await?;
     let bumped = repo::fleet::bump_generations(conn, nodes, false).await?;
-    Ok(Effects { bumped, commands, ..Effects::default() })
+    Ok(Effects { bumped, commands: news.of, http_routes_changed: news.ports, ..Effects::default() })
 }
 
 /// A server is taken away, and nobody will say any more what becomes of its sandboxes. The caller has it locked.
-pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<(), sqlx::Error> {
+/// Whether the routers have led to one of them.
+pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<bool, sqlx::Error> {
     let changed = repo::sandboxes::forget_node(&mut *conn, node_id).await?;
-    follow_up(conn, &changed, None).await.map(|_| ())
+    follow_up(conn, &changed, None).await.map(|news| news.ports)
 }
 
 /// Their environments are about to be deleted, and the rows of the sandboxes with them. Those of their containers stay
-/// until these are gone. The caller has their servers locked, which end them.
-pub async fn on_owner_deleting(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+/// until these are gone. The caller has their servers locked, which end them. Whether the routers have led to one of
+/// them.
+pub async fn on_owner_deleting(conn: &mut PgConnection, ids: &[Uuid]) -> Result<bool, sqlx::Error> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     repo::sandboxes::stop(&mut *conn, ids).await?;
     // Whoever waits for one looks, and finds that it is no more.
-    repo::commands::notify(conn, ids).await
+    repo::commands::notify(&mut *conn, ids).await?;
+    repo::sandbox_ports::lead_to(conn, ids).await
 }
 
 /// A sandbox as it is now. With that one that nobody speaks of any more has ended.

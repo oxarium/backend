@@ -255,7 +255,7 @@ pub async fn remove_node(state: &AppState, caller: &Caller, node_id: Uuid, req: 
     repo::fleet::set_status(&mut tx, node_id, NodeStatus::Removed).await?;
     repo::fleet::evict_node(&mut tx, node_id).await?;
     exec::forget_node(&mut tx, node_id).await?;
-    crate::sandboxes::forget_node(&mut tx, node_id).await?;
+    let http_routes_changed = crate::sandboxes::forget_node(&mut tx, node_id).await?;
     let bumped = repo::fleet::bump_generations(&mut tx, &[node_id], true).await?;
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
@@ -266,7 +266,9 @@ pub async fn remove_node(state: &AppState, caller: &Caller, node_id: Uuid, req: 
             .meta(json!({ "status": node.status, "health": node.health })),
     )
     .await?;
-    Effects { bumped, kick: true, peers_changed: true, ..Effects::default() }.commit(state, tx).await?;
+    Effects { bumped, kick: true, peers_changed: true, http_routes_changed, ..Effects::default() }
+        .commit(state, tx)
+        .await?;
     state.fleet.forget_node(node_id);
     Ok(())
 }

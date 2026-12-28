@@ -40,6 +40,39 @@ pub async fn ask_as(db: impl PgExecutor<'_>, hostname: &str, as_localhost: bool)
         .map(|_| ())
 }
 
+/// A port that the routers lead to.
+#[derive(Debug, FromRow)]
+pub struct Route {
+    pub hostname: String,
+    pub sandbox_id: Uuid,
+    pub port: i32,
+    pub as_localhost: bool,
+    /// The sandbox's, on its server.
+    pub address: String,
+}
+
+/// Those of all sandboxes that run.
+pub async fn routes(db: impl PgExecutor<'_>) -> Result<Vec<Route>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.hostname, a.sandbox_id, a.port, a.as_localhost, i.address \
+         FROM sandbox_addresses a JOIN sandboxes s ON s.id = a.sandbox_id JOIN instances i ON i.id = s.id \
+         WHERE s.state = 'running' AND i.address IS NOT NULL ORDER BY a.hostname",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// Whether the routers lead to any of these sandboxes.
+pub async fn lead_to(db: impl PgExecutor<'_>, sandbox_ids: &[Uuid]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sandbox_addresses a JOIN sandboxes s ON s.id = a.sandbox_id \
+                        WHERE s.id = ANY($1) AND s.state = 'running')",
+    )
+    .bind(sandbox_ids)
+    .fetch_one(db)
+    .await
+}
+
 /// Whether the operator's certificate is good for every name below this domain.
 pub async fn all_covered(db: impl PgExecutor<'_>, domain: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
