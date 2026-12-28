@@ -1,11 +1,13 @@
 //! Sandboxes (contract sandboxes.md, openapi.yaml tag `sandboxes`).
 
+use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::{Extension, Json};
 use http::{HeaderMap, StatusCode};
+use serde::Deserialize;
 
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
@@ -13,8 +15,10 @@ use crate::http::handlers::commands::{WaitQuery, open_terminal};
 use crate::http::handlers::path_id;
 use crate::http::inflight::Slot;
 use crate::http::middleware::RequestId;
+use crate::http::to_end::Clock;
 use crate::service::commands::wait_of;
 use crate::service::sandbox_commands::{self, SandboxCommand};
+use crate::service::sandbox_files as files;
 use crate::service::sandboxes::{self, CreateRequest, ExtendRequest, Sandbox};
 use crate::service::terminals::At;
 use crate::state::AppState;
@@ -108,6 +112,49 @@ pub async fn terminal(
 ) -> AppResult<Response> {
     let at = At::Sandbox(path_id(&sandbox_id)?);
     open_terminal(state, caller, at, request_id, &headers, upgrade).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FileQuery {
+    path: Option<String>,
+}
+
+/// `GET /v1/sandboxes/{sandbox_id}/files`
+pub async fn get_file(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    slot: Option<Extension<Slot>>,
+    Path(sandbox_id): Path<String>,
+    Query(FileQuery { path }): Query<FileQuery>,
+) -> AppResult<Response> {
+    files::get(&state, &caller, path_id(&sandbox_id)?, path.as_deref(), slot.as_deref()).await
+}
+
+/// `PUT /v1/sandboxes/{sandbox_id}/files`
+pub async fn put_file(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    slot: Option<Extension<Slot>>,
+    clock: Option<Extension<Clock>>,
+    Path(sandbox_id): Path<String>,
+    Query(FileQuery { path }): Query<FileQuery>,
+    body: Body,
+) -> AppResult<StatusCode> {
+    let clock = clock.map(|Extension(clock)| clock);
+    files::put(&state, &caller, path_id(&sandbox_id)?, path.as_deref(), body, clock, slot.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/sandboxes/{sandbox_id}/files`
+pub async fn delete_file(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    slot: Option<Extension<Slot>>,
+    Path(sandbox_id): Path<String>,
+    Query(FileQuery { path }): Query<FileQuery>,
+) -> AppResult<StatusCode> {
+    files::delete(&state, &caller, path_id(&sandbox_id)?, path.as_deref(), slot.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /v1/sandboxes/{sandbox_id}/commands/{command_id}`

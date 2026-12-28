@@ -59,6 +59,7 @@ pub mod projects;
 pub mod registry;
 pub mod repository;
 pub mod sandbox_commands;
+pub mod sandbox_files;
 pub mod sandboxes;
 pub mod service_metrics;
 pub mod settings;
