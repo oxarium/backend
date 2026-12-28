@@ -2297,6 +2297,39 @@ async fn service_definitions() {
     c.settle().await;
 }
 
+/// A service whose first deployment came to nothing runs nowhere: it can go. Not while somebody may still say yes.
+#[tokio::test]
+async fn a_service_that_never_ran_can_be_deleted() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let (_, token) = app.create_token(owner, c.owner.workspace_id, &["deployments:write"], None).await;
+    let services = format!("/v1/projects/{project}/services");
+    let r = app.post(&services, owner, json!({ "name": "web", "kind": "web" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let path = format!("/v1/services/{}", uuid_at(&r.body, "/id"));
+    let gone = json!({ "confirm_name": "web" });
+
+    let r = c.deploy(&token, prod, json!({ "web": image("web", 1) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&r.body, "/id");
+    let d = c.finish(id).await;
+    assert_eq!(d["status"], "awaiting_approval", "{d}");
+    app.delete_json(&path, owner, gone.clone()).await.assert(StatusCode::CONFLICT, "conflict");
+    let approval = format!("/v1/approvals/{}/reject", uuid_at(&d, "/approval_id"));
+    app.post(&approval, owner, json!({})).await.assert(StatusCode::OK, "");
+    assert_eq!(c.finish(id).await["status"], "failed");
+    oxarium_backend::compute::routes::changed(&app.state).await;
+    assert!(c.router.snapshot().await.internal(prod, "web").is_some());
+    app.delete_json(&path, owner, gone).await.assert(StatusCode::NO_CONTENT, "");
+    assert!(c.router.snapshot().await.internal(prod, "web").is_none());
+    assert!(c.runtimes(prod).await.is_empty());
+    // The deployment stays in the history, and says what it was.
+    let d = c.deployment(id).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("approval_rejected")), "{d}");
+    c.settle().await;
+}
+
 /// The whole "Permissions and approvals" table that this slice serves.
 #[tokio::test]
 async fn permissions() {
