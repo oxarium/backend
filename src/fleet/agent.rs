@@ -1065,7 +1065,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         bumped,
         kick: schedule,
         routes_changed: changed.routes_changed || pools_changed || more_or_less_cpus,
-        http_routes_changed: changed.apps_changed,
+        http_routes_changed: changed.apps_changed || sandboxes.ports,
         attention,
         commands: [commands.of, sandboxes.of].concat(),
         ..Effects::default()

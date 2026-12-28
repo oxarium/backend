@@ -9,9 +9,14 @@ mod common;
 mod sandboxes;
 
 use common::agent::new_key;
+use common::http_router::Routes;
+use common::server::address_of;
 use common::{Auth, Resp};
+use data_encoding::BASE64;
 use http::StatusCode;
-use oxarium_backend::compute::{parse_operator_certificate, store_operator_certificate};
+use oxarium_backend::compute::{self, parse_operator_certificate, store_operator_certificate};
+use oxarium_backend::crypto::sha256;
+use oxarium_backend::effects::Effects;
 use sandboxes::Site;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -55,6 +60,13 @@ async fn address(s: &Site, id: &Value, body: Value) -> Value {
 
 fn host_of(address: &Value) -> &str {
     address["address"].as_str().unwrap().strip_prefix("https://").unwrap()
+}
+
+/// What the routers know of an address, and which snapshot says so.
+async fn led_to(s: &Site, address: &Value) -> (i64, Option<Value>) {
+    let snapshot = s.server.router.snapshot().await;
+    let all = snapshot.0["sandboxes"].as_array().cloned().unwrap_or_default();
+    (snapshot.generation(), all.into_iter().find(|to| to["hostname"] == host_of(address)))
 }
 
 #[track_caller]
@@ -153,6 +165,86 @@ async fn whoever_may_go_into_a_sandbox_opens_its_ports() {
     }
     let entered = s.audited("sandbox.entered").await;
     assert_eq!((entered.len(), &entered[0]["resource"]["id"]), (1, &staging));
+}
+
+// ------------------------------------------------------------------ what the routers hear
+
+#[tokio::test]
+async fn the_routers_lead_to_a_port_as_long_as_its_sandbox_runs() {
+    let s = Site::start().await;
+    let certificate = certified(&s, &[&format!("*{BELOW}")]).await;
+    let id = s.made(owner(&s), s.prod, small()).await["id"].clone();
+    let port = address(&s, &id, json!({ "port": 5173 })).await;
+    let Routes(before) = s.server.router.snapshot().await;
+    assert!(before.get("sandboxes").is_none(), "nothing runs there yet");
+
+    s.runs(&id).await;
+    let (began, entry) = led_to(&s, &port).await;
+    let key = sha256(port["key"].as_str().unwrap().as_bytes());
+    let mut there = json!({
+        "hostname": host_of(&port), "certificate_id": certificate, "address": address_of(id.as_str().unwrap()),
+        "port": 5173, "key_sha256": BASE64.encode(&key), "as_localhost": false,
+        "limits": { "max_requests": 64, "max_body_bytes": 104_857_600, "response_head_timeout_s": 60 },
+    });
+    assert_eq!(entry.as_ref(), Some(&there));
+    // Whoever asks for it once more changes nothing.
+    assert_eq!(address(&s, &id, json!({ "port": 5173 })).await, port);
+    assert_eq!(led_to(&s, &port).await, (began, entry));
+
+    // The last call says how what listens there is asked, and a second port stands beside the first.
+    let local = address(&s, &id, json!({ "port": 5173, "as_localhost": true })).await;
+    assert_eq!(local, port);
+    there["as_localhost"] = json!(true);
+    let (changed, entry) = led_to(&s, &port).await;
+    assert!(changed > began && entry == Some(there), "{entry:?}");
+    let second = address(&s, &id, json!({ "port": 3000 })).await;
+    assert_eq!(led_to(&s, &second).await.1.unwrap()["port"], 3000);
+    // It is no service, and none of the names that people have.
+    let routes = s.server.router.snapshot().await;
+    assert!(routes.host(host_of(&port)).is_none() && routes.0["sandboxes"].as_array().unwrap().len() == 2);
+
+    s.end(owner(&s), &id).await.assert(StatusCode::NO_CONTENT, "");
+    let Routes(after) = s.server.router.snapshot().await;
+    assert!(after.get("sandboxes").is_none(), "{after}");
+}
+
+#[tokio::test]
+async fn however_a_sandbox_ends_nobody_is_led_to_it_any_longer() {
+    let s = site().await;
+    let (app, state) = (&s.server.app, &s.server.app.state);
+    let begun = async |environment: Uuid| {
+        let id = s.running(owner(&s), environment, small()).await["id"].clone();
+        let port = address(&s, &id, json!({ "port": 80 })).await;
+        assert!(led_to(&s, &port).await.1.is_some());
+        (id, port)
+    };
+    let gone = async |port: &Value, how: &str| assert_eq!(led_to(&s, port).await.1, None, "{how}");
+
+    // Its server says so, and its container is still there.
+    let (id, port) = begun(s.prod).await;
+    s.says(&[Site::word(&id, "stopping", &json!({ "end": "out_of_memory" }))]).await;
+    gone(&port, "its server has ended it").await;
+    // Its time is over, and its server says nothing.
+    let (_, port) = begun(s.prod).await;
+    s.later(1_000).await;
+    compute::maintenance(state).await;
+    gone(&port, "its time is over").await;
+    let (_, port) = begun(s.staging).await;
+    app.delete(&format!("/v1/environments/{}", s.staging), owner(&s)).await.assert(StatusCode::NO_CONTENT, "");
+    gone(&port, "its environment is deleted").await;
+    let (_, port) = begun(s.prod).await;
+    s.sets(owner(&s), "off").await.assert(StatusCode::OK, "");
+    gone(&port, "the project has switched them off").await;
+    s.sets(owner(&s), "people").await.assert(StatusCode::OK, "");
+
+    // Its server is taken away. Where there are sandboxes no call does that, so this is what one would do.
+    let (_, port) = begun(s.prod).await;
+    let node: Uuid = sqlx::query_scalar("SELECT id FROM nodes").fetch_one(&app.owner_db).await.unwrap();
+    let mut tx = state.db.begin().await.unwrap();
+    let http_routes_changed = oxarium_backend::sandboxes::forget_node(&mut tx, node).await.unwrap();
+    assert!(http_routes_changed, "nobody tells the routers");
+    Effects { http_routes_changed, ..Effects::default() }.commit(state, tx).await.unwrap();
+    gone(&port, "its server is taken away").await;
 }
 
 #[tokio::test]
