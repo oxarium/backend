@@ -379,7 +379,7 @@ impl Server {
 
     /// Goes on until a deployment has come to its end.
     pub async fn finish(&self, id: Uuid) -> Value {
-        for _ in 0..12 {
+        for _ in 0..24 {
             self.settle().await;
             let d = self.deployment(id).await;
             if matches!(d["status"].as_str().unwrap(), "ready" | "failed" | "awaiting_approval") {

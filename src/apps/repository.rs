@@ -14,37 +14,73 @@ use crate::repo::apps::ProjectCompose;
 /// The longest path of a file.
 pub const PATH_MAX: usize = 200;
 
-/// What counts for every deployment of the file, whoever makes it. People paste passwords into these, so it is stored
-/// sealed and cannot be printed.
+/// What somebody has said about the file that a project runs. People paste passwords into these, so it is stored sealed
+/// and cannot be printed.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chosen {
+    /// It counts for every deployment, whoever makes it.
+    #[serde(flatten)]
+    pub choice: Choice,
+    /// What API tokens want, by their ids.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wishes: BTreeMap<Uuid, Wish>,
+}
+
+/// How the file is to run.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
     /// Settings that lie over the `oxarium.json` of the repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<String>,
     /// Which databases Oxarium provides, by the services' names in the file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed: BTreeMap<String, bool>,
-    /// What API tokens gave for production.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pending: BTreeMap<String, Pending>,
 }
 
-/// A value that an API token gave for production. It counts for the deployments of this token only, and becomes a
-/// variable once a person has said yes to one of them.
+/// What an API token has said for production. It counts for the deployments of this token only. With a person's yes to
+/// one of them it is what the project does, and with a no it is gone.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wish {
+    /// Another file than the one that the project runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(flatten)]
+    pub choice: Choice,
+    /// What becomes variables.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, Given>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pending {
+pub struct Given {
     pub value: String,
-    /// The token.
-    pub by: Uuid,
     /// The file names it in what it builds, so the builds of this token see it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub build: bool,
 }
 
+/// What counts for one deployment of a file.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// What the project does, with the wish over it.
+    pub choice: Choice,
+    /// What the token that asks for it wants.
+    pub wish: Wish,
+}
+
 impl Chosen {
-    /// What waits for the yes to a deployment of this token. `None`: somebody else deploys, or a push does.
-    pub fn given_by(&self, token: Option<Uuid>) -> impl Iterator<Item = (&String, &Pending)> {
-        self.pending.iter().filter(move |(_, pending)| Some(pending.by) == token)
+    /// What counts for a deployment of `file` that `token` asks for (`None`: a person does, or a push). `runs` is the
+    /// file of the project. The answer is `None` when that is another one, which this token does not want either.
+    pub fn counts(&self, token: Option<Uuid>, runs: &str, file: &str) -> Option<Counts> {
+        let wish = token.and_then(|token| self.wishes.get(&token));
+        let wish = wish.filter(|wish| wish.file.as_deref().unwrap_or(runs) == file).cloned();
+        if wish.is_none() && runs != file {
+            return None;
+        }
+        let wish = wish.unwrap_or_default();
+        let mut choice = if runs == file { self.choice.clone() } else { Choice::default() };
+        choice.take(&wish.choice);
+        Some(Counts { choice, wish })
     }
 
     pub fn seal(&self, keyring: &Keyring, project_id: Uuid) -> AppResult<Sealed> {
@@ -61,6 +97,17 @@ impl Chosen {
             .map_err(|_| AppError::internal("what was said about a compose file cannot be read"));
         plain.fill(0);
         said
+    }
+}
+
+impl Choice {
+    /// Somebody has said more. A key of the new settings counts in place of the same one before.
+    pub fn take(&mut self, more: &Self) {
+        self.settings = match (self.settings.take(), more.settings.as_deref()) {
+            (Some(before), Some(settings)) => Some(oxa_compose::overlay(&before, settings)),
+            (before, settings) => settings.map(str::to_owned).or(before),
+        };
+        self.managed.extend(more.managed.iter().map(|(service, yes)| (service.clone(), *yes)));
     }
 
     /// Which databases Oxarium provides, as far as that is still open: where one is (`placed`) it stays.
@@ -112,11 +159,9 @@ mod tests {
 
     #[test]
     fn what_was_said_is_sealed_for_its_project() {
-        let said = Chosen {
-            settings: Some(r#"{"web":"front"}"#.into()),
-            managed: [("db".to_owned(), false)].into(),
-            pending: [("SMTP_PASSWORD".to_owned(), pending("hunter2", 7))].into(),
-        };
+        let choice = Choice { settings: Some(r#"{"web":"front"}"#.into()), managed: [("db".to_owned(), false)].into() };
+        let wish = Wish { file: Some("other.yml".into()), choice: choice.clone(), values: given("hunter2") };
+        let said = Chosen { choice, wishes: [(Uuid::from_u128(7), wish)].into() };
         let project = Uuid::from_u128(1);
         let Sealed { key_id, blob } = said.seal(&ring(), project).unwrap();
         assert!(!blob.windows(7).any(|part| part == b"hunter2"));
@@ -125,24 +170,47 @@ mod tests {
         assert!(Chosen::open(&ring(), Uuid::from_u128(2), &row).is_err());
     }
 
-    fn pending(value: &str, by: u128) -> Pending {
-        Pending { value: value.to_owned(), by: Uuid::from_u128(by), build: false }
+    fn given(value: &str) -> BTreeMap<String, Given> {
+        [("SMTP_PASSWORD".to_owned(), Given { value: value.to_owned(), build: false })].into()
     }
 
     #[test]
-    fn what_a_token_gave_counts_for_itself_only() {
-        let given = [("A".to_owned(), pending("1", 7)), ("B".to_owned(), pending("2", 8))];
-        let said = Chosen { pending: given.into(), ..Chosen::default() };
-        let of = |token: Option<u128>| -> Vec<&str> {
-            said.given_by(token.map(Uuid::from_u128)).map(|(name, _)| name.as_str()).collect()
+    fn what_a_token_wants_counts_for_itself_only() {
+        let settings = |text: &str| Choice { settings: Some(text.to_owned()), ..Choice::default() };
+        let with = |file: Option<&str>, text: &str, value: &str| Wish {
+            file: file.map(str::to_owned),
+            choice: settings(text),
+            values: given(value),
         };
-        assert_eq!((of(Some(7)), of(Some(8))), (vec!["A"], vec!["B"]));
-        assert!(of(Some(9)).is_empty() && of(None).is_empty());
+        let said = Chosen {
+            choice: Choice { managed: [("db".to_owned(), false)].into(), ..settings(r#"{"web":"front"}"#) },
+            wishes: [
+                (Uuid::from_u128(7), with(None, r#"{"release":{"web":"x"}}"#, "1")),
+                (Uuid::from_u128(8), with(Some("b.yml"), r#"{"web":"admin"}"#, "2")),
+            ]
+            .into(),
+        };
+        let of = |token: Option<u128>, file: &str| {
+            let counts = said.counts(token.map(Uuid::from_u128), "a.yml", file)?;
+            let value = counts.wish.values.get("SMTP_PASSWORD").map(|given| given.value.clone());
+            Some((counts.choice.settings?, counts.choice.managed.len(), value))
+        };
+        let project = Some((r#"{"web":"front"}"#.to_owned(), 1, None));
+        for token in [None, Some(8), Some(9)] {
+            assert_eq!(of(token, "a.yml"), project, "{token:?}");
+        }
+        let over = r#"{"web":"front","release":{"web":"x"}}"#.to_owned();
+        assert_eq!(of(Some(7), "a.yml"), Some((over, 1, Some("1".to_owned()))));
+        // What was said about another file is not about this one.
+        assert_eq!(of(Some(8), "b.yml"), Some((r#"{"web":"admin"}"#.to_owned(), 0, Some("2".to_owned()))));
+        for token in [None, Some(7), Some(9)] {
+            assert_eq!(of(token, "b.yml"), None, "{token:?}");
+        }
     }
 
     #[test]
     fn settings_lie_over_those_of_the_repository() {
-        let said = |settings: Option<&str>| Chosen { settings: settings.map(str::to_owned), ..Chosen::default() };
+        let said = |settings: Option<&str>| Choice { settings: settings.map(str::to_owned), ..Choice::default() };
         let own = Some(r#"{"name":"Shop","web":"front"}"#);
         assert_eq!(said(None).over(None), None);
         assert_eq!(said(None).over(own).as_deref(), own);

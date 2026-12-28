@@ -274,23 +274,28 @@ async fn a_first_deployment_that_only_asks_alerts_nobody() {
     let fired = ["🔴 Firing: Deployment #1 of Shop failed"];
     assert_eq!(says("build_failed", Value::Null, needs.clone()).await, fired);
     assert_eq!(says("config_invalid", Value::Null, needs).await, ["✅ Resolved: Deployment #1 of Shop failed"]);
+}
 
-    // What somebody pushes there later is not live, and the version before goes on.
-    let live = stage.deployment(stage.production, 2, "ready", json!({})).await;
+/// What somebody pushes later is not live then, and the version before goes on.
+#[tokio::test]
+async fn a_later_deployment_that_only_asks_is_an_alert() {
+    let stage = Stage::new("Shop").await;
+    stage.channel("slack", "slack", json!({})).await;
+    let live = stage.deployment(stage.production, 1, "ready", json!({})).await;
     sqlx::query("UPDATE environments SET active_deployment_id = $2 WHERE id = $1")
         .bind(stage.production)
         .bind(live)
         .execute(&stage.app.owner_db)
         .await
         .unwrap();
-    let next = stage.deployment(stage.production, 3, "failed", json!({})).await;
+    let next = stage.deployment(stage.production, 2, "failed", json!({})).await;
     sqlx::query("UPDATE deployments SET status_message = 'detection_failed', choice = '{}' WHERE id = $1")
         .bind(next)
         .execute(&stage.app.owner_db)
         .await
         .unwrap();
     stage.tell().await;
-    assert_eq!(stage.receiver.lines("slack"), ["🔴 Firing: Deployment #3 of Shop failed"]);
+    assert_eq!(stage.receiver.lines("slack"), ["🔴 Firing: Deployment #2 of Shop failed"]);
 }
 
 #[tokio::test]
