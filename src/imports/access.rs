@@ -559,6 +559,16 @@ fn called(target: &Access, uses: &Uses) -> HashMap<u32, u8> {
     called
 }
 
+/// The table whose policies say who may be in a private channel, as the agent makes it with the Data API
+/// (docs/data-api.md section 10), and not one of the project's under this name. It is in none of the restored schemas.
+const CHANNELS: &str = "n.nspname = 'realtime' AND c.relname = 'messages' \
+                        AND (SELECT o.rolsuper FROM pg_roles o WHERE o.oid = n.nspowner)";
+
+/// The source's or the platform's own, which the source's policies are for.
+fn is_channels(schema: &str, table: &str) -> bool {
+    (schema, table) == ("realtime", "messages")
+}
+
 /// An object as a statement and as the report names it.
 struct Named {
     written: String,
@@ -571,11 +581,17 @@ impl<S: Stream, T: Stream> Restorer<'_, S, T> {
         format!("n.nspname = ANY (ARRAY[{}]::text[])", names.join(", "))
     }
 
+    /// The tables in them, and the platform's of the channels: what its policies call is open to visitors, too.
+    fn restored_tables(&self) -> String {
+        format!("({} OR ({CHANNELS}))", self.restored())
+    }
+
     async fn look(&mut self) -> Result<Access, JobError> {
         let ask_for = Questions::about(&self.restored());
+        let tables = Questions::about(&self.restored_tables()).relations;
         Ok(Access {
             schemas: ask(self.dst, &ask_for.schemas).await?,
-            relations: ask(self.dst, &ask_for.relations).await?,
+            relations: ask(self.dst, &tables).await?,
             routines: ask(self.dst, &ask_for.routines).await?,
             sequences: ask(self.dst, &ask_for.sequences).await?,
         })
@@ -588,7 +604,7 @@ impl<S: Stream, T: Stream> Restorer<'_, S, T> {
         let source = cat.access.reached(api);
         let made = self.look().await?;
         self.take_all(&source, &made, api).await?;
-        let shut = self.policies(cat).await?;
+        let shut = self.policies(cat, &made).await?;
         for t in cat.tables.iter().filter(|t| t.rls) {
             if self.table_exists(&t.schema, &t.name) {
                 let name = qualified(&t.schema, &t.name);
@@ -596,7 +612,7 @@ impl<S: Stream, T: Stream> Restorer<'_, S, T> {
             }
         }
         self.give(&source, &made, &shut, api).await?;
-        let found: Vec<UsesRow> = ask(self.dst, &uses_question(&self.restored())).await?;
+        let found: Vec<UsesRow> = ask(self.dst, &uses_question(&self.restored_tables())).await?;
         let uses: Uses = found.into_iter().map(|row| (row.relation, row.uses)).collect();
         let open = self.look().await?;
         self.switch_on(&source, &open, &uses, api).await?;
@@ -648,20 +664,39 @@ impl<S: Stream, T: Stream> Restorer<'_, S, T> {
         Ok(())
     }
 
-    /// The policies, as they are at the source. Answers the tables that stay closed to visitors, because one that speaks
-    /// of them is missing: without a restrictive one they would see more.
-    async fn policies(&mut self, cat: &Catalog) -> Result<HashSet<(String, String)>, JobError> {
+    /// The policies, as they are at the source, also those of the private channels. Answers the tables that stay closed
+    /// to visitors, because one that speaks of them is missing: without a restrictive one they would see more.
+    async fn policies(&mut self, cat: &Catalog, made: &Access) -> Result<HashSet<(String, String)>, JobError> {
+        let channels = made.relations.iter().any(|r| !r.new && is_channels(&r.schema, &r.name));
         let mut shut = HashSet::new();
         for (i, p) in cat.policies.iter().enumerate() {
             let roles = named_in(p);
+            let visitors = p.everybody || VISITORS.iter().any(|r| roles & (1 << r) != 0);
+            let of_channels = is_channels(&p.schema, &p.table);
             let made = if !p.everybody && roles == 0 {
                 Ok("not_needed")
-            } else if !self.table_exists(&p.schema, &p.table) {
+            } else if !(self.table_exists(&p.schema, &p.table) || (channels && of_channels)) {
                 Err("its table is not here".to_owned())
             } else if let Some(sql) = create_policy(p) {
-                self.exec(&sql).await?.map(|()| "created")
+                // That table was there before: one of an earlier import may stand on it.
+                let before = format!("DROP POLICY IF EXISTS {} ON {}", ident(&p.name), qualified(&p.schema, &p.table));
+                let steps = [before.as_str(), sql.as_str()];
+                let made = self.exec_all(if of_channels { &steps } else { &steps[1..] }).await?;
+                self.channels |= of_channels && made.is_ok();
+                made.map(|()| "created")
             } else {
                 Err("it is for an unknown command".to_owned())
+            };
+            // It does not wait for the rights of its table, which visitors have already.
+            let made = match made {
+                Err(message) if channels && of_channels && visitors && !p.permissive => {
+                    self.must("REVOKE ALL ON realtime.messages FROM anon, authenticated").await?;
+                    Err(format!(
+                        "{message}. Private channels are closed until it is there; then GRANT SELECT, INSERT, UPDATE ON \
+                         realtime.messages TO anon, authenticated"
+                    ))
+                }
+                made => made,
             };
             let counts = &mut self.report.rls.policy_counts;
             let (status, error) = match made {
@@ -675,7 +710,7 @@ impl<S: Stream, T: Stream> Restorer<'_, S, T> {
                 }
                 Err(message) => {
                     counts.failed += 1;
-                    if p.everybody || VISITORS.iter().any(|r| roles & (1 << r) != 0) {
+                    if visitors {
                         shut.insert((p.schema.clone(), p.table.clone()));
                     }
                     self.report.fail("policy", format!("{}.{}.{}", p.schema, p.table, p.name), &message);

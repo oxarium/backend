@@ -255,8 +255,9 @@ pub fn locks(cat: &Catalog) -> usize {
     let sequences = cat.sequences.iter().filter(|s| here(&s.schema)).count();
     let types = cat.types.iter().filter(|t| t.kind == "e" && here(&t.schema)).count();
     let functions = cat.functions.iter().filter(|f| supported_function(f) && here(&f.schema)).count();
-    // Two sequences and a function for each, where Realtime is on.
-    let told = 3 * cat.realtime.len();
+    // Two sequences and a function for each, where Realtime is on. And the table of the channels with the function that
+    // its policies ask.
+    let told = 3 * cat.realtime.len() + 2 * usize::from(cat.policies.iter().any(|p| p.schema == "realtime"));
     let stores = tables.sum::<usize>() + views.sum::<usize>() + constraints.sum::<usize>() + indexes + sequences;
     let extensions = cat.extensions.iter().filter(|e| made_here(e)).count() * EXTENSION_LOCKS;
     schemas.len() + stores + types + functions + told + extensions + OTHER_LOCKS
@@ -367,12 +368,23 @@ pub struct Restorer<'a, S, T> {
     created: HashSet<(String, String)>,
     /// The functions that came, by their oid at the source.
     pub(super) functions: HashSet<u32>,
+    /// Policies of private channels came.
+    pub(super) channels: bool,
 }
 
 impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
     pub fn new(src: &'a mut PgConn<S>, dst: &'a mut PgConn<T>, report: DatabaseReport) -> Self {
         let schemas = report.schemas.iter().cloned().collect();
-        Self { src, dst, report, schemas, moved: Moved::default(), created: HashSet::new(), functions: HashSet::new() }
+        Self {
+            src,
+            dst,
+            report,
+            schemas,
+            moved: Moved::default(),
+            created: HashSet::new(),
+            functions: HashSet::new(),
+            channels: false,
+        }
     }
 
     /// One statement under a savepoint: `Ok(Ok(()))`, or the server's
@@ -382,7 +394,7 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
     }
 
     /// [`Self::exec`] of statements that go together.
-    async fn exec_all(&mut self, statements: &[&str]) -> Result<Result<(), String>, JobError> {
+    pub(super) async fn exec_all(&mut self, statements: &[&str]) -> Result<Result<(), String>, JobError> {
         let written: Vec<Cow<'_, str>> = statements.iter().map(|sql| self.moved.written(sql)).collect();
         let mut step = vec!["SAVEPOINT oxa_step"];
         step.extend(written.iter().map(|sql| &**sql));

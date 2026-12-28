@@ -559,7 +559,6 @@ async fn nobody_gets_more_and_whoever_gets_less_is_told() {
     sides.drop().await;
 }
 
-/// The platform gives nothing by itself, but the project may have told Postgres to: that ends the restore too.
 /// The tables whose changes the source's Realtime tells are told here too, once the project has it on.
 #[tokio::test]
 async fn the_tables_of_realtime_come_along() {
@@ -597,10 +596,118 @@ async fn the_tables_of_realtime_come_along() {
     }
 }
 
+/// The channels of a project as Supabase's guide writes their policies: who is a member hears and is seen, who may
+/// write sends, and a trigger tells of each letter.
+const CHANNELS: &str = r#"
+CREATE SCHEMA realtime; GRANT USAGE ON SCHEMA realtime TO PUBLIC;
+CREATE FUNCTION realtime.topic() RETURNS text LANGUAGE sql STABLE
+    AS $$ SELECT nullif(current_setting('realtime.topic', true), '') $$;
+CREATE FUNCTION realtime.broadcast_changes(topic_name text, event_name text, operation text, table_name text,
+    table_schema text, new record, old record, level text DEFAULT 'ROW') RETURNS void LANGUAGE plpgsql AS 'BEGIN END';
+CREATE TABLE realtime.messages (topic text NOT NULL, extension text NOT NULL, payload jsonb, event text,
+    private boolean DEFAULT false, inserted_at timestamp NOT NULL DEFAULT now()) PARTITION BY RANGE (inserted_at);
+ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+CREATE TABLE public.members (room text, who uuid, writes boolean NOT NULL, PRIMARY KEY (room, who));
+ALTER TABLE public.members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON public.members FOR SELECT TO authenticated USING (who = auth.uid());
+CREATE FUNCTION public.writes(room text) RETURNS boolean LANGUAGE sql STABLE SET search_path = ''
+    AS $$ SELECT EXISTS (SELECT 1 FROM public.members m WHERE m.room = writes.room AND m.who = auth.uid() AND m.writes) $$;
+CREATE FUNCTION public.unasked() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1';
+CREATE POLICY "members read" ON realtime.messages FOR SELECT TO authenticated
+    USING (extension IN ('broadcast', 'presence') AND EXISTS (SELECT 1 FROM public.members m
+           WHERE m.room = (SELECT realtime.topic()) AND m.who = (SELECT auth.uid())));
+CREATE POLICY "writers write" ON realtime.messages FOR INSERT TO authenticated
+    WITH CHECK (extension = 'broadcast' AND public.writes((SELECT realtime.topic())));
+CREATE TABLE public.letters (id int PRIMARY KEY);
+CREATE FUNCTION public.told() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+BEGIN
+    PERFORM realtime.broadcast_changes('hall', TG_OP, TG_OP, TG_TABLE_NAME, TG_TABLE_SCHEMA, NEW, OLD);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER told AFTER INSERT ON public.letters FOR EACH ROW EXECUTE FUNCTION public.told();
+"#;
+
+#[tokio::test]
+async fn the_policies_of_private_channels_come_along() {
+    let members = format!(
+        "{CHANNELS} INSERT INTO public.members VALUES ('hall', '{ADA}', true), ('hall', '{BOB}', false), ('desk', '{ADA}', false);"
+    );
+    let sides = Sides::start(&members).await;
+    let mut here = sides.superuser("dst").await;
+    let owner = format!("{}_dst", sides.name);
+    data_api::messages(&mut here, &owner).await;
+    // One of an earlier import.
+    let earlier = "CREATE POLICY \"members read\" ON realtime.messages FOR SELECT USING (true)";
+    run(&mut here, &format!("SET ROLE {owner}; {earlier}; RESET ROLE")).await;
+
+    let (report, _) = sides.import().await.unwrap();
+    assert_eq!(report.failed.len(), 0, "{:?}", report.failed);
+    assert_eq!(report.rls.policies.iter().filter(|p| p.status.as_deref() == Some("created")).count(), 3);
+    let unmet: Vec<_> = report.unmet.iter().map(|u| (u.kind.as_str(), u.name.as_str())).collect();
+    assert_eq!(unmet, [("realtime_off", "realtime.messages")], "what the trigger calls is here");
+    let asked = |topic: &str| {
+        let kinds = "ARRAY['broadcast', 'presence']";
+        format!("SELECT realtime.authorize('{topic}', {kinds}, {kinds})::text")
+    };
+    for (who, topic, may) in [
+        (ADA, "hall", r#"{"read":["broadcast","presence"],"write":["broadcast"]}"#),
+        (BOB, "hall", r#"{"read":["broadcast","presence"],"write":[]}"#),
+        (ADA, "desk", r#"{"read":["broadcast","presence"],"write":[]}"#),
+        (BOB, "desk", r#"{"read":[],"write":[]}"#),
+    ] {
+        let said = ask(&mut here, ("authenticated", Some(who)), &asked(topic)).await.unwrap();
+        let plain = said[0].replace(' ', "");
+        assert_eq!(plain, may, "{who} in {topic}");
+    }
+    let nobody = ask(&mut here, ("anon", None), &asked("hall")).await.unwrap();
+    assert_eq!(nobody[0].replace(' ', ""), r#"{"read":[],"write":[]}"#);
+    // The function that a policy asks is open to those whom the policy names, and no other.
+    let on: Vec<_> = report.rls.functions.iter().filter(|f| f.state == "on").collect();
+    let on: Vec<_> = on.iter().map(|f| (f.name.as_str(), f.used_by.clone())).collect();
+    assert_eq!(on, [("writes", texts(&["realtime.messages"]))]);
+    here.close().await.ok();
+    sides.drop().await;
+}
+
+#[tokio::test]
+async fn a_policy_that_is_missing_opens_no_channel() {
+    // One that cannot come lets nobody in, or keeps somebody out.
+    let missing = |kind: &str| {
+        format!(
+            "{CHANNELS} CREATE POLICY lost ON realtime.messages AS {kind} FOR SELECT TO authenticated \
+             USING (storage.shared((SELECT realtime.topic())));"
+        )
+    };
+    let may = "SELECT has_table_privilege('authenticated', 'realtime.messages', 'SELECT')::text";
+    for (kind, open) in [("PERMISSIVE", "true"), ("RESTRICTIVE", "false")] {
+        let sides = Sides::start(&missing(kind)).await;
+        let mut here = sides.superuser("dst").await;
+        data_api::messages(&mut here, &format!("{}_dst", sides.name)).await;
+        let (report, _) = sides.import().await.unwrap();
+        let failed: Vec<_> = report.failed.iter().map(|f| (f.kind.as_str(), f.name.as_str())).collect();
+        assert_eq!(failed, [("policy", "realtime.messages.lost")]);
+        let says = report.failed[0].error.contains("then GRANT SELECT, INSERT, UPDATE ON realtime.messages");
+        assert_eq!(says, open == "false", "{}", report.failed[0].error);
+        let who: String = sqlx::query_scalar(may).fetch_one(&mut here).await.unwrap();
+        assert_eq!(who, open, "{kind}");
+        here.close().await.ok();
+        sides.drop().await;
+    }
+    // An agent that does not know private channels yet.
+    let sides = Sides::start(CHANNELS).await;
+    let (report, _) = sides.import().await.unwrap();
+    let failed: Vec<_> = report.failed.iter().map(|f| (f.name.as_str(), f.error.as_str())).collect();
+    let why = "its table is not here";
+    assert_eq!(failed, [("realtime.messages.members read", why), ("realtime.messages.writers write", why)]);
+    assert!(report.unmet.iter().all(|u| u.kind == "function"), "{:?}", report.unmet);
+    sides.drop().await;
+}
+
 fn texts(names: &[&str]) -> Vec<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
 
+/// The platform gives nothing by itself, but the project may have told Postgres to: that ends the restore too.
 #[tokio::test]
 async fn one_right_too_many_ends_the_restore() {
     let seed = "CREATE SCHEMA private; CREATE FUNCTION private.key() RETURNS text LANGUAGE sql AS $$ SELECT 'k' $$; \

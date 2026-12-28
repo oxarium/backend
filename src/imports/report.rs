@@ -307,8 +307,9 @@ pub struct RoleReport {
 /// Something that came and does not work here without a change, although no statement failed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unmet {
-    /// `auth_trigger` (a trigger on `auth.users`, which nothing would call here), `function`, or `realtime_off` (tables
-    /// whose changes nobody hears of while the project has Realtime off).
+    /// `auth_trigger` (a trigger on `auth.users`, which nothing would call here), `function`, or `realtime_off` (while
+    /// the project has Realtime off: the publication with the tables whose changes nobody hears of, or
+    /// `realtime.messages`, whose policies let nobody into a channel).
     pub kind: String,
     pub name: String,
     /// The function that the trigger called.

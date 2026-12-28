@@ -618,7 +618,9 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
                                         WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
                'using', pg_get_expr(p.polqual, p.polrelid), 'with_check', pg_get_expr(p.polwithcheck, p.polrelid)) \
              FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE {filter} ORDER BY n.nspname, c.relname, p.polname"
+             WHERE {filter} OR (n.nspname = 'realtime' AND c.relname = 'messages' \
+                                AND EXISTS (SELECT 1 FROM pg_proc f WHERE f.pronamespace = n.oid AND f.proname = 'topic')) \
+             ORDER BY n.nspname, c.relname, p.polname"
         ),
     )
     .await?;
