@@ -14,10 +14,10 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until, timeout};
 use uuid::Uuid;
 
-use crate::compute::terminal::Terminals;
+use crate::compute::terminal::{Expected, Stream, Terminals};
 use crate::crypto::{Aad, Sealed};
 use crate::domain::{Actor, CommandKind};
 use crate::effects::Effects;
@@ -25,7 +25,7 @@ use crate::error::{AppError, AppResult};
 use crate::fleet::model::{DesiredOperation, OperationReport, ReportedOperationState};
 use crate::http::inflight::Slot;
 use crate::repo::audit::Resource;
-use crate::repo::commands::{Changed, CommandRow, News, OpenCommand, Params, RanOn, Reported, Secret, Which};
+use crate::repo::commands::{Changed, CommandRow, News, OpenCommand, Params, RanOn, Reported, Secret, Told, Which};
 use crate::repo::{self};
 use crate::service::AuditCtx;
 use crate::state::AppState;
@@ -35,9 +35,12 @@ const OUTPUT_MAX: usize = 64 * 1024;
 /// So many calls wait for one command. One more is answered with what is known.
 const WAITING_MAX: usize = 8;
 /// A call that waits looks for itself so often: a wake-up can get lost.
-pub const LOOK_AGAIN: Duration = Duration::from_secs(3);
+const LOOK_AGAIN: Duration = Duration::from_secs(3);
 /// The word for an end that nobody can say more of.
 pub const UNKNOWN_END: &str = "unknown_end";
+
+/// A server that has just asked for a stream has it by then.
+const UPGRADES_WITHIN: Duration = Duration::from_secs(5);
 
 /// The commands that calls of this process wait for, and its terminals.
 #[derive(Default)]
@@ -64,6 +67,75 @@ impl Exec {
         for news in ids.iter().filter_map(|id| waiting.get(id)) {
             news.send_replace(());
         }
+    }
+}
+
+/// The stream of an operation that its server has still to open.
+pub struct Coming {
+    /// Of the operation.
+    pub id: Uuid,
+    expected: Expected,
+    /// Its server has reported something of it.
+    news: Option<watch::Receiver<()>>,
+    until: Instant,
+}
+
+/// Why there is no stream.
+pub enum NoStream {
+    /// Nothing has begun, and nothing will.
+    NotStarted,
+    /// The operation has ended before.
+    Ended(Told),
+    /// What it belongs to is deleted, and it with that.
+    Gone,
+    /// It may have begun.
+    Lost,
+}
+
+impl Coming {
+    /// Its server is only told of the operation afterwards: it may ask for the stream at once.
+    pub fn new(state: &AppState, node_id: Uuid, until: Instant) -> Self {
+        let (id, exec) = (Uuid::now_v7(), &state.compute.exec);
+        Self { id, expected: exec.terminals.expect(id, node_id), news: exec.follow(id), until }
+    }
+
+    pub async fn opened(&mut self, state: &AppState) -> Result<Stream, NoStream> {
+        loop {
+            let now = Instant::now();
+            if now >= self.until {
+                // A server asks for the stream before it starts anything, and from now on it asks in vain.
+                if self.expected.give_up() {
+                    return Err(NoStream::NotStarted);
+                }
+                return match timeout(UPGRADES_WITHIN, &mut self.expected.stream).await {
+                    Ok(Ok(stream)) => Ok(stream),
+                    _ => Err(NoStream::Lost),
+                };
+            }
+            let news = self.news.as_mut();
+            let news = async move {
+                match news {
+                    Some(news) => news.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                stream = &mut self.expected.stream => return stream.map_err(|_| NoStream::Lost),
+                _ = news => {}
+                () = sleep_until(self.until.min(now + LOOK_AGAIN)) => {}
+            }
+            match repo::commands::told(&state.db, self.id).await {
+                Ok(Some(told)) if !told.ended => {}
+                Ok(Some(told)) => return Err(NoStream::Ended(told)),
+                Ok(None) => return Err(NoStream::Gone),
+                Err(err) => tracing::warn!(command = %self.id, error = %err, "looking at an operation failed"),
+            }
+        }
+    }
+
+    /// From now on its server asks in vain, and starts nothing.
+    pub fn give_up(&self) {
+        self.expected.give_up();
     }
 }
 
