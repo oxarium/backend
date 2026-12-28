@@ -41,12 +41,19 @@ pub enum Full {
     Room,
 }
 
-/// The rooms of a project, by topic.
+/// By what a room is known. A private channel is another one than the public one of the same topic.
+#[derive(Debug, Clone, Copy)]
+pub struct Name<'a> {
+    pub topic: &'a str,
+    pub private: bool,
+}
+
+/// The rooms of a project by topic: the public ones, and the private ones.
 #[derive(Default)]
-pub struct Rooms(Mutex<HashMap<Box<str>, Room>>);
+pub struct Rooms(Mutex<[HashMap<Box<str>, Room>; 2]>);
 
 impl Rooms {
-    fn lock(&self) -> MutexGuard<'_, HashMap<Box<str>, Room>> {
+    fn lock(&self) -> MutexGuard<'_, [HashMap<Box<str>, Room>; 2]> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -69,7 +76,9 @@ struct Room {
 
 struct Member {
     wire: Arc<Wire>,
-    /// Whether it wants to know who is there.
+    /// Whether it may hear what is sent there. In a private channel somebody may be who only sees who is there.
+    hears: bool,
+    /// Whether it wants to know who is there, and may.
     watches: bool,
     person: Option<Arc<Person>>,
 }
@@ -90,15 +99,22 @@ struct Person {
 pub struct Seat {
     place: Arc<Place>,
     pub topic: Box<str>,
+    pub private: bool,
     /// By what the client knows this channel from the ones of the same name before it.
     pub join_ref: Option<Box<str>>,
     wire: Arc<Wire>,
     _charge: Charge,
 }
 
+impl Seat {
+    pub fn name(&self) -> Name<'_> {
+        Name { topic: &self.topic, private: self.private }
+    }
+}
+
 impl Drop for Seat {
     fn drop(&mut self) {
-        self.place.leave(&self.topic, &self.wire);
+        self.place.leave(self.name(), &self.wire);
     }
 }
 
@@ -183,17 +199,17 @@ fn by_key<'a>(to: &mut String, people: impl Iterator<Item = &'a Arc<Person>>, ru
 }
 
 impl Place {
-    /// Lets a socket into the room of `topic`. The first that it hears there is `welcome`, and then who is there, if it
-    /// `watches`.
+    /// Lets a socket into a room, where it `hears` what is sent. The first that it hears there is `welcome`, and then who
+    /// is there, if it `watches`.
     pub fn enter(
         self: &Arc<Self>,
-        (topic, join_ref): (&str, Option<&str>),
+        (Name { topic, private }, join_ref): (Name<'_>, Option<&str>),
         wire: &Arc<Wire>,
-        watches: bool,
+        (hears, watches): (bool, bool),
         welcome: Frame,
     ) -> Result<Seat, Full> {
         let charge = self.now(MEMBER + topic.len()).ok_or(Full::Memory)?;
-        let mut rooms = self.rooms.lock();
+        let rooms = &mut self.rooms.lock()[usize::from(private)];
         // Nobody is known in a room that is not there yet.
         let state = match rooms.get(topic).filter(|_| watches) {
             Some(room) => Some(self.state((join_ref, topic), room, wire.out.version)?),
@@ -205,13 +221,29 @@ impl Place {
             wire.out.push(&state);
         }
         let room = rooms.entry(topic.into()).or_insert_with(Room::new);
-        room.members.push(Member { wire: wire.clone(), watches, person: None });
+        room.members.push(Member { wire: wire.clone(), hears, watches, person: None });
         let join_ref = join_ref.map(Into::into);
-        Ok(Seat { place: self.clone(), topic: topic.into(), join_ref, wire: wire.clone(), _charge: charge })
+        Ok(Seat { place: self.clone(), topic: topic.into(), private, join_ref, wire: wire.clone(), _charge: charge })
     }
 
-    fn leave(self: &Arc<Self>, topic: &str, wire: &Wire) {
-        let mut rooms = self.rooms.lock();
+    /// Whoever sits there may do other things than before. If they may see now who is there, and want to, they are told.
+    pub fn may(&self, seat: &Seat, (hears, watches): (bool, bool)) -> Result<(), Full> {
+        let rooms = &mut self.rooms.lock()[usize::from(seat.private)];
+        let Some(room) = rooms.get_mut(&seat.topic) else { return Ok(()) };
+        let Some(before) = room.member(&seat.wire).map(|member| member.watches) else { return Ok(()) };
+        if watches && !before {
+            let of = (seat.join_ref.as_deref(), &*seat.topic);
+            seat.wire.out.push(&self.state(of, room, seat.wire.out.version)?);
+        }
+        if let Some(member) = room.member(&seat.wire) {
+            (member.hears, member.watches) = (hears, watches);
+        }
+        Ok(())
+    }
+
+    fn leave(self: &Arc<Self>, name: Name<'_>, wire: &Wire) {
+        let topic = name.topic;
+        let rooms = &mut self.rooms.lock()[usize::from(name.private)];
         let Some(room) = rooms.get_mut(topic) else { return };
         let Some(at) = room.members.iter().position(|m| m.wire.id == wire.id) else { return };
         let member = room.members.swap_remove(at);
@@ -219,14 +251,21 @@ impl Place {
             rooms.remove(topic);
         } else if let Some(person) = member.person {
             room.without(person);
-            self.changed(topic, room);
+            self.changed(name, room);
         }
     }
 
-    /// Whoever sits there says that they are there, or says something else than before.
-    pub fn track(self: &Arc<Self>, seat: &Seat, key: &Arc<str>, says: &str, done: Frame) -> Result<(), Full> {
+    /// Whoever sits there says that they are there, or says something else than before. From then on they know who else
+    /// is, if they may.
+    pub fn track(
+        self: &Arc<Self>,
+        seat: &Seat,
+        (key, says): (&Arc<str>, &str),
+        may_watch: bool,
+        done: Frame,
+    ) -> Result<(), Full> {
         let (topic, out) = (&*seat.topic, &seat.wire.out);
-        let mut rooms = self.rooms.lock();
+        let rooms = &mut self.rooms.lock()[usize::from(seat.private)];
         let Some(room) = rooms.get_mut(topic) else { return Ok(()) };
         let (people, said) = (room.people, room.said);
         let Some(member) = room.member(&seat.wire) else { return Ok(()) };
@@ -242,13 +281,13 @@ impl Place {
         let charge = self.now(PERSON + key.len() + says.len()).ok_or(Full::Memory)?;
         // Whoever says that they are there wants to know who else is.
         let of = (seat.join_ref.as_deref(), topic);
-        let state = if watched { None } else { Some(self.state(of, room, out.version)?) };
+        let state = if watched || !may_watch { None } else { Some(self.state(of, room, out.version)?) };
         out.say(done);
         if let Some(state) = state {
             out.push(&state);
         }
         let old = room.member(&seat.wire).and_then(|member| {
-            member.watches = true;
+            member.watches |= may_watch;
             member.person.take()
         });
         let before = old.and_then(|old| room.without(old));
@@ -260,18 +299,18 @@ impl Place {
         if let Some(member) = room.member(&seat.wire) {
             member.person = Some(person);
         }
-        self.changed(topic, room);
+        self.changed(seat.name(), room);
         Ok(())
     }
 
     /// Whoever sits there does not want to be seen any more.
     pub fn untrack(self: &Arc<Self>, seat: &Seat, done: Frame) {
-        let mut rooms = self.rooms.lock();
+        let rooms = &mut self.rooms.lock()[usize::from(seat.private)];
         seat.wire.out.say(done);
         let Some(room) = rooms.get_mut(&seat.topic) else { return };
         if let Some(person) = room.member(&seat.wire).and_then(|member| member.person.take()) {
             room.without(person);
-            self.changed(&seat.topic, room);
+            self.changed(seat.name(), room);
         }
     }
 
@@ -291,7 +330,7 @@ impl Place {
 
     /// It is known now that something changed in `room`: its members hear of it at once, or together with what changes
     /// next.
-    fn changed(self: &Arc<Self>, topic: &str, room: &mut Room) {
+    fn changed(self: &Arc<Self>, Name { topic, private }: Name<'_>, room: &mut Room) {
         if room.awaited {
             return;
         }
@@ -309,7 +348,7 @@ impl Place {
         runtime.spawn(async move {
             loop {
                 tokio::time::sleep_until(at).await;
-                let mut rooms = place.rooms.lock();
+                let rooms = &mut place.rooms.lock()[usize::from(private)];
                 let Some(room) = rooms.get_mut(&topic) else { return };
                 at = Instant::now() + room.pause();
                 if place.tell(&topic, room) {
@@ -349,16 +388,28 @@ impl Place {
         true
     }
 
-    /// Sends something to everybody in the room of `topic` but `except`. `form` makes it for those who speak a version;
-    /// `None`: it has no words for it.
+    /// Whether anybody is in this room.
+    pub fn is_met(&self, name: Name<'_>) -> bool {
+        self.rooms.lock()[usize::from(name.private)].contains_key(name.topic)
+    }
+
+    /// Those who hear what is sent in a room, and have no room for `len` bytes more now.
+    pub fn behind(&self, name: Name<'_>, len: usize) -> Vec<Arc<Wire>> {
+        let rooms = &self.rooms.lock()[usize::from(name.private)];
+        let members = rooms.get(name.topic).into_iter().flat_map(|room| &room.members);
+        members.filter(|m| m.hears && !m.wire.out.has_room(len)).map(|m| m.wire.clone()).collect()
+    }
+
+    /// Sends something to everybody in a room who may hear it, but not to `except`. `form` makes it for those who speak a
+    /// version; `None`: it has no words for it.
     pub async fn broadcast(
         &self,
-        topic: &str,
+        Name { topic, private }: Name<'_>,
         except: Option<&Wire>,
         form: impl Fn(Version) -> Option<Frame>,
     ) -> Result<(), Full> {
-        let hears = |member: &Member| except.is_none_or(|wire| wire.id != member.wire.id);
-        let (members, (one, two)) = match self.rooms.lock().get(topic) {
+        let hears = |member: &Member| member.hears && except.is_none_or(|wire| wire.id != member.wire.id);
+        let (members, (one, two)) = match self.rooms.lock()[usize::from(private)].get(topic) {
             Some(room) => (room.members.len(), room.forms(hears)),
             None => return Ok(()),
         };
@@ -370,7 +421,7 @@ impl Place {
         self.pace(members).await?;
         let charge = self.soon(Message::weight(&one, &two)).await.ok_or(Full::Memory)?;
         let message = Message::new(one, two, charge);
-        if let Some(room) = self.rooms.lock().get(topic) {
+        if let Some(room) = self.rooms.lock()[usize::from(private)].get(topic) {
             for member in room.members.iter().filter(|member| hears(member)) {
                 member.wire.out.push(&message);
             }
@@ -401,7 +452,8 @@ mod tests {
         fn comes(realtime: &Arc<Realtime>, watches: bool) -> Self {
             let wire = Arc::new(Wire::new(realtime, Version::Two, None));
             let admitted = admitted(realtime, &wire).unwrap();
-            let seat = admitted.place.enter(("t", None), &wire, watches, Self::done()).unwrap();
+            let name = Name { topic: "t", private: false };
+            let seat = admitted.place.enter((name, None), &wire, (true, watches), Self::done()).unwrap();
             Self { seat, admitted }
         }
 
@@ -410,7 +462,7 @@ mod tests {
         }
 
         fn tracks(&self, key: &str, says: &str) -> Result<(), Full> {
-            self.admitted.place.track(&self.seat, &key.into(), says, Self::done())
+            self.admitted.place.track(&self.seat, (&key.into(), says), true, Self::done())
         }
 
         fn untracks(&self) {
