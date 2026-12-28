@@ -149,6 +149,19 @@ async fn end_overdue(state: &AppState, only: Option<Uuid>) -> AppResult<()> {
     effects.commit(state, tx).await
 }
 
+/// When the console starts. What all of them may have together may be another number now, and a server hears of that
+/// only with a desired state that is newer than the one it has.
+pub async fn startup(state: &AppState) -> AppResult<()> {
+    let nodes = nodes_of(&repo::sandboxes::open(&state.db, Which::All).await?);
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let mut tx = state.db.begin().await?;
+    repo::fleet::lock_nodes(&mut tx, &nodes).await?;
+    let bumped = repo::fleet::bump_generations(&mut tx, &nodes, false).await?;
+    Effects { bumped, ..Effects::default() }.commit(state, tx).await
+}
+
 /// Every minute ([`crate::compute::maintenance`]).
 pub async fn maintenance(state: &AppState) {
     let swept = async {
