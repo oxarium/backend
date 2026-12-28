@@ -1,0 +1,35 @@
+{
+  "about": "What the clients of compare.mjs hear from this service and from Supabase's own server (v2.196.3) that is not the same, and why.",
+  "differences": [
+    {
+      "step": "presence that nobody asked for: {\"type\":\"presence\",\"event\":\"track\",\"payload\":{\"at\":1}}",
+      "reason": "Whoever says that they are there without having asked for presence hears here of themselves once, with the change, and there twice: with the state and with the change.",
+      "ours": {"result": null, "heard": {"socket": [["1", "2", "realtime:room", "phx_reply", {"response": {}, "status": "ok"}], ["1", null, "realtime:room", "presence_state", {"same": {"metas": [{"at": 2, "phx_ref": "<ref>"}]}}], [null, null, "realtime:room", "presence_diff", {"joins": {"<uuid>": {"metas": [{"at": 1, "phx_ref": "<ref>"}]}}, "leaves": {}}]]}},
+      "theirs": {"result": null, "heard": {"socket": [["1", "2", "realtime:room", "phx_reply", {"response": {}, "status": "ok"}], ["1", null, "realtime:room", "presence_state", {"<uuid>": {"metas": [{"at": 1, "phx_ref": "<ref>"}]}, "same": {"metas": [{"at": 2, "phx_ref": "<ref>"}]}}], [null, null, "realtime:room", "presence_diff", {"joins": {"<uuid>": {"metas": [{"at": 1, "phx_ref": "<ref>"}]}}, "leaves": {}}]]}}
+    },
+    {
+      "step": "handshakes: an unknown key",
+      "reason": "A key of a project is no JWT here. No client reads this text: a browser says only that the socket did not open.",
+      "ours": {"result": [401, {"error": "Invalid API key or token"}], "heard": {}},
+      "theirs": {"result": [401, {"error": "The token provided is not a valid JWT"}], "heard": {}}
+    },
+    {
+      "step": "handshakes: a token of somebody else",
+      "reason": "A socket opens with a key of the project. No client reads this text: a browser says only that the socket did not open.",
+      "ours": {"result": [401, {"error": "Invalid API key or token"}], "heard": {}},
+      "theirs": {"result": [401, {"error": "Failed to validate JWT signature"}], "heard": {}}
+    },
+    {
+      "step": "handshakes: an unknown version",
+      "reason": "It says why.",
+      "ours": {"result": [403, {"error": "This version of the protocol is not known here"}], "heard": {}},
+      "theirs": {"result": [403, null], "heard": {}}
+    },
+    {
+      "step": "messages over HTTP: no key",
+      "reason": "It says what is wrong with the key.",
+      "ours": {"result": [401, {"message": "Invalid API key or token"}], "heard": {}},
+      "theirs": {"result": [401, {"message": "Unauthorized"}], "heard": {}}
+    }
+  ]
+}

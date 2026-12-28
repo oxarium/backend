@@ -334,6 +334,67 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # Realtime beside Supabase's own server: the same clients to both, and what they hear compared
+  # (data/conformance/realtime).
+  data-realtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      REALTIME_IMAGE: supabase/realtime:v2.196.3@sha256:054530c4db95d4d16dee2e2a82d13cf8bd5dc9ae4f338206a6069750b10f9ede
+      POSTGRES_IMAGE: supabase/postgres:17.12.0.013@sha256:1609fec2bcbc10119c7d67684ac7f8e673c32eab4abdf04e3603bb6cfe844138
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: data
+      - name: The clients and the keys
+        run: |
+          npm ci --prefix data/conformance/realtime --ignore-scripts --no-audit --no-fund
+          mkdir "$RUNNER_TEMP/realtime"
+          node data/conformance/realtime/keys.mjs "$RUNNER_TEMP/realtime"
+          echo '127.0.0.1 bench.local realtime-dev.localhost' | sudo tee -a /etc/hosts
+      # It tells of who is there every 100 ms instead of every 1.5 s, and does not wait before it says no.
+      - name: Supabase's server
+        run: |
+          docker network create supabase
+          docker run -d --name db --network supabase -e POSTGRES_PASSWORD=postgres \
+            "$POSTGRES_IMAGE" postgres -c config_file=/etc/postgresql/postgresql.conf
+          for _ in $(seq 1 60); do
+            docker exec -e PGPASSWORD=postgres db psql -qh 127.0.0.1 -U supabase_admin -d postgres \
+              -c 'CREATE SCHEMA IF NOT EXISTS _realtime' > /dev/null 2>&1 && break
+            sleep 1
+          done
+          docker run -d --name realtime --network supabase -p 127.0.0.1:4000:4000 \
+            -e PORT=4000 -e APP_NAME=realtime -e SEED_SELF_HOST=true -e RLIMIT_NOFILE=10000 \
+            -e DB_HOST=db -e DB_PORT=5432 -e DB_USER=supabase_admin -e DB_PASSWORD=postgres -e DB_NAME=postgres \
+            -e DB_AFTER_CONNECT_QUERY='SET search_path TO _realtime' -e DB_ENC_KEY=supabaserealtime \
+            -e API_JWT_SECRET=a-secret-of-a-test-with-32-characters -e METRICS_JWT_SECRET=a-secret-of-a-test \
+            -e API_JWT_JWKS="$(cat "$RUNNER_TEMP/realtime/jwks.json")" \
+            -e SECRET_KEY_BASE="$(openssl rand -hex 32)" -e RELEASE_COOKIE="$(openssl rand -hex 28)" \
+            -e ERL_AFLAGS='-proto_dist inet_tcp' -e GEN_RPC_SOCKET_IP=127.0.0.1 -e CLUSTER_STRATEGIES= \
+            -e PRESENCE_BROADCAST_PERIOD_IN_MS=100 -e CLIENT_PRESENCE_MAX_CALLS=100 \
+            -e CHANNEL_ERROR_BACKOFF_MS=1 -e CONNECT_ERROR_BACKOFF_MS=1 "$REALTIME_IMAGE"
+      - name: Build oxa-data
+        working-directory: data
+        run: cargo build --locked --example direct
+      - name: The same clients to both
+        run: |
+          OXA_DIRECT_JWKS="$RUNNER_TEMP/realtime/jwks.json" \
+            data/target/debug/examples/direct 127.0.0.1:1 authenticator 127.0.0.1:8080 1 public &
+          for _ in $(seq 1 90); do
+            curl -fs -o /dev/null http://127.0.0.1:4000/healthcheck &&
+              curl -fs -o /dev/null http://127.0.0.1:8080/healthz && break
+            sleep 1
+          done
+          node data/conformance/realtime/compare.mjs "$RUNNER_TEMP/realtime"
+      - name: What Supabase's server said
+        if: failure()
+        run: docker logs --tail 150 realtime 2>&1 | cut -c1-400
+
   analytics:
     # ci/data is the Data API crate's own branch: lint and data only.
     if: github.ref != 'refs/heads/ci/data'

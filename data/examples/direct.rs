@@ -1,9 +1,10 @@
-//! The HTTP server straight on a Postgres, for measuring it beside PostgREST (no DB router, no
-//! control plane: the snapshot is built here, the revocations are empty).
+//! The HTTP server straight on a Postgres, for measuring it beside PostgREST and comparing it with Supabase's
+//! Realtime (no DB router, no control plane: the snapshot is built here, the revocations are empty).
 //!
 //! `direct <postgres host:port> <login> <listen addr> <pool> <schema> [projects]`; requests need
 //! `Host: bench.local` and `apikey: bench`. With `projects` N above 1 there are N projects, the
-//! k-th (1 to N) on `Host: benchk.local` with `apikey: benchk`, reading the database `benchk`.
+//! k-th (1 to N) on `Host: benchk.local` with `apikey: benchk`, reading the database `benchk`. The file that
+//! `OXA_DIRECT_JWKS` names has the keys of access tokens.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -11,9 +12,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use oxa_data::Receive;
 use oxa_data::conn::{self, Conn, ConnError};
 use oxa_data::pool::Dial;
@@ -101,6 +99,9 @@ fn main() {
 async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schema: String, projects: usize) {
     let names: Vec<String> =
         if projects <= 1 { vec!["bench".to_owned()] } else { (1..=projects).map(|k| format!("bench{k}")).collect() };
+    let jwks = std::env::var_os("OXA_DIRECT_JWKS").map(|file| std::fs::read(file).unwrap());
+    let jwks =
+        jwks.map_or(json!([]), |jwks| serde_json::from_slice::<serde_json::Value>(&jwks).unwrap()["keys"].take());
     let databases: Vec<serde_json::Value> = names
         .iter()
         .map(|name| {
@@ -108,7 +109,8 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
                 "ref": name, "project_id": format!("p-{name}"), "environment_id": format!("e-{name}"),
                 "host": format!("{name}.local"), "path": "",
                 "issuer": format!("https://{name}.local/auth/v1"), "publishable_key": name, "secret_keys": [],
-                "jwks": [], "settings": { "schemas": [&schema], "max_rows": 1000, "anon_exact_count": true },
+                "jwks": jwks,
+                "settings": { "schemas": [&schema], "max_rows": 1000, "anon_exact_count": true, "realtime": true },
                 "memory_bytes": 1_073_741_824u64
             })
         })
@@ -125,20 +127,5 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
     service.set_routes(Routes::new(snapshot));
     let listener = oxa_data::listen(listen, Receive::here()).unwrap();
     eprintln!("direct: serving on {listen}");
-    loop {
-        let Ok((tcp, _)) = listener.accept().await else { continue };
-        let _ = tcp.set_nodelay(true);
-        let service = service.clone();
-        tokio::spawn(async move {
-            // As the server serves it: the answer charged until written, 30 s for a client to take it.
-            let tcp = service.stream(tcp);
-            let ledger = tcp.ledger();
-            let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                ledger.begins(&mut req);
-                let service = service.clone();
-                async move { service.handle(req).await }
-            });
-            let _ = http1::Builder::new().serve_connection(TokioIo::new(tcp), svc).await;
-        });
-    }
+    oxa_data::listener::serve(listener, service, std::future::pending()).await;
 }

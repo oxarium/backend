@@ -1,0 +1,8 @@
+{
+  "name": "oxa-data-conformance-realtime",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@supabase/realtime-js": "2.121.0"
+  }
+}
