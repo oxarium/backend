@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::access::Beside;
 use crate::built::{Built, SERVICES_MAX};
-use crate::file::File;
+use crate::env::Files;
+use crate::file::{self, File};
 use crate::finding::{Code, Finding, Place, shown};
 use crate::gives::{self, Gift};
 use crate::guess;
@@ -76,6 +77,7 @@ impl Default for Given<'_> {
         static PLACES: BTreeMap<String, Option<Reason>> = BTreeMap::new();
         static NAMES: BTreeMap<String, String> = BTreeMap::new();
         static IMAGES: BTreeMap<String, Image> = BTreeMap::new();
+        static HIDDEN: BTreeSet<String> = BTreeSet::new();
         Self {
             settings: None,
             catalogue: false,
@@ -89,6 +91,8 @@ impl Default for Given<'_> {
             addresses: &NAMES,
             images: &IMAGES,
             images_of: &IMAGES,
+            repository: None,
+            hidden: &HIDDEN,
         }
     }
 }
@@ -389,14 +393,19 @@ impl Plan {
         let mut errors: Vec<Finding> = refused.into_iter().collect();
         let all = values.all();
         let mut shape = Shape::of(text, &file, given, &all);
-        let names = shape.names();
+        let mut names = shape.names();
+        values.follow(&mut names);
         values.decide(&names);
         let any = shape.services.iter().any(|s| s.env_file);
-        let told = values.result(&names, any);
+        let mut told = values.result(&names, any);
+        if given.repository.is_some() {
+            profiles(&file, given, &mut told);
+        }
         shape.settled(given, &told, &names, any);
         errors.append(&mut shape.errors);
         let mut notes = std::mem::take(&mut shape.notes);
-        let built = Built::of(&shape, &values, given, &all, &mut notes, &mut errors);
+        let known = |name: &str| !given.hidden.contains(name) && !told.make.iter().any(|(made, _)| made == name);
+        let built = Built::of(&shape, (&values, &known), given, &all, &mut notes, &mut errors);
         let gives = given.settings.map_or(&[][..], |settings| &settings.gives[..]);
         let gives = gives::of(gives, &built.services, &values, &names, &mut errors);
 
@@ -433,6 +442,73 @@ impl Plan {
             addressed,
         })
     }
+}
+
+/// The files with variables that lie beside the file.
+pub(crate) fn files(tree: &Tree, given: &Given<'_>) -> Option<Files> {
+    let kept = |name: &str| given.kept.contains_key(name);
+    given.repository.map(|repository| Files::of(repository, file::names(tree), &file::env_files(tree), &kept))
+}
+
+/// The file, read with the values that its names have in the end.
+pub(crate) struct Reading<'g> {
+    pub file: File,
+    values: Values<'g>,
+    /// An answer stands where it cannot, so the file was read without any.
+    refused: Option<Finding>,
+}
+
+impl<'g> Reading<'g> {
+    pub fn of(text: &str, tree: &Tree, given: &'g Given<'g>, files: Option<&'g Files>) -> Result<Self, Finding> {
+        let read = |values: &Values<'_>, answered: bool| {
+            let value = |name: &str| values.value(name, answered);
+            let settled = |name: &str| values.settled(name, answered);
+            let beside = given.repository.zip(files);
+            let beside = beside.map(|(repository, files)| Beside { repository, files, settled: &settled });
+            File::read(tree, &value, beside)
+        };
+        let mut values = Values::new(given, files);
+        let file = match read(&values, false) {
+            Err(_) if values.without_profiles() => read(&values, false)?,
+            file => file?,
+        };
+        let shape = Shape::of(text, &file, given, &BTreeMap::new());
+        let first = shape.web.first().map(|web| web.service.as_str().into());
+        let mut names = shape.names();
+        values.follow(&mut names);
+        values.learn(&shape.services, first, &names);
+        // The file itself has been read already.
+        let (file, refused) = match read(&values, true) {
+            Ok(file) => (file, None),
+            Err(finding) => (read(&values, false)?, Some(finding)),
+        };
+        Ok(Self { file, values, refused })
+    }
+}
+
+/// Where each service has a profile, nothing starts by itself, and somebody has to say what does.
+fn profiles(file: &File, given: &Given<'_>, told: &mut values::Told) {
+    const NAME: &str = "COMPOSE_PROFILES";
+    let mut choices: Vec<String> = Vec::new();
+    for profile in file.services.iter().flat_map(|service| &service.profiles) {
+        if !choices.iter().any(|known| **known == **profile) {
+            choices.push(profile.to_string());
+        }
+    }
+    if choices.is_empty() || file.services.iter().any(|service| service.start == Start::Yes) {
+        return;
+    }
+    let answered = given.answers.get(NAME).or(given.kept.get(NAME)).is_some_and(|text| !text.is_empty());
+    told.wrong.push((NAME.into(), if answered { Wrong::Unfit } else { Wrong::Missing }));
+    told.questions.push(Question {
+        name: NAME.into(),
+        label: NAME.into(),
+        kind: Kind::Choice,
+        choices,
+        default: None,
+        optional: false,
+        generated: false,
+    });
 }
 
 /// In the order of the file, each one once: a shared volume says the same for all its services.
@@ -665,6 +741,7 @@ impl<'f> Shape<'f> {
             // Its image would not start without one either.
             let empty = matches!(database, Some(Postgres::Provided(access, _)) if access.password.is_empty());
             let name = postgres::password(service).filter(|_| empty).and_then(|v| v.open().next());
+            let name = name.filter(|name| !given.hidden.contains(*name));
             if let Some(name) = name.filter(|name| !told.wrong.iter().any(|(known, _)| known == name)) {
                 let message = "This is the password of a database, and it cannot be empty";
                 self.errors.push(open(format!("values.{name}"), message));

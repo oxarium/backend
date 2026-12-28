@@ -39,6 +39,7 @@ mod web;
 mod words;
 mod yaml;
 
+pub use dotenv::is_example;
 pub use finding::{Code, Finding, Place};
 pub use gives::Gift;
 pub use names::service_name;

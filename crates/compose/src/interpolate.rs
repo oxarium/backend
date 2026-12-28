@@ -29,6 +29,8 @@ pub(crate) enum How {
     Without,
     /// `environment: [NAME]` without a value: Compose leaves it out.
     Handed,
+    /// The example of a file with variables shows this text for it.
+    Example(String),
 }
 
 #[derive(Clone)]
@@ -289,7 +291,7 @@ mod tests {
                 let how = match &u.how {
                     How::Set => "set",
                     How::Missing => "missing",
-                    How::Default(text) | How::Required(text) => text,
+                    How::Default(text) | How::Required(text) | How::Example(text) => text,
                     How::Without => "without",
                     How::Handed => "handed",
                 };
