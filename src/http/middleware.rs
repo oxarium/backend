@@ -161,6 +161,9 @@ pub async fn csrf(State(state): State<AppState>, req: Request, next: Next) -> Re
         // A same-origin HTML form post (the hand-off page to GitHub): the
         // origin is checked, the content type is a form's.
         "/v1/admin/github/app/manifest" => origin_allowed(req.headers(), &state.csrf_origins),
+        path if takes_a_file(req.method(), path) => {
+            has_bearer(req.headers()) || origin_allowed(req.headers(), &state.csrf_origins)
+        }
         _ => has_bearer(req.headers()) || csrf_allowed(req.headers(), &state.csrf_origins),
     };
     if unsafe_method && !allowed {
@@ -205,6 +208,12 @@ pub async fn change_reason(req: Request, next: Next) -> Response {
     }
     let note = (note != crate::service::AgentNote::default()).then(|| std::sync::Arc::new(note));
     crate::service::with_change_reason(reason, crate::service::with_agent_note(note, next.run(req))).await
+}
+
+/// The bytes of a file may be of any type. No page sends a `PUT` elsewhere before it is told that it may, so the origin
+/// says enough.
+fn takes_a_file(method: &Method, path: &str) -> bool {
+    *method == Method::PUT && path.starts_with("/v1/sandboxes/") && path.ends_with("/files")
 }
 
 pub fn csrf_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
