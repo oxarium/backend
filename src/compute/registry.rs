@@ -37,7 +37,6 @@ pub const TOKEN_TTL_S: i64 = 300;
 /// Pull tokens in instance specs: a node may pull again after a restart
 /// without a new desired state.
 pub const NODE_TOKEN_TTL_S: i64 = 3600;
-pub const BUILD_PASSWORD_TTL_S: i64 = 3600;
 pub const USER_API: &str = "oxa";
 pub const USER_BUILD: &str = "oxa-build";
 const ISSUER: &str = "oxarium";
@@ -117,9 +116,9 @@ impl Signer {
         Ok(mac.finalize().into_bytes().into())
     }
 
-    /// The registry password of a build of `project_id`.
-    pub fn build_password(&self, project_id: Uuid) -> AppResult<String> {
-        let expires = OffsetDateTime::now_utc().unix_timestamp() + BUILD_PASSWORD_TTL_S;
+    /// The registry password of a build of `project_id`, for as long as it can take.
+    pub fn build_password(&self, project_id: Uuid, valid: Duration) -> AppResult<String> {
+        let expires = OffsetDateTime::now_utc().unix_timestamp().saturating_add_unsigned(valid.as_secs());
         let mut payload = project_id.as_bytes().to_vec();
         payload.extend_from_slice(&expires.to_be_bytes());
         let mac = self.build_mac(&payload)?;
@@ -569,8 +568,10 @@ mod tests {
     fn build_passwords_name_their_project_and_cannot_be_forged() {
         let signer = signer();
         let project = Uuid::now_v7();
-        let password = signer.build_password(project).unwrap_or_default();
+        let password = signer.build_password(project, Duration::from_secs(60)).unwrap_or_default();
         assert_eq!(signer.open_build_password(&password), Some(project));
+        let ended = signer.build_password(project, Duration::ZERO).unwrap_or_default();
+        assert_eq!(signer.open_build_password(&ended), None);
         let mut forged = password.clone();
         forged.pop();
         forged.push(if password.ends_with('A') { 'B' } else { 'A' });

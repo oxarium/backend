@@ -47,6 +47,8 @@ pub const UPLOAD_VALID: Duration = Duration::from_secs(15 * 60);
 const ARTIFACTS_UNPACKED_MAX: u64 = 16 << 20;
 /// URLs and tokens in a build spec live this long.
 const SPEC_VALID: Duration = Duration::from_secs(3600);
+/// What a compose file builds has this long together: its images come one after another.
+const COMPOSE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// A build waits this long for a node with room, from the end of the last one before it.
 const WAIT_FOR_NODE: time::Duration = time::Duration::minutes(10);
 /// After `timeout_s` the agent stops the build; this is how much longer the
@@ -254,7 +256,7 @@ async fn spec(
             "cpu_millis": l.cpu_millis, "memory_bytes": l.memory_bytes, "disk_bytes": l.disk_bytes, "pids": l.pids
         },
         "weights": { "cpu": l.weight, "io": l.weight },
-        "timeout_s": c.build_timeout.as_secs(),
+        "timeout_s": timeout(state, &b.source).as_secs(),
     });
     // An older agent refuses what it does not know.
     if builders::knows_git(node) {
@@ -283,7 +285,7 @@ fn fetched(report: Option<&Value>) -> bool {
 }
 
 /// The secret fields of one build: the source with what opens it, the push password and, where the builder uploads
-/// what it leaves behind, the URL for that, each good for an hour.
+/// what it leaves behind, the URL for that, each good for as long as it can take.
 async fn complete(state: &AppState, b: &InstanceBuild, spec: &mut Value) -> AppResult<()> {
     let bucket = bucket(state);
     if is_git(&b.source) {
@@ -293,7 +295,9 @@ async fn complete(state: &AppState, b: &InstanceBuild, spec: &mut Value) -> AppR
         let url = bucket.as_ref().ok_or_else(no_bucket)?.presign_get(key, SPEC_VALID);
         spec["source"]["url"] = json!(url.as_str());
     }
-    spec["push"]["token"] = json!(crate::compute::registry::signer(state).await?.build_password(b.project_id)?);
+    let valid = SPEC_VALID.max(2 * timeout(state, &b.source));
+    let signer = crate::compute::registry::signer(state).await?;
+    spec["push"]["token"] = json!(signer.build_password(b.project_id, valid)?);
     add_variables(state, b.environment_id, spec).await?;
     if let Some(key) = b.artifacts_key.as_deref() {
         let url = bucket.as_ref().ok_or_else(no_bucket)?.presign_put(key, None, SPEC_VALID);
@@ -428,7 +432,7 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     }
     let Some(b) = lock(&mut tx, deployment_id).await? else { return Ok(()) };
     let now = OffsetDateTime::now_utc();
-    let limit = time::Duration::seconds(i64::try_from(state.config.compute.build_timeout.as_secs()).unwrap_or(900));
+    let limit = time::Duration::seconds(i64::try_from(timeout(state, &b.source).as_secs()).unwrap_or(900));
     let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
     let mut bumped = Vec::new();
     // The images are taken and the deployment went on (fleet-protocol.md
@@ -459,6 +463,9 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
             // An older agent knows no Git but GitHub's, and the builder needs a bucket there.
             let any = bucket(state).is_some() && git::link_of(&b.source).is_none();
             nodes.retain(|node| any || builders::knows_git(node));
+            if compose_file(&b.source).is_some() {
+                nodes.retain(builders::knows_compose);
+            }
             if let Some((node, limits)) = builders::room(c, &nodes) {
                 let (node_id, location) = (node.id, builders::location(node));
                 let spec = spec(&mut tx, state, &b, node, &limits).await?;
