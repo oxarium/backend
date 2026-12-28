@@ -579,10 +579,9 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
             prefetch,
             sandboxes: crate::sandboxes::servers::for_all(
                 &state.config,
-                node.pool,
                 node.agent_version.as_deref(),
                 node.cannot_sandbox.as_deref(),
-                node.memory_bytes,
+                node.placeable_memory_bytes,
             )
             .ok()
             .map(|memory_bytes| SandboxesOfNode { memory_bytes }),
