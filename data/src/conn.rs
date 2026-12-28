@@ -8,6 +8,8 @@
 //! answer is charged and then read into a buffer of its own, an error is read for the beginnings of its
 //! fields, and what the answer does not need (a notice, a setting that changed) is read and dropped.
 
+use std::future::poll_fn;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,7 +27,7 @@ use tokio_rustls::client::TlsStream;
 
 use crate::Receive;
 use crate::budget::{Charge, PART, Patience, Room};
-use crate::pipeline::{Broken, Exchange, Own, Settings, Statement, Step};
+use crate::pipeline::{self, Broken, Exchange, Own, Read, Settings, Statement, Step};
 use crate::wire::{self, Fields, Message, Out, ServerError, WireError, frontend};
 
 #[derive(Debug)]
@@ -99,6 +101,27 @@ pub struct Outcome {
     pub dropped: Option<Dropped>,
     /// So many of them that the rest was left: the statement still runs, and the connection is of no use.
     pub left: bool,
+}
+
+/// What came of one of many reads ([`Conn::reads`]).
+#[derive(Debug)]
+pub enum Answer {
+    /// Its rows (`DataRow` bodies).
+    Rows(Vec<Bytes>),
+    Refused(Box<ServerError>),
+    /// There was no room for its rows.
+    Dropped,
+}
+
+/// What came of many reads.
+#[derive(Debug)]
+pub struct Reads {
+    pub answers: Vec<Answer>,
+    /// What the rows hold in the budget of bytes.
+    pub charge: Charge,
+    /// The connection may serve again.
+    pub clean: bool,
+    pub schema_changed: bool,
 }
 
 /// Why an answer's rows are not here though its statement ran.
@@ -380,6 +403,147 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         out.bound = x.bound;
         out.closed = x.closed;
         Ok(out)
+    }
+
+    /// Sends `out` and reads what comes back meanwhile: the server takes no more of it while its answers to the
+    /// beginning find no room.
+    async fn send_and_read(&mut self, out: Out<'_>, most: usize) -> Result<(), ConnError> {
+        let (stream, rbuf) = (&mut self.stream, &mut self.rbuf);
+        let mut pieces = out.pieces();
+        let mut piece: &[u8] = &[];
+        poll_fn(|cx| {
+            loop {
+                if piece.is_empty() {
+                    match pieces.next() {
+                        Some(next) => piece = next,
+                        None => return Pin::new(&mut *stream).poll_flush(cx),
+                    }
+                    continue;
+                }
+                match Pin::new(&mut *stream).poll_write(cx, piece) {
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
+                    Poll::Ready(Ok(n)) => {
+                        piece = &piece[n..];
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {}
+                }
+                if rbuf.len() > most {
+                    return Poll::Ready(Err(std::io::Error::other("too much came back at once")));
+                }
+                let mut chunk = [0; 4096];
+                let mut read = ReadBuf::new(&mut chunk);
+                match Pin::new(&mut *stream).poll_read(cx, &mut read) {
+                    Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                        return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
+                    }
+                    Poll::Ready(Ok(())) => rbuf.extend_from_slice(read.filled()),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        })
+        .await?;
+        drop(pieces);
+        self.wbuf = out.into_buffer();
+        Ok(())
+    }
+
+    /// Many reads in one go ([`pipeline::write_reads`]), each in a transaction of its own: an error is that read's
+    /// alone. Their rows are charged as they come. Those that find no room are read and dropped, and so are all that
+    /// come after them.
+    pub async fn reads(&mut self, reads: &[Read<'_>], room: Room<'_>) -> Result<Reads, ConnError> {
+        let timeouts: Vec<String> = reads.iter().map(|read| read.settings.timeout()).collect();
+        let mut messages = self.out();
+        pipeline::write_reads(&mut messages, &self.own, reads, &timeouts)?;
+        self.send_and_read(messages, room.max).await?;
+        let mut rows = Rows { room: Some((Patience::of(room), room.max)), ..Rows::default() };
+        let (mut answers, mut parsed) = (Vec::with_capacity(reads.len()), vec![false; reads.len()]);
+        let (mut own, mut clean, mut schema_changed) = (self.own.prepared, true, false);
+        let mut charge = Charge::default();
+        // The last part is segment B.
+        while answers.len() <= reads.len() {
+            let at = answers.len();
+            let (mut completed, mut error, mut mine, mut whole) = (0, None, Vec::new(), true);
+            loop {
+                let Some((tag, len)) = wire::head(&self.rbuf)? else {
+                    self.fill().await?;
+                    continue;
+                };
+                let small = len <= PART;
+                if small && self.rbuf.len() < wire::HEAD + len {
+                    self.rbuf.reserve(wire::HEAD + len - self.rbuf.len());
+                    self.fill().await?;
+                    continue;
+                }
+                if tag == b'D' && completed == 1 && at < reads.len() {
+                    if rows.takes(len) || rows.charges(len, small).await {
+                        // Copied: a piece of the buffer would keep all of it.
+                        mine.push(self.body(len).await?);
+                    } else {
+                        whole = false;
+                        self.pieces(len, |_| {}).await?;
+                    }
+                    continue;
+                }
+                let mut fields = Fields::default();
+                let (mut channel, mut status) = (false, None);
+                if small {
+                    let body = &self.rbuf[wire::HEAD..wire::HEAD + len];
+                    match tag {
+                        b'E' => fields.read(body),
+                        b'A' => channel = wire::notification_channel(body)? == b"pgrst",
+                        b'Z' => status = Some(wire::ready_status(body)?),
+                        _ => {}
+                    }
+                    self.rbuf.advance(wire::HEAD + len);
+                } else {
+                    self.pieces(len, |piece| {
+                        if tag == b'E' {
+                            fields.read(piece)
+                        }
+                    })
+                    .await?;
+                }
+                match tag {
+                    b'E' => {
+                        let e = Box::new(fields.end()?);
+                        if e.is_fatal() {
+                            return Err(ConnError::Server(e));
+                        }
+                        error = Some(e);
+                    }
+                    b'A' => schema_changed |= channel,
+                    // The connection's own come before the first settings.
+                    b'1' if completed == 1 && at < reads.len() => parsed[at] = true,
+                    b'C' => completed += 1,
+                    b'Z' if status == Some(b'I') => break,
+                    b'1' | b'2' | b'3' | b'D' | b'N' | b'S' => {}
+                    _ => return Err(WireError("a message out of turn").into()),
+                }
+            }
+            if at == reads.len() {
+                clean &= error.is_none();
+                break;
+            }
+            own |= at == 0 && completed > 0;
+            charge.merge(std::mem::take(&mut rows.charge));
+            answers.push(match error {
+                None if whole => Answer::Rows(mine),
+                None => Answer::Dropped,
+                Some(e) => {
+                    // Without its statement a read says only that there is none.
+                    let first = pipeline::prepares(reads, at);
+                    match answers.get(first) {
+                        Some(Answer::Refused(why)) if !parsed[first] => Answer::Refused(why.clone()),
+                        _ => Answer::Refused(e),
+                    }
+                }
+            });
+        }
+        self.own.prepared = own;
+        Ok(Reads { answers, charge, clean, schema_changed })
     }
 
     /// A simple query, its errors ignored, read to its `ReadyForQuery` (setting up tests).

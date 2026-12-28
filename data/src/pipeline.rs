@@ -177,6 +177,71 @@ pub fn write<'p>(
     Ok(())
 }
 
+/// One of many reads that go out together ([`write_reads`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Read<'a> {
+    /// `read_only` is not looked at: all of them only read.
+    pub settings: Settings<'a>,
+    pub sql: &'a str,
+    pub types: &'a [u32],
+    pub params: &'a [&'a str],
+}
+
+impl Read<'_> {
+    fn asks_as(&self, other: &Self) -> bool {
+        self.sql == other.sql && self.types == other.types
+    }
+}
+
+/// Writes many reads in one go, then segment B. Each is a segment A of its own that ends with the first two statements
+/// of [`CLEAR`]: what a function of the project's has set or left open does not reach the next one, which may be
+/// somebody else's. What else can be left in a read-only transaction holds nobody else up, and goes with segment B.
+///
+/// Their statements are prepared for these reads alone, each of them in front of the first that needs it: there the role
+/// is set that may name the table. `timeouts`: [`Settings::timeout`] of each.
+pub fn write_reads<'p>(
+    out: &mut Out<'p>,
+    own: &Own,
+    reads: &'p [Read<'p>],
+    timeouts: &'p [String],
+) -> Result<(), WireError> {
+    if !own.prepared {
+        own.prepare(out)?;
+    }
+    let name = |n: usize| format!("{}m{n}", own.tag);
+    let mut statements: Vec<&Read<'_>> = Vec::new();
+    for (read, timeout) in reads.iter().zip(timeouts) {
+        let s = &read.settings;
+        let values: [&'p str; 10] =
+            [s.role, s.claims, s.sub, s.method, s.path, s.headers, s.cookies, timeout, s.search_path, s.work_mem];
+        frontend::bind(out, &own.settings[1], values.iter().map(|v| Some(v.as_bytes())))?;
+        frontend::execute(out);
+        let known = statements.iter().position(|other| other.asks_as(read));
+        let statement = name(known.unwrap_or(statements.len()));
+        if known.is_none() {
+            frontend::parse(out, &statement, read.sql, read.types)?;
+            statements.push(read);
+        }
+        frontend::bind(out, &statement, read.params.iter().map(|v| Some(v.as_bytes())))?;
+        frontend::execute(out);
+        for i in 0..2 {
+            frontend::bind(out, &clearing(&own.tag, i), std::iter::empty())?;
+            frontend::execute(out);
+        }
+        frontend::sync(out);
+    }
+    for n in 0..statements.len() {
+        frontend::close_statement(out, &name(n))?;
+    }
+    out.written(&own.clear[0]);
+    Ok(())
+}
+
+/// Which of these reads has the statement of the read at `at` prepared.
+pub fn prepares(reads: &[Read<'_>], at: usize) -> usize {
+    reads.iter().position(|other| other.asks_as(&reads[at])).unwrap_or(at)
+}
+
 /// What a message of the exchange means to the caller.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {

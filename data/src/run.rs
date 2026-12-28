@@ -23,8 +23,8 @@ use bytes::Bytes;
 use tokio::time::Instant;
 
 use crate::budget::Room;
-use crate::conn::{ConnError, Outcome};
-use crate::pipeline::{Settings, Statement};
+use crate::conn::{ConnError, Outcome, Reads};
+use crate::pipeline::{Read, Settings, Statement};
 use crate::pool::{Dial, Lease, Pool};
 use crate::statements::goes_bad;
 
@@ -131,6 +131,40 @@ pub async fn run_for<D: Dial, C: Cancel>(
                 }
                 resent_read = true;
                 lease = get(pool, req.deadline, std::future::pending()).await?;
+            }
+        }
+    }
+}
+
+/// Many reads in one go ([`crate::conn::Conn::reads`]), and the version that a new connection read. When the connection
+/// breaks they are sent once more. At `by` they are given up.
+pub async fn reads<D: Dial, C: Cancel>(
+    pool: &Pool<D>,
+    cancel: &C,
+    reads: &[Read<'_>],
+    room: Room<'_>,
+    by: Instant,
+) -> Result<(Reads, Option<Bytes>), Failure> {
+    let mut version = None;
+    let mut again = false;
+    loop {
+        let mut lease = get(pool, by, std::future::pending()).await?;
+        version = lease.version.take().or(version);
+        let (key, origin) = (lease.pooled.conn.cancel_key.clone(), lease.pooled.conn.origin);
+        match tokio::time::timeout_at(by, lease.pooled.conn.reads(reads, room)).await {
+            Ok(Ok(came)) => {
+                if came.clean {
+                    pool.put(lease);
+                }
+                return Ok((came, version));
+            }
+            Ok(Err(e)) if again => return Err(Failure::Lost(e)),
+            Ok(Err(_)) => again = true,
+            Err(_) => {
+                if let Some(key) = key {
+                    cancel.cancel(key, origin).await;
+                }
+                return Err(Failure::Deadline);
             }
         }
     }
