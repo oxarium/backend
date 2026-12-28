@@ -685,7 +685,7 @@ async fn a_build_takes_what_the_apps_leave() {
     s.has_free(1300).await;
     s.deploy(json!({ "type": "git" })).await.assert(StatusCode::CREATED, "");
     let build = s.build().await.expect("a build");
-    let resources = json!({ "cpu_millis": 4000, "memory_bytes": 784 << 20, "disk_bytes": 16_i64 << 30, "pids": 512 });
+    let resources = json!({ "cpu_millis": 4000, "memory_bytes": 784 << 20, "disk_bytes": 16_i64 << 30, "pids": 2048 });
     assert_eq!(build["spec"]["resources"], resources);
 
     // A second one waits for the first, however long that takes.

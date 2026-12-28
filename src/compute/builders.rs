@@ -129,7 +129,8 @@ fn limits(c: &ComputeConfig, node: &Place) -> Result<Limits, CannotBuild> {
             memory_bytes: (node.memory_bytes / 5 * 2).clamp(384 * MIB, MEMORY_MAX) / (16 * MIB) * (16 * MIB),
             cpu_millis: node.cpu_millis.clamp(1000, 4000),
             disk_bytes: DISK_MAX,
-            pids: 512,
+            // As on a builder: in gVisor each process of a build takes two of them and more.
+            pids: 2048,
             weight: 10,
             concurrent: 1,
             max_image_bytes: 1 << 30,
