@@ -1,0 +1,85 @@
+# A throwaway branch: formatting, clippy, and some tests only.
+name: try
+
+on:
+  push:
+    branches: ["try/sandboxes-console"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix: { what: [all of it, one by one] }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 6 }
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { cache-on-failure: true }
+      - name: All of it
+        if: ${{ matrix.what == 'all of it' }}
+        run: |
+          red=0
+          cargo fmt --all --check || red=1
+          cargo clippy --locked --all-targets -- -D warnings || red=1
+          cargo test --locked --no-fail-fast --lib -- sandbox platform_hosts || red=1
+          tests="--test sandbox_names --test sandbox_ports --test sandbox_runs --test sandbox_apps --test sandboxes"
+          cargo test --locked --no-fail-fast $tests || red=1
+          cargo test --locked --no-fail-fast --test compute -- platform_host certificate custom_domains own_names || red=1
+          cargo test --locked --no-fail-fast --test platform_backup -- table || red=1
+          exit "$red"
+      - name: Without the two repairs their tests are red
+        if: ${{ matrix.what == 'one by one' }}
+        run: |
+          git checkout -q "$GITHUB_SHA~3" -- src
+          green=0
+          for one in "sandbox_runs one_is_kept_though_its_command" "sandboxes whoever_asks_waits_for_the_place"; do
+            read -r file test <<< "$one"
+            cargo test --locked --test "$file" -- "$test" > out.txt 2>&1 || true
+            grep -aE 'panicked|^test |test result|^error' -A2 out.txt || true
+            grep -q 'test result: FAILED. 0 passed; 1 failed' out.txt || { echo "::error::$test is not red"; green=1; }
+          done
+          git checkout -q -f "$GITHUB_SHA"
+          git reset -q --hard "$GITHUB_SHA"
+          exit "$green"
+      - name: Each commit by itself
+        if: ${{ !cancelled() && matrix.what == 'one by one' }}
+        run: |
+          red=0
+          for one in "2 sandbox_runs" "3 sandbox_names"; do
+            read -r back file <<< "$one"
+            git checkout -q -f "$GITHUB_SHA~$back"
+            git log --oneline -1
+            cargo fmt --all --check || red=1
+            cargo clippy --locked --all-targets -- -D warnings || red=1
+            cargo test --locked --no-fail-fast --test "$file" || red=1
+          done
+          exit "$red"
