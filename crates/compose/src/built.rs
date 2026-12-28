@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use crate::coolify::{Magic, magic};
 use crate::finding::{Code, Finding, Place, shown};
+use crate::own::{Door, Own};
 use crate::plan::{
-    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Postgres, Role, Service, ServiceFile,
-    Shape, Tmpfs, Until, Volume, Wait, environment,
+    Build, Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Postgres, Role, Service,
+    ServiceFile, ServiceFolder, Shape, Tmpfs, Until, Volume, Wait, environment,
 };
 use crate::values::{VALUE_MAX, Values};
 use crate::{names, order, postgres, service, units};
@@ -102,7 +103,9 @@ impl Built {
         let labels: Vec<&str> = containers.iter().map(|n| &*started[*n].name).collect();
         let waits = |n: usize| started[containers[n]].depends_on.iter().map(|d| &*d.service);
         let waves = order::waves(&labels, waits).unwrap_or_else(|_| vec![0; labels.len()]);
-        let known: HashSet<&str> = started.iter().map(|s| &*s.name).collect();
+        let there: HashSet<&str> = started.iter().map(|s| &*s.name).collect();
+        let own = given.repository.map(|_| own(shape, values));
+        let builds = builds(started, own.as_ref(), known);
         let size = |bytes: Option<i64>| bytes.and_then(|n| u64::try_from(n).ok()).map(|n| n.min(MEMORY_LIMIT_MAX));
         // `memory` of the settings is that of all containers together.
         let all_of_them = given.settings.and_then(|s| s.memory).map(|mib| u64::from(mib) << 20);
@@ -143,7 +146,7 @@ impl Built {
             let (files, folders) = files(&mut said);
             said.places(&mounts, &tmpfs, &files, &folders);
             said.ports(port);
-            let waits = service.depends_on.iter().filter(|d| known.contains(&*d.service)).map(|d| Wait {
+            let waits = service.depends_on.iter().filter(|d| there.contains(&*d.service)).map(|d| Wait {
                 service: d.service.to_string(),
                 until: match d.condition {
                     service::Condition::Started => Until::Started,
@@ -344,7 +347,70 @@ fn files(said: &mut Said<'_>) -> (Vec<ServiceFile>, Vec<ServiceFolder>) {
     if folders.len() > FOLDERS_MAX {
         said.wrong("volumes", "One service can have 32 folders of the repository");
     }
-    files
+    (files, folders)
+}
+
+/// Where the services are found, for the addresses that the file has for them.
+fn own(shape: &Shape<'_>, values: &Values<'_>) -> Own {
+    let web = |service: &service::Service| shape.web.iter().position(|web| *web.service == *service.name);
+    let published = |service: &service::Service| -> Vec<(u16, u16)> {
+        service.ports.iter().filter(|(port, _)| port.protocol == "tcp").filter_map(|(port, _)| port.host).collect()
+    };
+    let mut doors: Vec<(usize, Door)> = Vec::new();
+    let mut others = Vec::new();
+    for service in &shape.services {
+        let Some(at) = web(service) else {
+            others.extend(published(service));
+            continue;
+        };
+        let name = service.name.to_string();
+        let address = values.address(Some(service.name.clone()), true);
+        doors.push((at, Door { service: name, address, ports: published(service), hosts: service.hosts.clone() }));
+    }
+    doors.sort_by_key(|(at, _)| *at);
+    Own { doors: doors.into_iter().map(|(_, door)| door).collect(), others }
+}
+
+/// What is built, by the names of the services. One without a `build` can have the image of another one, whose `image`
+/// says how it is called.
+fn builds(services: &[&service::Service], own: Option<&Own>, known: &dyn Fn(&str) -> bool) -> HashMap<String, Build> {
+    let of = |build: &service::Build| {
+        let mut open: Vec<String> = Vec::new();
+        for one in build.args.iter().flat_map(|arg| &arg.uses).filter(|one| !known(&one.name)) {
+            if !open.contains(&one.name) {
+                open.push(one.name.clone());
+            }
+        }
+        let arg = |arg: &service::Variable| {
+            let value = arg.value.clone()?;
+            let here = own.and_then(|own| own.here(&arg.name, &value)).map(|(text, _)| text.into());
+            Some((arg.name.clone(), here.unwrap_or(value)))
+        };
+        Build {
+            context: build.context.clone(),
+            dockerfile: build.dockerfile.clone(),
+            inline: build.inline.clone(),
+            target: build.target.clone(),
+            args: build.args.iter().filter_map(arg).collect(),
+            open,
+        }
+    };
+    let image = |service: &service::Service| service.image.as_ref().map(|(text, _)| text.clone());
+    let mut builds = HashMap::new();
+    let mut called: HashMap<Arc<str>, Build> = HashMap::new();
+    for service in services {
+        let Some(build) = service.build.as_ref().map(of) else { continue };
+        if let Some(image) = image(service).filter(|image| !image.is_empty()) {
+            called.entry(image).or_insert_with(|| build.clone());
+        }
+        builds.insert(service.name.to_string(), build);
+    }
+    for service in services.iter().filter(|service| service.build.is_none()) {
+        if let Some(build) = image(service).and_then(|image| called.get(&image)) {
+            builds.insert(service.name.to_string(), build.clone());
+        }
+    }
+    builds
 }
 
 /// The check of the file, or else the image's own one where somebody waits for it.
@@ -396,6 +462,7 @@ fn health(service: &service::Service, image: Option<&ImageHealth>) -> Option<Hea
 /// One service, and what is said about it.
 struct Said<'s> {
     service: &'s service::Service,
+    own: Option<&'s Own>,
     notes: &'s mut Vec<Finding>,
     errors: &'s mut Vec<Finding>,
 }
@@ -516,6 +583,12 @@ impl Said<'_> {
                 let message = "Here a service has an address of its own, and no path of another one's";
                 self.note(Code::NotFollowed, "environment", self.service.place, message);
             }
+        }
+        for (name, value) in environment.iter_mut().filter(|(name, _)| magic(name).is_none()) {
+            let Some((here, service)) = self.own.and_then(|own| own.here(name, value)) else { continue };
+            *value = here.into();
+            let message = format!("The address of `{}` in it is the one that it has here", shown(service));
+            self.note(Code::OwnAddress, &format!("environment.{}", shown(name)), self.service.place, message);
         }
         let fits = |name: &str| {
             let odd = |c: char| c == '=' || c.is_whitespace() || c.is_control();
