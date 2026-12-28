@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 
 use super::frame::{Close, Frame, goodbye};
 use super::message::Version;
@@ -183,6 +183,19 @@ impl Outbox {
     /// Until something comes, or it ends.
     pub async fn news(&self) {
         self.news.notified().await;
+    }
+
+    /// Waits a moment for a client that takes what was sent to it before. One that is slow is not waited for.
+    pub async fn takes_more(&self, len: usize, patience: &mut Duration) -> bool {
+        const STEP: Duration = Duration::from_millis(5);
+        while !self.has_room(len) {
+            if self.is_slow(Instant::now()) || patience.is_zero() {
+                return false;
+            }
+            *patience = patience.saturating_sub(STEP);
+            sleep(STEP).await;
+        }
+        true
     }
 
     /// Whether its client lets others wait.

@@ -20,11 +20,11 @@ use serde::Deserialize;
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde_json::json;
 use serde_json::value::RawValue;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 use super::changes::{Database, Failed, Listener, Viewer};
 use super::message::{Version, text};
-use super::outbox::{Message, Outbox};
+use super::outbox::Message;
 use super::tables::{PATTERNS, SERVER, Statement, Table};
 use super::wanted::{Condition, Event, Test, Wanted};
 use super::{Pace, Place, Realtime, WAIT, lock};
@@ -1097,19 +1097,6 @@ impl Told<'_> {
     }
 }
 
-/// Waits a moment for a client that takes what was sent to it before. One that is slow is not waited for.
-async fn takes_more(out: &Outbox, len: usize, patience: &mut Duration) -> bool {
-    const STEP: Duration = Duration::from_millis(5);
-    while !out.has_room(len) {
-        if out.is_slow(Instant::now()) || patience.is_zero() {
-            return false;
-        }
-        *patience = patience.saturating_sub(STEP);
-        sleep(STEP).await;
-    }
-    true
-}
-
 impl Reader {
     // -------------------------------------------------------------- what has changed
 
@@ -1585,7 +1572,7 @@ impl Reader {
             let message = self.message(out.version, &person.listener.topic, &told.payload(), made).await;
             let Some(message) = message else { return false };
             let len = message.len(out.version);
-            if !takes_more(out, len, &mut made.patience).await || self.place.pace(1).await.is_err() {
+            if !out.takes_more(len, &mut made.patience).await || self.place.pace(1).await.is_err() {
                 return false;
             }
             out.push(&message);
