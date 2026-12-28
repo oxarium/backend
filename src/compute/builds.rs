@@ -376,14 +376,12 @@ pub fn kick(state: &AppState) {
 /// ([`crate::service::compute::on_owner_deleting`]); one that stayed would keep the only place for a build for good.
 pub async fn end_strays(state: &AppState) -> AppResult<()> {
     let mut tx = state.db.begin().await?;
-    let mut nodes = repo::builds::delete_strays(&mut *tx).await?;
+    let nodes = repo::builds::with_strays(&mut *tx).await?;
     if nodes.is_empty() {
         return Ok(());
     }
-    let ended = nodes.len();
-    nodes.sort();
-    nodes.dedup();
     repo::fleet::lock_nodes(&mut tx, &nodes).await?;
+    let ended = repo::builds::delete_strays(&mut *tx, &nodes).await?;
     let bumped = repo::fleet::bump_generations(&mut tx, &nodes, false).await?;
     tx.commit().await?;
     tracing::warn!(ended, "ended builds whose deployment is gone");
@@ -391,6 +389,15 @@ pub async fn end_strays(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
+/// Locks a build of an environment that is locked, and before it the server that runs it: a report of that server takes
+/// the two in this order ([`repo::fleet::lock_nodes`]).
+async fn lock(conn: &mut sqlx::PgConnection, deployment_id: Uuid) -> AppResult<Option<BuildRow>> {
+    let node = repo::builds::node_of(&mut *conn, deployment_id).await?;
+    repo::fleet::lock_nodes(&mut *conn, node.as_slice()).await?;
+    Ok(repo::builds::lock(conn, deployment_id).await?)
+}
+
+/// `b` is locked ([`lock`]).
 async fn remove_instance(conn: &mut sqlx::PgConnection, b: &BuildRow) -> AppResult<Vec<(Uuid, i64)>> {
     let (Some(instance), Some(node)) = (b.instance_id, b.node_id) else { return Ok(Vec::new()) };
     repo::builds::delete_instance(&mut *conn, instance).await?;
@@ -419,7 +426,7 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     if repo::compute::lock_environment(&mut tx, environment_id).await?.is_none() {
         return Ok(());
     }
-    let Some(b) = repo::builds::lock(&mut tx, deployment_id).await? else { return Ok(()) };
+    let Some(b) = lock(&mut tx, deployment_id).await? else { return Ok(()) };
     let now = OffsetDateTime::now_utc();
     let limit = time::Duration::seconds(i64::try_from(state.config.compute.build_timeout.as_secs()).unwrap_or(900));
     let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
@@ -781,7 +788,7 @@ async fn finish(state: &AppState, b: BuildRow) -> AppResult<()> {
     if repo::compute::lock_environment(&mut tx, b.environment_id).await?.is_none() {
         return Ok(());
     }
-    let Some(b) = repo::builds::lock(&mut tx, b.deployment_id).await? else { return Ok(()) };
+    let Some(b) = lock(&mut tx, b.deployment_id).await? else { return Ok(()) };
     let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
     let mut bumped = Vec::new();
     match failed {

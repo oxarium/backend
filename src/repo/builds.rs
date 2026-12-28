@@ -215,14 +215,35 @@ pub async fn placed_for(db: impl PgExecutor<'_>, environments: &[Uuid]) -> Resul
     .await
 }
 
-/// Builds that belong to no deployment any more leave their nodes, which it returns.
-pub async fn delete_strays(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
+/// The nodes with builds that belong to no deployment any more.
+pub async fn with_strays(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "DELETE FROM instances i WHERE i.kind = 'build' \
-           AND NOT EXISTS (SELECT 1 FROM builds b WHERE b.instance_id = i.id) RETURNING i.node_id",
+        "SELECT DISTINCT i.node_id FROM instances i WHERE i.kind = 'build' \
+           AND NOT EXISTS (SELECT 1 FROM builds b WHERE b.instance_id = i.id)",
     )
     .fetch_all(db)
     .await
+}
+
+/// Those builds leave these nodes. Returns how many there were.
+pub async fn delete_strays(db: impl PgExecutor<'_>, nodes: &[Uuid]) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM instances i WHERE i.kind = 'build' AND i.node_id = ANY($1) \
+           AND NOT EXISTS (SELECT 1 FROM builds b WHERE b.instance_id = i.id)",
+    )
+    .bind(nodes)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// The node that runs a build.
+pub async fn node_of(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT node_id FROM builds WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .fetch_optional(db)
+        .await
+        .map(Option::flatten)
 }
 
 /// `artifacts_key`: where the builder puts what it leaves behind. `None`: its node brings it.

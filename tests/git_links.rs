@@ -620,6 +620,44 @@ async fn a_build_goes_with_what_it_is_for() {
     assert_ne!(s.build().await.expect("the last one")["id"], next["id"]);
 }
 
+/// A report takes its server's row first, and then those of what runs there. Whatever ends a build does the same: else
+/// each waits for the other, and Postgres ends one of them.
+#[tokio::test]
+async fn a_build_ends_behind_a_report_of_its_server() {
+    let s = &Server::start().await;
+    let app = &s.app;
+    s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    let r = s.deploy(json!({ "type": "git" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let build: Uuid = s.build().await.expect("a build")["id"].as_str().unwrap().parse().unwrap();
+
+    let mut report = app.db.begin().await.unwrap();
+    let mine: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *report).await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '500ms'").execute(&mut *report).await.unwrap();
+    let writes = async |report: &mut sqlx::PgConnection, sql: &'static str, id: Uuid| {
+        let written = sqlx::query(sql).bind(id).execute(report).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(written.rows_affected(), 1, "{sql}");
+    };
+    writes(&mut report, "UPDATE nodes SET last_report_at = now() WHERE id = $1", s.node.node_id.unwrap()).await;
+    let cancel = format!("/v1/deployments/{}/cancel", r.id_at("/id"));
+    app.post_empty(&cancel, &s.owner.auth).await.assert(StatusCode::OK, "");
+    let state = app.state.clone();
+    let ends = tokio::spawn(async move { builds::run(&state).await });
+    let behind = "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+    for left in (0..500).rev() {
+        if sqlx::query_scalar::<_, i64>(behind).bind(mine).fetch_one(&app.db).await.unwrap() > 0 {
+            break;
+        }
+        assert!(left > 0, "nobody waits for the report");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    writes(&mut report, "UPDATE instances SET reported_at = now() WHERE id = $1", build).await;
+    writes(&mut report, "UPDATE builds SET instance_state = 'stopped' WHERE instance_id = $1", build).await;
+    report.commit().await.unwrap();
+    ends.await.unwrap();
+    assert_eq!(s.build().await, None);
+}
+
 /// A server that builds nothing says why, before anybody tries.
 #[tokio::test]
 async fn an_old_agent_and_a_small_server_build_nothing() {
