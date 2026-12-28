@@ -188,6 +188,8 @@ pub struct DeploymentSource {
     pub deployment_id: Option<Uuid>,
     #[serde(rename = "kind")]
     pub source_kind: Option<String>,
+    /// git and upload: the compose file of the repository that says what runs.
+    pub compose_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -494,6 +496,9 @@ pub struct SourceInput {
     /// upload: the archive's digest and size.
     pub sha256: Option<String>,
     pub size_bytes: Option<i64>,
+    /// git and upload: the compose file of the repository that says what runs. What stands below for `compose` belongs to
+    /// it as well.
+    pub compose_file: Option<String>,
     pub config: Option<String>,
     #[serde(default, deserialize_with = "migration_files")]
     pub migrations: Option<Vec<MigrationFileInput>>,
@@ -527,6 +532,8 @@ pub struct PreviewInput {
 #[derive(Default, Deserialize)]
 pub struct CreateDeploymentRequest {
     pub empty_disks: Option<bool>,
+    /// Of a project with a compose file of its repository.
+    pub without_backup: Option<bool>,
     /// Names of the apps that a build has found: each becomes a service first.
     pub apps: Option<Vec<String>>,
     pub source: Option<SourceInput>,
