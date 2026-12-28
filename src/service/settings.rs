@@ -142,6 +142,8 @@ pub async fn update(
             let these = Which::OfProject { id: project.id, only_its_apps };
             effects = sandboxes::end(&mut tx, these, "switched_off", None, Some(&audit)).await?;
         }
+        // Its code calls the project's address, which may not be there otherwise.
+        effects.http_routes_changed = [&before, &after].iter().filter(|s| s.sandboxes == "people_and_app").count() == 1;
     }
     effects.commit(state, tx).await?;
     Ok(view(state, after))
