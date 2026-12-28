@@ -1,6 +1,7 @@
 //! The ACME client (RFC 8555, HTTP-01) behind [`Issuer`] (compute.md "The ACME client").
 //!
-//! Each [`Issuer::issue`] call is one step for one hostname, under an advisory lock so that
+//! Each [`Issuer::issue`] call is one step for one hostname, or for the names of one certificate
+//! ([`Issuer::issue_for_all`]: the order goes by the first of them), under a lease so that
 //! replicas do not race. The first step makes an order and publishes its challenges. The next
 //! tells the CA to validate, once the routers have had a snapshot with the challenges for
 //! [`OUT_FOR`]. Later steps poll the order, finalize it with a CSR, and download the chain.
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use data_encoding::BASE64URL_NOPAD;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
@@ -32,6 +34,10 @@ const DETAIL_MAX: usize = 500;
 /// How often a request is sent again whose nonce the CA refused. The refusal brings a new one, which another of the
 /// CA's servers may not know yet either.
 const NONCE_RETRIES: usize = 3;
+/// So many requests about the names of one certificate are on their way at once.
+const AT_ONCE: usize = 8;
+/// So many nonces are kept for the requests that come. The CA gives one with every answer.
+const NONCES: usize = 2 * AT_ONCE;
 /// How long the routers have had the challenges before the CA is told to look, which it does at once. A change
 /// reaches them within a second, and the next step comes later than this (`domains::ROUND_GAP`).
 const OUT_FOR: Duration = Duration::from_secs(3);
@@ -50,7 +56,8 @@ pub struct AcmeIssuer {
     contact: Option<String>,
     tls: Option<TlsConnector>,
     directory: Mutex<Option<Directory>>,
-    nonce: Mutex<Option<String>>,
+    /// The newest last, which is the first to be used.
+    nonces: Mutex<Vec<String>>,
     /// New orders per hostname and per workspace (one account serves every tenant).
     per_hostname: Limiter<String>,
     per_workspace: Limiter<uuid::Uuid>,
@@ -130,7 +137,7 @@ impl AcmeIssuer {
             contact: compute.acme_contact_email.clone(),
             tls,
             directory: Mutex::new(None),
-            nonce: Mutex::new(None),
+            nonces: Mutex::default(),
             per_hostname: Limiter::new(ORDERS_PER_HOSTNAME, HOUR / ORDERS_PER_HOSTNAME),
             per_workspace: Limiter::new(ORDERS_PER_WORKSPACE, HOUR / ORDERS_PER_WORKSPACE),
             paused_until: Mutex::new(None),
@@ -164,17 +171,21 @@ impl AcmeIssuer {
     async fn send(&self, state: &AppState, request: Request<'_>) -> Result<Response, String> {
         let answer = outbound::fetch(state, self.request(request)).await.map_err(|e| format!("the CA: {e}"))?;
         if let Some(nonce) = answer.header("replay-nonce") {
-            *self.nonce.lock().map_err(|_| "lock")? = Some(nonce.to_owned());
+            let mut nonces = self.nonces.lock().map_err(|_| "lock")?;
+            if nonces.len() >= NONCES {
+                nonces.remove(0);
+            }
+            nonces.push(nonce.to_owned());
         }
         Ok(answer)
     }
 
     async fn fresh_nonce(&self, state: &AppState, dir: &Directory) -> Result<String, String> {
-        if let Some(nonce) = self.nonce.lock().map_err(|_| "lock")?.take() {
+        if let Some(nonce) = self.nonces.lock().map_err(|_| "lock")?.pop() {
             return Ok(nonce);
         }
         self.send(state, Request::head(&dir.new_nonce)).await?;
-        self.nonce.lock().map_err(|_| "lock")?.take().ok_or_else(|| "the CA gave no nonce".to_owned())
+        self.nonces.lock().map_err(|_| "lock")?.pop().ok_or_else(|| "the CA gave no nonce".to_owned())
     }
 
     /// A signed POST (`payload: None` is a POST-as-GET), sent again on `badNonce` ([`NONCE_RETRIES`]).
@@ -243,7 +254,8 @@ impl AcmeIssuer {
         Ok(account_of(row.account_url, &pkcs8)?)
     }
 
-    async fn step(&self, state: &AppState, hostname: &str) -> Result<Issued, Stop> {
+    async fn step(&self, state: &AppState, names: &[&str]) -> Result<Issued, Stop> {
+        let hostname = first(names);
         let paused = *self.paused_until.lock().map_err(|_| "lock".to_owned())?;
         if paused.is_some_and(|until| Instant::now() < until) {
             return Err(Stop::Retry("paused by the CA's rate limit".to_owned()));
@@ -252,42 +264,44 @@ impl AcmeIssuer {
         if !repo::acme::claim(&state.db, hostname, LEASE).await? {
             // Another replica is at it: keep the pace of a waiting order.
             let order = repo::acme::order(&state.db, hostname).await?;
-            return Ok(order.map_or(Issued::Later, |o| Issued::Pending(published(&o.challenges))));
+            return Ok(order.map_or(Issued::Later, |o| Issued::Pending(published(&o.challenges, hostname))));
         }
-        let result = self.leased_step(state, hostname).await;
+        let result = self.leased_step(state, names).await;
         if let Err(e) = repo::acme::release(&state.db, hostname).await {
             tracing::warn!(hostname, error = %e, "releasing the ACME lease failed; it expires by itself");
         }
         result
     }
 
-    async fn leased_step(&self, state: &AppState, hostname: &str) -> Result<Issued, Stop> {
+    async fn leased_step(&self, state: &AppState, names: &[&str]) -> Result<Issued, Stop> {
+        let hostname = first(names);
         let dir = self.directory(state).await?;
         let account = self.account(state, &dir).await?;
         let order = match repo::acme::order(&state.db, hostname).await? {
             Some(o) if o.directory_url == self.directory_url => o,
             _ => {
-                let issued = self.new_order(state, &dir, &account, hostname).await?;
+                let issued = self.new_order(state, &dir, &account, names).await?;
                 return Ok(issued);
             }
         };
-        let challenges = published(&order.challenges);
+        let challenges = published(&order.challenges, hostname);
         if !order.answered {
             // An order can outlive its challenges (the control plane was replaced between the two): they go out first.
             let tokens: Vec<String> = challenges.iter().map(|c| c.token.clone()).collect();
-            if !repo::acme::published_for(&state.db, hostname, &tokens, OUT_FOR).await? {
+            if !repo::acme::published_for(&state.db, &tokens, OUT_FOR).await? {
                 return Ok(Issued::Pending(challenges));
             }
-            for url in order.challenges.as_array().into_iter().flatten().filter_map(|c| c["url"].as_str()) {
-                self.post(state, &dir, url, Some(&json!({})), &Signer::Kid(&account)).await?;
-            }
+            let urls = order.challenges.as_array().into_iter().flatten().filter_map(|c| c["url"].as_str());
+            let (nothing, signer) = (json!({}), Signer::Kid(&account));
+            let told: Vec<_> = urls.map(|url| self.post(state, &dir, url, Some(&nothing), &signer)).collect();
+            at_once(told).await?;
             repo::acme::set_answered(&state.db, hostname).await?;
             return Ok(Issued::Pending(challenges));
         }
         let answer = match self.post(state, &dir, &order.order_url, None, &Signer::Kid(&account)).await {
             Err(Stop::Retry(e)) if e.contains("answered 404") => {
                 // The CA forgot the order (expired and purged): start again.
-                let issued = self.new_order(state, &dir, &account, hostname).await?;
+                let issued = self.new_order(state, &dir, &account, names).await?;
                 return Ok(issued);
             }
             other => other?,
@@ -299,7 +313,7 @@ impl AcmeIssuer {
         };
         let issued = match current["status"].as_str().unwrap_or_default() {
             "ready" => {
-                let csr = csr(hostname, &key_pem()?)?;
+                let csr = csr(names, &key_pem()?)?;
                 let payload = json!({ "csr": BASE64URL_NOPAD.encode(&csr) });
                 self.post(state, &dir, &order.finalize_url, Some(&payload), &Signer::Kid(&account)).await?;
                 Issued::Pending(challenges)
@@ -315,7 +329,7 @@ impl AcmeIssuer {
                 Issued::Ready { chain_pem, key_pem, not_after }
             }
             "invalid" if expired(&current) => {
-                let issued = self.new_order(state, &dir, &account, hostname).await?;
+                let issued = self.new_order(state, &dir, &account, names).await?;
                 return Ok(issued);
             }
             "invalid" => {
@@ -334,8 +348,9 @@ impl AcmeIssuer {
         state: &AppState,
         dir: &Directory,
         account: &Account,
-        hostname: &str,
+        names: &[&str],
     ) -> Result<Issued, Stop> {
+        let hostname = first(names);
         // The budget: one tenant must not spend the account's orders for everyone.
         let workspace = repo::acme::workspace_of(&state.db, hostname).await?;
         self.per_hostname
@@ -346,29 +361,14 @@ impl AcmeIssuer {
                 Stop::Retry(format!("{ORDERS_PER_WORKSPACE} new orders an hour for workspace {workspace} spent"))
             })?;
         }
-        let payload = order_of(hostname, dir.short_lived);
+        let payload = order_of(names, dir.short_lived);
         let answer = self.post(state, dir, &dir.new_order, Some(&payload), &Signer::Kid(account)).await?;
         let order_url = answer.header("location").ok_or_else(|| Stop::Retry("the order has no URL".into()))?.to_owned();
         let order = ok_json(&answer)?;
         let finalize_url = order["finalize"].as_str().ok_or_else(|| Stop::Retry("the order has no finalize".into()))?;
-        let mut challenges = Vec::new();
-        for authz in order["authorizations"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let a = ok_json(&self.post(state, dir, authz, None, &Signer::Kid(account)).await?)?;
-            if a["status"] == "valid" {
-                continue;
-            }
-            let http01 = a["challenges"].as_array().into_iter().flatten().find(|c| c["type"] == "http-01");
-            let (Some(url), Some(token)) =
-                (http01.and_then(|c| c["url"].as_str()), http01.and_then(|c| c["token"].as_str()))
-            else {
-                return Err(Stop::Failed("acme_failed", "the CA offered no http-01 challenge".to_owned()));
-            };
-            challenges.push(json!({
-                "url": url,
-                "token": token,
-                "key_authorization": format!("{token}.{}", account.thumbprint),
-            }));
-        }
+        let authorizations = order["authorizations"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        let asked: Vec<_> = authorizations.map(|url| self.challenge(state, dir, account, names, url)).collect();
+        let challenges: Vec<Value> = at_once(asked).await?.into_iter().flatten().collect();
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(|e| Stop::Retry(format!("certificate key: {e}")))?;
         let sealed = state.keyring.seal(key.serialize_pem().as_bytes(), Aad::AcmeOrderKey { hostname })?;
@@ -390,8 +390,41 @@ impl AcmeIssuer {
             // Every authorization is valid already: nothing to answer.
             repo::acme::set_answered(&state.db, hostname).await?;
         }
-        tracing::info!(hostname, "ACME order made");
-        Ok(Issued::Pending(published(&challenges)))
+        tracing::info!(hostname, names = names.len(), "ACME order made");
+        Ok(Issued::Pending(published(&challenges, hostname)))
+    }
+
+    /// What the CA wants to see under one of the names; nothing when it still knows it from an order before.
+    async fn challenge(
+        &self,
+        state: &AppState,
+        dir: &Directory,
+        account: &Account,
+        names: &[&str],
+        authorization: &str,
+    ) -> Result<Option<Value>, Stop> {
+        let mut answer = self.post(state, dir, authorization, None, &Signer::Kid(account)).await;
+        if matches!(answer, Err(Stop::Retry(_))) {
+            // One that gets lost would cost an order for all of them, of which there are few an hour.
+            answer = self.post(state, dir, authorization, None, &Signer::Kid(account)).await;
+        }
+        let a = ok_json(&answer?)?;
+        if a["status"] == "valid" {
+            return Ok(None);
+        }
+        let http01 = a["challenges"].as_array().into_iter().flatten().find(|c| c["type"] == "http-01");
+        let (Some(url), Some(token)) =
+            (http01.and_then(|c| c["url"].as_str()), http01.and_then(|c| c["token"].as_str()))
+        else {
+            return Err(Stop::Failed("acme_failed", "the CA offered no http-01 challenge".to_owned()));
+        };
+        let of = a["identifier"]["value"].as_str().filter(|name| names.contains(name));
+        Ok(Some(json!({
+            "hostname": of.unwrap_or_else(|| first(names)),
+            "url": url,
+            "token": token,
+            "key_authorization": format!("{token}.{}", account.thumbprint),
+        })))
     }
 
     /// The reason and the CA's words for an invalid order: the first failed challenge's error.
@@ -414,27 +447,47 @@ impl AcmeIssuer {
         let (kind, detail) = found.unwrap_or_else(|| (String::new(), "the CA marked the order invalid".to_owned()));
         (if kind.ends_with(":caa") { "caa_forbids" } else { "acme_failed" }, detail)
     }
+
+    async fn issued(&self, state: &AppState, names: &[&str]) -> Issued {
+        let hostname = first(names);
+        match self.step(state, names).await {
+            Ok(issued) => issued,
+            Err(Stop::Failed(reason, detail)) => {
+                // The next check starts a new order.
+                let _ = repo::acme::delete_order(&state.db, hostname).await;
+                Issued::Failed(reason, detail)
+            }
+            Err(Stop::Limited(detail)) => Issued::Limited(detail),
+            Err(Stop::Retry(why)) => {
+                tracing::warn!(hostname, reason = %why, "ACME step failed; tried again at the next check");
+                match repo::acme::order(&state.db, hostname).await {
+                    Ok(Some(o)) => Issued::Pending(published(&o.challenges, hostname)),
+                    _ => Issued::Later,
+                }
+            }
+        }
+    }
+}
+
+/// What the order goes by.
+fn first<'a>(names: &[&'a str]) -> &'a str {
+    names.first().copied().unwrap_or_default()
+}
+
+/// All of these, some of them at the same time; the answers come in the order of the requests.
+async fn at_once<T>(requests: Vec<impl Future<Output = Result<T, Stop>>>) -> Result<Vec<T>, Stop> {
+    stream::iter(requests).buffered(AT_ONCE).try_collect().await
 }
 
 impl Issuer for AcmeIssuer {
     fn issue<'a>(&'a self, state: &'a AppState, hostname: &'a str) -> BoxFut<'a, Issued> {
+        Box::pin(async move { self.issued(state, &[hostname]).await })
+    }
+
+    fn issue_for_all<'a>(&'a self, state: &'a AppState, names: &'a [String]) -> BoxFut<'a, Issued> {
         Box::pin(async move {
-            match self.step(state, hostname).await {
-                Ok(issued) => issued,
-                Err(Stop::Failed(reason, detail)) => {
-                    // The next check starts a new order.
-                    let _ = repo::acme::delete_order(&state.db, hostname).await;
-                    Issued::Failed(reason, detail)
-                }
-                Err(Stop::Limited(detail)) => Issued::Limited(detail),
-                Err(Stop::Retry(why)) => {
-                    tracing::warn!(hostname, reason = %why, "ACME step failed; tried again at the next check");
-                    match repo::acme::order(&state.db, hostname).await {
-                        Ok(Some(o)) => Issued::Pending(published(&o.challenges)),
-                        _ => Issued::Later,
-                    }
-                }
-            }
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            self.issued(state, &names).await
         })
     }
 
@@ -526,14 +579,16 @@ fn detail_of(error: &Value) -> String {
     text.chars().take(DETAIL_MAX).collect()
 }
 
-/// What the routers serve: token and key authorization.
-fn published(challenges: &Value) -> Vec<Challenge> {
+/// What the routers serve: token and key authorization, and for which name (an order that an older version has made
+/// has one, which it goes by).
+fn published(challenges: &Value, hostname: &str) -> Vec<Challenge> {
     challenges
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|c| {
             Some(Challenge {
+                hostname: c["hostname"].as_str().unwrap_or(hostname).to_owned(),
                 token: c["token"].as_str()?.to_owned(),
                 key_authorization: c["key_authorization"].as_str()?.to_owned(),
             })
@@ -541,11 +596,14 @@ fn published(challenges: &Value) -> Vec<Challenge> {
         .collect()
 }
 
-/// A new order for one name, or for the address of a server without a domain (RFC 8738).
-fn order_of(host: &str, short_lived: bool) -> Value {
-    let address = super::hostnames::is_address(host);
-    let mut order = json!({ "identifiers": [{ "type": if address { "ip" } else { "dns" }, "value": host }] });
-    if address && short_lived {
+/// A new order for the names of one certificate, or for the address of a server without a domain (RFC 8738).
+fn order_of(names: &[&str], short_lived: bool) -> Value {
+    let identifier = |name: &&str| {
+        let kind = if super::hostnames::is_address(name) { "ip" } else { "dns" };
+        json!({ "type": kind, "value": name })
+    };
+    let mut order = json!({ "identifiers": names.iter().map(identifier).collect::<Vec<_>>() });
+    if short_lived && names.iter().any(|name| super::hostnames::is_address(name)) {
         order["profile"] = json!(SHORT_LIVED);
     }
     order
@@ -557,9 +615,10 @@ fn limits_one_name(detail: &str) -> bool {
     detail.contains("already issued for") || detail.contains("too many failed authorizations")
 }
 
-fn csr(hostname: &str, key_pem: &str) -> Result<Vec<u8>, String> {
+fn csr(names: &[&str], key_pem: &str) -> Result<Vec<u8>, String> {
     let key = rcgen::KeyPair::from_pem(key_pem).map_err(|e| format!("certificate key: {e}"))?;
-    let mut params = rcgen::CertificateParams::new(vec![hostname.to_owned()]).map_err(|e| format!("CSR: {e}"))?;
+    let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+    let mut params = rcgen::CertificateParams::new(names).map_err(|e| format!("CSR: {e}"))?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     let request = params.serialize_request(&key).map_err(|e| format!("CSR: {e}"))?;
     Ok(request.der().to_vec())
@@ -666,9 +725,9 @@ mod tests {
     }
 
     #[test]
-    fn the_csr_names_the_hostname_and_the_order_key() {
+    fn the_csr_names_the_hostnames_and_the_order_key() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let der = csr("shop.example.com", &key.serialize_pem()).unwrap();
+        let der = csr(&["shop.example.com", "www.example.com"], &key.serialize_pem()).unwrap();
         use x509_parser::prelude::FromDer;
         let (_, parsed) = x509_parser::certification_request::X509CertificationRequest::from_der(&der).unwrap();
         parsed.verify_signature().expect("self-signed by the order key");
@@ -686,7 +745,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["shop.example.com"]);
+        assert_eq!(names, ["shop.example.com", "www.example.com"]);
         assert_eq!(
             parsed.certification_request_info.subject_pki.subject_public_key.data.as_ref(),
             key.public_key_raw()
@@ -694,14 +753,31 @@ mod tests {
     }
 
     #[test]
-    fn an_address_is_ordered_as_one() {
+    fn an_order_has_names_or_an_address() {
+        let of = |name: &str| json!({ "type": "dns", "value": name });
+        assert_eq!(order_of(&["shop.example.com"], true), json!({ "identifiers": [of("shop.example.com")] }));
         assert_eq!(
-            order_of("shop.example.com", true),
-            json!({ "identifiers": [{ "type": "dns", "value": "shop.example.com" }] })
+            order_of(&["shop.example.com", "www.example.com"], true),
+            json!({ "identifiers": [of("shop.example.com"), of("www.example.com")] })
         );
         let address = json!([{ "type": "ip", "value": "203.0.113.5" }]);
-        assert_eq!(order_of("203.0.113.5", true), json!({ "identifiers": address, "profile": "shortlived" }));
-        assert_eq!(order_of("203.0.113.5", false), json!({ "identifiers": address }));
+        assert_eq!(order_of(&["203.0.113.5"], true), json!({ "identifiers": address, "profile": "shortlived" }));
+        assert_eq!(order_of(&["203.0.113.5"], false), json!({ "identifiers": address }));
+    }
+
+    #[test]
+    fn a_challenge_belongs_to_a_name() {
+        let of = |hostname: Option<&str>| {
+            let mut c = json!({ "url": "https://ca.example/1", "token": "t", "key_authorization": "t.thumb" });
+            if let Some(hostname) = hostname {
+                c["hostname"] = json!(hostname);
+            }
+            c
+        };
+        // The second is one of an older version, whose orders have one name.
+        let published = published(&json!([of(Some("www.example.com")), of(None)]), "shop.example.com");
+        let names: Vec<&str> = published.iter().map(|c| c.hostname.as_str()).collect();
+        assert_eq!(names, ["www.example.com", "shop.example.com"]);
     }
 
     #[test]
