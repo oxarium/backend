@@ -36,7 +36,7 @@ const COMMAND_MAX_BYTES: usize = 8 * 1024;
 const ENV_MAX_BYTES: usize = 32 * 1024;
 const STDIN_MAX_BYTES: usize = 64 * 1024;
 const TIMEOUT_S: RangeInclusive<i64> = 1..=3600;
-const WAIT_S: RangeInclusive<i64> = 0..=25;
+pub(super) const WAIT_S: RangeInclusive<i64> = 0..=25;
 /// Processes at once, in one instance and on one server: half of the server's places are one workspace's at most.
 const PER_INSTANCE: i64 = 8;
 const PER_WORKSPACE: i64 = 16;
@@ -47,7 +47,7 @@ const WAITING_MAX_BYTES: i64 = 2 * 1024 * 1024;
 const AUDIT_CHARS: usize = 1000;
 /// Nothing is started any more for a call that has waited so long: it may take 75 s ([`crate::http`]), and then its
 /// caller would hear of a failure while the command runs.
-const TOO_LATE: Duration = Duration::from_secs(45);
+pub(super) const TOO_LATE: Duration = Duration::from_secs(45);
 
 fn not_running(why: impl Into<String>) -> AppError {
     AppError::conflict(ErrorCode::ServiceNotRunning, why)
@@ -88,7 +88,7 @@ impl Asked {
             v.error("command", code);
         }
         let env = request.env.unwrap_or_default();
-        check_env(&mut v, &env);
+        check_env(&mut v, &env, MAX_NAMES);
         if request.stdin.as_ref().is_some_and(|stdin| stdin.len() > STDIN_MAX_BYTES) {
             v.error("stdin", "too_long");
         }
@@ -109,7 +109,7 @@ impl Asked {
             v.error("command", code);
         }
         let env = start.env.unwrap_or_default();
-        check_env(&mut v, &env);
+        check_env(&mut v, &env, MAX_NAMES);
         if start.terminal.is_some_and(|window| !window.fits()) {
             v.error("terminal", "out_of_range");
         }
@@ -149,7 +149,7 @@ fn instance(v: &mut Validator, given: Option<&str>) -> Option<Uuid> {
     id
 }
 
-fn whole(v: &mut Validator, field: &str, given: Option<i64>, may: RangeInclusive<i64>, else_: i64) -> i64 {
+pub(super) fn whole(v: &mut Validator, field: &str, given: Option<i64>, may: RangeInclusive<i64>, else_: i64) -> i64 {
     let number = given.unwrap_or(else_);
     if !may.contains(&number) {
         v.error(field, "out_of_range");
@@ -169,8 +169,8 @@ fn wrong_with(command: &[String]) -> Option<&'static str> {
     }
 }
 
-fn check_env(v: &mut Validator, env: &BTreeMap<String, String>) {
-    if env.len() > MAX_NAMES {
+pub(super) fn check_env(v: &mut Validator, env: &BTreeMap<String, String>, most: usize) {
+    if env.len() > most {
         return v.error("env", "too_many");
     }
     if env.values().map(String::len).sum::<usize>() > ENV_MAX_BYTES {
@@ -473,7 +473,8 @@ mod tests {
     fn values_stand_in_no_error() {
         let check = |env: &[(&str, &str)]| {
             let mut v = Validator::new();
-            check_env(&mut v, &env.iter().map(|(n, s)| ((*n).to_owned(), (*s).to_owned())).collect());
+            let env = env.iter().map(|(n, s)| ((*n).to_owned(), (*s).to_owned())).collect();
+            check_env(&mut v, &env, MAX_NAMES);
             v.finish().err().map(|e| format!("{e:?}")).unwrap_or_default()
         };
         assert_eq!(check(&[("OC_PASS", "a secret\n"), ("lower_1", "")]), "");
