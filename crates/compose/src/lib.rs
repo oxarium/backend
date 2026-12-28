@@ -44,6 +44,7 @@ pub use dotenv::is_example;
 pub use finding::{Code, Finding, Place};
 pub use gives::Gift;
 pub use names::service_name;
+pub use overlay::overlay;
 pub use plan::{
     Build, Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Plan, Question, Ready, Reason,
     Role, Service, ServiceFile, ServiceFolder, Tmpfs, Until, Volume, Wait, Wrong,
