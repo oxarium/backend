@@ -523,13 +523,23 @@ fn keys_of(service: &config::FileService) -> Vec<String> {
     keys
 }
 
+/// Whether the project's definitions follow this version once it is live. One that is back, or starts again, changes
+/// nothing.
+pub fn defines(d: &DeploymentRow) -> bool {
+    d.source_kind.as_deref().is_none_or(|kind| kind == PROMOTE_KIND)
+}
+
 /// The project's definitions are what runs in production: those of the services there take the file of the version that
-/// is live now. One that production does not have takes it from any version whose file names it, and there it never
-/// replaces what somebody has set by hand. A version that is back, or starts again, changes nothing, and neither does
-/// one that no longer fits.
+/// is live now, and the apps that were picked for it. One that production does not have takes it from any version whose
+/// file names it, and there it never replaces what somebody has set by hand. A version that no longer fits changes
+/// nothing.
 pub async fn define(conn: &mut PgConnection, env: &EnvRow, d: &DeploymentRow) -> AppResult<()> {
-    if d.source_kind.as_deref().is_some_and(|kind| kind != PROMOTE_KIND) {
+    if !defines(d) {
         return Ok(());
+    }
+    if env.kind == EnvironmentKind::Production {
+        let picked = repo::compute::picked_for(&mut *conn, d.id).await?;
+        choice::keep(&mut *conn, &AuditCtx::new(d.created_by(), None), env, &picked).await?;
     }
     let Some(text) = repo::compute::file_of_deployment(&mut *conn, d.id).await? else { return Ok(()) };
     let rows = repo::compute::lock_services(&mut *conn, env.project_id).await?;
@@ -553,7 +563,7 @@ pub async fn define(conn: &mut PgConnection, env: &EnvRow, d: &DeploymentRow) ->
         }
         // From here on it goes when the file does not name it any more.
         if is_named && env.kind == EnvironmentKind::Production && row.made_by == ServiceMaker::Build {
-            repo::compute::take_into_file(&mut *conn, *id).await?;
+            repo::compute::set_maker(&mut *conn, *id, ServiceMaker::File).await?;
         }
         let config = config.to_stored();
         if (root, &config, keys) != (&row.root, &row.config, &row.config_keys_from_file) {
@@ -815,6 +825,9 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
         }
     }
     let mut existing = repo::compute::services_of_project(&mut *tx, env.project_id).await?;
+    if let Some(fill) = &input.fill {
+        choice::over(&mut existing, &repo::compute::picked_for(&mut *tx, fill.deployment_id).await?);
+    }
 
     // The file is strict: an unknown key fails the deployment and names it.
     let mut release_command = None;
@@ -1282,8 +1295,16 @@ async fn create_build(
         // Nothing waits for a backup of services that were made one by one.
         return Err(AppError::field("without_backup", "not_allowed"));
     }
+    // What a person picks for production is how the project is set up from now on. An API token waits for a yes with it,
+    // and another environment goes on with it by itself.
+    let production = env.kind == EnvironmentKind::Production;
+    let mut picked =
+        if production || file.is_some() { Vec::new() } else { repo::compute::picked_in(&mut *tx, env.id).await? };
     if !begin.apps.is_empty() {
-        choice::settle(&mut tx, audit, &env, &begin.apps).await?;
+        choice::settle(&mut tx, audit, &env, &begin.apps, &mut picked).await?;
+    }
+    if production && !by_token {
+        choice::keep(&mut tx, audit, &env, &std::mem::take(&mut picked)).await?;
     }
     let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
     let status = if build.size.is_some() { DeploymentStatus::AwaitingUpload } else { DeploymentStatus::Queued };
@@ -1306,6 +1327,9 @@ async fn create_build(
         fill: None,
     };
     let row = insert_new(&mut tx, &plan, status, None, None).await?;
+    if !picked.is_empty() {
+        repo::compute::set_picked(&mut *tx, row.id, &picked).await?;
+    }
     if begin.disks.empty {
         begin_empty(&mut tx, &env, row.id).await?;
     } else if begin.disks.without_backup {

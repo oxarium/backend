@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -12,7 +13,7 @@ use uuid::Uuid;
 use crate::apps::repository;
 use crate::compute::config::{self, ServiceConfig};
 use crate::compute::model::{DeploymentChoice, FoundApp, FoundCompose, FoundService};
-use crate::domain::ServiceKind;
+use crate::domain::{ServiceKind, ServiceMaker};
 use crate::error::{AppError, AppResult};
 use crate::repo;
 use crate::repo::audit::Resource;
@@ -76,9 +77,37 @@ pub fn wanted(report: &Value) -> Option<&str> {
     file_of(said).filter(|_| said["wanted"].as_bool() == Some(true))
 }
 
-/// The settings of a service that runs this app.
-fn set_up(config: &mut ServiceConfig, app: &FoundApp) {
-    config.build.clone_from(&app.build);
+/// An app of the repository that somebody has picked, and the service that runs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedApp {
+    pub service: String,
+    pub root: String,
+    pub build: Option<String>,
+}
+
+impl PickedApp {
+    fn of(service: &str, app: &FoundApp) -> Self {
+        Self { service: service.to_owned(), root: app.root.clone(), build: app.build.clone() }
+    }
+}
+
+/// What somebody has picked counts like what is set by hand.
+pub fn over(services: &mut [ServiceRow], picked: &[PickedApp]) {
+    for one in picked {
+        let Some(service) = services.iter_mut().find(|service| service.name == one.service) else { continue };
+        let mut config = ServiceConfig::from_stored(&service.config);
+        config.build.clone_from(&one.build);
+        service.config = config.to_stored();
+        service.root.clone_from(&one.root);
+        service.config_keys_from_file.retain(|key| !matches!(key.as_str(), "root" | "build"));
+        service.made_by = ServiceMaker::Person;
+    }
+}
+
+/// What a yes to a deployment with them is for, in words.
+pub fn in_words(picked: &[PickedApp]) -> Option<String> {
+    let all: Vec<String> = picked.iter().map(|one| format!("{} from {}", one.service, one.root)).collect();
+    (!all.is_empty()).then(|| format!("from now on with {}", all.join(" and ")))
 }
 
 /// Whether a service runs this app already.
@@ -101,12 +130,19 @@ pub fn not_running(choice: DeploymentChoice, services: &[ServiceRow]) -> Vec<Fou
     choice.apps.iter().filter(|app| is_free(app)).cloned().collect()
 }
 
-/// Makes a service of each of these apps, before the deployment that begins with them. The one that the build was about
-/// becomes the first of them where the project has it already.
-pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, names: &[String]) -> AppResult<()> {
+/// Adds these apps to those that are `picked` in an environment already. Each gets a service, before the deployment that
+/// begins with them: the one that the build was about becomes the first of them where the project has it already. Nothing
+/// else is built from a new one until the project keeps it ([`keep`]).
+pub async fn settle(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    names: &[String],
+    picked: &mut Vec<PickedApp>,
+) -> AppResult<()> {
     repo::projects::lock(&mut *conn, env.project_id).await?.ok_or_else(AppError::not_found)?;
     let unknown = || AppError::field("apps", "invalid_value");
-    let choice = repo::compute::newest_choice(&mut *conn, env.project_id).await?.ok_or_else(unknown)?;
+    let choice = repo::compute::choice_for(&mut *conn, env.project_id, env.id).await?.ok_or_else(unknown)?;
     let mut chosen = Vec::new();
     for name in names {
         let app = choice.apps.iter().find(|app| app.name == *name).ok_or_else(unknown)?;
@@ -114,24 +150,27 @@ pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, nam
             chosen.push(app);
         }
     }
-    let services = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
-    chosen.retain(|app| !services.iter().any(|service| service.name == app.name && runs(service, app)));
+    let mut services = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
+    over(&mut services, picked);
+    chosen.retain(|app| {
+        let Some(there) = services.iter().find(|service| service.name == app.name) else { return true };
+        // One that only another version has brought is built where a version names it, and may lie elsewhere in this one.
+        let is_free = there.made_by == ServiceMaker::File
+            && there.kind == app.kind
+            && (there.config_keys_from_file.is_empty() || runs(there, app));
+        if is_free {
+            picked.push(PickedApp::of(&there.name, app));
+        }
+        !is_free && !runs(there, app)
+    });
 
     let first = services.iter().find(|service| gives_way(service, &choice));
     if let Some(service) = first.filter(|service| service.config_keys_from_file.is_empty())
         && !chosen.is_empty()
+        && !picked.iter().any(|one| one.service == service.name)
     {
         let at = chosen.iter().position(|app| app.name == service.name).unwrap_or(0);
-        let app = chosen.remove(at);
-        let mut config = ServiceConfig::from_stored(&service.config);
-        set_up(&mut config, app);
-        repo::compute::update_service(&mut *conn, service.id, &app.root, &config.to_stored(), &[]).await?;
-        let event = audit
-            .event(Some(env.workspace_id), "service.updated")
-            .resource(Resource::new("service", service.id, &service.name))
-            .project(env.project_id)
-            .meta(json!({ "keys": ["build"], "root_changed": true }));
-        repo::audit::insert(&mut *conn, &event).await?;
+        picked.push(PickedApp::of(&service.name, chosen.remove(at)));
     }
 
     let (there, most) = repo::compute::service_room(&mut *conn, env.project_id).await?;
@@ -148,8 +187,7 @@ pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, nam
         return Err(crate::service::compute::an_addon_has(&name));
     }
     for app in chosen {
-        let mut config = ServiceConfig::default();
-        set_up(&mut config, app);
+        let config = ServiceConfig { build: app.build.clone(), ..ServiceConfig::default() };
         let row = repo::compute::insert_service(
             &mut *conn,
             &repo::compute::NewService {
@@ -161,6 +199,7 @@ pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, nam
                 root: &app.root,
                 config: &config.to_stored(),
                 keys_from_file: &[],
+                made_by: ServiceMaker::File,
             },
         )
         .await?;
@@ -170,7 +209,38 @@ pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, nam
             .project(env.project_id)
             .meta(json!({ "kind": app.kind, "from": "build" }));
         repo::audit::insert(&mut *conn, &event).await?;
+        picked.push(PickedApp::of(&row.name, app));
     }
+    Ok(())
+}
+
+/// From now on the project has them so: a person has picked them for production, or a version with them is live there.
+pub async fn keep(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, picked: &[PickedApp]) -> AppResult<()> {
+    if picked.is_empty() {
+        return Ok(());
+    }
+    let before = repo::compute::lock_services(&mut *conn, env.project_id).await?;
+    let mut services = before.clone();
+    over(&mut services, picked);
+    for (now, before) in
+        services.iter().zip(&before).filter(|(now, _)| picked.iter().any(|one| one.service == now.name))
+    {
+        repo::compute::set_maker(&mut *conn, now.id, now.made_by).await?;
+        if (&now.root, &now.config, &now.config_keys_from_file)
+            == (&before.root, &before.config, &before.config_keys_from_file)
+        {
+            continue;
+        }
+        repo::compute::update_service(&mut *conn, now.id, &now.root, &now.config, &now.config_keys_from_file).await?;
+        let event = audit
+            .event(Some(env.workspace_id), "service.updated")
+            .resource(Resource::new("service", now.id, &now.name))
+            .project(env.project_id)
+            .meta(json!({ "keys": ["build"], "root_changed": now.root != before.root }));
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
+    // They run in place of a compose file that somebody had chosen before.
+    repo::apps::delete_project_compose(&mut *conn, env.project_id).await?;
     Ok(())
 }
 
