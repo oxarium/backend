@@ -199,6 +199,8 @@ pub struct SpecInput<'a> {
     pub as_owner_known: bool,
     /// The node's agent knows `schemas` ([`crate::fleet::COMPOSE_SINCE`]).
     pub schemas_known: bool,
+    /// The same for `data_api.realtime` ([`crate::fleet::REALTIME_SINCE`]).
+    pub realtime_known: bool,
     /// The project's Data API setting (project databases only).
     pub data_api: Option<&'a DataApiRow>,
     /// The databases of the apps in it (the kind `apps` only).
@@ -268,12 +270,16 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     // Only with both logins: a database whose logins are not minted yet stays off until they are.
     let data_api = input.data_api.filter(|s| s.enabled && project_db && !throwaway(&input.init)).and_then(|s| {
         let verifier = |name: &str| input.credentials.iter().find(|c| c.role == name).map(CredentialRow::verifier);
-        Some(json!({
+        let mut api = json!({
             "schemas": s.schemas,
             "auto_rls": s.auto_rls,
             "authenticator_verifier": verifier(DATA_API_LOGINS[0])?,
             "service_verifier": verifier(DATA_API_LOGINS[1])?,
-        }))
+        });
+        if s.realtime && input.realtime_known {
+            api["realtime"] = json!(true);
+        }
+        Some(api)
     });
     let workspace = match db.kind {
         DatabaseKind::Workspace => json!({ "projects": projects }),

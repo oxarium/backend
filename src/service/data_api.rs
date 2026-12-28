@@ -738,10 +738,11 @@ async fn change(
             .await?;
     }
 
-    // What the databases' specs carry: the switch, schemas, auto-RLS, the logins, `bypass_rls`.
+    // What the databases' specs carry: the switch, schemas, auto-RLS, realtime, the logins, `bypass_rls`.
     let respec = after.enabled != before.enabled
         || after.schemas != before.schemas
         || after.auto_rls != before.auto_rls
+        || after.realtime != before.realtime
         || after.server_bypasses_rls != before.server_bypasses_rls;
     let mut bumped = Vec::new();
     if respec {

@@ -7183,6 +7183,15 @@ async fn the_data_api_switch_reaches_the_spec() {
     let live = snapshot().await;
     assert!(live["generation"].as_i64() > changed["generation"].as_i64(), "{live}");
     assert_eq!(live["databases"][0]["settings"]["realtime"], true);
+    // An agent that does not know the field would refuse the whole spec. It is told once it is one that does.
+    assert!(project_spec(&c, &db_ref).await["data_api"].get("realtime").is_none());
+    sqlx::query("UPDATE nodes SET agent_version = '0.11.0'").execute(&app.owner_db).await.unwrap();
+    controller::respec_learned(&app.state).await;
+    assert_eq!(project_spec(&c, &db_ref).await["data_api"]["realtime"], true);
+    for (on, told) in [(false, None), (true, Some(&json!(true)))] {
+        app.patch(&path, auth, json!({ "realtime": on })).await.assert(StatusCode::OK, "");
+        assert_eq!(project_spec(&c, &db_ref).await["data_api"].get("realtime"), told);
+    }
 
     // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
     // project's key tells its admins once.
@@ -7314,7 +7323,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     .await
     .unwrap();
     let updated = "data_api.updated";
-    assert_eq!(actions, ["data_api.enabled", updated, updated, updated, "data_api.disabled", "data_api.enabled"]);
+    let changes = [updated; 5];
+    assert_eq!(actions, [&["data_api.enabled"][..], &changes, &["data_api.disabled", "data_api.enabled"]].concat());
     c.drop_test_databases().await;
 }
 

@@ -217,6 +217,10 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
                 versions.get(&inst.node_id).map(String::as_str),
                 crate::fleet::COMPOSE_SINCE,
             ),
+            realtime_known: crate::fleet::agent_knows(
+                versions.get(&inst.node_id).map(String::as_str),
+                crate::fleet::REALTIME_SINCE,
+            ),
             data_api: data_api.as_ref(),
             apps: &apps,
             server_disk: crate::limits::database(&state.config, row.tier).quota_bytes.is_none(),
@@ -321,6 +325,10 @@ pub(super) async fn create_instance(
         schemas_known: crate::fleet::agent_knows(
             versions.get(&node_id).map(String::as_str),
             crate::fleet::COMPOSE_SINCE,
+        ),
+        realtime_known: crate::fleet::agent_knows(
+            versions.get(&node_id).map(String::as_str),
+            crate::fleet::REALTIME_SINCE,
         ),
         data_api: data_api.as_ref(),
         apps: &apps,
