@@ -362,16 +362,27 @@ impl Found {
     }
 }
 
-/// One that the caller may go into, or might have as long as it lived.
-pub(super) async fn reach(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
+/// Whether the caller can see it at all.
+pub(super) async fn visible(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<()> {
+    found(state, caller, id).await.map(|_| ())
+}
+
+/// One that the caller may go into, for whoever asks that again and again as long as they are in there.
+pub(super) async fn admitted(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
     let found = found(state, caller, id).await?;
     found.admits()?;
+    Ok(found)
+}
+
+/// One that the caller may go into, or might have as long as it lived.
+pub(super) async fn reach(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
+    let found = admitted(state, caller, id).await?;
     state.limits.sandbox_calls.check(&id)?;
     state.limits.sandbox_calls_project.check(&found.env.project_id)?;
     Ok(found)
 }
 
-/// One that the caller may go into: for a command, a file or more time. It may be starting still.
+/// One that the caller may go into: for a command, a terminal, a file or more time. It may be starting still.
 pub(super) async fn enter(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
     let found = reach(state, caller, id).await?;
     if found.sandbox.state == "ended" { Err(ended(&found.sandbox)) } else { Ok(found) }

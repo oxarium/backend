@@ -1,17 +1,22 @@
 //! Sandboxes (contract sandboxes.md, openapi.yaml tag `sandboxes`).
 
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
+use axum::response::Response;
 use axum::{Extension, Json};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
-use crate::http::handlers::commands::WaitQuery;
+use crate::http::handlers::commands::{WaitQuery, open_terminal};
 use crate::http::handlers::path_id;
 use crate::http::inflight::Slot;
+use crate::http::middleware::RequestId;
 use crate::service::commands::wait_of;
 use crate::service::sandbox_commands::{self, SandboxCommand};
 use crate::service::sandboxes::{self, CreateRequest, ExtendRequest, Sandbox};
+use crate::service::terminals::At;
 use crate::state::AppState;
 use crate::validation::Page;
 
@@ -90,6 +95,19 @@ pub async fn command(
     let of = (path_id(&sandbox_id)?, path_id(&command_id)?);
     let wait = wait_of(query.wait_s.as_deref())?;
     sandbox_commands::get(&state, &caller, of, wait, slot.as_deref()).await.map(Json)
+}
+
+/// `GET /v1/sandboxes/{sandbox_id}/terminal`: a WebSocket.
+pub async fn terminal(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(sandbox_id): Path<String>,
+    request_id: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> AppResult<Response> {
+    let at = At::Sandbox(path_id(&sandbox_id)?);
+    open_terminal(state, caller, at, request_id, &headers, upgrade).await
 }
 
 /// `DELETE /v1/sandboxes/{sandbox_id}/commands/{command_id}`

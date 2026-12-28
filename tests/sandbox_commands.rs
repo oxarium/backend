@@ -1,5 +1,5 @@
-//! Commands in sandboxes (contract sandboxes.md "Commands"): how one gets to the sandbox's server, what its caller
-//! hears of it, and how it ends. The server is played: a test says what its agent says.
+//! Commands and terminals in sandboxes (contract sandboxes.md "Commands"): how one gets to the sandbox's server, what
+//! its caller hears of it, and how it ends. The server is played: a test says what its agent says.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -9,6 +9,8 @@ mod common;
 mod commands;
 #[path = "common/sandboxes.rs"]
 mod sandboxes;
+#[path = "common/streams.rs"]
+mod streams;
 
 use std::time::Duration;
 
@@ -16,10 +18,13 @@ use commands::{logs, stands_in};
 use common::Auth;
 use data_encoding::BASE64;
 use http::StatusCode;
-use oxarium_backend::compute;
+use oxarium_backend::compute::{self, terminal::Pace};
 use sandboxes::{SECRET, Site, deadline};
 use serde_json::{Value, json};
+use streams::{PROTOCOL, Person, Said, Server, asks, ended, listen};
 use time::OffsetDateTime;
+use tokio_tungstenite::connect_async;
+use uuid::Uuid;
 
 const RUNS: &str = "instance.exec";
 const LOOKS: &str = "sandbox.command";
@@ -259,6 +264,112 @@ async fn a_command_waits_for_its_sandbox_and_ends_with_it() {
     let late = s.run(owner, &id, make()).await;
     late.assert(StatusCode::CONFLICT, "sandbox_ended");
     assert_eq!(late.body["detail"], "This sandbox has ended: what ran in it wanted more memory than it had.");
+}
+
+// ------------------------------------------------------------------ a terminal
+
+fn terminal(id: &Value) -> String {
+    format!("/v1/sandboxes/{}/terminal", id.as_str().unwrap())
+}
+
+#[tokio::test]
+async fn a_terminal_waits_for_its_sandbox_and_ends_with_it() {
+    let s = Site::start().await;
+    let at = listen(&s.server.app).await;
+    let owner = &s.server.owner.auth;
+    let id = s.made(owner, s.prod, json!({ "memory_mb": 128 })).await["id"].clone();
+    let window = json!({ "cols": 80, "rows": 24 });
+    let start = json!({ "env": { "TOKEN": SECRET }, "terminal": window, "folder": "/srv/" });
+    let mut person = Person::opens(at, &terminal(&id), owner, start).await;
+    let given = s.order(RUNS).await;
+    let params = json!({
+        "instance_id": id, "command": null, "env": { "TOKEN": SECRET }, "stdin": null, "terminal": window,
+        "timeout_s": null, "stream": true, "folder": "/srv",
+    });
+    assert_eq!(given["params"], params);
+    assert!(deadline(&given) - OffsetDateTime::now_utc() > time::Duration::seconds(500));
+
+    // Its server has the stream at once, and starts the shell when the sandbox runs.
+    let mut server = Server::joins(&s.server.node, &given).await;
+    s.runs(&id).await;
+    server.word(json!({ "started": {} })).await;
+    assert_eq!(person.hears().await, Said::Word(json!({ "started": { "instance_id": id } })));
+    person.types(0, b"ls\r").await;
+    assert_eq!(server.hears().await, Some((0, b"ls\r".to_vec())));
+    server.says(1, b"nothing").await;
+    assert_eq!(person.hears().await, Said::Bytes(1, b"nothing".to_vec()));
+    // It is one of the commands that may run at once, and nobody reads it as one.
+    assert_eq!(s.count("SELECT count(*) FROM service_commands WHERE ended_at IS NULL").await, 1);
+    s.command(owner, &id, &given["id"]).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    server.word(json!({ "ended": { "exit_code": null, "problem": "out_of_memory" } })).await;
+    assert_eq!(person.ends().await, ended(None, Some("out_of_memory")));
+    assert_eq!(server.hears().await, None);
+    assert_eq!(s.count("SELECT count(*) FROM audit_events WHERE action LIKE 'service.%'").await, 0);
+    let found = stands_in(&s.server.app, SECRET).await;
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[tokio::test]
+async fn whoever_may_not_have_a_terminal_reads_why() {
+    let s = Site::start().await;
+    let (app, owner, ws) = (&s.server.app, &s.server.owner.auth, s.server.owner.workspace_id);
+    let quick = Pace { look: Duration::from_millis(100), ..Pace::default() };
+    assert!(app.state.compute.exec.terminals.pace.set(quick).is_ok(), "too late");
+    let at = listen(app).await;
+    let developer = app.add_member(owner, ws, "one@example.com", "developer").await;
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await.auth;
+    let (_, agent) = app.create_token(owner, ws, &["sandboxes:run"], Some(s.project)).await;
+    let staging = s.running(owner, s.staging, json!({ "memory_mb": 128 })).await["id"].clone();
+    let of_token = s.running(&agent, s.prod, json!({ "memory_mb": 128 })).await["id"].clone();
+
+    // Before the upgrade only what a program has to know: here is none for it.
+    for (who, id) in [(&agent, staging.clone()), (owner, json!(Uuid::now_v7()))] {
+        let origin = matches!(who, Auth::Cookie(_)).then_some(common::ORIGIN_OK);
+        let refused = connect_async(asks(at, &terminal(&id), who, origin, Some(PROTOCOL))).await;
+        let Err(tokio_tungstenite::tungstenite::Error::Http(refused)) = refused else { panic!("it is open") };
+        assert_eq!(refused.status().as_u16(), 404);
+    }
+    // The rest is said to the person.
+    for (who, id, start, code) in [
+        (&viewer, &staging, json!({}), "forbidden"),
+        (&developer.auth, &of_token, json!({}), "forbidden"),
+        (owner, &staging, json!({ "folder": "srv" }), "validation_failed"),
+    ] {
+        assert_eq!(Person::opens(at, &terminal(id), who, start).await.refused().await.0, code);
+    }
+    for (word, code) in [("too_many", "too_many_commands"), ("not_running", "sandbox_ended")] {
+        let person = Person::opens(at, &terminal(&staging), owner, json!({})).await;
+        s.does(RUNS, "failed", Some(word), Value::Null).await;
+        assert_eq!(person.refused().await.0, code);
+    }
+
+    // A token has one in its own sandbox on production too. Whoever may not go in any longer does not stay in there.
+    let mut open = Vec::new();
+    for (who, id) in [(&agent, &of_token), (&developer.auth, &staging)] {
+        let person = Person::opens(at, &terminal(id), who, json!({ "command": ["bash"] })).await;
+        let given = s.order(RUNS).await;
+        let mut server = Server::joins(&s.server.node, &given).await;
+        server.word(json!({ "started": {} })).await;
+        // Its server hears that it cannot begin with it again.
+        while s.orders().await.iter().any(|order| deadline(order) > OffsetDateTime::now_utc()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        open.push((person, server));
+    }
+    let member = format!("/v1/workspaces/{ws}/members/{}", developer.account_id);
+    app.patch(&member, owner, json!({ "role": "viewer" })).await.assert(StatusCode::OK, "");
+    let (mut lowered, mut its_server) = open.pop().unwrap();
+    assert!(matches!(lowered.hears().await, Said::Word(started) if started["started"].is_object()));
+    assert_eq!(lowered.ends().await, ended(None, Some("access_ended")));
+    assert_eq!(its_server.hears().await, None);
+    let entered = s.audited("sandbox.entered").await;
+    assert_eq!((entered.len(), &entered[0]["resource"]["id"]), (1, &staging));
+
+    // Into one that has ended nobody gets any more.
+    s.is_gone(&staging, "time_over").await;
+    let (code, refused) = Person::opens(at, &terminal(&staging), owner, json!({})).await.refused().await;
+    assert_eq!((code.as_str(), &refused["detail"]), ("sandbox_ended", &json!("The time of this sandbox is over.")));
 }
 
 // ------------------------------------------------------------------ who, and how many

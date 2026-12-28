@@ -19,7 +19,8 @@ use crate::http::handlers::databases::{ApprovalId, origin_allowed};
 use crate::http::handlers::path_id;
 use crate::http::inflight::Slot;
 use crate::http::middleware::RequestId;
-use crate::service::terminals::{self, Opening};
+use crate::principal::Caller;
+use crate::service::terminals::{self, At, Opening};
 use crate::service::variables::Outcome;
 use crate::service::{AuditCtx, commands};
 use crate::state::AppState;
@@ -64,8 +65,7 @@ pub async fn get(
     Ok(Json(commands::get(&state, &caller, of, path_id(&command_id)?, wait, slot.as_deref()).await?))
 }
 
-/// `GET /v1/environments/{environment_id}/services/{service_id}/terminal`: a WebSocket. Before the upgrade only what a
-/// program has to know. What a person has to read comes after it: a browser tells its page nothing of a refusal before.
+/// `GET /v1/environments/{environment_id}/services/{service_id}/terminal`: a WebSocket.
 pub async fn terminal(
     State(state): State<AppState>,
     Auth(caller): Auth,
@@ -74,12 +74,25 @@ pub async fn terminal(
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> AppResult<Response> {
-    let (environment_id, service_id) = (path_id(&environment_id)?, path_id(&service_id)?);
+    let at = At::Service { environment_id: path_id(&environment_id)?, service_id: path_id(&service_id)? };
+    open_terminal(state, caller, at, request_id, &headers, upgrade).await
+}
+
+/// Before the upgrade only what a program has to know. What a person has to read comes after it: a browser tells its
+/// page nothing of a refusal before.
+pub(super) async fn open_terminal(
+    state: AppState,
+    caller: Caller,
+    at: At,
+    request_id: Option<Extension<RequestId>>,
+    headers: &HeaderMap,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> AppResult<Response> {
     // A page of somebody else must not open a terminal with a person's cookie.
-    if !caller.principal.is_token() && !origin_allowed(&headers, &state) {
+    if !caller.principal.is_token() && !origin_allowed(headers, &state) {
         return Err(AppError::forbidden());
     }
-    terminals::visible(&state, &caller, environment_id, service_id).await?;
+    terminals::visible(&state, &caller, at).await?;
     let upgrade = upgrade.ok().map(|upgrade| upgrade.protocols([terminal::SUBPROTOCOL]));
     let Some(upgrade) = upgrade.filter(|upgrade| upgrade.selected_protocol().is_some()) else {
         let why = format!("This is a WebSocket with the subprotocol `{}`.", terminal::SUBPROTOCOL);
@@ -98,8 +111,7 @@ pub async fn terminal(
         place,
         request_id: request_id.map_or_else(|| Uuid::now_v7().simple().to_string(), |id| id.0.0),
         caller,
-        environment_id,
-        service_id,
+        at,
     };
     // Each message goes out at once, and nothing of the next one is taken before.
     let upgrade = upgrade

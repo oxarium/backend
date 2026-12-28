@@ -1,6 +1,6 @@
 //! Commands in sandboxes (contract sandboxes.md "Commands"): what one has to look like, how it gets to the sandbox's
 //! server, and what came of it. Who may go into a sandbox is in [`super::sandboxes`], the way there and back in
-//! [`crate::compute::exec`].
+//! [`crate::compute::exec`], and what a terminal is beside that in [`super::terminals`].
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::compute::exec;
-use crate::compute::model::MAX_WORDS;
+use crate::compute::model::{MAX_WORDS, StartTerminal};
 use crate::crypto::Sealed;
 use crate::domain::{Actor, CommandKind};
 use crate::effects::Effects;
@@ -138,6 +138,25 @@ impl Asked {
         let params = Params { command: Some(command), timeout_s, terminal: None, sandbox: Some(sandbox) };
         Ok((Self { params, env, stdin: request.stdin }, Duration::from_secs(wait_s.unsigned_abs())))
     }
+
+    /// A terminal, or a program with its input and output.
+    fn terminal(start: StartTerminal) -> AppResult<Self> {
+        let mut v = Validator::new();
+        if let Some(code) = start.command.as_deref().and_then(wrong_with) {
+            v.error("command", code);
+        }
+        let env = start.env.unwrap_or_default();
+        check_env(&mut v, &env, NAMES_MAX);
+        if start.terminal.is_some_and(|window| !window.fits()) {
+            v.error("terminal", "out_of_range");
+        }
+        let folder = start.folder.as_deref().map(|given| folder(&mut v, Some(given)));
+        v.finish()?;
+        let sandbox = InSandbox { folder, ..InSandbox::default() };
+        let params =
+            Params { command: start.command, timeout_s: None, terminal: start.terminal, sandbox: Some(sandbox) };
+        Ok(Self { params, env, stdin: None })
+    }
 }
 
 // ------------------------------------------------------------------ to its server
@@ -220,17 +239,28 @@ pub(super) async fn send(state: &AppState, of: &Found, order: Order<'_>) -> AppR
 }
 
 /// What the caller hears when a server has not taken something, if there is more to say than that it has not started.
-pub(super) async fn refusal(state: &AppState, sandbox_id: Uuid, word: &str) -> Option<AppError> {
+pub(super) fn refused(word: &str) -> Option<AppError> {
     match word {
         "too_many" => Some(too_many()),
-        "not_running" | "not_an_app" => Some(match sandboxes::look(state, sandbox_id).await {
-            Ok(Some(sandbox)) if sandbox.state == "ended" => ended(&sandbox),
-            Ok(None) => AppError::not_found(),
-            // Its server knows it first.
-            _ => AppError::conflict(ErrorCode::SandboxEnded, "This sandbox has just ended."),
-        }),
+        // Its server knows it first.
+        "not_running" | "not_an_app" => {
+            Some(AppError::conflict(ErrorCode::SandboxEnded, "This sandbox has just ended."))
+        }
         _ => None,
     }
+}
+
+/// The same, with the reason for its end if there is one by now.
+pub(super) async fn refusal(state: &AppState, sandbox_id: Uuid, word: &str) -> Option<AppError> {
+    let refused = refused(word)?;
+    if refused.code() != ErrorCode::SandboxEnded {
+        return Some(refused);
+    }
+    Some(match sandboxes::look(state, sandbox_id).await {
+        Ok(Some(sandbox)) if sandbox.state == "ended" => ended(&sandbox),
+        Ok(None) => AppError::not_found(),
+        _ => refused,
+    })
 }
 
 /// Of what its caller has heard the end of nothing is kept.
@@ -282,6 +312,28 @@ pub async fn create(
         return Err(refusal);
     }
     Ok(view(sandbox_id, command))
+}
+
+/// Sends a terminal, or a program with its input and output, to the sandbox's server. Whoever has its client waits for
+/// the stream already.
+pub(super) async fn open(
+    state: &AppState,
+    of: &Found,
+    audit: &AuditCtx,
+    id: Uuid,
+    start: StartTerminal,
+) -> AppResult<()> {
+    let asked = Asked::terminal(start)?;
+    of.entered(state, audit).await?;
+    let order = Order {
+        id,
+        kind: CommandKind::Exec,
+        by: Some(&audit.actor),
+        console_id: Some(state.compute.exec.terminals.console),
+        params: serde_json::to_value(&asked.params).map_err(AppError::internal)?,
+        secret: exec::seal(state, id, &asked.env, None)?,
+    };
+    send(state, of, order).await.map(|_| ())
 }
 
 /// One of the sandbox's commands, whoever has started it.
@@ -414,6 +466,29 @@ mod tests {
             of(json!({ "command": ["ls"], "detach": true, "timeout_s": 86400 })),
             (Some(86_400), true, None, 20)
         );
+    }
+
+    #[test]
+    fn a_terminal_has_no_time_and_a_folder_if_somebody_says_one() {
+        let of = |start: Value| {
+            let start: StartTerminal = serde_json::from_value(start).unwrap_or_else(|e| panic!("{e}"));
+            Asked::terminal(start).ok().map(|asked| asked.params)
+        };
+        let sandbox =
+            |folder: Option<&str>| Some(InSandbox { folder: folder.map(str::to_owned), ..InSandbox::default() });
+        assert_eq!(of(json!({})), Some(Params { sandbox: sandbox(None), ..Params::default() }));
+        let sized = json!({ "command": ["top"], "folder": "/srv/", "terminal": { "cols": 80, "rows": 24 } });
+        let params = of(sized).unwrap_or_default();
+        assert_eq!((params.command, params.timeout_s), (Some(vec!["top".to_owned()]), None));
+        assert!(params.terminal.is_some() && params.sandbox == sandbox(Some("/srv")));
+        for wrong in [
+            json!({ "folder": "srv" }),
+            json!({ "command": [] }),
+            json!({ "terminal": { "cols": 0, "rows": 24 } }),
+            json!({ "env": { "": "a" } }),
+        ] {
+            assert_eq!(of(wrong.clone()), None, "{wrong}");
+        }
     }
 
     #[test]
