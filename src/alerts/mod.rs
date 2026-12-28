@@ -178,7 +178,8 @@ struct Condition {
 // What an add-on does happened in the project and the environment that it was added to.
 
 /// The latest finished deployment of a production environment failed (in
-/// the last 7 days); the next `ready` one resolves it.
+/// the last 7 days); the next `ready` one resolves it. A first one that only asks something has not failed: what to run
+/// of a repository, or a value. Whoever has started it sees the question.
 const DEPLOY_FAILED: &str = "\
 SELECT p.workspace_id, e.id::text AS key, 'deployment' AS target_type, d.id::text AS target_id,
        p.name || ' #' || d.number AS target_name, coalesce(q.id, p.id) AS project_id,
@@ -190,10 +191,14 @@ SELECT p.workspace_id, e.id::text AS key, 'deployment' AS target_type, d.id::tex
   LEFT JOIN environments o ON o.id = p.addon_of
   LEFT JOIN projects q ON q.id = o.project_id
   CROSS JOIN LATERAL (
-       SELECT id, number, status, status_message, finished_at FROM deployments
+       SELECT id, number, status, status_message, finished_at,
+              choice IS NOT NULL OR (status_message IN ('config_invalid', 'build_env_missed')
+                                     AND coalesce(jsonb_array_length(needs->'variables'), 0) > 0) AS asks
+         FROM deployments
         WHERE environment_id = e.id AND status IN ('ready', 'failed')
         ORDER BY id DESC LIMIT 1) d
- WHERE e.kind = 'production' AND d.status = 'failed' AND d.finished_at > now() - interval '7 days'";
+ WHERE e.kind = 'production' AND d.status = 'failed' AND d.finished_at > now() - interval '7 days'
+   AND NOT (d.asks AND e.active_deployment_id IS NULL)";
 
 /// 5xx of the last 5 minutes per production service; the thresholds are the
 /// workspace's (`error_spike_holds`).
