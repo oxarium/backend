@@ -76,6 +76,8 @@ const NO_SPACE: &str = "no space left";
 /// And that of one that ended because all containers of its server had used up their memory (fleet-protocol.md "All
 /// containers of a server have one limit together").
 const ALL_TOGETHER: &str = "all apps and databases together";
+/// Of a build that has not found the folder of a service.
+const NO_SUCH_FOLDER: &str = "is not a directory of the repository";
 /// As many of them are said.
 const MAX_MISSED: usize = 40;
 
@@ -613,6 +615,10 @@ async fn failed(
     let detail: String =
         report.get("failure_detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect();
     let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
+    if message == "config_invalid" && detail.contains(NO_SUCH_FOLDER) {
+        // Whatever was picked for its environment lies elsewhere now: the next one looks for the apps again.
+        repo::compute::set_picked(&mut *conn, b.deployment_id, &[]).await?;
+    }
     let (c, nodes) = (&state.config.compute, repo::builds::nodes(&mut *conn).await?);
     let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
     let detail = match (b.memory_bytes, b.disk_bytes) {
