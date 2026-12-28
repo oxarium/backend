@@ -616,7 +616,11 @@ fn what_people_would_run_by_hand_runs_before_a_service_starts() {
     let without = plan(&Given { repository: Some(&repository), ..Given::default() });
     repository.release = names(&[("nobody", "make migrate"), ("web", "python manage.py migrate --noinput")]);
     let given = Given { repository: Some(&repository), ..Given::default() };
-    assert_eq!(wants(&repository).built.len(), 2, "nothing more is built for it");
+    let wants = wants(&repository);
+    assert_eq!(wants.built.len(), 2, "nothing more is built for it");
+    let listed: Vec<_> = wants.services.iter().map(|s| (&*s.name, s.keeps, s.starts.join(" "))).collect();
+    let worker = ("worker", true, "celery -A shop worker".to_owned());
+    assert_eq!((&listed[3], &listed[4]), (&worker, &("mail", false, String::new())));
     let plan = plan(&given);
     assert_eq!((said(&plan.errors), said(&plan.notes)), (vec![], said(&without.notes)));
     let runs: Vec<_> = plan.release.iter().map(|one| (&*one.service, &*one.command)).collect();
@@ -687,6 +691,35 @@ volumes: { db: }
     // What has to be done or well before the service cannot wait for it, and what has nothing to do with it does not.
     assert_eq!((waits("beat"), waits("secrets"), waits("bus")), ("web-release".into(), String::new(), String::new()));
     assert_eq!((waits("pages"), waits("other")), ("secrets".into(), String::new()));
+}
+
+#[test]
+fn who_ends_before_what_runs_before_a_service_starts() {
+    const TEXT: &str = "
+services:
+  web: { build: ., ports: ['80:80'], volumes: ['data:/data', 'files:/files'] }
+  worker: { build: ., command: work, volumes: ['data:/data'] }
+  proxy: { image: nginx, volumes: ['files:/files:ro'] }
+  mail: { image: axllent/mailpit, volumes: ['mail:/data'] }
+  tidy: { build: ., command: tidy, restart: 'no', volumes: ['files:/files'] }
+volumes: { data: , files: , mail: }
+";
+    let ends = |text: &str| {
+        let mut repository = repository(text, &[]);
+        repository.builds = ["web", "worker", "tidy"].map(|name| (name.to_owned(), from("web", &[80]))).into();
+        repository.release = names(&[("web", "migrate up")]);
+        let plan = plan(&Given { repository: Some(&repository), ..Given::default() });
+        assert_eq!(said(&plan.errors), Vec::<String>::new());
+        assert_eq!(service(&plan, "web-release").before.as_deref(), Some("web"));
+        let of = plan.services.iter().filter(|service| !service.ends.is_empty());
+        of.map(|service| format!("{}: {}", service.compose_name, service.ends.join(" "))).collect::<Vec<_>>()
+    };
+    // Whoever writes to its disks. Its database is a file on one of them.
+    assert_eq!(ends(TEXT), ["web-release: web worker", "tidy: web"]);
+    // With a server for databases both versions may work with that at the same time.
+    for server in ["store: { image: 'mysql:9' }", "db: { build: ./db }", "shop-db: { image: a/b }"] {
+        assert_eq!(ends(&TEXT.replace("  proxy:", &format!("  {server}\n  proxy:"))), Vec::<String>::new(), "{server}");
+    }
 }
 
 #[test]
