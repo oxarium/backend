@@ -182,6 +182,54 @@ async fn one_call_does_it_all() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// So many seconds the sandbox of an answer lives on.
+fn left(answer: &Value) -> i64 {
+    let at = answer["ends_at"].as_str().unwrap_or_else(|| panic!("nobody knows how long it lives: {answer}"));
+    let at = OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap();
+    (at - OffsetDateTime::now_utc()).whole_seconds()
+}
+
+/// A server says that a sandbox runs with its next report, and by then a quick command in it is over.
+#[tokio::test]
+async fn one_is_kept_though_its_command_is_over_before_its_server_has_said_that_it_runs() {
+    let s = Site::start().await;
+    let owner = &s.server.owner.auth;
+    let kept = json!({ "command": ["true"], "keep_s": 100, "memory_mb": 128 });
+    let answer = Answer::of(&s, owner, s.prod, kept).await;
+    let (order, mut server) = given(&s).await;
+    let id = order["params"]["instance_id"].clone();
+    starts(&mut server).await;
+    server.word(ended(Some(0), None)).await;
+    is_closed(&s).await;
+    assert_eq!(s.one(owner, &id).await.body["state"], "starting");
+    s.runs(&id).await;
+    let answer = answer.whole().await;
+    assert_eq!((&answer["sandbox_id"], &answer["exit_code"]), (&id, &json!(0)));
+    assert!((90..=101).contains(&left(&answer)), "{answer}");
+
+    // The same with one that was there before.
+    let there = s.made(owner, s.prod, json!({ "memory_mb": 128, "timeout_s": 600, "wait_s": 0 })).await["id"].clone();
+    let answer = Answer::of(&s, owner, s.prod, json!({ "command": ["true"], "sandbox_id": there })).await;
+    let (_, mut server) = given(&s).await;
+    starts(&mut server).await;
+    server.word(ended(Some(0), None)).await;
+    is_closed(&s).await;
+    s.runs(&there).await;
+    let answer = answer.whole().await;
+    assert!((590..=600).contains(&left(&answer)), "{answer}");
+}
+
+/// Waits until the console has written down the end of the command.
+async fn is_closed(s: &Site) {
+    for _ in 0..500 {
+        if s.count(OPEN).await == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the command goes on");
+}
+
 #[tokio::test]
 async fn a_sandbox_may_be_kept_or_be_there_before() {
     let s = Site::start().await;
@@ -196,11 +244,6 @@ async fn a_sandbox_may_be_kept_or_be_there_before() {
     starts(&mut server).await;
     server.word(ended(Some(0), None)).await;
     let answer = answer.whole().await;
-    let left = |answer: &Value| {
-        let at = answer["ends_at"].as_str().unwrap();
-        let at = OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap();
-        (at - OffsetDateTime::now_utc()).whole_seconds()
-    };
     assert!((90..=101).contains(&left(&answer)), "{answer}");
     assert_eq!(s.one(owner, &id).await.body["state"], "running");
 
@@ -256,13 +299,8 @@ async fn whoever_goes_ends_it() {
     starts(&mut server).await;
     drop(answer);
     assert_eq!(server.hears().await, None);
-    for _ in 0..500 {
-        if s.count(OPEN).await == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!((s.count(OPEN).await, s.one(owner, &id).await.body["state"].clone()), (0, json!("running")));
+    is_closed(&s).await;
+    assert_eq!(s.one(owner, &id).await.body["state"], "running");
 }
 
 #[tokio::test]
