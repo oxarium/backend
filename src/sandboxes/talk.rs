@@ -46,16 +46,23 @@ pub fn ends_of((early, server): Stream) -> (Says<TlsStream<TcpStream>>, Hears<Tl
 
 fn ends<S: AsyncRead + AsyncWrite>(early: Bytes, stream: S) -> (Says<S>, Hears<S>) {
     let (from, to) = tokio::io::split(stream);
-    (Says { to }, Hears { pieces: Pieces::new(Cursor::new(early).chain(from)), left: None })
+    (Says { to, within: SILENCE }, Hears { pieces: Pieces::new(Cursor::new(early).chain(from)), left: None })
 }
 
 // ------------------------------------------------------------------ to the server
 
 pub struct Says<S> {
     to: WriteHalf<S>,
+    /// So long the server may take nothing.
+    within: Duration,
 }
 
 impl<S: AsyncRead + AsyncWrite> Says<S> {
+    /// For a sandbox that does not run yet: until it does its server takes nothing.
+    pub fn waits(&mut self, within: Duration) {
+        self.within = within;
+    }
+
     /// A file begins, of so many bytes at most.
     pub async fn file(&mut self, path: &str, bytes: u64) -> Result<(), Lost> {
         self.says(&json!({ "file": { "path": path, "bytes": bytes } })).await
@@ -94,7 +101,7 @@ impl<S: AsyncRead + AsyncWrite> Says<S> {
             self.to.write_all(&piece).await?;
             self.to.flush().await
         };
-        match timeout(SILENCE, sending).await {
+        match timeout(self.within, sending).await {
             Ok(Ok(())) => Ok(()),
             _ => Err(Lost),
         }

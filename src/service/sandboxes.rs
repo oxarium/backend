@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::compute::exec;
+use crate::compute::exec::{self, Coming};
 use crate::domain::{EnvironmentKind, Scope};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
@@ -31,6 +31,7 @@ use crate::sandboxes::{self, spec};
 use crate::service::AuditCtx;
 use crate::service::commands::{TOO_LATE, WAIT_S, check_env, whole};
 use crate::service::compute::{access_in, compute_access};
+use crate::service::sandbox_runs::Runs;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest, Validator};
 
@@ -284,7 +285,11 @@ pub(super) async fn offered(state: &AppState, whose: &Whose<'_>) -> AppResult<Ve
 }
 
 pub(super) fn ended(sandbox: &SandboxRow) -> AppError {
-    let why = match sandbox.ended_as.as_deref() {
+    AppError::conflict(ErrorCode::SandboxEnded, why_ended(sandbox))
+}
+
+pub(super) fn why_ended(sandbox: &SandboxRow) -> &'static str {
+    match sandbox.ended_as.as_deref() {
         Some("time_over") => "The time of this sandbox is over.",
         Some("out_of_memory") => "This sandbox has ended: what ran in it wanted more memory than it had.",
         Some("too_many_processes") => "This sandbox has ended: it had too many processes.",
@@ -292,8 +297,7 @@ pub(super) fn ended(sandbox: &SandboxRow) -> AppError {
         Some("server_restarted") => "This sandbox has ended with a restart of its server.",
         Some("switched_off") => "This sandbox has ended, because sandboxes were switched off.",
         _ => "This sandbox has ended.",
-    };
-    AppError::conflict(ErrorCode::SandboxEnded, why)
+    }
 }
 
 pub(super) fn starting() -> AppError {
@@ -395,14 +399,15 @@ fn no_room(why: Full, servers: &[Server]) -> AppError {
 }
 
 /// Makes one, on the server that has the most room for it: `offered` are those that there are. `begun`: when the call
-/// began.
+/// began. `first`: what that server is told to run in it, together with it.
 pub(super) async fn make(
     state: &AppState,
     whose: &Whose<'_>,
     asked: &Asked,
     offered: &[Server],
     begun: Instant,
-) -> AppResult<SandboxRow> {
+    first: Option<&Runs>,
+) -> AppResult<(SandboxRow, Option<Coming>)> {
     let (config, project_id) = (&state.config, whose.env.project_id);
     let (most, usual) = servers::sizes(config, offered);
     let memory_mb = asked.memory_mb.unwrap_or(usual);
@@ -426,8 +431,8 @@ pub(super) async fn make(
     }
     let mut full = Full::Silent;
     for server in best.iter().take(TRIES) {
-        match place(state, whose, asked, &image, server.id, memory_mb).await? {
-            Ok(sandbox) => return Ok(sandbox),
+        match place(state, whose, asked, &image, (server.id, memory_mb), first).await? {
+            Ok(made) => return Ok(made),
             Err(why) => full = why,
         }
     }
@@ -440,9 +445,9 @@ async fn place(
     whose: &Whose<'_>,
     asked: &Asked,
     image: &Image,
-    node_id: Uuid,
-    memory_mb: i64,
-) -> AppResult<Result<SandboxRow, Full>> {
+    (node_id, memory_mb): (Uuid, i64),
+    first: Option<&Runs>,
+) -> AppResult<Result<(SandboxRow, Option<Coming>), Full>> {
     let env = whose.env;
     let small = |number: i64| i32::try_from(number).map_err(AppError::internal);
     let (memory, cpu_millis) = (small(memory_mb)?, small(asked.cpu_millis)?);
@@ -510,9 +515,13 @@ async fn place(
             }));
         repo::audit::insert(&mut *tx, &event).await?;
     }
+    let coming = match first {
+        Some(first) => Some(first.put(state, &mut tx, env, &sandbox, whose.audit.map(|audit| &audit.actor)).await?),
+        None => None,
+    };
     let bumped = repo::fleet::bump_generations(&mut tx, &[node_id], false).await?;
     Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
-    Ok(Ok(sandbox))
+    Ok(Ok((sandbox, coming)))
 }
 
 /// Waits until it runs or has ended, or until `until`.
@@ -537,7 +546,7 @@ pub async fn create(
     let whose = Whose { env: &env, audit: Some(&audit), own_images };
     let offered = offered(state, &whose).await?;
     let (asked, wait) = Asked::of(request)?;
-    let sandbox = make(state, &whose, &asked, &offered, begun).await?;
+    let (sandbox, _) = make(state, &whose, &asked, &offered, begun, None).await?;
     drop(asked);
     Ok(view(started(state, sandbox, begun + wait, slot).await))
 }
@@ -607,20 +616,32 @@ pub async fn extend(state: &AppState, caller: &Caller, id: Uuid, request: Extend
         return Err(starting());
     }
     of.entered(state, &AuditCtx::from_caller(caller)).await?;
-    let small = |number: i64| i32::try_from(number).map_err(AppError::internal);
-    let (seconds, most) = (small(timeout_s)?, small(*LIFETIME_S.end())?);
-    let node = [of.sandbox.node_id];
-    let mut tx = state.db.begin().await?;
-    repo::fleet::lock_nodes(&mut tx, &node).await?;
-    let extended = repo::sandboxes::extend(&mut tx, id, seconds, most).await?;
+    let seconds = i32::try_from(timeout_s).map_err(AppError::internal)?;
+    let sandbox = ends_later(state, (id, of.sandbox.node_id), seconds, false).await?;
     // Its time has been over since it was looked at.
-    let Some((sandbox, longer)) = extended else { return Err(ended(&of.sandbox)) };
+    sandbox.map(view).ok_or_else(|| ended(&of.sandbox))
+}
+
+/// Gives a sandbox that runs so much time from now on, and not less than it had, but with `exactly`. `None`: it does
+/// not run any more, or not yet.
+pub(super) async fn ends_later(
+    state: &AppState,
+    (id, node_id): (Uuid, Uuid),
+    seconds: i32,
+    exactly: bool,
+) -> AppResult<Option<SandboxRow>> {
+    let most = i32::try_from(*LIFETIME_S.end()).map_err(AppError::internal)?;
+    let mut tx = state.db.begin().await?;
+    repo::fleet::lock_nodes(&mut tx, &[node_id]).await?;
+    let Some((sandbox, changed)) = repo::sandboxes::extend(&mut tx, id, seconds, most, exactly).await? else {
+        return Ok(None);
+    };
     let mut effects = Effects::default();
-    if longer {
-        effects.bumped = repo::fleet::bump_generations(&mut tx, &node, false).await?;
+    if changed {
+        effects.bumped = repo::fleet::bump_generations(&mut tx, &[node_id], false).await?;
     }
     effects.commit(state, tx).await?;
-    Ok(view(sandbox))
+    Ok(Some(sandbox))
 }
 
 /// `DELETE /v1/sandboxes/{sandbox_id}`: ends it at once, with everything in it. One that has ended stays as it is.
