@@ -1,14 +1,14 @@
 //! A compose file with its types: the services, and what they share.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::access::{Path, Reader};
+use crate::access::{Asked, Beside, Found, Path, Reader};
 use crate::finding::{Code, Finding, Place, shown};
 use crate::interpolate::{How, Use, Values};
 use crate::order;
 use crate::service::{self, Service, Start};
-use crate::yaml::{Entry, Tree, Value};
+use crate::yaml::{Entry, Id, Tree, Value};
 
 pub(crate) struct File {
     pub services: Vec<Service>,
@@ -26,6 +26,7 @@ pub(crate) struct Shared {
     pub content: Option<Arc<str>>,
     /// The names that matter once a service uses it, and what is to be said then.
     pub uses: Vec<Use>,
+    pub asked: Vec<Asked>,
     pub notes: Vec<Finding>,
     pub errors: Vec<Finding>,
 }
@@ -41,9 +42,44 @@ pub(crate) struct Sections<'t> {
     pub secrets: Section<'t>,
 }
 
+/// The names of the services in a file of which nothing has been checked yet.
+pub(crate) fn names(tree: &Tree) -> HashSet<String> {
+    let Value::Map(top) = tree.value(tree.root()) else { return HashSet::new() };
+    match top.iter().find(|entry| &*entry.key == "services").map(|entry| tree.value(entry.value)) {
+        Some(Value::Map(services)) => services.iter().map(|entry| entry.key.to_string()).collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// The files with variables that the services take, as the file has them.
+pub(crate) fn env_files(tree: &Tree) -> Vec<&str> {
+    let entry = |id: Id, key: &str| match tree.value(id) {
+        Value::Map(map) => map.iter().find(|entry| &*entry.key == key).map(|entry| entry.value),
+        _ => None,
+    };
+    let text = |id: Id| match tree.value(id) {
+        Value::Text(text) => Some(&**text),
+        _ => None,
+    };
+    let Some(Value::Map(services)) = entry(tree.root(), "services").map(|id| tree.value(id)) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for service in services.iter() {
+        let Some(id) = entry(service.value, "env_file") else { continue };
+        match tree.value(id) {
+            Value::List(list) => {
+                files.extend(list.iter().filter_map(|item| text(entry(*item, "path").unwrap_or(*item))));
+            }
+            _ => files.extend(text(id)),
+        }
+    }
+    files
+}
+
 impl File {
-    pub fn read<'v>(tree: &Tree, values: &'v Values<'v>) -> Result<Self, Finding> {
-        let mut r = Reader::new(tree, values)?;
+    pub fn read<'v>(tree: &Tree, values: &'v Values<'v>, beside: Option<Beside<'v>>) -> Result<Self, Finding> {
+        let mut r = Reader::new(tree, values, beside)?;
         let mut services = None;
         let mut shared = Sections::default();
         for entry in r.map(tree.root(), &Path::TOP)? {
@@ -58,8 +94,15 @@ impl File {
                     r.text(entry.value, &path)?;
                 }
                 "include" if r.given(entry.value) => {
-                    let message = "Other compose files are not here. Write their services into this one";
-                    r.error(Code::FileNotHere, &path, entry.place, message);
+                    let (code, message) = match r.beside {
+                        Some(_) => {
+                            (Code::NotAllowed, "Other compose files are not read. Write their services into this one")
+                        }
+                        None => {
+                            (Code::FileNotHere, "Other compose files are not here. Write their services into this one")
+                        }
+                    };
+                    r.error(code, &path, entry.place, message);
                 }
                 "models" | "jobs" if r.given(entry.value) => {
                     r.error(
@@ -143,6 +186,7 @@ fn section<'t, 'v>(
         r.uses.clear();
         let mut one = read(r, entry, &path.key(&entry.key))?;
         one.uses = std::mem::take(&mut r.uses);
+        one.asked = std::mem::take(&mut r.asked);
         one.notes = std::mem::take(&mut r.notes);
         one.errors = std::mem::take(&mut r.errors);
         section.insert(&entry.key, one);
@@ -266,6 +310,20 @@ fn content<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, path: &Path<'_>, config
                 let how = if value.is_some() { How::Set } else { How::Required(String::new()) };
                 shared.content = Some(value.unwrap_or_else(|| "".into()));
                 r.uses.push(Use { name: name.to_string(), how });
+            }
+            "file" if r.beside.is_some() => {
+                from += 1;
+                let named = r.text(entry.value, &path)?;
+                let beside = r.beside;
+                match beside.and_then(|beside| r.look(beside, (&named, None), &path, entry.place)) {
+                    Some(Found::File(file)) => shared.content = Some(file.text.as_str().into()),
+                    Some(_) if !r.waits(entry.value) => {
+                        let message = "The repository does not have this file. With `environment` in the place of \
+                                       `file` its text comes from a value of the app";
+                        r.error(Code::FileMissing, &path, entry.place, message);
+                    }
+                    _ => {}
+                }
             }
             "file" => {
                 from += 1;
