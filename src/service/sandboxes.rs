@@ -8,7 +8,8 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value, json};
 use time::OffsetDateTime;
-use tokio::time::Instant;
+use tokio::sync::MutexGuard;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::compute::exec::{self, Coming};
@@ -45,6 +46,10 @@ const FOLDER_MAX_BYTES: usize = 1024;
 const IMAGE_MAX_BYTES: usize = 512;
 /// So many servers are asked for a place, one after the other: the best one may be full by then.
 const TRIES: usize = 3;
+/// One that has just ended has its place until its server says that it is gone. So long a call waits for that, and looks
+/// so often.
+pub(super) const ROOM_WITHIN: Duration = Duration::from_secs(5);
+const LOOK_FOR_ROOM: Duration = Duration::from_millis(100);
 
 pub(super) fn names<'de, D: Deserializer<'de>>(from: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
     first::by_name(from, NAMES_MAX)
@@ -469,22 +474,44 @@ pub(super) async fn enter(state: &AppState, who: &Who, id: Uuid) -> AppResult<Fo
 
 // ------------------------------------------------------------------ making one
 
-fn no_room(why: Full, servers: &[Server]) -> AppError {
-    AppError::conflict(ErrorCode::NoRoom, why.detail()).after(servers::again_in(why, servers))
+/// Whoever waits for the place of one that has just ended. They stand in a row, and only the first of them looks.
+struct Row<'a> {
+    state: &'a AppState,
+    until: Instant,
+    first: Option<MutexGuard<'a, ()>>,
+}
+
+impl Row<'_> {
+    /// The servers as they are a moment later, when one of them has something free by then. Otherwise there is no room.
+    async fn waits(&mut self, full: Full, now: &[Server], image_digest: Option<&str>) -> AppResult<Vec<Server>> {
+        let (state, first) = (self.state, &mut self.first);
+        let again_in = servers::again_in(full, now);
+        let waits = async {
+            match first {
+                Some(_) => tokio::time::sleep(LOOK_FOR_ROOM).await,
+                None => *first = Some(state.compute.next_sandbox.lock().await),
+            }
+        };
+        if again_in > 1 || timeout_at(self.until, waits).await.is_err() {
+            return Err(AppError::conflict(ErrorCode::NoRoom, full.detail()).after(again_in));
+        }
+        Ok(repo::sandboxes::servers(&state.db, None, image_digest).await?)
+    }
 }
 
 /// Makes one, on the server that has the most room for it: `offered` are those that there are. `begun`: when the call
-/// began. `first`: what that server is told to run in it, together with it.
+/// began, and for how long from then on it waits for the place of one that has just ended. `first`: what that server is
+/// told to run in it, together with it.
 pub(super) async fn make(
     state: &AppState,
     whose: &Whose<'_>,
     asked: &Asked,
-    offered: &[Server],
-    begun: Instant,
+    offered: Vec<Server>,
+    (begun, patience): (Instant, Duration),
     first: Option<&Runs>,
 ) -> AppResult<(SandboxRow, Option<Coming>)> {
     let (config, project_id) = (&state.config, whose.env.project_id);
-    let (most, usual) = servers::sizes(config, offered);
+    let (most, usual) = servers::sizes(config, &offered);
     let memory_mb = asked.memory_mb.unwrap_or(usual);
     if memory_mb > most {
         return Err(AppError::validation(vec![FieldError::does_not_fit("memory_mb", "memory", most)]));
@@ -492,26 +519,40 @@ pub(super) async fn make(
     state.limits.sandboxes_project.check(&project_id)?;
     // Where there is no room, nobody is asked for its image.
     let (memory, disk) = (memory_mb * MIB, asked.disk_mb * MIB);
-    servers::best(config, offered, memory, disk).map_err(|why| no_room(why, offered))?;
+    let (mut row, mut now) = (Row { state, until: begun + patience.min(ROOM_WITHIN), first: None }, offered);
+    while let Some(full) = servers::best(config, &now, memory, disk).err() {
+        now = row.waits(full, &now, None).await?;
+    }
+    // Nobody behind it waits for a registry.
+    row.first = None;
 
     let who = images::Whose { project_id, project_ref: &whose.env.project_ref, own_images: whose.own_images };
     let image = images::find(state, &who, asked.image.as_deref()).await?;
-    let now = repo::sandboxes::servers(&state.db, None, Some(&image.digest)).await?;
-    let best = servers::best(config, &now, memory, disk).map_err(|why| no_room(why, &now))?;
-    if best.first().is_some_and(|server| !server.has_image) {
-        state.limits.sandbox_images_project.check(&project_id)?;
+    now = repo::sandboxes::servers(&state.db, None, Some(&image.digest)).await?;
+    let mut may_load = false;
+    loop {
+        let full = match servers::best(config, &now, memory, disk) {
+            Err(full) => full,
+            Ok(best) => {
+                if !may_load && best.first().is_some_and(|server| !server.has_image) {
+                    state.limits.sandbox_images_project.check(&project_id)?;
+                    may_load = true;
+                }
+                if begun.elapsed() > TOO_LATE {
+                    return Err(AppError::overloaded());
+                }
+                let mut full = Full::Silent;
+                for server in best.iter().take(TRIES) {
+                    match place(state, whose, asked, &image, (server.id, memory_mb), first).await? {
+                        Ok(made) => return Ok(made),
+                        Err(why) => full = why,
+                    }
+                }
+                full
+            }
+        };
+        now = row.waits(full, &now, Some(&image.digest)).await?;
     }
-    if begun.elapsed() > TOO_LATE {
-        return Err(AppError::overloaded());
-    }
-    let mut full = Full::Silent;
-    for server in best.iter().take(TRIES) {
-        match place(state, whose, asked, &image, (server.id, memory_mb), first).await? {
-            Ok(made) => return Ok(made),
-            Err(why) => full = why,
-        }
-    }
-    Err(no_room(full, &now))
 }
 
 /// Takes a place on this server, if it has one now.
@@ -620,7 +661,7 @@ pub async fn create(
     let whose = Whose { env: &env, audit: audit.as_ref(), own_images };
     let offered = offered(state, &whose).await?;
     let (asked, wait) = Asked::of(request)?;
-    let (sandbox, _) = make(state, &whose, &asked, &offered, begun, None).await?;
+    let (sandbox, _) = make(state, &whose, &asked, offered, (begun, wait), None).await?;
     drop(asked);
     Ok(view(started(state, sandbox, begun + wait, slot).await))
 }
