@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::catalogue::ours;
+use super::repository::Choice;
 use crate::compute::config::{Compose, ServiceConfig, Until, Wait};
 use crate::compute::image_lookup::{self, ImageConfig};
 use crate::crypto::{Aad, Keyring, Sealed, fill_random};
@@ -50,6 +51,9 @@ pub struct Source {
     /// Those of them that builds see from then on.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub for_builds: BTreeSet<String>,
+    /// How that token wants the file of the repository to run: what the project does once a person has said yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wish: Option<Choice>,
 }
 
 /// An image as it was when somebody asked for it.

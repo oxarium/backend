@@ -25,7 +25,7 @@ use crate::repo::app_restores::RestoreRow;
 use crate::repo::apps::VolumeRow;
 use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow};
 use crate::service::app_databases::{self, Outcome, Wish};
-use crate::service::{AuditCtx, addon_variables, variables};
+use crate::service::{AuditCtx, addon_variables, app_builds, variables};
 use crate::state::AppState;
 
 /// The first answer of a web page whose file has no check for it. Docker does not wait for one at all,
@@ -143,6 +143,9 @@ pub async fn prepare(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_
     let mut added = false;
     // What an API token gave waited for somebody's yes, and that is there now.
     if of_its_own(d) {
+        if let (Some(repository), Some(wish)) = (&source.repository, &source.wish) {
+            app_builds::agreed(&mut *conn, state, d, &repository.file, wish).await?;
+        }
         let mut for_builds = Vec::new();
         for (name, value) in source.pending.iter().filter(|(name, _)| !kept.contains_key(*name)) {
             if variables::add(conn, state, &audit, env, name, value).await? {
@@ -200,7 +203,7 @@ pub async fn prepare(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_
 }
 
 /// Whether its source was made for it, and not taken from an earlier one: a restart, a rollback, a promotion.
-fn of_its_own(d: &DeploymentRow) -> bool {
+pub fn of_its_own(d: &DeploymentRow) -> bool {
     d.source_type != "deployment"
 }
 

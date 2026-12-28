@@ -757,6 +757,100 @@ async fn what_a_token_gave_counts_for_no_other_deployment() {
     assert_eq!(server.rest().await.spec("vote")["secret_env"]["TITLE"], "Sun or rain");
 }
 
+/// How a token wants the file to run changes nothing for anybody else until a person says yes, and nothing of it stays
+/// after a no.
+#[tokio::test]
+async fn what_a_token_wants_is_what_the_project_does_after_a_yes() {
+    const OTHER: &str = "deploy/compose.yml";
+    let site = Site::start().await;
+    let (server, owner) = (&site.server, site.owner());
+    let app = &server.app;
+    let found = repository(server, VOTING, &ALL);
+    let other = Repository { file: OTHER.to_owned(), ..repository(server, VOTING, &ALL) };
+    site.deploys(json!({ "compose_file": FILE, "settings": { "memory": 300 } }), &found, made(&ALL, 1)).await;
+    let (_, token) = app.create_token(owner, server.owner.workspace_id, &TOKEN, None).await;
+
+    // Which file a build is about, and the settings that lie over those of the repository.
+    let told = |build: &Value| {
+        let compose = &build["spec"]["compose"];
+        let settings = compose["settings"].as_str().map(|text| serde_json::from_str(text).unwrap());
+        (compose["file"].as_str().unwrap().to_owned(), settings.unwrap_or(Value::Null))
+    };
+    let release = json!({ "vote": "bin/migrate" });
+    let before = (FILE.to_owned(), json!({ "memory": 300 }));
+    let wanted = (FILE.to_owned(), json!({ "memory": 300, "release": release }));
+    let pushed = async |commit: u8| {
+        let id = site.pushed("main", commit).await.expect("a deployment");
+        (id, site.build().await.expect("a build"))
+    };
+    let waits = async |said: Value, found: &Repository, round: u8| {
+        let (id, build) = site.begins(&token, said).await;
+        site.ends(&build, Some(found), made(&ALL, round)).await;
+        let d = server.finish(id).await;
+        assert_eq!(d["status"], "awaiting_approval", "{d}");
+        (id, told(&build), format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap()))
+    };
+
+    // A push that comes before the yes, and one after a no. The token does not ask for it again by itself then.
+    let (id, about, _) = waits(json!({ "settings": { "release": release } }), &found, 2).await;
+    assert_eq!(about, wanted);
+    let (push, build) = pushed(3).await;
+    assert_eq!(told(&build), before);
+    site.ends(&build, Some(&found), made(&ALL, 3)).await;
+    site.ready(push).await;
+    assert_eq!(server.deployment(id).await["status"], "superseded");
+    let (id, about, approval) = waits(json!({}), &found, 4).await;
+    assert_eq!(about, wanted, "it is still what this token wants");
+    app.post(&format!("{approval}/reject"), owner, json!({})).await.assert(StatusCode::OK, "");
+    let d = server.finish(id).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("approval_rejected")), "{d}");
+    for auth in [owner, &token] {
+        let (_, build) = site.begins(auth, json!({})).await;
+        assert_eq!(told(&build), before);
+    }
+
+    // Another file: what somebody has said about the one before is not about that.
+    let said = json!({ "compose_file": OTHER, "settings": { "release": release } });
+    let (id, about, approval) = waits(said, &other, 5).await;
+    let wanted = (OTHER.to_owned(), json!({ "release": release }));
+    assert_eq!(about, wanted);
+    assert_eq!(site.app().await.body["file"], FILE);
+    app.post_empty(&format!("{approval}/approve"), owner).await.assert(StatusCode::OK, "");
+    let d = site.ready(id).await;
+    let ran = d["builds"].as_array().unwrap().iter().any(|b| b["service_name"] == "vote-release");
+    assert!(ran, "{d}");
+    assert_eq!(site.app().await.body["file"], OTHER);
+    assert_eq!(told(&pushed(6).await.1), wanted);
+}
+
+/// What the documents of a repository tell people to run is not always what it needs. Whoever sees that it failed takes
+/// it out, from the same form that asks for what a file wants to know.
+#[tokio::test]
+async fn what_fails_before_a_service_can_be_left_out() {
+    let site = Site::start().await;
+    let (server, owner) = (&site.server, site.owner());
+    let release = [("vote".to_owned(), "bin/migrate".to_owned())].into();
+    let found = Repository { release, ..repository(server, VOTING, &ALL) };
+    let runs = |d: &Value| d["builds"].as_array().unwrap().iter().any(|b| b["service_name"] == "vote-release");
+    server.goes.lock().unwrap().insert("vote-release", json!({ "app": { "exit_code": 1 } }));
+    let (id, build) = site.begins(owner, json!({ "compose_file": FILE })).await;
+    site.ends(&build, Some(&found), made(&ALL, 1)).await;
+    let d = server.finish(id).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("release_command_failed")), "{d}");
+    assert!(runs(&d), "{d}");
+
+    let r = site.checks(owner, id, json!({})).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["release"], json!([{ "service": "vote", "command": "bin/migrate" }]), "{}", r.text);
+    let r = site.checks(owner, id, json!({ "settings": { "release": {} } })).await;
+    assert_eq!((&r.body["release"], &r.body["errors"]), (&json!([]), &json!([])), "{}", r.text);
+    let said = json!({ "compose_file": FILE, "settings": { "release": {} } });
+    let d = site.deploys(said, &found, made(&ALL, 2)).await;
+    assert!(!runs(&d), "{d}");
+    let services = server.services(site.production).await;
+    assert!(services.iter().all(|s| s["service_name"] != "vote-release"), "{services:?}");
+}
+
 #[tokio::test]
 async fn a_deployment_begins_without_a_backup_when_somebody_says_so() {
     let site = Site::start().await;
