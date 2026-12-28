@@ -11,6 +11,8 @@ mod built;
 #[cfg(test)]
 mod compared;
 mod coolify;
+mod dotenv;
+mod env;
 mod file;
 mod finding;
 mod gives;
