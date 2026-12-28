@@ -2184,10 +2184,16 @@ async fn service_definitions() {
     let got = app.get(&format!("/v1/services/{api}"), owner).await;
     assert_eq!((&got.body["root"], &got.body["config"]["port"]), (&json!("services/api"), &json!(5000)));
     assert_eq!(got.body["config"]["start"], "node api.js", "keys the file does not set keep their value");
-    assert_eq!(got.body["config_keys_from_file"], json!(["port"]));
-    let refused = app.patch(&format!("/v1/services/{api}"), owner, json!({ "config": { "port": 6000 } })).await;
-    refused.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
-    assert_eq!(refused.body["errors"], json!([{ "field": "config.port", "code": "set_by_file" }]));
+    assert_eq!(got.body["config_keys_from_file"], json!(["port", "root"]));
+    for (change, field) in [(json!({ "config": { "port": 6000 } }), "config.port"), (json!({ "root": "api" }), "root")]
+    {
+        let refused = app.patch(&format!("/v1/services/{api}"), owner, change).await;
+        refused.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert_eq!(refused.body["errors"], json!([{ "field": field, "code": "set_by_file" }]));
+    }
+    app.patch(&format!("/v1/services/{api}"), owner, json!({ "root": "services/api" }))
+        .await
+        .assert(StatusCode::OK, "");
     // The kind of an existing service cannot change through the file.
     let other_kind = "[services.api]\nkind = \"worker\"\n";
     let r = c.deploy(owner, prod, json!({ "api": image("api", 2) }), Some(other_kind)).await;
@@ -2348,11 +2354,44 @@ async fn permissions() {
     app.post(&services, &pinned, new("a")).await.assert(StatusCode::NOT_FOUND, "not_found");
     let a = app.post(&services, &developer, new("a")).await;
     a.assert(StatusCode::CREATED, "");
-    let b = app.post(&services, &write_token, new("b")).await;
-    b.assert(StatusCode::CREATED, "");
-    let (a, b) = (a.id_at("/id"), b.id_at("/id"));
+    let a = a.id_at("/id");
     app.patch(&format!("/v1/services/{a}"), &viewer, json!({ "root": "x" })).await.assert(StatusCode::FORBIDDEN, "");
-    app.patch(&format!("/v1/services/{a}"), &write_token, json!({ "root": "x" })).await.assert(StatusCode::OK, "");
+    // Production is built with it from the next deployment on, so a token's waits for a yes. What is wrong with it is
+    // said at once.
+    app.post(&services, &write_token, new("a")).await.assert(StatusCode::CONFLICT, "name_taken");
+    app.patch(&format!("/v1/services/{a}"), &write_token, json!({ "root": "../x" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let held = async |r: Resp, detail: &str| {
+        r.assert(StatusCode::ACCEPTED, "");
+        let resource = &r.body["resource"];
+        assert_eq!((&r.body["action"], &resource["detail"]), (&json!("service.update"), &json!(detail)));
+        assert_eq!(resource["environment_id"], json!(prod));
+        format!("/v1/approvals/{}/approve", r.id_at("/id"))
+    };
+    let start = json!({ "name": "b", "kind": "worker", "config": { "start": "node \"b\".js" } });
+    let r = app.post(&services, &write_token, start).await;
+    let detail = "New worker b, from the next deployment on: start \"node \\\"b\\\".js\"";
+    let approve = held(r, detail).await;
+    let there = async || -> Vec<Value> {
+        let r = app.get(&services, owner).await;
+        r.body["data"].as_array().unwrap().iter().filter(|s| s["name"] == "b").cloned().collect()
+    };
+    assert_eq!(there().await, Vec::<Value>::new());
+    app.post_empty(&approve, &admin).await.assert(StatusCode::OK, "");
+    let b = there().await;
+    assert_eq!((b.len(), &b[0]["config"]["start"]), (1, &json!("node \"b\".js")));
+    let b: Uuid = b[0]["id"].as_str().unwrap().parse().unwrap();
+    let change = json!({ "root": "x", "config": { "start": "node a.js", "build": null } });
+    let r = app.patch(&format!("/v1/services/{a}"), &write_token, change.clone()).await;
+    let approve = held(r, "a, from its next deployment on: root \"x\", start \"node a.js\"").await;
+    let seen = async || app.get(&format!("/v1/services/{a}"), owner).await.body;
+    assert_eq!(seen().await["root"], ".");
+    app.post_empty(&approve, &admin).await.assert(StatusCode::OK, "");
+    let after = seen().await;
+    assert_eq!((&after["root"], &after["config"]["start"]), (&json!("x"), &json!("node a.js")));
+    // Nobody has to say yes to what is so already.
+    app.patch(&format!("/v1/services/{a}"), &write_token, change).await.assert(StatusCode::OK, "");
     let confirm = |name: &str| json!({ "confirm_name": name });
     app.delete_json(&format!("/v1/services/{a}"), &developer, confirm("a")).await.assert(StatusCode::FORBIDDEN, "");
     app.delete_json(&format!("/v1/services/{a}"), &write_token, confirm("a")).await.assert(StatusCode::FORBIDDEN, "");

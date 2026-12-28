@@ -32,7 +32,7 @@ pub struct Service {
     pub updated_at: OffsetDateTime,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct CreateServiceRequest {
     pub name: Option<String>,
     pub kind: Option<String>,
@@ -40,7 +40,7 @@ pub struct CreateServiceRequest {
     pub config: Option<Map<String, Value>>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct UpdateServiceRequest {
     pub root: Option<String>,
     pub config: Option<Map<String, Value>>,

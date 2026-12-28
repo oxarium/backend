@@ -112,16 +112,66 @@ pub async fn list_services(state: &AppState, caller: &Caller, project_id: Uuid) 
     Ok(rows.into_iter().map(service_view).collect())
 }
 
+/// `POST /v1/projects/{id}/services`. The next build in production has it too, so a token waits for a yes.
 pub async fn create_service(
     state: &AppState,
     caller: &Caller,
     project_id: Uuid,
     req: CreateServiceRequest,
-) -> AppResult<Service> {
+) -> AppResult<Outcome<Service>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ServiceWrite, project.id)?;
     ensure_enabled(state)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let service = add_service(&mut tx, &audit, project.id, project.workspace_id, &req, json!({})).await?;
+    if !caller.principal.is_token() {
+        tx.commit().await?;
+        return Ok(Outcome::Applied(service));
+    }
+    tx.rollback().await?;
+    let root = req.root.as_deref().filter(|root| *root != ".");
+    let said = in_words(root, req.config.iter().flatten());
+    let detail = format!("New {} {}, from the next deployment on{said}", service.kind, service.name);
+    let params = json!({ "service": req });
+    hold_definition(state, &audit, project.id, (None, &service.name), Ask { detail, params, fingerprint: None }).await
+}
 
+/// `root` and the keys of `config` that somebody says of a service, for whoever has to say yes to them.
+fn in_words<'a>(root: Option<&str>, config: impl Iterator<Item = (&'a String, &'a Value)>) -> String {
+    let root = root.map(|root| format!("root {root:?}"));
+    let config = config.map(|(key, value)| match value {
+        Value::Null => format!("{key} by itself"),
+        // What cannot be seen of it is written out.
+        Value::String(text) => format!("{key} {text:?}"),
+        value => format!("{key} {value}"),
+    });
+    let said: Vec<String> = root.into_iter().chain(config).collect();
+    if said.is_empty() { String::new() } else { format!(": {}", said.join(", ")) }
+}
+
+/// What a token says about how the project is built and started: a person answers it, as for production.
+async fn hold_definition(
+    state: &AppState,
+    audit: &AuditCtx,
+    project_id: Uuid,
+    service: (Option<Uuid>, &str),
+    ask: Ask,
+) -> AppResult<Outcome<Service>> {
+    let env = repo::compute::production_environment(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
+    let approval = hold_for(state, audit, &env, ApprovalAction::ServiceUpdate, service, ask).await?;
+    Ok(Outcome::HeldForApproval(Box::new(approval)))
+}
+
+/// Adds a service to the project, or says why not.
+async fn add_service(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    req: &CreateServiceRequest,
+    extra: Value,
+) -> AppResult<Service> {
     let mut errors = Vec::new();
     let name = match req.name.as_deref() {
         None => {
@@ -157,24 +207,23 @@ pub async fn create_service(
     }
     let Some(kind) = kind.filter(|_| errors.is_empty()) else { return Err(AppError::validation(errors)) };
 
-    let mut tx = state.db.begin().await?;
     // Serializes creations in one project (the count below).
-    repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
-    let (services, most) = repo::compute::service_room(&mut *tx, project.id).await?;
+    repo::projects::lock(&mut *conn, project_id).await?.ok_or_else(AppError::not_found)?;
+    let (services, most) = repo::compute::service_room(&mut *conn, project_id).await?;
     if services >= most {
         return Err(too_many_services(most));
     }
-    if let Some(name) = repo::addons::have_name(&mut *tx, project.id, &[name]).await? {
+    if let Some(name) = repo::addons::have_name(&mut *conn, project_id, &[name]).await? {
         return Err(an_addon_has(&name));
     }
-    ensure_no_app(&mut tx, project.id, &cfg).await?;
+    ensure_no_app(&mut *conn, project_id, &cfg).await?;
     let stored = cfg.to_stored();
     let row = match repo::compute::insert_service(
-        &mut *tx,
+        &mut *conn,
         &repo::compute::NewService {
             id: Uuid::now_v7(),
-            project_id: project.id,
-            workspace_id: project.workspace_id,
+            project_id,
+            workspace_id,
             name,
             kind,
             root,
@@ -189,18 +238,24 @@ pub async fn create_service(
         Err(err) if unique_violation(&err) == Some(repo::compute::SERVICE_NAME_CONSTRAINT) => return Err(name_taken()),
         Err(err) => return Err(err.into()),
     };
-    let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
-        &mut *tx,
+        &mut *conn,
         &audit
-            .event(Some(project.workspace_id), "service.created")
+            .event(Some(workspace_id), "service.created")
             .resource(Resource::new("service", row.id, &row.name))
-            .project(project.id)
-            .meta(json!({ "kind": kind })),
+            .project(project_id)
+            .meta(with(json!({ "kind": kind }), extra)),
     )
     .await?;
-    tx.commit().await?;
     Ok(service_view(row))
+}
+
+/// `meta` of an audit event and what else belongs to it.
+fn with(mut meta: Value, extra: Value) -> Value {
+    if let (Value::Object(meta), Value::Object(extra)) = (&mut meta, extra) {
+        meta.extend(extra);
+    }
+    meta
 }
 
 pub async fn get_service(state: &AppState, caller: &Caller, service_id: Uuid) -> AppResult<Service> {
@@ -210,35 +265,65 @@ pub async fn get_service(state: &AppState, caller: &Caller, service_id: Uuid) ->
     Ok(Service { project_id, ..service_view(row) })
 }
 
+/// `PATCH /v1/services/{id}`. The next build in production has it so, and a token waits for a yes.
 pub async fn update_service(
     state: &AppState,
     caller: &Caller,
     service_id: Uuid,
     req: UpdateServiceRequest,
-) -> AppResult<Service> {
+) -> AppResult<Outcome<Service>> {
     let (row, project_id, access) = service_access(state, caller, service_id).await?;
     access.require_in_project(Action::ServiceWrite, row.project_id)?;
     ensure_enabled(state)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let (before, after) = change_service(&mut tx, &audit, row.project_id, row.id, &req, json!({})).await?;
+    let is_same = (&before.root, &before.config) == (&after.root, &after.config);
+    if is_same || !caller.principal.is_token() {
+        tx.commit().await?;
+        return Ok(Outcome::Applied(Service { project_id, ..service_view(after) }));
+    }
+    tx.rollback().await?;
+    let root = req.root.as_deref().filter(|_| before.root != after.root);
+    let is_other = |key: &str| before.config.get(key) != after.config.get(key);
+    let config = req.config.iter().flatten().filter(|(key, _)| is_other(key));
+    let detail = format!("{}, from its next deployment on{}", row.name, in_words(root, config));
+    let params = json!({ "definition": req });
+    let service = (Some(row.id), row.name.as_str());
+    hold_definition(state, &audit, row.project_id, service, Ask { detail, params, fingerprint: None }).await
+}
+
+/// Changes how a service is built and started, or says why not. It answers with what it was and what it is.
+async fn change_service(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    project_id: Uuid,
+    service_id: Uuid,
+    req: &UpdateServiceRequest,
+    extra: Value,
+) -> AppResult<(ServiceRow, ServiceRow)> {
     if req.root.as_deref().is_some_and(|root| !config::is_root(root)) {
         return Err(AppError::field("root", "invalid_format"));
     }
-
-    let mut tx = state.db.begin().await?;
     // No compose file comes into the project meanwhile.
     if req.config.as_ref().is_some_and(|patch| patch.contains_key("disks")) {
-        repo::projects::lock(&mut tx, row.project_id).await?.ok_or_else(AppError::not_found)?;
+        repo::projects::lock(&mut *conn, project_id).await?.ok_or_else(AppError::not_found)?;
     }
-    let row = repo::compute::lock_service(&mut tx, service_id).await?.ok_or_else(AppError::not_found)?;
+    let row = repo::compute::lock_service(&mut *conn, service_id).await?.ok_or_else(AppError::not_found)?;
     // A compose file says all of it itself.
     if config::of_a_compose_file(&row.config) {
         let keys = req.config.iter().flat_map(|patch| patch.keys()).map(|key| format!("config.{key}"));
         let keys = keys.chain(req.root.iter().map(|_| "root".to_owned()));
         config_errors(keys.map(|key| config::KeyError { key, code: "set_by_file" }).collect())?;
     }
+    let root = req.root.as_deref().unwrap_or(&row.root);
+    // What the last oxarium.toml set stays with the file.
+    if root != row.root && row.config_keys_from_file.iter().any(|key| key == "root") {
+        return Err(AppError::field("root", "set_by_file"));
+    }
     let mut cfg = ServiceConfig::from_stored(&row.config);
     let mut changed: Vec<String> = Vec::new();
     if let Some(patch) = req.config.as_ref() {
-        // What the last oxarium.toml set stays with the file.
         let mut errors: Vec<config::KeyError> = patch
             .keys()
             .filter(|key| row.config_keys_from_file.contains(key))
@@ -247,25 +332,23 @@ pub async fn update_service(
         changed = cfg.apply(patch, row.kind, "config", &mut errors);
         config_errors(errors)?;
         if patch.contains_key("disks") {
-            ensure_no_app(&mut tx, row.project_id, &cfg).await?;
+            ensure_no_app(&mut *conn, row.project_id, &cfg).await?;
         }
     }
-    let root = req.root.as_deref().unwrap_or(&row.root);
-    let updated = repo::compute::update_service(&mut *tx, row.id, root, &cfg.to_stored(), &row.config_keys_from_file)
+    let updated = repo::compute::update_service(&mut *conn, row.id, root, &cfg.to_stored(), &row.config_keys_from_file)
         .await?
         .ok_or_else(AppError::not_found)?;
-    let audit = AuditCtx::from_caller(caller);
+    let meta = json!({ "keys": changed, "root_changed": root != row.root });
     repo::audit::insert(
-        &mut *tx,
+        &mut *conn,
         &audit
             .event(Some(row.workspace_id), "service.updated")
             .resource(Resource::new("service", row.id, &row.name))
             .project(row.project_id)
-            .meta(json!({ "keys": changed, "root_changed": root != row.root })),
+            .meta(with(meta, extra)),
     )
     .await?;
-    tx.commit().await?;
-    Ok(Service { project_id, ..service_view(updated) })
+    Ok((row, updated))
 }
 
 pub async fn delete_service(
@@ -958,6 +1041,18 @@ pub(super) async fn hold(
     rt: &RuntimeRow,
     ask: Ask,
 ) -> AppResult<Approval> {
+    hold_for(state, audit, env, action, (Some(rt.service_id), &rt.service_name), ask).await
+}
+
+/// The same for a service whether it runs or not. A new one has only a name.
+async fn hold_for(
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    action: ApprovalAction,
+    (service_id, service_name): (Option<Uuid>, &str),
+    ask: Ask,
+) -> AppResult<Approval> {
     let Ask { detail, params, fingerprint } = ask;
     let mut tx = state.db.begin().await?;
     let approval = repo::approvals::insert(
@@ -976,7 +1071,7 @@ pub(super) async fn hold(
             database: None,
             compute: Some(repo::approvals::ComputeTarget {
                 deployment_id: None,
-                service_id: Some(rt.service_id),
+                service_id,
                 detail,
                 params,
                 fingerprint,
@@ -996,8 +1091,8 @@ pub(super) async fn hold(
                 "approval_action": action,
                 "environment_id": env.id,
                 "environment_name": env.name,
-                "service_id": rt.service_id,
-                "service_name": rt.service_name,
+                "service_id": service_id,
+                "service_name": service_name,
             })),
     )
     .await?;
@@ -1482,11 +1577,22 @@ pub async fn apply_approved(
     if locked.action.is_retry_gated() {
         return Ok((json!({ "retry_with": "X-Approval-Id" }), Effects::default()));
     }
-    let service_id = locked.service_id.ok_or_else(|| AppError::internal("service approval without a service"))?;
     let Some(env) = repo::compute::lock_environment(conn, locked.environment()?).await? else {
         return Ok((json!({ "applied": false }), Effects::default()));
     };
     let extra = json!({ "approval_id": locked.id, "requested_by": requester });
+    let said = |what: &str| locked.params.as_ref().and_then(|params| params.get(what)).cloned();
+    if let Some(service) = said("service") {
+        let req = serde_json::from_value(service).map_err(AppError::internal)?;
+        let service = add_service(conn, audit, env.project_id, env.workspace_id, &req, extra).await?;
+        return Ok((json!({ "applied": true, "service_id": service.id }), Effects::default()));
+    }
+    let service_id = locked.service_id.ok_or_else(|| AppError::internal("service approval without a service"))?;
+    if let Some(definition) = said("definition") {
+        let req = serde_json::from_value(definition).map_err(AppError::internal)?;
+        change_service(conn, audit, env.project_id, service_id, &req, extra).await?;
+        return Ok((json!({ "applied": true }), Effects::default()));
+    }
     let effects = match locked.action {
         ApprovalAction::ServiceUpdate => {
             let change: RuntimeChange = locked

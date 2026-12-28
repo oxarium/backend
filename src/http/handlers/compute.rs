@@ -71,8 +71,10 @@ pub async fn create_service(
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<CreateServiceRequest>,
 ) -> AppResult<impl IntoResponse> {
-    let service = compute::create_service(&state, &caller, path_id(&project_id)?, req).await?;
-    Ok((StatusCode::CREATED, Json(service)))
+    Ok(match compute::create_service(&state, &caller, path_id(&project_id)?, req).await? {
+        Outcome::Applied(service) => (StatusCode::CREATED, Json(service)).into_response(),
+        waits => held(waits),
+    })
 }
 
 pub async fn get_service(
@@ -89,7 +91,7 @@ pub async fn update_service(
     Path(service_id): Path<String>,
     ApiJson(req): ApiJson<UpdateServiceRequest>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(compute::update_service(&state, &caller, path_id(&service_id)?, req).await?))
+    Ok(held(compute::update_service(&state, &caller, path_id(&service_id)?, req).await?))
 }
 
 /// Humans only (the policy refuses tokens with `403`).
