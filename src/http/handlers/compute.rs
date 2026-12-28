@@ -10,8 +10,8 @@ use http::header::CACHE_CONTROL;
 use serde::Deserialize;
 
 use crate::compute::model::{
-    AdminUpdateRuntimeRequest, CreateDeploymentRequest, CreateServiceRequest, PromoteRequest, RestartRequest,
-    RollbackRequest, UpdateRuntimeRequest, UpdateServiceRequest,
+    AdminUpdateRuntimeRequest, CreateDeploymentRequest, CreateServiceRequest, DeleteServiceRequest, PromoteRequest,
+    RestartRequest, RollbackRequest, UpdateRuntimeRequest, UpdateServiceRequest,
 };
 use crate::domain::DeploymentStatus;
 use crate::error::{AppError, AppResult};
@@ -99,7 +99,7 @@ pub async fn delete_service(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(service_id): Path<String>,
-    ApiJson(req): ApiJson<ConfirmNameRequest>,
+    ApiJson(req): ApiJson<DeleteServiceRequest>,
 ) -> AppResult<impl IntoResponse> {
     compute::delete_service(&state, &caller, path_id(&service_id)?, req).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -54,6 +54,13 @@ pub struct UpdateServiceRequest {
     pub config: Option<Map<String, Value>>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteServiceRequest {
+    pub confirm_name: Option<String>,
+    /// Every environment that runs it stops doing so first.
+    pub everywhere: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct ServiceResources {
     pub cpu_millis: i32,
