@@ -7,6 +7,7 @@ pub mod numbers;
 pub mod reports;
 pub mod servers;
 pub mod spec;
+pub mod talk;
 
 use serde_json::json;
 use sqlx::PgConnection;

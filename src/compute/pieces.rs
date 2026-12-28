@@ -14,6 +14,8 @@ pub const STDOUT: u8 = 1;
 pub const STDERR: u8 = 2;
 /// What the two ends say to each other, as JSON. Only between the console and a server: to a client it is text.
 pub const CONTROL: u8 = 3;
+/// The bytes of a file, into a sandbox or out of it. A piece without any ends the file.
+pub const FILE: u8 = 4;
 
 /// Of a piece that goes to or comes from a server: its channel, and how long its content is.
 const HEAD: usize = 5;
