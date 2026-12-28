@@ -62,6 +62,8 @@ const STARTS_WITHIN: Duration = Duration::from_secs(600);
 const LAST_WORD: Duration = Duration::from_secs(5);
 /// Why a sandbox has ended its server says with its next report, a moment after the last word of the command in it.
 const REPORTS_WITHIN: Duration = Duration::from_secs(5);
+/// That one runs too: a quick command is over before. A server reports every ten seconds at the latest.
+const RUNS_WITHIN: Duration = Duration::from_secs(15);
 /// Its caller waits all this time.
 const TIMEOUT_S: RangeInclusive<i64> = 1..=600;
 /// A new sandbox lives for so long beyond the time of its command.
@@ -445,7 +447,13 @@ impl Call {
 
     /// What becomes of the sandbox. Answers how long it lives, if it does.
     async fn leaves(&self) -> AppResult<Option<OffsetDateTime>> {
-        if self.is_new && self.keep_s == 0 {
+        let mut stays = !self.is_new || self.keep_s > 0;
+        if stays {
+            // Its time counts from its start, and that its server has to say first.
+            let now = self.sandbox_once(|sandbox| sandbox.state != "starting", RUNS_WITHIN).await;
+            stays = !self.is_new || now.is_none_or(|sandbox| sandbox.state != "starting");
+        }
+        if !stays {
             let mut tx = self.state.db.begin().await?;
             let effects = sandboxes::end(&mut tx, Which::One(self.sandbox_id), "ended", None, None).await?;
             effects.commit(&self.state, tx).await?;
@@ -626,12 +634,20 @@ impl Call {
 
     /// Why its sandbox has ended, if it has, or does `within` so long.
     async fn why_it_ended(&self, within: Duration) -> Option<String> {
-        let (state, id) = (&self.state, self.sandbox_id);
-        let (now, until) = (sandboxes::look(state, id).await.ok()??, Instant::now() + within);
         let over = |sandbox: &SandboxRow| sandbox.state == "ended";
-        let sandbox = exec::news_of(state, id, now, over, || sandboxes::look(state, id), until, None).await;
+        let sandbox = self.sandbox_once(over, within).await?;
         let why = over(&sandbox).then(|| why_ended(&sandbox).to_owned())?;
         Some(sandbox.detail.filter(|_| sandbox.ended_as.as_deref() == Some("failed")).unwrap_or(why))
+    }
+
+    /// Its sandbox as soon as it is `so`, or as it is after `within`.
+    async fn sandbox_once(&self, so: fn(&SandboxRow) -> bool, within: Duration) -> Option<SandboxRow> {
+        let (state, id) = (&self.state, self.sandbox_id);
+        let (now, until) = (sandboxes::look(state, id).await.ok()??, Instant::now() + within);
+        if so(&now) {
+            return Some(now);
+        }
+        Some(exec::news_of(state, id, now, so, || sandboxes::look(state, id), until, None).await)
     }
 }
 
