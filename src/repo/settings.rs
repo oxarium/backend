@@ -8,16 +8,20 @@ pub struct DeploySettingsRow {
     pub production_deploys: String,
     pub preview_variables_from: Option<Uuid>,
     pub preview_ttl_days: i32,
+    /// Who may make sandboxes: `off`, `people` or `people_and_app`.
+    pub sandboxes: String,
 }
 
 pub async fn deploy_settings(
     db: impl PgExecutor<'_>,
     project_id: Uuid,
 ) -> Result<Option<DeploySettingsRow>, sqlx::Error> {
-    sqlx::query_as("SELECT production_deploys, preview_variables_from, preview_ttl_days FROM projects WHERE id = $1")
-        .bind(project_id)
-        .fetch_optional(db)
-        .await
+    sqlx::query_as(
+        "SELECT production_deploys, preview_variables_from, preview_ttl_days, sandboxes FROM projects WHERE id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn set_deploy_settings(
@@ -27,12 +31,13 @@ pub async fn set_deploy_settings(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE projects SET production_deploys = $2, preview_variables_from = $3, preview_ttl_days = $4, \
-                updated_at = now() WHERE id = $1",
+                sandboxes = $5, updated_at = now() WHERE id = $1",
     )
     .bind(project_id)
     .bind(&row.production_deploys)
     .bind(row.preview_variables_from)
     .bind(row.preview_ttl_days)
+    .bind(&row.sandboxes)
     .execute(db)
     .await
     .map(|_| ())

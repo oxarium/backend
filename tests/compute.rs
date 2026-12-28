@@ -3825,7 +3825,10 @@ async fn deploy_settings_and_image_retention() {
     defaults.assert(StatusCode::OK, "");
     assert_eq!(
         defaults.body,
-        json!({ "production_deploys": "auto", "preview_variables_from": null, "preview_ttl_days": 7, "preview_limit": 10 })
+        json!({
+            "production_deploys": "auto", "preview_variables_from": null, "preview_ttl_days": 7, "preview_limit": 10,
+            "sandboxes": "people",
+        })
     );
     app.get(&settings, &token).await.assert(StatusCode::OK, "");
     let change = json!({ "production_deploys": "approval" });
