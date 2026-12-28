@@ -938,7 +938,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 - 409: Refused (app-backups)
 - 409: review of a payment that is not `awaiting_review` (billing)
 - 409: `start` before the upload exists, or twice (compute)
-- 409: delete a service that still runs somewhere (compute)
+- 409: delete a service that still runs somewhere, or with which a deployment is under way (compute)
 - 409: `canceled` (migration)
 
 ### workspace_pending_deletion
