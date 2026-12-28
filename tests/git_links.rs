@@ -647,7 +647,11 @@ async fn a_build_takes_what_the_apps_leave() {
     s.says(&build, "stopped", failed).await;
     let third = s.deploy(json!({ "type": "git" })).await.id_at("/id");
     ago(9).await;
-    assert_eq!(s.build().await, None);
+    // That nothing at all is left says something as well.
+    for mib in [400, 0, 400] {
+        s.has_free(mib).await;
+        assert_eq!(s.build().await, None, "{mib} MiB");
+    }
     assert_eq!(s.deployment(third).await["status"], "queued");
     ago(11).await;
     assert_eq!(s.build().await, None);

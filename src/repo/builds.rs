@@ -144,7 +144,7 @@ pub struct Place {
     pub healthy: bool,
     pub cpu_millis: i64,
     pub memory_bytes: i64,
-    /// What it had free at its last report.
+    /// What it had free for one more instance at its last report, which can be nothing. `None`: it has not said it yet.
     pub available_bytes: Option<i64>,
     /// How full its disk was then.
     pub disk_used: Option<i64>,
@@ -157,7 +157,8 @@ pub struct Place {
 pub async fn nodes(db: impl PgExecutor<'_>) -> Result<Vec<Place>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n.id, n.pool, n.agent_version, n.health = 'healthy' AS healthy, n.cpu_millis, n.memory_bytes, \
-                NULLIF((n.usage->>'memory_bytes_available')::bigint, 0) AS available_bytes, \
+                CASE WHEN (n.usage->>'memory_bytes_used')::bigint > 0 \
+                     THEN (n.usage->>'memory_bytes_available')::bigint END AS available_bytes, \
                 (n.usage->>'disk_bytes_used')::bigint AS disk_used, \
                 (n.usage->>'disk_bytes_available')::bigint AS disk_free, \
                 (SELECT count(*) FROM instances i WHERE i.node_id = n.id AND i.kind = 'build') AS running \
