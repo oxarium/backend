@@ -11,6 +11,8 @@ pub const MEMORY_MB: RangeInclusive<i64> = 128..=8_192;
 pub const MEMORY_USUAL_MB: i64 = 512;
 /// The part of what a server's containers have that all its sandboxes may have together: one in so many (Q5).
 pub const CEILING_PART: i64 = 4;
+/// The same as the operator may say it, in MB, beside 0 for none: the smallest sandbox has to fit.
+pub const CEILING_MB: RangeInclusive<u32> = 128..=1_048_576;
 
 /// `cpus`, in thousandths.
 pub const CPU_MILLIS: RangeInclusive<i64> = 250..=4_000;
