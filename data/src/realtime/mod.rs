@@ -1,5 +1,6 @@
 //! Realtime (`/realtime/v1`): the channels of `supabase-js`. Browsers send each other messages (broadcast), see who else
-//! is there (presence) and hear of changes in the project's tables ([`changes`]), over one WebSocket each.
+//! is there (presence) and hear of changes in the project's tables ([`changes`]), over one WebSocket each. The database
+//! sends messages too ([`messages`]), and says who may be in a private channel ([`policies`]).
 //!
 //! A socket is one task ([`socket`]): it reads what its client says and does it, one after the other, and writes what
 //! waits in its [`outbox`]. Everybody in a channel is in a [`room`] of their project. A message to many is made once and
@@ -20,6 +21,7 @@ use tokio::time::Instant;
 use self::changes::Changes;
 use self::frame::{Close, Frame};
 use self::message::Version;
+use self::messages::Messages;
 use self::outbox::{End, Message, Outbox};
 use self::room::{Full, Rooms};
 use crate::Receive;
@@ -33,6 +35,7 @@ mod changes;
 mod door;
 mod frame;
 mod message;
+mod messages;
 mod outbox;
 mod reader;
 mod room;
@@ -98,7 +101,7 @@ impl Common {
 
 #[derive(Default)]
 struct Places {
-    /// By the database's ref, as long as somebody has a socket there or its changes are read.
+    /// By the database's ref, as long as somebody has a socket there or its database is read.
     by_ref: HashMap<String, Arc<Place>>,
     open: usize,
     /// The process stops: nobody comes in any more.
@@ -118,6 +121,9 @@ struct Place {
     sent: Mutex<Pace>,
     db: Mutex<Arc<dyn Database>>,
     changes: Changes,
+    messages: Messages,
+    /// Who asks the policies of its private channels takes turns.
+    questions: Semaphore,
 }
 
 /// What others know of a socket.
@@ -199,6 +205,8 @@ impl Realtime {
                     sent: Mutex::new(Pace::new()),
                     db: Mutex::new(db.clone()),
                     changes: Changes::default(),
+                    messages: Messages::default(),
+                    questions: Semaphore::new(policies::AT_ONCE),
                 });
                 places.by_ref.insert(served.db.db_ref.clone(), place.clone());
                 place
@@ -257,7 +265,7 @@ impl Realtime {
         lock(&self.places).leaving
     }
 
-    /// Nobody reads the changes of `place` any more: it is given up if nobody has a socket there either.
+    /// Nobody reads the database of `place` any more: it is given up if nobody has a socket there either.
     fn vacates(&self, place: &Arc<Place>) {
         let mut places = lock(&self.places);
         let here = places.by_ref.get(&*place.db_ref).is_some_and(|other| Arc::ptr_eq(other, place));
@@ -305,9 +313,9 @@ impl Drop for Admitted {
 }
 
 impl Place {
-    /// Whether nobody has a socket here and nobody reads the changes.
+    /// Whether nobody has a socket here and nobody reads the database.
     fn is_empty(&self) -> bool {
-        lock(&self.sockets).is_empty() && !self.changes.is_read()
+        lock(&self.sockets).is_empty() && !self.changes.is_read() && !self.messages.is_read()
     }
 
     fn served(&self) -> Option<Arc<Served>> {
