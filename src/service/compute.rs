@@ -15,9 +15,9 @@ use uuid::Uuid;
 use crate::apps::restores::Lost;
 use crate::compute::config::{self, ServiceConfig};
 use crate::compute::model::{
-    AdminUpdateRuntimeRequest, CreateServiceRequest, CronRun, ProjectSummary, RestartRequest, Service, ServiceInstance,
-    ServiceList, ServiceResources, ServiceRuntime, SummaryActivity, SummaryApprovals, SummaryCompute, SummaryDatabase,
-    SummaryDeployment, UpdateRuntimeRequest, UpdateServiceRequest,
+    AdminUpdateRuntimeRequest, CreateServiceRequest, CronRun, DeleteServiceRequest, ProjectSummary, RestartRequest,
+    Service, ServiceInstance, ServiceList, ServiceResources, ServiceRuntime, SummaryActivity, SummaryApprovals,
+    SummaryCompute, SummaryDatabase, SummaryDeployment, UpdateRuntimeRequest, UpdateServiceRequest,
 };
 use crate::compute::sizes::{self, Availability};
 use crate::compute::{choice, controller, ensure_enabled, hostnames, release, spec};
@@ -34,7 +34,6 @@ use crate::repo::{self};
 use crate::service::environments::environment_access;
 use crate::service::projects::project_access;
 use crate::service::variables::Outcome;
-use crate::service::workspaces::ConfirmNameRequest;
 use crate::service::{AuditCtx, deployments};
 use crate::state::AppState;
 
@@ -369,11 +368,12 @@ async fn change_service(
     Ok((row, updated))
 }
 
+/// `DELETE /v1/services/{id}`: a service that runs nowhere, or with `everywhere` one that stops in this step.
 pub async fn delete_service(
     state: &AppState,
     caller: &Caller,
     service_id: Uuid,
-    req: ConfirmNameRequest,
+    req: DeleteServiceRequest,
 ) -> AppResult<()> {
     let (row, _, access) = service_access(state, caller, service_id).await?;
     access.require_in_project(Action::ServiceDelete, row.project_id)?;
@@ -384,17 +384,26 @@ pub async fn delete_service(
             "Type the service name exactly to confirm deletion.",
         ));
     }
+    let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
+    // Its addresses go with it, those of a deployment that never became ready too.
+    let mut effects = Effects { http_routes_changed: true, ..Effects::default() };
+    let everywhere = req.everywhere.unwrap_or_default();
+    if everywhere {
+        access.require_in_project(Action::RuntimeRemove, row.project_id)?;
+        effects.merge(remove_everywhere(&mut tx, &audit, &row).await?);
+    }
     let row = repo::compute::lock_service(&mut tx, service_id).await?.ok_or_else(AppError::not_found)?;
     if repo::compute::is_in_use(&mut *tx, row.id).await? {
-        return Err(AppError::conflict(
-            ErrorCode::Conflict,
+        let detail = if everywhere {
+            "A deployment with the service is under way: wait until it has ended, or cancel it."
+        } else {
             "An environment still runs the service, or a deployment with it is under way: remove it from every \
-             environment first, or cancel the deployment.",
-        ));
+             environment first, or cancel the deployment."
+        };
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
     }
     repo::compute::delete_service(&mut *tx, row.id).await?;
-    let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,
         &audit
@@ -404,8 +413,27 @@ pub async fn delete_service(
             .meta(json!({ "kind": row.kind })),
     )
     .await?;
-    // Its addresses go with it, those of a deployment that never became ready too.
-    Effects { http_routes_changed: true, ..Effects::default() }.commit(state, tx).await
+    effects.commit(state, tx).await
+}
+
+/// Takes the service out of every environment that has it.
+async fn remove_everywhere(conn: &mut PgConnection, audit: &AuditCtx, row: &ServiceRow) -> AppResult<Effects> {
+    if config::of_a_compose_file(&row.config) {
+        let detail = "The project's compose file says what its services are: take this one out of the file.";
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
+    }
+    let locked = repo::compute::lock_environments(&mut *conn, None, Some(row.project_id), None).await?;
+    // The nodes of all of them before any instance goes: in one order, whoever else is at it.
+    let placed = repo::compute::instance_nodes(&mut *conn, &locked, Some(row.id)).await?;
+    let mut nodes: Vec<Uuid> = placed.into_iter().map(|(_, node)| node).collect();
+    nodes.sort();
+    nodes.dedup();
+    repo::fleet::lock_nodes(conn, &nodes).await?;
+    let mut effects = Effects::default();
+    for env in repo::compute::environments_with(&mut *conn, row.id).await? {
+        effects.merge(remove_locked(conn, audit, &env, row.id, json!({})).await?);
+    }
+    Ok(effects)
 }
 
 // ------------------------------------------------------------------ service runtimes (views)
