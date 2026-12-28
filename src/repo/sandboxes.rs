@@ -226,6 +226,26 @@ pub async fn for_apps(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<bool,
         .await
 }
 
+/// What the project of a secret key says, and the second name that its address may have.
+#[derive(Clone, Debug, FromRow)]
+pub struct KeyRules {
+    #[sqlx(flatten)]
+    pub rules: Rules,
+    pub api_label: Option<String>,
+}
+
+/// `None`: the key does not count any longer.
+pub async fn rules_of_key(db: impl PgExecutor<'_>, key_id: Uuid) -> Result<Option<KeyRules>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.sandboxes, p.suspended_at IS NOT NULL OR e.suspended_at IS NOT NULL AS suspended, p.api_label \
+           FROM auth_secret_keys k JOIN projects p ON p.id = k.project_id JOIN environments e ON e.id = k.environment_id \
+          WHERE k.id = $1 AND (k.expires_at IS NULL OR k.expires_at > now())",
+    )
+    .bind(key_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// They stay as they are until the end of the transaction, and so does the environment: whoever changes the one or
 /// deletes the other waits for the sandbox that is being made, and then ends it.
 pub async fn hold_rules(conn: &mut PgConnection, environment_id: Uuid) -> Result<Option<Rules>, sqlx::Error> {

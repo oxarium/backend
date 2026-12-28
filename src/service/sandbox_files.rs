@@ -22,18 +22,16 @@ use tokio_rustls::server::TlsStream;
 use uuid::Uuid;
 
 use crate::compute::exec::{self, Coming, NoStream};
-use crate::db::tunnel::{PER_ACTOR, Slot as OwnPlace, TunnelSlots};
+use crate::db::tunnel::{Slot as OwnPlace, TunnelSlots};
 use crate::domain::CommandKind;
 use crate::error::{AppError, AppResult};
 use crate::http::answers::InPieces;
 use crate::http::inflight::Slot;
 use crate::http::to_end::{self, Clock};
-use crate::principal::Caller;
 use crate::sandboxes;
 use crate::sandboxes::talk::{self, Ended, FILE_MAX, Hears, Lost, SILENCE, Said, Says, is_path};
-use crate::service::AuditCtx;
 use crate::service::sandbox_commands::{Order, refused, send};
-use crate::service::sandboxes::{ended, enter, started, starting};
+use crate::service::sandboxes::{Who, ended, enter, started, starting};
 use crate::state::AppState;
 
 /// So many are on their way through this process at once.
@@ -78,9 +76,9 @@ struct Place {
 }
 
 impl Files {
-    fn place(&self, who: Uuid) -> AppResult<Place> {
-        let own = self.of_one.acquire(who).ok_or_else(|| {
-            AppError::rate_limited(1).with_detail(format!("At most {PER_ACTOR} files may be on their way at once."))
+    fn place(&self, (whose, most): (Uuid, usize)) -> AppResult<Place> {
+        let own = self.of_one.acquire_of(whose, most).ok_or_else(|| {
+            AppError::rate_limited(1).with_detail(format!("At most {most} files may be on their way at once."))
         })?;
         let of_all = Arc::clone(&self.all).try_acquire_owned().map_err(|_| AppError::overloaded())?;
         Ok(Place { _of_all: of_all, _own: own })
@@ -158,14 +156,14 @@ struct Begun {
 /// Everything that is the same for all three.
 async fn begin(
     state: &AppState,
-    caller: &Caller,
+    who: &Who,
     sandbox_id: Uuid,
     does: &'static str,
     path: Option<&str>,
     slot: Option<&Slot>,
 ) -> AppResult<Begun> {
     let now = Instant::now();
-    let mut of = enter(state, caller, sandbox_id).await?;
+    let mut of = enter(state, who, sandbox_id).await?;
     let path = path.unwrap_or_default();
     if !is_path(path) {
         let why = match path.len() {
@@ -175,21 +173,21 @@ async fn begin(
         };
         return Err(AppError::field("path", why));
     }
-    let (audit, exec) = (AuditCtx::from_caller(caller), &state.compute.exec);
-    let place = exec.files.place(audit.actor.id.unwrap_or_default())?;
+    let (audit, exec) = (who.audit(), &state.compute.exec);
+    let place = exec.files.place(who.share())?;
     of.sandbox = started(state, of.sandbox, now + STARTS_WITHIN, slot).await;
     match of.sandbox.state.as_str() {
         "starting" => return Err(starting()),
         "ended" => return Err(ended(&of.sandbox)),
         _ => {}
     }
-    of.entered(state, &audit).await?;
+    of.entered(state, audit.as_ref()).await?;
     let (node_id, until) = (of.sandbox.node_id, now + ANSWERS_WITHIN);
     let mut coming = Coming::new(state, node_id, until);
     let order = Order {
         id: coming.id,
         kind: CommandKind::File,
-        by: Some(&audit.actor),
+        by: audit.as_ref().map(|audit| &audit.actor),
         console_id: Some(exec.terminals.console),
         params: json!({ "do": does, "path": path }),
         secret: exec::seal_nothing(state, coming.id)?,
@@ -234,7 +232,7 @@ impl From<Lost> for Broken {
 /// `PUT /v1/sandboxes/{sandbox_id}/files`: the file is there whole, or it is as it was.
 pub async fn put(
     state: &AppState,
-    caller: &Caller,
+    who: &Who,
     sandbox_id: Uuid,
     path: Option<&str>,
     mut body: Body,
@@ -248,7 +246,7 @@ pub async fn put(
     // It may take as long as it likes, as long as something moves.
     let _stopped = clock.map(Clock::stop);
     let Begun { known, place: _place, mut says, mut hears, .. } =
-        begin(state, caller, sandbox_id, "put", path, slot).await?;
+        begin(state, who, sandbox_id, "put", path, slot).await?;
     let sent = tokio::select! {
         biased;
         // It takes no more of it, and says why.
@@ -352,12 +350,12 @@ impl Folder {
 /// `GET /v1/sandboxes/{sandbox_id}/files`: the bytes of a file, or what is in a folder.
 pub async fn get(
     state: &AppState,
-    caller: &Caller,
+    who: &Who,
     sandbox_id: Uuid,
     path: Option<&str>,
     slot: Option<&Slot>,
 ) -> AppResult<Response> {
-    let Begun { known, place, says, mut hears, until } = begin(state, caller, sandbox_id, "get", path, slot).await?;
+    let Begun { known, place, says, mut hears, until } = begin(state, who, sandbox_id, "get", path, slot).await?;
     let word = match timeout_at(until, hears.next()).await.unwrap_or(Err(Lost)) {
         Ok(Said::File { left_out: false, .. }) => return Ok(file(known, place, says, hears)),
         Ok(Said::Folder) => {
@@ -440,13 +438,13 @@ async fn pass_out(from: &mut Hears<impl AsyncRead + AsyncWrite>, to: &mpsc::Send
 /// `DELETE /v1/sandboxes/{sandbox_id}/files`: a file, or a folder with all that is in it. Nothing is there afterwards.
 pub async fn delete(
     state: &AppState,
-    caller: &Caller,
+    who: &Who,
     sandbox_id: Uuid,
     path: Option<&str>,
     slot: Option<&Slot>,
 ) -> AppResult<()> {
     let Begun { known, place: _place, says: _says, mut hears, until } =
-        begin(state, caller, sandbox_id, "delete", path, slot).await?;
+        begin(state, who, sandbox_id, "delete", path, slot).await?;
     let word = match timeout_at(until, hears.ended()).await.unwrap_or(Err(Lost)) {
         Ok(Ended { problem: None, .. }) => {
             known.over(None).await;

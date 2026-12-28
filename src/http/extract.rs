@@ -2,6 +2,7 @@
 //! problem+json like every other error.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::RequestExt;
 use axum::body::{Body, Bytes, HttpBody};
@@ -18,6 +19,7 @@ use crate::http::inflight::Slot;
 use crate::http::uploads::Upload;
 use crate::netutil;
 use crate::principal::{AccountPrincipal, Caller, Principal};
+use crate::service::sandboxes::{App, Who};
 use crate::service::{ClientMeta, auth};
 use crate::state::AppState;
 
@@ -118,6 +120,21 @@ impl FromRequestParts<AppState> for Auth {
         let account = auth::authenticate_session(state, &cookie).await?;
         enforce_mfa(parts, &account)?;
         Ok(Auth(caller(parts, Principal::Account(account), ip)))
+    }
+}
+
+/// Whoever wants something of sandboxes: a project's own code, which has been let in at its own address, or [`Auth`].
+pub struct By(pub Who);
+
+impl FromRequestParts<AppState> for By {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        if let Some(app) = parts.extensions.get::<Arc<App>>() {
+            return Ok(By(Who::App(app.clone())));
+        }
+        let Auth(caller) = Auth::from_request_parts(parts, state).await?;
+        Ok(By(Who::Caller(caller)))
     }
 }
 
