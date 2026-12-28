@@ -8,65 +8,12 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::sockets::{Client, Heard, LIMITS, Server};
-use common::{SECRET, admin, admin_of, pg, platform, run_sql, straight_to};
-use oxa_data::conn::Conn;
+use common::project::{ALICE, BOB, ONE_AT_A_TIME, Project};
+use common::sockets::{Client, Heard};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 
-const ALICE: &str = "11111111-1111-4111-8111-111111111111";
-const BOB: &str = "22222222-2222-4222-8222-222222222222";
-
-/// Roles belong to all databases, so they are made by one test at a time.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
-
-/// A server with a database of its own.
-struct Project {
-    server: Server,
-    /// Changes tables as the project's own programs do.
-    sql: Conn<TcpStream>,
-}
-
 impl Project {
-    /// `sql`: what a migration of the project's has made. The tables are in the publication after it.
-    async fn start(name: &str, sql: &str) -> Option<Self> {
-        let addr = pg()?;
-        let database = format!("changes_{name}");
-        let mut su = {
-            let _one = ONE_AT_A_TIME.lock().await;
-            let mut su = admin(&addr).await;
-            run_sql(&mut su, &format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).await;
-            run_sql(&mut su, &format!("CREATE DATABASE {database}")).await;
-            let mut su = admin_of(&addr, &database).await;
-            platform(&mut su).await;
-            run_sql(&mut su, include_str!("agent.sql")).await;
-            run_sql(&mut su, include_str!("changes.sql")).await;
-            su
-        };
-        run_sql(&mut su, sql).await;
-        run_sql(
-            &mut su,
-            "DO $$ DECLARE t regclass; BEGIN FOR t IN SELECT oid FROM pg_class WHERE relkind IN ('r', 'p') \
-                          AND NOT relispartition AND relnamespace = 'public'::regnamespace LOOP \
-                          EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE %s', t); END LOOP; END $$",
-        )
-        .await;
-        let server = Server::of(straight_to(&addr, &database), LIMITS).await;
-        Some(Self { server, sql: su })
-    }
-
-    async fn does(&mut self, sql: &str) {
-        run_sql(&mut self.sql, sql).await;
-    }
-
-    /// The number of a value that a query answers.
-    async fn counts(&mut self, sql: &str) -> i64 {
-        let value = self.sql.query_value(sql).await.unwrap().unwrap().unwrap();
-        std::str::from_utf8(&value).unwrap().parse().unwrap()
-    }
-
     /// Somebody in channel `room` who wants to hear of these changes and has heard that they do. `who`: a person's id,
     /// `anon`, or `server` for one who has the secret key.
     async fn listens(&self, who: &str, wanted: &Value) -> Client {
@@ -78,13 +25,7 @@ impl Project {
 
     /// The same, and what they hear of it.
     async fn asks(&self, who: &str, wanted: &Value) -> (Client, Value) {
-        let key = if who == "server" { SECRET } else { "pka" };
-        let asked = self.server.asks(&format!("?apikey={key}&vsn=2.0.0"), "sec-websocket-version: 13\r\n").await;
-        let mut client = asked.unwrap_or_else(|(status, why)| panic!("{status} {why}"));
-        let mut join = json!({ "config": { "postgres_changes": wanted } });
-        if !matches!(who, "server" | "anon") {
-            join["access_token"] = json!(self.server.signer.token_of("a", who, "{}"));
-        }
+        let (mut client, join) = self.comes(who, "2.0.0", json!({ "postgres_changes": wanted })).await;
         let answer = client.joins("room", join).await;
         let numbered = answer["response"]["postgres_changes"].as_array().unwrap();
         assert_eq!((&answer["status"], numbered.len()), (&json!("ok"), wanted.as_array().unwrap().len()), "{answer}");

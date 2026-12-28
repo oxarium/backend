@@ -170,7 +170,8 @@ async fn channels_end() {
         (
             "secrets",
             json!({ "config": { "private": true } }),
-            "Unauthorized: You do not have permissions to read from this Channel topic: secrets",
+            // Its policies are in a database that this server does not have.
+            "UnableToConnectToProject: Realtime was unable to connect to the project database",
         ),
         (
             "k",
@@ -285,7 +286,7 @@ async fn messages_over_http() {
             415,
             json!({ "error": "Unsupported Media Type. Use application/json or application/octet-stream" }),
         ),
-        ("/api/broadcast/a/events/b?private=true", key, "1", 403, json!({ "message": "Unauthorized" })),
+        ("/api/broadcast/a/events/b?private=true", key, "1", 422, json!({ "message": "Tenant database unavailable" })),
         ("/api/nothing", key, "1", 404, json!({ "message": "There is nothing at this address" })),
     ] {
         let (said, _, why) = server.sends(path, headers, body.as_bytes()).await;

@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+pub mod project;
 pub mod sockets;
 
 /// The Postgres of the tests. Without one a test does nothing, but in CI it fails: nothing is skipped there.

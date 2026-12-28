@@ -1,5 +1,7 @@
--- What the agent has made before (`data_api.sql`), as far as `changes.sql` needs it.
+-- What the agent has made before (`data_api.sql`), as far as `changes.sql` and `messages.sql` need it.
 DO $$BEGIN CREATE ROLE oxa_service NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$;
+DO $$BEGIN CREATE ROLE migration NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$;
+DO $$BEGIN CREATE ROLE app NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$;
 CREATE SCHEMA extensions;
 GRANT USAGE ON SCHEMA extensions TO PUBLIC;
 CREATE EXTENSION citext SCHEMA extensions;
