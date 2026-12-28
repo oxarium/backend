@@ -73,6 +73,15 @@ pub enum Body<'a> {
     Bytes(&'a [u8]),
 }
 
+impl Body<'_> {
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Json(json) => json.len(),
+            Self::Bytes(bytes) => bytes.len(),
+        }
+    }
+}
+
 /// `ref` and `join_ref` as they come: clients count in texts, and Phoenix gives back whatever it was.
 fn reference(raw: Option<&RawValue>) -> Option<Option<Cow<'_, str>>> {
     let Some(raw) = raw.map(RawValue::get) else { return Some(None) };
@@ -195,31 +204,34 @@ pub fn reply(version: Version, refs: Refs<'_>, topic: &str, ok: bool, response: 
     text(version, refs, topic, "phx_reply", &format!(r#"{{"status":"{status}","response":{response}}}"#))
 }
 
-/// What an app broadcast, for those who speak `version`; `None`: this form has no words for it.
-pub fn broadcast(version: Version, topic: &str, app: App<'_>) -> Option<Frame> {
-    match version {
-        Version::One => {
-            let Body::Json(payload) = app.body else { return None };
-            Some(text(version, (None, None), topic, "broadcast", &wrapped(app.event, payload)))
-        }
-        Version::Two => {
-            let (json, body) = match app.body {
-                Body::Json(payload) => (1, payload.as_bytes()),
-                Body::Bytes(bytes) => (0, bytes),
-            };
-            let len = |text: &str| u8::try_from(text.len()).ok();
-            let mut to = Draft::with_room(5 + topic.len() + app.event.len() + body.len());
-            to.put(&[BROADCAST, len(topic)?, len(app.event)?, 0, json]);
-            to.put(topic.as_bytes()).put(app.event.as_bytes()).put(body);
-            Some(to.message(Kind::Binary))
-        }
-    }
+/// What an app broadcast, for those who speak `version`; `None`: this form has no words for it. `meta`: a JSON object
+/// that says more of it, or nothing.
+pub fn broadcast(version: Version, topic: &str, app: App<'_>, meta: &str) -> Option<Frame> {
+    let short = if version == Version::Two { in_bytes(topic, app, meta) } else { None };
+    // Where a name is too long for the one form it is said in the other.
+    short.or_else(|| {
+        let Body::Json(payload) = app.body else { return None };
+        Some(text(version, (None, None), topic, "broadcast", &wrapped(app.event, payload, meta)))
+    })
+}
+
+fn in_bytes(topic: &str, app: App<'_>, meta: &str) -> Option<Frame> {
+    let (json, body) = match app.body {
+        Body::Json(payload) => (1, payload.as_bytes()),
+        Body::Bytes(bytes) => (0, bytes),
+    };
+    let len = |text: &str| u8::try_from(text.len()).ok();
+    let head = [BROADCAST, len(topic)?, len(app.event)?, len(meta)?, json];
+    let mut to = Draft::with_room(head.len() + topic.len() + app.event.len() + meta.len() + body.len());
+    to.put(&head).put(topic.as_bytes()).put(app.event.as_bytes()).put(meta.as_bytes()).put(body);
+    Some(to.message(Kind::Binary))
 }
 
 /// An app's event in the payload of a `broadcast`.
-pub fn wrapped(event: &str, payload: &str) -> String {
+pub fn wrapped(event: &str, payload: &str, meta: &str) -> String {
     let event = serde_json::Value::from(event);
-    format!(r#"{{"type":"broadcast","event":{event},"payload":{payload}}}"#)
+    let (name, meta) = if meta.is_empty() { ("", "") } else { (r#","meta":"#, meta) };
+    format!(r#"{{"type":"broadcast","event":{event},"payload":{payload}{name}{meta}}}"#)
 }
 
 #[cfg(test)]
@@ -313,8 +325,8 @@ pub mod tests {
                                 let Some(said) = read(version, kind, &message) else { continue };
                                 read_well += 1;
                                 if let Payload::App(app) = said.payload {
-                                    assert!(broadcast(Version::Two, &said.topic, app).is_some());
-                                    let _ = broadcast(Version::One, &said.topic, app);
+                                    assert!(broadcast(Version::Two, &said.topic, app, "").is_some());
+                                    let _ = broadcast(Version::One, &said.topic, app, "");
                                 }
                             }
                         }
@@ -356,13 +368,13 @@ pub mod tests {
             let message = [&[4, 10, 6, 0, json][..], b"realtime:atyping", body].concat();
             [&[0x82, message.len() as u8][..], &message].concat()
         };
-        let frame = broadcast(Version::Two, &said.topic, app).unwrap();
+        let frame = broadcast(Version::Two, &said.topic, app, "").unwrap();
         assert_eq!(frame.bytes(), whole(br#"{"who":"Ada"}"#, 1));
         let expected = json!({
             "topic": "realtime:a", "event": "broadcast", "ref": null,
             "payload": { "type": "broadcast", "event": "typing", "payload": { "who": "Ada" } }
         });
-        assert_eq!(text_of(&broadcast(Version::One, "realtime:a", app).unwrap()), expected);
+        assert_eq!(text_of(&broadcast(Version::One, "realtime:a", app, "").unwrap()), expected);
         assert_eq!(
             text_of(&reply(Version::Two, refs, "realtime:a", true, "{}")),
             json!(["1", "2", "realtime:a", "phx_reply", { "status": "ok", "response": {} }])
@@ -371,8 +383,25 @@ pub mod tests {
         let sent = push(false, "", &[0, 159, 146, 150]);
         let Payload::App(app) = read(Version::Two, Kind::Binary, &sent).unwrap().payload else { panic!() };
         assert_eq!(app.body, Body::Bytes(&[0, 159, 146, 150]));
-        assert_eq!(broadcast(Version::Two, "realtime:a", app).unwrap().bytes(), whole(&[0, 159, 146, 150], 0));
-        assert_eq!(broadcast(Version::One, "realtime:a", app), None);
+        assert_eq!(broadcast(Version::Two, "realtime:a", app, "").unwrap().bytes(), whole(&[0, 159, 146, 150], 0));
+        assert_eq!(broadcast(Version::One, "realtime:a", app, ""), None);
+    }
+
+    #[test]
+    fn a_message_from_the_database_says_its_id() {
+        let meta = r#"{"id":"0b7c"}"#;
+        let app = App { event: "moved", body: Body::Json("[1]") };
+        let frame = broadcast(Version::Two, "realtime:a", app, meta).unwrap();
+        let texts = [&[4, 10, 5, 13, 1][..], b"realtime:amoved", meta.as_bytes(), b"[1]"].concat();
+        assert_eq!(frame.bytes(), [&[0x82, texts.len() as u8][..], &texts].concat());
+        let wrapped = json!({ "type": "broadcast", "event": "moved", "payload": [1], "meta": { "id": "0b7c" } });
+        assert_eq!(text_of(&broadcast(Version::One, "realtime:a", app, meta).unwrap())["payload"], wrapped);
+        // Its name is too long for the one form.
+        let app = App { event: &"e".repeat(256), ..app };
+        let said = text_of(&broadcast(Version::Two, "realtime:a", app, meta).unwrap());
+        assert_eq!((&said[3], &said[4]["meta"]["id"]), (&json!("broadcast"), &json!("0b7c")));
+        let app = App { body: Body::Bytes(b"[1]"), ..app };
+        assert_eq!(broadcast(Version::Two, "realtime:a", app, meta), None, "bytes have only that one");
     }
 
     #[test]
