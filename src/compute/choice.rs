@@ -87,12 +87,16 @@ fn runs(service: &ServiceRow, app: &FoundApp) -> bool {
     service.root == app.root && (app.build.is_none() || app.build == build)
 }
 
+/// Whether this is the service that the build was about. It gives its place to one of the apps, unless it runs one: a
+/// folder can hold several programs. And one that lies elsewhere was set up by somebody.
+fn gives_way(service: &ServiceRow, choice: &DeploymentChoice) -> bool {
+    service.name == choice.service_name && service.root == "." && !choice.apps.iter().any(|app| runs(service, app))
+}
+
 /// The apps that no service runs, and whose names are free: they can follow later.
 pub fn not_running(choice: DeploymentChoice, services: &[ServiceRow]) -> Vec<FoundApp> {
-    // The service that the build was about gives its place to one of them.
-    let gives_way = |service: &ServiceRow| service.name == choice.service_name && service.root == ".";
     let is_free = |app: &FoundApp| {
-        !services.iter().any(|service| runs(service, app) || (service.name == app.name && !gives_way(service)))
+        !services.iter().any(|service| runs(service, app) || (service.name == app.name && !gives_way(service, &choice)))
     };
     choice.apps.iter().filter(|app| is_free(app)).cloned().collect()
 }
@@ -113,8 +117,7 @@ pub async fn settle(conn: &mut PgConnection, audit: &AuditCtx, env: &EnvRow, nam
     let services = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
     chosen.retain(|app| !services.iter().any(|service| service.name == app.name && runs(service, app)));
 
-    // One that lies elsewhere was set up by somebody: it is not this one's place.
-    let first = services.iter().find(|service| service.name == choice.service_name && service.root == ".");
+    let first = services.iter().find(|service| gives_way(service, &choice));
     if let Some(service) = first.filter(|service| service.config_keys_from_file.is_empty())
         && !chosen.is_empty()
     {
