@@ -28,6 +28,10 @@ pub struct Listed {
     pub image: Option<String>,
     /// Whether it starts by itself.
     pub started: bool,
+    /// Whether it has a disk to write to.
+    pub keeps: bool,
+    /// What the file has it start, word by word: its entry point, and its command. Empty: what its image does.
+    pub starts: Vec<String>,
 }
 
 /// A service whose image is built.
@@ -76,6 +80,8 @@ impl Wants {
                 built,
                 image: service.image.as_ref().filter(|_| !built).map(|(text, _)| text.to_string()),
                 started: service.start == Start::Yes,
+                keeps: service.mounts.iter().any(|mount| !mount.read_only),
+                starts: service.entrypoint.iter().chain(&service.command).flatten().map(|w| w.to_string()).collect(),
             }
         };
         let mut wants = Self { services: all.iter().map(listed).collect(), ..Self::default() };

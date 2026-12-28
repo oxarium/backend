@@ -177,6 +177,8 @@ impl Built {
                 waits_for: waits.collect(),
                 wave: waves[at],
                 job,
+                before: service.before.as_ref().map(|name| name.to_string()),
+                ends: Vec::new(),
                 on_failure,
                 cpu_millis: cpu_max_millis.map_or(CPU_MILLIS, |most| most.min(CPU_MILLIS)),
                 cpu_max_millis,
@@ -206,7 +208,24 @@ impl Built {
             errors.push(Finding { service: None, key: Some("services".into()), ..not_allowed(message.to_owned()) });
         }
         built.nested(started, errors);
+        if !started.iter().any(|service| is_database(service)) {
+            built.ends();
+        }
         built
+    }
+
+    /// Who has to end before a job begins ([`Service::ends`]).
+    fn ends(&mut self) {
+        let writes = |service: &Service| -> Vec<usize> {
+            service.inside.mounts.iter().filter(|mount| !mount.read_only).map(|mount| mount.volume).collect()
+        };
+        let runs = self.services.iter().filter(|service| !service.job);
+        let runs: Vec<_> = runs.map(|service| (service.compose_name.clone(), writes(service))).collect();
+        for job in self.services.iter_mut().filter(|service| service.job) {
+            let own = writes(job);
+            let shares = |disks: &[usize]| disks.iter().any(|disk| own.contains(disk));
+            job.ends = runs.iter().filter(|(_, disks)| shares(disks)).map(|(name, _)| name.clone()).collect();
+        }
     }
 
     /// The disks of a service, those that others have as well.
@@ -279,6 +298,33 @@ impl Built {
             }
         }
     }
+}
+
+/// Whether a service is a server for databases, by its image or by its name.
+fn is_database(service: &service::Service) -> bool {
+    const SERVERS: [&str; 16] = [
+        "cassandra",
+        "clickhouse",
+        "cockroach",
+        "couchdb",
+        "mariadb",
+        "mongo",
+        "mssql",
+        "mysql",
+        "neo4j",
+        "oracle",
+        "percona",
+        "pgvector",
+        "postgis",
+        "postgres",
+        "surreal",
+        "timescale",
+    ];
+    let name = service.name.to_ascii_lowercase();
+    let image = service.image.as_ref().map(|(image, _)| image.to_ascii_lowercase()).unwrap_or_default();
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
+    words.any(|word| ["database", "db"].contains(&word))
+        || SERVERS.iter().any(|server| name.contains(server) || image.contains(server))
 }
 
 /// What the agent is told about a service, without what is short anyway.
