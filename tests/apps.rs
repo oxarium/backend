@@ -490,6 +490,240 @@ async fn what_has_done_its_work_is_not_started_again() {
     assert_eq!(seen(environment, "seeds").await, ended);
 }
 
+/// What the documents of an app have people run by hand in its service `web`.
+const BY_HAND: &str = "bin/migrate up";
+
+/// A file with that in its settings.
+fn by_hand(file: &str) -> Value {
+    json!({ "compose": file, "settings": { "release": { "web": BY_HAND } } })
+}
+
+/// The same for a project that is new.
+fn new_by_hand(file: &str) -> Value {
+    let mut wanted = by_hand(file);
+    wanted["name"] = json!("Notes");
+    wanted
+}
+
+/// The console and the server go on until a deployment has ended: how it is then, and what the server was asked to run
+/// each time.
+async fn on_its_way(server: &Server, deployment: Uuid) -> (Value, Vec<Containers>) {
+    let mut all = Vec::new();
+    for _ in 0..16 {
+        server.settle().await;
+        let d = server.deployment(deployment).await;
+        if matches!(d["status"].as_str().unwrap(), "ready" | "failed") {
+            return (d, all);
+        }
+        all.push(server.run().await);
+    }
+    panic!("deployment {deployment} never finished: {}", server.deployment(deployment).await);
+}
+
+/// What runs with which version, each time that it is something else: `web:1`.
+fn in_turn(all: &[Containers]) -> Vec<Vec<String>> {
+    let version = |i: &Value| {
+        let (image, _) = i["spec"]["image"].as_str().unwrap().split_once('@').unwrap();
+        image.rsplit_once(':').unwrap().1.to_owned()
+    };
+    let names = |one: &Containers| {
+        let runs = one.0.iter().filter(|(_, i)| i["desired_state"] != "stopped");
+        runs.map(|(name, i)| format!("{name}:{}", version(i))).collect::<Vec<_>>()
+    };
+    let mut turns: Vec<_> = all.iter().map(names).collect();
+    turns.dedup();
+    turns
+}
+
+/// Whether this runs in a turn.
+fn is_in(turn: &[String], name: &str) -> bool {
+    turn.iter().any(|one| one == name)
+}
+
+#[tokio::test]
+async fn what_people_do_by_hand_runs_before_a_service_starts() {
+    let server = Server::start().await;
+    let (app, owner) = (&server.app, &server.owner);
+    let next = server.file(&second_version());
+    let file = next.replace("acme/web:2", "acme/web:1");
+
+    // Whoever installs it sees it before anything is made.
+    let path = format!("/v1/workspaces/{}/apps/check", owner.workspace_id);
+    let r = app.post(&path, &owner.auth, by_hand(&file)).await;
+    assert_eq!(r.body["release"], json!([{ "service": "web", "command": BY_HAND }]), "{}", r.text);
+    assert_eq!(r.body["errors"], json!([]), "{}", r.text);
+
+    let (project, environment, deployment) = server.install(new_by_hand(&file)).await;
+    let (d, all) = on_its_way(&server, deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(in_turn(&all), [vec!["db:17"], vec!["db:17", "web-release:1"], vec!["db:17", "web:1"]]);
+    // It has what its service has, but it runs once, and nobody asks it for a page.
+    let one = all.iter().find(|one| one.names().contains(&"web-release")).unwrap().spec("web-release");
+    let web = all.last().unwrap().spec("web");
+    assert_eq!((&one["command"], &one["restart"]), (&json!(["bin/migrate", "up"]), &json!("never")), "{one}");
+    assert_eq!((&one["image"], &one["secret_env"], disks_of(one)), (&web["image"], &web["secret_env"], disks_of(web)));
+    assert_eq!((&one["health"], &one["port"]), (&Value::Null, &Value::Null), "{one}");
+    let before = server.rest().await;
+    assert_eq!(before.names(), ["db", "web"]);
+    let has_ended = async || {
+        let services = server.services(environment).await;
+        let job = services.iter().find(|s| s["service_name"] == "web-release").unwrap();
+        assert_eq!((&job["status"], &job["ended"]), (&json!("stopped"), &json!(true)), "{job}");
+    };
+    has_ended().await;
+
+    // It fails. The version before has gone on all the time.
+    server.goes.lock().unwrap().insert("web-release", json!({ "app": { "exit_code": 3 } }));
+    let (d, all) = on_its_way(&server, server.update(project, by_hand(&next)).await).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("release_command_failed")), "{d}");
+    assert_eq!(d["status_detail"], "service `web`: the release command ended with code 3");
+    let turns = in_turn(&all);
+    assert!(turns.iter().all(|turn| is_in(turn, "web:1") && !is_in(turn, "web:2")), "{turns:?}");
+    assert!(is_in(turns.last().unwrap(), "web-release:2"), "{turns:?}");
+    server.goes.lock().unwrap().clear();
+    let after = server.rest().await;
+    assert_eq!((after.names(), &after.spec("web")["image"]), (vec!["db", "web"], &before.spec("web")["image"]));
+
+    // It goes well, and only then does the new version start.
+    let (d, all) = on_its_way(&server, server.update(project, by_hand(&next)).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let turns = in_turn(&all);
+    let job = turns.iter().position(|turn| is_in(turn, "web-release:2")).unwrap();
+    assert!(turns[..=job].iter().all(|turn| is_in(turn, "web:1") && !is_in(turn, "web:2")), "{turns:?}");
+    assert!(turns[job + 1..].iter().any(|turn| is_in(turn, "web:2")), "{turns:?}");
+    server.rest().await;
+
+    // A version that has been there already has nothing to do before it starts, and neither has a restart.
+    for goes_back in [true, false] {
+        let deployment = if goes_back {
+            let r = app.post_empty(&format!("/v1/environments/{environment}/rollback"), &owner.auth).await;
+            r.assert(StatusCode::CREATED, "");
+            r.id_at("/id")
+        } else {
+            server.restart(environment, json!({})).await
+        };
+        let (d, all) = on_its_way(&server, deployment).await;
+        assert_eq!(d["status"], "ready", "{d}");
+        let turns = in_turn(&all);
+        assert!(!turns.iter().flatten().any(|one| one.starts_with("web-release")), "{turns:?}");
+        assert!(is_in(turns.last().unwrap(), "web:1"), "{turns:?}");
+        has_ended().await;
+        server.rest().await;
+    }
+}
+
+/// Nobody can say when a store without a check is there: it is tried again, but not for ever.
+#[tokio::test]
+async fn what_people_do_by_hand_may_come_too_early() {
+    let server = Server::start().await;
+    let file = server.file(
+        "
+services:
+  web: { image: 'REGISTRY/acme/web:1', ports: ['8080:3000'], depends_on: [store] }
+  store: { image: 'REGISTRY/acme/store:8', volumes: ['data:/data'] }
+volumes: { data: }
+",
+    );
+    let why = "exited with code 3 (5 failures in 10 minutes)";
+    let crashes = json!({ "state": "failed", "healthy": null, "message": format!("crash_loop: {why}") });
+    let says = |how: Value| server.goes.lock().unwrap().insert("web-release", how);
+    says(crashes);
+    let (project, _, deployment) = server.install(new_by_hand(&file)).await;
+    for _ in 0..8 {
+        server.settle().await;
+        server.run().await;
+    }
+    server.settle().await;
+    assert_eq!(server.deployment(deployment).await["status"], "releasing");
+    let asked = server.asked().await;
+    assert_eq!(
+        (asked.names(), &asked.spec("web-release")["restart"]),
+        (vec!["store", "web-release"], &json!("on_failure"))
+    );
+    for later in [
+        "UPDATE deployment_services SET phase_since = phase_since - interval '241 seconds' WHERE phase = 'starting'",
+        "UPDATE compute_attention SET due_at = now()",
+    ] {
+        sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    }
+    server.settle().await;
+    let d = server.deployment(deployment).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("release_command_failed")), "{d}");
+    assert_eq!(d["status_detail"], format!("service `web`: the release command {why}"));
+
+    says(json!({ "state": "stopped", "healthy": null, "app": { "exit_code": 0 } }));
+    let (d, _) = on_its_way(&server, server.update(project, by_hand(&file)).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(server.rest().await.names(), ["store", "web"]);
+}
+
+/// Its tables are in a file, and both versions would write to that.
+#[tokio::test]
+async fn what_people_do_by_hand_waits_until_nobody_else_writes_to_its_tables() {
+    let server = Server::start().await;
+    let file = server.file(
+        "
+services:
+  web: { image: 'REGISTRY/acme/web:1', ports: ['8080:3000'], volumes: ['data:/data'] }
+  mail: { image: 'REGISTRY/acme/mail:1' }
+volumes: { data: }
+",
+    );
+    let (project, _, deployment) = server.install(new_by_hand(&file)).await;
+    let (d, all) = on_its_way(&server, deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(in_turn(&all), [["mail:1", "web-release:1"], ["mail:1", "web:1"]]);
+    let before = server.rest().await;
+
+    for code in [3, 0] {
+        server.goes.lock().unwrap().insert("web-release", json!({ "app": { "exit_code": code } }));
+        let update = by_hand(&file.replace("acme/web:1", "acme/web:2"));
+        let (d, all) = on_its_way(&server, server.update(project, update).await).await;
+        assert_eq!(d["status"], if code == 0 { "ready" } else { "failed" }, "{d}");
+        // Not even while the one before is on its way to its end.
+        let has = |one: &Containers, name: &str| one.names().contains(&name);
+        assert!(all.iter().any(|one| has(one, "web-release")), "{:?}", in_turn(&all));
+        assert!(!all.iter().any(|one| has(one, "web-release") && has(one, "web")), "{:?}", in_turn(&all));
+        let after = server.rest().await;
+        assert_eq!(after.names(), ["mail", "web"]);
+        assert_eq!(disks_of(after.spec("web")), disks_of(before.spec("web")));
+        let version = if code == 0 { "/acme/web:2@" } else { "/acme/web:1@" };
+        assert!(after.spec("web")["image"].as_str().unwrap().contains(version), "{}", after.spec("web"));
+    }
+}
+
+/// On a server that has no room for one more of this size.
+#[tokio::test]
+async fn what_people_do_by_hand_has_the_place_of_its_service() {
+    let server = Server::start().await;
+    let file = server.file(
+        "
+services:
+  web: { image: 'REGISTRY/acme/web:1', ports: ['8080:3000'], mem_reservation: 6g }
+  search: { image: 'REGISTRY/acme/search:1', mem_reservation: 6g }
+",
+    );
+    let (project, _, deployment) = server.install(new_by_hand(&file)).await;
+    let (d, all) = on_its_way(&server, deployment).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(in_turn(&all), [["search:1", "web-release:1"], ["search:1", "web:1"]]);
+    server.rest().await;
+
+    for code in [3, 0] {
+        server.goes.lock().unwrap().insert("web-release", json!({ "app": { "exit_code": code } }));
+        let update = by_hand(&file.replace("acme/web:1", "acme/web:2"));
+        let (d, all) = on_its_way(&server, server.update(project, update).await).await;
+        assert_eq!(d["status"], if code == 0 { "ready" } else { "failed" }, "{d}");
+        let turns = in_turn(&all);
+        assert!(turns.iter().any(|turn| is_in(turn, "web-release:2")), "{turns:?}");
+        assert!(turns.iter().all(|turn| turn.len() <= 2), "{turns:?}");
+        let after = server.rest().await;
+        assert_eq!(after.names(), ["search", "web"]);
+        let version = if code == 0 { "/acme/web:2@" } else { "/acme/web:1@" };
+        assert!(after.spec("web")["image"].as_str().unwrap().contains(version), "{}", after.spec("web"));
+    }
+}
+
 #[tokio::test]
 async fn an_update_waits_for_its_images() {
     let server = Server::start().await;
@@ -2127,8 +2361,8 @@ async fn an_update_is_backed_up_when_a_person_has_said_yes() {
     };
 
     let (_, approval, words) = asks(true).await;
-    let said = "; without a backup of its disks first: there is no way back to what is in them now";
-    assert!(words.ends_with(said), "{words}");
+    let said = ": without a backup of its disks first: there is no way back to what is in them now; ";
+    assert!(words.contains(said), "{words}");
     server.app.post_empty(&format!("{approval}/reject"), &owner.auth).await.assert(StatusCode::OK, "");
 
     let (update, approval, words) = asks(false).await;
@@ -2379,8 +2613,8 @@ async fn beginning_anew_needs_a_yes_in_production() {
     let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
     let seen = server.app.get(&approval, &owner.auth).await;
     let words = seen.body["resource"]["detail"].as_str().unwrap();
-    let said = "; with empty disks, because its own went with a lost server: whoever opens it first owns it";
-    assert!(words.ends_with(said), "{words}");
+    let said = ": with empty disks, because its own went with a lost server: whoever opens it first owns it; ";
+    assert!(words.contains(said), "{words}");
     server.app.post_empty(&format!("{approval}/approve"), &owner.auth).await.assert(StatusCode::OK, "");
     assert_eq!(server.finish(update).await["status"], "ready");
     assert_eq!(server.rest().await.names(), ["db", "web"]);

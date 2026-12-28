@@ -6,8 +6,9 @@
 //! is over before the transaction begins that writes everything ([`deploy`]).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use oxa_compose::{Finding, Plan, Reason, Wrong};
+use oxa_compose::{Finding, Plan, Reason, Repository, Wrong};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -15,7 +16,8 @@ use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use crate::apps::catalogue::{self, Entry};
-use crate::apps::images::{self, Images};
+use crate::apps::images::{self, Before, Images, Made};
+use crate::apps::repository::{self, Choice, Counts, Wish};
 use crate::apps::restores::Lost;
 use crate::apps::source::{self, Draft, Source, Values};
 use crate::apps::views::{self, AppCheck, Space};
@@ -39,7 +41,7 @@ use crate::repo::environments::EnvironmentRef;
 use crate::repo::projects::{ProjectRow, ShownRow};
 use crate::service::deployments::{App, AppService, release_app};
 use crate::service::projects::{self, project_access};
-use crate::service::{AuditCtx, app_databases, variables};
+use crate::service::{AuditCtx, app_builds, app_databases, variables};
 use crate::state::AppState;
 use crate::validation::{VARIABLE_VALUE_MAX_BYTES, is_variable_key, parse_uuid};
 
@@ -64,6 +66,8 @@ pub struct AppRequest {
     pub managed: Option<BTreeMap<String, bool>>,
     /// Of a check: as an update of this project.
     pub project_id: Option<String>,
+    /// Of a check: the compose file that the build of this deployment has found.
+    pub deployment_id: Option<String>,
     /// Of an install: the project's name.
     pub name: Option<String>,
     /// Of an update: the disks of the app are not backed up first.
@@ -106,6 +110,7 @@ pub(super) fn said(
 }
 
 /// The file of an app, and where it is from.
+#[derive(Default)]
 pub(super) struct Origin {
     pub compose: String,
     pub settings: Option<String>,
@@ -113,8 +118,25 @@ pub(super) struct Origin {
     pub from: Option<(String, String)>,
     /// The digests that it was tried with, by the images' texts in the file.
     pub tested: BTreeMap<String, String>,
-    /// Its images when somebody has looked them up before. They are not asked for again if these are all of them.
+    /// Its images when somebody has looked them up before. These are not asked for again.
     pub images: Images,
+    /// Those that run now, for when nobody says what the file means by them today.
+    pub older: Images,
+    /// What lies beside the file in its repository,
+    pub repository: Option<Arc<Repository>>,
+    /// and what a build has made of that.
+    pub made: Option<Made>,
+}
+
+/// An `oxarium.json` as a request has it.
+pub(super) fn settings_text(settings: Option<Box<RawValue>>, at: &str, errors: &mut Vec<FieldError>) -> Option<String> {
+    let text = String::from(Box::<str>::from(settings?));
+    if text.len() > SETTINGS_MAX {
+        errors.push(FieldError::new(format!("{at}settings"), "too_long"));
+    } else if !text.starts_with('{') {
+        errors.push(FieldError::new(format!("{at}settings"), "invalid_type"));
+    }
+    Some(text)
 }
 
 impl Origin {
@@ -124,7 +146,7 @@ impl Origin {
             settings: Some(entry.settings.get().to_owned()),
             from: Some((entry.slug.clone(), entry.revision.clone())),
             tested: entry.images.iter().map(|(text, image)| (text.clone(), image.digest.clone())).collect(),
-            images: Images::new(),
+            ..Self::default()
         }
     }
 
@@ -133,17 +155,7 @@ impl Origin {
         if compose.len() > COMPOSE_MAX {
             errors.push(FieldError::new(format!("{at}compose"), "too_long"));
         }
-        let settings = settings.map(|settings| String::from(Box::<str>::from(settings)));
-        match settings.as_deref() {
-            Some(text) if text.len() > SETTINGS_MAX => {
-                errors.push(FieldError::new(format!("{at}settings"), "too_long"));
-            }
-            Some(text) if !text.starts_with('{') => {
-                errors.push(FieldError::new(format!("{at}settings"), "invalid_type"));
-            }
-            _ => {}
-        }
-        Self { compose, settings, from: None, tested: BTreeMap::new(), images: Images::new() }
+        Self { compose, settings: settings_text(settings, at, errors), ..Self::default() }
     }
 
     /// The same file again. An app of the catalogue takes the same images too; the tags of an own
@@ -155,7 +167,8 @@ impl Origin {
         };
         let tested = if from.is_some() { source.images.values().filter_map(digest).collect() } else { BTreeMap::new() };
         let (compose, settings) = (source.compose.clone(), source.settings.clone());
-        Self { compose, settings, from, tested, images: Images::new() }
+        let repository = source.repository.clone().map(Arc::new);
+        Self { compose, settings, from, tested, repository, ..Self::default() }
     }
 }
 
@@ -184,7 +197,40 @@ pub(super) struct Known {
     /// Its variables, and what an API token gave that is no variable yet.
     pub kept: Values,
     pub pending: Values,
+    /// Those of the pending ones that the token which asks has given itself, and whether its builds see them.
+    pub own: BTreeMap<String, bool>,
+    /// How it wants the file to run.
+    pub wish: Choice,
     pub placed: BTreeMap<String, Option<Reason>>,
+}
+
+impl Known {
+    /// What an API token gave for production, and what no person has said yes to yet. The newest of it comes last.
+    pub(super) fn waits(&mut self, pending: &BTreeMap<String, String>) {
+        for (name, value) in pending {
+            // A variable has gone before it.
+            if self.kept.contains_key(name) && !self.pending.contains_key(name) {
+                continue;
+            }
+            let shown = if self.withheld { WITHHELD } else { value.as_str() };
+            self.kept.insert(name.clone(), shown.into());
+            self.pending.insert(name.clone(), value.as_str().into());
+        }
+    }
+
+    /// The same of what the token that asks has given itself, for a file of the repository. It knows these values.
+    pub(super) fn gave(&mut self, wish: &Wish) {
+        self.wish = wish.choice.clone();
+        for (name, repository::Given { value, build }) in &wish.values {
+            // A variable goes before it.
+            if self.kept.contains_key(name) {
+                continue;
+            }
+            self.kept.insert(name.clone(), value.as_str().into());
+            self.pending.insert(name.clone(), value.as_str().into());
+            self.own.insert(name.clone(), *build);
+        }
+    }
 }
 
 /// The variables of an environment. `withheld`: only that they are there.
@@ -203,7 +249,7 @@ pub(super) fn variables_of(
 
 /// `by_token`: an API token reads nothing of production's variables, neither here nor in what a file
 /// makes of them. Its deployments there wait for a person's yes, and until then it has seen nothing.
-async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
+pub(super) async fn known(state: &AppState, env: &EnvironmentRef, by_token: bool) -> AppResult<Known> {
     let mut conn = state.db.acquire().await?;
     let known = known_in(&mut conn, state, env, by_token).await?;
     conn.done();
@@ -229,16 +275,16 @@ pub(super) async fn known_in(
             continue;
         }
         let source = Source::open(&state.keyring, &row)?;
-        for (service, reason) in source.placed() {
-            known.placed.entry(service).or_insert(reason);
+        // Nothing has run of what waits for a yes or got a no, and a token says each time where it wants a database.
+        if version.wanted || source.repository.is_none() {
+            for (service, reason) in source.placed() {
+                known.placed.entry(service).or_insert(reason);
+            }
         }
         if known.newest.is_none() {
-            for (name, value) in &source.pending {
-                if !known.kept.contains_key(name) {
-                    let shown = if withheld { WITHHELD } else { value.as_str() };
-                    known.kept.insert(name.clone(), shown.into());
-                    known.pending.insert(name.clone(), value.as_str().into());
-                }
+            // For a file of the repository it waits beside that file ([`Known::gave`]).
+            if source.repository.is_none() {
+                known.waits(&source.pending);
             }
             (known.newest, known.source) = (Some(row.id), Some(source));
             known.from = row.slug.zip(row.revision);
@@ -257,6 +303,7 @@ pub(super) struct Examined {
     pub known: Known,
     pub plan: Plan,
     pub images: Images,
+    pub made: Option<Made>,
     /// What stands in its way beside what the plan says: its settings, and its images.
     pub wrong: Vec<AppFinding>,
 }
@@ -275,7 +322,7 @@ pub(super) async fn examine(
     mut known: Known,
     said: Said,
 ) -> AppResult<Examined> {
-    let Origin { compose, settings: text, from, tested, images } = origin;
+    let Origin { compose, settings: text, from, tested, mut images, older, repository, made } = origin;
     let (settings, unread) = source::settings(text.as_deref(), from.is_some());
     let mut draft = Draft {
         compose,
@@ -288,26 +335,29 @@ pub(super) async fn examine(
         placed: std::mem::take(&mut known.placed),
         databases: app_databases::available(state),
         names: std::mem::take(&mut known.names),
+        repository,
         ..Draft::default()
     };
     let plan = draft.plan().map_err(invalid)?;
-    let (images, not_had) = if plan.services.iter().all(|service| images.contains_key(&*service.image)) {
-        (images, Vec::new())
-    } else {
-        images::look_up(state, person.ok_or_else(changed_meanwhile)?, &plan, &tested).await?
-    };
+    let mut not_had = Vec::new();
+    if !images::all_there(&plan, &images) {
+        let before = Before { images: &images, older: &older, tested: &tested };
+        let (found, missing) = images::look_up(state, person.ok_or_else(changed_meanwhile)?, &plan, before).await?;
+        images.extend(found);
+        not_had = missing;
+    }
     draft.images = images.iter().map(|(text, image)| (text.clone(), image.known())).collect();
     let plan = draft.plan().map_err(invalid)?;
     let mut wrong: Vec<_> = unread.into_iter().map(AppFinding::from).chain(not_had).collect();
     if known.withheld {
-        wrong.extend(seen_through(&mut draft, &plan)?);
+        wrong.extend(seen_through(&mut draft, &plan, &known.own)?);
     }
-    Ok(Examined { draft, settings: text, from, known, plan, images, wrong })
+    Ok(Examined { draft, settings: text, from, known, plan, images, made, wrong })
 }
 
 /// The variables of production that a file uses where they are seen: in an image, a port, a size, the
-/// name of a disk. An API token could read them there, so its files may not do that.
-fn seen_through(draft: &mut Draft, plan: &Plan) -> AppResult<Vec<AppFinding>> {
+/// name of a disk. An API token could read them there, so its files may not do that. `own`: what it gave itself.
+fn seen_through(draft: &mut Draft, plan: &Plan, own: &BTreeMap<String, bool>) -> AppResult<Vec<AppFinding>> {
     let seen = views::seen(plan)?;
     let same = |draft: &Draft| -> AppResult<bool> {
         match draft.plan() {
@@ -315,9 +365,9 @@ fn seen_through(draft: &mut Draft, plan: &Plan) -> AppResult<Vec<AppFinding>> {
             Err(_) => Ok(false),
         }
     };
-    let names: Vec<String> = draft.kept.keys().cloned().collect();
+    let names: Vec<String> = draft.kept.keys().filter(|name| !own.contains_key(*name)).cloned().collect();
     let kept = draft.kept.clone();
-    draft.kept.values_mut().for_each(|value| *value = INSTEAD.into());
+    draft.kept.extend(names.iter().map(|name| (name.clone(), INSTEAD.into())));
     let nothing = same(draft)?;
     draft.kept = kept;
     if nothing {
@@ -425,7 +475,8 @@ fn space_in(there: &ForAnApp, plan: &Plan, update: bool) -> Space {
     let ForAnApp { room, postgres, beside, full } = there;
     let share = Share::on(room.pool(Pool::Compute), Placed::App);
     let (mut cpu, mut memory) = (0, 0);
-    for service in &plan.services {
+    // What runs before a service starts has the place of that one.
+    for service in plan.services.iter().filter(|service| service.before.is_none()) {
         let bytes = i64::try_from(service.memory_bytes).unwrap_or(i64::MAX).min(room.alone_memory);
         let (counted_cpu, counted_memory) = share.count(service.cpu_millis.into(), bytes);
         cpu += counted_cpu;
@@ -489,8 +540,15 @@ pub(super) struct Disks {
     pub empty: bool,
 }
 
+const CHANGED: &str = "The app was changed by somebody else a moment ago. Try again.";
+
 pub(super) fn changed_meanwhile() -> AppError {
-    AppError::conflict(ErrorCode::Conflict, "The app was changed by somebody else a moment ago. Try again.")
+    AppError::conflict(ErrorCode::Conflict, CHANGED)
+}
+
+/// Whether it is worth another try.
+pub(super) fn has_changed(err: &AppError) -> bool {
+    err.detail() == Some(CHANGED)
 }
 
 /// Writes a deployment of an app: its values, its services, its source. The caller holds the locks of
@@ -527,7 +585,7 @@ pub(super) async fn deploy(
     };
 
     let mut services = Vec::with_capacity(app.plan.services.len());
-    let images = images::by_service(&app.plan, &app.images)?;
+    let images = images::by_service(&app.plan, &app.images, app.made.as_ref())?;
     for service in &app.plan.services {
         let (kind, config) = (source::kind_of(service.role), source::config_of(service).to_stored());
         let id = match rows.iter().find(|row| row.name == service.name) {
@@ -557,6 +615,7 @@ pub(super) async fn deploy(
             }
         };
         let image = &images[&service.compose_name];
+        let made = service.built.as_ref().and_then(|name| app.made.as_ref()?.images.get(name));
         services.push(AppService {
             id,
             name: service.name.clone(),
@@ -564,18 +623,24 @@ pub(super) async fn deploy(
             image: image.image.clone(),
             image_bytes: image.bytes,
             config,
+            built: made.is_some(),
+            duration_ms: made.and_then(|made| made.duration_ms),
         });
     }
 
     let slug = app.from.as_ref().map(|(slug, _)| slug.as_str());
     let name = app.draft.settings.as_ref().and_then(|settings| settings.name.as_deref());
     repo::apps::put_app(&mut *conn, env.project_id, slug, name, &audit.actor).await?;
+    let shown = app.known.own.iter().filter(|(name, build)| **build && pending.contains_key(*name));
     let source = Source {
         compose: app.draft.compose.clone(),
         settings: app.settings.clone(),
+        repository: app.draft.repository.as_deref().cloned(),
         databases: source::databases(&app.plan, &app.draft.placed),
         images,
+        for_builds: shown.map(|(name, _)| name.clone()).collect(),
         pending,
+        wish: held.then(|| app.known.wish.clone()).filter(|_| app.draft.repository.is_some()),
     };
     let id = Uuid::now_v7();
     let sealed = source.seal(&state.keyring, id)?;
@@ -584,10 +649,16 @@ pub(super) async fn deploy(
     repo::apps::insert_source(&mut *conn, &new).await?;
     let lost_disks = if wanted.disks.empty { Lost::BeginEmpty } else { Lost::Refused };
     let Wanted { by_token, approved, git, .. } = wanted;
-    let app = App { source_id: id, services, by_token, approved, lost_disks, git };
+    let fill = app.made.as_ref().map(|made| (made.deployment_id, made.location.clone()));
+    let built = fill.is_some();
+    let app = App { source_id: id, services, by_token, approved, lost_disks, git, fill };
     let deployment = release_app(&mut *conn, state, audit, env, app).await?;
     // An app that has never run has nothing yet that anybody could miss.
-    if env.kind == EnvironmentKind::Production && env.active_deployment_id.is_some() {
+    if env.kind == EnvironmentKind::Production
+        && env.active_deployment_id.is_some()
+        // Somebody may have said so when its build was asked for.
+        && !(built && repo::app_backups::update(&mut *conn, deployment.id).await?.is_some())
+    {
         let Disks { without_backup, empty } = wanted.disks;
         repo::app_backups::insert_update(&mut *conn, deployment.id, without_backup, empty).await?;
     }
@@ -694,6 +765,9 @@ async fn origin(
 /// `POST /v1/workspaces/{id}/apps/check`: what an install would make. It makes nothing.
 pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: AppRequest) -> AppResult<AppCheck> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    if req.deployment_id.is_some() {
+        return check_found(state, caller, &access, req).await;
+    }
     let project = match req.project_id.as_deref().map(parse_uuid) {
         None => {
             access.require(Action::ProjectCreate)?;
@@ -722,6 +796,62 @@ pub async fn check(state: &AppState, caller: &Caller, workspace_id: Uuid, req: A
     };
     let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
     let space = space(state, workspace_id, &app.plan, project.is_some()).await?;
+    let errors = app.errors(&space);
+    Ok(views::check(&app.plan, &app.images, &space, errors))
+}
+
+/// The check of the compose file that the build of a deployment has found in the project's repository: what the next
+/// deployment would make of it.
+async fn check_found(state: &AppState, caller: &Caller, access: &Access, req: AppRequest) -> AppResult<AppCheck> {
+    let not_there = || AppError::field("deployment_id", "not_found");
+    let mut errors = Vec::new();
+    let others =
+        [("slug", req.slug.is_some()), ("compose", req.compose.is_some()), ("project_id", req.project_id.is_some())];
+    for (name, _) in others.into_iter().filter(|(_, given)| *given) {
+        errors.push(FieldError::new(name, "not_allowed"));
+    }
+    let id = req.deployment_id.as_deref().and_then(parse_uuid);
+    let id = id.ok_or_else(|| AppError::field("deployment_id", "invalid_format"))?;
+    let row = repo::compute::deployment(&state.db, id).await?;
+    let seen = |row: &DeploymentRow| {
+        row.workspace_id == access.workspace_id && access.ensure_project_visible(row.project_id).is_ok()
+    };
+    let row = row.filter(seen).ok_or_else(not_there)?;
+    access.require_in_project(Action::DeploymentWrite, row.project_id)?;
+    ensure_on(state)?;
+    let said = said(req.values, req.managed, &mut errors);
+    let settings = settings_text(req.settings, "", &mut errors);
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
+    let found = match repo::apps::found(&state.db, id).await? {
+        Some(found) => repository::open_found(&state.keyring, id, &found)?,
+        // Its build went well, and it is about what came after that.
+        None => {
+            let source = repo::apps::source_of(&state.db, id).await?.ok_or_else(not_there)?;
+            Source::open(&state.keyring, &source)?.repository.ok_or_else(not_there)?
+        }
+    };
+    let env = repo::environments::inside(&state.db, row.environment_id).await?.ok_or_else(not_there)?;
+    let by_token = caller.principal.is_token();
+    let token = AuditCtx::from_caller(caller).actor.id.filter(|_| by_token);
+    let counts = app_builds::counts(&state.db, state, env.project_id, &found.file, token).await?;
+    let Counts { mut choice, wish } = counts.unwrap_or_default();
+    choice.take(&Choice { settings, managed: said.managed });
+
+    let mut known = known(state, &env, by_token).await?;
+    known.gave(&wish);
+    let said = Said { values: said.values, managed: choice.managed_beside(&known.placed) };
+    let origin = Origin {
+        compose: found.compose.clone(),
+        settings: choice.over(found.settings.as_deref()),
+        older: known.source.as_ref().map(Source::images_of_others).unwrap_or_default(),
+        repository: Some(Arc::new(found)),
+        ..Origin::default()
+    };
+    let update = known.newest.is_some();
+    let app = examine(state, Some(caller.principal.person()), origin, known, said).await?;
+    let space = space(state, env.workspace_id, &app.plan, update).await?;
     let errors = app.errors(&space);
     Ok(views::check(&app.plan, &app.images, &space, errors))
 }
@@ -781,6 +911,12 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Ap
     }
     let app = repo::apps::app(&state.db, project.id).await?.ok_or_else(AppError::not_found)?;
     ensure_on(state)?;
+    if let Some(file) = repo::apps::compose_file_of(&state.db, project.id).await? {
+        let detail = format!(
+            "This app runs `{file}` of the project's repository. Change it there and push, or deploy the project again."
+        );
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
+    }
     let mut errors = Vec::new();
     let said = said(req.values, None, &mut errors);
     let env = production(state, project.id).await?;
@@ -840,7 +976,7 @@ async fn start(
 }
 
 /// A project that is an app has everything in its file, and nothing beside it: one with add-ons does not become one.
-async fn ensure_alone(db: impl PgExecutor<'_>, project_id: Uuid) -> AppResult<()> {
+pub(super) async fn ensure_alone(db: impl PgExecutor<'_>, project_id: Uuid) -> AppResult<()> {
     if !repo::addons::any(db, project_id).await? {
         return Ok(());
     }
@@ -896,6 +1032,10 @@ pub async fn deploy_file(
             ErrorCode::Conflict,
             "This project is an app of the catalogue and is updated as one. Your own file needs a project of its own.",
         ));
+    }
+    if let Some(file) = repo::apps::compose_file_of(&state.db, env.project_id).await? {
+        let detail = format!("This project runs `{file}` of its repository. Your own file needs a project of its own.");
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
     }
     ensure_alone(&state.db, env.project_id).await?;
     let known = known(state, env, caller.principal.is_token()).await?;

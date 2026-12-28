@@ -5,7 +5,7 @@
 
 use crate::apps::restores::reserve;
 use crate::config::{ComputeConfig, Sandbox};
-use crate::fleet::{GIT_SINCE, agent_knows};
+use crate::fleet::{COMPOSE_SINCE, GIT_SINCE, agent_knows};
 use crate::repo::builds::Place;
 
 const MIB: i64 = 1 << 20;
@@ -18,6 +18,17 @@ const MEMORY_MAX: i64 = 8192 * MIB;
 const MEMORY_MIN: i64 = 512 * MIB;
 /// What it leaves of the free memory.
 const LEFT_FREE: i64 = 128 * MIB;
+
+/// How much memory a build is after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// Its part of the server.
+    Usual,
+    /// All that is free: one of its project has needed more than its part before.
+    AllFree,
+    /// The same, and clearly more than this, with which it ran out.
+    MoreThan(i64),
+}
 /// The most that a build fills of a server's disk. Linkwarden, the largest that was tried, fills 8.1 GiB, Umami 5.3.
 const DISK_MAX: i64 = 16 << 30;
 /// Without this much none begins: a new Next.js project fills 1.7 GiB while it is built.
@@ -103,6 +114,11 @@ pub fn knows_git(node: &Place) -> bool {
     agent_knows(node.agent_version.as_deref(), GIT_SINCE)
 }
 
+/// Its agent builds the services of a compose file.
+pub fn knows_compose(node: &Place) -> bool {
+    agent_knows(node.agent_version.as_deref(), COMPOSE_SINCE)
+}
+
 /// What a build may use on a node, or why none runs there.
 fn limits(c: &ComputeConfig, node: &Place) -> Result<Limits, CannotBuild> {
     let limits = if is_builder(node) {
@@ -156,7 +172,7 @@ fn disk(node: &Place, limits: &Limits) -> Option<(i64, i64)> {
 
 /// The first of these nodes that has room for a build, and what it may use there now. In the pool `builder` builds
 /// have only each other; elsewhere they get what is free.
-pub fn room<'a>(c: &ComputeConfig, nodes: &'a [Place]) -> Option<(&'a Place, Limits)> {
+pub fn room<'a>(c: &ComputeConfig, nodes: &'a [Place], wants: Memory) -> Option<(&'a Place, Limits)> {
     nodes.iter().filter(|node| node.healthy).find_map(|node| {
         let mut limits = limits(c, node).ok().filter(|limits| node.running < limits.concurrent)?;
         if is_builder(node) {
@@ -166,7 +182,14 @@ pub fn room<'a>(c: &ComputeConfig, nodes: &'a [Place]) -> Option<(&'a Place, Lim
             if free < begins_with(&limits) {
                 return None;
             }
-            limits.memory_bytes = limits.memory_bytes.min((free - LEFT_FREE) / MIB * MIB);
+            let most =
+                if wants == Memory::Usual || c.build_memory_mb.is_some() { limits.memory_bytes } else { MEMORY_MAX };
+            limits.memory_bytes = most.min((free - LEFT_FREE) / MIB * MIB);
+        }
+        if let Memory::MoreThan(had) = wants
+            && limits.memory_bytes < had + had / 8
+        {
+            return None;
         }
         let spare = disk(node, &limits).map_or(DISK_UNKNOWN, |(free, kept)| (free - kept) / MIB * MIB);
         limits.disk_bytes = limits.disk_bytes.min(spare);
@@ -199,21 +222,22 @@ pub fn no_room(c: &ComputeConfig, nodes: &[Place]) -> String {
 
 const ELSEWHERE: &str = "build it in GitHub Actions or with `oxa deploy`, which bring the finished image";
 
+/// Whether a build that ran out of the memory that it `had` on `node` may get more there. One with less than its part
+/// had all that was free, and so had one with more.
+pub fn gets_more(c: &ComputeConfig, node: &Place, had: i64) -> bool {
+    let usual = limits(c, node).is_ok_and(|limits| limits.memory_bytes == had);
+    usual && had < MEMORY_MAX && c.build_memory_mb.is_none() && !is_builder(node)
+}
+
 /// What a deployment says whose build needed more memory than it `had` on `node`.
 pub fn needed_more(c: &ComputeConfig, node: Option<&Place>, had: i64) -> String {
-    let most = node.and_then(|node| limits(c, node).ok()).map_or(had, |limits| limits.memory_bytes);
-    if most > had {
-        let (had, most) = (had / MIB, most / MIB);
-        format!(
-            "the build had {had} MiB of memory, all that was free, and needed more: stop an app and it gets up to \
-             {most} MiB, or {ELSEWHERE}"
-        )
-    } else if c.build_memory_mb.is_none() && most < MEMORY_MAX && node.is_some_and(|node| !is_builder(node)) {
-        let had = had / MIB;
-        format!("the build had {had} MiB of memory and needed more: a larger server gives it more, or {ELSEWHERE}")
+    let beside_apps = node.is_some_and(|node| !is_builder(node));
+    let (all, helps) = if beside_apps && c.build_memory_mb.is_none() && had < MEMORY_MAX {
+        (", all that was free,", "stop an app, give the server more memory, or ")
     } else {
-        format!("the build had {} MiB of memory and needed more: {ELSEWHERE}", had / MIB)
-    }
+        ("", "")
+    };
+    format!("the build had {} MiB of memory{all} and needed more: {helps}{ELSEWHERE}", had / MIB)
 }
 
 /// The same of the disk.
@@ -272,11 +296,13 @@ mod tests {
         let c = told(&[]);
         let says = |c: &ComputeConfig, memory, had| needed_more(c, Some(&server(memory)), had * MIB);
         let elsewhere = ELSEWHERE;
-        let small = "the build had 784 MiB of memory and needed more: a larger server gives it more, or ";
-        assert_eq!(says(&c, 1966, 784), format!("{small}{elsewhere}"));
-        let full = "the build had 510 MiB of memory, all that was free, and needed more: stop an app and it gets up to \
-                    784 MiB, or ";
-        assert_eq!(says(&c, 1966, 510), format!("{full}{elsewhere}"));
+        for had in [510, 784, 1172] {
+            let full = format!(
+                "the build had {had} MiB of memory, all that was free, and needed more: stop an app, give the server \
+                 more memory, or {elsewhere}"
+            );
+            assert_eq!(says(&c, 1966, had), full);
+        }
         // No server gives one more than that.
         let most = "the build had 8192 MiB of memory and needed more: ";
         assert_eq!(says(&c, 32_000, 8192), format!("{most}{elsewhere}"));
@@ -330,7 +356,7 @@ mod tests {
     fn a_build_gets_what_is_free() {
         let c = told(&[]);
         let with = |free: i64| Place { available_bytes: Some(free * MIB), ..server(1974) };
-        let gets = |nodes: &[Place]| room(&c, nodes).map(|(_, limits)| limits.memory_bytes / MIB);
+        let gets = |nodes: &[Place]| room(&c, nodes, Memory::Usual).map(|(_, limits)| limits.memory_bytes / MIB);
         let each = [1300, 912, 800, 640, 639].map(|free| gets(&[with(free)]));
         assert_eq!(each, [Some(784), Some(784), Some(672), Some(512), None]);
         assert!(no_room(&c, &[with(639)]).contains("640 MiB of free memory, and the server had 639 MiB"));
@@ -338,6 +364,29 @@ mod tests {
         assert_eq!(gets(&[Place { healthy: false, ..with(1300) }, with(800)]), Some(672));
         assert!(no_room(&c, &[Place { healthy: false, ..with(400) }]).starts_with("no server was there"));
         assert_eq!(gets(&[Place { pool: "builder".into(), running: 1, ..with(700) }]), Some(4096));
+    }
+
+    #[test]
+    fn a_build_that_ran_out_gets_all_that_is_free() {
+        let c = told(&[]);
+        let with = |free: i64| Place { available_bytes: Some(free * MIB), ..server(1974) };
+        let gets =
+            |wants: Memory, free: i64| room(&c, &[with(free)], wants).map(|(_, limits)| limits.memory_bytes / MIB);
+        assert_eq!(
+            [1300, 912, 700, 639].map(|free| gets(Memory::AllFree, free)),
+            [Some(1172), Some(784), Some(572), None]
+        );
+        let more = Memory::MoreThan(784 * MIB);
+        assert_eq!([1300, 1010, 1009].map(|free| gets(more, free)), [Some(1172), Some(882), None]);
+        let large = Place { available_bytes: Some(30_000 * MIB), ..server(32_000) };
+        assert_eq!(room(&c, &[large], Memory::AllFree).map(|(_, limits)| limits.memory_bytes / MIB), Some(8192));
+        // Whoever has said how much a build gets has decided that.
+        let set = told(&[("BUILD_MEMORY_MB", "700")]);
+        let limit = room(&set, &[with(1300)], Memory::AllFree).map(|(_, limits)| limits.memory_bytes / MIB);
+        assert_eq!((limit, gets_more(&set, &with(1300), 700 * MIB)), (Some(700), false));
+        assert_eq!([700, 784, 1172].map(|had| gets_more(&c, &with(1300), had * MIB)), [false, true, false]);
+        let builder = Place { pool: "builder".into(), ..with(1300) };
+        assert!(!gets_more(&c, &builder, 4096 * MIB) && !gets_more(&c, &server(32_000), 8192 * MIB));
     }
 
     /// The databases on a server write as long as a twentieth of its disk is free, and at least 1 GiB.
@@ -350,7 +399,7 @@ mod tests {
             disk_free: Some(free << 30),
             ..server(1974)
         };
-        let gets = |node: Place| room(&c, &[node]).map(|(_, limits)| limits.disk_bytes >> 30);
+        let gets = |node: Place| room(&c, &[node], Memory::Usual).map(|(_, limits)| limits.disk_bytes >> 30);
         let small = [20, 10, 6, 4, 3].map(|free| gets(with(20, free)));
         assert_eq!(small, [Some(16), Some(8), Some(4), Some(2), None]);
         assert_eq!([30, 8, 7].map(|free| gets(with(100, free))), [Some(16), Some(2), None]);

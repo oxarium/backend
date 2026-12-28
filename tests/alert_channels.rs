@@ -246,6 +246,58 @@ fn signed(got: &Got, secret: &str) -> bool {
     header("webhook-signature") == format!("v1,{}", BASE64.encode(&derive(&key, text.as_bytes())))
 }
 
+/// Whoever deploys something for the first time is asked what of it is to run, and for the values that it needs.
+#[tokio::test]
+async fn a_first_deployment_that_only_asks_alerts_nobody() {
+    let stage = Stage::new("Shop").await;
+    stage.channel("slack", "slack", json!({})).await;
+    let first = stage.deployment(stage.production, 1, "failed", json!({})).await;
+    let says = async |message: &str, choice: Value, needs: Value| {
+        let of = |value: Value| (!value.is_null()).then_some(value);
+        sqlx::query("UPDATE deployments SET status_message = $2, choice = $3, needs = $4 WHERE id = $1")
+            .bind(first)
+            .bind(message)
+            .bind(of(choice))
+            .bind(of(needs))
+            .execute(&stage.app.owner_db)
+            .await
+            .unwrap();
+        stage.tell().await;
+        stage.receiver.lines("slack")
+    };
+    let nobody: [&str; 0] = [];
+    let needs = json!({ "variables": [{ "key": "SHOP", "example": "" }] });
+    assert_eq!(says("detection_failed", json!({ "apps": [] }), Value::Null).await, nobody);
+    assert_eq!(says("config_invalid", Value::Null, needs.clone()).await, nobody);
+
+    // A build that has ended with an error is one, whatever its example of a `.env` lists.
+    let fired = ["🔴 Firing: Deployment #1 of Shop failed"];
+    assert_eq!(says("build_failed", Value::Null, needs.clone()).await, fired);
+    assert_eq!(says("config_invalid", Value::Null, needs).await, ["✅ Resolved: Deployment #1 of Shop failed"]);
+}
+
+/// What somebody pushes later is not live then, and the version before goes on.
+#[tokio::test]
+async fn a_later_deployment_that_only_asks_is_an_alert() {
+    let stage = Stage::new("Shop").await;
+    stage.channel("slack", "slack", json!({})).await;
+    let live = stage.deployment(stage.production, 1, "ready", json!({})).await;
+    sqlx::query("UPDATE environments SET active_deployment_id = $2 WHERE id = $1")
+        .bind(stage.production)
+        .bind(live)
+        .execute(&stage.app.owner_db)
+        .await
+        .unwrap();
+    let next = stage.deployment(stage.production, 2, "failed", json!({})).await;
+    sqlx::query("UPDATE deployments SET status_message = 'detection_failed', choice = '{}' WHERE id = $1")
+        .bind(next)
+        .execute(&stage.app.owner_db)
+        .await
+        .unwrap();
+    stage.tell().await;
+    assert_eq!(stage.receiver.lines("slack"), ["🔴 Firing: Deployment #2 of Shop failed"]);
+}
+
 #[tokio::test]
 async fn every_type_of_channel_gets_its_own_words() {
     let stage = Stage::new("@everyone").await;

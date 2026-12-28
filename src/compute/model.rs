@@ -188,6 +188,8 @@ pub struct DeploymentSource {
     pub deployment_id: Option<Uuid>,
     #[serde(rename = "kind")]
     pub source_kind: Option<String>,
+    /// git and upload: the compose file of the repository that says what runs.
+    pub compose_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -252,6 +254,27 @@ pub struct Deployment {
 pub struct DeploymentChoice {
     pub service_name: String,
     pub apps: Vec<FoundApp>,
+    /// A compose file that can run in place of them.
+    #[serde(default)]
+    pub compose: Option<FoundCompose>,
+}
+
+/// A compose file of a repository, and what is in it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FoundCompose {
+    /// Its path from the top of the repository.
+    pub file: String,
+    pub services: Vec<FoundService>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FoundService {
+    pub name: String,
+    pub built: bool,
+    /// As the file has it.
+    pub image: Option<String>,
+    /// Not behind a profile that is off, and not only there for developing.
+    pub started: bool,
 }
 
 /// One of them, as a service of its own would be set up.
@@ -473,6 +496,9 @@ pub struct SourceInput {
     /// upload: the archive's digest and size.
     pub sha256: Option<String>,
     pub size_bytes: Option<i64>,
+    /// git and upload: the compose file of the repository that says what runs. What stands below for `compose` belongs to
+    /// it as well.
+    pub compose_file: Option<String>,
     pub config: Option<String>,
     #[serde(default, deserialize_with = "migration_files")]
     pub migrations: Option<Vec<MigrationFileInput>>,
@@ -506,6 +532,8 @@ pub struct PreviewInput {
 #[derive(Default, Deserialize)]
 pub struct CreateDeploymentRequest {
     pub empty_disks: Option<bool>,
+    /// Of a project with a compose file of its repository.
+    pub without_backup: Option<bool>,
     /// Names of the apps that a build has found: each becomes a service first.
     pub apps: Option<Vec<String>>,
     pub source: Option<SourceInput>,

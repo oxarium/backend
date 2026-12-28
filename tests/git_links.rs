@@ -670,6 +670,71 @@ async fn a_build_takes_what_the_apps_leave() {
     assert_eq!(build["spec"]["resources"]["disk_bytes"], json!(6_i64 << 30));
 }
 
+/// One that needs more than its part of the server gets all that is free, once, and so do the next ones of its project.
+#[tokio::test]
+async fn a_build_that_runs_out_of_memory_begins_once_more() {
+    let s = &Server::of("0.8.0-sim", 1974).await;
+    s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    let mib = |build: &Value| build["spec"]["resources"]["memory_bytes"].as_i64().unwrap() >> 20;
+    let ends = |why: &str| json!({ "phase": "building", "services": [], "failure": why, "failure_detail": "killed" });
+    let short = ends("build_out_of_memory");
+    let git = json!({ "type": "git" });
+    let failed = async |id: Uuid, had: i64| {
+        let d = s.deployment(id).await;
+        assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("build_out_of_memory")), "{d}");
+        let detail = d["status_detail"].as_str().unwrap();
+        assert!(detail.starts_with(&format!("the build had {had} MiB of memory, all that was free, and")), "{detail}");
+    };
+
+    s.has_free(1300).await;
+    let first = s.deploy(git.clone()).await.id_at("/id");
+    let build = s.build().await.expect("a build");
+    assert_eq!(mib(&build), 784);
+    // How much is free without it nobody knows before its server has spoken again.
+    s.has_free(520).await;
+    s.says(&build, "stopped", short.clone()).await;
+    assert_eq!(s.build().await, None);
+    assert_eq!(s.deployment(first).await["status"], "building");
+    s.has_free(1300).await;
+    let again = s.build().await.expect("the same once more");
+    assert_ne!(again["id"], build["id"]);
+    assert_eq!(mib(&again), 1172);
+    // There is no third time.
+    s.says(&again, "stopped", short.clone()).await;
+    assert_eq!(s.build().await, None);
+    failed(first, 1172).await;
+
+    // The next one has all of it from the beginning, and less where the apps have it.
+    for (free, wanted) in [(1300, 1172), (800, 672)] {
+        s.has_free(free).await;
+        s.deploy(git.clone()).await.assert(StatusCode::CREATED, "");
+        let build = s.build().await.expect("the next one");
+        assert_eq!(mib(&build), wanted);
+        s.says(&build, "stopped", ends("build_failed")).await;
+        assert_eq!(s.build().await, None);
+    }
+    let last = s.deploy(git.clone()).await.id_at("/id");
+    let build = s.build().await.expect("with as little");
+    s.says(&build, "stopped", short.clone()).await;
+    assert_eq!(s.build().await, None);
+    failed(last, 672).await;
+
+    // Another project gets its part, and hardly more is free: it is told so as soon as that is known.
+    let forgets = "UPDATE builds SET short_of_bytes = NULL, finished_at = now() - interval '1 hour'";
+    sqlx::query(forgets).execute(&s.app.owner_db).await.unwrap();
+    s.has_free(1000).await;
+    let other = s.deploy(git).await.id_at("/id");
+    let build = s.build().await.expect("a build");
+    assert_eq!(mib(&build), 784);
+    s.says(&build, "stopped", short).await;
+    assert_eq!(s.build().await, None);
+    assert_eq!(s.deployment(other).await["status"], "building");
+    let later = "UPDATE builds SET queued_at = now() - interval '31 seconds' WHERE finished_at IS NULL";
+    sqlx::query(later).execute(&s.app.owner_db).await.unwrap();
+    assert_eq!(s.build().await, None);
+    failed(other, 784).await;
+}
+
 #[tokio::test]
 async fn pushes_are_deployed() {
     let s = &Server::start().await;

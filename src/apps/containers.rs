@@ -25,7 +25,7 @@ use crate::repo::app_restores::RestoreRow;
 use crate::repo::apps::VolumeRow;
 use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow};
 use crate::service::app_databases::{self, Outcome, Wish};
-use crate::service::{AuditCtx, addon_variables, variables};
+use crate::service::{AuditCtx, addon_variables, app_builds, variables};
 use crate::state::AppState;
 
 /// The first answer of a web page whose file has no check for it. Docker does not wait for one at all,
@@ -142,9 +142,19 @@ pub async fn prepare(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_
     let audit = AuditCtx::new(d.created_by(), None);
     let mut added = false;
     // What an API token gave waited for somebody's yes, and that is there now.
-    if d.source_type == "compose" {
+    if of_its_own(d) {
+        if let (Some(repository), Some(wish)) = (&source.repository, &source.wish) {
+            app_builds::agreed(&mut *conn, state, d, &repository.file, wish).await?;
+        }
+        let mut for_builds = Vec::new();
         for (name, value) in source.pending.iter().filter(|(name, _)| !kept.contains_key(*name)) {
-            added |= variables::add(conn, state, &audit, env, name, value).await?;
+            if variables::add(conn, state, &audit, env, name, value).await? {
+                added = true;
+                for_builds.extend(source.for_builds.get(name).cloned());
+            }
+        }
+        if !for_builds.is_empty() {
+            repo::variables::show_to_builds(&mut *conn, env.id, &for_builds).await?;
         }
     }
     if added {
@@ -190,6 +200,11 @@ pub async fn prepare(conn: &mut PgConnection, state: &AppState, b: &Beginning<'_
         Ok(ready) => write(conn, state, b, &ready).await,
         Err(plan) => Ok(Prepared::Failed(why(&plan))),
     }
+}
+
+/// Whether its source was made for it, and not taken from an earlier one: a restart, a rollback, a promotion.
+pub fn of_its_own(d: &DeploymentRow) -> bool {
+    d.source_type != "deployment"
 }
 
 /// What stands in the way of a plan, in one sentence.
@@ -270,8 +285,7 @@ fn other_services(d: &DeploymentRow, ready: &Ready, released: &[DeploymentServic
     let of_the_file = released.iter().filter(|row| of_a_compose_file(&row.config));
     let gone = of_the_file.map(|row| &row.service_name).find(|name| !planned(name));
     let new = ready.services.iter().map(|service| &service.name);
-    let new =
-        new.filter(|_| d.source_type == "compose").find(|name| !released.iter().any(|row| row.service_name == **name));
+    let new = new.filter(|_| of_its_own(d)).find(|name| !released.iter().any(|row| row.service_name == **name));
     gone.or(new).map(|name| {
         format!(
             "service `{name}`: the variables have changed which services of the compose file start. Update the app, so \
@@ -341,12 +355,17 @@ fn container(inside: &Inside, plan: &Plan, disks: &[VolumeRow]) -> AppResult<Map
         };
         put("tmpfs", inside.tmpfs.iter().map(of).collect());
     }
+    let file = |file: &oxa_compose::ServiceFile| {
+        let content = BASE64.encode(file.content.as_bytes());
+        json!({ "path": file.path, "content": content, "mode": format!("{:04o}", file.mode) })
+    };
     if !inside.files.is_empty() {
-        let of = |file: &oxa_compose::ServiceFile| {
-            let content = BASE64.encode(file.content.as_bytes());
-            json!({ "path": file.path, "content": content, "mode": format!("{:04o}", file.mode) })
-        };
-        put("files", inside.files.iter().map(of).collect());
+        put("files", inside.files.iter().map(file).collect());
+    }
+    // An agent from before 0.9.0 has built nothing that has one.
+    if !inside.folders.is_empty() {
+        let of = |folder: &oxa_compose::ServiceFolder| json!({ "path": folder.path, "files": folder.files.iter().map(file).collect::<Vec<_>>() });
+        put("folders", inside.folders.iter().map(of).collect());
     }
     if !inside.mounts.is_empty() {
         let mut volumes = Vec::with_capacity(inside.mounts.len());

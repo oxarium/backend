@@ -24,12 +24,16 @@ pub struct BuildRow {
     /// What its instance may use, while there is one.
     pub memory_bytes: Option<i64>,
     pub disk_bytes: Option<i64>,
+    /// With this much memory it ran out once, and began again.
+    pub short_of_bytes: Option<i64>,
     pub queued_at: Option<OffsetDateTime>,
     pub started_at: Option<OffsetDateTime>,
     /// The deployment's status, the commit it shows, and whether somebody has to say yes before it is released.
     pub status: String,
     pub git: Option<Value>,
     pub needs_approval: bool,
+    /// The API token that asked for it.
+    pub token_id: Option<Uuid>,
 }
 
 pub struct NewBuild<'a> {
@@ -80,7 +84,8 @@ pub async fn lock(conn: &mut PgConnection, deployment_id: Uuid) -> Result<Option
         "SELECT b.deployment_id, b.workspace_id, b.project_id, b.environment_id, b.source, b.state, \
                 b.location, b.instance_id, b.node_id, b.artifacts_key, b.report, b.instance_state, \
                 i.memory_bytes, (i.spec->'resources'->>'disk_bytes')::bigint AS disk_bytes, \
-                b.queued_at, b.started_at, d.status, d.git, d.needs_approval \
+                b.short_of_bytes, b.queued_at, b.started_at, d.status, d.git, d.needs_approval, \
+                CASE d.created_by_type WHEN 'token' THEN d.created_by_id END AS token_id \
          FROM builds b JOIN deployments d ON d.id = b.deployment_id LEFT JOIN instances i ON i.id = b.instance_id \
          WHERE b.deployment_id = $1 FOR UPDATE OF b",
     )
@@ -276,6 +281,40 @@ pub async fn begin_again(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result
     .map(|_| ())
 }
 
+/// A build ran out of memory with this much.
+pub async fn set_short_of(db: impl PgExecutor<'_>, deployment_id: Uuid, bytes: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE builds SET short_of_bytes = $2 WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .bind(bytes)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// Whether one of the last twenty builds of a project ran out of the memory that builds get at first.
+pub async fn ran_short(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(bool_or(short_of_bytes IS NOT NULL), false) \
+           FROM (SELECT short_of_bytes FROM builds WHERE project_id = $1 AND finished_at IS NOT NULL \
+                  ORDER BY created_at DESC LIMIT 20) last",
+    )
+    .bind(project_id)
+    .fetch_one(db)
+    .await
+}
+
+/// From now on the build is one of this compose file of its repository.
+pub async fn set_compose_file(db: impl PgExecutor<'_>, deployment_id: Uuid, file: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE builds SET source = source || jsonb_build_object('compose_file', $2::text) WHERE deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .bind(file)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 pub async fn finish(db: impl PgExecutor<'_>, deployment_id: Uuid, state: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE builds SET state = $2, finished_at = now(), artifacts = NULL WHERE deployment_id = $1")
         .bind(deployment_id)
@@ -327,12 +366,16 @@ pub struct InstanceBuild {
     pub source: Value,
     pub artifacts_key: Option<String>,
     pub report: Option<Value>,
+    /// The API token that asked for it.
+    pub token_id: Option<Uuid>,
 }
 
 pub async fn of_instances(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<InstanceBuild>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT instance_id, project_id, environment_id, source, artifacts_key, report FROM builds \
-         WHERE instance_id = ANY($1) AND state = 'building'",
+        "SELECT b.instance_id, b.project_id, b.environment_id, b.source, b.artifacts_key, b.report, \
+                CASE d.created_by_type WHEN 'token' THEN d.created_by_id END AS token_id \
+         FROM builds b JOIN deployments d ON d.id = b.deployment_id \
+         WHERE b.instance_id = ANY($1) AND b.state = 'building'",
     )
     .bind(ids)
     .fetch_all(db)

@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
 
-use crate::compute::builders::{self, CannotBuild, Limits};
+use crate::compute::builders::{self, CannotBuild, Limits, Memory};
 use crate::compute::model::DeploymentNeeds;
 use crate::compute::needs::{self, Wants};
 use crate::compute::{choice, config, hostnames, logs};
@@ -37,7 +37,7 @@ use crate::repo::builds::{BuildRow, InstanceBuild, Place, ServiceThere};
 use crate::repo::{self, audit::Resource};
 use crate::service::deployments::{Built, BuiltService, builds_unavailable, no_bucket};
 use crate::service::previews::is_branch;
-use crate::service::{AuditCtx, git, repository};
+use crate::service::{AuditCtx, app_builds, git, repository};
 use crate::state::AppState;
 use crate::validation::is_variable_key;
 
@@ -47,8 +47,12 @@ pub const UPLOAD_VALID: Duration = Duration::from_secs(15 * 60);
 const ARTIFACTS_UNPACKED_MAX: u64 = 16 << 20;
 /// URLs and tokens in a build spec live this long.
 const SPEC_VALID: Duration = Duration::from_secs(3600);
+/// What a compose file builds has this long together: its images come one after another.
+const COMPOSE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// A build waits this long for a node with room, from the end of the last one before it.
 const WAIT_FOR_NODE: time::Duration = time::Duration::minutes(10);
+/// After the end of a build its server has said by then how much is free without it.
+const FREE_IS_KNOWN: time::Duration = time::Duration::seconds(30);
 /// After `timeout_s` the agent stops the build; this is how much longer the
 /// control plane waits for its report.
 const REPORT_GRACE: time::Duration = time::Duration::seconds(120);
@@ -58,12 +62,15 @@ const FAILURES: [&str; 7] = [
     "start_command_required",
     "source_fetch_failed",
     "build_failed",
-    "build_out_of_memory",
+    OUT_OF_MEMORY,
     "build_timeout",
 ];
 
 /// The project's file lists variables for its builds that this one was not given.
 const MISSED: &str = "build_env_missed";
+const OUT_OF_MEMORY: &str = "build_out_of_memory";
+/// Failures after which a person can say what runs.
+const TO_CHOOSE: [&str; 2] = ["detection_failed", "start_command_required"];
 /// So the detail of a build begins that has filled its disk.
 const NO_SPACE: &str = "no space left";
 /// As many of them are said.
@@ -109,6 +116,25 @@ pub async fn offer(state: &AppState) -> AppResult<Offer> {
 /// Refuses with the reason where nothing is built from a repository by its address.
 pub async fn ensure_from_git(state: &AppState) -> AppResult<()> {
     offer(state).await?.git.map_err(builds_unavailable)
+}
+
+/// Refuses with the reason where the services of a compose file are not built.
+pub async fn ensure_compose(state: &AppState) -> AppResult<()> {
+    if !configured(state) {
+        return Err(builds_unavailable(CannotBuild::NotSetUp));
+    }
+    let nodes = repo::builds::nodes(&state.db).await?;
+    builders::offer(&state.config.compute, &nodes, builders::knows_compose).map_err(builds_unavailable)
+}
+
+/// The compose file of its repository that a build is about, by the source that is kept of it.
+pub fn compose_file(stored: &Value) -> Option<&str> {
+    stored.get("compose_file").and_then(Value::as_str)
+}
+
+fn timeout(state: &AppState, stored: &Value) -> Duration {
+    let usual = state.config.compute.build_timeout;
+    if compose_file(stored).is_some() { usual.max(COMPOSE_TIMEOUT) } else { usual }
 }
 
 pub fn source_key(deployment_id: Uuid) -> String {
@@ -202,8 +228,13 @@ async fn spec(
     let registry = c.registry_host.as_deref().unwrap_or_default();
     let project = repo::projects::get(&mut *conn, b.project_id).await?.ok_or_else(AppError::not_found)?;
     let prefix = format!("{registry}/{}", project.project_ref);
-    let services: Vec<Value> = repo::compute::services_of_project(&mut *conn, b.project_id)
-        .await?
+    let compose = compose_file(&b.source);
+    // A compose file says itself what there is.
+    let there = match compose {
+        Some(_) => Vec::new(),
+        None => repo::compute::services_of_project(&mut *conn, b.project_id).await?,
+    };
+    let services: Vec<Value> = there
         .iter()
         .map(|s| {
             let key = |name: &str| s.config.get(name).cloned().unwrap_or(Value::Null);
@@ -234,8 +265,11 @@ async fn spec(
             "cpu_millis": l.cpu_millis, "memory_bytes": l.memory_bytes, "disk_bytes": l.disk_bytes, "pids": l.pids
         },
         "weights": { "cpu": l.weight, "io": l.weight },
-        "timeout_s": c.build_timeout.as_secs(),
+        "timeout_s": timeout(state, &b.source).as_secs(),
     });
+    if let Some(file) = compose {
+        spec["compose"] = json!({ "file": file, "settings": null });
+    }
     // An older agent refuses what it does not know.
     if builders::knows_git(node) {
         let addresses = addresses(&mut *conn, state, b.environment_id, &project.project_ref).await?;
@@ -263,7 +297,7 @@ fn fetched(report: Option<&Value>) -> bool {
 }
 
 /// The secret fields of one build: the source with what opens it, the push password and, where the builder uploads
-/// what it leaves behind, the URL for that, each good for an hour.
+/// what it leaves behind, the URL for that, each good for as long as it can take.
 async fn complete(state: &AppState, b: &InstanceBuild, spec: &mut Value) -> AppResult<()> {
     let bucket = bucket(state);
     if is_git(&b.source) {
@@ -273,8 +307,13 @@ async fn complete(state: &AppState, b: &InstanceBuild, spec: &mut Value) -> AppR
         let url = bucket.as_ref().ok_or_else(no_bucket)?.presign_get(key, SPEC_VALID);
         spec["source"]["url"] = json!(url.as_str());
     }
-    spec["push"]["token"] = json!(crate::compute::registry::signer(state).await?.build_password(b.project_id)?);
+    let valid = SPEC_VALID.max(2 * timeout(state, &b.source));
+    let signer = crate::compute::registry::signer(state).await?;
+    spec["push"]["token"] = json!(signer.build_password(b.project_id, valid)?);
     add_variables(state, b.environment_id, spec).await?;
+    if compose_file(&b.source).is_some() {
+        app_builds::add_said(state, b, spec).await?;
+    }
     if let Some(key) = b.artifacts_key.as_deref() {
         let url = bucket.as_ref().ok_or_else(no_bucket)?.presign_put(key, None, SPEC_VALID);
         spec["artifacts_url"] = json!(url.as_str());
@@ -382,7 +421,7 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     }
     let Some(b) = repo::builds::lock(&mut tx, deployment_id).await? else { return Ok(()) };
     let now = OffsetDateTime::now_utc();
-    let limit = time::Duration::seconds(i64::try_from(state.config.compute.build_timeout.as_secs()).unwrap_or(900));
+    let limit = time::Duration::seconds(i64::try_from(timeout(state, &b.source).as_secs()).unwrap_or(900));
     let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
     let mut bumped = Vec::new();
     // The images are taken and the deployment went on (fleet-protocol.md
@@ -413,7 +452,17 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
             // An older agent knows no Git but GitHub's, and the builder needs a bucket there.
             let any = bucket(state).is_some() && git::link_of(&b.source).is_none();
             nodes.retain(|node| any || builders::knows_git(node));
-            if let Some((node, limits)) = builders::room(c, &nodes) {
+            if compose_file(&b.source).is_some() {
+                nodes.retain(builders::knows_compose);
+            }
+            let memory = match b.short_of_bytes {
+                Some(had) => Memory::MoreThan(had),
+                None if repo::builds::ran_short(&mut *tx, b.project_id).await? => Memory::AllFree,
+                None => Memory::Usual,
+            };
+            let nobody_builds = nodes.iter().all(|node| node.running == 0);
+            let waits = b.queued_at.map(|at| now - at);
+            if let Some((node, limits)) = builders::room(c, &nodes, memory) {
                 let (node_id, location) = (node.id, builders::location(node));
                 let spec = spec(&mut tx, state, &b, node, &limits).await?;
                 let instance_id = Uuid::now_v7();
@@ -433,8 +482,15 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                     .await?;
                 repo::builds::set_deployment_building(&mut *tx, deployment_id).await?;
                 bumped = repo::fleet::bump_generations(&mut tx, &[node_id], false).await?;
-            } else if b.queued_at.is_some_and(|at| now - at > WAIT_FOR_NODE)
-                && nodes.iter().all(|node| node.running == 0)
+            } else if let Some(had) = b.short_of_bytes
+                && waits > Some(FREE_IS_KNOWN)
+                && nobody_builds
+                && !repo::builds::one_ended_since(&mut *tx, now - FREE_IS_KNOWN).await?
+            {
+                let node = nodes.iter().find(|node| builders::gets_more(c, node, had));
+                fail(&mut tx, &b, OUT_OF_MEMORY, &builders::needed_more(c, node, had)).await?;
+            } else if waits > Some(WAIT_FOR_NODE)
+                && nobody_builds
                 && !repo::builds::one_ended_since(&mut *tx, now - WAIT_FOR_NODE).await?
             {
                 fail(&mut tx, &b, "insufficient_capacity", &builders::no_room(c, &nodes)).await?;
@@ -445,40 +501,14 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
         "building" => {
             let report = b.report.clone().unwrap_or(Value::Null);
             let told = took(&mut tx, &b, &report).await?;
-            let failure = report.get("failure").and_then(Value::as_str);
-            let detail: String =
-                report.get("failure_detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect();
-            if let Some(failure) = failure {
+            if let Some(failure) = report.get("failure").and_then(Value::as_str) {
                 bumped = remove_instance(&mut tx, &b).await?;
-                let missed = missed(&report);
-                // Who has to wait for a yes gets nothing more into a build before it: that yes comes after the build.
-                if failure == MISSED && !b.needs_approval && show(&mut tx, &b, &missed).await? {
+                if failed(&mut tx, state, &b, failure, &report).await? {
                     repo::builds::begin_again(&mut *tx, deployment_id).await?;
                     tx.commit().await?;
                     state.fleet.hub.publish_all(&bumped);
                     kick(state);
                     return Ok(());
-                }
-                let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
-                let nodes = repo::builds::nodes(&mut *tx).await?;
-                let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
-                let detail = match (b.memory_bytes, b.disk_bytes) {
-                    (Some(had), _) if message == "build_out_of_memory" => {
-                        builders::needed_more(&state.config.compute, node, had)
-                    }
-                    (_, Some(had)) if detail.starts_with(NO_SPACE) => builders::needed_more_disk(node, had),
-                    _ => detail,
-                };
-                fail(&mut tx, &b, message, &detail).await?;
-                if let Some(choice) = choice::of(&report).filter(|_| message == "detection_failed") {
-                    repo::compute::set_choice(&mut *tx, deployment_id, &choice).await?;
-                }
-                let all = repo::variables::for_a_build(&mut *tx, b.environment_id).await?;
-                let unseen = all.into_iter().filter(|v| v.value_sealed.is_none()).map(|v| v.key);
-                let build: Vec<String> = unseen.filter(|name| missed.contains(name)).collect();
-                if !build.is_empty() {
-                    let needs = DeploymentNeeds { build, ..DeploymentNeeds::default() };
-                    repo::compute::set_needs(&mut *tx, deployment_id, &needs).await?;
                 }
             } else if reported_done(Some(&report)) {
                 // The images exist: the deployment takes them (in its own
@@ -503,6 +533,74 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     Ok(())
 }
 
+/// A build that has failed. `true`: something that it asked for is there now, or there is more memory than it had, and
+/// it begins once more. Else its deployment ends with what a person can do about it.
+async fn failed(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    b: &BuildRow,
+    failure: &str,
+    report: &Value,
+) -> AppResult<bool> {
+    let missed = missed(report);
+    let found = match b.artifacts_key {
+        None => repo::builds::artifacts(&mut *conn, b.deployment_id).await?,
+        Some(_) => None,
+    };
+    let found = found.and_then(|packed| read_artifacts(&packed).ok()?.compose);
+    let again = match (compose_file(&b.source), &found) {
+        (None, _) => match choice::wanted(report) {
+            Some(file) => app_builds::take(&mut *conn, state, b, file).await?,
+            // Who has to wait for a yes gets nothing more into a build before it: that yes comes after the build.
+            None => failure == MISSED && !b.needs_approval && show(&mut *conn, b, &missed, "oxarium.toml").await?,
+        },
+        (Some(_), Some(found)) if failure == MISSED => app_builds::open(&mut *conn, state, b, found).await?,
+        (Some(_), _) => false,
+    };
+    if again {
+        return Ok(true);
+    }
+    let detail: String =
+        report.get("failure_detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect();
+    let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
+    let (c, nodes) = (&state.config.compute, repo::builds::nodes(&mut *conn).await?);
+    let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
+    let detail = match (b.memory_bytes, b.disk_bytes) {
+        (Some(had), _) if message == OUT_OF_MEMORY => {
+            if b.short_of_bytes.is_none() && node.is_some_and(|node| builders::gets_more(c, node, had)) {
+                repo::builds::set_short_of(&mut *conn, b.deployment_id, had).await?;
+                return Ok(true);
+            }
+            builders::needed_more(c, node, had)
+        }
+        (_, Some(had)) if detail.starts_with(NO_SPACE) => builders::needed_more_disk(node, had),
+        _ => detail,
+    };
+    fail(&mut *conn, b, message, &detail).await?;
+    if let Some(choice) = choice::of(report).filter(|_| TO_CHOOSE.contains(&message)) {
+        repo::compute::set_choice(&mut *conn, b.deployment_id, &choice).await?;
+    }
+    let needs = match &found {
+        Some(found) => app_builds::found(&mut *conn, state, b, found).await?,
+        None => {
+            repo::apps::forget_found(&mut *conn, b.environment_id).await?;
+            let all = repo::variables::for_a_build(&mut *conn, b.environment_id).await?;
+            let unseen = all.into_iter().filter(|v| v.value_sealed.is_none()).map(|v| v.key);
+            DeploymentNeeds { build: unseen.filter(|name| missed.contains(name)).collect(), ..Default::default() }
+        }
+    };
+    say(&mut *conn, b, &needs).await?;
+    Ok(false)
+}
+
+/// What a person can give so that the next deployment gets further.
+async fn say(conn: &mut sqlx::PgConnection, b: &BuildRow, needs: &DeploymentNeeds) -> AppResult<()> {
+    if !(needs.build.is_empty() && needs.variables.is_empty()) {
+        repo::compute::set_needs(&mut *conn, b.deployment_id, needs).await?;
+    }
+    Ok(())
+}
+
 /// The names that a build has missed: variables of its environment that builds do not see.
 fn missed(report: &Value) -> Vec<String> {
     let services = report["services"].as_array().into_iter().flatten();
@@ -511,10 +609,10 @@ fn missed(report: &Value) -> Vec<String> {
     names.collect::<BTreeSet<_>>().into_iter().take(MAX_MISSED).collect()
 }
 
-/// Lets builds see what the project's file lists for them. `false`: they saw all of it before.
-async fn show(conn: &mut sqlx::PgConnection, b: &BuildRow, names: &[String]) -> AppResult<bool> {
+/// Lets builds see what a file of the project lists for them. `false`: they saw all of it before.
+pub async fn show(conn: &mut sqlx::PgConnection, b: &BuildRow, names: &[String], file: &str) -> AppResult<bool> {
     let shown = repo::variables::show_to_builds(&mut *conn, b.environment_id, names).await?;
-    let ctx = AuditCtx { reason: Some("oxarium.toml lists it for builds.".into()), ..AuditCtx::system() };
+    let ctx = AuditCtx { reason: Some(format!("{file} lists it for builds.").into()), ..AuditCtx::system() };
     for name in &shown {
         let event = ctx
             .event(Some(b.workspace_id), "variable.set")
@@ -585,9 +683,10 @@ fn reported_done(report: Option<&Value>) -> bool {
     })
 }
 
-fn built_services(report: &Value) -> Result<Vec<BuiltService>, String> {
+/// `none`: a compose file may have nothing in it that is built.
+fn built_services(report: &Value, none: bool) -> Result<Vec<BuiltService>, String> {
     let list = report.get("services").and_then(Value::as_array).ok_or("the build reported no services")?;
-    if list.is_empty() || list.len() > 20 {
+    if (list.is_empty() && !none) || list.len() > 20 {
         return Err("the build reported no services".to_owned());
     }
     let mut out = Vec::new();
@@ -639,10 +738,12 @@ pub struct Artifacts {
     pub config: Option<String>,
     pub migrations: Vec<(String, String)>,
     pub seed: Option<String>,
+    /// A compose file with what lies beside it ([`crate::apps::repository`]).
+    pub compose: Option<String>,
 }
 
-/// Reads a `tar.zst` of regular files: `oxarium.toml`, `migrations/*.sql`
-/// and `seed.sql`; anything else is ignored.
+/// Reads a `tar.zst` of regular files: `oxarium.toml`, `migrations/*.sql`, `seed.sql`
+/// and `compose.json`; anything else is ignored.
 pub fn read_artifacts(packed: &[u8]) -> Result<Artifacts, String> {
     let decoder = ruzstd::decoding::StreamingDecoder::new(packed).map_err(|_| "the artifacts are not a zstd stream")?;
     let mut tar = Vec::new();
@@ -682,6 +783,7 @@ pub fn read_artifacts(packed: &[u8]) -> Result<Artifacts, String> {
         match path {
             "oxarium.toml" => out.config = Some(text()?),
             "seed.sql" => out.seed = Some(text()?),
+            "compose.json" => out.compose = Some(text()?),
             _ => {
                 if let Some(file) = path.strip_prefix("migrations/")
                     && !file.contains('/')
@@ -700,8 +802,9 @@ pub fn read_artifacts(packed: &[u8]) -> Result<Artifacts, String> {
 async fn finish(state: &AppState, b: BuildRow) -> AppResult<()> {
     let report = b.report.clone().unwrap_or(Value::Null);
     let storage = logs::storage(state);
+    let of_a_file = compose_file(&b.source).is_some();
     let outcome: Result<Built, (&'static str, String)> = async {
-        let services = built_services(&report).map_err(|e| ("build_failed", e))?;
+        let services = built_services(&report, of_a_file).map_err(|e| ("build_failed", e))?;
         // `None`: a source without configuration or migrations leaves nothing behind.
         let packed = match (b.artifacts_key.as_deref(), storage.as_ref()) {
             (None, _) => {
@@ -728,11 +831,30 @@ async fn finish(state: &AppState, b: BuildRow) -> AppResult<()> {
             config: artifacts.config,
             migrations: artifacts.migrations,
             seed: artifacts.seed,
+            compose: artifacts.compose,
             location: b.location.clone().unwrap_or_else(|| "builder".to_owned()),
         })
     }
     .await;
+    let mut found = None;
     let failed = match outcome {
+        Ok(built) if of_a_file => {
+            found.clone_from(&built.compose);
+            match app_builds::release(state, &b, built).await {
+                Ok(failed) => failed,
+                // The next round tries again, for as long as the build itself could have taken.
+                Err(err)
+                    if b.started_at.is_none_or(|at| OffsetDateTime::now_utc() - at < timeout(state, &b.source)) =>
+                {
+                    return Err(err);
+                }
+                Err(err) => {
+                    let deployment = b.deployment_id;
+                    tracing::error!(%deployment, error = ?err, "a build's deployment cannot be written");
+                    Some(("internal", "the deployment could not be written".to_owned()))
+                }
+            }
+        }
         Ok(built) => {
             crate::service::deployments::fill_built(state, b.deployment_id, built).await?;
             None
@@ -746,6 +868,15 @@ async fn finish(state: &AppState, b: BuildRow) -> AppResult<()> {
     let Some(b) = repo::builds::lock(&mut tx, b.deployment_id).await? else { return Ok(()) };
     let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
     let mut bumped = Vec::new();
+    match found.filter(|_| failed.is_some()) {
+        // What the console alone has seen is answered like what the build has seen.
+        Some(found) => {
+            let needs = app_builds::found(&mut tx, state, &b, &found).await?;
+            say(&mut tx, &b, &needs).await?;
+        }
+        // Nobody is asked any more about what an earlier one has found.
+        None => repo::apps::forget_found(&mut *tx, b.environment_id).await?,
+    }
     match failed {
         Some((message, detail)) => {
             bumped = remove_instance(&mut tx, &b).await?;
@@ -806,11 +937,13 @@ mod tests {
             ("migrations/readme.md", b'0', b"x"),
             ("../etc/passwd", b'0', b"x"),
             ("seed.sql", 0, b"INSERT INTO a DEFAULT VALUES;"),
+            ("compose.json", b'0', b"{\"file\":\"compose.yaml\"}"),
         ]);
         let read = read_artifacts(&packed).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(read.config.as_deref(), Some("[services.web]\nkind = \"web\"\n"));
         assert_eq!(read.migrations, [("0001_init.sql".to_owned(), "CREATE TABLE a ();".to_owned())]);
         assert_eq!(read.seed.as_deref(), Some("INSERT INTO a DEFAULT VALUES;"));
+        assert_eq!(read.compose.as_deref(), Some(r#"{"file":"compose.yaml"}"#));
         assert!(read_artifacts(b"junk").is_err());
         let cut = {
             let mut header = [0u8; 512];
@@ -830,7 +963,7 @@ mod tests {
               "image_bytes": 81234567, "start": "next start", "duration_ms": 84211 },
             { "name": "site", "state": "succeeded", "runtime": "static", "digest": digest }
         ]});
-        let services = built_services(&ok).unwrap_or_else(|e| panic!("{e}"));
+        let services = built_services(&ok, false).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(services.len(), 2);
         assert_eq!((services[0].runtime.as_str(), services[1].runtime.as_str()), ("container", "static"));
         assert_eq!(services[0].image_bytes, Some(81234567));
@@ -842,7 +975,9 @@ mod tests {
             json!({ "services": [{ "name": "web", "state": "succeeded", "digest": "registry.evil/x@sha256:00" }] }),
             json!({ "services": [{ "state": "succeeded", "digest": digest }] }),
         ] {
-            assert!(built_services(&bad).is_err(), "{bad}");
+            assert!(built_services(&bad, false).is_err(), "{bad}");
         }
+        assert_eq!(built_services(&json!({ "services": [] }), true).map(|all| all.len()), Ok(0));
+        assert!(built_services(&json!({}), true).is_err());
     }
 }

@@ -100,6 +100,14 @@ pub struct Compose {
     pub retries: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waits_for: Vec<Wait>,
+    /// This job is not in the file. It brings the data of this service up to date before that one starts, and does what
+    /// people would do by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Whose containers from before have to end before this job starts, because its tables are in a file that they
+    /// write to as well. By their names in the file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<String>,
     /// What an instance counts on its server, and what it may take there at most. None: whatever the
     /// server has.
     pub cpu_millis: i32,

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use oxa_compose::Plan;
+use oxa_compose::{Plan, Service};
 use uuid::Uuid;
 
 use super::source::SourceImage;
@@ -34,15 +34,53 @@ impl Default for Known {
 /// What is known of the images of a plan, by their texts in the file.
 pub type Images = BTreeMap<String, SourceImage>;
 
-/// Looks up the images of a plan, and says which ones cannot be had. `tested` are the digests that
-/// the makers of the catalogue have tried an app with, by the same texts.
+/// What the build of a deployment has made of the services of its compose file.
+#[derive(Clone)]
+pub struct Made {
+    pub deployment_id: Uuid,
+    /// Where it was built.
+    pub location: String,
+    /// By their names in the build's report.
+    pub images: BTreeMap<String, MadeImage>,
+}
+
+#[derive(Clone)]
+pub struct MadeImage {
+    pub image: SourceImage,
+    pub duration_ms: Option<i64>,
+}
+
+/// The services of a plan whose images are somebody else's.
+fn of_others(plan: &Plan) -> impl Iterator<Item = &Service> {
+    plan.services.iter().filter(|service| service.built.is_none())
+}
+
+/// Whether nobody has to be asked for an image of this plan any more.
+pub fn all_there(plan: &Plan, images: &Images) -> bool {
+    of_others(plan).all(|service| images.contains_key(&*service.image))
+}
+
+/// What is known already when somebody looks images up, by their texts in the file.
+#[derive(Clone, Copy)]
+pub struct Before<'a> {
+    /// These are not asked for.
+    pub images: &'a Images,
+    /// What runs now. One of these goes on where its registry does not say what its text means by now.
+    pub older: &'a Images,
+    /// The digests that the makers of the catalogue have tried an app with.
+    pub tested: &'a BTreeMap<String, String>,
+}
+
+/// Looks up the images of a plan that are not there yet, and says which ones cannot be had.
 pub async fn look_up(
     state: &AppState,
     person: Uuid,
     plan: &Plan,
-    tested: &BTreeMap<String, String>,
+    before: Before<'_>,
 ) -> AppResult<(Images, Vec<AppFinding>)> {
-    let mut texts: Vec<&str> = plan.services.iter().map(|service| &*service.image).collect();
+    let Before { images: there, older, tested } = before;
+    let mut texts: Vec<&str> =
+        of_others(plan).map(|service| &*service.image).filter(|text| !there.contains_key(*text)).collect();
     texts.sort_unstable();
     texts.dedup();
     let mut found: BTreeMap<&str, Result<SourceImage, (&'static str, String)>> = BTreeMap::new();
@@ -86,8 +124,14 @@ pub async fn look_up(
         found.insert(text, answer);
     }
 
+    for (text, answer) in found.iter_mut().filter(|(_, answer)| answer.is_err()) {
+        if let Some(image) = older.get(*text) {
+            *answer = Ok(image.clone());
+        }
+    }
+
     let mut findings = Vec::new();
-    for service in &plan.services {
+    for service in of_others(plan) {
         if let Some(Err((code, message))) = found.get(&*service.image) {
             findings.push(AppFinding {
                 service: Some(service.compose_name.clone()),
@@ -113,21 +157,23 @@ fn words(config: &ImageConfig) -> usize {
     config.volumes.iter().chain(&config.command).chain(test).map(String::len).sum()
 }
 
-/// What a server without any of the images of a plan downloads. None: not all of them are known.
+/// What a server without any of the images of a plan downloads, beside what is built. None: not all of them are known.
 pub fn download_bytes(plan: &Plan, images: &Images) -> Option<i64> {
     // Two services of one image download it once.
-    let used: BTreeMap<&str, i64> = plan
-        .services
-        .iter()
+    let used: BTreeMap<&str, i64> = of_others(plan)
         .map(|service| Some((&*service.image, images.get(&*service.image)?.bytes)))
         .collect::<Option<_>>()?;
     Some(used.into_values().fold(0, i64::saturating_add))
 }
 
 /// The images of a plan by the names of its services in the file.
-pub fn by_service(plan: &Plan, images: &Images) -> AppResult<Images> {
-    let of = |service: &oxa_compose::Service| -> AppResult<(String, SourceImage)> {
-        let image = images.get(&*service.image).ok_or_else(|| AppError::internal("an app's image is not known"))?;
+pub fn by_service(plan: &Plan, images: &Images, made: Option<&Made>) -> AppResult<Images> {
+    let of = |service: &Service| -> AppResult<(String, SourceImage)> {
+        let image = match &service.built {
+            Some(name) => made.and_then(|made| Some(&made.images.get(name)?.image)),
+            None => images.get(&*service.image),
+        };
+        let image = image.ok_or_else(|| AppError::internal("an app's image is not known"))?;
         Ok((service.compose_name.clone(), image.clone()))
     };
     plan.services.iter().map(of).collect()

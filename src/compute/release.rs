@@ -147,8 +147,12 @@ pub fn observe_app(kind: ServiceKind, compose: &Compose, report: &Report<'_>, pa
     let ready = |well: bool| if well { Observed::Ready } else { Observed::Waiting };
     let failed = |message: Option<String>| Observed::Failed { message };
     match report.state {
-        // A job has all of its time.
-        "failed" if report.crashes() && (patient || (compose.job && compose.on_failure)) => Observed::Waiting,
+        // A job of the file has all of its time. What runs before a service has as much as that one.
+        "failed"
+            if report.crashes() && (patient || (compose.job && compose.on_failure && compose.before.is_none())) =>
+        {
+            Observed::Waiting
+        }
         "failed" => failed(report.message.map(str::to_owned)),
         "stopped" if compose.job || compose.on_failure => match (report.exit_code, report.message) {
             (Some(0), _) if kind.routed() => failed(Some("it ended with code 0 before it was ready".to_owned())),
@@ -185,6 +189,8 @@ pub struct ServiceState {
     pub after: Option<Vec<(Uuid, Until)>>,
     /// Its new containers have been started, well or not.
     pub started: bool,
+    /// Which service it is that this one runs before, once ([`Compose::before`]).
+    pub before: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,9 +212,19 @@ pub enum Step {
 fn failure(service: &ServiceState, message: Option<&str>) -> Step {
     let text = said(message.unwrap_or("the instance failed to start"));
     let pull = text.to_ascii_lowercase().contains("pull");
+    let text: String = text.chars().take(1800).collect();
+    if let Some(name) = service.before.as_ref().filter(|_| !pull) {
+        // "it ended with code 3", "exited with code 3 (5 failures in 10 minutes)"
+        let text = text.strip_prefix("it ").unwrap_or(&text);
+        let how = if ["ended ", "exited "].iter().any(|end| text.starts_with(end)) { " " } else { " failed: " };
+        return Step::Fail {
+            message: "release_command_failed",
+            detail: format!("service `{name}`: the release command{how}{text}"),
+        };
+    }
     Step::Fail {
         message: if pull { "image_pull_failed" } else { "unhealthy" },
-        detail: format!("service `{}`: {}", service.name, text.chars().take(1800).collect::<String>()),
+        detail: format!("service `{}`: {text}", service.name),
     }
 }
 
@@ -238,7 +254,15 @@ pub fn next(services: &[ServiceState], now: OffsetDateTime) -> Step {
     }
     for service in services.iter().filter(|s| s.phase == Phase::Starting) {
         if service.deadline.is_some_and(|deadline| deadline <= now) {
-            return Step::Fail { message: "unhealthy", detail: format!("service `{}` {}", service.name, service.late) };
+            return match &service.before {
+                Some(name) => Step::Fail {
+                    message: "release_command_failed",
+                    detail: format!("service `{name}`: the release command {}", service.late),
+                },
+                None => {
+                    Step::Fail { message: "unhealthy", detail: format!("service `{}` {}", service.name, service.late) }
+                }
+            };
         }
     }
     if services.iter().all(|s| s.phase == Phase::Healthy) {
@@ -330,6 +354,7 @@ mod tests {
             late: "did not pass its health check within 60 s".to_owned(),
             after: None,
             started: false,
+            before: None,
         }
     }
 
@@ -438,6 +463,28 @@ mod tests {
         assert_eq!(next(std::slice::from_ref(&web), now()), Step::Healthy(vec![web.service_id]));
     }
 
+    #[test]
+    fn what_runs_before_a_service_fails_in_its_name() {
+        let mut job = service(2, ServiceKind::Worker, Phase::Starting, vec![]);
+        job.before = Some("web".to_owned());
+        for (message, wanted) in [
+            ("exited with code 1", "service `web`: the release command exited with code 1"),
+            ("it ended with code 3", "service `web`: the release command ended with code 3"),
+            ("no such file", "service `web`: the release command failed: no such file"),
+        ] {
+            job.new = vec![failed(message)];
+            let Step::Fail { message, detail } = next(std::slice::from_ref(&job), now()) else { panic!("it goes on") };
+            assert_eq!((message, &*detail), ("release_command_failed", wanted));
+        }
+        job.new = vec![failed("image pull failed: manifest unknown")];
+        assert!(matches!(next(std::slice::from_ref(&job), now()), Step::Fail { message: "image_pull_failed", .. }));
+        job.new = vec![Observed::Waiting];
+        (job.deadline, job.late) = (Some(now()), "did not come to its end within 900 s".to_owned());
+        let Step::Fail { message, detail } = next(std::slice::from_ref(&job), now()) else { panic!("it goes on") };
+        let wanted = "service `web`: the release command did not come to its end within 900 s";
+        assert_eq!((message, &*detail), ("release_command_failed", wanted));
+    }
+
     /// Of an app with a port of its own.
     const ON_3000: &str =
         "start_timeout: not ready within 60s: nothing listens on port 8080, but on 3000; restarting in 1s";
@@ -541,6 +588,7 @@ mod tests {
         let checked = Compose { retries: Some(3), ..Compose::default() };
         let job = Compose { job: true, ..Compose::default() };
         let tries = Compose { on_failure: true, ..job.clone() };
+        let by_hand = Compose { before: Some("web".to_owned()), ..tries.clone() };
         let may_end = Compose { on_failure: true, ..Compose::default() };
         let of = |kind, compose: &Compose, report: Report<'_>| observe_app(kind, compose, &report, true);
 
@@ -568,9 +616,10 @@ mod tests {
         // It may end a few times while others come up, but not for ever.
         let crashes = says("failed", None, Some("crash_loop: exited with code 1 (5 failures in 10 minutes)"));
         assert_eq!(of(Web, &plain, crashes), Observed::Waiting);
-        for ends in [&plain, &may_end, &job] {
+        for ends in [&plain, &may_end, &job, &by_hand] {
             assert!(matches!(observe_app(Web, ends, &crashes, false), Observed::Failed { .. }));
         }
+        assert_eq!(of(Worker, &by_hand, crashes), Observed::Waiting);
         assert_eq!(observe_app(Worker, &tries, &crashes, false), Observed::Waiting);
         assert_eq!(of(Worker, &tries, ended(Some(0), None)), Observed::Ready);
         let pull = says("failed", None, Some("image_pull_failed: no such image"));
