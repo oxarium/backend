@@ -66,6 +66,9 @@ pub const GIT_SINCE: (u64, u64, u64) = (0, 8, 0);
 /// The first agent version that lets a service of a project into the network of its add-ons (`stack.joins`, apps.md
 /// "Server agent").
 pub const JOINS_SINCE: (u64, u64, u64) = (0, 8, 0);
+/// The first agent version that builds the services of a repository's compose file (fleet-protocol.md "A compose file in
+/// a repository").
+pub const COMPOSE_SINCE: (u64, u64, u64) = (0, 9, 0);
 
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.

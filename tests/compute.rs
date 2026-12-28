@@ -3428,7 +3428,7 @@ async fn registry_tokens_and_pull_credentials() {
 
     // A build's password: push and pull in its project only, pull of the shared base images.
     let signer = oxarium_backend::compute::registry::signer(&app.state).await.unwrap();
-    let build = basic_auth("oxa-build", &signer.build_password(project).unwrap());
+    let build = basic_auth("oxa-build", &signer.build_password(project, Duration::from_secs(3600)).unwrap());
     let query = format!(
         "{}&scope=repository:{other_ref}/api:pull,push&scope=repository:oxarium/static:pull,push",
         scope(&format!("{project_ref}/web"), "pull,push")
