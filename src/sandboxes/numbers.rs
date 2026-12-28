@@ -41,5 +41,9 @@ pub const ADDRESSES_MAX: i64 = 128;
 /// So many stay free of sandboxes, however many apps there are: an app's next version always finds one.
 pub const ADDRESSES_LEFT: i64 = 32;
 
+/// What may wait at once for all sandboxes of a server: their variables, for as long as they do not run. All of it goes
+/// to the server with every desired state, and an agent takes 8 MiB of that at most.
+pub const WAITING_BYTES_MAX: i64 = 2 * MIB;
+
 /// Where commands and paths begin without a word about it.
 pub const FOLDER: &str = "/work";
