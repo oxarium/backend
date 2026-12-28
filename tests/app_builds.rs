@@ -575,9 +575,15 @@ async fn a_file_is_one_of_the_choices() {
     r.assert(StatusCode::CREATED, "");
     let build = site.build().await.expect("a build");
     assert!(build["spec"].get("compose").is_none() && build["spec"]["services"][0]["name"] == "docs", "{build}");
-    // From here on the project has a service of its own.
-    let r = site.asks(owner, production, json!({ "source": { "compose_file": FILE } })).await;
-    r.assert(StatusCode::CONFLICT, "conflict");
+    // And back, as long as nobody has set anything about the services either.
+    let whole = json!({ "source": { "compose_file": FILE } });
+    site.asks(owner, production, whole.clone()).await.assert(StatusCode::CREATED, "");
+    assert_eq!(site.services().await["data"], json!([]));
+    site.asks(owner, production, json!({ "source": {}, "apps": ["docs"] })).await.assert(StatusCode::CREATED, "");
+    let docs = site.services().await["data"][0]["id"].as_str().unwrap().to_owned();
+    let port = json!({ "config": { "port": 4000 } });
+    server.app.patch(&format!("/v1/services/{docs}"), owner, port).await.assert(StatusCode::OK, "");
+    site.asks(owner, production, whole.clone()).await.assert(StatusCode::CONFLICT, "conflict");
 }
 
 /// Who has written an `oxarium.json` beside the file wants it to run here: nobody is asked.
