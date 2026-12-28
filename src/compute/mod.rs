@@ -68,6 +68,8 @@ pub struct Compute {
     pub images: image_lookup::Images,
     /// The images that sandboxes were made from by their tags.
     pub sandbox_tags: crate::sandboxes::images::Tags,
+    /// Whoever waits for the place of a sandbox that has just ended looks for it alone, and the next one after them.
+    pub next_sandbox: tokio::sync::Mutex<()>,
     /// A task of this process goes on with the certificate that is ordered for names of sandboxes.
     pub names_ordered: std::sync::atomic::AtomicBool,
     /// When this process last ran image retention.
