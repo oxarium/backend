@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::crypto::Sealed;
-use crate::domain::{Actor, Pool};
+use crate::domain::Actor;
 
 /// One that does not run after so long never will.
 pub const START_S: i32 = 600;
@@ -29,13 +29,12 @@ const UNKNOWN_S: i32 = 60;
 #[derive(Clone, Debug, FromRow)]
 pub struct Server {
     pub id: Uuid,
-    #[sqlx(try_from = "String")]
-    pub pool: Pool,
     pub agent_version: Option<String>,
     /// Its own word for why it can have none.
     pub cannot_sandbox: Option<String>,
     pub healthy: bool,
-    pub memory_bytes: i64,
+    /// What its containers may hold together.
+    pub placeable_memory_bytes: i64,
     /// What it had free for containers at its last report.
     pub memory_free: Option<i64>,
     pub disk_used: Option<i64>,
@@ -87,7 +86,7 @@ pub async fn servers(
     image_digest: Option<&str>,
 ) -> Result<Vec<Server>, sqlx::Error> {
     sqlx::query_as(concat!(
-        "SELECT n.id, n.pool, n.agent_version, n.cannot_sandbox, n.health = 'healthy' AS healthy, n.memory_bytes, \
+        "SELECT n.id, n.agent_version, n.cannot_sandbox, n.health = 'healthy' AS healthy, n.placeable_memory_bytes, \
                 (n.usage->>'memory_bytes_available')::bigint AS memory_free, \
                 (n.usage->>'disk_bytes_used')::bigint AS disk_used, \
                 (n.usage->>'disk_bytes_available')::bigint AS disk_free, \
