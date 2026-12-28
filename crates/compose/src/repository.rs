@@ -114,6 +114,9 @@ impl Repository {
 
     /// Where a path of the compose file leads. None: out of the repository.
     pub(crate) fn path(&self, named: &str) -> Option<String> {
+        if named.starts_with(['/', '~']) {
+            return None;
+        }
         let path = match self.file.rsplit_once('/') {
             Some((folder, _)) => units::clean(&format!("{folder}/{named}")),
             None => units::clean(named),
@@ -121,7 +124,7 @@ impl Repository {
         match path.as_str() {
             "." => Some(String::new()),
             ".." => None,
-            path if path.starts_with(['/', '~']) || path.starts_with("../") => None,
+            path if path.starts_with("../") => None,
             _ => Some(path),
         }
     }

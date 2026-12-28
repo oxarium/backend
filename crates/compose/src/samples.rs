@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    Fault, Finding, FromDockerfile, Given, Image, ImageHealth, Plan, Repository, RepositoryFile, Service, Unfit, Until,
-    Wants, Wrong,
+    Fault, Finding, FromDockerfile, Given, Image, ImageHealth, Kind, Plan, Repository, RepositoryFile, Service, Unfit,
+    Until, Wants, Wrong,
 };
 
 fn plan(given: &Given<'_>) -> Plan {
@@ -522,6 +522,48 @@ services:
     // Without them somebody has to say it before anything is built.
     let open = plan(&Given { hidden: &BTreeSet::new(), ..given });
     assert_eq!(open.wrong, [("API_KEY".to_owned(), Wrong::Missing)]);
+}
+
+#[test]
+fn a_secret_that_nobody_puts_into_a_repository() {
+    let text = "
+services:
+  web:
+    build: .
+    ports: ['80:8080']
+    secrets: [db_password, mail.user, { source: token, target: /etc/token }, 2fa, key, kept]
+secrets:
+  db_password: { file: ./secrets/db_password.txt }
+  mail.user: { file: ~/shop/mail }
+  token: { external: true }
+  2fa: { file: '${FOLDER}/2fa' }
+  key: { environment: SHOP }
+  kept: { file: './${NAMED:-kept}.txt' }
+  unused: { file: ./unused }
+";
+    let mut repository = repository(text, &[("kept.txt", "here")]);
+    repository.builds.insert("web".into(), from("web", &[8080]));
+    let mounted: Vec<_> = wants(&repository).mounted.into_iter().map(|one| one.path).collect();
+    assert_eq!(mounted, ["secrets/db_password.txt", "kept.txt"], "they are looked for all the same");
+    let given = Given { repository: Some(&repository), ..Given::default() };
+    let open = plan(&given);
+    let missing = ["MAIL_USER", "TOKEN", "SECRET_2FA", "SHOP"].map(|name| (name.to_owned(), Wrong::Missing));
+    assert_eq!((open.errors.len(), &*open.wrong), (4, &missing[..]), "{:?}", said(&open.errors));
+    let asked: Vec<_> = open.questions.iter().map(|q| (&*q.name, q.kind, q.generated)).collect();
+    let one = |name, made| (name, Kind::Secret, made);
+    let wanted =
+        [("DB_PASSWORD", true), ("MAIL_USER", false), ("TOKEN", false), ("SECRET_2FA", false), ("SHOP", false)];
+    assert_eq!(asked, wanted.map(|(name, made)| one(name, made)));
+    assert_eq!(open.variables, [("NAMED".to_owned(), "kept".to_owned())], "the others are of no use");
+    let answers =
+        values(&[("DB_PASSWORD", "one"), ("MAIL_USER", "two"), ("TOKEN", "three"), ("SECRET_2FA", "4"), ("SHOP", "5")]);
+    let then = plan(&Given { answers: &answers, ..given });
+    assert_eq!(said(&then.errors), [""; 0]);
+    let files: Vec<_> = service(&then, "web").inside.files.iter().map(|file| (&*file.path, &*file.content)).collect();
+    let folder = [("db_password", "one"), ("mail.user", "two"), ("2fa", "4"), ("key", "5"), ("kept", "here")];
+    let mut wanted = folder.map(|(name, text)| (format!("/run/secrets/{name}"), text)).to_vec();
+    wanted.insert(2, ("/etc/token".into(), "three"));
+    assert_eq!(files, wanted.iter().map(|(path, text)| (&**path, *text)).collect::<Vec<_>>());
 }
 
 #[test]

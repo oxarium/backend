@@ -147,6 +147,14 @@ impl<'t, 'v> Reader<'t, 'v> {
         (self.values)(name)
     }
 
+    /// The value of a name that matters. `how`: what it is to the file as long as it has none.
+    pub fn value_or_question(&mut self, name: &str, how: How) -> Arc<str> {
+        let value = self.value_of(name);
+        let how = if value.is_some() { How::Set } else { how };
+        self.uses.push(Use { name: name.to_owned(), how });
+        value.unwrap_or_else(|| "".into())
+    }
+
     /// What the repository has at a path of the file, for whoever has it at `target`. None: nobody can get that, and
     /// it is said.
     pub fn look(
