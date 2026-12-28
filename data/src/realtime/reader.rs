@@ -27,10 +27,10 @@ use super::message::{Version, text};
 use super::outbox::Message;
 use super::tables::{PATTERNS, SERVER, Statement, Table};
 use super::wanted::{Condition, Event, Test, Wanted};
-use super::{Pace, Place, Realtime, WAIT, lock};
+use super::{Pace, Place, Realtime, lock};
 use crate::budget::{Charge, Room};
 use crate::conn::{Answer, Reads};
-use crate::pipeline::{Read, Settings};
+use crate::pipeline::Read;
 use crate::revocations::rfc3339;
 use crate::server::search_path;
 use crate::wire::{ServerError, data_row};
@@ -93,7 +93,7 @@ const TELLS: Duration = Duration::from_secs(30);
 /// So long clients that are behind are waited for, all of a slice together.
 const PATIENCE: Duration = Duration::from_millis(250);
 /// `query_canceled`
-const CANCELLED: &str = "57014";
+pub const CANCELLED: &str = "57014";
 /// Messages are kept for the next who hears the same, up to so many bytes.
 const KEPT: usize = 512 << 10;
 /// What a parameter takes for each table that it means.
@@ -736,12 +736,11 @@ impl Reader {
         params: &[&str],
         max: usize,
     ) -> Result<Option<(Bytes, Charge)>, Failed> {
-        self.db.call(sql, types, params, self.room(max)).await
+        self.db.call(None, sql, types, params, self.room(max)).await
     }
 
     fn room(&self, max: usize) -> Room<'_> {
-        let budget = &self.realtime.common.budget;
-        Room { budget, project: &self.place.share, wait: WAIT, by: Instant::now() + ALL, max }
+        self.place.room(Instant::now() + ALL, max)
     }
 
     /// Asks all of these at once: with the rights of the project's server, or each in the name of a visitor.
@@ -756,19 +755,7 @@ impl Reader {
             .iter()
             .zip(&params)
             .map(|(one, params)| Read {
-                settings: Settings {
-                    role: one.viewer.role,
-                    claims: &one.viewer.claims,
-                    sub: &one.viewer.sub,
-                    method: "GET",
-                    path: "/realtime/v1",
-                    headers: "{}",
-                    cookies: "{}",
-                    statement_timeout_ms: one.within,
-                    search_path: one.path,
-                    work_mem: "4MB",
-                    read_only: true,
-                },
+                settings: one.viewer.settings(one.within, one.path, true),
                 sql: &one.statement.sql,
                 types: &one.statement.types,
                 params,
@@ -1021,7 +1008,7 @@ fn matches(row: &Bytes) -> Option<(usize, Vec<usize>)> {
 }
 
 /// Whether an error says something of the database as it is now, and nothing of what it was asked.
-fn passes(why: &ServerError) -> bool {
+pub fn passes(why: &ServerError) -> bool {
     matches!(why.code.get(..2), Some("08" | "25" | "40" | "53" | "55" | "58" | "XX")) || why.code.starts_with("57P")
 }
 

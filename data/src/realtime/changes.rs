@@ -23,7 +23,7 @@ use super::wanted::{Wanted, number};
 use super::{Place, Realtime, Wire, lock};
 use crate::budget::{Charge, Room};
 use crate::conn::Reads;
-use crate::pipeline::Read;
+use crate::pipeline::{Read, Settings};
 use crate::token::Caller;
 use crate::wire::ServerError;
 
@@ -35,9 +35,11 @@ pub trait Database: Send + Sync {
     fn id(&self) -> usize;
     /// Goes up when the schema may have changed.
     fn mark(&self) -> u64;
-    /// The value that a function of the platform's answers. It may change something, so it is sent once.
+    /// The value that a function answers: one for the service itself, which may change something and is sent once, or
+    /// one that a visitor calls with these settings, of which nothing stays.
     fn call<'a>(
         &'a self,
+        visitor: Option<Settings<'a>>,
         sql: &'static str,
         types: &'static [u32],
         params: &'a [&'a str],
@@ -67,6 +69,19 @@ pub enum Failed {
     Refused(Box<ServerError>),
 }
 
+impl Failed {
+    /// What the log says of it: a code, and nothing that the project's own code may have said.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Away => "away",
+            Self::Lost => "lost",
+            Self::Slow => "slow",
+            Self::TooLarge => "too large",
+            Self::Refused(why) => &why.code,
+        }
+    }
+}
+
 /// Somebody in whose name rows are read.
 pub struct Viewer {
     pub role: &'static str,
@@ -77,10 +92,11 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    /// `token`: what `who` has shown, if they signed in.
+    /// `token`: what `who` has shown, if they signed in and their claims are not known as a text any more.
     pub fn of(who: &Caller, token: Option<&str>) -> Self {
         let role = who.role();
         let signed = match who {
+            Caller::User { claims } if !claims.json.is_empty() => Some(claims.json.clone()),
             Caller::User { .. } => token.and_then(crate::jws::payload),
             _ => None,
         };
@@ -97,6 +113,23 @@ impl Viewer {
     /// The project's own server.
     pub fn server() -> Self {
         Self::of(&Caller::Service, None)
+    }
+
+    /// What is asked in their name is asked with this. `within`: in milliseconds.
+    pub fn settings<'a>(&'a self, within: u64, search_path: &'a str, read_only: bool) -> Settings<'a> {
+        Settings {
+            role: self.role,
+            claims: &self.claims,
+            sub: &self.sub,
+            method: "GET",
+            path: "/realtime/v1",
+            headers: "{}",
+            cookies: "{}",
+            statement_timeout_ms: within,
+            search_path,
+            work_mem: "4MB",
+            read_only,
+        }
     }
 
     pub fn bit(&self) -> u8 {

@@ -52,6 +52,7 @@ impl<D: Dial, C: Cancel + 'static> crate::realtime::Database for Database<D, C> 
 
     fn call<'a>(
         &'a self,
+        visitor: Option<Settings<'a>>,
         sql: &'static str,
         types: &'static [u32],
         params: &'a [&'a str],
@@ -59,17 +60,20 @@ impl<D: Dial, C: Cancel + 'static> crate::realtime::Database for Database<D, C> 
     ) -> Later<'a, Result<Option<(Bytes, Charge)>, Failed>> {
         Box::pin(async move {
             let params: Vec<Option<&[u8]>> = params.iter().map(|param| Some(param.as_bytes())).collect();
+            // Nothing of what a visitor calls stays, so it may be sent again.
+            let write = visitor.is_none();
+            let pool = if write { &self.db.service } else { &self.db.user };
             let request = Request {
-                settings: Settings { read_only: false, ..loader_settings() },
+                settings: visitor.unwrap_or(Settings { read_only: false, ..loader_settings() }),
                 sql,
                 types,
                 params: &params,
-                write: true,
+                write,
                 queue: room.by,
                 deadline: room.by,
                 rows: Some(room),
             };
-            let ran = run::run(&self.db.service, &*self.cancel, &request).await.map_err(failed)?;
+            let ran = run::run(pool, &*self.cancel, &request).await.map_err(failed)?;
             self.notes(ran.version, false);
             let outcome = ran.outcome;
             outcome.answered.map_err(Failed::Refused)?;

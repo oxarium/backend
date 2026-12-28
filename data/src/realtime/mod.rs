@@ -23,7 +23,7 @@ use self::message::Version;
 use self::outbox::{End, Message, Outbox};
 use self::room::{Full, Rooms};
 use crate::Receive;
-use crate::budget::{Budget, Charge};
+use crate::budget::{Budget, Charge, Room};
 use crate::report::Report;
 use crate::revocations::Revocations;
 use crate::snapshot::{Routes, Served};
@@ -335,6 +335,11 @@ impl Place {
         .await
     }
 
+    /// Room for what the database answers: `max` bytes at most, and it is given up at `by`.
+    fn room(&self, by: Instant, max: usize) -> Room<'_> {
+        Room { budget: &self.common.budget, project: &self.share, wait: WAIT, by, max }
+    }
+
     /// A message to many, if there is room for it now.
     fn message(&self, one: Option<Frame>, two: Option<Frame>) -> Option<Arc<Message>> {
         let charge = self.now(Message::weight(&one, &two))?;
@@ -430,6 +435,7 @@ mod tests {
 
         fn call<'a>(
             &'a self,
+            _: Option<crate::pipeline::Settings<'a>>,
             _: &'static str,
             _: &'static [u32],
             _: &'a [&'a str],
