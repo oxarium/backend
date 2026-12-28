@@ -207,6 +207,9 @@ async fn code_sees_the_sandboxes_that_code_has_made_and_no_other() {
     one.assert(StatusCode::OK, "");
     assert_eq!((&one.body["id"], &one.body["state"]), (&mine["id"], &json!("running")));
     code.calls(Method::POST, &path("/extend"), Some(json!({ "timeout_s": 3600 }))).await.assert(StatusCode::OK, "");
+    // It may have an address for a port, but this server has no certificate for one.
+    let port = code.calls(Method::POST, &path("/ports"), Some(json!({ "port": 80 }))).await;
+    port.assert(StatusCode::CONFLICT, "no_address");
 
     // The others are not there for it, whatever it wants of them.
     let nobodys = json!(Uuid::now_v7());
@@ -216,6 +219,7 @@ async fn code_sees_the_sandboxes_that_code_has_made_and_no_other() {
             (Method::GET, "", None),
             (Method::DELETE, "", None),
             (Method::POST, "/extend", Some(json!({ "timeout_s": 600 }))),
+            (Method::POST, "/ports", Some(json!({ "port": 80 }))),
             (Method::POST, "/commands", Some(command)),
             (Method::GET, "/files?path=a", None),
             (Method::PUT, "/files?path=a", None),

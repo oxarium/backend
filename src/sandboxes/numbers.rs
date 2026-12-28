@@ -51,5 +51,7 @@ pub const ADDRESSES_LEFT: i64 = 32;
 /// to the server with every desired state, and an agent takes 8 MiB of that at most.
 pub const WAITING_BYTES_MAX: i64 = 2 * MIB;
 
+/// So many ports of one sandbox have an address at most.
+pub const ADDRESSED_PORTS: usize = 8;
 /// Where commands and paths begin without a word about it.
 pub const FOLDER: &str = "/work";
