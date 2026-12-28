@@ -15,6 +15,7 @@ use crate::finding::{Code, Finding, Place, shown};
 use crate::gives::{self, Gift};
 use crate::guess;
 use crate::postgres::{self, Access};
+use crate::release::{self, Release};
 use crate::repository::{FromDockerfile, Repository};
 use crate::secret::Secret;
 use crate::service::{self, Start};
@@ -60,13 +61,14 @@ pub struct Given<'g> {
 impl Given<'_> {
     /// What its Dockerfile says about a service.
     pub(crate) fn dockerfile(&self, service: &service::Service) -> Option<&FromDockerfile> {
-        self.repository?.builds.get(&*service.name)
+        self.repository?.builds.get(&**service.known_as())
     }
 
     pub(crate) fn image(&self, service: &service::Service) -> Option<&Image> {
         let by_text = || service.image.as_ref().and_then(|(text, _)| self.images.get(&**text));
         let built = || self.dockerfile(service).and_then(|from| from.config.as_ref());
-        self.images_of.get(&*service.name).or_else(built).or_else(by_text)
+        let own = self.images_of.get(&*service.name).or_else(|| self.images_of.get(&**service.known_as()));
+        own.or_else(built).or_else(by_text)
     }
 }
 
@@ -151,6 +153,8 @@ pub struct Plan {
     pub login: Option<Login>,
     /// What a project gets when the app is added to it.
     pub gives: Vec<Gift>,
+    /// What runs once before a service starts in a new version. Each of them is one of `services`, a job.
+    pub release: Vec<Release>,
     /// What the app takes in normal use, where its settings or its file say so.
     pub memory_bytes: Option<u64>,
     /// Every service with an address has been given it.
@@ -414,8 +418,9 @@ impl Plan {
     pub fn of(text: &str, given: &Given<'_>) -> Result<Self, Finding> {
         let tree = Tree::read(text)?;
         let files = files(&tree, given);
-        let Reading { file, mut values, refused } = Reading::of(text, &tree, given, files.as_ref())?;
+        let Reading { mut file, mut values, refused } = Reading::of(text, &tree, given, files.as_ref())?;
         let mut errors: Vec<Finding> = refused.into_iter().collect();
+        let release = release::put(&mut file, given, &mut errors);
         let all = values.all();
         let mut shape = Shape::of(text, &file, given, &all);
         let mut names = shape.names();
@@ -463,6 +468,7 @@ impl Plan {
             keep: told.keep,
             login,
             gives,
+            release,
             memory_bytes: built.memory_bytes,
             addressed,
         })
@@ -682,6 +688,14 @@ impl<'f> Shape<'f> {
         let name = &self.services[n].name;
         let mut waits = self.services.iter().flat_map(|s| &s.depends_on);
         waits.any(|d| d.service == *name && d.condition == condition)
+    }
+
+    /// Whether something that it waits for may not be ready yet when it starts: a container without a check.
+    pub fn may_come_too_early(&self, n: usize) -> bool {
+        self.services[n].depends_on.iter().any(|one| {
+            let of = self.services.iter().position(|service| service.name == one.service);
+            one.condition == service::Condition::Started && of.is_some_and(|of| !self.provided(of))
+        })
     }
 
     fn addresses(&mut self, text: &str, file: &File, given: &Given<'_>) {

@@ -27,6 +27,7 @@ mod overlay;
 mod own;
 mod plan;
 mod postgres;
+mod release;
 mod repository;
 #[cfg(test)]
 mod samples;
@@ -51,6 +52,7 @@ pub use plan::{
     Build, Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Plan, Question, Ready, Reason,
     Role, Service, ServiceFile, ServiceFolder, Tmpfs, Until, Volume, Wait, Wrong,
 };
+pub use release::Release;
 pub use repository::{Fault, FromDockerfile, Repository, RepositoryFile, Unfit};
 pub use secret::Secret;
 pub use service::is_for_data;

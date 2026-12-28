@@ -26,6 +26,9 @@ pub struct Repository {
     pub builds: BTreeMap<String, FromDockerfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, RepositoryFile>,
+    /// What its documents have people run by hand before a service starts, by the service's name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub release: BTreeMap<String, String>,
     /// Files and folders that are there, and that no service can get.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unfit: BTreeMap<String, Unfit>,

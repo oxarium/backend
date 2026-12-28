@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use crate::finding::{Code, Finding, shown};
 use crate::gives;
 use crate::json::Json;
+use crate::release::{self, Release};
 use crate::secret::Secret;
 
 const BYTES_MAX: usize = 64 * 1024;
@@ -35,6 +36,8 @@ pub struct Settings {
     pub login: Option<Login>,
     /// The variables that a project gets when the app is added to it, in the order of the file.
     pub gives: Vec<(String, String)>,
+    /// What runs once before a service starts in a new version. None: the key is not there.
+    pub release: Option<Vec<Release>>,
     /// The texts in other languages, by the language's code.
     pub translations: Vec<(String, Translation)>,
     /// The lowest version of Oxarium that can run the app.
@@ -198,6 +201,7 @@ impl Settings {
                 "values" => s.values = c.values(json),
                 "login" => s.login = c.login(json),
                 "gives" => s.gives = c.gives(json),
+                "release" => s.release = Some(c.release(json)),
                 "translations" => s.translations = c.translations(json),
                 "oxarium" => s.oxarium = c.version(key, json),
                 _ => c.unknown(key),
@@ -501,6 +505,24 @@ impl Checks {
         gives
     }
 
+    fn release(&mut self, json: &Json) -> Vec<Release> {
+        let map = self.map("release", json);
+        if map.len() > release::MOST {
+            self.wrong("release", format!("These are more than {}", release::MOST));
+            return Vec::new();
+        }
+        let mut all = Vec::new();
+        for (service, json) in map {
+            let at = format!("release.{service}");
+            if self.service(&at, service)
+                && let Some(command) = self.line(&at, json, 1..=500)
+            {
+                all.push(Release { service: service.clone(), command });
+            }
+        }
+        all
+    }
+
     /// The same lengths as the English texts have.
     fn translations(&mut self, json: &Json) -> Vec<(String, Translation)> {
         let map = self.map("translations", json);
@@ -623,6 +645,8 @@ mod tests {
             ),
             (r#"{"managed": {"db": "redis"}}"#, "settings.managed.db: Oxarium provides `\"postgres\"` only"),
             (r#"{"website": "http://a.b"}"#, "settings.website: This has to begin with `https://`"),
+            (r#"{"release": {"a": "b\nc"}}"#, "settings.release.a: This is one line, without blanks around it"),
+            (r#"{"release": {"a": ""}}"#, "settings.release.a: This has 1 to 500 characters"),
             (r#"{"values": {"A": {}}}"#, "settings.values.A: This needs one of `generate`, `ask` and `value`"),
             (
                 r#"{"values": {"A": {"value": "x", "lenght": 3}}}"#,
