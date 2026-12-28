@@ -45,7 +45,8 @@ impl Message {
         }
     }
 
-    fn len(&self, version: Version) -> usize {
+    /// Its bytes in the form of `version`.
+    pub fn len(&self, version: Version) -> usize {
         self.frame(version).map_or(0, |frame| frame.bytes().len())
     }
 }
@@ -147,6 +148,12 @@ impl Outbox {
 
     pub fn ended(&self) -> Option<End> {
         self.queue().end
+    }
+
+    /// Whether one more message of `len` bytes would be far from ending the socket.
+    pub fn has_room(&self, len: usize) -> bool {
+        let queue = self.queue();
+        queue.end.is_some() || queue.waiting.len() < WAITING / 2 && (queue.bytes == 0 || queue.bytes + len <= BYTES)
     }
 
     /// Messages that wait.

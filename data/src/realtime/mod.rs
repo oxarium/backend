@@ -1,5 +1,5 @@
-//! Realtime (`/realtime/v1`): the channels of `supabase-js`. Browsers send each other messages (broadcast) and see who
-//! else is there (presence), over one WebSocket each.
+//! Realtime (`/realtime/v1`): the channels of `supabase-js`. Browsers send each other messages (broadcast), see who else
+//! is there (presence) and hear of changes in the project's tables ([`changes`]), over one WebSocket each.
 //!
 //! A socket is one task ([`socket`]): it reads what its client says and does it, one after the other, and writes what
 //! waits in its [`outbox`]. Everybody in a channel is in a [`room`] of their project. A message to many is made once and
@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
+use self::changes::Changes;
 use self::frame::{Close, Frame};
 use self::message::Version;
 use self::outbox::{End, Message, Outbox};
@@ -28,13 +29,18 @@ use crate::revocations::Revocations;
 use crate::snapshot::{Routes, Served};
 use crate::token::Caller;
 
+mod changes;
 mod door;
 mod frame;
 mod message;
 mod outbox;
+mod reader;
 mod room;
 mod socket;
+mod tables;
+mod wanted;
 
+pub(crate) use self::changes::{Database, Failed, Later};
 pub(crate) use self::door::answer;
 
 /// How long something waits for room before it is given up.
@@ -92,7 +98,7 @@ impl Common {
 
 #[derive(Default)]
 struct Places {
-    /// By the database's ref, as long as somebody has a socket there.
+    /// By the database's ref, as long as somebody has a socket there or its changes are read.
     by_ref: HashMap<String, Arc<Place>>,
     open: usize,
     /// The process stops: nobody comes in any more.
@@ -101,6 +107,7 @@ struct Places {
 
 /// A project's part, or a preview's.
 struct Place {
+    db_ref: Box<str>,
     common: Arc<Common>,
     /// What it is served with now; `None`: no longer.
     served: RwLock<Option<Arc<Served>>>,
@@ -109,6 +116,8 @@ struct Place {
     rooms: Rooms,
     sockets: Mutex<HashMap<u64, Arc<Wire>>>,
     sent: Mutex<Pace>,
+    db: Mutex<Arc<dyn Database>>,
+    changes: Changes,
 }
 
 /// What others know of a socket.
@@ -163,7 +172,7 @@ impl Realtime {
 
     /// A place for one more socket of `served`; `None`: there is none left for it. One address has at most as many as
     /// are free after it, and one project three times as many: whoever opens all that they get leaves some to others.
-    fn admit(self: &Arc<Self>, served: &Arc<Served>, wire: &Arc<Wire>) -> Option<Admitted> {
+    fn admit(self: &Arc<Self>, served: &Arc<Served>, db: &Arc<dyn Database>, wire: &Arc<Wire>) -> Option<Admitted> {
         let mut places = lock(&self.places);
         let free = self.sockets.saturating_sub(places.open);
         if places.leaving || free == 0 {
@@ -181,12 +190,15 @@ impl Realtime {
             }
             None => {
                 let place = Arc::new(Place {
+                    db_ref: served.db.db_ref.as_str().into(),
                     common: self.common.clone(),
                     served: RwLock::new(Some(served.clone())),
                     share: self.common.budget.project(),
                     rooms: Rooms::default(),
                     sockets: Mutex::default(),
                     sent: Mutex::new(Pace::new()),
+                    db: Mutex::new(db.clone()),
+                    changes: Changes::default(),
                 });
                 places.by_ref.insert(served.db.db_ref.clone(), place.clone());
                 place
@@ -194,13 +206,16 @@ impl Realtime {
         };
         lock(&place.sockets).insert(wire.id, wire.clone());
         places.open += 1;
-        Some(Admitted { realtime: self.clone(), place, db_ref: served.db.db_ref.clone(), id: wire.id })
+        Some(Admitted { realtime: self.clone(), place, id: wire.id })
     }
 
-    /// Projects changed: their sockets look whether they may stay.
-    pub fn follow(&self, routes: &Routes) {
+    /// Projects changed: their sockets look whether they may stay. `db`: the database that one is served with now.
+    pub fn follow(&self, routes: &Routes, db: impl Fn(&Served) -> Arc<dyn Database>) {
         for (db_ref, place) in &lock(&self.places).by_ref {
             let served = routes.served(db_ref).filter(|served| served.db.settings.realtime);
+            if let Some(served) = &served {
+                place.moves(db(served));
+            }
             *place.served.write().unwrap_or_else(PoisonError::into_inner) = served;
             for wire in lock(&place.sockets).values() {
                 wire.look.notify_one();
@@ -237,6 +252,20 @@ impl Realtime {
         }
     }
 
+    /// Whether the process stops.
+    fn leaving(&self) -> bool {
+        lock(&self.places).leaving
+    }
+
+    /// Nobody reads the changes of `place` any more: it is given up if nobody has a socket there either.
+    fn vacates(&self, place: &Arc<Place>) {
+        let mut places = lock(&self.places);
+        let here = places.by_ref.get(&*place.db_ref).is_some_and(|other| Arc::ptr_eq(other, place));
+        if here && place.is_empty() {
+            places.by_ref.remove(&*place.db_ref);
+        }
+    }
+
     /// Open sockets.
     pub fn open(&self) -> usize {
         lock(&self.places).open
@@ -258,7 +287,6 @@ fn is_revoked(revocations: &Revocations, served: &Served, who: &Caller) -> bool 
 struct Admitted {
     realtime: Arc<Realtime>,
     place: Arc<Place>,
-    db_ref: String,
     id: u64,
 }
 
@@ -267,10 +295,9 @@ impl Drop for Admitted {
         {
             let mut places = lock(&self.realtime.places);
             places.open -= 1;
-            let mut sockets = lock(&self.place.sockets);
-            sockets.remove(&self.id);
-            if sockets.is_empty() {
-                places.by_ref.remove(&self.db_ref);
+            lock(&self.place.sockets).remove(&self.id);
+            if self.place.is_empty() {
+                places.by_ref.remove(&*self.place.db_ref);
             }
         }
         self.realtime.ended.notify_one();
@@ -278,6 +305,11 @@ impl Drop for Admitted {
 }
 
 impl Place {
+    /// Whether nobody has a socket here and nobody reads the changes.
+    fn is_empty(&self) -> bool {
+        lock(&self.sockets).is_empty() && !self.changes.is_read()
+    }
+
     fn served(&self) -> Option<Arc<Served>> {
         self.served.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -382,6 +414,45 @@ mod tests {
 
     pub fn realtime(bytes: usize, sockets: usize) -> Arc<Realtime> {
         Arc::new(Realtime::new(Limits { bytes, sockets }, Arc::default(), Arc::new(Report::new())))
+    }
+
+    /// A database that nobody has.
+    pub struct Nowhere;
+
+    impl Database for Nowhere {
+        fn id(&self) -> usize {
+            0
+        }
+
+        fn mark(&self) -> u64 {
+            0
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'static str,
+            _: &'static [u32],
+            _: &'a [&'a str],
+            _: crate::budget::Room<'a>,
+        ) -> Later<'a, Result<Option<(bytes::Bytes, Charge)>, Failed>> {
+            Box::pin(async { Err(Failed::Away) })
+        }
+
+        fn reads<'a>(
+            &'a self,
+            _: bool,
+            _: &'a [crate::pipeline::Read<'a>],
+            _: crate::budget::Room<'a>,
+            _: Instant,
+        ) -> Later<'a, Result<crate::conn::Reads, Failed>> {
+            Box::pin(async { Err(Failed::Away) })
+        }
+    }
+
+    /// A socket of the project that [`served`] is.
+    pub fn admitted(realtime: &Arc<Realtime>, wire: &Arc<Wire>) -> Option<Admitted> {
+        let db: Arc<dyn Database> = Arc::new(Nowhere);
+        realtime.admit(&served(), &db, wire)
     }
 
     #[tokio::test]

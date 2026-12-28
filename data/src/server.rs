@@ -24,6 +24,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use self::database::Database;
 use crate::budget::{self, BodyError, Budget, Charge, Charged, Ledger, Patience, Payload, SMALL, Timed, UNREAD};
 use crate::cache::{self, Cache, LoadError};
 use crate::conn::Dropped;
@@ -43,6 +44,8 @@ use crate::schema::Schema;
 use crate::snapshot::{Routes, Served};
 use crate::token::{Caller, Presented, Refused, resolve};
 use crate::wire::{ServerError, data_row};
+
+mod database;
 
 /// The longest a statement may run, whatever a project sets or a function sets for itself.
 pub const DEADLINE_MS: u64 = 60_000;
@@ -327,7 +330,13 @@ impl<C: Connect> Service<C> {
             });
         }
         *self.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(routes.clone());
-        self.realtime.follow(&routes);
+        self.realtime.follow(&routes, |served| self.database(served));
+    }
+
+    /// The database of a project as realtime asks it.
+    fn database(&self, served: &Served) -> Arc<dyn realtime::Database> {
+        let db = self.db(&served.db.db_ref, served.db.pool_data);
+        Arc::new(Database::new(db, self.connect.canceller()))
     }
 
     /// The sockets of all projects.
@@ -516,7 +525,8 @@ impl<C: Connect> Service<C> {
             (None, _) => unavailable(5),
             (Some(routes), host) => match host.and_then(|host| routes.realtime(&host, parts.uri.path())) {
                 Some(to) => {
-                    realtime::answer(&self.realtime, to.served, to.rest, (&parts, upgrade), body.as_mut()).await
+                    let of = (to.served, &self.database(to.served));
+                    realtime::answer(&self.realtime, of, to.rest, (&parts, upgrade), body.as_mut()).await
                 }
                 None => not_found(),
             },
@@ -1152,7 +1162,7 @@ fn request_cookies(headers: &HeaderMap) -> String {
 /// The schema asked for, then `public` and the project's extensions (PostgREST's `db-extra-search-path`). An operator is
 /// found by this path alone: without the last one two `citext` are compared as `text`. Only the superuser makes anything
 /// in `extensions`.
-fn search_path(schema: &str) -> String {
+pub(crate) fn search_path(schema: &str) -> String {
     let more = if schema == "public" { "" } else { "\"public\", " };
     format!("\"{}\", {more}\"extensions\"", schema.replace('"', "\"\""))
 }

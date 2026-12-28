@@ -116,6 +116,12 @@ pub fn verify<'k>(token: &str, key: impl FnOnce(&str) -> Option<&'k [u8]>) -> Op
     Claims::read(String::from_utf8(BASE64URL_NOPAD.decode(payload.as_bytes()).ok()?).ok()?)
 }
 
+/// The claims of a token that [`verify`] has taken, as they were written.
+pub fn payload(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    String::from_utf8(BASE64URL_NOPAD.decode(payload.as_bytes()).ok()?).ok()
+}
+
 /// `iss`, `aud` and `exp` of verified claims, at `now` (Unix seconds).
 pub fn claims_valid(claims: &Claims, issuer: &str, audience: Option<&str>, now: i64, check_exp: bool) -> bool {
     if claims.iss.as_deref() != Some(issuer) {

@@ -387,7 +387,7 @@ mod tests {
 
     use super::super::message::reply;
     use super::super::message::tests::text_of;
-    use super::super::tests::{realtime, served};
+    use super::super::tests::{admitted, realtime};
     use super::super::{Admitted, Realtime};
     use super::*;
 
@@ -400,7 +400,7 @@ mod tests {
     impl Guest {
         fn comes(realtime: &Arc<Realtime>, watches: bool) -> Self {
             let wire = Arc::new(Wire::new(realtime, Version::Two, None));
-            let admitted = realtime.admit(&served(), &wire).unwrap();
+            let admitted = admitted(realtime, &wire).unwrap();
             let seat = admitted.place.enter(("t", None), &wire, watches, Self::done()).unwrap();
             Self { seat, admitted }
         }

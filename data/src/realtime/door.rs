@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout};
 use super::frame::{MESSAGE_MAX, accept, is_key};
 use super::message::{self, App, Body, NAME_MAX, Version, object, text, wrapped};
 use super::socket::{PREFIX, Session, serve};
-use super::{Admitted, Realtime, WAIT, Wire};
+use super::{Admitted, Database, Realtime, WAIT, Wire};
 use crate::budget::{BodyError, Patience, Timed, read_body};
 use crate::revocations::rfc3339;
 use crate::server::{Answer, allow_any_origin, json_answer, percent_decode, unix_now};
@@ -35,7 +35,7 @@ const OPENS_WITHIN: Duration = Duration::from_secs(10);
 /// Answers what is asked below `/realtime/v1`: `rest` is what the address has after that.
 pub(crate) async fn answer<B>(
     realtime: &Arc<Realtime>,
-    served: &Arc<Served>,
+    (served, db): (&Arc<Served>, &Arc<dyn Database>),
     rest: &str,
     (parts, upgrade): (&Parts, Option<OnUpgrade>),
     body: B,
@@ -43,7 +43,7 @@ pub(crate) async fn answer<B>(
 where
     B: HttpBody<Data = Bytes>,
 {
-    let door = Door { realtime, served, headers: &parts.headers };
+    let door = Door { realtime, served, db, headers: &parts.headers };
     let (get, post) = (parts.method == Method::GET, parts.method == Method::POST);
     let answer = match (rest, one(rest)) {
         ("/websocket", _) if get => return door.open(&parts.uri, upgrade).unwrap_or_else(|refused| refused),
@@ -181,6 +181,7 @@ fn entered<'a>(entry: &Entry<'a>) -> Result<Entered<'a>, Value> {
 struct Door<'a> {
     realtime: &'a Arc<Realtime>,
     served: &'a Arc<Served>,
+    db: &'a Arc<dyn Database>,
     headers: &'a HeaderMap,
 }
 
@@ -237,7 +238,7 @@ impl Door<'_> {
             if status == StatusCode::SERVICE_UNAVAILABLE { later(answer) } else { answer }
         })?;
         let wire = Arc::new(Wire::new(self.realtime, version, address(self.headers)));
-        let Some(admitted) = self.realtime.admit(self.served, &wire) else {
+        let Some(admitted) = self.realtime.admit(self.served, self.db, &wire) else {
             return Err(later(refused(StatusCode::TOO_MANY_REQUESTS, "Too many connected users")));
         };
         let session = Session::new(&admitted, wire, &key, self.is_page(), own);

@@ -81,7 +81,7 @@ pub fn text_array(items: &[String]) -> String {
     out
 }
 
-fn loader_settings() -> Settings<'static> {
+pub fn loader_settings() -> Settings<'static> {
     Settings {
         // The login itself: it reads the catalogue, nothing of a tenant's.
         role: "none",

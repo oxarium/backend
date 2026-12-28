@@ -19,10 +19,12 @@ use serde_json::value::RawValue;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 
+use super::changes::{self, Listening, Viewer};
 use super::frame::{Close, Event, Frame, Reader, pong};
 use super::message::{self, NAME_MAX, Payload, Refs, Said, Version, object, reply, text};
 use super::outbox::{End, Message, Outbox};
 use super::room::{Full, PERSON_MAX, Seat};
+use super::wanted::numbered;
 use super::{Admitted, Pace, Place, Realtime, Wire, is_revoked, lock, uuid};
 use crate::budget::Charge;
 use crate::revocations::{Revocations, rfc3339};
@@ -41,6 +43,9 @@ const TICK: Duration = Duration::from_secs(15);
 const GRACE: i64 = 30;
 /// Channels of one socket.
 const CHANNELS: usize = 100;
+/// The most parameters of one channel for changes of tables, and their bytes together.
+const PARAMETERS: usize = 100;
+const PARAMETERS_MAX: usize = 64 << 10;
 /// What one message of a client counts for, and how much of that it may be ahead of the clock: a hundred messages a
 /// second, and two hundred at once. It waits for its turn, however long that is.
 const EACH: Duration = Duration::from_millis(10);
@@ -101,6 +106,8 @@ struct Channel {
     own: bool,
     /// By what others know who is there.
     key: Arc<str>,
+    /// It wants to hear of changes of tables.
+    changes: Option<Listening>,
 }
 
 /// Why somebody may not speak: a code of the original server, and what it says.
@@ -497,15 +504,18 @@ impl Session {
         }
         let token = [join.access_token, join.user_token].into_iter().find_map(word).filter(|token| !token.is_empty());
         let who = self.who(token.as_deref())?;
-        if config.postgres_changes.is_some_and(|asked| !asked.get().trim_matches(['[', ']', ' ']).is_empty()) {
-            return Err(Why("PostgresChangesUnavailable", "This server does not send changes of the database".into()));
-        }
+        let wanted = parameters(config.postgres_changes)?;
         let broadcasts: Broadcasts<'_> = fields(config.broadcast);
         let refs = (said.join_ref.as_deref(), said.reference.as_deref());
-        let welcome = reply(self.wire.out.version, refs, &said.topic, true, r#"{"postgres_changes":[]}"#);
+        // The client knows what it hears by the numbers that its parameters get here.
+        let with_numbers: Vec<_> = wanted.iter().map(|raw| numbered(raw)).collect();
+        let response = format!(r#"{{"postgres_changes":[{}]}}"#, with_numbers.join(","));
+        let welcome = reply(self.wire.out.version, refs, &said.topic, true, &response);
         let seat = self.place.enter((&said.topic, refs.0), &self.wire, yes(presence.enabled), welcome);
+        let seat = seat.map_err(|_| Why("RealtimeOverloaded", "There is no room for one more channel now".into()))?;
         self.channels.push(Channel {
-            seat: seat.map_err(|_| Why("RealtimeOverloaded", "There is no room for one more channel now".into()))?,
+            changes: if wanted.is_empty() { None } else { self.listens(&seat, &who, token.as_deref(), &wanted) },
+            seat,
             who,
             ack: yes(broadcasts.ack),
             own: yes(broadcasts.own),
@@ -513,6 +523,23 @@ impl Session {
         });
         self.known();
         Ok(())
+    }
+
+    /// Has the client told of changes of tables. If that cannot be it hears why, and has the channel all the same.
+    fn listens(&self, seat: &Seat, who: &Arc<Caller>, token: Option<&str>, wanted: &[&str]) -> Option<Listening> {
+        let refs = (&*seat.topic, seat.join_ref.as_deref());
+        let listening = changes::read(wanted).and_then(|wanted| {
+            let listening = self.place.listen(&self.realtime, refs, &self.wire, self.viewer(who, token), wanted);
+            listening.map_err(|_| "There is no room for it now".to_owned())
+        });
+        listening.map_err(|why| changes::says(&self.wire, refs, false, &why)).ok()
+    }
+
+    /// `who` as the database hears of them. Channels with the same token share it.
+    fn viewer(&self, who: &Arc<Caller>, token: Option<&str>) -> Arc<Viewer> {
+        let mut same = self.channels.iter().filter(|channel| Arc::ptr_eq(&channel.who, who));
+        let known = same.find_map(|channel| channel.changes.as_ref());
+        known.map_or_else(|| Arc::new(Viewer::of(who, token)), Listening::viewer)
     }
 
     /// Takes a channel out. The client is not told by this.
@@ -597,6 +624,9 @@ impl Session {
         let Some(token) = word(said.access_token).filter(|token| !token.is_empty()) else { return };
         match self.who(Some(&token)) {
             Ok(who) => {
+                if let Some(changes) = &self.channels[at].changes {
+                    changes.renewed(self.viewer(&who, Some(&token)));
+                }
                 self.channels[at].who = who;
                 self.known();
             }
@@ -678,6 +708,23 @@ impl Session {
     }
 }
 
+/// What a join wants to hear of changes of tables, as it was written.
+fn parameters(asked: Option<&RawValue>) -> Result<Vec<&str>, Why> {
+    let wrong = |what: String| Why("InvalidJoinPayload", what.into());
+    let Some(asked) = asked.map(RawValue::get).filter(|asked| *asked != "null") else { return Ok(Vec::new()) };
+    let each: Vec<&RawValue> =
+        serde_json::from_str(asked).map_err(|_| wrong("postgres_changes has to be a list".to_owned()))?;
+    if each.len() > PARAMETERS || asked.len() > PARAMETERS_MAX {
+        let most = PARAMETERS_MAX >> 10;
+        return Err(wrong(format!("postgres_changes has at most {PARAMETERS} entries and {most} KiB")));
+    }
+    let each: Vec<&str> = each.into_iter().map(RawValue::get).collect();
+    if each.iter().any(|raw| !raw.starts_with('{')) {
+        return Err(wrong("each entry of postgres_changes has to be an object".to_owned()));
+    }
+    Ok(each)
+}
+
 /// Why `who` may not speak any more: the session has ended, or the token more than `grace` seconds ago.
 fn over(who: &Caller, served: &Served, revocations: &Revocations, now: i64, grace: i64) -> Option<String> {
     let Caller::User { claims } = who else { return None };
@@ -715,15 +762,15 @@ mod tests {
 
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::super::tests::{realtime, served};
+    use super::super::tests::{admitted, realtime};
     use super::*;
 
     /// Thousands of sockets are open and say nothing. What the runtime keeps for one is the size of this.
     #[tokio::test]
     async fn a_socket_that_waits_is_small() {
-        let (realtime, served) = (realtime(1 << 20, 10), served());
+        let realtime = realtime(1 << 20, 10);
         let wire = Arc::new(Wire::new(&realtime, Version::Two, None));
-        let admitted = realtime.admit(&served, &wire).unwrap();
+        let admitted = admitted(&realtime, &wire).unwrap();
         let session = Session::new(&admitted, wire, "key", false, Caller::Anon);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
