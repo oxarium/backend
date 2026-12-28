@@ -46,8 +46,8 @@ use crate::sandboxes::talk::{self, Ended, Hears, Lost, SILENCE, Said, Says, is_p
 use crate::service::commands::{STDIN_MAX_BYTES, check_env, printed, whole, wrong_with};
 use crate::service::sandbox_commands::{self as commands, Order, send, start_s};
 use crate::service::sandboxes::{
-    self as service, NAMES_MAX, Who, Whose, check_image, ends_later, enter, environment_of, folder, labels, make,
-    marked, memory, names, offered, processors, why_ended,
+    self as service, NAMES_MAX, ROOM_WITHIN, Who, Whose, check_image, ends_later, enter, environment_of, folder,
+    labels, make, marked, memory, names, offered, processors, why_ended,
 };
 use crate::state::AppState;
 use crate::validation::Validator;
@@ -347,7 +347,7 @@ pub async fn run(
         In::New(asked) => {
             let whose = Whose { env: &env, audit: audit.as_ref(), own_images };
             let offered = offered(state, &whose).await?;
-            make(state, &whose, &asked, &offered, begun, Some(&runs)).await?
+            make(state, &whose, &asked, offered, (begun, ROOM_WITHIN), Some(&runs)).await?
         }
         In::There(id) => {
             let of = enter(state, who, id).await?;

@@ -679,13 +679,51 @@ async fn a_deleted_environment_leaves_none_running() {
     s.one(owner, &id).await.assert(StatusCode::NOT_FOUND, "not_found");
     assert_eq!(s.has(&id).await.unwrap()["desired_state"], "stopped");
     // Its place is not free before it is gone.
-    s.create(owner, s.prod, body.clone()).await.assert(StatusCode::CONFLICT, "no_room");
+    let mut at_once = body.clone();
+    at_once["wait_s"] = json!(0);
+    s.create(owner, s.prod, at_once).await.assert(StatusCode::CONFLICT, "no_room");
     s.is_gone(&id, "ended").await;
     let next = s.running(owner, s.prod, body).await["id"].clone();
     app.delete_json(&format!("/v1/projects/{}", s.project), owner, json!({ "confirm_name": "Shop" })).await.ok();
     assert_eq!(s.has(&next).await.unwrap()["desired_state"], "stopped");
     s.is_gone(&next, "ended").await;
     assert_eq!((s.count(CONTAINERS).await, s.count("SELECT count(*) FROM sandboxes").await), (0, 0));
+}
+
+/// One after the other, as an agent on a small server makes them: nobody has to come again.
+#[tokio::test]
+async fn whoever_asks_waits_for_the_place_of_one_that_has_just_ended() {
+    let s = Site::start().await;
+    let owner = &s.server.owner.auth;
+    let of = |memory_mb: i64| json!({ "memory_mb": memory_mb });
+    let ended = s.running(owner, s.staging, of(1984)).await["id"].clone();
+    s.end(owner, &ended).await.assert(StatusCode::NO_CONTENT, "");
+    // Its server takes its time to say that it is gone. Of the two that wait each has half of the place.
+    let gone = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        s.is_gone(&ended, "ended").await;
+    };
+    let begun = std::time::Instant::now();
+    let half = || s.create(owner, s.staging, json!({ "memory_mb": 992, "wait_s": 3 }));
+    let (first, second, ()) = tokio::join!(half(), half(), gone);
+    first.assert(StatusCode::CREATED, "");
+    second.assert(StatusCode::CREATED, "");
+    assert!(begun.elapsed() < Duration::from_secs(6), "{:?}", begun.elapsed());
+
+    // It is not waited for without end, and not at all where nothing has ended.
+    s.runs(&first.body["id"]).await;
+    s.runs(&second.body["id"]).await;
+    let refused = async |least: u64, most: u64| {
+        let begun = std::time::Instant::now();
+        let r = s.create(owner, s.staging, of(992)).await;
+        r.assert(StatusCode::CONFLICT, "no_room");
+        let took = begun.elapsed();
+        assert!((least..most).contains(&took.as_secs()), "{took:?}");
+        again_in(&r)
+    };
+    assert!(refused(0, 2).await > 1);
+    s.end(owner, &first.body["id"]).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(refused(4, 8).await, 1);
 }
 
 #[tokio::test]
