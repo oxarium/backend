@@ -20,6 +20,7 @@ pub mod job;
 pub mod limits;
 pub mod names;
 pub mod passkeys;
+pub mod realtime;
 pub mod report;
 pub mod restore;
 pub mod sessions;

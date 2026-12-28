@@ -115,7 +115,10 @@ impl Sides {
 
     /// The restore as the import's job runs it, and the time that the rules took.
     async fn import(&self) -> Result<(DatabaseReport, Duration), JobError> {
-        let api = public();
+        self.import_into(&public()).await
+    }
+
+    async fn import_into(&self, api: &Api) -> Result<(DatabaseReport, Duration), JobError> {
         let (mut src, mut dst) = (self.owner("src").await, self.owner("dst").await);
         let cat = catalog::read(&mut src).await?;
         assert!(access::installed(&mut dst).await?);
@@ -123,12 +126,13 @@ impl Sides {
         let mut installed = restore::installed_extensions(&mut dst).await?;
         restore::begin(&mut dst).await?;
         restore::trusted_extensions(&mut dst, &cat, &mut installed).await?;
-        let mut restorer = Restorer::new(&mut src, &mut dst, restore::describe(&cat, &installed, &api));
+        let mut restorer = Restorer::new(&mut src, &mut dst, restore::describe(&cat, &installed, api));
         restorer.run(&cat).await?;
         restorer.unmet(&cat).await?;
         let began = Instant::now();
-        restorer.rules(&cat, &api).await?;
+        restorer.rules(&cat, api).await?;
         let took = began.elapsed();
+        restorer.realtime(&cat, api).await?;
         let report = restorer.report;
         let (held, counted) = (locks_held(&mut dst).await, restore::locks(&cat));
         println!("a restore of {} tables holds {held} locks, {counted} were counted before", cat.tables.len());
@@ -556,6 +560,47 @@ async fn nobody_gets_more_and_whoever_gets_less_is_told() {
 }
 
 /// The platform gives nothing by itself, but the project may have told Postgres to: that ends the restore too.
+/// The tables whose changes the source's Realtime tells are told here too, once the project has it on.
+#[tokio::test]
+async fn the_tables_of_realtime_come_along() {
+    let seed = "CREATE TABLE public.messages (id int PRIMARY KEY); CREATE TABLE public.\"Rooms\" (id int PRIMARY KEY); \
+                CREATE TABLE public.quiet (id int PRIMARY KEY); \
+                CREATE TABLE public.parts (id int PRIMARY KEY) PARTITION BY RANGE (id); \
+                CREATE PUBLICATION supabase_realtime FOR TABLE public.messages, public.\"Rooms\", public.parts; \
+                CREATE PUBLICATION supabase_realtime_messages_publication; CREATE PUBLICATION other FOR TABLE public.quiet";
+    let tables = ["public.Rooms", "public.messages"];
+    for (realtime, publication) in [(false, true), (true, true), (true, false)] {
+        let sides = Sides::start(seed).await;
+        let mut here = sides.superuser("dst").await;
+        if publication {
+            let owner = format!("{}_dst", sides.name);
+            run(
+                &mut here,
+                &format!("CREATE PUBLICATION supabase_realtime; ALTER PUBLICATION supabase_realtime OWNER TO {owner}"),
+            )
+            .await;
+        }
+        let (report, _) = sides.import_into(&Api { realtime, ..public() }).await.unwrap();
+        assert_eq!(report.failed.len(), 0, "{:?}", report.failed);
+        let told = "SELECT n.nspname || '.' || c.relname FROM pg_publication_rel r JOIN pg_class c ON c.oid = r.prrelid \
+                    JOIN pg_namespace n ON n.oid = c.relnamespace ORDER BY c.relname COLLATE \"C\"";
+        let told: Vec<String> = sqlx::query_scalar(told).fetch_all(&mut here).await.unwrap();
+        let unmet: Vec<_> = report.unmet.iter().map(|u| (u.kind.as_str(), u.names.clone())).collect();
+        let skipped = report.skipped.iter().filter(|s| s.kind == "publication").map(|s| s.name.as_str());
+        let skipped: Vec<&str> = skipped.collect();
+        let come = if publication { &tables[..] } else { &[] };
+        assert_eq!((told, report.objects.get("realtime_tables").copied()), (texts(come), publication.then_some(2)));
+        assert_eq!(unmet, if realtime { vec![] } else { vec![("realtime_off", texts(&tables))] });
+        assert_eq!(skipped, if publication { vec!["other"] } else { vec!["other", "supabase_realtime"] });
+        here.close().await.ok();
+        sides.drop().await;
+    }
+}
+
+fn texts(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
 #[tokio::test]
 async fn one_right_too_many_ends_the_restore() {
     let seed = "CREATE SCHEMA private; CREATE FUNCTION private.key() RETURNS text LANGUAGE sql AS $$ SELECT 'k' $$; \

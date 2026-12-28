@@ -255,9 +255,11 @@ pub fn locks(cat: &Catalog) -> usize {
     let sequences = cat.sequences.iter().filter(|s| here(&s.schema)).count();
     let types = cat.types.iter().filter(|t| t.kind == "e" && here(&t.schema)).count();
     let functions = cat.functions.iter().filter(|f| supported_function(f) && here(&f.schema)).count();
+    // Two sequences and a function for each, where Realtime is on.
+    let told = 3 * cat.realtime.len();
     let stores = tables.sum::<usize>() + views.sum::<usize>() + constraints.sum::<usize>() + indexes + sequences;
     let extensions = cat.extensions.iter().filter(|e| made_here(e)).count() * EXTENSION_LOCKS;
-    schemas.len() + stores + types + functions + extensions + OTHER_LOCKS
+    schemas.len() + stores + types + functions + told + extensions + OTHER_LOCKS
 }
 
 /// Refuses a catalog that is too large for the target, before anything of it is written: a restore whose locks Postgres
@@ -396,7 +398,7 @@ impl<'a, S: Stream, T: Stream> Restorer<'a, S, T> {
     }
 
     /// [`Self::exec`], counting a success under `kind` and reporting a failure.
-    async fn step(&mut self, kind: &str, name: &str, sql: &str) -> Result<bool, JobError> {
+    pub(super) async fn step(&mut self, kind: &str, name: &str, sql: &str) -> Result<bool, JobError> {
         match self.exec(sql).await? {
             Ok(()) => {
                 self.report.count(kind);
@@ -809,7 +811,7 @@ mod tests {
             using: None,
             with_check: None,
         };
-        let api = Api { enabled: true, schemas: Vec::new(), anon_ms: 3_000, user_ms: 8_000, server_ms: 60_000 };
+        let api = Api { enabled: true, schemas: Vec::new(), ..Api::default() };
         let report = describe(&Catalog { policies: vec![policy], ..Catalog::default() }, &[], &api);
         assert_eq!((report.rls.policies[0].roles.len(), report.truncated), (POLICY_ROLES_MAX, true));
     }

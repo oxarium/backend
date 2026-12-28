@@ -447,6 +447,7 @@ async fn restore_into(
     if order.api.enabled {
         restorer.rules(order.cat, order.api).await?;
     }
+    restorer.realtime(order.cat, order.api).await?;
     let report = restorer.report;
     Ok(Staged { dst, report })
 }

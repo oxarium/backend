@@ -255,6 +255,8 @@ pub struct Catalog {
     pub auth_triggers: Vec<AuthTrigger>,
     /// Tables, views, functions and types of the schemas that Supabase manages: `[schema, name]`.
     pub platform: Vec<(String, String)>,
+    /// `[schema, name]` of the tables whose changes Supabase's Realtime tells.
+    pub realtime: Vec<(String, String)>,
     pub unsupported: Vec<Unsupported>,
 }
 
@@ -638,6 +640,16 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
     )
     .await?;
     c.platform = rows_of(&mut left, conn, &platform_question()).await?;
+    c.realtime = rows_of(
+        &mut left,
+        conn,
+        &format!(
+            "SELECT jsonb_build_array(n.nspname, t.tablename) \
+             FROM pg_publication_tables t JOIN pg_namespace n ON n.nspname = t.schemaname \
+             WHERE t.pubname = 'supabase_realtime' AND {filter} ORDER BY n.nspname, t.tablename"
+        ),
+    )
+    .await?;
     c.grants = rows_of(
         &mut left,
         conn,
@@ -656,7 +668,8 @@ pub async fn read(conn: &mut SourceConn) -> Result<Catalog, JobError> {
         conn,
         &format!(
             "SELECT jsonb_build_object('kind', 'publication', 'name', p.pubname, \
-                                       'reason', 'logical replication is not carried over') FROM pg_publication p \
+                                       'reason', 'logical replication is not carried over') \
+               FROM pg_publication p WHERE p.pubname NOT LIKE 'supabase\\_realtime%' \
              UNION ALL \
              SELECT jsonb_build_object('kind', 'rule', 'name', r.schemaname || '.' || r.tablename || '.' || r.rulename, \
                                        'reason', 'rules are not restored') \

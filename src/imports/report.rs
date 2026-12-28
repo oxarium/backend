@@ -307,13 +307,14 @@ pub struct RoleReport {
 /// Something that came and does not work here without a change, although no statement failed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unmet {
-    /// `auth_trigger` (a trigger on `auth.users`, which nothing would call here) or `function`.
+    /// `auth_trigger` (a trigger on `auth.users`, which nothing would call here), `function`, or `realtime_off` (tables
+    /// whose changes nobody hears of while the project has Realtime off).
     pub kind: String,
     pub name: String,
     /// The function that the trigger called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<String>,
-    /// What is not here.
+    /// What is not here; the tables of `realtime_off`.
     pub names: Vec<String>,
 }
 

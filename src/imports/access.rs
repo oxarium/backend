@@ -46,6 +46,8 @@ pub struct Api {
     pub enabled: bool,
     /// The schemas that it exposes, or would expose.
     pub schemas: Vec<String>,
+    /// Realtime is on: it tells of changes.
+    pub realtime: bool,
     /// How long a request of a visitor, of a signed-in user and with the secret key may take.
     pub anon_ms: u64,
     pub user_ms: u64,
@@ -58,6 +60,7 @@ impl From<DataApiRow> for Api {
         Self {
             enabled: row.enabled,
             schemas: row.schemas,
+            realtime: row.realtime,
             anon_ms: ms(row.anon_timeout_ms),
             user_ms: ms(row.user_timeout_ms),
             server_ms: ms(row.server_timeout_ms),
