@@ -3,6 +3,7 @@
 //! speaks of any more.
 
 pub mod images;
+pub mod names;
 pub mod numbers;
 pub mod reports;
 pub mod servers;
@@ -188,6 +189,9 @@ pub async fn maintenance(state: &AppState) {
     };
     if let Err(err) = swept.await {
         tracing::warn!(error = ?err, "ending and deleting sandboxes failed");
+    }
+    if let Err(err) = names::maintenance(state).await {
+        tracing::warn!(error = ?err, "names for ports of sandboxes: clearing up failed");
     }
 }
 

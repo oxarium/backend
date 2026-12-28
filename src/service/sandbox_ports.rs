@@ -10,9 +10,10 @@ use uuid::Uuid;
 use crate::compute::{hostnames, routes};
 use crate::crypto;
 use crate::effects::Effects;
-use crate::error::{AppError, AppResult, ErrorCode};
+use crate::error::{AppError, AppResult};
 use crate::repo;
 use crate::repo::sandbox_ports::PortRow;
+use crate::sandboxes::names;
 use crate::sandboxes::numbers::ADDRESSED_PORTS;
 use crate::service::commands::whole;
 use crate::service::sandboxes::{Who, ended, enter};
@@ -51,9 +52,34 @@ pub async fn open(state: &AppState, who: &Who, id: Uuid, request: OpenRequest) -
     of.entered(state, who.audit().as_ref()).await?;
 
     let as_localhost = request.as_localhost.unwrap_or(false);
+    let (hostname, led_to) = match give(state, id, of.sandbox.node_id, port, as_localhost).await? {
+        Some(given) => given,
+        None => {
+            names::wait(state).await?;
+            // Others may have waited too, and taken them all.
+            give(state, id, of.sandbox.node_id, port, as_localhost).await?.ok_or_else(names::not_yet)?
+        }
+    };
+    names::go_on(state);
+    if led_to {
+        // Whoever opens it at once finds it there.
+        routes::taken(state).await;
+    }
+    let (address, key) = (state.config.edge_url(&hostname), state.keyring.sandbox_port_key(id, port));
+    Ok(Port { port, url: format!("{address}/?key={key}"), address, key })
+}
+
+/// The name of a port: the one that it has, or a new one, unless there is none now. Also whether the routers lead to it.
+async fn give(
+    state: &AppState,
+    id: Uuid,
+    node_id: Uuid,
+    port: u16,
+    as_localhost: bool,
+) -> AppResult<Option<(String, bool)>> {
     let mut tx = state.db.begin().await?;
     // Nobody else gives it a port meanwhile, and its server does not say what has become of it.
-    repo::fleet::lock_nodes(&mut tx, &[of.sandbox.node_id]).await?;
+    repo::fleet::lock_nodes(&mut tx, &[node_id]).await?;
     let sandbox = repo::sandboxes::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
     if sandbox.state == "ended" {
         return Err(ended(&sandbox));
@@ -70,34 +96,28 @@ pub async fn open(state: &AppState, who: &Who, id: Uuid, request: OpenRequest) -
         }
         None if known.len() >= ADDRESSED_PORTS => return Err(AppError::field("port", "too_many")),
         None => {
-            let hostname = name(state, &mut tx).await?;
+            let Some(hostname) = name(state, &mut tx).await? else { return Ok(None) };
             let new = PortRow { hostname, port: i32::from(port), as_localhost };
             repo::sandbox_ports::insert(&mut *tx, id, &new).await?;
             new.hostname
         }
     };
     // The routers hear of the ports of one that does not run yet when it does.
-    let http_routes_changed = changed && sandbox.state == "running";
-    Effects { http_routes_changed, ..Effects::default() }.commit(state, tx).await?;
-    if sandbox.state == "running" {
-        // Whoever opens it at once finds it there.
-        routes::taken(state).await;
-    }
-    let (address, key) = (state.config.edge_url(&hostname), state.keyring.sandbox_port_key(id, port));
-    Ok(Port { port, url: format!("{address}/?key={key}"), address, key })
+    let led_to = sandbox.state == "running";
+    Effects { http_routes_changed: changed && led_to, ..Effects::default() }.commit(state, tx).await?;
+    Ok(Some((hostname, led_to)))
 }
 
-/// One that nobody has had, and that a certificate is good for.
-async fn name(state: &AppState, conn: &mut PgConnection) -> AppResult<String> {
+/// One that nobody has had, and that a certificate is good for. Nothing when there is none now, but may be soon.
+async fn name(state: &AppState, conn: &mut PgConnection) -> AppResult<Option<String>> {
     let compute = &state.config.compute;
-    let domain = compute.apps_domain.as_deref().unwrap_or_default();
-    // Where each name gets a certificate of its own, the operator's is one that no browser knows.
-    if compute.acme_hosts || !repo::sandbox_ports::all_covered(conn, domain).await? {
-        return Err(AppError::conflict(
-            ErrorCode::NoAddress,
-            "Each port of a sandbox has a name of its own, and this server has no certificate that is good for all \
-             names below the domain of its apps.",
-        ));
+    if compute.acme_hosts {
+        // The operator's certificate is one that no browser knows.
+        return names::take(state, conn).await;
     }
-    Ok(hostnames::hostname(&crypto::new_sandbox_label()?, domain))
+    let domain = compute.apps_domain.as_deref().unwrap_or_default();
+    if !repo::sandbox_ports::all_covered(conn, domain).await? {
+        return Err(names::no_certificate());
+    }
+    Ok(Some(hostnames::hostname(&crypto::new_sandbox_label()?, domain)))
 }

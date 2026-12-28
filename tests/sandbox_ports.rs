@@ -280,7 +280,7 @@ async fn however_a_sandbox_ends_nobody_is_led_to_it_any_longer() {
 
 #[tokio::test]
 async fn a_name_needs_a_certificate_that_is_good_for_it() {
-    let mut s = Site::start().await;
+    let s = Site::start().await;
     let id = s.running(owner(&s), s.prod, small()).await["id"].clone();
     let port = json!({ "port": 80 });
     opens(&s, owner(&s), &id, port.clone()).await.assert(StatusCode::CONFLICT, "no_address");
@@ -288,11 +288,5 @@ async fn a_name_needs_a_certificate_that_is_good_for_it() {
     certified(&s, &["shop.apps.example.test", "*.example.test"]).await;
     opens(&s, owner(&s), &id, port.clone()).await.assert(StatusCode::CONFLICT, "no_address");
     certified(&s, &["console.example.test", "*.apps.example.test"]).await;
-    address(&s, &id, port.clone()).await;
-
-    // Where every name gets one from a CA, the operator's is only there until then.
-    s = Site::with(&[("ACME_HOSTS", "true"), ("ACME_DIRECTORY_URL", "https://acme.example.test/directory")]).await;
-    certified(&s, &["*.apps.example.test"]).await;
-    let id = s.running(owner(&s), s.prod, small()).await["id"].clone();
-    opens(&s, owner(&s), &id, port).await.assert(StatusCode::CONFLICT, "no_address");
+    address(&s, &id, port).await;
 }

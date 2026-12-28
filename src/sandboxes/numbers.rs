@@ -53,5 +53,12 @@ pub const WAITING_BYTES_MAX: i64 = 2 * MIB;
 
 /// So many ports of one sandbox have an address at most.
 pub const ADDRESSED_PORTS: usize = 8;
+/// Where each of their names has to stand in a certificate: so many names in one, so many left when the next ones are
+/// ordered, and so many certificates within seven days. Let's Encrypt gives 50 for one domain, and every app needs one.
+pub const NAMES_IN_ONE: usize = 50;
+pub const NAMES_LEFT: i64 = 10;
+pub const CERTIFICATES_A_WEEK: i64 = 10;
+/// No name is given out of a certificate that ends sooner. A sandbox lives a day at most.
+pub const NAMES_GOOD_FOR: time::Duration = time::Duration::days(2);
 /// Where commands and paths begin without a word about it.
 pub const FOLDER: &str = "/work";
