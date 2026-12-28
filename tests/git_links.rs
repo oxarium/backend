@@ -598,6 +598,18 @@ async fn a_build_goes_with_what_it_is_for() {
         assert_eq!(s.build().await, None);
     }
 
+    // The same when somebody cancels it.
+    let staging = app.create_environment(owner, s.project, "staging").await;
+    let r = app.post(&format!("/v1/environments/{staging}/deployments"), owner, git.clone()).await;
+    r.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    s.deploy(git["source"].clone()).await.assert(StatusCode::CREATED, "");
+    let cancel = format!("/v1/deployments/{}/cancel", r.id_at("/id"));
+    app.post_empty(&cancel, owner).await.assert(StatusCode::OK, "");
+    let next = after(&build).await;
+    s.says(&next, "stopped", failed).await;
+    assert_eq!(s.build().await, None);
+
     // The same with a project.
     let (other, production) = app.create_project(owner, s.owner.workspace_id, "Other").await;
     let link = json!({ "provider": "git", "url": ADDRESS });
