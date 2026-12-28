@@ -5029,6 +5029,31 @@ async fn uploads_are_built_and_released() {
     assert!(instances(&builder.desired(0, 0).await.body).is_empty());
     assert_eq!(c.runtime(prod, "web").await["status"], "running");
 
+    // One that ended for the others had enough: more memory for itself would not help it.
+    let crowded = app.post(&deployments, &developer, upload(10)).await;
+    let crowded_id = uuid_at(&crowded.body, "/id");
+    let key = s3_key(crowded.body["upload"]["url"].as_str().unwrap());
+    s3.bodies.lock().unwrap().insert(key.clone(), vec![1u8; 10]);
+    s3.put(&key);
+    app.post_empty(&format!("/v1/deployments/{crowded_id}/start"), &developer).await.assert(StatusCode::OK, "");
+    builds().await;
+    let desired = builder.desired(0, 0).await.body;
+    let build = instances(&desired).into_iter().find(|i| i["kind"] == "build").expect("a build instance");
+    let mut body = common::agent::SimAgent::report_body(
+        desired["generation"].as_i64().unwrap(),
+        json!([{ "id": build["id"], "generation": build["generation"], "state": "stopped", "restarts": 0,
+                 "build": { "phase": "building", "services": [], "failure": "build_out_of_memory",
+                            "failure_detail": "all apps and databases together had used up the server's memory" } }]),
+        json!([]),
+    );
+    body["log_chunks"] = json!([]);
+    builder.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+    builds().await;
+    let failed = c.deployment(crowded_id).await;
+    assert_eq!(failed["status_message"], "build_out_of_memory");
+    let detail = failed["status_detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("first to end: stop an app and try again, or build it in "), "{detail}");
+
     // What a builder says beyond its project is not taken: an unknown
     // service fails the deployment.
     let odd = app.post(&deployments, &developer, upload(10)).await;

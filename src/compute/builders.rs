@@ -216,6 +216,15 @@ pub fn needed_more(c: &ComputeConfig, node: Option<&Place>, had: i64) -> String 
     }
 }
 
+/// What a deployment says whose build ended although it had not used what it had: the apps, the databases and the build
+/// together had used up the server's memory, and a build is the first to go then.
+pub fn used_up_by_all() -> String {
+    format!(
+        "apps, databases and this build together had used up the server's memory, and then a build is the first to end: \
+         stop an app and try again, or {ELSEWHERE}"
+    )
+}
+
 /// The same of the disk.
 pub fn needed_more_disk(node: Option<&Place>, had: i64) -> String {
     let helps = match node {
