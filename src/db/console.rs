@@ -448,7 +448,10 @@ struct SchemaColumn<'a> {
 /// What the table viewer lists: only what its role (`readonly`) can read,
 /// so a locked schema it has no access to is not offered at all.
 /// By schema and table, in the order of their names; a schema without a table has one row too.
-const COLUMNS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind::text, \
+/// The second value: `realtime` as the agent has made it, and not a project's own of that name.
+const COLUMNS_SQL: &str = "SELECT n.nspname::text, \
+           n.nspname = 'realtime' AND (SELECT o.rolsuper FROM pg_catalog.pg_roles o WHERE o.oid = n.nspowner), \
+           c.relname::text, c.relkind::text, \
            CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::int8 END, \
            CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_catalog.pg_total_relation_size(c.oid) END, \
            a.attname::text, t.typname::text, NOT a.attnotnull, \
@@ -520,8 +523,8 @@ impl<'a> Schemas<'a> {
     fn put(&mut self, row: Vec<Option<String>>) -> std::io::Result<()> {
         let mut row = row.into_iter();
         let mut next = || row.next().flatten();
-        let (Some(schema), table, relkind) = (next(), next(), next()) else { return Ok(()) };
-        let locked = LOCKED_SCHEMAS.contains(&schema.as_str());
+        let (Some(schema), ours, table, relkind) = (next(), next(), next(), next()) else { return Ok(()) };
+        let locked = LOCKED_SCHEMAS.contains(&schema.as_str()) || ours.as_deref() == Some("t");
         if locked && table.is_none() {
             // A platform schema with nothing the viewer may read is not offered.
             return Ok(());
@@ -710,14 +713,15 @@ mod tests {
     /// Rows as [`COLUMNS_SQL`] answers them.
     fn columns() -> Vec<Vec<Option<String>>> {
         [
-            "app|",
-            "app_2|t \"1\"|r|7|8192|id|int4|f|t|nextval('t'::regclass)",
-            "app_2|t \"1\"|r|7|8192|n\u{1}|text|t|f|",
-            "app_2|t2|p|||at|timestamptz|t|f|now()",
-            "auth|",
-            "billing|orders|v|||id|int8|t|f|",
-            "public|empty|r|0|0|||||",
-            "public|seen|m|1|16384|n|int4|t|f|",
+            "app|f|",
+            "app_2|f|t \"1\"|r|7|8192|id|int4|f|t|nextval('t'::regclass)",
+            "app_2|f|t \"1\"|r|7|8192|n\u{1}|text|t|f|",
+            "app_2|f|t2|p|||at|timestamptz|t|f|now()",
+            "auth|f|",
+            "billing|f|orders|v|||id|int8|t|f|",
+            "public|f|empty|r|0|0|||||",
+            "public|f|seen|m|1|16384|n|int4|t|f|",
+            "realtime|t|messages|r|||topic|text|f|f|",
         ]
         .iter()
         .map(|row| row.split('|').map(|value| (!value.is_empty()).then(|| value.to_owned())).collect())
@@ -763,11 +767,16 @@ mod tests {
                         column("n", "int4", true, false, None),
                     ] },
                 ] },
+                { "name": "realtime", "locked": true, "tables": [
+                    { "name": "messages", "kind": "table", "rows_estimate": null, "size_bytes": null, "columns": [
+                        column("topic", "text", false, false, None),
+                    ] },
+                ] },
             ] })
         );
         for (sent, answered) in [(500, "é".repeat(500)), (501, "é".repeat(500) + "…")] {
             let mut row = columns()[1].clone();
-            row[9] = Some("é".repeat(sent));
+            row[10] = Some("é".repeat(sent));
             assert_eq!(read(vec![row]).await["schemas"][0]["tables"][0]["columns"][0]["default"], answered);
         }
         assert_eq!(read(Vec::new()).await, serde_json::json!({ "schemas": [] }));
@@ -782,6 +791,7 @@ mod tests {
             let default = Some("\u{1}".repeat(500));
             vec![
                 text("s"),
+                text("f"),
                 text("t"),
                 text("r"),
                 None,

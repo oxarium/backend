@@ -7006,6 +7006,23 @@ async fn the_data_api_switch_reaches_the_spec() {
     let r = app.get(&objects, auth).await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["rls_tables"], 1, "{}", r.text);
+    // The schema `realtime` is the platform's and locked, unless the project has made it.
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    let messages = "CREATE SCHEMA realtime; GRANT USAGE ON SCHEMA realtime TO PUBLIC; \
+                    CREATE TABLE realtime.messages (topic text); GRANT SELECT ON realtime.messages TO PUBLIC; \
+                    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY";
+    sqlx::raw_sql(messages).execute(&mut admin).await.unwrap();
+    for (locked, rls_tables) in [(true, 1), (false, 2)] {
+        let r = app.get(&objects, auth).await;
+        assert_eq!(r.body["rls_tables"], rls_tables, "{}", r.text);
+        let schema = app.get(&format!("/v1/databases/{id}/schema"), auth).await;
+        let schemas = schema.body["schemas"].as_array().unwrap();
+        assert_eq!(schemas.iter().find(|s| s["name"] == "realtime").unwrap()["locked"], locked);
+        let theirs = format!("ALTER SCHEMA realtime OWNER TO {}", pg_role(&db_ref, "migration"));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(theirs)).execute(&mut admin).await.unwrap();
+    }
+    sqlx::raw_sql("DROP SCHEMA realtime CASCADE").execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
     assert_eq!(r.body["truncated"], false);
     let object = |name: &str| {
         r.body["data"]

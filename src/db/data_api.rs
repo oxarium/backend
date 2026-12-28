@@ -9,11 +9,14 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 /// Tables with row level security in every schema of the project (not Postgres's own, not the
-/// platform's): `rls_tables` of the object list, and what the first switch-on asks about.
+/// platform's: `realtime` is one unless the project has made it itself): `rls_tables` of the object
+/// list, and what the first switch-on asks about.
 const RLS_TABLES_SQL: &str = "SELECT count(*)::text FROM pg_catalog.pg_class c \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r', 'p') AND c.relrowsecurity AND n.nspname !~ '^pg_' \
-       AND n.nspname NOT IN ('information_schema', '_platform')";
+       AND n.nspname NOT IN ('information_schema', '_platform') \
+       AND NOT (n.nspname = 'realtime' \
+                AND (SELECT o.rolsuper FROM pg_catalog.pg_roles o WHERE o.oid = n.nspowner))";
 
 /// The answer of [`RLS_TABLES_SQL`]: an error when it does not parse, never 0 (0 means "nothing to
 /// ask" at the switch).
