@@ -1,13 +1,14 @@
 //! The containers, the disks and the databases of an app, within what the server's agent takes.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::coolify::{Magic, magic};
 use crate::finding::{Code, Finding, Place, shown};
+use crate::own::{Door, Own};
 use crate::plan::{
-    Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Postgres, Role, Service, ServiceFile,
-    Shape, Tmpfs, Until, Volume, Wait, environment,
+    Build, Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Postgres, Role, Service,
+    ServiceFile, ServiceFolder, Shape, Tmpfs, Until, Volume, Wait, environment,
 };
 use crate::values::{VALUE_MAX, Values};
 use crate::{names, order, postgres, service, units};
@@ -19,6 +20,7 @@ const DATABASE_NAMES_MAX: usize = 32;
 /// What the agent takes for one container.
 const VOLUMES_MAX: usize = 32;
 const TMPFS_MAX: usize = 16;
+const FOLDERS_MAX: usize = 32;
 const FILES_MAX: usize = 64;
 const FILES_BYTES_MAX: usize = 512 * 1024;
 const VARIABLES_MAX: usize = 512;
@@ -46,9 +48,10 @@ pub(crate) struct Built {
 }
 
 impl Built {
+    /// `known`: whether the value of a name is the app's own by now.
     pub fn of(
         shape: &Shape<'_>,
-        values: &Values<'_>,
+        (values, known): (&Values<'_>, &dyn Fn(&str) -> bool),
         given: &Given<'_>,
         all: &BTreeMap<String, Arc<str>>,
         notes: &mut Vec<Finding>,
@@ -100,7 +103,9 @@ impl Built {
         let labels: Vec<&str> = containers.iter().map(|n| &*started[*n].name).collect();
         let waits = |n: usize| started[containers[n]].depends_on.iter().map(|d| &*d.service);
         let waves = order::waves(&labels, waits).unwrap_or_else(|_| vec![0; labels.len()]);
-        let known: HashSet<&str> = started.iter().map(|s| &*s.name).collect();
+        let there: HashSet<&str> = started.iter().map(|s| &*s.name).collect();
+        let own = given.repository.map(|_| own(shape, values));
+        let builds = builds(started, own.as_ref(), known);
         let size = |bytes: Option<i64>| bytes.and_then(|n| u64::try_from(n).ok()).map(|n| n.min(MEMORY_LIMIT_MAX));
         // `memory` of the settings is that of all containers together.
         let all_of_them = given.settings.and_then(|s| s.memory).map(|mib| u64::from(mib) << 20);
@@ -111,7 +116,8 @@ impl Built {
             let service = started[n];
             notes.extend(service.notes.iter().cloned());
             errors.extend(service.errors.iter().cloned());
-            let mut said = Said { service, notes, errors };
+            let is_built = service.is_built || service.build.is_some();
+            let mut said = Said { service, own: own.as_ref(), notes, errors };
             let image = given.image(service);
             let web = shape.web.iter().position(|web| *web.service == *service.name);
             let port = web.map(|at| shape.web[at].port);
@@ -137,10 +143,10 @@ impl Built {
                 built.image_mounts(service, image, &mut mounts);
             }
             let (tmpfs, shm_bytes) = memory_disks(service);
-            let files = files(&mut said);
-            said.places(&mounts, &tmpfs, &files);
+            let (files, folders) = files(&mut said);
+            said.places(&mounts, &tmpfs, &files, &folders);
             said.ports(port);
-            let waits = service.depends_on.iter().filter(|d| known.contains(&*d.service)).map(|d| Wait {
+            let waits = service.depends_on.iter().filter(|d| there.contains(&*d.service)).map(|d| Wait {
                 service: d.service.to_string(),
                 until: match d.condition {
                     service::Condition::Started => Until::Started,
@@ -156,8 +162,10 @@ impl Built {
                     Some(_) => Role::Api,
                     None => Role::Worker,
                 },
-                image: said.image(),
+                image: said.image(is_built || !given.hidden.is_empty()),
                 image_place: service.image.as_ref().map_or(service.place, |(_, place)| *place),
+                built: given.dockerfile(service).map(|from| from.image.clone()),
+                build: builds.get(&*service.name).cloned(),
                 port,
                 names: std::mem::take(&mut names[n]),
                 waits_for: waits.collect(),
@@ -182,6 +190,7 @@ impl Built {
                     tmpfs,
                     mounts,
                     files,
+                    folders,
                     health: said.health(image.and_then(|i| i.health.as_ref()).filter(|_| healthy)),
                 },
             });
@@ -267,7 +276,8 @@ impl Built {
 fn bytes(service: &Service) -> usize {
     let inside = &service.inside;
     let variables = inside.environment.iter().map(|(name, value)| name.len() + value.len());
-    let files = inside.files.iter().map(|f| f.path.len() + f.content.len());
+    let files = inside.files.iter().chain(inside.folders.iter().flat_map(|folder| &folder.files));
+    let files = files.map(|f| f.path.len() + f.content.len());
     let check = inside.health.iter().map(|health| &health.command);
     let words = inside.command.iter().chain(&inside.args).chain(check).flatten().map(|word| word.len());
     variables.chain(files).chain(words).sum()
@@ -318,17 +328,89 @@ fn memory_disks(service: &service::Service) -> (Vec<Tmpfs>, Option<u64>) {
     (all, shm.map(|n| n.min(1 << 40)))
 }
 
-fn files(said: &mut Said<'_>) -> Vec<ServiceFile> {
+fn files(said: &mut Said<'_>) -> (Vec<ServiceFile>, Vec<ServiceFolder>) {
     let of = |file: &service::ServiceFile| ServiceFile {
         path: file.path.clone(),
         content: file.content.clone(),
         mode: file.mode.unwrap_or(0o444) & 0o777,
     };
+    let folder = |(path, files): &(String, Vec<service::ServiceFile>)| ServiceFolder {
+        path: path.clone(),
+        files: files.iter().map(of).collect(),
+    };
     let files: Vec<ServiceFile> = said.service.files.iter().map(of).collect();
-    if files.len() > FILES_MAX || files.iter().map(|f| f.content.len()).sum::<usize>() > FILES_BYTES_MAX {
-        said.wrong("configs", "One service can have 64 files, and 512 KiB in them");
+    let folders: Vec<ServiceFolder> = said.service.folders.iter().map(folder).collect();
+    let all = || files.iter().chain(folders.iter().flat_map(|folder| &folder.files));
+    if all().count() > FILES_MAX || all().map(|f| f.content.len()).sum::<usize>() > FILES_BYTES_MAX {
+        said.wrong(said.key_of_files(), "One service can have 64 files, and 512 KiB in them");
     }
-    files
+    if folders.len() > FOLDERS_MAX {
+        said.wrong("volumes", "One service can have 32 folders of the repository");
+    }
+    (files, folders)
+}
+
+/// Where the services are found, for the addresses that the file has for them.
+fn own(shape: &Shape<'_>, values: &Values<'_>) -> Own {
+    let web = |service: &service::Service| shape.web.iter().position(|web| *web.service == *service.name);
+    let published = |service: &service::Service| -> Vec<(u16, u16)> {
+        service.ports.iter().filter(|(port, _)| port.protocol == "tcp").filter_map(|(port, _)| port.host).collect()
+    };
+    let mut doors: Vec<(usize, Door)> = Vec::new();
+    let mut others = Vec::new();
+    for service in &shape.services {
+        let Some(at) = web(service) else {
+            others.extend(published(service));
+            continue;
+        };
+        let name = service.name.to_string();
+        let address = values.address(Some(service.name.clone()), true);
+        doors.push((at, Door { service: name, address, ports: published(service), hosts: service.hosts.clone() }));
+    }
+    doors.sort_by_key(|(at, _)| *at);
+    Own { doors: doors.into_iter().map(|(_, door)| door).collect(), others }
+}
+
+/// What is built, by the names of the services. One without a `build` can have the image of another one, whose `image`
+/// says how it is called.
+fn builds(services: &[&service::Service], own: Option<&Own>, known: &dyn Fn(&str) -> bool) -> HashMap<String, Build> {
+    let of = |build: &service::Build| {
+        let mut open: Vec<String> = Vec::new();
+        for one in build.args.iter().flat_map(|arg| &arg.uses).filter(|one| !known(&one.name)) {
+            if !open.contains(&one.name) {
+                open.push(one.name.clone());
+            }
+        }
+        let arg = |arg: &service::Variable| {
+            let value = arg.value.clone()?;
+            let here = own.and_then(|own| own.here(&arg.name, &value)).map(|(text, _)| text.into());
+            Some((arg.name.clone(), here.unwrap_or(value)))
+        };
+        Build {
+            context: build.context.clone(),
+            dockerfile: build.dockerfile.clone(),
+            inline: build.inline.clone(),
+            target: build.target.clone(),
+            args: build.args.iter().filter_map(arg).collect(),
+            open,
+        }
+    };
+    let image = |service: &service::Service| service.image.as_ref().map(|(text, _)| text.clone());
+    let mut builds = HashMap::new();
+    let mut called: HashMap<Arc<str>, Build> = HashMap::new();
+    for service in services {
+        let Some(build) = service.build.as_ref().map(of) else { continue };
+        if let Some(image) = image(service).filter(|image| !image.is_empty()) {
+            called.entry(image).or_insert_with(|| build.clone());
+        }
+        builds.insert(service.name.to_string(), build);
+    }
+    for service in services.iter().filter(|service| service.build.is_none()) {
+        if let Some(build) = image(service).and_then(|image| called.get(&image)) {
+            builds.insert(service.name.to_string(), build.clone());
+        }
+    }
+    builds
 }
 
 /// The check of the file, or else the image's own one where somebody waits for it.
@@ -380,6 +462,7 @@ fn health(service: &service::Service, image: Option<&ImageHealth>) -> Option<Hea
 /// One service, and what is said about it.
 struct Said<'s> {
     service: &'s service::Service,
+    own: Option<&'s Own>,
     notes: &'s mut Vec<Finding>,
     errors: &'s mut Vec<Finding>,
 }
@@ -393,11 +476,18 @@ impl Said<'_> {
         self.errors.push(of(self.service, Some(key), self.service.place, Code::NotAllowed, message.into()));
     }
 
-    fn image(&mut self) -> Arc<str> {
+    /// Files of a repository stand under `volumes` nearly always.
+    fn key_of_files(&self) -> &'static str {
+        if self.own.is_some() { "volumes" } else { "configs" }
+    }
+
+    /// `may_miss`: it is built, or its name is not known here.
+    fn image(&mut self, may_miss: bool) -> Arc<str> {
         let image = self.service.image.as_ref().map(|(text, _)| text.clone()).filter(|text| !text.is_empty());
         // Whoever has a `build` has been told already.
-        let told = self.service.errors.iter().any(|e| e.code == Code::BuildNotHere);
-        if image.is_none() && !told {
+        let of_a_build = |key: &str| key == "build" || key.starts_with("build.");
+        let told = self.service.errors.iter().any(|e| e.key.as_deref().is_some_and(of_a_build));
+        if image.is_none() && !told && !may_miss {
             let message = "It has no `image`, so there is nothing to run".to_owned();
             self.errors.push(of(self.service, Some("image"), self.service.place, Code::ImageMissing, message));
         }
@@ -494,6 +584,12 @@ impl Said<'_> {
                 self.note(Code::NotFollowed, "environment", self.service.place, message);
             }
         }
+        for (name, value) in environment.iter_mut().filter(|(name, _)| magic(name).is_none()) {
+            let Some((here, service)) = self.own.and_then(|own| own.here(name, value)) else { continue };
+            *value = here.into();
+            let message = format!("The address of `{}` in it is the one that it has here", shown(service));
+            self.note(Code::OwnAddress, &format!("environment.{}", shown(name)), self.service.place, message);
+        }
         let fits = |name: &str| {
             let odd = |c: char| c == '=' || c.is_whitespace() || c.is_control();
             (1..=256).contains(&name.len()) && !name.contains(odd)
@@ -513,14 +609,16 @@ impl Said<'_> {
     }
 
     /// Whether everything that is mounted has a place of its own.
-    fn places(&mut self, mounts: &[Mount], tmpfs: &[Tmpfs], files: &[ServiceFile]) {
+    fn places(&mut self, mounts: &[Mount], tmpfs: &[Tmpfs], files: &[ServiceFile], folders: &[ServiceFolder]) {
         if mounts.len() > VOLUMES_MAX || tmpfs.len() > TMPFS_MAX {
             self.wrong("volumes", "One service can have 32 disks, and 16 folders in memory");
         }
         let mut known = HashSet::new();
         let disks = mounts.iter().map(|m| (&m.path, "volumes"));
         let memory = tmpfs.iter().map(|t| (&t.path, "tmpfs"));
-        for (at, key) in disks.chain(memory).chain(files.iter().map(|f| (&f.path, "configs"))) {
+        let folders = folders.iter().map(|f| (&f.path, "volumes"));
+        let of_files = self.key_of_files();
+        for (at, key) in disks.chain(memory).chain(folders).chain(files.iter().map(|f| (&f.path, of_files))) {
             if !service::on_disk(at) || !path(at) {
                 self.wrong(key, "Nothing can be mounted at this path of the container");
             } else if !known.insert(at.as_str()) {

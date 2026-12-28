@@ -350,7 +350,7 @@ fn compare(compose: &Compose, name: &str, text: &str, with_values: bool, counts:
         name => values.get(name).map(|value| Arc::from(value.as_str())),
     };
     let asked = compose.ask(text, &values);
-    let read = Tree::read(text).and_then(|tree| File::read(&tree, &look));
+    let read = Tree::read(text).and_then(|tree| File::read(&tree, &look, None));
     let mut counts = counts.lock().unwrap_or_else(|e| panic!("{e}"));
     let mode = if with_values { "with values" } else { "without" };
     let mut differs = |key: &str, line: String| {

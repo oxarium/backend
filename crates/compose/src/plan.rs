@@ -1,16 +1,21 @@
 //! What Oxarium makes of a compose file: the containers with their names, their order, their disks and
 //! their addresses, what a person is asked, and what stands in the way.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
+use crate::access::Beside;
 use crate::built::{Built, SERVICES_MAX};
-use crate::file::File;
+use crate::env::Files;
+use crate::file::{self, File};
 use crate::finding::{Code, Finding, Place, shown};
 use crate::gives::{self, Gift};
 use crate::guess;
 use crate::postgres::{self, Access};
+use crate::repository::{FromDockerfile, Repository};
 use crate::secret::Secret;
 use crate::service::{self, Start};
 use crate::settings::{Kind, Login, Settings, Source, Web, about};
@@ -46,12 +51,22 @@ pub struct Given<'g> {
     /// The same by the names of the services in the file, and it goes before the other: a restart keeps
     /// the images that a service has, whatever the file would call them today.
     pub images_of: &'g BTreeMap<String, Image>,
+    /// What lies beside the file. With it `build` counts, and so do the files that the compose file names.
+    pub repository: Option<&'g Repository>,
+    /// Names that have a value which is not known here.
+    pub hidden: &'g BTreeSet<String>,
 }
 
 impl Given<'_> {
+    /// What its Dockerfile says about a service.
+    pub(crate) fn dockerfile(&self, service: &service::Service) -> Option<&FromDockerfile> {
+        self.repository?.builds.get(&*service.name)
+    }
+
     pub(crate) fn image(&self, service: &service::Service) -> Option<&Image> {
         let by_text = || service.image.as_ref().and_then(|(text, _)| self.images.get(&**text));
-        self.images_of.get(&*service.name).or_else(by_text)
+        let built = || self.dockerfile(service).and_then(|from| from.config.as_ref());
+        self.images_of.get(&*service.name).or_else(built).or_else(by_text)
     }
 }
 
@@ -62,6 +77,7 @@ impl Default for Given<'_> {
         static PLACES: BTreeMap<String, Option<Reason>> = BTreeMap::new();
         static NAMES: BTreeMap<String, String> = BTreeMap::new();
         static IMAGES: BTreeMap<String, Image> = BTreeMap::new();
+        static HIDDEN: BTreeSet<String> = BTreeSet::new();
         Self {
             settings: None,
             catalogue: false,
@@ -75,24 +91,32 @@ impl Default for Given<'_> {
             addresses: &NAMES,
             images: &IMAGES,
             images_of: &IMAGES,
+            repository: None,
+            hidden: &HIDDEN,
         }
     }
 }
 
 /// What an image says about itself.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Image {
     /// Its `VOLUME`s.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
     /// The TCP ports that it exposes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
     /// Its `CMD`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<ImageHealth>,
 }
 
 /// The `HEALTHCHECK` of an image. Times are in nanoseconds, and 0 is none, as Docker writes them.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImageHealth {
     /// `CMD …`, `CMD-SHELL …` or `NONE`.
     pub test: Vec<String>,
@@ -171,6 +195,10 @@ pub struct Service {
     pub role: Role,
     pub image: Arc<str>,
     pub image_place: Place,
+    /// Its image is built. The name is the one with which the build reports it.
+    pub built: Option<String>,
+    /// How that is done. Services with the same one share the image.
+    pub build: Option<Build>,
     /// The port of its web page.
     pub port: Option<u16>,
     /// The names that lead to it inside of the app, its own first. The services of a project know what was added to
@@ -196,6 +224,19 @@ pub struct Service {
     pub(crate) inside: Inside,
 }
 
+/// An image that is built out of the repository. Its paths count from the top of that.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Build {
+    pub context: String,
+    pub dockerfile: String,
+    /// The Dockerfile itself, where the compose file has its text.
+    pub inline: Option<Arc<str>>,
+    pub target: Option<Arc<str>>,
+    pub args: Vec<(Arc<str>, Arc<str>)>,
+    /// Names whose values belong into `args`, and that are not known yet.
+    pub open: Vec<String>,
+}
+
 /// What a container is started with. The app's values are in it.
 pub struct Inside {
     /// What replaces the image's `ENTRYPOINT` and `CMD`.
@@ -213,6 +254,8 @@ pub struct Inside {
     pub tmpfs: Vec<Tmpfs>,
     pub mounts: Vec<Mount>,
     pub files: Vec<ServiceFile>,
+    /// Folders of the repository, which are only read.
+    pub folders: Vec<ServiceFolder>,
     /// None: its web port has to answer, and without one it is enough that it runs.
     pub health: Option<Health>,
 }
@@ -244,6 +287,12 @@ pub struct ServiceFile {
     pub path: String,
     pub content: Arc<str>,
     pub mode: u32,
+}
+
+pub struct ServiceFolder {
+    pub path: String,
+    /// Their paths count from the folder.
+    pub files: Vec<ServiceFile>,
 }
 
 /// Another service, or a database, that has to be there first.
@@ -364,31 +413,24 @@ impl Plan {
     /// Err: what Docker Compose would refuse as well.
     pub fn of(text: &str, given: &Given<'_>) -> Result<Self, Finding> {
         let tree = Tree::read(text)?;
-        let mut values = Values::new(given);
-        let file = File::read(&tree, &|name| values.value(name, false))?;
-        let shape = Shape::of(text, &file, given, &BTreeMap::new());
-        let first = shape.web.first().map(|web| web.service.as_str().into());
-        values.learn(&shape.services, first, &shape.names());
-
-        let mut errors = Vec::new();
-        let file = match File::read(&tree, &|name| values.value(name, true)) {
-            Ok(file) => file,
-            // An answer stands where it cannot: the file itself has been read already.
-            Err(finding) => {
-                errors.push(finding);
-                File::read(&tree, &|name| values.value(name, false))?
-            }
-        };
+        let files = files(&tree, given);
+        let Reading { file, mut values, refused } = Reading::of(text, &tree, given, files.as_ref())?;
+        let mut errors: Vec<Finding> = refused.into_iter().collect();
         let all = values.all();
         let mut shape = Shape::of(text, &file, given, &all);
-        let names = shape.names();
+        let mut names = shape.names();
+        values.follow(&mut names);
         values.decide(&names);
         let any = shape.services.iter().any(|s| s.env_file);
-        let told = values.result(&names, any);
+        let mut told = values.result(&names, any);
+        if given.repository.is_some() {
+            profiles(&file, given, &mut told);
+        }
         shape.settled(given, &told, &names, any);
         errors.append(&mut shape.errors);
         let mut notes = std::mem::take(&mut shape.notes);
-        let built = Built::of(&shape, &values, given, &all, &mut notes, &mut errors);
+        let known = |name: &str| !given.hidden.contains(name) && !told.make.iter().any(|(made, _)| made == name);
+        let built = Built::of(&shape, (&values, &known), given, &all, &mut notes, &mut errors);
         let gives = given.settings.map_or(&[][..], |settings| &settings.gives[..]);
         let gives = gives::of(gives, &built.services, &values, &names, &mut errors);
 
@@ -425,6 +467,73 @@ impl Plan {
             addressed,
         })
     }
+}
+
+/// The files with variables that lie beside the file.
+pub(crate) fn files(tree: &Tree, given: &Given<'_>) -> Option<Files> {
+    let kept = |name: &str| given.kept.contains_key(name);
+    given.repository.map(|repository| Files::of(repository, file::names(tree), &file::env_files(tree), &kept))
+}
+
+/// The file, read with the values that its names have in the end.
+pub(crate) struct Reading<'g> {
+    pub file: File,
+    values: Values<'g>,
+    /// An answer stands where it cannot, so the file was read without any.
+    refused: Option<Finding>,
+}
+
+impl<'g> Reading<'g> {
+    pub fn of(text: &str, tree: &Tree, given: &'g Given<'g>, files: Option<&'g Files>) -> Result<Self, Finding> {
+        let read = |values: &Values<'_>, answered: bool| {
+            let value = |name: &str| values.value(name, answered);
+            let settled = |name: &str| values.settled(name, answered);
+            let beside = given.repository.zip(files);
+            let beside = beside.map(|(repository, files)| Beside { repository, files, settled: &settled });
+            File::read(tree, &value, beside)
+        };
+        let mut values = Values::new(given, files);
+        let file = match read(&values, false) {
+            Err(_) if values.without_profiles() => read(&values, false)?,
+            file => file?,
+        };
+        let shape = Shape::of(text, &file, given, &BTreeMap::new());
+        let first = shape.web.first().map(|web| web.service.as_str().into());
+        let mut names = shape.names();
+        values.follow(&mut names);
+        values.learn(&shape.services, first, &names);
+        // The file itself has been read already.
+        let (file, refused) = match read(&values, true) {
+            Ok(file) => (file, None),
+            Err(finding) => (read(&values, false)?, Some(finding)),
+        };
+        Ok(Self { file, values, refused })
+    }
+}
+
+/// Where each service has a profile, nothing starts by itself, and somebody has to say what does.
+fn profiles(file: &File, given: &Given<'_>, told: &mut values::Told) {
+    const NAME: &str = "COMPOSE_PROFILES";
+    let mut choices: Vec<String> = Vec::new();
+    for profile in file.services.iter().flat_map(|service| &service.profiles) {
+        if !choices.iter().any(|known| **known == **profile) {
+            choices.push(profile.to_string());
+        }
+    }
+    if choices.is_empty() || file.services.iter().any(|service| service.start == Start::Yes) {
+        return;
+    }
+    let answered = given.answers.get(NAME).or(given.kept.get(NAME)).is_some_and(|text| !text.is_empty());
+    told.wrong.push((NAME.into(), if answered { Wrong::Unfit } else { Wrong::Missing }));
+    told.questions.push(Question {
+        name: NAME.into(),
+        label: NAME.into(),
+        kind: Kind::Choice,
+        choices,
+        default: None,
+        optional: false,
+        generated: false,
+    });
 }
 
 /// In the order of the file, each one once: a shared volume says the same for all its services.
@@ -467,10 +576,10 @@ impl<'f> Shape<'f> {
             notes: file.notes.clone(),
             errors: file.errors.clone(),
         };
-        for service in &file.services {
+        for service in file.services.iter().filter(|s| s.start != Start::Yes) {
             // Of a service that does not start only that is worth a word.
-            let started = service.start == Start::Yes;
-            shape.notes.extend(service.notes.iter().filter(|n| !started && n.code == Code::NotStarted).cloned());
+            let why = |n: &&Finding| matches!(n.code, Code::NotStarted | Code::Replaced | Code::NotNeeded);
+            shape.notes.extend(service.notes.iter().filter(why).cloned());
         }
         shape.postgres(given, all);
         shape.addresses(text, file, given);
@@ -503,7 +612,9 @@ impl<'f> Shape<'f> {
                 code: Code::NotManageable,
                 message,
             };
-            let Some(image) = service.image.as_ref().and_then(|(text, _)| postgres::image(text)) else {
+            // One that is built has more in it, whatever it is called.
+            let image = service.image.as_ref().filter(|_| service.build.is_none() && !service.is_built);
+            let Some(image) = image.and_then(|(text, _)| postgres::image(text)) else {
                 if provided {
                     let message = "The data of this service is in a Postgres that Oxarium provides, and this image is \
                                    something else. With another name the service begins without data";
@@ -581,8 +692,17 @@ impl<'f> Shape<'f> {
             .filter(|n| !self.provided(*n) && !self.awaited(*n, service::Condition::Completed))
             .map(|n| self.services[n])
             .collect();
-        let ports = |service: &service::Service| given.image(service).map_or(Vec::new(), |image| image.ports.clone());
-        let found = if given.catalogue { web::Doors::default() } else { web::find(text, &able, &ports) };
+        let ports = |service: &service::Service| {
+            let of_the_file = || given.dockerfile(service).map_or(Vec::new(), |from| from.ports().to_vec());
+            given.image(service).map_or_else(of_the_file, |image| image.ports.clone())
+        };
+        let found = if given.catalogue {
+            web::Doors::default()
+        } else if given.repository.is_some() {
+            web::of_a_repository(text, &able, &ports)
+        } else {
+            web::find(text, &able, &ports)
+        };
         self.choices = found.choices;
         let Some(settled) = given.settings.and_then(|s| s.web.as_ref()) else {
             let web = |door: &Door| Web { service: door.service.to_string(), port: door.port, path: None };
@@ -615,6 +735,9 @@ impl<'f> Shape<'f> {
             let provided = self.provided(n);
             if !provided {
                 names.add(&service.uses);
+            }
+            for arg in service.build.iter().flat_map(|build| &build.args) {
+                names.add(&arg.uses);
             }
             for variable in &service.environment {
                 if !provided || postgres::ACCESS.contains(&&*variable.name) {
@@ -657,6 +780,7 @@ impl<'f> Shape<'f> {
             // Its image would not start without one either.
             let empty = matches!(database, Some(Postgres::Provided(access, _)) if access.password.is_empty());
             let name = postgres::password(service).filter(|_| empty).and_then(|v| v.open().next());
+            let name = name.filter(|name| !given.hidden.contains(*name));
             if let Some(name) = name.filter(|name| !told.wrong.iter().any(|(known, _)| known == name)) {
                 let message = "This is the password of a database, and it cannot be empty";
                 self.errors.push(open(format!("values.{name}"), message));
