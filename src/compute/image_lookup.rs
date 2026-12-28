@@ -7,6 +7,7 @@
 //! taken only when it has that digest.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use data_encoding::HEXLOWER;
@@ -94,6 +95,14 @@ impl ImageRef {
             && tag.is_none_or(is_tag)
             && digest.is_none_or(is_digest);
         valid.then(|| Self { host, repository, tag: tag.map(str::to_owned), digest: digest.map(str::to_owned) })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn repository(&self) -> &str {
+        &self.repository
     }
 
     /// Without its tag and its digest.
@@ -268,10 +277,20 @@ pub async fn resolve(state: &AppState, images: &[ImageRef]) -> Vec<Result<Resolv
     images.iter().map(|image| of(image).unwrap_or(Err(LookupError::NotFound))).collect()
 }
 
+/// The same of an image in the server's own registry, with `token`: whoever asks has the right to it.
+pub async fn resolve_own(state: &AppState, image: &ImageRef, token: String) -> Result<Resolved, LookupError> {
+    let lookup = Lookup { state, image, tokens: vec![(None, token)], own: true };
+    ask(state, lookup, Instant::now() + ONE_CALL).await
+}
+
 async fn one(state: &AppState, image: &ImageRef, until: Instant) -> Result<Resolved, LookupError> {
+    ask(state, Lookup { state, image, tokens: Vec::new(), own: false }, until).await
+}
+
+async fn ask(state: &AppState, lookup: Lookup<'_>, until: Instant) -> Result<Resolved, LookupError> {
     let lookup = async {
         let _turn = state.compute.images.turns.acquire().await;
-        Lookup { state, image, tokens: Vec::new() }.run().await
+        lookup.run().await
     };
     timeout_at(until, lookup).await.unwrap_or(Err(LookupError::Unreachable("it did not answer in time")))
 }
@@ -280,13 +299,16 @@ async fn one(state: &AppState, image: &ImageRef, until: Instant) -> Result<Resol
 struct Lookup<'a> {
     state: &'a AppState,
     image: &'a ImageRef,
-    /// The tokens so far, by the origin they are for.
-    tokens: Vec<(String, String)>,
+    /// The tokens so far, by the origin they are for. `None`: the image's registry itself.
+    tokens: Vec<(Option<String>, String)>,
+    /// It is in the server's own registry. What is found there is kept for nobody: the next one who asks may have no
+    /// right to it.
+    own: bool,
 }
 
 impl Lookup<'_> {
     async fn run(mut self) -> Result<Resolved, LookupError> {
-        if let Some(why) = self.state.compute.images.refused(self.image) {
+        if let Some(why) = self.state.compute.images.refused(self.image).filter(|_| !self.own) {
             return Err(why);
         }
         let tag = self.image.tag.as_deref().unwrap_or("latest");
@@ -298,7 +320,7 @@ impl Lookup<'_> {
         }
         let known = &self.state.compute.images.known;
         let mut key = (self.image.name(), digest.unwrap_or_default());
-        if let Some(found) = known.get(&key) {
+        if let Some(found) = known.get(&key).filter(|_| !self.own) {
             return Ok(found);
         }
         let epoch = known.epoch();
@@ -313,7 +335,7 @@ impl Lookup<'_> {
         let Manifest::Image { config, bytes } = manifest else { return Err(LookupError::NotAnImage) };
         let (config, _) = self.document("blobs", &config, |config| said_by(config, said)).await?;
         let found = Resolved { digest, bytes, config };
-        if found.config.size() <= KNOWN_WORDS_MAX {
+        if found.config.size() <= KNOWN_WORDS_MAX && !self.own {
             known.insert_if_epoch(epoch, key, found.clone());
         }
         Ok(found)
@@ -338,18 +360,25 @@ impl Lookup<'_> {
 
     async fn ask(&mut self, method: Method, path: &str) -> Result<Response, LookupError> {
         let ImageRef { host, repository, .. } = self.image;
-        let scheme = if outbound_plain(self.state, host) { "http" } else { "https" };
-        let url = format!("{scheme}://{}/v2/{repository}/{path}", endpoint_of(host));
+        // From the inside of a network with address translation the public address of the registry on this server often
+        // leads nowhere.
+        let internal = self.state.config.compute.registry_internal.filter(|_| self.own);
+        let plain = internal.is_some() || outbound_plain(self.state, host);
+        let url = format!("{}://{}/v2/{repository}/{path}", if plain { "http" } else { "https" }, endpoint_of(host));
         let mut url: url::Url = url.parse().map_err(|_| LookupError::NotFound)?;
+        let own = url.origin();
         for _ in 0..STEPS_MAX {
-            let origin = url.origin().ascii_serialization();
-            let token = self.tokens.iter().find(|(of, _)| *of == origin).map(|(_, token)| token);
+            let origin = url.origin();
+            let of_registry = origin == own;
+            let origin = origin.ascii_serialization();
+            let is_for = |of: &Option<String>| of.as_ref().map_or(of_registry, |of| *of == origin);
+            let token = self.tokens.iter().find(|(of, _)| is_for(of)).map(|(_, token)| token);
             let mut request = Request { method: method.clone(), max_bytes: ANSWER_MAX, ..Request::get(url.as_str()) }
                 .header("accept", if path.starts_with("manifests/") { MANIFESTS } else { "*/*" });
             if let Some(token) = token {
                 request = request.header("authorization", format!("Bearer {token}"));
             }
-            let answer = self.fetch(request).await?;
+            let answer = self.fetch(request, internal.filter(|_| of_registry)).await?;
             match answer.status.as_u16() {
                 200 => return Ok(answer),
                 301 | 302 | 303 | 307 | 308 => {
@@ -361,7 +390,7 @@ impl Lookup<'_> {
                     let challenge = headers.find_map(|header| challenge(header.to_str().ok()?));
                     drop(answer);
                     let token = self.token(&challenge.ok_or(LookupError::NotFound)?).await?;
-                    self.tokens.push((origin, token));
+                    self.tokens.push((Some(origin), token));
                 }
                 _ => return Err(self.refused(&answer)),
             }
@@ -375,15 +404,19 @@ impl Lookup<'_> {
         let url = token_url(challenge, challenge.scope.as_deref().unwrap_or(&own))
             .ok_or(LookupError::Unreachable("it names no server that gives out its tokens"))?;
         let request = Request { max_bytes: TOKEN_ANSWER_MAX, ..Request::get(url.as_str()) };
-        let answer = self.fetch(request).await?;
+        let answer = self.fetch(request, None).await?;
         if !answer.status.is_success() {
             return Err(self.refused(&answer));
         }
         token_in(&answer).ok_or(LookupError::NotFound)
     }
 
-    async fn fetch(&self, request: Request<'_>) -> Result<Response, LookupError> {
-        outbound::fetch(self.state, request).await.map_err(|error| {
+    async fn fetch(&self, request: Request<'_>, at: Option<SocketAddr>) -> Result<Response, LookupError> {
+        let answer = match at {
+            Some(address) => outbound::fetch_at(address, request).await,
+            None => outbound::fetch(self.state, request).await,
+        };
+        answer.map_err(|error| {
             tracing::debug!(registry = %self.image.host, %error, "an image's registry cannot be asked");
             LookupError::Unreachable(match error {
                 FetchError::Blocked => "its address is not a public one",

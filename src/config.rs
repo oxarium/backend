@@ -290,6 +290,8 @@ pub struct ComputeConfig {
     /// What all sandboxes of a server may have together (`SANDBOXES_MEMORY_MB`). `None`: a part of what its containers
     /// have ([`crate::sandboxes::servers::for_all`]). `0`: there are none.
     pub sandboxes_memory_mb: Option<u32>,
+    /// The image of a sandbox that names none (`SANDBOX_IMAGE`).
+    pub sandbox_image: Option<String>,
     /// Builds tokens may start per workspace and hour.
     pub build_rate_per_hour: u32,
     /// Old instances keep their in-flight requests this long after a route
@@ -1359,6 +1361,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     };
     let builder_image = optional_image("BUILDER_IMAGE");
     let static_base_image = optional_image("STATIC_BASE_IMAGE");
+    let sandbox_image = optional_image("SANDBOX_IMAGE");
     let http_router_replicas = parse_num(get("HTTP_ROUTER_REPLICAS"), 1, 0..=100, "HTTP_ROUTER_REPLICAS", errors);
     let http_router_memory_mb =
         parse_num(get("HTTP_ROUTER_MEMORY_MB"), 256, 64..=16384, "HTTP_ROUTER_MEMORY_MB", errors);
@@ -1471,6 +1474,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
             errors,
         )),
         build_rate_per_hour: parse_num(get("BUILD_RATE_PER_HOUR"), 10, 1..=10000, "BUILD_RATE_PER_HOUR", errors),
+        sandbox_image,
         sandboxes_memory_mb: get("SANDBOXES_MEMORY_MB").filter(|v| !v.trim().is_empty()).map(|v| {
             let mb = parse_num(Some(v), 0, 0..=1_048_576, "SANDBOXES_MEMORY_MB", errors);
             if (1..128).contains(&mb) {
