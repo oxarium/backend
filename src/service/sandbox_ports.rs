@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::compute::hostnames;
 use crate::crypto;
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::repo;
 use crate::repo::sandbox_ports::PortRow;
@@ -58,9 +59,11 @@ pub async fn open(state: &AppState, who: &Who, id: Uuid, request: OpenRequest) -
         return Err(ended(&sandbox));
     }
     let known = repo::sandbox_ports::of(&mut *tx, id).await?;
+    let mut changed = true;
     let hostname = match known.iter().find(|known| known.port == i32::from(port)) {
         Some(known) => {
-            if known.as_localhost != as_localhost {
+            changed = known.as_localhost != as_localhost;
+            if changed {
                 repo::sandbox_ports::ask_as(&mut *tx, &known.hostname, as_localhost).await?;
             }
             known.hostname.clone()
@@ -73,7 +76,9 @@ pub async fn open(state: &AppState, who: &Who, id: Uuid, request: OpenRequest) -
             new.hostname
         }
     };
-    tx.commit().await?;
+    // The routers hear of the ports of one that does not run yet when it does.
+    let http_routes_changed = changed && sandbox.state == "running";
+    Effects { http_routes_changed, ..Effects::default() }.commit(state, tx).await?;
     let (address, key) = (state.config.edge_url(&hostname), state.keyring.sandbox_port_key(id, port));
     Ok(Port { port, url: format!("{address}/?key={key}"), address, key })
 }

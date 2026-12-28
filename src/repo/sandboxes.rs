@@ -399,6 +399,8 @@ pub struct Changed {
     pub ended_as: Option<String>,
     pub started_at: Option<OffsetDateTime>,
     pub ended_at: Option<OffsetDateTime>,
+    /// One of its ports has an address.
+    pub has_address: bool,
 }
 
 /// The end of a statement that begins with `WITH u AS (UPDATE sandboxes s`: what is in another state now.
@@ -407,7 +409,8 @@ macro_rules! changed {
         " RETURNING s.*, old.state AS before) \
          SELECT u.id, u.node_id, e.workspace_id, e.project_id, u.environment_id, e.name AS environment_name, \
                 u.created_by_type, u.created_by_id, u.created_by_name, u.image, u.of_one_call, u.ended_as, \
-                u.started_at, u.ended_at \
+                u.started_at, u.ended_at, \
+                EXISTS (SELECT 1 FROM sandbox_addresses a WHERE a.sandbox_id = u.id) AS has_address \
          FROM u JOIN environments e ON e.id = u.environment_id WHERE u.state <> u.before ORDER BY u.id"
     };
 }

@@ -25,6 +25,8 @@ pub struct Heard {
     /// The container of one of them is gone, or a command has ended: the server need not have it in its desired state
     /// any longer.
     pub gone: bool,
+    /// The routers lead to one of them now, or no longer.
+    pub ports: bool,
 }
 
 /// Writes down what is new. The caller has the server locked.
@@ -38,10 +40,10 @@ pub async fn heard(conn: &mut PgConnection, node_id: Uuid, instances: &[Instance
         instances.iter().filter_map(|of| Some(exec::ends(of.id, of.sandbox.as_ref()?))).flatten().collect();
     let commands = exec::ran_on(&mut *conn, node_id, &ends).await?;
     let changed = repo::sandboxes::record(&mut *conn, node_id, &said).await?;
-    let of = super::follow_up(&mut *conn, &changed, None).await?;
+    let news = super::follow_up(&mut *conn, &changed, None).await?;
     let (ids, ran): (Vec<Uuid>, Vec<bool>) = said.iter().filter(|s| s.gone).map(|s| (s.id, s.ran)).unzip();
     let gone = !ids.is_empty() && repo::sandboxes::gone(conn, node_id, &ids, &ran).await? > 0;
-    Ok(Heard { of: [commands.of, of].concat(), gone: gone || commands.ended })
+    Ok(Heard { of: [commands.of, news.of].concat(), gone: gone || commands.ended, ports: news.ports })
 }
 
 /// What the words about one of them mean. What cannot be read of the block was not said.

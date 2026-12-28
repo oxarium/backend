@@ -1688,11 +1688,18 @@ pub async fn on_owner_deleting(
         repo::compute::delete_instances(conn, &ids).await?;
     }
     let commands: Vec<Uuid> = sandboxes.into_iter().map(|(id, _)| id).collect();
-    crate::sandboxes::on_owner_deleting(conn, &commands).await?;
+    let ports = crate::sandboxes::on_owner_deleting(conn, &commands).await?;
     repo::apps::delete_volumes_of(&mut *conn, &environments).await?;
     let bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
     let serves = !ids.is_empty();
-    Ok(Effects { bumped, http_routes_changed: serves, kick: serves, commands, room_for_builds, ..Effects::default() })
+    Ok(Effects {
+        bumped,
+        http_routes_changed: serves || ports,
+        kick: serves,
+        commands,
+        room_for_builds,
+        ..Effects::default()
+    })
 }
 
 // ------------------------------------------------------------------ project summary

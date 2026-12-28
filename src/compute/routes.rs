@@ -24,7 +24,7 @@ use crate::analytics::event::WireEvent;
 use crate::compute::config::DEFAULT_PORT;
 use crate::compute::hostnames;
 use crate::config::Config;
-use crate::crypto::Aad;
+use crate::crypto::{Aad, sha256};
 use crate::db::routes::Snapshot;
 use crate::domain::ServiceTier;
 use crate::error::{AppError, AppResult};
@@ -41,6 +41,8 @@ const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 /// its own limit where it wants one. A body is passed on as it comes, never kept.
 const APP_MAX_BODY_BYTES: u64 = 10 << 30;
 const RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
+/// Concurrent requests to a port of a sandbox. The rest it has as an app that somebody has written.
+const SANDBOX_PORT_MAX_REQUESTS: u32 = 64;
 /// Concurrent requests of a free service; paid services have no limit and
 /// the field is left out.
 pub const FREE_MAX_REQUESTS: u32 = 200;
@@ -439,6 +441,19 @@ fn upstream_of(row: &RouteRow, port: u16) -> Option<Upstream> {
     })
 }
 
+/// An address for a port of a sandbox, which opens for whoever has its key (contract sandboxes.md "An address for a
+/// port"). It is no service: nothing is counted there, and nothing waits or wakes.
+#[derive(Serialize)]
+struct SandboxPort<'a> {
+    hostname: &'a str,
+    certificate_id: Option<Uuid>,
+    address: &'a str,
+    port: u16,
+    key_sha256: String,
+    as_localhost: bool,
+    limits: Limits,
+}
+
 /// The response body, written one entry at a time.
 struct Writer {
     body: Vec<u8>,
@@ -472,6 +487,34 @@ impl Writer {
 
     fn push_host(&mut self, hostname: String, service_id: Uuid) {
         self.hosts.push(HostEntry::own(hostname, service_id, &self.certificates));
+    }
+
+    /// Left out without any, so older routers see the snapshot they know.
+    fn sandbox_ports(&mut self, state: &AppState, ports: &[repo::sandbox_ports::Route]) -> AppResult<()> {
+        self.section("sandboxes");
+        for (i, of) in ports.iter().enumerate() {
+            if i > 0 {
+                self.body.push(b',');
+            }
+            let port = u16::try_from(of.port).map_err(AppError::internal)?;
+            let key = state.keyring.sandbox_port_key(of.sandbox_id, port);
+            let entry = SandboxPort {
+                hostname: &of.hostname,
+                certificate_id: certificate_for(&self.certificates, &of.hostname),
+                address: &of.address,
+                port,
+                key_sha256: data_encoding::BASE64.encode(&sha256(key.as_bytes())),
+                as_localhost: of.as_localhost,
+                limits: Limits {
+                    max_requests: Some(SANDBOX_PORT_MAX_REQUESTS),
+                    max_body_bytes: MAX_BODY_BYTES,
+                    response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
+                },
+            };
+            serde_json::to_writer(&mut self.body, &entry).map_err(AppError::internal)?;
+        }
+        self.body.push(b']');
+        Ok(())
     }
 }
 
@@ -774,7 +817,12 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             out.body.extend_from_slice(b"]}");
         }
     }
-    out.body.extend_from_slice(b"]}");
+    out.body.extend_from_slice(b"]");
+    let ports = repo::sandbox_ports::routes(&mut *tx).await?;
+    if !ports.is_empty() {
+        out.sandbox_ports(state, &ports)?;
+    }
+    out.body.push(b'}');
     tx.commit().await?;
     conn.done();
     let mut body = out.body;
